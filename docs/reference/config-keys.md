@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **488** of
+Every key in `config/prometheus.yaml.default` — **490** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -462,6 +462,8 @@ none either — the key is documented so its absence is visible.
 | `blackboard.run_events.enabled` | `False` |
 | `blackboard.delegation_chain` | *(section)* |
 | `blackboard.delegation_chain.enabled` | `False` |
+| `blackboard.merge_tool` | *(section)* |
+| `blackboard.merge_tool.enabled` | `False` |
 | `evals` | *(section)* |
 | `evals.results_dir` | `~/.prometheus/eval_results` |
 | `evals.skip_network_tasks` | `True` |
