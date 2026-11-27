@@ -632,3 +632,82 @@ def test_leading_whitespace_and_case_are_part_of_the_key(store):
                                  "idempotencyKey": key}).message_id)
     assert len(ids) == 4
     assert len(store.get_all_messages(sid)) == 4
+
+
+# ── TCK-driven edge rules (run2 findings, 2026-11-27) ────────────────────────
+
+
+def test_relative_cwd_is_refused_on_new_list_and_resume(store):
+    m = SessionMap(store)
+    for call in (
+        lambda: m.new_session({"cwd": "relative/dir"}),
+        lambda: m.list_sessions({"cwd": "relative/dir"}),
+    ):
+        with pytest.raises(FrameError) as ei:
+            call()
+        assert ei.value.code == -32602
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    with pytest.raises(FrameError) as ei:
+        m.resume_session({"sessionId": sid, "cwd": "relative/dir"})
+    assert ei.value.code == -32602
+
+
+def test_list_cwd_filter_matches_only_the_same_directory(store):
+    m = SessionMap(store)
+    a = m.new_session({"cwd": "/tmp/here"}).session_id
+    b = m.new_session({"cwd": "/tmp/here/sub"}).session_id
+    # The durable index lists sessions with message rows; give both one.
+    for sid in (a, b):
+        m.insert_prompt({"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]})
+    listed = m.list_sessions({"cwd": "/tmp/here/"}).sessions  # trailing sep normalizes
+    assert [s.session_id for s in listed] == [a]
+    assert m.list_sessions({"cwd": "/tmp/nowhere"}).sessions == []
+
+
+def test_list_never_issued_cursor_is_invalid_params(store):
+    m = SessionMap(store)
+    m.new_session({"cwd": "/tmp"})
+    with pytest.raises(FrameError) as ei:
+        m.list_sessions({"cursor": "_tck-never-issued"})
+    assert ei.value.code == -32602
+
+
+def test_malformed_replay_from_is_invalid_params(store):
+    m = SessionMap(store)
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    m.insert_prompt({"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]})
+    for malformed in ({}, {"type": 5}, "start"):
+        with pytest.raises(FrameError) as ei:
+            m.resume_session({"sessionId": sid, "cwd": "/tmp", "replayFrom": malformed})
+        assert ei.value.code == -32602, malformed
+
+
+def test_deleted_session_stays_gone_for_resume_and_delete(store):
+    m = SessionMap(store)
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    m.insert_prompt({"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]})
+    m.delete_session({"sessionId": sid})
+    for call in (
+        lambda: m.resume_session({"sessionId": sid, "cwd": "/tmp"}),
+        lambda: m.delete_session({"sessionId": sid}),
+    ):
+        with pytest.raises(FrameError) as ei:
+            call()
+        assert ei.value.code == -32002
+        assert ei.value.data == {"sessionId": sid}
+
+
+def test_not_found_errors_carry_session_id_data(store):
+    m = SessionMap(store)
+    with pytest.raises(FrameError) as ei:
+        m.insert_prompt({"sessionId": "acp:never", "prompt": [{"type": "text", "text": "x"}]})
+    assert ei.value.code == -32002
+    assert ei.value.data == {"sessionId": "acp:never"}
+
+
+def test_params_error_messages_are_single_line(store):
+    m = SessionMap(store)
+    with pytest.raises(FrameError) as ei:
+        m.new_session({})  # missing cwd — pydantic's rendering is multi-line
+    assert ei.value.code == -32602
+    assert "\n" not in ei.value.message

@@ -11,8 +11,8 @@ FastAPI app (the pairing World) over its real routes. What is pinned:
   pair_seal, DELETE acknowledges;
 * the relay round-trips initialize / session/new / session/prompt over a real
   local WS server, stdout carries ONLY ACP frames;
-* a malformed stdin line is answered where an id is recoverable, else dropped
-  with a stderr note — never forwarded;
+* a malformed stdin line is answered with its named JSON-RPC error (id-less
+  ones with id: null) — never forwarded;
 * transport failure answers every in-flight request with an internal error;
 * no daemon → one stderr line + non-zero exit, nothing spawned;
 * plain HTTP to a LAN/public address is refused by name; loopback and mesh pass.
@@ -237,17 +237,23 @@ async def test_the_relay_round_trips_initialize_new_prompt(gw):
     assert relay.in_flight == set(), "every request was answered"
 
 
-async def test_a_malformed_stdin_line_is_answered_or_dropped_never_forwarded(gw, capsys):
+async def test_a_malformed_stdin_line_is_answered_never_forwarded(gw, capsys):
     bad_with_id = '{"jsonrpc":"2.0","id":7,"method":"x","params":[]}'  # params must be an object
     garbage = "this is not json"
+    array = '[{"jsonrpc":"2.0","id":99,"method":"initialize","params":{}}]'  # v2: no batching
     good = {"jsonrpc": "2.0", "id": 8, "method": "initialize",
             "params": {"protocolVersion": 2, "info": {"name": "z", "version": "0"}, "capabilities": {}}}
-    frames, _ = await _relay_session(gw, [bad_with_id, garbage, json.dumps(good)])
+    frames, _ = await _relay_session(gw, [bad_with_id, garbage, array, json.dumps(good)])
     by_id = {f.get("id"): f for f in frames}
     assert by_id[7]["error"]["code"] == -32600
     assert by_id[8]["result"]["protocolVersion"] == 2
-    err = capsys.readouterr().err
-    assert "dropped a malformed ACP line" in err
+    # An id-less malformed line gets its named error with id: null — the one
+    # place v2 allows it (parse error for garbage, invalid request for the
+    # array, whose element 99 must NOT be processed).
+    nulls = [f for f in frames if f.get("id") is None]
+    codes = {f["error"]["code"] for f in nulls}
+    assert codes == {-32700, -32600}
+    assert 99 not in by_id, "no element of a batch array is processed"
     assert "this is not json" not in json.dumps(frames), "the garbage never reached the daemon"
 
 
