@@ -125,6 +125,11 @@ class SessionMap:
         if not os.path.isabs(req.cwd):
             # "Agents reject a request with a relative cwd" (TCK ACP-SESSION-204).
             raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
+        if req.mcp_servers:
+            # No MCP transport is supported or advertised in A4-1; an
+            # unadvertised transport MUST be -32602, never silently ignored
+            # (TCK ACP-MCP-203). MCP wiring is later work.
+            raise FrameError(INVALID_PARAMS, "mcpServers: no MCP transport is supported by this agent")
         session_id = session_id or new_session_id()
         self._known[session_id] = req.cwd
         # The cwd is durable too (session_workspaces), so session/list can
@@ -238,6 +243,8 @@ class SessionMap:
             raise SessionNotFound(session_id)
         if not os.path.isabs(req.cwd):
             raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
+        if req.mcp_servers:
+            raise FrameError(INVALID_PARAMS, "mcpServers: no MCP transport is supported by this agent")
         self._known[session_id] = req.cwd
         self.store.set_session_workspace(session_id, req.cwd, set_by="acp")
         replay: list[dict[str, Any]] = []
