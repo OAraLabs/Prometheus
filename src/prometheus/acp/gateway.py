@@ -56,6 +56,7 @@ Source: novel code for Prometheus, 2026-11-27.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Awaitable, Callable
 
 from prometheus.acp import framing
@@ -72,7 +73,13 @@ from prometheus.acp.framing import (
     render,
 )
 from prometheus.acp.negotiation import negotiate
-from prometheus.acp.sessions import SessionMap, is_acp_session, new_session_id, replay_complete_update
+from prometheus.acp.sessions import (
+    SessionMap,
+    _params_error,
+    is_acp_session,
+    new_session_id,
+    replay_complete_update,
+)
 from prometheus.version import package_version
 from prometheus.web.session_scope import Scope, SessionAccess, scope_for
 
@@ -201,7 +208,9 @@ class AcpConnection:
             try:
                 new_req = types.NewSessionRequest.model_validate(params)
             except ValidationError as exc:
-                raise FrameError(INVALID_PARAMS, f"invalid session/new params: {exc}") from exc
+                raise _params_error("session/new", exc) from exc
+            if not os.path.isabs(new_req.cwd):
+                raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
             sid = new_session_id()
             if not self._access.mint(self._scope, sid):
                 raise FrameError(INTERNAL_ERROR, "could not claim the new session")
@@ -220,7 +229,21 @@ class AcpConnection:
             await self._resume(req.id, params)
             return None
         if req.method == "session/delete":
-            self._owned_or_404(params)
+            if isinstance(params, dict) and isinstance(params.get("sessionId"), str):
+                sid = params["sessionId"]
+                if not is_acp_session(sid):
+                    raise FrameError(-32002, f"session not found: {sid}",
+                                     data={"sessionId": sid})
+                if self._access.owns(self._scope, sid):
+                    return self._map.delete_session(params).model_dump(by_alias=True, exclude_none=True)
+                if not self._access.exists(sid):
+                    # Never existed: delete succeeds silently (SHOULD, TCK
+                    # ACP-DELETE-002). An EXISTING foreign session still gets
+                    # -32002 — success there would confirm existence.
+                    from prometheus.acp import types
+
+                    return types.DeleteSessionResponse().model_dump(by_alias=True, exclude_none=True)
+                raise FrameError(-32002, f"session not found: {sid}", data={"sessionId": sid})
             return self._map.delete_session(params).model_dump(by_alias=True, exclude_none=True)
         if req.method == "session/prompt":
             self._owned_or_404(params)
@@ -280,7 +303,7 @@ class AcpConnection:
         if not isinstance(sid, str) or not sid:
             raise FrameError(INVALID_PARAMS, "sessionId is required")
         if not is_acp_session(sid) or not self._access.owns(self._scope, sid):
-            raise FrameError(-32002, f"session not found: {sid}")
+            raise FrameError(-32002, f"session not found: {sid}", data={"sessionId": sid})
 
     async def _send_update(self, session_id: str, update: dict[str, Any]) -> None:
         await self._send(render(Notification(

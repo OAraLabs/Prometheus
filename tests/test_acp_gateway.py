@@ -282,9 +282,14 @@ async def test_another_devices_session_is_32002(world):
     ], start=1):
         resp = await rpc(ws_b, i, method, params)
         assert resp["error"]["code"] == -32002, (method, resp)
-    # The same answer for an id that never existed: no oracle.
-    resp = await rpc(ws_b, 9, "session/delete", {"sessionId": "acp:does-not-exist"})
+    # An id that never existed: no oracle — -32002 for prompt/resume, and a
+    # silent success for delete (the SHOULD; success confirms nothing).
+    resp = await rpc(ws_b, 9, "session/prompt",
+                     {"sessionId": "acp:does-not-exist", "prompt": [{"type": "text", "text": "x"}]})
     assert resp["error"]["code"] == -32002
+    assert resp["error"]["data"] == {"sessionId": "acp:does-not-exist"}
+    resp = await rpc(ws_b, 10, "session/delete", {"sessionId": "acp:does-not-exist"})
+    assert resp["result"] == {}
     await ws_a.close()
     await ws_b.close()
 

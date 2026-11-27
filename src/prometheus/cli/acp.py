@@ -388,13 +388,12 @@ class Relay:
                 try:
                     frame = framing.parse_frame(line)
                 except framing.FrameError as exc:
-                    # Validate-only: answer where an id is recoverable, else
-                    # drop with a stderr note. Never forward a malformed line.
-                    if exc.request_id is not None:
-                        self._write(framing.render(
-                            framing.error_response(exc.request_id, exc.code, exc.message)))
-                    else:
-                        _note(f"dropped a malformed ACP line: {exc.message}")
+                    # Validate-only: answer a malformed frame with its named
+                    # JSON-RPC error (an id-less one — e.g. a JSON array, v2
+                    # has no batching — gets id: null, TCK ACP-BATCH-209).
+                    # Never forward a malformed line.
+                    self._write(framing.render(
+                        framing.error_response(exc.request_id, exc.code, exc.message, exc.data)))
                     continue
                 if isinstance(frame, framing.Request):
                     self.in_flight.add(frame.id)
