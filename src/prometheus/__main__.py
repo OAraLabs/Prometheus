@@ -46,7 +46,9 @@ log = logging.getLogger("prometheus")
 
 # Subcommands whose stdout is consumed by scripts, not read by a person.
 # Their console logging defaults to WARNING like the chat surfaces do.
-_QUIET_CONSOLE_COMMANDS: frozenset[str] = frozenset({"token"})
+# `acp` is here because its stdout is an editor's ACP frame stream: a log
+# line on stdout would corrupt the protocol (diagnostics go to stderr).
+_QUIET_CONSOLE_COMMANDS: frozenset[str] = frozenset({"token", "acp"})
 
 
 # ---------------------------------------------------------------------------
@@ -1666,6 +1668,7 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command")
 
     # Onboarding Phase 0: the canonical setup/diagnostics surface.
+    from prometheus.cli.acp import add_acp_subparser
     from prometheus.cli.doctor import add_doctor_subparser
     from prometheus.cli.gepa import add_gepa_subparser
     from prometheus.cli.memory_repair import add_memory_repair_subparser
@@ -1679,6 +1682,7 @@ def main() -> None:
     add_setup_subparser(subparsers)
     add_token_subparser(subparsers)
     add_pair_subparser(subparsers)
+    add_acp_subparser(subparsers)
     add_doctor_subparser(subparsers)
     add_retention_subparser(subparsers)
     add_install_service_subparser(subparsers)
@@ -2011,6 +2015,12 @@ def main() -> None:
     if args.command == "tailscale":
         from prometheus.cli.tailscale import run_tailscale_command
         sys.exit(run_tailscale_command(args, load_config(args.config)))
+
+    # `oara acp` — the editor shim: relay ACP v2 on stdio to a RUNNING daemon's /acp gateway.
+    # Never starts a daemon, never reads the API token; its credential is its own paired device token.
+    if args.command == "acp":
+        from prometheus.cli.acp import run_acp_command
+        sys.exit(run_acp_command(args, load_config(args.config)))
 
     # `oara doctor` — install diagnostics (exit nonzero on errors).
     if args.command == "doctor":

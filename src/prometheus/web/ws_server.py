@@ -598,6 +598,101 @@ class WebSocketBridge:
         that only need pass/fail)."""
         return self._auth_identity(raw) is not None
 
+    # -- /acp: the ACP agent gateway path (A4-1, experimental) ----------------
+    #
+    # A new PATH on this listener, not a new port: web.bind, the loopback Host
+    # guard and the TLS story apply unchanged. Everything is gated on
+    # acp.agent.enabled (literal true); with it off there is no gateway
+    # construction, no acp module import and no new surface — /acp answers the
+    # same 4401 zero-frame close an unauthorized socket gets.
+
+    @staticmethod
+    def _is_acp_path(websocket: Any) -> bool:
+        """The handshake's request path is exactly /acp. Both websockets
+        generations are read: asyncio exposes ``request.path``, legacy
+        exposes ``path``. Unreadable = not /acp."""
+        request = getattr(websocket, "request", None)
+        path = getattr(request, "path", None)
+        if path is None:
+            path = getattr(websocket, "path", None)
+        return isinstance(path, str) and path.split("?", 1)[0] == "/acp"
+
+    def _acp_gate_on(self) -> bool:
+        from prometheus.acp.agent_gate import acp_agent_enabled
+
+        return acp_agent_enabled(self.config)
+
+    async def _acp_handler(self, websocket: Any) -> None:
+        """One /acp connection: first-frame auth (the bridge's own machinery),
+        the acp-only platform gate, then one AcpConnection reading frames.
+
+        The socket NEVER joins ``_clients``: an ACP client receives only its
+        own ACP frames, never the bridge's broadcast firehose. Its identity
+        stays in ``_ws_identity`` so ``_on_devices_revoked`` closes it (4401)
+        like any device socket, and the gateway re-checks liveness per
+        request because that close is async."""
+        if not self.auth_required or not self._acp_gate_on():
+            await self._close_unauthorized(websocket, "acp gateway unavailable")
+            return
+        if not await self._authenticate(websocket):
+            return
+        identity = self._ws_identity.get(websocket)
+        # Deferred, like every acp import here: with the gate off nothing in
+        # prometheus/acp/ is imported (tests/test_acp_core.py pins that).
+        from prometheus.acp.gateway import ACP_PLATFORM_REQUIRED, AcpConnection, platform_allowed
+
+        if not platform_allowed(identity):
+            # Named error BEFORE any session surface (Will's reviewer gate):
+            # a phone/desktop/owner credential must not reach ACP methods.
+            self._ws_identity.pop(websocket, None)
+            self._log_rejection(websocket, ACP_PLATFORM_REQUIRED, None)
+            try:
+                await websocket.send(json.dumps({"error": ACP_PLATFORM_REQUIRED}))
+                await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason=ACP_PLATFORM_REQUIRED)
+            except Exception:
+                pass
+            return
+        store = self._acp_store()
+        if store is None:
+            self._ws_identity.pop(websocket, None)
+            await self._close_unauthorized(websocket, "acp gateway has no conversation store")
+            return
+        # The identity STAYS in _ws_identity for the connection's life so the
+        # registry's revoke listener closes this socket too (4401, same as
+        # every device socket). The socket never joins _clients, so no
+        # broadcast reaches it; the gateway also re-checks liveness per
+        # request, because the close is async and a frame may be in flight.
+
+        async def send(raw: str) -> None:
+            await websocket.send(raw)
+
+        conn = AcpConnection(identity=identity, devices=lambda: self._device_store,
+                             access=self._access, store=store, send=send)
+        try:
+            async for raw in websocket:
+                await conn.handle_line(raw)
+        except Exception as exc:
+            close_code = (
+                getattr(getattr(exc, "sent", None), "code", None)
+                or getattr(getattr(exc, "rcvd", None), "code", None)
+            )
+            if close_code in (1000, 1001):
+                logger.info("ACP client %s closed the connection (code %s)",
+                            _client_label(websocket), close_code)
+            else:
+                logger.warning("ACP client %s handler ended on %s: %s",
+                               _client_label(websocket), type(exc).__name__, exc)
+        finally:
+            self._ws_identity.pop(websocket, None)
+
+    def _acp_store(self) -> Any:
+        """The durable conversation store, the same one every surface writes
+        through (SessionManager → lcm_engine → conversation_store). None when
+        the daemon has no LCM wired — the gateway then refuses, never invents
+        a second store."""
+        engine = getattr(self.session_mgr, "lcm_engine", None)
+        return getattr(engine, "conversation_store", None)
+
     async def start(self, host: str = DEFAULT_BIND, port: int = 8010, *, ssl: Any = None) -> None:
         """Start the WebSocket server on *host*.
 
@@ -665,8 +760,17 @@ class WebSocketBridge:
         zero frames before the 4401 close. (See the Phase-0 survey: a browser
         client exists and cannot set an upgrade header, so auth is in-band.)
         """
+        if self._is_acp_path(websocket):
+            await self._acp_handler(websocket)
+            return
         if self.auth_required and not await self._authenticate(websocket):
             return  # _authenticate already closed the socket 4401
+        # An ACP device's credential is for /acp ONLY (the platform gate's
+        # mirror): on the bridge path it is refused before any session surface.
+        identity = self._ws_identity.get(websocket)
+        if identity is not None and getattr(identity, "platform", None) == "acp":
+            await self._close_unauthorized(websocket, "acp device on the bridge path")
+            return
 
         self._clients.add(websocket)
         logger.info("Client connected (%d total)", len(self._clients))

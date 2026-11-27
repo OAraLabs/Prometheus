@@ -98,12 +98,16 @@ class SessionMap:
 
     # -- session/new ---------------------------------------------------------
 
-    def new_session(self, params: dict[str, Any]) -> types.NewSessionResponse:
+    def new_session(self, params: dict[str, Any], *, session_id: str | None = None) -> types.NewSessionResponse:
+        """Create a session. *session_id* lets the caller supply an id it has
+        ALREADY claimed for a device (the gateway mints ownership before any
+        store write); None keeps the map's own mint. Either way the id is
+        server-generated — never a client-chosen one."""
         try:
             req = types.NewSessionRequest.model_validate(params)
         except ValidationError as exc:
             raise FrameError(INVALID_PARAMS, f"invalid session/new params: {exc}") from exc
-        session_id = new_session_id()
+        session_id = session_id or new_session_id()
         self._known[session_id] = req.cwd
         # The cwd is durable too (session_workspaces), so session/list can
         # report a real cwd after a restart — SessionInfo requires it.
