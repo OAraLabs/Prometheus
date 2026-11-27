@@ -66,10 +66,10 @@ Methods wired in A4-1:
 | Method | Behavior |
 |---|---|
 | `initialize` | v2-only negotiation via `acp.negotiation`: an offer ≥ 2 selects 2 (65535 included — our highest, never an echo); an offer < 2 gets `-32022` with `data: {requested, supported}`; a malformed `protocolVersion` gets `-32602`. Connection state: session work before a successful initialize is `-32600`; initialize may repeat (a failed one may be retried) until another request follows a successful one — that repeat is `-32600`. Agent capabilities advertise `session.delete` only — honest about what exists. |
-| `session/new` | Params validated FIRST (no store write on bad params), then `acp:<uuid>` minted and CLAIMED for this device via `SessionAccess.mint` before any durable row. |
-| `session/list` | `SessionMap.list_sessions` filtered to the device's owned ids (not-yours is not-there). |
-| `session/resume` | Wire ordering per the pin: history `session/update`s → `replay_complete` marker → response. Live updates for a replaying session are buffered and flushed after the marker. Unknown cursor → `-32602`. |
-| `session/delete` | Tombstone through `SessionMap`. |
+| `session/new` | Params validated FIRST (no store write on bad params; a relative `cwd` is `-32602`), then `acp:<uuid>` minted and CLAIMED for this device via `SessionAccess.mint` before any durable row. |
+| `session/list` | `SessionMap.list_sessions` filtered to the device's owned ids (not-yours is not-there). A `cwd` filter matches only the SAME normalized directory (subdirectories don't; a relative filter is `-32602`). No pagination is implemented, so no cursor was ever issued: any `cursor` is `-32602`. |
+| `session/resume` | Wire ordering per the pin: history `session/update`s → `replay_complete` marker → response. Live updates for a replaying session are buffered and flushed after the marker. `replayFrom` is judged on the WIRE shape: only `{"type": "start"}` replays; malformed (`{}`, a bare string, a non-string type) or unsupported cursors are `-32602`, never a silent no-replay resume. A deleted session is `-32002` with `data.sessionId` until it speaks again. |
+| `session/delete` | Tombstone through `SessionMap`. A never-existent `acp:` id succeeds silently (the schema's SHOULD — success confirms nothing); an EXISTING foreign id still gets `-32002` (success there would confirm existence). Re-delete / resume / prompt of a deleted-and-quiet session is `-32002` with `data.sessionId`. |
 | `session/prompt` | INSERTION ONLY (`SessionMap.insert_prompt`, durable idempotency). The response carries the inserted message's `messageId`. **No turn runs.** |
 | `session/cancel` | Accepted notification, no-op: with no turns there is nothing to cancel. Real cancellation is A4-2. Honest, not a fake stop. |
 | anything else | `-32601`, including `session/close` and every permission method (A4-3). |

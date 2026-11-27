@@ -231,15 +231,13 @@ class AcpConnection:
         if req.method == "session/delete":
             if isinstance(params, dict) and isinstance(params.get("sessionId"), str):
                 sid = params["sessionId"]
-                if not is_acp_session(sid):
-                    raise FrameError(-32002, f"session not found: {sid}",
-                                     data={"sessionId": sid})
                 if self._access.owns(self._scope, sid):
                     return self._map.delete_session(params).model_dump(by_alias=True, exclude_none=True)
-                if not self._access.exists(sid):
-                    # Never existed: delete succeeds silently (SHOULD, TCK
-                    # ACP-DELETE-002). An EXISTING foreign session still gets
-                    # -32002 — success there would confirm existence.
+                if not is_acp_session(sid) or not self._access.exists(sid):
+                    # Off-namespace or never-existent: delete succeeds
+                    # silently (the SHOULD, TCK ACP-DELETE-002) — success
+                    # confirms nothing. An EXISTING foreign session still
+                    # gets -32002: success there would confirm existence.
                     from prometheus.acp import types
 
                     return types.DeleteSessionResponse().model_dump(by_alias=True, exclude_none=True)

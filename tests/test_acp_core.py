@@ -711,3 +711,16 @@ def test_params_error_messages_are_single_line(store):
         m.new_session({})  # missing cwd — pydantic's rendering is multi-line
     assert ei.value.code == -32602
     assert "\n" not in ei.value.message
+
+
+def test_never_prompted_session_delete_then_resume_is_not_found(store):
+    """TCK ACP-DELETE-205's exact shape: new -> delete -> resume, no prompt
+    in between. The workspace binding makes the session exist; only the
+    tombstone row marks it deleted."""
+    m = SessionMap(store)
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    m.delete_session({"sessionId": sid})
+    with pytest.raises(FrameError) as ei:
+        m.resume_session({"sessionId": sid, "cwd": "/tmp"})
+    assert ei.value.code == -32002
+    assert ei.value.data == {"sessionId": sid}

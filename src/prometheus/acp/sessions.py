@@ -183,7 +183,7 @@ class SessionMap:
             raise _params_error("session/prompt", exc) from exc
         session_id = req.session_id
         if not is_acp_session(session_id) or self._deleted(session_id) \
-                or not self.store.has_session_rows(session_id):
+                or not self._exists(session_id):
             raise SessionNotFound(session_id)
         key_obj = req.idempotency_key
         # The generated type is a RootModel[str]; the wire value is .root.
@@ -234,7 +234,7 @@ class SessionMap:
             raise _params_error("session/resume", exc) from exc
         session_id = req.session_id
         if not is_acp_session(session_id) or self._deleted(session_id) \
-                or not self.store.has_session_rows(session_id):
+                or not self._exists(session_id):
             raise SessionNotFound(session_id)
         if not os.path.isabs(req.cwd):
             raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
@@ -272,17 +272,23 @@ class SessionMap:
         self._known.pop(session_id, None)
         return types.DeleteSessionResponse()
 
+    def _exists(self, session_id: str) -> bool:
+        """The session exists: message rows, or a workspace binding made
+        before its first message (session/new writes one). Same rule the
+        store's has_session_rows uses."""
+        return bool(self.store.has_session_rows(session_id))
+
     def _deleted(self, session_id: str) -> bool:
-        """True when the session was deleted through this map and has not
-        spoken since. The store's tombstone is a watermark: a session with
-        MESSAGE rows that list_sessions hides is tombstoned-and-quiet (the
-        listing's only suppression rule). A session with no message rows
-        (created, never prompted) is not deleted — its workspace binding is
-        not a tombstone. No second tombstone vocabulary is invented here
-        (TCK ACP-DELETE-205)."""
-        if self.store.max_rowid(session_id) <= 0:
-            return False
-        return not any(r.get("session_id") == session_id for r in self.store.list_sessions())
+        """True when the session was TOMBSTONED and has not spoken since.
+        The store's tombstone is a watermark: a session with MESSAGE rows
+        that list_sessions hides is tombstoned-and-quiet (the listing's only
+        suppression rule); a session that never spoke needs the tombstone
+        row itself (is_session_tombstoned). No second tombstone vocabulary
+        is invented here (TCK ACP-DELETE-205)."""
+        if self.store.max_rowid(session_id) > 0:
+            return not any(r.get("session_id") == session_id for r in self.store.list_sessions())
+        checker = getattr(self.store, "is_session_tombstoned", None)
+        return bool(checker(session_id)) if callable(checker) else False
 
 
 def message_update(part: Any) -> dict[str, Any]:
