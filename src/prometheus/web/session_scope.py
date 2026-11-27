@@ -183,6 +183,12 @@ class SessionAccess:
             return False
         return not self._exists(session_id)
 
+    def exists(self, session_id: str) -> bool:
+        """Does a session with this id exist anywhere (memory or durable rows)? The same
+        existence test :meth:`admit` uses — exposed for callers that must distinguish
+        "never existed" from "exists but not yours" WITHOUT claiming anything."""
+        return bool(self._exists(session_id))
+
     def owned_ids(self, scope: Scope) -> set[str] | None:
         """Every session id *scope* may see, or None for the operator (no restriction)."""
         if scope.unrestricted:
