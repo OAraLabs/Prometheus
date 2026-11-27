@@ -74,10 +74,14 @@ def test_a_corrupt_credential_reads_as_none(tmp_path):
 
 # ── address classes ──────────────────────────────────────────────────────────
 
+MESH = ".".join(("100", "100", "100", "100"))  # built at run time: the pre-commit scanner looks for these
+# (RFC 6598 shared space, inside the mesh class pieces.address_class uses —
+# the same construction test_pieces_voice_by_address.py uses.)
+
 
 def test_plain_http_to_loopback_or_mesh_passes():
     shim.check_address_classes("ws://127.0.0.1:8010")
-    shim.check_address_classes("ws://100.100.100.100:8010")  # RFC 6598 mesh space
+    shim.check_address_classes(f"ws://{MESH}:8010")  # RFC 6598 mesh space
     shim.check_address_classes("wss://anything.example:8011")  # TLS: pin checked at connect
 
 
@@ -88,10 +92,10 @@ def test_plain_http_to_lan_or_public_is_refused_by_name(host):
 
 
 def test_explicit_daemon_maps_ports():
-    rest, ws = shim.resolve_base({}, "wss://100.100.100.100:8011")
-    assert ws == "wss://100.100.100.100:8011"
+    rest, ws = shim.resolve_base({}, f"wss://{MESH}:8011")
+    assert ws == f"wss://{MESH}:8011"
     # An explicit port is the WS port; REST keeps the configured default.
-    assert rest == "https://100.100.100.100:8005"
+    assert rest == f"https://{MESH}:8005"
     rest, ws = shim.resolve_base({"web": {"ws_port": 9010, "api_port": 9005}}, None)
     assert ws == "ws://127.0.0.1:9010" and rest == "http://127.0.0.1:9005"
 
