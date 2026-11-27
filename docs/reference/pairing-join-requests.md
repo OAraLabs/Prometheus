@@ -63,7 +63,7 @@ API is open), pairing is off: create and redeem answer `403 pairing_unavailable`
 |---|---|---|
 | `device_name` | string, required | 1 to 64 characters after trimming. No control, format or line-separator characters: such a name is **refused**, not cleaned, so the owner sees exactly what you sent. |
 | `public_key` | string, required | 43 characters of unpadded base64url: a 32-byte X25519 public key, made for this request only. The token is sealed to it. |
-| `platform` | string, optional | `ios`, `macos`, `windows`, `linux`, `android` or `other` (case-insensitive). Anything else, or nothing, is `other`. |
+| `platform` | string, optional | `ios`, `macos`, `windows`, `linux`, `android`, `acp` or `other` (case-insensitive). Anything else, or nothing, is `other`. |
 | `match_code_version` | integer or null, optional | `1` or `2`. Absent or `null` means `1`. A client that asks for `2` must refuse an answer that says `1`. |
 
 **`201`** (with `Cache-Control: no-store`):
@@ -136,7 +136,7 @@ All three need the operator's bearer token.
 | Field | Meaning |
 |---|---|
 | `request_id` | |
-| `device_name`, `platform` | as sent (`platform` is one of the six names) |
+| `device_name`, `platform` | as sent (`platform` is one of the seven names) |
 | `source_ip` | the TCP peer the request came from |
 | `match_code` | the four digits to compare with the device's screen |
 | `created_at`, `expires_at` | epoch seconds |
@@ -209,8 +209,10 @@ permission, because the request has no field to ask for any. It can be revoked o
 token, it is revoked automatically (section 8). Approving one device does not make it an operator, so a stolen phone that
 was approved cannot approve or enrol another.
 
-The registry records the device's platform as `ios`, `macos` or `other` (a request that said `windows` is listed as
-`other` by `GET /api/devices`), while the request and its frames keep the six names.
+The registry records the device's platform as `ios`, `macos`, `acp` or `other` (a request that said `windows` is listed as
+`other` by `GET /api/devices`), while the request and its frames keep the seven names. `acp` is kept because the daemon's
+ACP gateway accepts only that platform on its `/acp` WebSocket path; every other platform is refused there by name
+(`acp_platform_required`).
 
 ---
 

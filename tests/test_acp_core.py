@@ -213,6 +213,39 @@ def test_malformed_initialize_is_invalid_params():
     assert ei.value.code == -32602
 
 
+def test_an_offer_above_every_version_selects_our_highest():
+    # 65535 is in-range: our highest (2), never an echo, never -32022 (ACP-INIT-003).
+    resp = negotiate(_init_params(65535), agent_name="p", agent_version="0")
+    assert resp.protocol_version == 2
+
+
+def test_a_v1_shaped_request_is_a_version_refusal_not_invalid_params():
+    # protocolVersion 1 is well-formed; the missing v2 `info` must not turn
+    # the answer into -32602 (ACP-INIT-202).
+    with pytest.raises(FrameError) as ei:
+        negotiate({"protocolVersion": 1, "clientCapabilities": {}}, agent_name="p", agent_version="0")
+    assert ei.value.code == UNSUPPORTED_PROTOCOL_VERSION
+
+
+def test_the_32022_error_carries_requested_and_supported():
+    with pytest.raises(FrameError) as ei:
+        negotiate(_init_params(0), agent_name="p", agent_version="0")
+    assert ei.value.data == {"requested": 0, "supported": [2]}
+
+
+@pytest.mark.parametrize("version", [None, "2", True, -1, 65536, 2.5])
+def test_a_malformed_protocol_version_is_32602(version):
+    with pytest.raises(FrameError) as ei:
+        negotiate({**_init_params(2), "protocolVersion": version}, agent_name="p", agent_version="0")
+    assert ei.value.code == -32602
+
+
+def test_a_newer_peer_with_unparseable_capabilities_still_gets_a_result():
+    # What we cannot parse under our own version we ignore (ACP-INIT-214).
+    resp = negotiate({**_init_params(65535), "capabilities": 42}, agent_name="p", agent_version="0")
+    assert resp.protocol_version == 2
+
+
 # ── session map over a real store ────────────────────────────────────────────
 
 
@@ -313,16 +346,25 @@ def test_shipped_template_keeps_acp_off():
 
 def test_no_daemon_module_imports_the_acp_core():
     """With ACP off, nothing on any daemon path imports the core. A wiring
-    point must go through the gate; a top-level import here would put the
-    generated types on every boot's import path (overhead gate)."""
+    point must go through the gate; a TOP-LEVEL import here would put the
+    generated types on every boot's import path (overhead gate). A deferred
+    import inside a function is the sanctioned shape: it runs only when the
+    gate is on (web/ws_server.py's /acp handler) or when the owner explicitly
+    launches the shim (cli/acp.py)."""
+    import ast
+
     src = Path(__file__).parent.parent / "src" / "prometheus"
     offenders = []
     for py in src.rglob("*.py"):
         if "acp" in py.relative_to(src).parts[:1]:
             continue
-        text = py.read_text()
-        if "from prometheus.acp" in text or "import prometheus.acp" in text:
-            offenders.append(str(py.relative_to(src)))
+        tree = ast.parse(py.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                         else [node.module or ""])
+                if any(n.startswith("prometheus.acp") for n in names) and node.col_offset == 0:
+                    offenders.append(f"{py.relative_to(src)}:{node.lineno}")
     assert offenders == [], f"daemon modules import the ACP core unconditionally: {offenders}"
 
 

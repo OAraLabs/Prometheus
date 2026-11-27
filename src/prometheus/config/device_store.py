@@ -30,13 +30,14 @@ LAST_SEEN_THROTTLE_SECONDS = 60.0
 
 
 def registry_platform(value: object) -> str:
-    """The platform the device registry keeps for a device: ``ios``, ``macos`` or ``other``.
+    """The platform the device registry keeps for a device: ``ios``, ``macos``, ``acp`` or ``other``.
 
     One narrowing for every enrolment path (``POST /api/devices`` and a pairing approval), so a device
-    called "windows" is ``other`` in the registry however it arrived.
+    called "windows" is ``other`` in the registry however it arrived. ``acp`` is kept because the ACP
+    gateway's platform gate reads it: an ACP client's credential must be distinguishable from a phone's.
     """
     platform = str(value or "").strip().lower()
-    return platform if platform in ("ios", "macos") else "other"
+    return platform if platform in ("ios", "macos", "acp") else "other"
 
 
 def token_digest(token: str) -> str:

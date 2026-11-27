@@ -136,7 +136,8 @@ def test_the_platform_names_are_the_routes():
         assert f"`{name}`" in text
     # The registry narrows it again, and the doc says so.
     assert registry_platform("windows") == "other" and registry_platform("ios") == "ios"
-    assert "`ios`, `macos` or `other`" in text
+    assert registry_platform("acp") == "acp"  # the ACP gateway's platform gate reads it
+    assert "`ios`, `macos`, `acp` or `other`" in text
 
 
 def test_the_frame_types_are_the_daemons():

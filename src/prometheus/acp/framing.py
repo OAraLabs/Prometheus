@@ -40,11 +40,14 @@ class FrameError(Exception):
     read (None otherwise — the error response then carries ``id: null``, the
     one place v2 allows it)."""
 
-    def __init__(self, code: int, message: str, request_id: RequestId | None = None) -> None:
+    def __init__(self, code: int, message: str, request_id: RequestId | None = None,
+                 data: Any = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.request_id = request_id
+        #: Optional JSON-RPC error ``data`` (e.g. -32022 carries requested/supported).
+        self.data = data
 
 
 def _valid_id(value: Any) -> bool:
