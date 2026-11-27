@@ -252,7 +252,9 @@ def test_token_show_verbose_restores_the_info_stream(token_home):
 
 def test_daemon_subcommand_console_is_unchanged():
     """`daemon` is read by journald and keeps INFO — the quiet set is
-    exactly the machine-readable subcommands, not every subcommand."""
+    exactly the machine-readable subcommands, not every subcommand.
+    `acp` joined the set with the ACP shim: its stdout is an NDJSON frame
+    stream an editor parses, so console logging must never touch it."""
     from prometheus import __main__ as cli
-    assert cli._QUIET_CONSOLE_COMMANDS == frozenset({"token"})
+    assert cli._QUIET_CONSOLE_COMMANDS == frozenset({"token", "acp"})
 
