@@ -1146,6 +1146,15 @@ class LCMConversationStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def is_session_tombstoned(self, session_id: str) -> bool:
+        """True when a tombstone row exists for *session_id*. Presence only — the watermark's
+        "did it speak again?" question is :meth:`list_sessions`' (a tombstoned session with newer
+        activity is listed again); this answers "was it ever forgotten", which ACP's
+        delete-then-resume rule needs even for a session that never spoke."""
+        return self._conn.execute(
+            "SELECT 1 FROM session_tombstones WHERE session_id = ?", (session_id,)
+        ).fetchone() is not None
+
     def store_health(self) -> dict[str, int | float]:
         """How much of the durable store is hidden — the figure nobody could see.
 

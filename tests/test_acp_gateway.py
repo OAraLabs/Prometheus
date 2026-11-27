@@ -296,8 +296,13 @@ async def test_another_devices_session_is_32002(world):
 
 async def test_a_non_acp_session_id_is_32002(world):
     ws = await connect(world, world.client_a["token"])
-    resp = await rpc(ws, 1, "session/delete", {"sessionId": "telegram:123"})
+    resp = await rpc(ws, 1, "session/prompt",
+                     {"sessionId": "telegram:123", "prompt": [{"type": "text", "text": "x"}]})
     assert resp["error"]["code"] == -32002
+    # Delete of an off-namespace, never-existent id succeeds silently (the
+    # SHOULD): success confirms nothing, so there is no oracle either way.
+    resp = await rpc(ws, 2, "session/delete", {"sessionId": "telegram:123"})
+    assert resp["result"] == {}
     await ws.close()
 
 
