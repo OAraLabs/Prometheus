@@ -211,6 +211,9 @@ class AcpConnection:
                 raise _params_error("session/new", exc) from exc
             if not os.path.isabs(new_req.cwd):
                 raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
+            if new_req.mcp_servers:
+                raise FrameError(INVALID_PARAMS,
+                                 "mcpServers: no MCP transport is supported by this agent")
             sid = new_session_id()
             if not self._access.mint(self._scope, sid):
                 raise FrameError(INTERNAL_ERROR, "could not claim the new session")

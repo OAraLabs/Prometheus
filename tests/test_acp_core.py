@@ -724,3 +724,17 @@ def test_never_prompted_session_delete_then_resume_is_not_found(store):
         m.resume_session({"sessionId": sid, "cwd": "/tmp"})
     assert ei.value.code == -32002
     assert ei.value.data == {"sessionId": sid}
+
+
+def test_mcp_servers_are_refused_no_transport_supported(store):
+    """TCK ACP-MCP-203: an unadvertised transport is -32602, never silently
+    accepted. A4-1 supports none, so any non-empty list is refused."""
+    m = SessionMap(store)
+    with pytest.raises(FrameError) as ei:
+        m.new_session({"cwd": "/tmp", "mcpServers": [{"type": "sse", "name": "x", "url": "http://127.0.0.1:1", "headers": []}]})
+    assert ei.value.code == -32602
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    with pytest.raises(FrameError) as ei:
+        m.resume_session({"sessionId": sid, "cwd": "/tmp",
+                          "mcpServers": [{"type": "_x", "name": "y"}]})
+    assert ei.value.code == -32602
