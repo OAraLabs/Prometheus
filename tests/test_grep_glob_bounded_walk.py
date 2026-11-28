@@ -237,7 +237,7 @@ def test_hard_cap_stops_an_unbounded_tree(tmp_path: Path, monkeypatch, no_rg) ->
 #: (sys.addaudithook cannot be removed) records every path opened for the rest
 #: of the session, which grows with the tree and is not this code's memory.
 _MEASURE = r"""
-import asyncio, json, sys, tracemalloc
+import asyncio, json, os, sys, tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
 from prometheus.tools import tree_walk
@@ -246,6 +246,14 @@ from prometheus.tools.builtin.grep import GrepTool, GrepToolInput
 
 tree_walk.ripgrep = lambda: None
 small, big = Path(sys.argv[1]), Path(sys.argv[2])
+# Python 3.11 and 3.12 pathlib interns every path component, and an interned
+# string is dropped from the table once nothing holds it. Visiting a file adds
+# its name and dropping the Path removes it again; that churn eventually makes
+# the interpreter rebuild its WHOLE intern table (~1.9 MB here, sized by
+# everything the process has interned, not by this tree). Holding each name
+# keeps pathlib reusing it. Paths are not held, so a list of every path, or a
+# cache keyed by path, still counts.
+names = {sys.intern(n) for t in (small, big) for _, ds, fs in os.walk(t) for n in ds + fs}
 calls = {
     "grep": lambda r: GrepTool().execute(GrepToolInput(pattern="needle", limit=20), SimpleNamespace(cwd=r)),
     "glob": lambda r: GlobTool().execute(GlobToolInput(pattern="**/*.txt", limit=20), SimpleNamespace(cwd=r)),
