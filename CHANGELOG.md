@@ -5,6 +5,7 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 ## Unreleased
 
 - Docs: the in-repo gym is called the Tool-Calling Bench in the README and docs (it measures and collects), so it is not confused with the separate OAra Gym extension, where the training step lives (early). Code paths, `gym/`, `prometheus.gym` and `/pairs` are unchanged.
+- Approvals: the desktop and hold-lift channels skip their person check only for requests POSITIVELY marked as a spawned worker's (`worker_task_id`, set only by `/api/workers/approvals`). The previous rule (0.9.25) skipped the check for anything that was not positively a desktop or hold request, so it would have failed open on a missing marker: a desktop prompt filed without its `task_id` would have been approved with no computer-use mark. No current code path files such a request (the desktop and hold-lift channels always set their markers), so this is hardening against a future one. A missing marker now fails closed — the person check runs — and so does a request that carries the worker marker together with a desktop or hold marker. A worker's request is still answered by a device token (never the API token), and a hold lift or a desktop prompt still needs a person marked for it.
 
 ## 0.9.25 (2026-11-28)
 
