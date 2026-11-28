@@ -1,6 +1,6 @@
-"""``scripts/check_tracked_files.py``: no tracked file under ``.claude/``, and no private machine name in any tracked file.
+"""``scripts/check_tracked_files.py``: no tracked file under ``.claude/``, and no private name in any tracked file.
 
-The real names are known to the checker only by digest, so these tests drive it with a stand-in name of the same kind.
+The real names are known to the checker only by digest, so these tests drive it with stand-in names of each kind.
 """
 
 from __future__ import annotations
@@ -14,26 +14,41 @@ _spec = importlib.util.spec_from_file_location("check_tracked_files", ROOT / "sc
 ctf = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ctf)  # type: ignore[union-attr]
 
-STAND_IN = (
-    (r"(?=(/home/[a-z0-9._-]{7}))", hashlib.sha256(b"/home/example").hexdigest()),
-    (r"(?=([a-z0-9]{3}-[0-9]{4}))", hashlib.sha256(b"box-1234").hexdigest()),
-)
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
-def test_a_name_is_found_in_any_case_inside_a_longer_word_and_on_its_line():
+def checker() -> object:
+    return ctf.Checker(
+        shapes=((r"(?=(/home/[a-z0-9._-]{7}))", _sha("/home/example")), (r"(?=([a-z0-9]{3}-[0-9]{4}))", _sha("box-1234"))),
+        words=((6, _sha("zorbex")), (9, _sha("quillwork"))),
+        phrases=(_sha("ember forge"),),
+    )
+
+
+def test_a_shape_is_found_in_any_case_inside_a_longer_word_and_on_its_line():
     text = "first line\nconfig at /HOME/Example/workspace\nthe BOX-1234ti host\nnothing here\n"
-    assert ctf.text_findings(text, STAND_IN) == [2, 3]
+    assert ctf.text_findings(text, checker()) == [2, 3]
 
 
-def test_clean_text_and_near_misses_are_not_findings():
-    text = "/home/exampl/x\n/home/examples is fine? no: it holds /home/example\nbox-12345 holds box-1234\nbo-1234\n"
-    # /home/examples contains /home/example, and box-12345 contains box-1234: both ARE findings (a substring check).
-    assert ctf.text_findings(text, STAND_IN) == [2, 3]
-    assert ctf.text_findings("/home/demo/workspace\nhost-9999\n", STAND_IN) == []
+def test_shape_near_misses_and_overlapping_windows():
+    c = checker()
+    assert ctf.text_findings("/home/examples holds /home/example\nbox-12345\nbo-1234\n", c) == [1, 2]
+    assert ctf.text_findings("xbox-1234", c) == [1]
+    assert ctf.text_findings("/home/demo/workspace\nhost-9999\n", c) == []
 
 
-def test_overlapping_windows_are_all_seen():
-    assert ctf.text_findings("xbox-1234", STAND_IN) == [1]          # the window starts one character in
+def test_a_word_is_found_in_any_case_inside_a_path_an_identifier_a_domain_or_a_longer_word():
+    lines = ["mcp__zorbex__search", "/srv/ZorBex/app.ts", "user@quillworkstaffing.example", "theZORBEXes",
+             "zorbe x", "quill work", "plain words only"]
+    assert ctf.text_findings("\n".join(lines), checker()) == [1, 2, 3, 4]
+
+
+def test_a_phrase_is_two_whole_words_with_only_whitespace_between():
+    c = checker()
+    assert ctf.text_findings("works at Ember  Forge\nEMBER\nFORGE here\n", c) == [1, 2]
+    assert ctf.text_findings("ember-forge\nembers forge\nember forged\n", c) == []
 
 
 def test_a_tracked_file_under_a_private_folder_at_any_depth_is_a_finding():
@@ -41,9 +56,12 @@ def test_a_tracked_file_under_a_private_folder_at_any_depth_is_a_finding():
     assert ctf.private_folder_findings(paths) == [".claude/settings.json", "docs/.claude/notes.md"]
 
 
-def test_the_real_digests_are_of_the_shapes_they_are_looked_for_in():
-    for shape, digest in ctf.FORBIDDEN:
+def test_the_shipped_lists_are_digests_only():
+    for shape, digest in ctf.FORBIDDEN_SHAPES:
         assert shape.startswith("(?=(") and len(digest) == 64
+    for length, digest in ctf.FORBIDDEN_WORDS:
+        assert length >= 5 and len(digest) == 64
+    assert all(len(d) == 64 for d in ctf.FORBIDDEN_PHRASES)
 
 
 def test_this_repository_is_clean():
