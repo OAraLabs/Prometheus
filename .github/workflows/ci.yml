@@ -188,6 +188,11 @@ jobs:
         # different import graph than the one that ships.
         run: uv sync --extra web --extra mcp --group dev --group lint
 
+      - name: Tracked files (nothing under .claude/, no private machine name)
+        # Fails when a tracked file is under a .claude/ folder (an agent's private notes and settings) or holds a private
+        # machine name or home path. The names are known to the script only by digest (scripts/check_tracked_files.py).
+        run: python3 scripts/check_tracked_files.py
+
       - name: Lint (ruff, src/)
         # Config lives in pyproject [tool.ruff]; scope and next-widening plan
         # are documented there rather than duplicated here.

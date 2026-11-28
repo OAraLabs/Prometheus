@@ -33,7 +33,7 @@ NAMES = ["ask-test.txt", "task-list.md", "disk-usage.log", "risk-notes.txt", "de
 
 @pytest.mark.parametrize("name", NAMES)
 def test_a_name_that_merely_contains_a_key_prefix_is_not_masked(name):
-    path = f"/home/capstone/workspace/{name}"
+    path = f"/home/demo/workspace/{name}"
     assert AuditLogger.redact(path) == path
     assert AuditLogger.redact(f"write {name} now") == f"write {name} now"
 
@@ -51,13 +51,13 @@ def test_a_real_key_is_still_masked_wherever_a_boundary_precedes_it(secret):
 
 @pytest.mark.parametrize("name", NAMES)
 def test_a_path_argument_is_shown_exactly(name):
-    path = f"/home/capstone/workspace/{name}"
+    path = f"/home/demo/workspace/{name}"
     assert redact_arguments({"path": path}) == {"path": path}
 
 
 @pytest.mark.parametrize("key", ["path", "file_path", "cwd", "directory", "dest", "destination", "output_path"])
 def test_every_path_valued_argument_is_shown_exactly(key):
-    path = "/home/capstone/workspace/ask-test.txt"
+    path = "/home/demo/workspace/ask-test.txt"
     assert redact_arguments({key: path}) == {key: path}
 
 
@@ -164,7 +164,7 @@ def test_a_long_value_that_is_a_labelled_secret_is_masked_before_the_cut():
 
 
 def test_a_plain_long_path_is_still_cut_in_the_middle_and_keeps_its_filename():
-    shown = redact_arguments({"path": "/home/capstone/workspace/" + "d" * 300 + "/final/report-2026.txt"})["path"]
+    shown = redact_arguments({"path": "/home/demo/workspace/" + "d" * 300 + "/final/report-2026.txt"})["path"]
     assert shown.endswith("/final/report-2026.txt") and "more chars" in shown
 
 
@@ -188,7 +188,7 @@ def test_a_key_after_a_longer_ansi_code_or_a_wide_escape_is_still_masked(before)
 
 @pytest.mark.parametrize("path", [
     "/data/year=2024/month=11/day=07/file.csv",
-    "/home/capstone/workspace/ask-test.txt",
+    "/home/demo/workspace/ask-test.txt",
     "relative/dir/task-list.md",
     "[ask-test.txt]",
     "/tmp/a b/c d.txt",
@@ -282,12 +282,12 @@ def test_a_tiny_limit_never_repeats_the_whole_path(limit):
 # ── a long path ──────────────────────────────────────────────────────────────
 
 def _long_path():
-    return "/home/capstone/workspace/" + "d" * 300 + "/final/dir/report-2026.txt"
+    return "/home/demo/workspace/" + "d" * 300 + "/final/dir/report-2026.txt"
 
 
 def test_a_long_path_keeps_its_filename_and_its_start():
     shown = redact_arguments({"path": _long_path()})["path"]
-    assert shown.startswith("/home/capstone/workspace/")
+    assert shown.startswith("/home/demo/workspace/")
     assert shown.endswith("/final/dir/report-2026.txt"), shown
     assert "more chars" in shown, "the cut must still be announced"
     assert len(shown) <= MAX_VALUE_CHARS + 60
@@ -307,7 +307,7 @@ def test_a_long_value_that_is_not_a_path_is_still_cut_from_the_end():
 
 @pytest.mark.asyncio
 async def test_the_pending_approval_carries_the_exact_path():
-    path = "/home/capstone/workspace/ask-test.txt"
+    path = "/home/demo/workspace/ask-test.txt"
     queue = ApprovalQueue(security_gate=SecurityGate(), timeout_seconds=5)
     task = asyncio.create_task(queue.request_approval("write_file", "writes outside the workspace",
                                                       arguments={"path": path, "content": "hello"}))
@@ -329,7 +329,7 @@ def test_the_audit_log_stores_the_real_name(tmp_path):
     from prometheus.permissions.audit import AuditLogger as Logger
 
     log = Logger(tmp_path)
-    path = "/home/capstone/workspace/ask-test.txt"
+    path = "/home/demo/workspace/ask-test.txt"
     log.log("write_file", AuditDecision.CONFIRM_PENDING, 1, f"write_file targets path outside workspace: {path}",
             tool_input={"path": path})
     row = log.query_recent(limit=1)[0]
