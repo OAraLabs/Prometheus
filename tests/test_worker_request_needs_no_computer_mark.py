@@ -237,6 +237,22 @@ async def test_an_unmarked_ordinary_request_in_a_channel_still_needs_a_person(tm
     by = approver.Approver(kind=approver.DEVICE, id=w.owner["id"])
     with pytest.raises(NotAPerson):
         await w.channel.approve("0rd1nary", by=by)
+    assert "0rd1nary" in w.channel.pending
+
+
+@pytest.mark.asyncio
+async def test_an_unmarked_ordinary_request_in_the_hold_channel_still_needs_a_person(tmp_path):
+    from prometheus.computer.door import NotAPerson
+    from prometheus.permissions import approver
+
+    w = World(tmp_path, "default")
+    action = PendingAction(request_id="0rd1nary", tool_name="write_file",
+                           description="write", once_only=True, session_id="beacon:abc")
+    w.hold._register(action)
+    by = approver.Approver(kind=approver.DEVICE, id=w.owner["id"])
+    with pytest.raises(NotAPerson):
+        await w.hold.approve("0rd1nary", by=by)
+    assert "0rd1nary" in w.hold.pending
 
 
 @pytest.mark.asyncio
