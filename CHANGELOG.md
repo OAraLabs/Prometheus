@@ -4,6 +4,8 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+- Docs: the in-repo gym is called the Tool-Calling Bench in the README and docs (it measures and collects), so it is not confused with the separate OAra Gym extension, where the training step lives (early). Code paths, `gym/`, `prometheus.gym` and `/pairs` are unchanged.
+
 ## 0.9.25 (2026-11-28)
 
 - CI: the quality job fails when a tracked file is under a `.claude/` folder or holds a private name, machine name or home path (`scripts/check_tracked_files.py`; it knows the names only by digest, so the repository does not name them; words are found inside longer words, paths and domains, in any case). Sample names and paths in five tests are now neutral examples.

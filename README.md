@@ -82,7 +82,7 @@ The interesting work is original:
 - **SENTINEL** — a proactive layer that watches for idle time and acts, instead of only reacting to prompts. Nudges, dreams, synthesizes. Opt-in: it ships off.
 - **Wiki Knowledge System** — turns every conversation into a compounding knowledge base that cross-references itself over time.
 - **The coding engine's iterate-to-green policy** — "done" is a verdict, not a claim: sandboxed rounds until the acceptance command exits 0, with failure-fingerprint step-back and zero-progress aborts.
-- **The fine-tuning gym** — frozen task-sets, dual scoring (raw emission vs post-repair execution), and a refusal to declare winners it can't statistically back.
+- **The Tool-Calling Bench** — it measures and collects: frozen task-sets, dual scoring (raw emission vs post-repair execution), and a refusal to declare winners it can't statistically back.
 - **SYMBIOTE** — code assimilation *and* self-modification. Scout researches GitHub, Harvest clones and vets (license gate, AST-level security scan), Graft adapts and integrates with provenance headers and a full test run, and MorphEngine hot-swaps the result via blue-green deploy with automatic rollback, backed by a backup vault. **Experimental, off by default** — powerful and unstable; treat it as a research feature.
 
 ### The guards
@@ -228,7 +228,7 @@ Why this only works here: a screen recording of you doing your job is among the 
 
 ### Security
 
-- 4-level trust model (BLOCKED → APPROVE → AUTO → AUTONOMOUS), origin-aware: background work (SENTINEL, cron, gym) faces stricter gates than what you ask for directly
+- 4-level trust model (BLOCKED → APPROVE → AUTO → AUTONOMOUS), origin-aware: background work (SENTINEL, cron, the Tool-Calling Bench) faces stricter gates than what you ask for directly
 - A small hardcoded floor no mode can waive — a recursive `rm` aimed at `/`, `~`, `~/.prometheus` or a workspace root is refused, and file tools can never touch `~/.ssh`, `~/.gnupg` or a `~/.config/*/…env` file — plus configurable deny lists (`security.denied_commands`, `security.denied_paths`), bash intent analysis, and a workspace boundary on `write_file` / `edit_file` — **a speed bump, not confinement**: `bash` is gated on the command string, not on the paths a command writes to, so a shell redirect goes anywhere. `denied_paths` is the hard stop, a turn-end check detects writes that landed outside the permitted area — after the fact — and for a conversation with a workspace every turn takes a file checkpoint first, so its writes can be undone over REST or from Beacon. With bubblewrap available, the **bash write floor** makes the boundary real in the kernel: the filesystem is mounted read-only except the workspace, and the gate follows the conversation's `/workspace`. [What each one actually catches](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/features.md#security--permissions)
 - Provenance and fencing: every message carries a provenance tag, and a background task's result returning to a conversation is wrapped as data — not instructions — before it reaches the model. Cron output and file contents are not fenced
 - Secret-named variables stripped: the agent's shell, and cron jobs the agent creates, drop variables whose names look like keys, tokens or secrets. The match is by name (`security/env_scrub.py`), so a secret under an ordinary name is not caught, and a cron job you write yourself keeps the daemon's environment. Key updates reject control characters, and key reads return booleans — never values
@@ -281,10 +281,10 @@ Why this only works here: a screen recording of you doing your job is among the 
 
 - Successful tool-call traces and adapter repair-pairs are captured, stored, and mined into an exportable dataset (capture → store → miner → export); browse with `/pairs`
 - Using the big model *is* collecting the corpus: first-try cloud successes are flagged golden at write time and banked as training examples for the local model
-- A gym runs frozen task-sets against live models with deterministic **dual scoring** (raw emission vs post-repair execution) and refuses to declare winners below sample-size thresholds
-- The gym also refuses untrustable results by construction: it probes the backend before starting, rejects two-variable experiments outright, and pins task-set and manifest hashes into every run
+- The Tool-Calling Bench runs frozen task-sets against live models with deterministic **dual scoring** (raw emission vs post-repair execution) and refuses to declare winners below sample-size thresholds
+- The bench also refuses untrustable results by construction: it probes the backend before starting, rejects two-variable experiments outright, and pins task-set and manifest hashes into every run
 - Corpus harvesting is Goodhart-proofed: pairs are classified by transition type with per-type caps, after one harvest came back 97% a single pattern
-- This is the data-collection half of a LoRA loop for the local model; the training step itself is still on the roadmap
+- This is the data-collection half of a LoRA loop for the local model; the training step lives in the separate [OAra Gym](https://github.com/OAraLabs/oara-gym) extension (early)
 
 ### Observability
 
@@ -629,7 +629,7 @@ prometheus/
 │   ├── kanban/          # Projects + stories store
 │   ├── sentinel/        # Observer, AutoDream, wiki lint, consolidation, digest
 │   ├── mcp/  lsp/       # MCP runtime · language-server client
-│   ├── evals/  gym/     # Local-judge evals · fine-tuning gym (dual scoring)
+│   ├── evals/  gym/     # Local-judge evals · Tool-Calling Bench (dual scoring)
 │   ├── coordinator/     # Subagent spawning, divergence detection
 │   ├── learning/        # Skill creator/refiner, curator, GEPA, pair capture,
 │   │                    #   live recorder + video ingest (Record a Skill)
@@ -642,7 +642,7 @@ prometheus/
 ├── tests/               # pytest suite (see Tests below)
 ├── docs/                # Guides, architecture, sprint reports
 │   └── guide/           # Install · features · Beacon · coding · skills · memory · providers · API
-├── gym/                 # Frozen task-sets, harvest corpus
+├── gym/                 # Tool-Calling Bench task-sets, harvest corpus
 ├── packaging/           # systemd unit
 └── PROMETHEUS.md        # Agent instructions (CLAUDE.md, AGENTS.md, GEMINI.md… also read)
 ```
