@@ -127,6 +127,12 @@ class RemoteVoice:
     model: str
     voice: str
     timeout_seconds: float
+    #: Set for a backend the owner saved from an app (speech/backends.py): its id, preset and wire. A log line names
+    #: the id, never the variable. Empty for prometheus.yaml's own url and for an approved piece.
+    backend_id: str = ""
+    preset: str = ""
+    #: ``openai`` (the OpenAI audio API) or ``elevenlabs``. Only ``openai`` settings ever reach this module's calls.
+    wire: str = "openai"
 
     @property
     def label(self) -> str:
@@ -143,13 +149,20 @@ class RemoteVoice:
             from prometheus.config.env_file import parse_env_file
             return parse_env_file().get(self.api_key_env, "")
         except OSError as exc:
-            logger.warning("%s: cannot read the env file for $%s (%s)",
-                           self.label, self.api_key_env, exc)
+            logger.warning("%s: cannot read the env file for %s (%s)",
+                           self.label, self.key_hint(), type(exc).__name__)
             return ""
 
     def headers(self) -> dict[str, str]:
         key = self.api_key()
-        return {"Authorization": f"Bearer {key}"} if key else {}
+        if not key:
+            return {}
+        return {"xi-api-key": key} if self.wire == "elevenlabs" else {"Authorization": f"Bearer {key}"}
+
+    def key_hint(self) -> str:
+        """Where a log line points the owner for this key: the saved backend's id, else ``$VARIABLE``."""
+        return f"the key saved for speech backend {self.backend_id}" if self.backend_id and self.backend_id not in (
+            "config", "piece") else f"${self.api_key_env}"
 
     def timeout(self, total: float | None = None) -> httpx.Timeout:
         return httpx.Timeout(total or self.timeout_seconds, connect=_CONNECT_TIMEOUT)
@@ -194,6 +207,13 @@ def remote_settings(
     if _yaml_url(kind, config):
         # Set in the file: it decides, even when it is refused (a bad api_key_env means the local engine).
         return configured_remote(kind, config)
+    # No url in prometheus.yaml: a backend the owner saved from an app (speech/backends.py), the first one that
+    # speaks the OpenAI audio API. A saved list, even one whose every entry is refused, is the owner's choice for the
+    # half: an approved piece is not quietly used instead.
+    from prometheus.speech import backends as _backends
+
+    if _backends.saved_any(config, kind):
+        return _backends.first_openai(kind, config)
     # No url in prometheus.yaml: a piece the owner approved for this use (docs/contracts/pieces.md). The yaml
     # entry, when there is one, wins (section 10). Its key, if the owner gave one, comes with it only on loopback or
     # a mesh VPN address; otherwise none is sent.
@@ -270,9 +290,9 @@ def _log_failure(settings: RemoteVoice, detail: str, status: int | None = None) 
     """The one line a failed remote call leaves behind."""
     if status in (401, 403):
         logger.error(
-            "%s at %s refused the request (HTTP %s) — check $%s; falling back "
+            "%s at %s refused the request (HTTP %s) — check %s; falling back "
             "to the local engine", settings.label, settings.shown_url(), status,
-            settings.api_key_env,
+            settings.key_hint(),
         )
         return
     if status == 400:

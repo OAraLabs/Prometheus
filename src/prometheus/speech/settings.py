@@ -168,6 +168,9 @@ class VoiceSettings:
         settings = self._voice.settings("tts") or self._voice.settings("stt")
         if settings is None:
             raise VoiceUnavailable("not_configured")
+        if settings.preset and settings.preset != "oara_voice":
+            # A backend saved from an app that is not the OAra voice box (speech/backends.py) has no settings API.
+            raise SettingsRefused(501, "settings_not_supported", "the voice backend in use has no settings API")
         if not self._allow_remote():
             host = urlsplit(settings.url).hostname or ""
             from prometheus.web.loopback import is_loopback_address
@@ -225,8 +228,8 @@ class VoiceSettings:
         except (ValueError, RecursionError):
             parsed = None
         if status in (401, 403):
-            logger.error("%s refused the settings %s (HTTP %d); check $%s", where, method, status,
-                         settings.api_key_env)
+            logger.error("%s refused the settings %s (HTTP %d); check %s", where, method, status,
+                         settings.key_hint())
             raise VoiceUnavailable("refused")
         if status == 404 or status == 405:
             raise SettingsRefused(501, "settings_not_supported", "this voice box has no settings API")
