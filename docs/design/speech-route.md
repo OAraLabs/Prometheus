@@ -434,8 +434,10 @@ used and the rest the fallback order. No YAML editing (`speech/backends.py`, `sp
   every entry the address rules refuse, is the owner's choice: a piece is not quietly used instead.
 - **Stored.** Definitions in prometheus.yaml as one key, `speech.backends` (a JSON flow value), written with the
   verified text edit of `PUT /api/model`. Keys in the env file through `set_env_values` (the path subscription plans
-  save their keys by), under a variable named from the daemon-minted id (`stt1`...`stt9`, `tts1`...`tts9`). A
-  request never names a variable. The env file is written first; a failed config edit puts it back. A backend left
+  save their keys by), under a variable named from the daemon-minted id (`stt1`, `tts2`, ...). A
+  request never names a variable. An id is never used twice (`speech.backends.minted` keeps the last number per
+  half), and a backend whose `url` changes gets a new id: a variable is only ever paired with one backend at one
+  address, so a stream or test still bound to the old one never carries the key meant for the new address. The env file is written first; a failed config edit puts it back. A backend left
   out of a `PUT` is removed with its key; a new id never inherits a key left under its variable.
 - **Write-only keys.** `api_key` sets, `clear_key: true` removes, neither keeps. Answers carry `key_set` only, never
   the key or its variable. A changed `url` without a new key or `clear_key` is `409 key_for_other_host`: an old key
@@ -454,8 +456,11 @@ used and the rest the fallback order. No YAML editing (`speech/backends.py`, `sp
 - **Checks.** `GET /api/speech` checks down the list only as far as the first backend that is up. ElevenLabs is
   checked for reachability only, without its key (every keyed route costs credits); a refused key is learnt from a
   call or a test. `GET /api/speech/backends` checks nothing.
+- **No proxy.** A saved backend's key never goes through a proxy variable, the system proxy or `~/.netrc`, on the
+  speech route or on Telegram's and the tools' calls (`trust_env=False`).
 - **The test route** makes one real request with the saved key (half a second of silence, or "Testing.") within
   15 s, and answers `{id, ok, state, message?, ms}` in this route's words; the server's own text is never passed on.
+  The read-only `config` and `piece` rows are in both halves, so their test takes `?half=stt|tts`.
 - **Elsewhere.** Telegram voice notes and the `tts` / speech-to-text tools (`voice_remote.remote_settings`) use the
   first saved `oara_voice` / `openai_compatible` backend of a half, between prometheus.yaml's url and a piece, with
   their own local fallback as before. ElevenLabs is the speech route's only.
