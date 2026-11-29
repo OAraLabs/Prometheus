@@ -281,3 +281,106 @@ class TestRehydrateIfCold:
 
         assert mgr.rehydrate_if_cold(SID) == 0
         assert session.get_messages() == []
+
+
+def _rows(tmp_path: Path) -> list[tuple[str, int]]:
+    con = sqlite3.connect(str(tmp_path / "lcm.db"))
+    rows = con.execute(
+        "SELECT content, turn_index FROM lcm_messages WHERE session_id=? ORDER BY rowid",
+        (SID,),
+    ).fetchall()
+    con.close()
+    return rows
+
+
+class TestResetSurvivesRestart:
+    """The /reset boundary is durable: a daemon restart must not undo a /reset."""
+
+    def test_restart_after_reset_restores_only_what_came_after_it(self, tmp_path: Path) -> None:
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("stale question"), _asst("stale answer")])
+
+        mgr = _manager(engine)
+        assert mgr.rehydrate_if_cold(SID) == 2
+        mgr.clear(SID)
+        session = mgr.get_or_create(SID)
+        session.messages = [_user("fresh question"), _asst("fresh answer")]
+        session.persist_loop_result(0)
+
+        restarted = _manager(engine)                    # the restart: a new manager, same lcm.db
+        assert restarted.rehydrate_if_cold(SID) == 2
+        texts = [m.text for m in restarted.get_or_create(SID).get_messages()]
+        assert texts == ["fresh question", "fresh answer"]
+
+    def test_restart_right_after_reset_restores_nothing(self, tmp_path: Path) -> None:
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("old"), _asst("old reply")])
+        _manager(engine).clear(SID)
+
+        restarted = _manager(engine)
+        assert restarted.rehydrate_if_cold(SID) == 0
+        assert restarted.get_or_create(SID).get_messages() == []
+
+    def test_deeper_read_never_crosses_the_reset(self, tmp_path: Path) -> None:
+        # After the reset the only rows are a tool round with no clean human turn,
+        # so the restore reads further back; it must stop at the reset.
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("stale question"), _asst("stale answer")])
+        mgr = _manager(engine)
+        mgr.clear(SID)
+        session = mgr.get_or_create(SID)
+        session.messages = _tool_pair()
+        session.persist_loop_result(0)
+
+        restarted = _manager(engine)
+        restarted.rehydrate_if_cold(SID)
+        texts = [m.text for m in restarted.get_or_create(SID).get_messages()]
+        assert "stale question" not in texts and "stale answer" not in texts
+
+    def test_numbering_continues_after_a_cold_reset(self, tmp_path: Path) -> None:
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("old"), _asst("old reply")])
+        mgr = _manager(engine)
+        mgr.clear(SID)
+        assert mgr.rehydrate_if_cold(SID) == 0
+        mgr.get_or_create(SID).add_user_message("fresh turn after reset")
+        rows = _rows(tmp_path)
+        assert rows[-1][0] == "fresh turn after reset"
+        assert rows[-1][1] > max(r[1] for r in rows[:-1])
+
+    def test_remove_drops_the_in_memory_marker(self, tmp_path: Path) -> None:
+        engine = _engine(tmp_path)
+        mgr = _manager(engine)
+        mgr.clear(SID)
+        assert SID in mgr._cleared_sessions
+        mgr.remove(SID)
+        assert SID not in mgr._cleared_sessions
+
+    def test_purge_removes_the_reset_boundary(self, tmp_path: Path) -> None:
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("old"), _asst("old reply")])
+        _manager(engine).clear(SID)
+        store = engine.conversation_store
+        assert store.session_reset_floor(SID) > 0
+        store.purge_session(SID)
+        assert store.session_reset_floor(SID) == 0
+
+
+class TestSlashResetOnAColdSession:
+    """/reset from the web or Beacon (the shared slash router) before the session has been
+    loaded since a restart: ctx.session is None, and the reset must still hold."""
+
+    @pytest.mark.asyncio
+    async def test_slash_reset_with_no_loaded_session_blocks_the_restore(self, tmp_path: Path) -> None:
+        from prometheus.gateway.commands import CommandContext, _sc_reset
+
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("stale q"), _asst("stale a")])
+        mgr = _manager(engine)
+        ctx = CommandContext(session=mgr.get(SID), session_id=SID, session_manager=mgr)
+        assert ctx.session is None
+        reply = await _sc_reset(ctx, "")
+        assert "cleared" in reply
+
+        assert mgr.rehydrate_if_cold(SID) == 0
+        assert _manager(engine).rehydrate_if_cold(SID) == 0   # and after a restart

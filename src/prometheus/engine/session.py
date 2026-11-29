@@ -1062,13 +1062,10 @@ class SessionManager:
         """
         if not self.rehydrate_enabled:
             return 0
-        cleared = getattr(self, "_cleared_sessions", None)
-        if cleared and session_id in cleared:
-            return 0  # explicitly /reset — do not resurrect durable history
+        if session_id in self._cleared_sessions:
+            return 0  # /reset in this daemon lifetime — the live set is authoritative
         existing = self._sessions.get(session_id)
-        if existing is not None and (
-            existing.messages or getattr(existing, "_cleared", False)
-        ):
+        if existing is not None and (existing.messages or existing._cleared):
             return 0  # warm or explicitly cleared — the live set is authoritative
         engine = self._effective_lcm_engine(session_id)
         store = getattr(engine, "conversation_store", None)
@@ -1080,8 +1077,13 @@ class SessionManager:
                 for row in store.list_sessions()
             ):
                 return 0  # no durable history, or tombstoned
+            # A /reset before a restart: restore only what came after it. The
+            # boundary is durable (session_resets), so a restart cannot undo it.
+            floor_of = getattr(store, "session_reset_floor", None)
+            floor = int(floor_of(session_id)) if floor_of is not None else 0
             parts, _more = store.messages_page(
-                limit=_REHYDRATE_WINDOW, session_id=session_id
+                limit=_REHYDRATE_WINDOW, session_id=session_id,
+                **({"after": floor} if floor else {}),
             )
         except Exception:
             log.warning(
@@ -1120,7 +1122,7 @@ class SessionManager:
             # used to restore NOTHING and the model started blind. Restore the
             # newest turn instead, made to fit (see _restore_newest_turn).
             try:
-                deeper = self._rows_back_to_a_human_turn(store, session_id, parts)
+                deeper = self._rows_back_to_a_human_turn(store, session_id, parts, floor)
             except Exception:
                 log.warning(
                     "rehydrate_if_cold: reading further back failed for %s — "
@@ -1165,10 +1167,11 @@ class SessionManager:
         return len(converted)
 
     def _rows_back_to_a_human_turn(
-        self, store: object, session_id: str, parts: list
+        self, store: object, session_id: str, parts: list, floor: int = 0
     ) -> list[ConversationMessage]:
         """The session's newest rows (storage order), read back page by page
-        until they include a clean human turn or reach _REHYDRATE_MAX_DEPTH."""
+        until they include a clean human turn, reach _REHYDRATE_MAX_DEPTH, or
+        reach *floor* (the last /reset: nothing at or before it is read)."""
         messages = [_message_from_part(p) for p in parts]
         oldest = getattr(parts[0], "row_id", 0) if parts else 0
         depth = len(parts)
@@ -1176,7 +1179,8 @@ class SessionManager:
             _is_clean_human_turn(m) for m in messages
         ):
             page, _more = store.messages_page(  # type: ignore[attr-defined]
-                limit=_REHYDRATE_PAGE, before=oldest, session_id=session_id
+                limit=_REHYDRATE_PAGE, before=oldest, session_id=session_id,
+                **({"after": floor} if floor else {}),
             )
             if not page:
                 break
@@ -1228,17 +1232,30 @@ class SessionManager:
     def clear(self, session_id: str) -> None:
         """Clear conversation history for a session (keeps the object).
 
-        Also records the reset so ``rehydrate_if_cold()`` does not immediately
-        resurrect durable LCM rows on the next message — including when
-        ``/reset`` arrives for a still-cold session after a daemon restart.
+        Also records the reset so ``rehydrate_if_cold()`` never brings the
+        cleared history back: durably in the session's store (the rows stay,
+        append-only; a restore after a daemon restart starts after the newest
+        one), and in memory for this daemon's lifetime, which also covers a
+        session with no store or a store write that failed. Every /reset, on
+        every surface, must come through here: ``ChatSession.clear()`` alone
+        records nothing durable.
         """
-        cleared = getattr(self, "_cleared_sessions", None)
-        if cleared is None:
-            cleared = set()
-            self._cleared_sessions = cleared
-        cleared.add(session_id)
+        self._cleared_sessions.add(session_id)
         if session_id in self._sessions:
             self._sessions[session_id].clear()
+        # self.lcm_engine, not the ephemeral-aware one: an ephemeral session may
+        # still have rows from before it went ephemeral, and the boundary is
+        # metadata about them, not new content.
+        store = getattr(self.lcm_engine, "conversation_store", None)
+        record = getattr(store, "record_session_reset", None)
+        if record is not None:
+            try:
+                record(session_id)
+            except Exception:
+                log.warning(
+                    "clear: could not record the /reset of %s durably — it holds "
+                    "until the daemon restarts", session_id, exc_info=True,
+                )
 
     def remove(self, session_id: str) -> None:
         """Forget a session: drop its in-memory entry from ``self._sessions``.
@@ -1255,6 +1272,4 @@ class SessionManager:
         No-op (safe) when the id is unknown.
         """
         self._sessions.pop(session_id, None)
-        cleared = getattr(self, "_cleared_sessions", None)
-        if cleared is not None:
-            cleared.discard(session_id)
+        self._cleared_sessions.discard(session_id)
