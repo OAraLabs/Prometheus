@@ -190,9 +190,19 @@ class Voice:
         """The backend the next *kind* request would use, without checking: the first not known to be down."""
         found = self.candidates(kind)
         for settings in found:
-            if self._health(settings).state != "down":
+            if self._may_start(self._health(settings)):
                 return settings
         return found[0] if found else None
+
+    def _may_start(self, h: _Health) -> bool:
+        """What :meth:`_ready_one` would decide, without checking: so ``active`` and ``backend`` name the backend the
+        next request really starts on."""
+        if h.state != "down":
+            return True
+        now = self._clock()
+        if h.by_call and h.reason == "refused":
+            return h.failed_at is None or now - h.failed_at >= CHECK_TTL
+        return not (h.check_ok is False and h.checked_at is not None and now - h.checked_at < CHECK_TTL)
 
     def position(self, kind: str, settings: RemoteVoice) -> dict[str, Any]:
         """``backend`` (its id) and ``fallback`` (it is not the first in the list), for an answer."""
@@ -478,7 +488,7 @@ class Voice:
             detail = f"HTTP {status}"
             if status in _REJECTED and body:
                 # The box's reason ("unknown voice") is the useful part; repr keeps it on one log line.
-                detail += f": {body[:200].decode('utf-8', 'replace').strip()!r}"
+                detail += f": {settings.server_words(bytes(body[:4096]).decode('utf-8', 'replace'))!r}"
             self._failed(settings, _reason_for(status), detail)
         return bytes(body)
 

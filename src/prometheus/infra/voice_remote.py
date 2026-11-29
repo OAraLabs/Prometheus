@@ -159,6 +159,18 @@ class RemoteVoice:
             return {}
         return {"xi-api-key": key} if self.wire == "elevenlabs" else {"Authorization": f"Bearer {key}"}
 
+    def server_words(self, text: str, limit: int = 200) -> str:
+        """*text* (a server's error body) for a log line: the key, if the server echoed it, replaced BEFORE the cut,
+        so neither the whole key nor a cut piece of it is written."""
+        try:
+            key = self.api_key()
+        except Exception:  # noqa: BLE001 - no key to hide
+            key = ""
+        text = text[: 4 * limit + len(key) * 4] if key else text[: 4 * limit]
+        if key:
+            text = text.replace(key, "<key>")
+        return text.strip()[:limit]
+
     def key_hint(self) -> str:
         """Where a log line points the owner for this key: the saved backend's id, else ``$VARIABLE``."""
         return f"the key saved for speech backend {self.backend_id}" if self.backend_id and self.backend_id not in (
@@ -354,7 +366,7 @@ async def _post(settings: RemoteVoice, notices: list[str] | None, **kwargs: Any)
         detail = f"HTTP {resp.status_code}"
         if resp.status_code == 400 and resp.text:
             # The server's reason ("unknown voice") is the useful part.
-            detail += f": {resp.text.strip()[:200]}"
+            detail += f": {settings.server_words(resp.text)}"
         _log_failure(settings, detail, resp.status_code)
         _went_down(settings, notices, resp.status_code)
         return None

@@ -27,8 +27,8 @@ name of its variable.
 pass-through uses). Anything else, a hostname that resolves to loopback included, needs ``allow_remote: true`` on
 that backend, so nothing here depends on what a name resolves to when a call is made. ElevenLabs is not on this
 computer, so it needs the opt-in too. A URL with a login, a query or a fragment is refused. A key over plain HTTP
-goes only to this computer or a mesh VPN address (the pieces rule): checked when saved, by resolving the name, and
-again at use for an address typed as an IP.
+goes only to this computer or a mesh VPN address typed as an IP: a name is never trusted with a key over plain
+HTTP, because what it resolves to can change after it is saved. Checked when saved and again at every use.
 
 Source: novel code for Prometheus, 2026-11-29.
 """
@@ -38,7 +38,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
@@ -187,26 +187,14 @@ def where(url: str) -> str:
     return "remote"
 
 
-def key_may_go(url: str, resolve: Callable[[str], list[str]] | None = None) -> bool:
-    """May a key be sent to *url*? Over HTTPS, yes; over plain HTTP only to loopback or a mesh VPN address.
-
-    A name is resolved when *resolve* is given (at save), and every address it gives must pass; at use (*resolve*
-    None) only an address typed as an IP is judged, and a name passes on what was checked when it was saved.
-    """
+def key_may_go(url: str) -> bool:
+    """May a key be sent to *url*? Over HTTPS, yes. Over plain HTTP only when the URL itself names this computer
+    (``localhost``, 127.x, ``::1``) or a mesh VPN address as an IP: never a name, because what a name resolves to
+    can change between save and use (a laptop on another network, a captive portal's DNS), and the key would then
+    cross that network in the clear. A mesh VPN's own names work over HTTPS."""
     if urlsplit(url).scheme == "https":
         return True
-    if where(url) in ("this_computer", "mesh"):
-        return True
-    host = _host(url)
-    ip = _ip(host)
-    if ip is None and resolve is None:
-        return True
-    from prometheus.infra.pieces import address_class
-
-    addresses = [host] if ip is not None else resolve(host) if resolve is not None else []
-    if not addresses:
-        return False  # a key is not sent to a name nobody can say where it points
-    return all(address_class(ipaddress.ip_address(a)) in ("loopback", "mesh") for a in addresses)
+    return where(url) in ("this_computer", "mesh")
 
 
 def address_problem(saved: Saved, *, key_set: bool) -> BackendRefused | None:
@@ -215,8 +203,8 @@ def address_problem(saved: Saved, *, key_set: bool) -> BackendRefused | None:
         return BackendRefused(403, "remote_backend", f"backend {saved.id} is not on this computer and has no "
                                                      "allow_remote")
     if key_set and not key_may_go(saved.url):
-        return BackendRefused(400, "plaintext_key", f"backend {saved.id} would send its key over plain HTTP to a "
-                                                    "local network or internet address")
+        return BackendRefused(400, "plaintext_key", f"backend {saved.id} would send its key over plain HTTP to an "
+                                                    "address that is not this computer or a mesh VPN IP")
     return None
 
 

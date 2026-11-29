@@ -175,17 +175,15 @@ def _raw_ids(existing: Any, kind: str) -> set[str]:
     return out
 
 
-def plan(body: Any, path: str | os.PathLike[str] | None, *, resolve: Any = None) -> Plan:
+def plan(body: Any, path: str | os.PathLike[str] | None) -> Plan:
     """Check *body* against the config file at *path* and plan the change. Raises :class:`BackendRefused`.
 
-    Blocking: it reads the file and resolves names (for the plain-HTTP key rule). *resolve* is for tests.
+    Blocking: it reads the file.
     """
-    from prometheus.infra.pieces import _resolve
     from prometheus.infra.voice_remote import _yaml_url
     from prometheus.web.network import NoConfigFile, PersistError, _edit_text, _set_nested, read_config_text, \
         verify_edit
 
-    resolve = resolve or _resolve
     if not isinstance(body, dict):
         raise _refuse(400, "invalid_body", 'send {"half": "stt" | "tts", "backends": [...]}')
     unknown = sorted(str(k)[:40] for k in body if k not in _BODY_FIELDS)
@@ -313,9 +311,9 @@ def plan(body: Any, path: str | os.PathLike[str] | None, *, resolve: Any = None)
         if b.where(url) != "this_computer" and not allow:
             raise _refuse(403, "remote_backend", "that address is not this computer; send \"allow_remote\": true "
                                                  "to use a backend on another machine")
-        if key_after and not b.key_may_go(url, resolve):
+        if key_after and not b.key_may_go(url):
             raise _refuse(400, "plaintext_key", "a key goes over plain HTTP only to this computer or a mesh VPN "
-                                                "address; use https for a backend on a local network or the internet")
+                                                "address typed as an IP; use https for any other address or a name")
         new_list.append(saved)
         if new_key is not None:
             keys_set[env] = new_key
@@ -384,6 +382,13 @@ def apply(change: Plan) -> None:
 
     touched = list(change.keys_set) + change.keys_removed
     try:
+        changed_meanwhile = change.target.read_bytes().decode("utf-8") != change.original
+    except (OSError, UnicodeDecodeError):
+        changed_meanwhile = True
+    if changed_meanwhile:  # another writer (PUT /api/model, a hand edit) since this was planned: nothing is written
+        raise _refuse(409, "config_changed", "prometheus.yaml changed while this was being saved; read the backends "
+                                             "again and resend")
+    try:
         before = parse_env_file()
     except OSError:
         raise _refuse(500, "save_failed", "the env file cannot be read; nothing was changed") from None
@@ -410,7 +415,14 @@ def apply(change: Plan) -> None:
         raise _refuse(500, "save_failed", "the env file could not be written; nothing was changed") from None
     if change.updated != change.original:
         try:
+            if change.target.read_bytes().decode("utf-8") != change.original:
+                restore()
+                raise _refuse(409, "config_changed", "prometheus.yaml changed while this was being saved; read the "
+                                                     "backends again and resend")
             replace_config(change.target, change.updated)
+        except (OSError, UnicodeDecodeError):
+            restore()
+            raise _refuse(500, "save_failed", "the config file could not be read back; nothing was changed") from None
         except PersistError:
             restore()
             raise _refuse(500, "save_failed", "the config file could not be written; nothing was changed") from None

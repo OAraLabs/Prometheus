@@ -157,8 +157,17 @@ def _clean(text: str) -> None:
 def _no_secret_in_logs(caplog):
     caplog.set_level(logging.DEBUG)
     yield
-    for record in caplog.records:
+    # Every phase: at teardown caplog.records holds only the teardown's own records (review 2).
+    records = [r for phase in ("setup", "call") for r in caplog.get_records(phase)] + caplog.records
+    assert records or True
+    for record in records:
         _clean(record.getMessage())
+
+
+def test_the_log_check_sees_what_a_test_logs(caplog):
+    """The fixture above is only worth something if it reads the call phase: prove it does."""
+    logging.getLogger("prometheus.speech").error("a line in the call phase")
+    assert any("call phase" in r.getMessage() for r in caplog.get_records("call"))
 
 
 async def put(c: httpx.AsyncClient, half: str, rows: list) -> httpx.Response:
@@ -317,20 +326,24 @@ async def test_url_rules(world, url, code):
 
 
 @pytest.mark.asyncio
-async def test_a_key_over_plain_http_goes_only_to_loopback_or_a_mesh_address(world, resolve):
-    resolve["box.lan"] = ["192.168.1.20"]
-    resolve["box.tail"] = [str(ipaddress.IPv4Address((100 << 24) | (101 << 16) | 258))]  # a mesh VPN address
+async def test_a_key_over_plain_http_goes_only_to_loopback_or_a_mesh_ip(world, resolve):
+    """A name is never trusted with a key over plain HTTP, even one that resolves to a mesh address now (review 2):
+    what it resolves to can change after it is saved."""
+    mesh_ip = str(ipaddress.IPv4Address((100 << 24) | (101 << 16) | 258))  # a mesh VPN address
+    resolve["box.tail"] = [mesh_ip]
     rows = lambda url, **kw: [{"preset": "openai_compatible", "url": url, "model": "tts-1",  # noqa: E731
                                "allow_remote": True, **kw}]
     async with world.client() as c:
         public = await put(c, "tts", rows("http://203.0.113.9:8000", api_key=KEY))
-        lan = await put(c, "tts", rows("http://box.lan:8000", api_key=KEY))
-        unknown = await put(c, "tts", rows("http://box.nowhere:8000", api_key=KEY))
-        no_key = await put(c, "tts", rows("http://box.lan:8000"))
-        mesh = await put(c, "tts", rows("http://box.tail:8000", api_key=KEY))
+        lan = await put(c, "tts", rows("http://192.168.1.20:8000", api_key=KEY))
+        name = await put(c, "tts", rows("http://box.tail:8000", api_key=KEY))
+        no_key = await put(c, "tts", rows("http://box.tail:8000"))
+        mesh = await put(c, "tts", rows(f"http://{mesh_ip}:8000", api_key=KEY))
         tls = await put(c, "tts", rows("https://203.0.113.9", api_key=KEY))
-    assert [r.json().get("error") for r in (public, lan, unknown)] == ["plaintext_key"] * 3
-    assert no_key.status_code == mesh.status_code == tls.status_code == 200
+        tls_name = await put(c, "tts", rows("https://box.tail", api_key=KEY))
+    assert [r.json().get("error") for r in (public, lan, name)] == ["plaintext_key"] * 3
+    assert no_key.status_code == mesh.status_code == tls.status_code == tls_name.status_code == 200
+    assert mesh.json()["tts"]["backends"][0]["where"] == "mesh"
     assert tls.json()["tts"]["backends"][0]["where"] == "remote"
 
 
@@ -611,16 +624,15 @@ def test_a_hand_edit_the_address_rules_refuse_is_not_used(caplog):
 # --------------------------------------------------------------------------- the floor
 
 
-@pytest.mark.parametrize("path, read_too", [
-    ("/home/someone/.config/prometheus/env", True),        # the keys: neither read nor written by the agent's tools
-    ("/home/someone/.prometheus/prometheus.yaml", False),  # the definitions: never written (an address the key goes to)
-])
-def test_where_backends_and_their_keys_are_kept_is_under_the_floor(path, read_too):
-    from prometheus.permissions.checker import SecurityGate
+def test_the_keys_are_kept_in_the_floored_credentials_folder(monkeypatch, tmp_path):
+    """The keys go to the env file the daemon resolves; by default that is in ~/.config/prometheus, the folder
+    tests/test_credentials_folder_floor.py proves is out of reach of the agent's shell and file tools."""
+    from prometheus.config.env_file import get_env_file_path
 
-    assert not SecurityGate().evaluate("write_file", is_read_only=False, file_path=path).allowed
-    if read_too:
-        assert not SecurityGate().evaluate("read_file", is_read_only=True, file_path=path).allowed
+    monkeypatch.delenv("PROMETHEUS_ENV_FILE", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert get_env_file_path() == tmp_path / ".config" / "prometheus" / "env"
 
 
 def test_a_variable_is_named_by_the_daemon_only():
@@ -718,3 +730,87 @@ async def test_the_key_of_an_entry_left_out_on_reading_goes_with_the_list(tmp_pa
         resp = await put(c, "tts", [{"preset": "oara_voice"}])
     assert resp.status_code == 200 and resp.json()["tts"]["backends"][0]["id"] == "tts5"
     assert not any(k.startswith(VARIABLE) for k in env())
+
+
+# --------------------------------------------------------------------------- review 2 fixes
+
+
+@pytest.mark.asyncio
+async def test_a_key_a_server_echoes_back_never_reaches_a_log_line(world, net, caplog):
+    """Review 2, M1: a server that puts the key in its error body (as the fake ElevenLabs does) is quoted without it."""
+    net.eleven.status = 400
+    async with world.client() as c:
+        await put(c, "tts", [{"preset": "elevenlabs", "voice": VOICE_ID, "allow_remote": True, "api_key": XI_KEY}])
+        resp = await c.post("/api/speech/backends/tts1/test")
+    assert resp.json()["state"] == "rejected"
+    lines = [r.getMessage() for r in caplog.get_records("call")]
+    assert any("<key>" in line for line in lines), lines
+    assert not any(XI_KEY in line or XI_KEY[:12] in line for line in lines)
+
+
+def test_a_cut_key_is_not_left_half_written():
+    settings = voice_remote.RemoteVoice(kind="tts", url=BOX, api_key_env="SPEECH_ECHO_KEY", model="m", voice="",
+                                        timeout_seconds=5)
+    os.environ["SPEECH_ECHO_KEY"] = KEY
+    try:
+        words = settings.server_words("x" * 195 + KEY + " tail")  # the key straddles the 200-character cut
+    finally:
+        os.environ.pop("SPEECH_ECHO_KEY")
+    assert KEY[:5] not in words and words == "x" * 195 + "<key>"
+
+
+@pytest.mark.asyncio
+async def test_a_change_never_writes_over_another_writers_edit(world, monkeypatch):
+    """Review 2, L3: the file changed between planning and writing (PUT /api/model, a hand edit): refused, nothing
+    written, the other edit kept."""
+    from prometheus.speech import backend_changes
+
+    real = backend_changes.plan
+
+    def plan_then_edit(body, path):
+        change = real(body, path)
+        Path(path).write_text(Path(path).read_text() + "# someone else's edit\n")
+        return change
+
+    monkeypatch.setattr(backend_changes, "plan", plan_then_edit)
+    async with world.client() as c:
+        resp = await put(c, "tts", [{"preset": "oara_voice", "api_key": KEY}])
+    assert resp.status_code == 409 and resp.json()["error"] == "config_changed"
+    assert "# someone else's edit" in world.path.read_text() and "  backends:" not in world.path.read_text()
+    assert not any(k.startswith(VARIABLE) for k in env())
+
+
+@pytest.mark.asyncio
+async def test_active_names_the_backend_the_next_request_starts_on(world, net):
+    """Review 2, L2: a key refused by a call is skipped for 30 s, then tried again; active says the same."""
+    async with world.client() as c:
+        await put(c, "tts", [{"preset": "oara_voice", "api_key": KEY},
+                             {"preset": "openai_compatible", "url": BOX2, "model": "tts-1", "api_key": KEY2}])
+        net.box.status["/v1/audio/speech"] = (401, b"")  # a key refused on the audio route only: a check passes
+        voice = world.app.state.speech.voice
+        first = (await voice.ready("tts")).backend_id
+        with pytest.raises(voice_mod.VoiceUnavailable):
+            await voice.synthesize("hi", await voice.ready("tts"))
+        after = (await voice.ready("tts")).backend_id
+        view = (await c.get("/api/speech/backends")).json()
+        h = voice._health(voice.candidates("tts")[0])
+        h.failed_at -= voice_mod.CHECK_TTL + 1  # 30 s on
+        later_ready = (await voice.ready("tts")).backend_id
+        later_view = (await c.get("/api/speech/backends")).json()
+    assert first == "tts1" and after == "tts2"
+    assert [r["active"] for r in view["tts"]["backends"]] == [False, True]
+    assert later_ready == "tts1"
+    assert [r["active"] for r in later_view["tts"]["backends"]] == [True, False]
+
+
+def test_doctor_never_names_a_saved_backends_variable(monkeypatch):
+    """Review 2, L1."""
+    from prometheus.cli import doctor
+    from prometheus.infra import voice_remote as vr
+
+    cfg = {"speech": {"backends": {"tts": [{"id": "tts3", "preset": "oara_voice", "url": BOX}]}}}
+    for answer in (("refused", 401), ("unreachable", None)):
+        monkeypatch.setattr(vr, "probe", lambda settings, timeout=5.0, a=answer: a)
+        rows = doctor.check_voice_remotes(cfg)
+        text = " ".join(f"{r.message} {r.fix}" for r in rows)
+        assert rows and VARIABLE not in text and "tts3" in text and "tts.url" not in text

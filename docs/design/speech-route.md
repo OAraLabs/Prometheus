@@ -445,8 +445,12 @@ used and the rest the fallback order. No YAML editing (`speech/backends.py`, `sp
   query: one with either is refused when saved.
 - **Loopback by default.** A URL is this computer's only when it names `localhost`, 127.x or `::1` itself; any other
   address or name (ElevenLabs included) needs `allow_remote: true` on that backend (`403 remote_backend`). A key over
-  plain HTTP goes only to loopback or a mesh VPN address (`400 plaintext_key`): a name is resolved for this when the
-  backend is saved, and a backend whose address no longer passes is left out at use, with one ERROR.
+  plain HTTP goes only to an address the URL itself names as this computer or a mesh VPN IP (`400 plaintext_key`):
+  never a name, whose answer can change after it is saved (another network, a captive portal's DNS). A mesh VPN's
+  names work over HTTPS. A backend whose address no longer passes is left out at use, with one ERROR. A server's
+  error text is quoted in a log line only with its key, if it echoed it, taken out first.
+- **One writer at a time.** A `PUT` is refused (`409 config_changed`) when prometheus.yaml changed between its
+  reading and its writing (another route, a hand edit), so neither edit is lost silently.
 - **The fallback order.** Each transcription, `speak` stream and reply stream starts on the first backend that may
   be used (`Voice.ready`): only `unreachable` and `refused` move down the list, never `rejected`, which is about the
   request. A backend never checked is checked first when another follows it. A stream stays on the backend it
