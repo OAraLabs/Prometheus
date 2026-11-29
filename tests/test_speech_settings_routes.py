@@ -175,10 +175,10 @@ async def test_read(world, box, who):
     assert resp.json() == {
         "version": 1,
         "current": {"stt_model": "large-v3-turbo", "tts_engine": "kokoro", "voice": "af_heart", "speed": 1.0,
-                    "silence_threshold": 0.5},
+                    "silence_threshold": 0.5, "silence_gate_rms": 32.0},
         "options": {"stt_models": ["large-v3-turbo"], "tts_engines": ["kokoro"],
                     "voices": ["af_heart", "af_bella", "am_adam"], "speed": {"min": 0.5, "max": 2.0},
-                    "silence_threshold": {"min": 0.1, "max": 0.9}},
+                    "silence_threshold": {"min": 0.1, "max": 0.9}, "silence_gate_rms": {"min": 0.0, "max": 1000.0}},
         "fixed": ["stt_model"],
     }
     _no_secrets(resp)
@@ -222,6 +222,8 @@ async def test_no_voice_list_still_reads(world, box):
     ("voice", "af_bella", "voice"),
     ("speed", 1.25, "speed"),
     ("silence_threshold", 0.7, "vad_sensitivity"),
+    ("silence_gate_rms", 48.0, "silence_gate_rms"),
+    ("silence_gate_rms", 0, "silence_gate_rms"),
 ])
 async def test_a_change_reaches_the_box_and_sticks(world, box, field, value, box_field):
     async with world.client("owner") as c:
@@ -300,6 +302,10 @@ async def test_the_boxs_warnings_are_never_passed_on_verbatim(world, box):
     ({"speed": 2.5}, "bad_speed"),
     ({"silence_threshold": 0.95}, "bad_silence_threshold"),
     ({"silence_threshold": 0}, "bad_silence_threshold"),
+    ({"silence_gate_rms": -1}, "bad_silence_gate_rms"),
+    ({"silence_gate_rms": 1000.5}, "bad_silence_gate_rms"),
+    ({"silence_gate_rms": "32"}, "bad_silence_gate_rms"),
+    ({"silence_gate_rms": False}, "bad_silence_gate_rms"),
 ])
 async def test_a_bad_change_never_reaches_the_box(world, box, body, error):
     async with world.client("owner") as c:
@@ -425,3 +431,110 @@ async def test_a_preview_speaks_with_what_the_box_holds(world, box):
     spoken = [json.loads(r.content) for r in box.requests if r.url.path == "/v1/audio/speech"]
     assert spoken and all("voice" not in s for s in spoken)
     assert box.held["voice"] == "af_bella"
+
+
+# --------------------------------------------------------------------------- the silence gate and the VAD threshold
+
+
+@pytest.mark.asyncio
+async def test_the_silence_gate_and_the_silence_threshold_are_separate_knobs(world, box):
+    """The gate is the box's RMS level gate before speech-to-text; the threshold is its VAD speech probability."""
+    async with world.client("owner") as c:
+        resp = await c.put("/api/speech/settings", json={"silence_gate_rms": 64.0, "silence_threshold": 0.6})
+    assert resp.status_code == 200, resp.text
+    assert box.puts == [{"silence_gate_rms": 64.0, "vad_sensitivity": 0.6}]
+    assert box.held["silence_gate_rms"] == 64.0 and box.held["vad_sensitivity"] == 0.6
+    assert resp.json()["changed"] == ["silence_gate_rms", "silence_threshold"]
+
+
+@pytest.mark.asyncio
+async def test_a_box_that_reports_no_gate_reads_as_none_with_the_default_range(world, box):
+    real = box._settings
+
+    def without_gate() -> dict:
+        body = real()
+        body["stt"].pop("silence_gate_rms")
+        body["ranges"].pop("silence_gate_rms")
+        return body
+
+    box._settings = without_gate
+    async with world.client("owner") as c:
+        body = (await c.get("/api/speech/settings")).json()
+    assert body["current"]["silence_gate_rms"] is None
+    assert body["options"]["silence_gate_rms"] == {"min": 0.0, "max": 1000.0}
+
+
+# --------------------------------------------------------------------------- audit
+
+
+def _audit_rows() -> list:
+    from prometheus.config.paths import get_data_dir
+    from prometheus.permissions.audit import AuditLogger
+
+    return AuditLogger(get_data_dir()).query_recent(tool_name="speech.settings")
+
+
+@pytest.mark.asyncio
+async def test_a_change_writes_an_allow_row_naming_the_caller_and_values(world, box):
+    async with world.client("owner") as c:
+        assert (await c.put("/api/speech/settings", json={"speed": 1.25})).status_code == 200
+    rows = _audit_rows()
+    assert len(rows) == 1
+    assert rows[0].decision.value == "allow" and rows[0].user_id == world.owner["id"]
+    assert "speed" in rows[0].tool_input_summary and "1.25" in rows[0].tool_input_summary
+    assert KEY not in rows[0].tool_input_summary and KEY not in rows[0].reason
+
+
+@pytest.mark.asyncio
+async def test_the_global_token_is_named_in_the_row(world, box):
+    async with world.client("op") as c:
+        assert (await c.put("/api/speech/settings", json={"silence_gate_rms": 40.0})).status_code == 200
+    assert [r.user_id for r in _audit_rows()] == ["global"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, code", [
+    ({"voice": "zz_nobody"}, "unknown_voice"),
+    ({"speed": 9.0}, "bad_speed"),
+    ({"stt_model": "small"}, "stt_model_fixed"),
+    ({"api_key": "sk-should-never-be-recorded"}, "unknown_field"),
+])
+async def test_a_refused_change_writes_a_deny_row_with_names_only(world, box, body, code):
+    async with world.client("owner") as c:
+        resp = await c.put("/api/speech/settings", json=body)
+    assert resp.json()["error"] == code
+    rows = _audit_rows()
+    assert len(rows) == 1 and rows[0].decision.value == "deny" and code in rows[0].reason
+    for value in body.values():
+        assert str(value) not in rows[0].tool_input_summary
+    assert "api_key" not in rows[0].tool_input_summary
+
+
+@pytest.mark.asyncio
+async def test_a_box_failure_writes_a_deny_row(world, box):
+    box.down = True
+    async with world.client("owner") as c:
+        assert (await c.put("/api/speech/settings", json={"speed": 1.25})).status_code == 503
+    rows = _audit_rows()
+    assert len(rows) == 1 and rows[0].decision.value == "deny" and "unreachable" in rows[0].reason
+
+
+@pytest.mark.asyncio
+async def test_no_change_and_reads_write_no_row(world, box):
+    async with world.client("owner") as c:
+        await c.get("/api/speech/settings")
+        assert (await c.put("/api/speech/settings", json={"voice": "af_heart"})).json()["changed"] == []
+    assert _audit_rows() == []
+
+
+@pytest.mark.asyncio
+async def test_a_broken_audit_sink_does_not_fail_the_change(world, box, monkeypatch):
+    from prometheus.permissions import audit as audit_mod
+
+    def broken(self, *a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(audit_mod.AuditLogger, "log", broken)
+    async with world.client("owner") as c:
+        resp = await c.put("/api/speech/settings", json={"speed": 1.5})
+    assert resp.status_code == 200 and box.held["speed"] == 1.5
