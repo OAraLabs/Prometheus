@@ -114,17 +114,17 @@ async def test_a_revoked_grant_stays_gone_after_a_restart(config, tmp_path):
 # ── a grant written by hand ──────────────────────────────────────────────────
 
 def test_a_hand_written_tool_grant_silences_a_third_party_mcp_prompt_at_boot(config):
-    tool = "mcp__capline__search_candidates"
+    tool = "mcp__crm__search_candidates"
     assert _restart(config).evaluate(tool).requires_confirmation, "control: a third-party MCP tool asks"
 
     _write_grants(config, [{"kind": "tool", "tool": tool, "value": ""}])
     gate = _restart(config)
     assert gate.evaluate(tool).allowed
-    assert gate.evaluate("mcp__capline__another_tool").requires_confirmation, "the grant names exactly one tool"
+    assert gate.evaluate("mcp__crm__another_tool").requires_confirmation, "the grant names exactly one tool"
 
 
 def test_a_malformed_row_is_skipped_and_the_rest_still_load(config):
-    tool = "mcp__capline__search_candidates"
+    tool = "mcp__crm__search_candidates"
     _write_grants(config, ["not a mapping", {"kind": "nonsense"}, {"kind": "tool", "tool": tool, "value": ""}])
     assert _restart(config).evaluate(tool).allowed
 
@@ -134,17 +134,17 @@ def test_a_row_the_gate_cannot_read_is_skipped_and_never_stops_the_daemon_starti
     object. Nothing parsed these rows at boot before; now a hand-edited timestamp must cost one prompt, not an outage."""
     import datetime
 
-    tool = "mcp__capline__search_candidates"
+    tool = "mcp__crm__search_candidates"
     _write_grants(config, [
-        {"kind": "tool", "tool": "mcp__capline__bad_text", "value": "", "created_at": "yesterday"},
-        {"kind": "tool", "tool": "mcp__capline__bad_date", "value": "", "created_at": datetime.date(2026, 11, 7)},
+        {"kind": "tool", "tool": "mcp__crm__bad_text", "value": "", "created_at": "yesterday"},
+        {"kind": "tool", "tool": "mcp__crm__bad_date", "value": "", "created_at": datetime.date(2026, 11, 7)},
         {"kind": "tool", "tool": tool, "value": ""},
     ])
     with caplog.at_level(logging.WARNING):
         gate = _restart(config)  # must not raise
     assert gate.evaluate(tool).allowed, "one unreadable row took the readable ones with it"
-    assert gate.evaluate("mcp__capline__bad_text").requires_confirmation, "an unreadable row must fail closed"
-    assert gate.evaluate("mcp__capline__bad_date").requires_confirmation
+    assert gate.evaluate("mcp__crm__bad_text").requires_confirmation, "an unreadable row must fail closed"
+    assert gate.evaluate("mcp__crm__bad_date").requires_confirmation
     warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "grant" in r.getMessage().lower()]
     assert len(warned) == 2, warned
     assert "yesterday" not in " ".join(warned), "the warning must not echo a row's values"
@@ -209,7 +209,7 @@ async def test_a_config_copied_from_the_shipped_template_keeps_its_comments_and_
 
 def test_the_daemons_gate_and_from_config_load_the_same_grants(config):
     _write_grants(config, [
-        {"kind": "tool", "tool": "mcp__capline__a", "value": ""},
+        {"kind": "tool", "tool": "mcp__crm__a", "value": ""},
         {"kind": "path_prefix", "tool": "write_file", "value": "/srv/shared"},
     ])
     def covers(gate):  # a row with no id gets a fresh one per load, so compare what each grant covers
@@ -222,12 +222,12 @@ def test_the_daemons_gate_and_from_config_load_the_same_grants(config):
 # ── the boot says what came back ─────────────────────────────────────────────
 
 def test_boot_names_each_grant_it_loads(config, caplog):
-    _write_grants(config, [{"kind": "tool", "tool": "mcp__capline__a", "value": "", "id": "abc123def456"}])
+    _write_grants(config, [{"kind": "tool", "tool": "mcp__crm__a", "value": "", "id": "abc123def456"}])
     with caplog.at_level(logging.INFO):
         _restart(config)
     lines = [r.getMessage() for r in caplog.records if "grant" in r.getMessage().lower()]
     assert lines, "a grant that changes what the gate allows was loaded without a word"
-    assert "abc123def456" in lines[0] and "mcp__capline__a" in lines[0]
+    assert "abc123def456" in lines[0] and "mcp__crm__a" in lines[0]
 
 
 def test_boot_is_quiet_when_there_are_no_grants(config, caplog):
