@@ -65,8 +65,10 @@ async def speak(
     idle_timeout: float = IDLE_TIMEOUT,
     keepalive: float = KEEPALIVE,
     stop: asyncio.Future[str] | None = None,
+    start: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """The stream's lines for *source*, spoken by *voice* (see the module text)."""
+    """The stream's lines for *source*, spoken by *voice* (see the module text). *start* adds to the ``start`` line
+    (which backend speaks it: speech/backends.py)."""
     cutter = cutter or PhraseCutter()
     out: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     work: asyncio.Queue[tuple[Phrase, int] | None] = asyncio.Queue()
@@ -153,7 +155,7 @@ async def speak(
                             "text": phrase.text, "audio": base64.b64encode(audio).decode("ascii")})
             index += 1
 
-    yield {"type": "start", "version": VERSION, "mime": MIME}
+    yield {"type": "start", "version": VERSION, "mime": MIME, **(start or {})}
     tasks = [asyncio.ensure_future(cut()), asyncio.ensure_future(synthesize())]
     getter: asyncio.Future[dict[str, Any]] | None = None
     try:

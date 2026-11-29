@@ -7488,6 +7488,11 @@ def create_app(
 
     register_speech_settings_routes(app)
 
+    # Where speech-to-text and text-to-speech go, and their keys: the OWNER's only (OPERATOR_ONLY in route_access).
+    from prometheus.web.speech_backends_routes import register_speech_backends_routes
+
+    register_speech_backends_routes(app)
+
     # ── Voice events: wake / PTT envelopes from the OAra Voice front ends (Phase 1) ────
     # One door for every node; the origin comes from the credential (permissions/origins.py).
     from prometheus.web.voice_events import register_voice_event_route

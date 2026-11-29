@@ -1,8 +1,10 @@
 """The voice box, as the speech route uses it (docs/design/speech-route.md, sections 6 and 7).
 
-**Which box.** The one Prometheus already uses for each half (``infra/voice_remote.remote_settings``):
-``stt.url`` / ``tts.url`` in prometheus.yaml with the key in the env file, else a box the owner approved by its
-address. Nothing here is configured separately; only the URL, key, model, voice and timeout are reused.
+**Which box.** Per half, a list in the owner's order (``speech/backends.py``): ``stt.url`` / ``tts.url`` in
+prometheus.yaml with the key in the env file; else the backends the owner saved from an app, the first that may be
+used now and the rest the fallback order (:meth:`Voice.ready`); else a box the owner approved by its address. A
+stream stays on the backend it started on (:meth:`Voice.bound`). An ElevenLabs backend speaks its own API (raw PCM,
+wrapped as WAV here) and is checked for reachability only, without its key.
 
 **Its own request code.** ``voice_remote``'s calls are for Prometheus's own voice surfaces: a failure there logs
 "falling back to the local engine" and moves the "isn't answering" line Telegram and the ``tts`` tool send. The speech
@@ -49,10 +51,12 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 import httpx
 
-from prometheus.infra.voice_remote import RemoteVoice, probe_urls, remote_settings
+from prometheus.infra.voice_remote import RemoteVoice, probe_urls
+from prometheus.speech import backends
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +85,8 @@ _HALF_REASONS = frozenset({"unreachable", "refused"})
 MAX_AUDIO_BYTES = 16 * 1024 * 1024
 MAX_JSON_BYTES = 1024 * 1024
 MAX_PROBE_BYTES = 64 * 1024
+#: The sample rate asked of ElevenLabs (``output_format=pcm_24000``): the voice box's own rate.
+ELEVENLABS_RATE = 24_000
 
 
 class _TooLarge(Exception):
@@ -94,7 +100,7 @@ class _Encoded(Exception):
 def speech_configured(config: Mapping[str, Any] | None) -> bool:
     """Whether a voice box is set for either half: the ``speech`` capability (configured, not answering)."""
     try:
-        return any(remote_settings(kind, config or {}) is not None for kind in KINDS)
+        return any(backends.candidates(kind, config or {}) for kind in KINDS)
     except (ValueError, TypeError):  # a bad timeout_seconds: no capability, and never a failed subscribe
         return False
 
@@ -171,13 +177,51 @@ class Voice:
         self._health_by: dict[tuple[str, ...], _Health] = {}
 
     # ------------------------------------------------------------ settings
-    def settings(self, kind: str) -> RemoteVoice | None:
+    def candidates(self, kind: str) -> list[RemoteVoice]:
+        """Every backend *kind* may use, in the owner's order (speech/backends.py): the fallback order."""
         try:
-            return remote_settings(kind, self._config())
+            return backends.candidates(kind, self._config())
         except (ValueError, TypeError) as exc:  # a bad timeout_seconds, say: fail closed, as not configured
             logger.error("speech: the %s settings cannot be read (%s); treating it as not configured",
                          _LABEL.get(kind, kind), type(exc).__name__)
-            return None
+            return []
+
+    def settings(self, kind: str) -> RemoteVoice | None:
+        """The backend the next *kind* request would use, without checking: the first not known to be down."""
+        found = self.candidates(kind)
+        for settings in found:
+            if self._may_start(self._health(settings)):
+                return settings
+        return found[0] if found else None
+
+    def _may_start(self, h: _Health) -> bool:
+        """What :meth:`_ready_one` would decide, without checking: so ``active`` and ``backend`` name the backend the
+        next request really starts on."""
+        if h.state != "down":
+            return True
+        now = self._clock()
+        if h.by_call and h.reason == "refused":
+            return h.failed_at is None or now - h.failed_at >= CHECK_TTL
+        return not (h.check_ok is False and h.checked_at is not None and now - h.checked_at < CHECK_TTL)
+
+    def position(self, kind: str, settings: RemoteVoice) -> dict[str, Any]:
+        """``backend`` (its id) and ``fallback`` (it is not the first in the list), for an answer."""
+        found = self.candidates(kind)
+        ids = [s.backend_id for s in found]
+        return {"backend": settings.backend_id or None,
+                "fallback": bool(ids) and settings.backend_id != ids[0]}
+
+    def health_of(self, settings: RemoteVoice) -> dict[str, Any]:
+        """``state`` and, when down, ``reason`` of one backend, without checking."""
+        h = self._health(settings)
+        out: dict[str, Any] = {"state": h.state}
+        if h.state == "down" and h.reason:
+            out["reason"] = h.reason
+        return out
+
+    def bound(self, settings: RemoteVoice) -> _Bound:
+        """A synthesizer held to *settings*: a stream stays on the backend it started on."""
+        return _Bound(self, settings)
 
     def configured(self, kind: str) -> bool:
         return self.settings(kind) is not None
@@ -190,7 +234,8 @@ class Voice:
             key = hashlib.sha256(settings.api_key().encode("utf-8", "replace")).hexdigest()[:16]
         except Exception:  # noqa: BLE001 - an unreadable env file is just "no key" here
             key = ""
-        return (settings.kind, settings.url, settings.model, settings.voice, settings.api_key_env, key)
+        return (settings.kind, settings.backend_id, settings.wire, settings.url, settings.model, settings.voice,
+                settings.api_key_env, key)
 
     def _health(self, settings: RemoteVoice) -> _Health:
         return self._health_by.setdefault(self._key(settings), _Health())
@@ -201,33 +246,51 @@ class Voice:
         settings = self.settings(kind)
         if settings is None:
             return {"configured": False}
-        h = self._health(settings)
-        out: dict[str, Any] = {"configured": True, "state": h.state}
-        if h.state == "down" and h.reason:
-            out["reason"] = h.reason
-        return out
+        return {"configured": True, **self.health_of(settings), **self.position(kind, settings)}
 
     async def status(self) -> dict[str, dict[str, Any]]:
         """Both halves, checking (at once) any whose last check is older than :data:`CHECK_TTL`."""
-        stale = []
-        current = {self._key(s) for kind in KINDS if (s := self.settings(kind)) is not None}
+        lists = {kind: self.candidates(kind) for kind in KINDS}
+        current = {self._key(s) for found in lists.values() for s in found}
         for old in [k for k in self._health_by if k not in current]:
             del self._health_by[old]  # settings changed: the old record is gone
-        for kind in KINDS:
-            settings = self.settings(kind)
-            if settings is None:
-                continue
-            h = self._health(settings)
-            if h.checked_at is None or self._clock() - h.checked_at >= CHECK_TTL:
-                stale.append(self._check(settings, h))
-        await asyncio.gather(*stale)
+
+        async def walk(found: list[RemoteVoice]) -> None:
+            # Down the list only as far as needed: the first that is not down is the one in use.
+            for settings in found:
+                h = self._health(settings)
+                if h.checked_at is None or self._clock() - h.checked_at >= CHECK_TTL:
+                    await self._check(settings, h)
+                if h.state != "down":
+                    return
+
+        await asyncio.gather(*(walk(found) for found in lists.values()))
         return {kind: self.state(kind) for kind in KINDS}
 
     async def ready(self, kind: str) -> RemoteVoice:
-        """The settings for *kind* if a stream may start; :class:`VoiceUnavailable` if not (see the module text)."""
-        settings = self.settings(kind)
-        if settings is None:
+        """The backend *kind* starts on: the first in the owner's order that may be used now (the fallback order).
+
+        :class:`VoiceUnavailable` with the first backend's reason when none may: only ``unreachable`` and
+        ``refused`` (about the backend, not the request) move down the list.
+        """
+        found = self.candidates(kind)
+        if not found:
             raise VoiceUnavailable("not_configured")
+        first: VoiceUnavailable | None = None
+        for index, settings in enumerate(found):
+            h = self._health(settings)
+            if index < len(found) - 1 and h.state == "unknown" and h.checked_at is None:
+                # Another backend follows: one never checked or called is checked first (at most CHECK_SECONDS), so
+                # the very first request after a save already goes down the list past a backend that is off.
+                await self._check(settings, h)
+            try:
+                return await self._ready_one(settings)
+            except VoiceUnavailable as exc:
+                first = first or exc
+        assert first is not None
+        raise first
+
+    async def _ready_one(self, settings: RemoteVoice) -> RemoteVoice:
         h = self._health(settings)
         if h.state != "down":
             return settings
@@ -294,6 +357,8 @@ class Voice:
     @classmethod
     async def _probe(cls, settings: RemoteVoice) -> str:
         """``ok`` / ``refused`` / ``unreachable``, in ``voice_remote.probe``'s order."""
+        if settings.wire == "elevenlabs":
+            return await cls._probe_reachable(settings)
         health_url, models_url = probe_urls(settings)
         try:
             headers = _headers(settings)
@@ -322,12 +387,29 @@ class Voice:
             return "ok"
         return "unreachable" if models >= 500 else "ok"
 
+    @classmethod
+    async def _probe_reachable(cls, settings: RemoteVoice) -> str:
+        """A cloud backend whose every keyed route costs credits: is its host answering? No key is sent.
+
+        A refused key is learnt only from a real call or a test, which keeps ``refused`` for :data:`CHECK_TTL`.
+        """
+        parts = urlsplit(settings.url)
+        try:
+            async with _client(settings.timeout(CHECK_SECONDS)) as client:
+                status = await cls._get_status(client, f"{parts.scheme}://{parts.netloc}/",
+                                               {"Accept-Encoding": "identity"})
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
+            return "unreachable"
+        return "unreachable" if status >= 500 else "ok"
+
     # --------------------------------------------------------------- calls
-    async def synthesize(self, text: str) -> bytes:
-        """The box's WAV for *text*. :class:`VoiceUnavailable` on any failure."""
-        settings = self.settings("tts")
+    async def synthesize(self, text: str, settings: RemoteVoice | None = None) -> bytes:
+        """The WAV for *text*, from *settings* (else the backend in use). :class:`VoiceUnavailable` on any failure."""
+        settings = settings or self.settings("tts")
         if settings is None:
             raise VoiceUnavailable("not_configured")
+        if settings.wire == "elevenlabs":
+            return await self._synthesize_elevenlabs(settings, text)
         payload = {"model": settings.model, "input": text, "response_format": "wav"}
         if settings.voice:
             payload["voice"] = settings.voice
@@ -337,10 +419,24 @@ class Voice:
         self._ok(settings)
         return audio
 
-    async def transcribe(self, audio: bytes, mime: str, language: str | None = None) -> str:
-        """The box's transcript of *audio* (declared as *mime*), stripped. :class:`VoiceUnavailable` on any failure."""
-        settings = self.settings("stt")
-        if settings is None:
+    async def _synthesize_elevenlabs(self, settings: RemoteVoice, text: str) -> bytes:
+        """ElevenLabs' 16-bit mono PCM at 24 kHz for *text*, wrapped as WAV (the speech stream carries WAV)."""
+        payload = {"text": text, "model_id": settings.model}
+        pcm = await self._post(settings, MAX_AUDIO_BYTES, json=payload,
+                               params={"output_format": f"pcm_{ELEVENLABS_RATE}"})
+        if not pcm or len(pcm) % 2:
+            self._failed(settings, "failed", "the answer is not 16-bit PCM audio")
+        self._ok(settings)
+        return pcm_to_wav(pcm, ELEVENLABS_RATE)
+
+    async def transcribe(self, audio: bytes, mime: str, language: str | None = None,
+                         settings: RemoteVoice | None = None) -> str:
+        """The transcript of *audio* (declared as *mime*), stripped, from *settings* (else the backend in use).
+
+        :class:`VoiceUnavailable` on any failure.
+        """
+        settings = settings or self.settings("stt")
+        if settings is None or settings.wire != "openai":
             raise VoiceUnavailable("not_configured")
         data = {"model": settings.model, "response_format": "json"}
         if language:
@@ -392,7 +488,12 @@ class Voice:
             detail = f"HTTP {status}"
             if status in _REJECTED and body:
                 # The box's reason ("unknown voice") is the useful part; repr keeps it on one log line.
-                detail += f": {body[:200].decode('utf-8', 'replace').strip()!r}"
+                if settings.backend_id not in ("", "config", "piece"):
+                    # A saved backend's own key, if it echoed it, is taken out before the cut.
+                    words = settings.server_words(bytes(body[:4096]).decode("utf-8", "replace"))
+                else:
+                    words = body[:200].decode("utf-8", "replace").strip()
+                detail += f": {words!r}"
             self._failed(settings, _reason_for(status), detail)
         return bytes(body)
 
@@ -408,10 +509,12 @@ class Voice:
             h.state, h.reason, h.failed_at, h.by_call, h.call_at = "down", reason, now, True, now
         where = f"{_label(settings)} at {_printable(settings.shown_url())}"
         if reason == "refused":
-            logger.error("%s refused the speech route's request (%s); check $%s", where, detail, settings.api_key_env)
+            logger.error("%s refused the speech route's request (%s); check %s", where, detail, settings.key_hint())
         elif reason == "rejected":
-            logger.error("%s rejected the speech route's request (%s); check %s.model%s", where, detail,
-                         settings.kind, " and tts.voice" if settings.kind == "tts" else "")
+            hint = (f"the model and voice of speech backend {settings.backend_id}"
+                    if settings.backend_id not in ("", "config", "piece")
+                    else f"{settings.kind}.model" + (" and tts.voice" if settings.kind == "tts" else ""))
+            logger.error("%s rejected the speech route's request (%s); check %s", where, _printable(detail), hint)
         else:
             logger.warning("%s: %s (%s); the app is told and uses its own voice", where,
                            "unreachable" if reason == "unreachable" else "unusable answer", detail)
@@ -419,4 +522,30 @@ class Voice:
 
 
 def _label(settings: RemoteVoice) -> str:
+    if settings.backend_id not in ("", "config", "piece"):
+        return f"speech backend {settings.backend_id} ({_LABEL[settings.kind]})"
     return f"voice box {_LABEL[settings.kind]}"
+
+
+class _Bound:
+    """:meth:`Voice.synthesize` held to one backend (:meth:`Voice.bound`)."""
+
+    def __init__(self, voice: Voice, settings: RemoteVoice) -> None:
+        self._voice, self.settings = voice, settings
+
+    async def synthesize(self, text: str) -> bytes:
+        return await self._voice.synthesize(text, self.settings)
+
+
+def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
+    """16-bit little-endian mono *pcm* at *rate* Hz, in a 44-byte RIFF/WAVE header."""
+    import struct
+
+    header = b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " + struct.pack(
+        "<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) + b"data" + struct.pack("<I", len(pcm))
+    return header + pcm
+
+
+def silence_wav(seconds: float = 0.5, rate: int = 16_000) -> bytes:
+    """*seconds* of silence as WAV: what a speech-to-text test sends."""
+    return pcm_to_wav(b"\x00\x00" * int(rate * seconds), rate)

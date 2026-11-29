@@ -425,3 +425,58 @@ ranges are a 400 that never reaches the box; a value equal to the current one is
 - Start/stop detection on the daemon: it stays on the device with the microphone, by the agreed design.
 - Moving the desktop app onto this route (its own step, after this ships).
 - The pieces watcher and `piece_status` frames.
+
+## 13. Voice backends: `GET` / `PUT /api/speech/backends`, `POST /api/speech/backends/{id}/test`
+
+The owner picks, from an app, where each half goes: an ordered list of backends per half, the first one that is up
+used and the rest the fallback order. No YAML editing (`speech/backends.py`, `speech/backend_changes.py`,
+`web/speech_backends_routes.py`).
+
+- **Presets.** `oara_voice` (the voice box; default `http://127.0.0.1:8015`, its bridge), `openai_compatible` (a
+  URL and a model, the OpenAI audio API), `elevenlabs` (text-to-speech only, at its fixed address: `POST
+  /v1/text-to-speech/{voice}?output_format=pcm_24000` with `xi-api-key`, the PCM wrapped as WAV here). Plain HTTP; no
+  vendor library.
+- **Which source a half uses.** `stt.url` / `tts.url` (or `whisper.url`) in prometheus.yaml first: that half is then
+  read-only here (`409 set_in_config`). Else the saved backends. Else an approved piece. A saved list, even one whose
+  every entry the address rules refuse, is the owner's choice: a piece is not quietly used instead.
+- **Stored.** Definitions in prometheus.yaml as one key, `speech.backends` (a JSON flow value), written with the
+  verified text edit of `PUT /api/model`. Keys in the env file through `set_env_values` (the path subscription plans
+  save their keys by), under a variable named from the daemon-minted id (`stt1`, `tts2`, ...). A
+  request never names a variable. An id is never used twice (`speech.backends.minted` keeps the last number per
+  half), and a backend whose `url` changes gets a new id: a variable is only ever paired with one backend at one
+  address, so a stream or test still bound to the old one never carries the key meant for the new address. The env file is written first; a failed config edit puts it back. A backend left
+  out of a `PUT` is removed with its key; a new id never inherits a key left under its variable.
+- **Write-only keys.** `api_key` sets, `clear_key: true` removes, neither keeps. Answers carry `key_set` only, never
+  the key or its variable. A changed `url` without a new key or `clear_key` is `409 key_for_other_host`: an old key
+  never follows its backend to a new host. URLs are read back (these routes are the owner's), never with a login or
+  query: one with either is refused when saved.
+- **Loopback by default.** A URL is this computer's only when it names `localhost`, 127.x or `::1` itself; any other
+  address or name (ElevenLabs included) needs `allow_remote: true` on that backend (`403 remote_backend`). A key over
+  plain HTTP goes only to an address the URL itself names as this computer or a mesh VPN IP (`400 plaintext_key`):
+  never a name, whose answer can change after it is saved (another network, a captive portal's DNS). A mesh VPN's
+  names work over HTTPS. A backend whose address no longer passes is left out at use, with one ERROR. A server's
+  error text is quoted in a log line only with its key, if it echoed it, taken out first.
+- **One writer at a time.** A `PUT` is refused (`409 config_changed`) when prometheus.yaml changed between its
+  reading and its writing (another route, a hand edit), so neither edit is lost silently.
+- **The fallback order.** Each transcription, `speak` stream and reply stream starts on the first backend that may
+  be used (`Voice.ready`): only `unreachable` and `refused` move down the list, never `rejected`, which is about the
+  request. A backend never checked is checked first when another follows it. A stream stays on the backend it
+  started on: a failure mid-reply ends it `unavailable`, as in section 7, and the next request moves on. Which one
+  served is never hidden: `backend` and `fallback` on `GET /api/speech`'s halves, the transcription answer and the
+  stream's `start` line. The daemon's own engines are still never a fallback here (D3).
+- **Checks.** `GET /api/speech` checks down the list only as far as the first backend that is up. ElevenLabs is
+  checked for reachability only, without its key (every keyed route costs credits); a refused key is learnt from a
+  call or a test. `GET /api/speech/backends` checks nothing.
+- **No proxy.** A saved backend's key never goes through a proxy variable, the system proxy or `~/.netrc`, on the
+  speech route or on Telegram's and the tools' calls (`trust_env=False`).
+- **The test route** makes one real request with the saved key (half a second of silence, or "Testing.") within
+  15 s, and answers `{id, ok, state, message?, ms}` in this route's words; the server's own text is never passed on.
+  The read-only `config` and `piece` rows are in both halves, so their test takes `?half=stt|tts`.
+- **Elsewhere.** Telegram voice notes and the `tts` / speech-to-text tools (`voice_remote.remote_settings`) use the
+  first saved `oara_voice` / `openai_compatible` backend of a half, between prometheus.yaml's url and a piece, with
+  their own local fallback as before. ElevenLabs is the speech route's only.
+- **The settings pass-through** (section 11) answers `501 settings_not_supported` when the backend in use is a saved
+  one that is not `oara_voice`.
+- **Owner only.** All three routes are in `route_access.OPERATOR_ONLY`.
+
+The full client contract (fields, presets and every error code) is in the PR that added these routes.

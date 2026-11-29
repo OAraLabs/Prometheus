@@ -1445,8 +1445,9 @@ def check_voice_remotes(
                 name=name, category="connectivity", status="error",
                 message=f"{shown} refused the key (HTTP {status}) — "
                         f"{settings.label} falls back to the local engine",
-                fix=f"Check ${settings.api_key_env} in the environment or "
-                    f"{get_env_file_path()}.",
+                fix=(f"Save a new key for speech backend {settings.backend_id} from the app (Voice settings)."
+                     if settings.backend_id else
+                     f"Check ${settings.api_key_env} in the environment or {get_env_file_path()}."),
             ))
         else:
             why = f"HTTP {status}" if status else "no answer"
@@ -1454,8 +1455,9 @@ def check_voice_remotes(
                 name=name, category="connectivity", status="warning",
                 message=f"not reachable at {shown} ({why}) — "
                         f"{settings.label} falls back to the local engine",
-                fix=f"Start the voice server, or fix {kind}.url in prometheus.yaml "
-                    f"(empty = local only).",
+                fix=(f"Start the voice server, or change speech backend {settings.backend_id} from the app."
+                     if settings.backend_id else
+                     f"Start the voice server, or fix {kind}.url in prometheus.yaml (empty = local only)."),
             ))
     return rows
 

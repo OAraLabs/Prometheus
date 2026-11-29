@@ -4,6 +4,8 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+- Speech: voice backends set from the owner's apps, with no YAML editing: `GET` and `PUT /api/speech/backends`, and `POST /api/speech/backends/{id}/test`. Speech-to-text and text-to-speech each get an ordered list of backends; the first one that is up is used, and the rest are the fallback order. Presets: OAra Voice (the voice box on this computer), OpenAI-compatible (a URL and a model), and ElevenLabs (text-to-speech only, plain HTTP, no vendor library). Keys are write-only. They are saved to the env file the way subscription plans save theirs, under a variable the daemon names, and an answer says only whether one is set. A changed address never takes the old key along (409). A backend not on this computer needs `allow_remote: true`; a URL with a login, query or fragment is refused; and a key goes over plain HTTP only to this computer or a mesh VPN address. A half that prometheus.yaml sets (`stt.url` / `tts.url`) stays read-only here (409 `set_in_config`). Which backend served is never hidden: `backend` and `fallback` are added to `GET /api/speech`, the transcription answer, and a speech stream's `start` line. A stream never switches backend mid-reply, and the daemon's own engines are still never the speech route's fallback. Telegram voice notes and the voice tools use the first saved OAra Voice or OpenAI-compatible backend. Owner only (`OPERATOR_ONLY`). docs/design/speech-route.md, section 13.
+
 ## 0.9.26 (2026-11-29)
 
 ### Security advisories

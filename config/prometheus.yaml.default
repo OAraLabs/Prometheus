@@ -832,9 +832,17 @@ tts:
 # Only a box on this computer (a loopback address) is reached unless
 # allow_remote is true: changing a box's settings is a control act, and a box
 # on another machine is opted in on purpose.
+#
+# Voice backends, set from the owner's apps (GET/PUT /api/speech/backends,
+# Beacon's Voice panel): per half, an ordered list (the first one that is up
+# is used, the rest are the fallback order). The daemon writes this line
+# itself; the keys go to the env file, never here. A stt.url / tts.url above
+# wins for its half. A backend not on this computer needs allow_remote: true
+# on that backend.
 speech:
   settings:
     allow_remote: false
+  backends: {"stt": [], "tts": []}
 
 # NOTE — this section was named `model_router:` before GRAFT-ROUTER-WIRE v3.
 # The old key is no longer shipped here because nothing reads it: a config
