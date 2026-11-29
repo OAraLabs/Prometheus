@@ -488,7 +488,12 @@ class Voice:
             detail = f"HTTP {status}"
             if status in _REJECTED and body:
                 # The box's reason ("unknown voice") is the useful part; repr keeps it on one log line.
-                detail += f": {settings.server_words(bytes(body[:4096]).decode('utf-8', 'replace'))!r}"
+                if settings.backend_id not in ("", "config", "piece"):
+                    # A saved backend's own key, if it echoed it, is taken out before the cut.
+                    words = settings.server_words(bytes(body[:4096]).decode("utf-8", "replace"))
+                else:
+                    words = body[:200].decode("utf-8", "replace").strip()
+                detail += f": {words!r}"
             self._failed(settings, _reason_for(status), detail)
         return bytes(body)
 

@@ -150,7 +150,7 @@ class RemoteVoice:
             return parse_env_file().get(self.api_key_env, "")
         except OSError as exc:
             logger.warning("%s: cannot read the env file for %s (%s)",
-                           self.label, self.key_hint(), type(exc).__name__)
+                           self.label, self.key_hint(), exc)
             return ""
 
     def headers(self) -> dict[str, str]:
@@ -366,7 +366,7 @@ async def _post(settings: RemoteVoice, notices: list[str] | None, **kwargs: Any)
         detail = f"HTTP {resp.status_code}"
         if resp.status_code == 400 and resp.text:
             # The server's reason ("unknown voice") is the useful part.
-            detail += f": {settings.server_words(resp.text)}"
+            detail += f": {settings.server_words(resp.text) if _saved(settings) else resp.text.strip()[:200]}"
         _log_failure(settings, detail, resp.status_code)
         _went_down(settings, notices, resp.status_code)
         return None
