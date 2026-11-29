@@ -240,7 +240,8 @@ async def test_save_an_oara_voice_backend_with_a_key(world, net):
                        "active": True}
         lines = await speak_lines(c)
     assert env()[f"{VARIABLE}TTS1"] == KEY
-    assert world.saved() == {"stt": [], "tts": [{"id": "tts1", "preset": "oara_voice", "url": BOX}]}
+    assert world.saved() == {"stt": [], "tts": [{"id": "tts1", "preset": "oara_voice", "url": BOX}],
+                             "minted": {"stt": 0, "tts": 1}}
     text = world.path.read_text()
     assert "# the owner's own comment" in text and "# voice below" in text and KEY not in text
     assert lines[0] == {"type": "start", "version": 1, "mime": "audio/wav", "backend": "tts1", "fallback": False}
@@ -368,9 +369,14 @@ async def test_a_changed_address_never_takes_the_old_key_along(world):
         assert moved.status_code == 409 and moved.json()["error"] == "key_for_other_host"
         assert world.saved()["tts"][0]["url"] == BOX
         with_key = await put(c, "tts", [{"id": "tts1", "url": BOX2, "api_key": KEY2}])
-        assert with_key.status_code == 200 and env()[f"{VARIABLE}TTS1"] == KEY2
-        cleared = await put(c, "tts", [{"id": "tts1", "url": BOX, "clear_key": True}])
-        assert cleared.status_code == 200 and f"{VARIABLE}TTS1" not in env()
+        # A new address is a new backend: a new id and variable; the old one goes, with its key.
+        assert with_key.status_code == 200 and with_key.json()["changed"] == ["tts1", "tts2"]
+        assert [r["id"] for r in with_key.json()["tts"]["backends"]] == ["tts2"]
+        assert env()[f"{VARIABLE}TTS2"] == KEY2 and f"{VARIABLE}TTS1" not in env()
+        assert f"{VARIABLE}TTS1" not in os.environ
+        cleared = await put(c, "tts", [{"id": "tts2", "url": BOX, "clear_key": True}])
+        assert cleared.status_code == 200 and cleared.json()["tts"]["backends"][0]["id"] == "tts3"
+        assert not any(k.startswith(VARIABLE) for k in env())
 
 
 @pytest.mark.asyncio
@@ -393,7 +399,7 @@ async def test_a_backend_left_out_is_removed_with_its_key(world):
         assert resp.json()["changed"] == ["tts1"]
         assert [r["id"] for r in resp.json()["tts"]["backends"]] == ["tts2"]
         added = await put(c, "tts", [{"id": "tts2"}, {"preset": "oara_voice"}])
-        assert [r["id"] for r in added.json()["tts"]["backends"]] == ["tts2", "tts1"]
+        assert [r["id"] for r in added.json()["tts"]["backends"]] == ["tts2", "tts3"]  # tts1 is never used again
         emptied = await put(c, "tts", [])
     assert emptied.json()["tts"] == {"source": "saved", "editable": True, "backends": []} or \
         emptied.json()["tts"]["source"] == "none"
@@ -619,6 +625,96 @@ def test_where_backends_and_their_keys_are_kept_is_under_the_floor(path, read_to
 
 def test_a_variable_is_named_by_the_daemon_only():
     assert backends_mod.key_env("tts2") == f"{VARIABLE}TTS2"
-    for bad in ("tts0", "tts10", "TTS1", "stt1\n", "../x", "api", ""):
+    assert backends_mod.key_env("stt9999") == f"{VARIABLE}STT9999"
+    for bad in ("tts0", "tts01", "tts10000", "TTS1", "stt1\n", "../x", "api", ""):
         with pytest.raises(ValueError):
             backends_mod.key_env(bad)
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+@pytest.mark.asyncio
+async def test_a_stream_bound_to_a_backend_never_carries_the_key_for_its_new_address(world, net):
+    """Review 1, M1: a stream keeps its backend; the backend's new address is a new id, so the new key is under a
+    variable the open stream never reads."""
+    import asyncio
+
+    async with world.client() as c:
+        await put(c, "tts", [{"preset": "openai_compatible", "url": BOX, "model": "tts-1", "api_key": KEY}])
+        settings = await world.app.state.speech.voice.ready("tts")
+        bound = world.app.state.speech.voice.bound(settings)
+        await bound.synthesize("one")
+        moved = await put(c, "tts", [{"id": "tts1", "url": BOX2, "api_key": KEY2}])
+        assert moved.status_code == 200
+        with pytest.raises(voice_mod.VoiceUnavailable):
+            await bound.synthesize("two")  # the old variable is gone: no key at all goes to the old address
+        await asyncio.sleep(0)
+    keys = [r.headers.get("authorization") for r in net.box.requests if r.url.path == "/v1/audio/speech"]
+    assert keys == [f"Bearer {KEY}", None]
+
+
+def test_saved_backends_never_go_through_a_proxy(monkeypatch):
+    """Review 1, M2: Telegram and the tools' client ignores proxy variables for a saved backend's key."""
+    import asyncio
+
+    seen: list[bool] = []
+
+    class Spy(httpx.AsyncClient):
+        def __init__(self, *a, trust_env=True, **kw):
+            seen.append(trust_env)
+            super().__init__(*a, transport=httpx.MockTransport(lambda r: httpx.Response(200, content=wav_of("x"))),
+                             **kw)
+
+    monkeypatch.setattr(voice_remote.httpx, "AsyncClient", Spy)
+    saved = voice_remote.RemoteVoice(kind="tts", url=BOX + "/v1/audio/speech", api_key_env=f"{VARIABLE}TTS1",
+                                     model="tts-1", voice="", timeout_seconds=5, backend_id="tts1")
+    shipped = voice_remote.RemoteVoice(kind="tts", url=BOX + "/v1/audio/speech", api_key_env="X_KEY",
+                                       model="tts-1", voice="", timeout_seconds=5)
+    out = Path(os.environ.get("TMPDIR", "/tmp"))
+    for settings in (saved, shipped):
+        asyncio.run(voice_remote.synthesize_remote(settings, "hi", out / f"spy-{secrets.token_hex(4)}.wav"))
+    assert seen == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_the_read_only_rows_are_tested_per_half(tmp_path, net, resolve):
+    """Review 1, L1: config (and piece) is in both halves, so the test takes ?half=."""
+    world = World(tmp_path, f"stt:\n  url: \"{BOX2}\"\n  api_key_env: SPEECH_TEST_KEY2\n"
+                            f"tts:\n  url: \"{BOX}\"\n  api_key_env: SPEECH_TEST_KEY\n")
+    with open(tmp_path / "prom-env", "a") as fh:
+        fh.write(f"SPEECH_TEST_KEY={KEY}\nSPEECH_TEST_KEY2={KEY2}\n")
+    async with world.client() as c:
+        ambiguous = await c.post("/api/speech/backends/config/test")
+        stt = await c.post("/api/speech/backends/config/test", params={"half": "stt"})
+    assert ambiguous.status_code == 400 and ambiguous.json()["error"] == "bad_half"
+    assert stt.json()["ok"] is True
+    assert [r.url.path for r in net.box2.requests if r.method == "POST"] == ["/v1/audio/transcriptions"]
+
+
+@pytest.mark.asyncio
+async def test_an_odd_value_in_the_other_half_is_a_named_refusal(tmp_path, net, resolve):
+    """Review 1, L2: a YAML date in the other half's list cannot be written back as JSON."""
+    world = World(tmp_path)
+    world.path.write_text(world.path.read_text().replace(
+        "    allow_remote: false\n",
+        '    allow_remote: false\n  backends: {"tts": [{"id": "tts1", "preset": "oara_voice", '
+        '"url": "http://127.0.0.1:8015", "when": 2024-01-01}]}\n'))
+    async with world.client() as c:
+        resp = await put(c, "stt", [{"preset": "oara_voice"}])
+    assert resp.status_code == 500 and resp.json()["error"] == "save_failed"
+
+
+@pytest.mark.asyncio
+async def test_the_key_of_an_entry_left_out_on_reading_goes_with_the_list(tmp_path, net, resolve):
+    """Review 1, L4."""
+    world = World(tmp_path)
+    world.path.write_text(world.path.read_text().replace(
+        "    allow_remote: false\n",
+        '    allow_remote: false\n  backends: {"tts": [{"id": "tts4", "preset": "nope"}]}\n'))
+    with open(tmp_path / "prom-env", "a") as fh:
+        fh.write(f"{VARIABLE}TTS4={KEY}\n")
+    async with world.client() as c:
+        resp = await put(c, "tts", [{"preset": "oara_voice"}])
+    assert resp.status_code == 200 and resp.json()["tts"]["backends"][0]["id"] == "tts5"
+    assert not any(k.startswith(VARIABLE) for k in env())

@@ -68,8 +68,11 @@ MAX_PER_HALF = 4
 #: The most a PUT body may be.
 BODY_CAP = 16 * 1024
 KEY_PREFIX = "PROMETHEUS_SPEECH_KEY_"
-#: A backend's id: its half and a digit, minted here.
-_ID = re.compile(r"(stt|tts)[1-9]")
+#: A backend's id: its half and a number, minted here and never used twice (``speech.backends.minted`` keeps the
+#: last number per half), so a key's variable is only ever paired with one backend at one address.
+ID = re.compile(r"(stt|tts)[1-9][0-9]{0,3}")
+_ID = ID
+MAX_ID_NUMBER = 9999
 #: A model or voice name, as the settings pass-through accepts one.
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 #: What a key may be: one env-file line no shell or service manager reads differently (the pieces rule).

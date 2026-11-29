@@ -278,12 +278,19 @@ def _remote(kind: str, block: Mapping[str, Any], *, url: str, api_key_env: str) 
     )
 
 
-def _async_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout)
+def _async_client(timeout: httpx.Timeout, *, trust_env: bool = True) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env)
 
 
-def _sync_client(timeout: httpx.Timeout) -> httpx.Client:
-    return httpx.Client(timeout=timeout)
+def _sync_client(timeout: httpx.Timeout, *, trust_env: bool = True) -> httpx.Client:
+    return httpx.Client(timeout=timeout, trust_env=trust_env)
+
+
+def _saved(settings: RemoteVoice) -> bool:
+    """A backend the owner saved from an app (speech/backends.py): its key never goes through a proxy variable, the
+    system proxy or ~/.netrc, as on the speech route. prometheus.yaml's own url and a piece keep what they shipped
+    with."""
+    return settings.backend_id not in ("", "config", "piece")
 
 
 def _log_failure(settings: RemoteVoice, detail: str, status: int | None = None) -> None:
@@ -336,7 +343,8 @@ def _came_back(settings: RemoteVoice, notices: list[str] | None) -> None:
 
 async def _post(settings: RemoteVoice, notices: list[str] | None, **kwargs: Any) -> httpx.Response | None:
     try:
-        async with _async_client(settings.timeout()) as client:
+        async with (_async_client(settings.timeout(), trust_env=False) if _saved(settings)
+                    else _async_client(settings.timeout())) as client:
             resp = await client.post(settings.url, headers=settings.headers(), **kwargs)
     except httpx.HTTPError as exc:
         _log_failure(settings, f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
@@ -447,7 +455,8 @@ def probe(settings: RemoteVoice, timeout: float = 5.0) -> tuple[str, int | None]
     """
     health_url, models_url = probe_urls(settings)
     headers = settings.headers()
-    with _sync_client(settings.timeout(timeout)) as client:
+    with (_sync_client(settings.timeout(timeout), trust_env=False) if _saved(settings)
+          else _sync_client(settings.timeout(timeout))) as client:
         try:
             health = client.get(health_url, headers=headers)
         except httpx.HTTPError:

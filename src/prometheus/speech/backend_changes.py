@@ -164,6 +164,17 @@ def _key(value: Any) -> str:
     return value
 
 
+def _raw_ids(existing: Any, kind: str) -> set[str]:
+    """Every id-shaped ``id`` in the stored list for *kind*, whether or not the entry is one this daemon can use."""
+    rows = existing.get(kind) if isinstance(existing, Mapping) else None
+    out: set[str] = set()
+    for row in rows if isinstance(rows, list) else []:
+        value = row.get("id") if isinstance(row, Mapping) else None
+        if isinstance(value, str) and b.ID.fullmatch(value) and value.startswith(kind):
+            out.add(value)
+    return out
+
+
 def plan(body: Any, path: str | os.PathLike[str] | None, *, resolve: Any = None) -> Plan:
     """Check *body* against the config file at *path* and plan the change. Raises :class:`BackendRefused`.
 
@@ -225,8 +236,22 @@ def plan(body: Any, path: str | os.PathLike[str] | None, *, resolve: Any = None)
             prior = None
         planned.append((prior, raw))
 
-    used = set(current)
-    free = [f"{kind}{n}" for n in range(1, 10) if f"{kind}{n}" not in used]
+    # Every id a half has had, even one left out on reading: the next one is past all of them, so no id (and so no
+    # key variable) is ever paired with a second backend or a second address. A url change is a new backend.
+    section = document.get("speech")
+    existing = section.get("backends") if isinstance(section, Mapping) else None
+    raw_ids = _raw_ids(existing, kind)
+    minted = existing.get("minted") if isinstance(existing, Mapping) else None
+    last = minted.get(kind) if isinstance(minted, Mapping) else None
+    counter = [max([last if isinstance(last, int) and not isinstance(last, bool) else 0,
+                    *(int(i[len(kind):]) for i in raw_ids)])]
+
+    def mint() -> str:
+        counter[0] += 1
+        if counter[0] > b.MAX_ID_NUMBER:
+            raise _refuse(400, "too_many", "this half has used every backend id; remove speech.backends.minted "
+                                           "and the half's list from prometheus.yaml to start again")
+        return f"{kind}{counter[0]}"
     new_list: list[Saved] = []
     keys_set: dict[str, str] = {}
     keys_removed: list[str] = []
@@ -271,13 +296,17 @@ def plan(body: Any, path: str | os.PathLike[str] | None, *, resolve: Any = None)
             raise _refuse(400, "invalid_body", "clear_key is true when sent")
         new_key = _key(raw["api_key"]) if "api_key" in raw else None
         clear = raw.get("clear_key") is True
-        backend_id = prior.id if prior is not None else free.pop(0)
-        env = b.key_env(backend_id)
-        had_key = prior is not None and bool(_stored_key(env))
-        if prior is not None and url != prior.url and had_key and new_key is None and not clear:
-            raise _refuse(409, "key_for_other_host", f"{backend_id}'s address changed: send its key for the new "
+        had_key = prior is not None and bool(_stored_key(b.key_env(prior.id)))
+        moved = prior is not None and url != prior.url
+        if moved and had_key and new_key is None and not clear:
+            assert prior is not None
+            raise _refuse(409, "key_for_other_host", f"{prior.id}'s address changed: send its key for the new "
                                                      "address as api_key, or clear_key: true")
-        key_after = new_key is not None or (had_key and not clear)
+        # A new address is a new backend, with a new id: whatever was still bound to the old one (a stream, a test)
+        # can never pick up the key meant for the new address.
+        backend_id = prior.id if prior is not None and not moved else mint()
+        env = b.key_env(backend_id)
+        key_after = new_key is not None or (had_key and not clear and not moved)
         if preset == b.ELEVENLABS and not key_after:
             raise _refuse(400, "key_required", "ElevenLabs needs a key")
         saved = Saved(backend_id, kind, preset, url, model, voice, allow)
@@ -290,9 +319,13 @@ def plan(body: Any, path: str | os.PathLike[str] | None, *, resolve: Any = None)
         new_list.append(saved)
         if new_key is not None:
             keys_set[env] = new_key
-        elif clear or prior is None:
+        elif clear or backend_id != (prior.id if prior else None):
             keys_removed.append(env)  # a new id never inherits a key left under its variable
-        if prior is None:
+        if moved:
+            assert prior is not None
+            changed += [prior.id, backend_id]
+            notes.append(f"{prior.id} moved to a new address as {backend_id}, key {'set' if key_after else 'none'}")
+        elif prior is None:
             changed.append(backend_id)
             notes.append(f"{backend_id} added ({preset}), key {'set' if key_after else 'none'}")
         elif saved != prior or new_key is not None or (clear and had_key):
@@ -304,11 +337,12 @@ def plan(body: Any, path: str | os.PathLike[str] | None, *, resolve: Any = None)
     for backend_id in current:
         if backend_id not in kept:
             keys_removed.append(b.key_env(backend_id))
-            changed.append(backend_id)
-            notes.append(f"{backend_id} removed, with its key")
+            if backend_id not in changed:
+                changed.append(backend_id)
+                notes.append(f"{backend_id} removed, with its key")
+    for backend_id in raw_ids - set(current) - kept:
+        keys_removed.append(b.key_env(backend_id))  # an entry left out on reading: its key goes with the list
 
-    section = document.get("speech")
-    existing = section.get("backends") if isinstance(section, Mapping) else None
     stored: dict[str, Any] = {}
     for other in b.KINDS:
         if other == kind:
@@ -317,9 +351,16 @@ def plan(body: Any, path: str | os.PathLike[str] | None, *, resolve: Any = None)
             stored[other] = copy.deepcopy(existing[other])
         else:
             stored[other] = []
+    old_minted = dict(minted) if isinstance(minted, Mapping) else {}
+    stored["minted"] = {other: (counter[0] if other == kind else old_minted.get(other, 0)) for other in b.KINDS}
     expected = copy.deepcopy(document)
     _set_nested(expected, ["speech", "backends"], stored)
-    updated = _edit_text(original, [(["speech", "backends"], json.dumps(stored, separators=(", ", ": ")))])
+    try:
+        literal = json.dumps(stored, separators=(", ", ": "))
+    except (TypeError, ValueError):
+        raise _refuse(500, "save_failed", "speech.backends in prometheus.yaml holds a value this edit cannot "
+                                          "write back; nothing was changed") from None
+    updated = _edit_text(original, [(["speech", "backends"], literal)])
     try:
         verify_edit(original, updated, expected, target, "speech backends")
     except PersistError:

@@ -98,11 +98,15 @@ def register_speech_backends_routes(app: Any) -> None:
         return JSONResponse({**_view(), "changed": change.changed}, headers=_NO_STORE)
 
     @app.post("/api/speech/backends/{backend_id}/test")
-    async def speech_backend_test(backend_id: str) -> JSONResponse:
-        found = {s.backend_id: s for k in backends.KINDS for s in speech.voice.candidates(k)}
+    async def speech_backend_test(backend_id: str, half: str | None = None) -> JSONResponse:
+        # A saved id names its half; the read-only rows (config, piece) are in both, so they take ?half=stt|tts.
+        kind = next((k for k in backends.KINDS if backend_id.startswith(k)), None) if half is None else half
+        if kind not in backends.KINDS:
+            return _refused(BackendRefused(400, "bad_half", 'send ?half=stt or ?half=tts to test that row'))
+        found = {s.backend_id: s for s in speech.voice.candidates(kind)}
         settings = found.get(backend_id)
         if settings is None:
-            saved = {s.id: s for k in backends.KINDS for s in backends.load(speech.config)[k]}
+            saved = {s.id: s for s in backends.load(speech.config)[kind]}
             if backend_id in saved:  # saved, but the address rules refuse it as it stands
                 return _refused(BackendRefused(403, "remote_backend", "that backend may not be used as saved; "
                                                                       "change it with PUT /api/speech/backends"))
