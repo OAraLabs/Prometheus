@@ -1312,8 +1312,9 @@ web:
   bind:                  # e.g. "127.0.0.1"
 
   # Reverse proxies whose X-Forwarded-For / X-Forwarded-Proto headers are
-  # believed: addresses or networks, e.g. ["127.0.0.1"] for a tunnel or
-  # `tailscale serve` on this machine, or ["10.0.0.0/8"]. Empty (the default)
+  # believed: addresses or networks, e.g. ["127.0.0.1"] for a tunnel on this
+  # machine, or ["10.0.0.0/8"]. NOT for `tailscale serve`: that has its own
+  # `tailscale` block below, and a loopback entry here turns it off. Empty (the default)
   # believes NO forwarded header: the address every rate limit and every
   # same-machine check uses is the TCP peer, so a client cannot choose its own
   # by sending a header. An entry that would believe everyone (`*`, 0.0.0.0/0)
@@ -1329,8 +1330,23 @@ web:
   # reverse proxy's public name (the proxy must pass the Host header on). A name
   # that is not listed here is refused with 421 `host_not_mine`, on purpose: a
   # relay at another name must not get a signature for it. Names are never
-  # looked up in DNS. Plain host names or IP addresses only, no port.
+  # looked up in DNS. Plain host names or IP addresses only, no port. The one
+  # name `tailscale.name` below is set up for is added by the daemon itself.
   identity_hosts: []
+
+  # HTTPS over Tailscale with `tailscale serve`: the daemon stays on this
+  # machine (bind: 127.0.0.1) and Serve answers the tailnet over HTTPS with the
+  # machine's real certificate, relaying to the daemon. `oara tailscale setup`
+  # writes this block for you (see docs/guide/install.md, "HTTPS over Tailscale");
+  # it is off until `enabled: true`, and it needs an API token. `name` is this
+  # machine's tailnet name, lowercase, `<machine>.<tailnet>.ts.net` (it goes into
+  # public certificate-transparency logs). The two ports are the ones Serve
+  # listens on, different from each other.
+  tailscale:
+    enabled: false
+    name:                # e.g. "my-server.tail1234.ts.net"
+    rest_port: 443
+    ws_port: 8443
 
 # Image generation — the image_generate tool's backend selection + per-backend
 # settings. CLOUD EXPANSION (2026-07) adds the PAID DashScope backend (WAN 2.5).
