@@ -373,7 +373,7 @@ Settled with the charter's principles (safer option, capability gating, smallest
 ## 11. Voice settings: `GET` / `PUT /api/speech/settings`
 
 The owner's apps show and change the voice box's runtime settings: the speech-to-text model, the text-to-speech
-engine, the voice, the speed and the silence threshold. The daemon owns the box, so they pass through it
+engine, the voice, the speed, the silence threshold and the silence gate. The daemon owns the box, so they pass through it
 (`speech/settings.py`, `web/speech_settings_routes.py`); no app talks to the box. Nothing is stored in the daemon: the
 box holds its settings, and the next read shows what it holds. A preview is `POST /api/speech/speak`, which sends no
 voice of its own, so it is heard with what the box now holds.
@@ -381,13 +381,14 @@ voice of its own, so it is heard with what the box now holds.
 ```json
 {"version": 1,
  "current": {"stt_model": "large-v3-turbo", "tts_engine": "kokoro", "voice": "af_heart", "speed": 1.0,
-             "silence_threshold": 0.5},
+             "silence_threshold": 0.5, "silence_gate_rms": 32.0},
  "options": {"stt_models": ["large-v3-turbo"], "tts_engines": ["kokoro"], "voices": ["af_heart", "..."],
-             "speed": {"min": 0.5, "max": 2.0}, "silence_threshold": {"min": 0.1, "max": 0.9}},
+             "speed": {"min": 0.5, "max": 2.0}, "silence_threshold": {"min": 0.1, "max": 0.9},
+             "silence_gate_rms": {"min": 0.0, "max": 1000.0}},
  "fixed": ["stt_model"]}
 ```
 
-`PUT` takes any of the five `current` fields (Beacon sends one at a time) and answers with the same record plus
+`PUT` takes any of the six `current` fields (Beacon sends one at a time) and answers with the same record plus
 `changed`. Unknown fields, wrong types, names outside `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}`, and numbers outside the
 ranges are a 400 that never reaches the box; a value equal to the current one is not sent.
 
@@ -399,6 +400,12 @@ ranges are a 400 that never reaches the box; a value equal to the current one is
   `speech.settings.allow_remote: true` (docs/design/extension-hooks.md, invariant 2).
 - **The silence threshold** is the box's voice-activity threshold (its speech probability), which decides where
   speech ends in hands-free listening.
+- **The silence gate** (`silence_gate_rms`) is a separate knob: the box's level gate in front of speech-to-text (RMS
+  of 32768 full scale, 0 to 1000, 0 turns it off). A clip quieter than it is treated as silence and not transcribed.
+  A box that reports no gate shows `null` with the default range.
+- **Audit.** Every `PUT` that changes something, and every refused or failed one, writes one security-audit row
+  (`speech.settings`): ALLOW with the fields and values the box took, DENY with the refusal code and the field names
+  only. The row names the caller. A `PUT` that changes nothing writes none.
 - **The speech-to-text model is fixed** by the box (its whisper server runs the model it started with): shown, with
   itself as the only option, and a change is `409 stt_model_fixed` without reaching the box.
 - **`tts.voice` in prometheus.yaml** is sent with every phrase, so it wins over the box's voice: it is shown as the

@@ -1,7 +1,7 @@
 """The voice box's runtime settings, read and changed through the daemon (docs/design/speech-route.md, section 11).
 
-The owner's apps (Beacon desktop's Voice panel) show and change five settings: the speech-to-text model, the
-text-to-speech engine, the voice, the speed and the silence threshold. The daemon owns the voice box, so they go
+The owner's apps (Beacon desktop's Voice panel) show and change six settings: the speech-to-text model, the
+text-to-speech engine, the voice, the speed, the silence threshold and the silence gate. The daemon owns the voice box, so they go
 through it: ``GET /api/speech/settings`` reads the box's ``GET /v1/settings`` (and ``GET /v1/voices`` for the choices),
 ``PUT /api/speech/settings`` writes its ``PUT /v1/settings``. Nothing is kept here: the box holds its settings, and the
 next read shows what it holds. A preview is ``POST /api/speech/speak``, which speaks with what the box holds.
@@ -18,7 +18,9 @@ checks everything it is sent before anything reaches the box (see :func:`validat
 
 **Field names** are the Voice panel's (``current`` and ``options``); the box's own names never cross. The silence
 threshold is the box's voice-activity threshold (Silero's speech probability, 0.1 to 0.9), which decides where speech
-ends and silence begins in hands-free listening.
+ends and silence begins in hands-free listening. The silence gate (``silence_gate_rms``) is a different knob: the
+box's level gate in front of speech-to-text (RMS of 32768 full scale, 0 to 1000; 0 turns it off). A clip quieter than
+it is treated as silence and not transcribed.
 
 **The speech-to-text model** is fixed by the box: its whisper server runs the model it was started with. It is shown,
 with itself as the only choice; a change to it is refused (409 ``stt_model_fixed``) without reaching the box.
@@ -53,13 +55,15 @@ from prometheus.speech.voice import SENTENCES, Voice, VoiceUnavailable
 logger = logging.getLogger(__name__)
 
 VERSION = 1
-FIELDS = ("stt_model", "tts_engine", "voice", "speed", "silence_threshold")
+FIELDS = ("stt_model", "tts_engine", "voice", "speed", "silence_threshold", "silence_gate_rms")
 #: The box's name for each field the box changes.
-_BOX_FIELD = {"tts_engine": "engine", "voice": "voice", "speed": "speed", "silence_threshold": "vad_sensitivity"}
+_BOX_FIELD = {"tts_engine": "engine", "voice": "voice", "speed": "speed", "silence_threshold": "vad_sensitivity",
+              "silence_gate_rms": "silence_gate_rms"}
 #: Used when the box does not report its own range; the same as the box's.
 SPEED_RANGE = (0.5, 2.0)
 SILENCE_RANGE = (0.1, 0.9)
-#: The most a PUT body may be. Five short fields fit in a few hundred bytes.
+GATE_RANGE = (0.0, 1000.0)
+#: The most a PUT body may be. Six short fields fit in a few hundred bytes.
 BODY_CAP = 4096
 #: The most one answer from the box may be, and the most voices passed on.
 MAX_ANSWER_BYTES = 256 * 1024
@@ -74,6 +78,7 @@ _BOX_REFUSALS = {
     "unsupported_engine": (400, "the voice box has no such text-to-speech engine"),
     "bad_speed": (400, "the voice box refused that speed"),
     "bad_vad_sensitivity": (400, "the voice box refused that silence threshold"),
+    "bad_silence_gate_rms": (400, "the voice box refused that silence gate"),
     "invalid_request": (400, "the voice box refused the change"),
     "engine_not_running": (409, "that engine's server is not running on the voice box; start it before switching"),
     "model_change": (409, "the voice box runs one speech-to-text model; change it where the box is deployed"),
@@ -138,7 +143,8 @@ def validate(body: Any) -> dict[str, str | float]:
                 raise SettingsRefused(400, f"bad_{field}",
                                       f"{field} is a name of 1 to 64 letters, digits and '_.:-'")
             out[field] = name
-    for field, (lo, hi) in (("speed", SPEED_RANGE), ("silence_threshold", SILENCE_RANGE)):
+    for field, (lo, hi) in (("speed", SPEED_RANGE), ("silence_threshold", SILENCE_RANGE),
+                            ("silence_gate_rms", GATE_RANGE)):
         if field in body:
             value = _number(body[field])
             if value is None or not lo <= value <= hi:
@@ -275,6 +281,7 @@ class VoiceSettings:
                 "voice": voice,
                 "speed": _number(tts.get("speed")),
                 "silence_threshold": _number(vad.get("sensitivity")),
+                "silence_gate_rms": _number(stt.get("silence_gate_rms")),
             },
             "options": {
                 "stt_models": [model] if model else [],
@@ -282,6 +289,7 @@ class VoiceSettings:
                 "voices": [pinned] if pinned else voices,
                 "speed": _range(ranges.get("speed"), SPEED_RANGE),
                 "silence_threshold": _range(ranges.get("vad_sensitivity"), SILENCE_RANGE),
+                "silence_gate_rms": _range(ranges.get("silence_gate_rms"), GATE_RANGE),
             },
             "fixed": fixed,
         }
