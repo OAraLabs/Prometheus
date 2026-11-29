@@ -250,6 +250,7 @@ class ChatSession:
         "_lcm_engine", "_compaction_tasks",
         "_lcm_persisted_len", "_lcm_persisted_ahead",
         "_turn_index_offset", "_turn_index_anchored",
+        "_cleared",
     )
 
     def __init__(
@@ -295,6 +296,10 @@ class ChatSession:
         # never rehydrates, or a declined rehydrate), and so do clear() and a
         # rollback that discards a durable row. See _anchor_turn_index().
         self._turn_index_anchored: bool = False
+        # Set by clear() (/reset) so rehydrate_if_cold() does not mistake an
+        # intentionally cleared session for a cold restart and resurrect the
+        # durable tail on the very next turn.
+        self._cleared: bool = False
 
     # ------------------------------------------------------------------
     # SPRINT-2 WS1 — /steer and /queue plumbing
@@ -895,6 +900,7 @@ class ChatSession:
         # ...but the durable numbering must NOT restart: the cleared rows keep
         # their turn_index in the store. Re-anchor at the next write.
         self._turn_index_anchored = False
+        self._cleared = True
 
     def set_lcm_engine(self, engine: object | None) -> None:
         """Point this session at an LCM engine, or at ``None`` for no durable
@@ -982,6 +988,11 @@ class SessionManager:
         # so a turn injected through one surface cannot interleave with a
         # live turn on the same session running through another.
         self._turn_locks: dict[str, asyncio.Lock] = {}
+        # Sessions explicitly cleared via clear() (/reset) in this daemon
+        # lifetime. Tracked on the manager (not only on ChatSession) so /reset
+        # on a still-cold session right after a restart also suppresses
+        # rehydrate_if_cold() on the next turn.
+        self._cleared_sessions: set[str] = set()
 
     def _effective_lcm_engine(self, session_id: str) -> object | None:
         """The engine this session may persist through — ``None`` if ephemeral.
@@ -1051,9 +1062,14 @@ class SessionManager:
         """
         if not self.rehydrate_enabled:
             return 0
+        cleared = getattr(self, "_cleared_sessions", None)
+        if cleared and session_id in cleared:
+            return 0  # explicitly /reset — do not resurrect durable history
         existing = self._sessions.get(session_id)
-        if existing is not None and existing.messages:
-            return 0  # warm — the live set is authoritative
+        if existing is not None and (
+            existing.messages or getattr(existing, "_cleared", False)
+        ):
+            return 0  # warm or explicitly cleared — the live set is authoritative
         engine = self._effective_lcm_engine(session_id)
         store = getattr(engine, "conversation_store", None)
         if store is None:
@@ -1210,7 +1226,17 @@ class SessionManager:
         return lock
 
     def clear(self, session_id: str) -> None:
-        """Clear conversation history for a session (keeps the object)."""
+        """Clear conversation history for a session (keeps the object).
+
+        Also records the reset so ``rehydrate_if_cold()`` does not immediately
+        resurrect durable LCM rows on the next message — including when
+        ``/reset`` arrives for a still-cold session after a daemon restart.
+        """
+        cleared = getattr(self, "_cleared_sessions", None)
+        if cleared is None:
+            cleared = set()
+            self._cleared_sessions = cleared
+        cleared.add(session_id)
         if session_id in self._sessions:
             self._sessions[session_id].clear()
 
@@ -1229,3 +1255,6 @@ class SessionManager:
         No-op (safe) when the id is unknown.
         """
         self._sessions.pop(session_id, None)
+        cleared = getattr(self, "_cleared_sessions", None)
+        if cleared is not None:
+            cleared.discard(session_id)

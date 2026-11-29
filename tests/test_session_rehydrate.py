@@ -228,3 +228,56 @@ class TestRehydrateIfCold:
         assert contents.count("first") == 1
         seeded_max = max(r[1] for r in rows[:4])
         assert rows[4][1] == seeded_max + 1, rows  # numbering continues
+
+    def test_reset_warm_session_does_not_rehydrate(self, tmp_path: Path) -> None:
+        # /reset calls SessionManager.clear(), emptying session.messages in RAM
+        # while keeping durable LCM rows intact. The next turn's
+        # rehydrate_if_cold() must NOT mistake that empty live list for a cold
+        # restart and resurrect the cleared history.
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("stale question"), _asst("stale answer")])
+
+        mgr = _manager(engine)
+        assert mgr.rehydrate_if_cold(SID) == 2
+        mgr.clear(SID)
+
+        assert mgr.rehydrate_if_cold(SID) == 0
+        session = mgr.get_or_create(SID)
+        assert session.get_messages() == []
+
+        # A post-reset turn still persists with monotonic turn_index above the
+        # durable pre-reset rows.
+        session.add_user_message("fresh turn after reset")
+        assert [m.text for m in session.get_messages()] == ["fresh turn after reset"]
+        con = sqlite3.connect(str(tmp_path / "lcm.db"))
+        rows = con.execute(
+            "SELECT content, turn_index FROM lcm_messages "
+            "WHERE session_id=? ORDER BY rowid", (SID,),
+        ).fetchall()
+        con.close()
+        assert len(rows) == 3, rows
+        assert rows[2][0] == "fresh turn after reset"
+        assert rows[2][1] > max(r[1] for r in rows[:2])
+
+    def test_reset_cold_session_does_not_rehydrate(self, tmp_path: Path) -> None:
+        # /reset sent right after a daemon restart (before the session is in
+        # mgr._sessions) must also block rehydration on the following turn.
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("old"), _asst("old reply")])
+
+        mgr = _manager(engine)
+        mgr.clear(SID)
+
+        assert mgr.rehydrate_if_cold(SID) == 0
+        assert mgr.get_or_create(SID).get_messages() == []
+
+    def test_direct_session_clear_does_not_rehydrate(self, tmp_path: Path) -> None:
+        engine = _engine(tmp_path)
+        _seed(engine, [_user("old"), _asst("old reply")])
+
+        mgr = _manager(engine)
+        session = mgr.get_or_create(SID)
+        session.clear()
+
+        assert mgr.rehydrate_if_cold(SID) == 0
+        assert session.get_messages() == []
