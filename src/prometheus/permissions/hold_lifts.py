@@ -21,7 +21,6 @@ import asyncio
 import logging
 from collections.abc import Callable
 from typing import Any
-from uuid import uuid4
 
 from prometheus.computer.door import OnceOnly
 from prometheus.permissions.approval_queue import (
@@ -31,6 +30,9 @@ from prometheus.permissions.approval_queue import (
     ApprovalResult,
     PendingAction,
     _humanise_window,
+    is_hold_request,
+    is_worker_request,
+    new_request_id,
 )
 from prometheus.permissions.approver import Approver
 
@@ -48,6 +50,8 @@ class _NoAuditStore:
 
 class HoldLiftChannel(ApprovalQueue):
     """See the module docstring."""
+
+    own_prompts_only = True
 
     def __init__(
         self,
@@ -78,7 +82,7 @@ class HoldLiftChannel(ApprovalQueue):
                      by: Approver) -> str:
         """Ask a person to lift *device_id*'s hold (``to`` None) or change it to *to*. Returns the request id at
         once; the decision lands later, and only an approval moves the hold."""
-        request_id = uuid4().hex[:8]
+        request_id = new_request_id()
         change = f"to profile {to!r}" if to else "so it runs the instance's default profile"
         description = (f"Lift the hold on device {device_name!r} ({device_id}), held to profile {current!r}, "
                        f"{change}. Asked by {by.label}.")
@@ -127,6 +131,13 @@ class HoldLiftChannel(ApprovalQueue):
         action = self.pending.get(request_id)
         if action is None:
             return False
+        if is_worker_request(action) and not is_hold_request(action) and getattr(action, "task_id", None) is None:
+            # POSITIVELY a worker-ONLY request (worker_task_id, set only by /api/workers/approvals, and NO
+            # desktop/hold marker): answered under its own rules (a device token, ``approve_action``), so the
+            # base queue answers it. Anything ELSE keeps the person check — a hold lift filed without its
+            # device marker must fail CLOSED, and a request carrying BOTH the worker marker and a desktop/hold
+            # marker keeps the check too (review #2 hardening nit).
+            return await super().approve(request_id, by=by, scope=scope, grant=grant)
         if (scope not in (None, SCOPE_ONCE)) or grant is not None:
             raise OnceOnly("A hold lift can only be approved once: nothing is remembered.")
         self.people.require(by)
