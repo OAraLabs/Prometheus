@@ -185,6 +185,8 @@ The same callers as chat:
   the list pinned in `tests/test_route_access.py`.
 - **A daemon run with auth off** (empty token): open, like every other route.
 
+The voice settings routes (section 11) are the exception: the owner's only.
+
 The limits are chat's:
 
 - A scoped device can stream only a session it owns. The session path guard in `web/server.py` already answers 404
@@ -368,7 +370,47 @@ Settled with the charter's principles (safer option, capability gating, smallest
   count reaching zero. `agent_state` frames carry no id, so they only count turns and lift the `wait` limit; ending
   on the first `idle` would let a queued turn's frames end the wrong reply.
 
-## 11. Not in this version
+## 11. Voice settings: `GET` / `PUT /api/speech/settings`
+
+The owner's apps show and change the voice box's runtime settings: the speech-to-text model, the text-to-speech
+engine, the voice, the speed and the silence threshold. The daemon owns the box, so they pass through it
+(`speech/settings.py`, `web/speech_settings_routes.py`); no app talks to the box. Nothing is stored in the daemon: the
+box holds its settings, and the next read shows what it holds. A preview is `POST /api/speech/speak`, which sends no
+voice of its own, so it is heard with what the box now holds.
+
+```json
+{"version": 1,
+ "current": {"stt_model": "large-v3-turbo", "tts_engine": "kokoro", "voice": "af_heart", "speed": 1.0,
+             "silence_threshold": 0.5},
+ "options": {"stt_models": ["large-v3-turbo"], "tts_engines": ["kokoro"], "voices": ["af_heart", "..."],
+             "speed": {"min": 0.5, "max": 2.0}, "silence_threshold": {"min": 0.1, "max": 0.9}},
+ "fixed": ["stt_model"]}
+```
+
+`PUT` takes any of the five `current` fields (Beacon sends one at a time) and answers with the same record plus
+`changed`. Unknown fields, wrong types, names outside `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}`, and numbers outside the
+ranges are a 400 that never reaches the box; a value equal to the current one is not sent.
+
+- **Owner only.** Both routes are in `route_access.OPERATOR_ONLY`: the settings are the same for every device, so a
+  chat-only device gets `403 operator_only`.
+- **Which box.** The one the speech route speaks with: `tts`'s, else `stt`'s, with its key and timeout. The box's own
+  routes are `GET`/`PUT /v1/settings` and `GET /v1/voices` (the OAra voice plugin's settings surface).
+- **Loopback by default.** A box whose address is not this computer's own is refused (`403 remote_box`) unless
+  `speech.settings.allow_remote: true` (docs/design/extension-hooks.md, invariant 2).
+- **The silence threshold** is the box's voice-activity threshold (its speech probability), which decides where
+  speech ends in hands-free listening.
+- **The speech-to-text model is fixed** by the box (its whisper server runs the model it started with): shown, with
+  itself as the only option, and a change is `409 stt_model_fixed` without reaching the box.
+- **`tts.voice` in prometheus.yaml** is sent with every phrase, so it wins over the box's voice: it is shown as the
+  current voice and a change is `409 voice_pinned`, rather than taken by the box and never heard.
+- **The box's refusals** are passed on by code (`engine_not_running` 409, `unknown_voice` 400, ...) in the daemon's own
+  words; the box's text is never passed on (it can name its servers' addresses), nor are its warnings, which become
+  one sentence. A box that is down or refuses its key is `503 speech_unavailable`, as in section 7; a box with no
+  settings API is `501 settings_not_supported`.
+- **Never in an answer:** the box's address, its key, or the variable that holds it. Every value from the box is
+  checked for type, length and characters before it is passed on.
+
+## 12. Not in this version
 
 - Speech for other gateways (Telegram keeps its own voice replies), and for `POST /api/chat`, which sends no frames.
 - Reading a stored reply by its row id (an app can use `speak`).

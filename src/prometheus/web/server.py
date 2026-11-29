@@ -7483,6 +7483,11 @@ def create_app(
 
     register_speech_routes(app, config=config, devices=_devices, auth_on=lambda: bool(_api_token))
 
+    # The voice box's runtime settings (voice, speed, engine...): the OWNER's only (OPERATOR_ONLY in route_access).
+    from prometheus.web.speech_settings_routes import register_speech_settings_routes
+
+    register_speech_settings_routes(app)
+
     # ── Voice events: wake / PTT envelopes from the OAra Voice front ends (Phase 1) ────
     # One door for every node; the origin comes from the credential (permissions/origins.py).
     from prometheus.web.voice_events import register_voice_event_route
