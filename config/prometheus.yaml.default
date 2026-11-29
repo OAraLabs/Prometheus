@@ -826,6 +826,16 @@ tts:
   voice: ""                # the server's voice name; empty = the server's default
   timeout_seconds: 60
 
+# The voice box's runtime settings (voice, speed, engine, silence threshold),
+# read and changed by the owner through GET/PUT /api/speech/settings (Beacon's
+# Voice panel). They go to the box the tts: (else stt:) block above names.
+# Only a box on this computer (a loopback address) is reached unless
+# allow_remote is true: changing a box's settings is a control act, and a box
+# on another machine is opted in on purpose.
+speech:
+  settings:
+    allow_remote: false
+
 # NOTE — this section was named `model_router:` before GRAFT-ROUTER-WIRE v3.
 # The old key is no longer shipped here because nothing reads it: a config
 # that still carries one gets a boot WARNING from create_model_router() and

@@ -301,6 +301,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/soul"),
     # /api/status
     ("GET", "/api/status"),
+    # /api/speech/settings — the voice box's runtime settings, the same for every device: the owner's to change
+    ("GET", "/api/speech/settings"),
+    ("PUT", "/api/speech/settings"),
     # /api/stories
     ("GET", "/api/stories"),
     ("POST", "/api/stories"),

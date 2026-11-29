@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **473** of
+Every key in `config/prometheus.yaml.default` — **476** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -175,6 +175,9 @@ none either — the key is documented so its absence is visible.
 | `tts.model` | `tts-1` |
 | `tts.voice` | `` |
 | `tts.timeout_seconds` | `60` |
+| `speech` | *(section)* |
+| `speech.settings` | *(section)* |
+| `speech.settings.allow_remote` | `False` |
 | `router` | *(section)* |
 | `router.overrides` | *(section)* |
 | `router.overrides.enabled` | `True` |
