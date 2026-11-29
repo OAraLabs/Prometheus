@@ -4,8 +4,8 @@ Beacon's WebSocket and ``POST /api/chat/send`` run every turn on one shared, pre
 id is the literal ``"web"``, and the permission gate takes the turn's ORIGIN from that id: ``"web"`` is a person
 present (origin ``user``), which relaxes two of the gate's rules for the owner at the keyboard:
 
-* the exfiltration check (a network command carrying a secret file, a DENY in every mode) runs only for a turn
-  that is not ``user``;
+* the exfiltration check (a network command carrying a secret file) DENIES a turn that is not ``user``; a
+  ``user`` turn it used to skip, and now asks (advisory A: an owner turn can be steered by a tool result);
 * the network/install patterns (curl, wget, ssh, ``pip install``, ``git push``...) ask for approval only when the
   turn is not ``user``.
 
@@ -193,11 +193,12 @@ async def test_the_exfiltration_check_denies_a_scoped_devices_turn(w):
 
 
 @pytest.mark.asyncio
-async def test_the_owners_turn_is_not_held_by_the_exfiltration_check(w):
-    # The control: the same command from the owner at the keyboard is the owner's call (user origin).
+async def test_the_owners_turn_asks_before_the_exfiltration_check_lets_it_run(w):
+    # The control: the owner at the keyboard is still user origin, but the upload of a key now asks first
+    # (no approval queue is wired, so a call that asks is not run: the ask is what is pinned).
     await _turn(w, w.owner["token"], EXFIL)
     assert w.gate.origins == [ORIGIN_USER]
-    assert RAN == [EXFIL]
+    assert RAN == []
 
 
 # ── the untrusted class: the network/install patterns ─────────────────────
