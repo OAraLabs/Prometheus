@@ -478,6 +478,13 @@ def critical_reasons(action: Any) -> tuple[str, ...]:
     description = str(getattr(action, "description", "") or "")
     if len(description) > DESCRIPTION_MAX_CHARS or len(description.splitlines()) > DESCRIPTION_MAX_LINES:
         reasons.append("long_description")
+    from prometheus.permissions.exfiltration import SENSITIVE_UPLOAD_PREFIX
+
+    if SENSITIVE_UPLOAD_PREFIX in description:
+        # The gate's own prompt for sending a sensitive file over the network (also inside a worker's relayed
+        # "Worker … asks: …" text): its command, destination and warning lines are not on a notification, so it is
+        # answered in the app. Text that only copies the phrase makes its own request critical: the safe direction.
+        reasons.append("sensitive_upload")
     reasons.extend(getattr(action, "critical_matches", ()) or ())
     return tuple(reasons)
 
