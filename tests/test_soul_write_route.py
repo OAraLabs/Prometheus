@@ -6,7 +6,7 @@ THE RULE
   nothing; no credential is a 401.
 * A save must name the revision it read (``base_rev``, from ``GET /api/soul``). A stale one is ``409 conflict`` and
   writes nothing; ``""`` creates a SOUL.md that does not exist yet.
-* The previous version is kept beside it (``SOUL.md.bak-<stamp>``, the newest 10), and the new text replaces the file
+* The previous version is kept beside it (``SOUL.md.bak-<stamp>``; the daemon never deletes one), and the new text replaces the file
   atomically. A link at SOUL.md, or at a name the save creates, is refused and never written through.
 * Every save and every refusal writes one security-audit row (``soul.update``) without the text.
 * The agent's own floors still refuse a model-written write to SOUL.md: this route is the daemon writing for the owner.
@@ -180,22 +180,40 @@ def test_a_link_planted_at_the_backup_name_is_never_written_through(config_dir, 
     assert (config_dir / "SOUL.md").read_text() == OLD
 
 
-def test_the_newest_ten_backups_are_kept(config_dir):
-    from prometheus.web.soul_routes import BACKUPS_KEPT, write_soul
+def test_every_backup_is_kept_and_planted_look_alikes_delete_nothing(config_dir):
+    from prometheus.web.soul_routes import write_soul
 
     (config_dir / "SOUL.md").write_text("v0\n")
+    for i in range(10):   # look-alikes a confined shell could create beside SOUL.md, stamped in the future
+        (config_dir / f"SOUL.md.bak-9999123123595999999{i}Z").write_text("planted\n")
     t = [1_800_000_000.0]
 
     def now():
         t[0] += 1.5
         return t[0]
 
-    for i in range(1, BACKUPS_KEPT + 4):
-        write_soul(config_dir, f"v{i}\n", _rev(f"v{i - 1}\n"), cap=1 << 20, now=now)
-    kept = _backups(config_dir)
-    assert len(kept) == BACKUPS_KEPT
-    assert (config_dir / kept[0]).read_text() == "v3\n"          # v0..v2 aged out
-    assert (config_dir / kept[-1]).read_text() == f"v{BACKUPS_KEPT + 2}\n"
+    made = []
+    for i in range(1, 14):
+        made.append(write_soul(config_dir, f"v{i}\n", _rev(f"v{i - 1}\n"), cap=1 << 20, now=now)["backup"])
+    for i, name in enumerate(made):
+        assert (config_dir / name).read_text() == f"v{i}\n"      # every real backup is still there
+    assert len([p for p in config_dir.iterdir() if p.name.startswith("SOUL.md.bak-9999")]) == 10
+    assert not [p for p in config_dir.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_a_failed_save_leaves_no_backup_and_the_file_unchanged(config_dir, monkeypatch):
+    from prometheus.web import soul_routes
+
+    (config_dir / "SOUL.md").write_text(OLD)
+
+    def boom(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(soul_routes.os, "replace", boom)
+    with pytest.raises(OSError):
+        soul_routes.write_soul(config_dir, NEW, _rev(OLD), cap=1 << 20)
+    assert (config_dir / "SOUL.md").read_text() == OLD
+    assert _backups(config_dir) == []
     assert not [p for p in config_dir.iterdir() if p.name.endswith(".tmp")]
 
 

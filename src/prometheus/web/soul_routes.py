@@ -9,7 +9,9 @@ bytes, and ``""`` when there is no SOUL.md (the 404 carries it too).
   current ``rev`` and nothing is written: two devices cannot overwrite each other unseen. ``base_rev: ""`` means
   "there is no SOUL.md yet" and creates it (``409`` if one appeared).
 * The previous version is kept: before a change, the current bytes are copied to ``SOUL.md.bak-<UTC stamp>`` beside
-  it (0600). The newest :data:`BACKUPS_KEPT` are kept; older ones are removed. Creating a SOUL.md has nothing to keep.
+  it (0600), and the answer and the audit row name it. The daemon never deletes a backup: files beside SOUL.md are
+  not floored, so a model-written shell could plant look-alike names, and any automatic pruning by name would then
+  delete the real ones (review of #986). Creating a SOUL.md has nothing to keep.
 * The new text replaces the file atomically (a temporary file beside it, fsynced, renamed over it), so a reader never
   sees half a file. A SOUL.md that is a link, or not a regular file, is refused (``409``) and not followed; every file
   this writes is created with ``O_EXCL | O_NOFOLLOW``, so a link planted at its name is refused, never written through.
@@ -38,9 +40,9 @@ import hashlib
 import json
 import logging
 import os
-import re
 import secrets
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -51,9 +53,9 @@ from fastapi.responses import JSONResponse
 logger = logging.getLogger(__name__)
 
 SOUL_NAME = "SOUL.md"
-#: Backups kept beside SOUL.md; the oldest beyond this are removed after a save.
-BACKUPS_KEPT = 10
-_BACKUP_RE = re.compile(r"^SOUL\.md\.bak-\d{8}T\d{12}Z$")
+#: One save at a time, across threads and apps: an asyncio lock is released when a request is cancelled while its
+#: worker thread keeps writing, and a second save could then interleave.
+_WRITE_LOCK = threading.Lock()
 _NO_STORE = {"Cache-Control": "no-store"}
 #: JSON escaping can make a body several times longer than its text; this caps the raw body read.
 _BODY_FACTOR = 7
@@ -75,12 +77,13 @@ class SoulRefused(Exception):
         return {"error": self.code, "detail": self.detail, **self.extra}
 
 
-def _read_current(path: Path, cap: int) -> bytes | None:
-    """The file's bytes, read without following a link; None when there is none. SoulRefused for anything else."""
+def _read_current(path: Path, cap: int) -> tuple[bytes | None, int]:
+    """(the file's bytes, its permission bits), read without following a link; (None, 0o644) when there is none.
+    SoulRefused for anything else."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
-        return None
+        return None, 0o644
     except OSError:
         if path.is_symlink():
             raise SoulRefused(409, "not_a_regular_file", "SOUL.md is a link; it is not followed or replaced") from None
@@ -92,7 +95,7 @@ def _read_current(path: Path, cap: int) -> bytes | None:
         data = fh.read(cap + 1)
     if len(data) > cap:
         raise SoulRefused(409, "current_too_large", f"the current SOUL.md is over {cap} bytes; edit it by hand")
-    return data
+    return data, (st.st_mode & 0o777) or 0o644
 
 
 def _create_exclusive(path: Path, data: bytes, mode: int) -> None:
@@ -124,51 +127,48 @@ def _fsync_dir(folder: Path) -> None:
         os.close(fd)
 
 
-def _prune_backups(folder: Path, keep: int) -> None:
-    names = sorted(n for n in os.listdir(folder) if _BACKUP_RE.match(n))
-    for name in names[:-keep] if keep > 0 else names:
-        p = folder / name
-        try:
-            if stat.S_ISREG(os.lstat(p).st_mode):
-                os.unlink(p)
-        except OSError:
-            logger.warning("SOUL.md: could not remove the old backup %s", name)
-
-
-def write_soul(folder: Path, text: str, base_rev: str, *, cap: int,
-               now: Any = time.time, keep: int = BACKUPS_KEPT) -> dict[str, Any]:
+def write_soul(folder: Path, text: str, base_rev: str, *, cap: int, now: Any = time.time) -> dict[str, Any]:
     """Replace (or create) ``folder/SOUL.md`` with *text* when *base_rev* matches the file now. See the module doc."""
+    with _WRITE_LOCK:
+        return _write_soul_locked(folder, text, base_rev, cap=cap, now=now)
+
+
+def _write_soul_locked(folder: Path, text: str, base_rev: str, *, cap: int, now: Any) -> dict[str, Any]:
     path = folder / SOUL_NAME
     data = text.encode("utf-8")
     if len(data) > cap:
         raise SoulRefused(413, "too_large", f"at most {cap} bytes (UTF-8)", limit=cap)
-    current = _read_current(path, cap)
+    current, mode = _read_current(path, cap)
     rev = soul_rev(current)
     if base_rev != rev:
         raise SoulRefused(409, "conflict", "SOUL.md changed since it was read; read it again", rev=rev)
     if current == data:
         return {"ok": True, "changed": False, "created": False, "rev": rev, "backup": None, "bytes": len(data)}
-    mode = 0o644
     backup = None
     if current is not None:
-        mode = stat.S_IMODE(os.lstat(path).st_mode) or 0o644
         t = now()
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(t)) + f"{int((t % 1) * 1_000_000):06d}Z"
         backup = f"{SOUL_NAME}.bak-{stamp}"
         _create_exclusive(folder / backup, current, 0o600)
     tmp = folder / f".{SOUL_NAME}.{secrets.token_hex(8)}.tmp"
-    _create_exclusive(tmp, data, mode)
     try:
-        os.replace(tmp, path)  # replaces the directory entry: never writes through a link at SOUL.md
-    except BaseException:
+        _create_exclusive(tmp, data, mode)
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+            os.replace(tmp, path)  # replaces the directory entry: never writes through a link at SOUL.md
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except BaseException:
+        if backup is not None:  # nothing was replaced, so the copy of the unchanged file is not a backup of anything
+            try:
+                os.unlink(folder / backup)
+            except OSError:
+                pass
         raise
     _fsync_dir(folder)
-    if backup is not None:
-        _prune_backups(folder, keep)
     return {"ok": True, "changed": True, "created": current is None, "rev": soul_rev(data), "backup": backup,
             "bytes": len(data)}
 
