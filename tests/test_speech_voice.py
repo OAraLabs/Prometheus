@@ -189,7 +189,7 @@ class TestHealth:
         box.requests.clear()
         _run(v.ready("tts"))  # one failed call does not refuse: the box is checked and is back
         assert [r.url.path for r in box.requests][0] == "/health"
-        assert _run(v.status())["tts"] == {"configured": True, "state": "ok"}
+        assert _run(v.status())["tts"] == {"configured": True, "backend": "config", "fallback": False, "state": "ok"}
 
     def test_a_failed_check_refuses_for_30_seconds_then_checks_again(self, box, clock):
         v = _voice(_cfg("tts"), clock)
@@ -208,7 +208,7 @@ class TestHealth:
     def test_a_refused_key_shows_in_the_check(self, box, clock):
         v = _voice(_cfg("tts"), clock)
         box.key = "another-key"
-        assert _run(v.status())["tts"] == {"configured": True, "state": "down", "reason": "refused"}
+        assert _run(v.status())["tts"] == {"configured": True, "backend": "config", "fallback": False, "state": "down", "reason": "refused"}
 
     def test_a_good_call_clears_any_down_state(self, box, clock):
         v = _voice(_cfg("tts"), clock)
@@ -220,7 +220,7 @@ class TestHealth:
 
     def test_status_checks_when_stale_and_keeps_the_answer_30_seconds(self, box, clock):
         v = _voice(_cfg("tts"), clock)
-        assert _run(v.status())["tts"] == {"configured": True, "state": "ok"}
+        assert _run(v.status())["tts"] == {"configured": True, "backend": "config", "fallback": False, "state": "ok"}
         n = len(box.requests)
         assert n >= 1
         clock.now += 10
@@ -231,7 +231,7 @@ class TestHealth:
         assert len(box.requests) > n
 
     def test_unknown_before_any_check(self, box, clock):
-        assert _voice(_cfg("tts"), clock).state("tts") == {"configured": True, "state": "unknown"}
+        assert _voice(_cfg("tts"), clock).state("tts") == {"configured": True, "backend": "config", "fallback": False, "state": "unknown"}
 
     def test_status_never_carries_the_address_or_key(self, box, clock):
         box.key = "another-key"
@@ -265,7 +265,7 @@ class TestHealth:
 
         result, took = _run(timed())
         assert took < 2
-        assert result["tts"] == {"configured": True, "state": "down", "reason": "unreachable"}
+        assert result["tts"] == {"configured": True, "backend": "config", "fallback": False, "state": "down", "reason": "unreachable"}
 
     def test_a_new_address_starts_fresh(self, box, clock):
         cfg = _cfg("tts")
@@ -273,7 +273,7 @@ class TestHealth:
         box.down = True
         _unavailable(v.synthesize("Hi."))
         cfg["tts"]["url"] = "http://127.0.0.1:8004"
-        assert v.state("tts") == {"configured": True, "state": "unknown"}
+        assert v.state("tts") == {"configured": True, "backend": "config", "fallback": False, "state": "unknown"}
 
 
 class TestReviewFixes:
@@ -343,7 +343,7 @@ class TestReviewFixes:
         assert _unavailable(v.ready("tts")).reason == "refused"
         assert box.requests == []  # refused for 30 s with no check
         clock.now += 31
-        assert _run(v.status())["tts"] == {"configured": True, "state": "down", "reason": "refused"}
+        assert _run(v.status())["tts"] == {"configured": True, "backend": "config", "fallback": False, "state": "down", "reason": "refused"}
         _run(v.ready("tts"))  # after 30 s a call may try again
 
     def test_a_check_that_began_before_a_call_failed_does_not_overwrite_it(self, box, clock):
@@ -369,7 +369,7 @@ class TestReviewFixes:
             await checking
 
         _run(race())
-        assert v.state("tts") == {"configured": True, "state": "down", "reason": "refused"}
+        assert v.state("tts") == {"configured": True, "backend": "config", "fallback": False, "state": "down", "reason": "refused"}
 
     def test_the_boxes_text_is_one_log_line(self, box, clock, caplog):
         box.status["/v1/audio/speech"] = (400, b"bad voice\nERROR forged line")
@@ -426,7 +426,7 @@ class TestReviewTwo:
         v = _voice(_cfg("stt"), clock)
         box.status["/v1/audio/transcriptions"] = (413, b"file too large")
         assert _unavailable(v.transcribe(b"x", "audio/ogg")).reason == "rejected"
-        assert v.state("stt") == {"configured": True, "state": "unknown"}
+        assert v.state("stt") == {"configured": True, "backend": "config", "fallback": False, "state": "unknown"}
         _run(v.ready("stt"))  # the next caller is not refused
         del box.status["/v1/audio/transcriptions"]
         assert _run(v.transcribe(b"x", "audio/ogg")) == "hello from the box"
@@ -456,7 +456,7 @@ class TestReviewTwo:
             await checking
 
         _run(race())
-        assert v.state("tts") == {"configured": True, "state": "ok"}
+        assert v.state("tts") == {"configured": True, "backend": "config", "fallback": False, "state": "ok"}
         _run(v.ready("tts"))
 
     def test_a_callers_mime_never_reaches_the_multipart_headers(self, box, clock):
@@ -473,7 +473,7 @@ class TestReviewTwo:
         assert _unavailable(v.ready("tts")).reason == "refused"
         Path(tmp_path / "prom-env").write_text(f"{KEY_ENV}={box.key}\n")
         _run(v.ready("tts"))
-        assert _run(v.status())["tts"] == {"configured": True, "state": "ok"}
+        assert _run(v.status())["tts"] == {"configured": True, "backend": "config", "fallback": False, "state": "ok"}
         assert len(v._health_by) == 1  # the old record was dropped
 
     def test_a_changed_model_starts_afresh(self, box, clock):
@@ -482,7 +482,7 @@ class TestReviewTwo:
         box.key = "another-key"
         _unavailable(v.synthesize("Hi."))
         cfg["tts"]["model"] = "tts-2"
-        assert v.state("tts") == {"configured": True, "state": "unknown"}
+        assert v.state("tts") == {"configured": True, "backend": "config", "fallback": False, "state": "unknown"}
 
     def test_a_redirect_is_not_followed(self, clock, monkeypatch):
         seen = []

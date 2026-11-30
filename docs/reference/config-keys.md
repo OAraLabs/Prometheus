@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **473** of
+Every key in `config/prometheus.yaml.default` — **484** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -175,6 +175,12 @@ none either — the key is documented so its absence is visible.
 | `tts.model` | `tts-1` |
 | `tts.voice` | `` |
 | `tts.timeout_seconds` | `60` |
+| `speech` | *(section)* |
+| `speech.settings` | *(section)* |
+| `speech.settings.allow_remote` | `False` |
+| `speech.backends` | *(section)* |
+| `speech.backends.stt` | `[]` |
+| `speech.backends.tts` | `[]` |
 | `router` | *(section)* |
 | `router.overrides` | *(section)* |
 | `router.overrides.enabled` | `True` |
@@ -347,6 +353,11 @@ none either — the key is documented so its absence is visible.
 | `web.bind` | *(empty — no code default)* |
 | `web.trusted_proxies` | `[]` |
 | `web.identity_hosts` | `[]` |
+| `web.tailscale` | *(section)* |
+| `web.tailscale.enabled` | `False` |
+| `web.tailscale.name` | *(empty — no code default)* |
+| `web.tailscale.rest_port` | `443` |
+| `web.tailscale.ws_port` | `8443` |
 | `web.api_token` | *(empty — no code default)* |
 | `web.dashboard_port` | `3002` |
 | `pairing` | *(section)* |

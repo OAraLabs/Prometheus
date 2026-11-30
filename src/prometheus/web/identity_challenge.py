@@ -138,12 +138,28 @@ def host_of_header(value: str | None) -> str | None:
 
 
 def identity_hosts(config: Mapping[str, Any] | None) -> frozenset[str]:
-    """``web.identity_hosts``: extra names this daemon answers to (a Tailscale name, a reverse proxy's public name).
+    """``web.identity_hosts``: extra names this daemon answers to (a Tailscale name, a reverse proxy's public name),
+    plus the one name ``web.tailscale`` is set up for.
 
     A list of canonical hosts (case and a trailing dot are forgiven). Anything else in it is dropped with a warning,
     and a value that is not a list adds nothing: a typo here can only make the daemon refuse a v2 challenge, never
-    answer one for a name it was not given.
+    answer one for a name it was not given. The Serve name (:func:`serve_name`) is added without being listed twice:
+    the owner who turned HTTPS over Tailscale on has already said it is this machine's name.
     """
+    return _listed_hosts(config) | serve_name(config)
+
+
+def serve_name(config: Mapping[str, Any] | None) -> frozenset[str]:
+    """The ``web.tailscale`` name as an own name: exactly that one name, and only while the block is valid and on
+    (the same conditions under which the daemon answers a request relayed from the tailnet at all). Never a suffix,
+    never ``*.ts.net``, never another machine on the tailnet (Will, 2026-11-12)."""
+    from prometheus.web.tailscale_serve import serve_settings
+
+    settings = serve_settings(config)
+    return frozenset() if settings is None else frozenset({settings.name})
+
+
+def _listed_hosts(config: Mapping[str, Any] | None) -> frozenset[str]:
     web = config.get("web") if isinstance(config, Mapping) else None
     raw = web.get("identity_hosts") if isinstance(web, Mapping) else None
     if raw is None:

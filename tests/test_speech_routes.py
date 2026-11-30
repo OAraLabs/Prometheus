@@ -125,8 +125,8 @@ async def test_status(world, who):
     assert r.status_code == 200
     body = r.json()
     assert body["version"] == 1
-    assert body["stt"] == {"configured": True, "state": "ok"}
-    assert body["tts"] == {"configured": True, "state": "ok"}
+    assert body["stt"] == {"configured": True, "backend": "config", "fallback": False, "state": "ok"}
+    assert body["tts"] == {"configured": True, "backend": "config", "fallback": False, "state": "ok"}
     assert body["audio"] == {"mime": "audio/wav"}
     assert body["limits"] == {"upload_bytes": 2 * 1024 * 1024, "phrase_chars": 200, "spoken_chars": 5000,
                               "speak_chars": 20000, "streams": 4}
@@ -148,7 +148,7 @@ async def test_status_when_nothing_is_configured(tmp_path, monkeypatch, box):
 async def test_transcribe(world, box):
     async with world.client("a") as c:
         r = await c.post("/api/speech/transcribe?language=en", content=OGG, headers={"Content-Type": "audio/ogg"})
-    assert r.status_code == 200 and r.json() == {"text": "turn on the lights"}
+    assert r.status_code == 200 and r.json() == {"text": "turn on the lights", "backend": "config", "fallback": False}
     sent = box.requests[-1]
     assert sent.url.path == "/v1/audio/transcriptions" and b"OggS" in sent.content
 
@@ -158,7 +158,7 @@ async def test_a_transcript_never_starts_with_a_slash(world, box):
     box.transcript = "  / /reset everything"
     async with world.client("owner") as c:
         r = await c.post("/api/speech/transcribe", content=OGG, headers={"Content-Type": "audio/ogg"})
-    assert r.json() == {"text": "reset everything"}
+    assert r.json() == {"text": "reset everything", "backend": "config", "fallback": False}
 
 
 @pytest.mark.asyncio

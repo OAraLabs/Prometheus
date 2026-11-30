@@ -127,6 +127,12 @@ class RemoteVoice:
     model: str
     voice: str
     timeout_seconds: float
+    #: Set for a backend the owner saved from an app (speech/backends.py): its id, preset and wire. A log line names
+    #: the id, never the variable. Empty for prometheus.yaml's own url and for an approved piece.
+    backend_id: str = ""
+    preset: str = ""
+    #: ``openai`` (the OpenAI audio API) or ``elevenlabs``. Only ``openai`` settings ever reach this module's calls.
+    wire: str = "openai"
 
     @property
     def label(self) -> str:
@@ -143,13 +149,32 @@ class RemoteVoice:
             from prometheus.config.env_file import parse_env_file
             return parse_env_file().get(self.api_key_env, "")
         except OSError as exc:
-            logger.warning("%s: cannot read the env file for $%s (%s)",
-                           self.label, self.api_key_env, exc)
+            logger.warning("%s: cannot read the env file for %s (%s)",
+                           self.label, self.key_hint(), exc)
             return ""
 
     def headers(self) -> dict[str, str]:
         key = self.api_key()
-        return {"Authorization": f"Bearer {key}"} if key else {}
+        if not key:
+            return {}
+        return {"xi-api-key": key} if self.wire == "elevenlabs" else {"Authorization": f"Bearer {key}"}
+
+    def server_words(self, text: str, limit: int = 200) -> str:
+        """*text* (a server's error body) for a log line: the key, if the server echoed it, replaced BEFORE the cut,
+        so neither the whole key nor a cut piece of it is written."""
+        try:
+            key = self.api_key()
+        except Exception:  # noqa: BLE001 - no key to hide
+            key = ""
+        text = text[: 4 * limit + len(key) * 4] if key else text[: 4 * limit]
+        if key:
+            text = text.replace(key, "<key>")
+        return text.strip()[:limit]
+
+    def key_hint(self) -> str:
+        """Where a log line points the owner for this key: the saved backend's id, else ``$VARIABLE``."""
+        return f"the key saved for speech backend {self.backend_id}" if self.backend_id and self.backend_id not in (
+            "config", "piece") else f"${self.api_key_env}"
 
     def timeout(self, total: float | None = None) -> httpx.Timeout:
         return httpx.Timeout(total or self.timeout_seconds, connect=_CONNECT_TIMEOUT)
@@ -194,6 +219,13 @@ def remote_settings(
     if _yaml_url(kind, config):
         # Set in the file: it decides, even when it is refused (a bad api_key_env means the local engine).
         return configured_remote(kind, config)
+    # No url in prometheus.yaml: a backend the owner saved from an app (speech/backends.py), the first one that
+    # speaks the OpenAI audio API. A saved list, even one whose every entry is refused, is the owner's choice for the
+    # half: an approved piece is not quietly used instead.
+    from prometheus.speech import backends as _backends
+
+    if _backends.saved_any(config, kind):
+        return _backends.first_openai(kind, config)
     # No url in prometheus.yaml: a piece the owner approved for this use (docs/contracts/pieces.md). The yaml
     # entry, when there is one, wins (section 10). Its key, if the owner gave one, comes with it only on loopback or
     # a mesh VPN address; otherwise none is sent.
@@ -258,21 +290,28 @@ def _remote(kind: str, block: Mapping[str, Any], *, url: str, api_key_env: str) 
     )
 
 
-def _async_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout)
+def _async_client(timeout: httpx.Timeout, *, trust_env: bool = True) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env)
 
 
-def _sync_client(timeout: httpx.Timeout) -> httpx.Client:
-    return httpx.Client(timeout=timeout)
+def _sync_client(timeout: httpx.Timeout, *, trust_env: bool = True) -> httpx.Client:
+    return httpx.Client(timeout=timeout, trust_env=trust_env)
+
+
+def _saved(settings: RemoteVoice) -> bool:
+    """A backend the owner saved from an app (speech/backends.py): its key never goes through a proxy variable, the
+    system proxy or ~/.netrc, as on the speech route. prometheus.yaml's own url and a piece keep what they shipped
+    with."""
+    return settings.backend_id not in ("", "config", "piece")
 
 
 def _log_failure(settings: RemoteVoice, detail: str, status: int | None = None) -> None:
     """The one line a failed remote call leaves behind."""
     if status in (401, 403):
         logger.error(
-            "%s at %s refused the request (HTTP %s) — check $%s; falling back "
+            "%s at %s refused the request (HTTP %s) — check %s; falling back "
             "to the local engine", settings.label, settings.shown_url(), status,
-            settings.api_key_env,
+            settings.key_hint(),
         )
         return
     if status == 400:
@@ -316,7 +355,8 @@ def _came_back(settings: RemoteVoice, notices: list[str] | None) -> None:
 
 async def _post(settings: RemoteVoice, notices: list[str] | None, **kwargs: Any) -> httpx.Response | None:
     try:
-        async with _async_client(settings.timeout()) as client:
+        async with (_async_client(settings.timeout(), trust_env=False) if _saved(settings)
+                    else _async_client(settings.timeout())) as client:
             resp = await client.post(settings.url, headers=settings.headers(), **kwargs)
     except httpx.HTTPError as exc:
         _log_failure(settings, f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
@@ -326,7 +366,7 @@ async def _post(settings: RemoteVoice, notices: list[str] | None, **kwargs: Any)
         detail = f"HTTP {resp.status_code}"
         if resp.status_code == 400 and resp.text:
             # The server's reason ("unknown voice") is the useful part.
-            detail += f": {resp.text.strip()[:200]}"
+            detail += f": {settings.server_words(resp.text) if _saved(settings) else resp.text.strip()[:200]}"
         _log_failure(settings, detail, resp.status_code)
         _went_down(settings, notices, resp.status_code)
         return None
@@ -427,7 +467,8 @@ def probe(settings: RemoteVoice, timeout: float = 5.0) -> tuple[str, int | None]
     """
     health_url, models_url = probe_urls(settings)
     headers = settings.headers()
-    with _sync_client(settings.timeout(timeout)) as client:
+    with (_sync_client(settings.timeout(timeout), trust_env=False) if _saved(settings)
+          else _sync_client(settings.timeout(timeout))) as client:
         try:
             health = client.get(health_url, headers=headers)
         except httpx.HTTPError:

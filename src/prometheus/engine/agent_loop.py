@@ -1654,6 +1654,9 @@ async def run_loop(
             writer=_v2_writer,
         )
     _turn_token = _RUN_TURN.set(turn_record)
+    # the gate reads the run's messages to warn when an upload it asks about came from content the agent read
+    from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MESSAGES_VAR
+    _messages_token = _RUN_MESSAGES_VAR.set(messages)
     _turn_exit: BaseException | None = None
     try:
         async for item in _run_loop(
@@ -1685,6 +1688,7 @@ async def run_loop(
             except Exception:
                 log.warning("telemetry v2: turn end not recorded", exc_info=True)
         _RUN_TURN.reset(_turn_token)
+        _RUN_MESSAGES_VAR.reset(_messages_token)
         _RUN_PATHS.reset(_paths_token)
         _ROUND_SERVING.reset(_serving_token)
         _ROUND_OFFERED.reset(_offered_token)

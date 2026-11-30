@@ -279,13 +279,14 @@ def register_speech_routes(
         if slot.stop.done():
             return _error(401, "unauthorized", "the token was revoked")
         try:
-            await service.voice.ready("stt")
-            text = await service.voice.transcribe(data, declared, language)
+            settings = await service.voice.ready("stt")
+            text = await service.voice.transcribe(data, declared, language, settings)
         except VoiceUnavailable as exc:
             return _unavailable(exc)
         if slot.stop.done() and slot.stop.result() == "revoked":
             return _error(401, "unauthorized", "the token was revoked")
-        return JSONResponse({"text": _LEADING.sub("", text)}, headers={"Cache-Control": "no-store"})
+        return JSONResponse({"text": _LEADING.sub("", text), **service.voice.position("stt", settings)},
+                            headers={"Cache-Control": "no-store"})
 
     @app.post("/api/speech/speak", response_model=None)
     async def speech_speak(request: Request) -> JSONResponse | StreamingResponse:
@@ -302,13 +303,14 @@ def register_speech_routes(
         if len(text) > SPEAK_MAX:
             return _error(413, "too_long", f"at most {SPEAK_MAX} characters")
         try:
-            await service.voice.ready("tts")
+            settings = await service.voice.ready("tts")
         except VoiceUnavailable as exc:
             return _unavailable(exc)
         stream = _admit(request, None)
         if isinstance(stream, JSONResponse):
             return stream
-        return _ndjson(speak(text_source(text), service.voice, stop=stream.stop), stream)
+        return _ndjson(speak(text_source(text), service.voice.bound(settings), stop=stream.stop,
+                             start=service.voice.position("tts", settings)), stream)
 
     @app.get("/api/sessions/{session_id}/speech", response_model=None)
     async def speech_reply(session_id: str, request: Request, message_id: str | None = None,
@@ -323,7 +325,7 @@ def register_speech_routes(
         if not 1 <= seconds <= WAIT_MAX:
             return _error(400, "bad_query", f"wait is 1 to {int(WAIT_MAX)} seconds")
         try:
-            await service.voice.ready("tts")
+            settings = await service.voice.ready("tts")
         except VoiceUnavailable as exc:
             return _unavailable(exc)
         stream = _admit(request, session_id)
@@ -338,6 +340,7 @@ def register_speech_routes(
             async for event in reply.follow():
                 yield event
 
-        return _ndjson(speak(source(), service.voice, stop=stream.stop), stream)
+        return _ndjson(speak(source(), service.voice.bound(settings), stop=stream.stop,
+                             start=service.voice.position("tts", settings)), stream)
 
     return service
