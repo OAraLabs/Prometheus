@@ -588,6 +588,14 @@
      ],
      "rows": []
     },
+    "session_resets": {
+     "columns": [
+      "session_id",
+      "after_rowid",
+      "reset_at"
+     ],
+     "rows": []
+    },
     "session_titles": {
      "columns": [
       "session_id",
