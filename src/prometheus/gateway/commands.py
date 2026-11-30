@@ -2109,6 +2109,12 @@ async def _sc_reset(ctx: CommandContext, args: str) -> str:
     clear a poisoned in-memory history; only one of them is what a user who
     typed /reset asked for.
     """
+    # Through the manager whenever there is one: it records the reset durably, so
+    # neither the next message nor a daemon restart brings the history back, and it
+    # also covers a session not loaded since a restart (ctx.session is None then).
+    if ctx.session_manager is not None and ctx.session_id:
+        ctx.session_manager.clear(ctx.session_id)
+        return "🧹 Conversation history cleared."
     if ctx.session is None:
         return "No active session."
     ctx.session.clear()
@@ -2562,10 +2568,13 @@ def _pending_actions(queue: Any) -> list:
         # differently. Report "nothing pending" rather than raising out of a
         # chat command — and never guess at a shape we cannot read.
         return []
+    # A request that already has an answer is not pending, even while its waiter has yet to pop it.
+    finished = getattr(queue, "finished", None)
+    live = [a for rid, a in pending.items() if not (callable(finished) and finished(rid) is not None)]
     try:
-        return sorted(pending.values(), key=lambda a: getattr(a, "created_at", 0.0))
+        return sorted(live, key=lambda a: getattr(a, "created_at", 0.0))
     except TypeError:
-        return list(pending.values())
+        return live
 
 
 def _short(text: str, limit: int = 70) -> str:

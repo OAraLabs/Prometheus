@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **467** of
+Every key in `config/prometheus.yaml.default` — **484** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -35,7 +35,7 @@ none either — the key is documented so its absence is visible.
 | `model.verify_thinking_suppression` | `warn` |
 | `model.max_tool_iterations` | `500` |
 | `model.max_tool_iterations_cloud` | `500` |
-| `model.max_turns` | `200` |
+| `model.max_turns` | `500` |
 | `compaction` | *(section)* |
 | `compaction.enabled` | `True` |
 | `compaction.max_summary_tokens` | `512` |
@@ -175,6 +175,12 @@ none either — the key is documented so its absence is visible.
 | `tts.model` | `tts-1` |
 | `tts.voice` | `` |
 | `tts.timeout_seconds` | `60` |
+| `speech` | *(section)* |
+| `speech.settings` | *(section)* |
+| `speech.settings.allow_remote` | `False` |
+| `speech.backends` | *(section)* |
+| `speech.backends.stt` | `[]` |
+| `speech.backends.tts` | `[]` |
 | `router` | *(section)* |
 | `router.overrides` | *(section)* |
 | `router.overrides.enabled` | `True` |
@@ -347,6 +353,11 @@ none either — the key is documented so its absence is visible.
 | `web.bind` | *(empty — no code default)* |
 | `web.trusted_proxies` | `[]` |
 | `web.identity_hosts` | `[]` |
+| `web.tailscale` | *(section)* |
+| `web.tailscale.enabled` | `False` |
+| `web.tailscale.name` | *(empty — no code default)* |
+| `web.tailscale.rest_port` | `443` |
+| `web.tailscale.ws_port` | `8443` |
 | `web.api_token` | *(empty — no code default)* |
 | `web.dashboard_port` | `3002` |
 | `pairing` | *(section)* |
@@ -445,6 +456,9 @@ none either — the key is documented so its absence is visible.
 | `mcp` | *(section)* |
 | `mcp.rest_management` | `True` |
 | `hooks` | `{}` *(open map)* |
+| `blackboard` | *(section)* |
+| `blackboard.run_events` | *(section)* |
+| `blackboard.run_events.enabled` | `False` |
 | `evals` | *(section)* |
 | `evals.results_dir` | `~/.prometheus/eval_results` |
 | `evals.skip_network_tasks` | `True` |
@@ -483,3 +497,6 @@ none either — the key is documented so its absence is visible.
 | `escalation.max_tokens` | `4096` |
 | `escalation.teacher_model` | *(empty — no code default)* |
 | `escalation.teacher_provider` | `anthropic` |
+| `acp` | *(section)* |
+| `acp.enabled` | `False` |
+| `acp.clients` | `{}` *(open map)* |

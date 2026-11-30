@@ -204,7 +204,7 @@ async def test_genuinely_different_fact_persists_as_new_row(tmp_path):
     store = MemoryStore(db_path=tmp_path / "memory.db")
     store.persist_memory(
         entity_type="person", entity_name="Will",
-        fact="Will works at Capstone Recruiting",
+        fact="Will works at Acme Staffing",
         confidence=0.9, source_event_ids=["seed-1"],
     )
 
@@ -262,7 +262,7 @@ def test_near_dup_pairs_fold(a, b):
             "The user's home directory contains a project named bakeoff-harness.",
         ),
         (
-            "Will works at Capstone Recruiting",
+            "Will works at Acme Staffing",
             "Will lives in Salt Lake City",
         ),
         (

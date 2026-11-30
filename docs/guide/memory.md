@@ -92,7 +92,7 @@ It is deliberately conservative:
 
 - **Request-only** — recalled facts never enter durable history, so the extractor never re-ingests its own output.
 - **Fails open** — a missing or broken `memory.db` never blocks a turn.
-- **Chat surfaces only** — Telegram, Slack, Discord, web, and CLI recall; coding mode, the gym, and evals never do.
+- **Chat surfaces only** — Telegram, Slack, Discord, web, and CLI recall; coding mode, the Tool-Calling Bench, and evals never do.
 - **Capped** — at most 6 facts per turn (`max_facts`), 900 characters rendered (`max_chars`), and only facts at or above 0.6 confidence (`min_confidence`). All three are tunable under `memory.recall` in the config.
 
 ## Wiki knowledge system

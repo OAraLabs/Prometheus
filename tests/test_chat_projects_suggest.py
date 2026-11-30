@@ -49,7 +49,7 @@ def label(p: str):
     ("/home/op/notes.md", None),                                                 # a file directly in home
     ("/home/op/projects/README.md", None),                                       # a file directly in a container
     ("/home/op", None), ("/home/op/", None),                                     # home itself
-    ("/home/op/pilot", "pilot"), ("~/projects/reachout", "reachout"),            # a bare project directory
+    ("/home/op/pilot", "pilot"), ("~/projects/rosewood", "rosewood"),            # a bare project directory
     ("/home/op/projects", None),                                                 # a bare container
     ("/tmp/beacon/x.ts", None), ("/etc/hosts", None),                            # outside home
     ("relative/path/x.ts", None),
@@ -72,8 +72,8 @@ def test_one_call_naming_a_project_twice_counts_it_once():
 
 
 def test_a_path_stops_at_an_escaped_newline_in_json_text():
-    quoted = json.dumps({"path": "/home/op/reachout/src/app.ts", "content": "line\n/home/op/other/x"})
-    assert sorted(k for k, _ in projects_in_tool_input(quoted)) == ["other", "reachout"]
+    quoted = json.dumps({"path": "/home/op/rosewood/src/app.ts", "content": "line\n/home/op/other/x"})
+    assert sorted(k for k, _ in projects_in_tool_input(quoted)) == ["other", "rosewood"]
 
 
 # --------------------------------------------------------------------------- B. the suggestion (smoke section 3)
@@ -116,8 +116,8 @@ def test_a_tie_at_one_hundred_percent_is_no_suggestion():
 
 
 def test_case_variants_are_one_project_and_the_commoner_spelling_labels_it():
-    hint = suggest(tally([call("/home/op/reachout/a"), call("/home/op/ReachOut/b"), call("/home/op/ReachOut/c")]))
-    assert hint is not None and hint.key == "reachout" and hint.label == "ReachOut" and hint.share == 1
+    hint = suggest(tally([call("/home/op/rosewood/a"), call("/home/op/RoseWood/b"), call("/home/op/RoseWood/c")]))
+    assert hint is not None and hint.key == "rosewood" and hint.label == "RoseWood" and hint.share == 1
 
 
 # --------------------------------------------------------------------------- C. the daemon's own folders

@@ -58,6 +58,7 @@ from prometheus.context.prompt_assembler import (
 from prometheus.context.system_prompt import (
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
     rewrite_model_identity,
+    rewrite_working_directory,
 )
 from prometheus.engine import pause as _pause  # pause everything (engine/pause.py)
 from prometheus.engine.fallback import stream_round_with_fallback
@@ -1653,6 +1654,9 @@ async def run_loop(
             writer=_v2_writer,
         )
     _turn_token = _RUN_TURN.set(turn_record)
+    # the gate reads the run's messages to warn when an upload it asks about came from content the agent read
+    from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MESSAGES_VAR
+    _messages_token = _RUN_MESSAGES_VAR.set(messages)
     _turn_exit: BaseException | None = None
     try:
         async for item in _run_loop(
@@ -1684,6 +1688,7 @@ async def run_loop(
             except Exception:
                 log.warning("telemetry v2: turn end not recorded", exc_info=True)
         _RUN_TURN.reset(_turn_token)
+        _RUN_MESSAGES_VAR.reset(_messages_token)
         _RUN_PATHS.reset(_paths_token)
         _ROUND_SERVING.reset(_serving_token)
         _ROUND_OFFERED.reset(_offered_token)
@@ -2074,6 +2079,13 @@ async def _run_loop(
     run_cwd: Path = session_workspace or context.cwd
     run_workspace_roots: tuple[Path, ...] | None = (session_workspace,) if session_workspace else None
     _RUN_PATHS.set((run_cwd, run_workspace_roots))
+    if session_workspace is not None and _hold is None:
+        # The Environment section's "- Working directory:" line was written at
+        # boot with the DAEMON's cwd (under launchd: "/"). Item W moves the
+        # run's cwd to the session workspace; the line must follow, or the
+        # prompt states a working directory the tools do not run in — the same
+        # stale-statement defect the "- Model:" rewrite exists to close.
+        active_system_prompt = rewrite_working_directory(active_system_prompt, session_workspace)
     if session_workspace is not None and context.project_prompt_builder is not None and _hold is None:
         # Swap the boot-time project section for the workspace's own. Exact
         # substring: both texts come from the same builder, so no parsing.
@@ -2452,12 +2464,19 @@ async def _run_loop(
         # the provider constrains output to valid tool-call JSON (or prose).
         # Sending tools in the payload would make llama.cpp drop the grammar
         # (see LlamaCppProvider._build_request_payload), so we withhold them at
-        # tier full only. tier light (native + --jinja) and tier off (cloud)
-        # are unchanged — they send tools and use no grammar.
+        # tier full ONLY when the provider actually has a grammar wired (or is a
+        # non-LlamaCpp mock without a `has_grammar` attribute). For a session
+        # override to a local LlamaCppProvider whose grammar was never wired,
+        # keep native `tools` so the request never goes out with neither tools
+        # nor grammar (Bug B1).
         _payload_tools = active_tools
         if (
             context.adapter is not None
             and getattr(context.adapter, "tier", None) == "full"
+            and (
+                not hasattr(context.provider, "has_grammar")
+                or bool(context.provider.has_grammar)
+            )
         ):
             _payload_tools = []
 
@@ -4828,11 +4847,16 @@ def _microcompact_old_results(
             # result), each one discarding the prompt cache for nothing.
             if len(replacement) >= len(content):
                 continue
-            msg.content[j] = TRB(
+            trimmed = TRB(
                 tool_use_id=block.tool_use_id,
                 content=replacement,
                 is_error=False,
             )
+            # The model sees the excerpt from here on, but this message may
+            # not be in lcm.db yet: a run's new messages are persisted when it
+            # ends, so without this the store kept the excerpt as the record.
+            trimmed._full_content = content
+            msg.content[j] = trimmed
             compacted += 1
             chars_before += len(content)
             chars_after += len(replacement)

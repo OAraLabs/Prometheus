@@ -1117,6 +1117,26 @@ def create_app(
         coding_stream.subscribe_lifecycle()
     app.state.coding_stream = coding_stream
 
+    # Run-level events (hooks/1.1, D17) — off by default. Wired HERE, beside
+    # the coding live-stream that reads the same terminal task signals, so it
+    # does not depend on SENTINEL being enabled. With the key absent or false
+    # nothing is subscribed; with it true, terminal coding-run signals become
+    # run_finished / run_failed for whatever hooks subscribe (observe-only).
+    try:
+        from prometheus.hooks.run_events import RunEventEmitter, run_events_enabled
+
+        if run_events_enabled(config) and signal_bus is not None:
+            _hook_exec = getattr(agent_loop, "_hook_executor", None) if agent_loop else None
+            if _hook_exec is not None:
+                _run_emitter = RunEventEmitter(_hook_exec)
+                _run_emitter.subscribe(signal_bus)
+                app.state.run_event_emitter = _run_emitter
+                logger.info("Run-level events enabled (hooks/1.1, observe-only)")
+            else:
+                logger.warning("blackboard.run_events.enabled but no hook executor — run events not wired")
+    except Exception:
+        logger.warning("Run-event wiring failed", exc_info=True)
+
     # ── Boot-SHA staleness (merged-but-dark detector) ───────────────
     # running_sha = repo HEAD captured at process boot (frozen on app.state);
     # tree_head = live repo HEAD now. They differ when new code is on disk that
@@ -1930,6 +1950,14 @@ def create_app(
                 _sent_client_ids.popitem(last=False)
             sending = asyncio.get_running_loop().create_future()
             _sending_client_ids[claim] = sending
+        # The turn's VOICE origin, from the credential only (permissions/origins.py): a device the operator
+        # marked as a voice node runs its turns under that origin's held capability profile on EVERY route.
+        # An unmarked scoped device keeps today's behaviour (None). Never read from the body.
+        _origin = None
+        _identity = getattr(request.state, "device_identity", None)
+        if _identity is not None and not _identity.is_operator:
+            from prometheus.permissions.origins import origin_for_identity
+            _origin = origin_for_identity(_identity, marked_origin=_devices_or_create().device_origin(_identity.id))
         try:
             await bridge.dispatch_user_message(
                 session_id, message, client_msg_id=client_msg_id, mode=mode, tool_choice=tool_choice,
@@ -1937,6 +1965,7 @@ def create_app(
                 # A scoped device's commands are default-deny (web/route_access.SCOPED_SLASH_COMMANDS). The keyword
                 # rides only when it is False, so a duck-typed bridge that predates it still works.
                 **({} if _scope(request).unrestricted else {"operator": False}),
+                **({"origin": _origin} if _origin else {}),
             )
         except BaseException:
             # Not sent: a retry must be able to send it.
@@ -5383,11 +5412,10 @@ def create_app(
         went down: the queue's ``finished`` has the reason), already approved, already denied, expired, or no record
         at all (the queue is memory only, so a restart ends every request). ``ok: false`` stays in the body for
         clients that read only that. A scoped caller hears this only about its own conversation's request; anything
-        else stays ``_not_mine``'s 404, so not yours still looks exactly like not there. ``all`` is not a request id.
-        A helper, like ``_not_mine``, because ``approve_action`` is pinned to contain no membership test.
+        else stays ``_not_mine``'s 404, so not yours still looks exactly like not there. A helper, like ``_not_mine``, because ``approve_action`` is pinned to contain no membership test.
         """
         queue = app.state.approval_queue
-        if not queue or request_id == "all":
+        if not queue:
             return None
         ended = getattr(queue, "finished", lambda _rid: None)(request_id)
         if ended is None and request_id in (getattr(queue, "pending", {}) or {}):
@@ -5486,6 +5514,14 @@ def create_app(
         queue = app.state.approval_queue
         if not queue:
             return JSONResponse(status_code=404, content={"error": "approval queue not enabled"})
+        # ONE request id, and nothing else (2026-11-13): the approve path used to build chat-command text from this
+        # segment, so "all" answered every pending request. A client acts on exactly the request it shows; several at
+        # once is a chat command, not offered over REST. Anything that is not an id the queues mint is a 404, before
+        # anything reads it.
+        from prometheus.permissions.approval_queue import is_request_id as _is_request_id
+
+        if not _is_request_id(request_id):
+            return JSONResponse(status_code=404, content={"error": "unknown request"})
         # A request that has ended (a worker that asked is gone, it was answered, it expired) is a 410 that acts on
         # nothing. Before ownership: _no_longer_active keeps the 404 for a request that is not the caller's own.
         if (refusal := _no_longer_active(request, request_id)) is not None:
@@ -5511,7 +5547,7 @@ def create_app(
         from prometheus.gateway import commands as _cmds
 
         _pending = getattr(queue, "pending", {}) or {}
-        _desk = _pending.get(request_id) if request_id != "all" else None
+        _desk = _pending.get(request_id)
         # Approving is the owner's: a scoped device is refused (403) whatever the scope, and nothing was approved.
         if (refusal := _scope_refusal(request, _desk)) is not None:
             return refusal
@@ -5559,7 +5595,7 @@ def create_app(
             "remembered": outcome.remembered,
             "grant_id": outcome.grant_id,
             "message": outcome.message,
-            # Desktop prompts an "all" left alone (each is answered on its own).
+            # Always 0 on this route (one id answers one request and skips nothing); kept for a client that reads it.
             "skipped": outcome.skipped,
         }
 
@@ -5724,6 +5760,14 @@ def create_app(
         queue = app.state.approval_queue
         if not queue:
             return JSONResponse(status_code=404, content={"error": "approval queue not enabled"})
+        # ONE request id, and nothing else (2026-11-13): the approve path used to build chat-command text from this
+        # segment, so "all" answered every pending request. A client acts on exactly the request it shows; several at
+        # once is a chat command, not offered over REST. Anything that is not an id the queues mint is a 404, before
+        # anything reads it.
+        from prometheus.permissions.approval_queue import is_request_id as _is_request_id
+
+        if not _is_request_id(request_id):
+            return JSONResponse(status_code=404, content={"error": "unknown request"})
         if (refusal := _no_longer_active(request, request_id)) is not None:
             return refusal
         if (refusal := _not_mine(request, request_id)) is not None:
@@ -6332,6 +6376,39 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "no live device"})
         return {"id": device_id, "computer": on}
 
+    @app.put("/api/devices/{device_id}/origin")
+    async def device_origin_mark(device_id: str, request: Request):
+        """Mark a scoped device's voice origin, or clear the mark. OPERATOR ONLY.
+
+        The mark declares what a node IS (a voice box, a carried PTT device); the daemon derives the turn's
+        capability set from it (permissions/origins.py). It is the operator's explicit grant — a device can
+        never set or change its own origin, and the global token may (an operator at the machine). The body's
+        ``origin`` is one of the policy's names, or null to clear; an unknown name is refused, never guessed.
+        """
+        identity = getattr(request.state, "device_identity", None)
+        if identity is None or not identity.is_operator:
+            return JSONResponse(status_code=403, content={"error": "operator_only"})
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        if not isinstance(body, dict) or "origin" not in body:
+            return JSONResponse(status_code=400, content={"error": 'send {"origin": "<name>"} or {"origin": null}'})
+        from prometheus.permissions.origins import _CAPABILITY_SETS
+
+        origin = body["origin"]
+        if origin is not None and origin not in _CAPABILITY_SETS:
+            return JSONResponse(status_code=400, content={
+                "error": "unknown_origin",
+                "detail": f"origin is one of {', '.join(sorted(_CAPABILITY_SETS))}, or null to clear"})
+        from prometheus.permissions import approver as _approver
+
+        by = _approver.from_request(request)
+        marked = _devices_or_create().set_origin(device_id, origin, by=by.label)
+        if not marked:
+            return JSONResponse(status_code=404, content={"error": "no live device"})
+        return {"id": device_id, "origin": origin}
+
     # The catalog is a list of DEFAULTS, not the set of models this daemon can
     # run. The model string in prometheus.yaml is free-form — only the PROVIDER
     # name is validated — so anything a provider ships is reachable today by
@@ -6471,7 +6548,9 @@ def create_app(
                 "detail": "no running worker holds that token"})
         _withdraw_when_workers_end(manager)
         queue = app.state.approval_queue
-        primary = queue.queues[0] if hasattr(queue, "queues") else queue
+        from prometheus.permissions.approval_queue import worker_queue as _worker_queue
+
+        primary = _worker_queue(queue)
         if primary is None or not hasattr(primary, "request_approval"):
             return {"result": "denied",
                     "reason": "no approval queue: nobody can approve a worker's request"}
@@ -7404,11 +7483,39 @@ def create_app(
 
     register_speech_routes(app, config=config, devices=_devices, auth_on=lambda: bool(_api_token))
 
+    # The voice box's runtime settings (voice, speed, engine...): the OWNER's only (OPERATOR_ONLY in route_access).
+    from prometheus.web.speech_settings_routes import register_speech_settings_routes
+
+    register_speech_settings_routes(app)
+
+    # Where speech-to-text and text-to-speech go, and their keys: the OWNER's only (OPERATOR_ONLY in route_access).
+    from prometheus.web.speech_backends_routes import register_speech_backends_routes
+
+    register_speech_backends_routes(app)
+
+    # ── Voice events: wake / PTT envelopes from the OAra Voice front ends (Phase 1) ────
+    # One door for every node; the origin comes from the credential (permissions/origins.py).
+    from prometheus.web.voice_events import register_voice_event_route
+
+    register_voice_event_route(app, config=config, devices=_devices_or_create)
+
     # ── Git status of a conversation's work folder (capability git/1; contract: Beacon's git-status.md) ────
     # Read-only, owner only (web/route_access.py); the launcher lets the watcher hear the bridge's frames.
     from prometheus.web.git_routes import register_git_routes
 
     register_git_routes(app, config=config, conversation_store=_conversation_store)
+
+    # ── Extensions: out-of-process companion services (OAra Gym, OAra Voice; docs/design/extension-hooks.md) ──
+    # Operator only (web/route_access.py); read and control URLs stay strictly separated.
+    from prometheus.web.extension_routes import register_extension_routes
+
+    register_extension_routes(
+        app,
+        config=config,
+        telemetry_db_path=lambda: (
+            Path(getattr(telemetry, "db_path", DEFAULT_DB_PATH)) if telemetry is not None else None
+        ),
+    )
 
     # ── Static files (must be last — catch-all) ─────────────────────
 
@@ -7485,6 +7592,13 @@ def _static_security_headers(config: dict[str, Any], scope=None) -> list[tuple[b
     ws_sources = (
         f"ws://{host}:{ws_port} wss://{host}:{ws_port}" if host else "'none'"
     )
+    # Relayed by `tailscale serve` (web/tailscale_serve.py): the page is on the tailnet name over TLS, and its
+    # socket is the bridge's Serve port there, nothing plain.
+    from prometheus.web.tailscale_serve import came_through_serve
+
+    serve = came_through_serve(scope) if scope is not None else None
+    if serve is not None:
+        ws_sources = f"wss://{serve.name}:{serve.ws_port}"
     policy = "; ".join((
         "default-src 'self'",
         "script-src 'self'",

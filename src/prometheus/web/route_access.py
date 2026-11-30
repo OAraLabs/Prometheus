@@ -95,6 +95,7 @@ SCOPED_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     # speech, with chat's limits: a session's reply only for a session it owns (the session path guard)
     ("GET", "/api/speech"),
     ("POST", "/api/speech/transcribe"),
+    ("POST", "/api/speech/event"),                           # wake / PTT envelopes; origin from the credential
     ("POST", "/api/speech/speak"),
     ("GET", "/api/sessions/{session_id}/speech"),
     # the one desktop route open to every valid token: a stop can only end a task
@@ -174,6 +175,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/cron/{name}/run"),
     # /api/devices
     ("POST", "/api/devices"),
+    ("PUT", "/api/devices/{device_id}/origin"),            # the operator declares what a voice node IS
     # /api/restart: the daemon restarts itself to apply a saved setting (Beacon's v0.4 spec, 2.4)
     ("POST", "/api/restart"),
     # /api/documents
@@ -299,6 +301,13 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/soul"),
     # /api/status
     ("GET", "/api/status"),
+    # /api/speech/settings — the voice box's runtime settings, the same for every device: the owner's to change
+    ("GET", "/api/speech/settings"),
+    ("PUT", "/api/speech/settings"),
+    # /api/speech/backends — where speech-to-text and text-to-speech go, and their keys: the owner's to set
+    ("GET", "/api/speech/backends"),
+    ("PUT", "/api/speech/backends"),
+    ("POST", "/api/speech/backends/{backend_id}/test"),
     # /api/stories
     ("GET", "/api/stories"),
     ("POST", "/api/stories"),
@@ -311,6 +320,12 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/tasks"),
     ("GET", "/api/tasks/{task_id}"),
     ("POST", "/api/tasks/{task_id}/stop"),
+    # /api/extensions (out-of-process Extensions: OAra Gym, OAra Voice — operator only)
+    ("GET", "/api/extensions"),
+    ("GET", "/api/extensions/traces/export"),
+    ("GET", "/api/extensions/{name}/status"),
+    ("POST", "/api/extensions/{name}/control/intent"),
+    ("POST", "/api/extensions/{name}/control/confirm"),
     # /api/telemetry
     ("GET", "/api/telemetry"),
     # /api/tools

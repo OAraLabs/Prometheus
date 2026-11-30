@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 148 paths
+## Daemon app — 158 paths
 
 | Path | Methods |
 |---|---|
@@ -55,6 +55,7 @@ one is the explanation.
 | `/api/devices/{device_id}/activity` | DELETE, POST |
 | `/api/devices/{device_id}/activity-start` | DELETE, PUT |
 | `/api/devices/{device_id}/computer` | PUT |
+| `/api/devices/{device_id}/origin` | PUT |
 | `/api/devices/{device_id}/profile` | PUT |
 | `/api/devices/{device_id}/push` | DELETE, PUT |
 | `/api/documents` | GET |
@@ -62,6 +63,11 @@ one is the explanation.
 | `/api/documents/edit` | POST |
 | `/api/documents/suggest` | POST |
 | `/api/events/recent` | GET |
+| `/api/extensions` | GET |
+| `/api/extensions/traces/export` | GET |
+| `/api/extensions/{name}/control/confirm` | POST |
+| `/api/extensions/{name}/control/intent` | POST |
+| `/api/extensions/{name}/status` | GET |
 | `/api/files` | GET |
 | `/api/files/read` | GET |
 | `/api/hello` | GET |
@@ -137,6 +143,10 @@ one is the explanation.
 | `/api/skills/{name}/pin` | DELETE, POST |
 | `/api/soul` | GET |
 | `/api/speech` | GET |
+| `/api/speech/backends` | GET, PUT |
+| `/api/speech/backends/{backend_id}/test` | POST |
+| `/api/speech/event` | POST |
+| `/api/speech/settings` | GET, PUT |
 | `/api/speech/speak` | POST |
 | `/api/speech/transcribe` | POST |
 | `/api/status` | GET |

@@ -185,6 +185,8 @@ The same callers as chat:
   the list pinned in `tests/test_route_access.py`.
 - **A daemon run with auth off** (empty token): open, like every other route.
 
+The voice settings routes (section 11) are the exception: the owner's only.
+
 The limits are chat's:
 
 - A scoped device can stream only a session it owns. The session path guard in `web/server.py` already answers 404
@@ -368,7 +370,54 @@ Settled with the charter's principles (safer option, capability gating, smallest
   count reaching zero. `agent_state` frames carry no id, so they only count turns and lift the `wait` limit; ending
   on the first `idle` would let a queued turn's frames end the wrong reply.
 
-## 11. Not in this version
+## 11. Voice settings: `GET` / `PUT /api/speech/settings`
+
+The owner's apps show and change the voice box's runtime settings: the speech-to-text model, the text-to-speech
+engine, the voice, the speed, the silence threshold and the silence gate. The daemon owns the box, so they pass through it
+(`speech/settings.py`, `web/speech_settings_routes.py`); no app talks to the box. Nothing is stored in the daemon: the
+box holds its settings, and the next read shows what it holds. A preview is `POST /api/speech/speak`, which sends no
+voice of its own, so it is heard with what the box now holds.
+
+```json
+{"version": 1,
+ "current": {"stt_model": "large-v3-turbo", "tts_engine": "kokoro", "voice": "af_heart", "speed": 1.0,
+             "silence_threshold": 0.5, "silence_gate_rms": 32.0},
+ "options": {"stt_models": ["large-v3-turbo"], "tts_engines": ["kokoro"], "voices": ["af_heart", "..."],
+             "speed": {"min": 0.5, "max": 2.0}, "silence_threshold": {"min": 0.1, "max": 0.9},
+             "silence_gate_rms": {"min": 0.0, "max": 1000.0}},
+ "fixed": ["stt_model"]}
+```
+
+`PUT` takes any of the six `current` fields (Beacon sends one at a time) and answers with the same record plus
+`changed`. Unknown fields, wrong types, names outside `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}`, and numbers outside the
+ranges are a 400 that never reaches the box; a value equal to the current one is not sent.
+
+- **Owner only.** Both routes are in `route_access.OPERATOR_ONLY`: the settings are the same for every device, so a
+  chat-only device gets `403 operator_only`.
+- **Which box.** The one the speech route speaks with: `tts`'s, else `stt`'s, with its key and timeout. The box's own
+  routes are `GET`/`PUT /v1/settings` and `GET /v1/voices` (the OAra voice plugin's settings surface).
+- **Loopback by default.** A box whose address is not this computer's own is refused (`403 remote_box`) unless
+  `speech.settings.allow_remote: true` (docs/design/extension-hooks.md, invariant 2).
+- **The silence threshold** is the box's voice-activity threshold (its speech probability), which decides where
+  speech ends in hands-free listening.
+- **The silence gate** (`silence_gate_rms`) is a separate knob: the box's level gate in front of speech-to-text (RMS
+  of 32768 full scale, 0 to 1000, 0 turns it off). A clip quieter than it is treated as silence and not transcribed.
+  A box that reports no gate shows `null` with the default range.
+- **Audit.** Every `PUT` that changes something, and every refused or failed one, writes one security-audit row
+  (`speech.settings`): ALLOW with the fields and values the box took, DENY with the refusal code and the field names
+  only. The row names the caller. A `PUT` that changes nothing writes none.
+- **The speech-to-text model is fixed** by the box (its whisper server runs the model it started with): shown, with
+  itself as the only option, and a change is `409 stt_model_fixed` without reaching the box.
+- **`tts.voice` in prometheus.yaml** is sent with every phrase, so it wins over the box's voice: it is shown as the
+  current voice and a change is `409 voice_pinned`, rather than taken by the box and never heard.
+- **The box's refusals** are passed on by code (`engine_not_running` 409, `unknown_voice` 400, ...) in the daemon's own
+  words; the box's text is never passed on (it can name its servers' addresses), nor are its warnings, which become
+  one sentence. A box that is down or refuses its key is `503 speech_unavailable`, as in section 7; a box with no
+  settings API is `501 settings_not_supported`.
+- **Never in an answer:** the box's address, its key, or the variable that holds it. Every value from the box is
+  checked for type, length and characters before it is passed on.
+
+## 12. Not in this version
 
 - Speech for other gateways (Telegram keeps its own voice replies), and for `POST /api/chat`, which sends no frames.
 - Reading a stored reply by its row id (an app can use `speak`).
@@ -376,3 +425,58 @@ Settled with the charter's principles (safer option, capability gating, smallest
 - Start/stop detection on the daemon: it stays on the device with the microphone, by the agreed design.
 - Moving the desktop app onto this route (its own step, after this ships).
 - The pieces watcher and `piece_status` frames.
+
+## 13. Voice backends: `GET` / `PUT /api/speech/backends`, `POST /api/speech/backends/{id}/test`
+
+The owner picks, from an app, where each half goes: an ordered list of backends per half, the first one that is up
+used and the rest the fallback order. No YAML editing (`speech/backends.py`, `speech/backend_changes.py`,
+`web/speech_backends_routes.py`).
+
+- **Presets.** `oara_voice` (the voice box; default `http://127.0.0.1:8015`, its bridge), `openai_compatible` (a
+  URL and a model, the OpenAI audio API), `elevenlabs` (text-to-speech only, at its fixed address: `POST
+  /v1/text-to-speech/{voice}?output_format=pcm_24000` with `xi-api-key`, the PCM wrapped as WAV here). Plain HTTP; no
+  vendor library.
+- **Which source a half uses.** `stt.url` / `tts.url` (or `whisper.url`) in prometheus.yaml first: that half is then
+  read-only here (`409 set_in_config`). Else the saved backends. Else an approved piece. A saved list, even one whose
+  every entry the address rules refuse, is the owner's choice: a piece is not quietly used instead.
+- **Stored.** Definitions in prometheus.yaml as one key, `speech.backends` (a JSON flow value), written with the
+  verified text edit of `PUT /api/model`. Keys in the env file through `set_env_values` (the path subscription plans
+  save their keys by), under a variable named from the daemon-minted id (`stt1`, `tts2`, ...). A
+  request never names a variable. An id is never used twice (`speech.backends.minted` keeps the last number per
+  half), and a backend whose `url` changes gets a new id: a variable is only ever paired with one backend at one
+  address, so a stream or test still bound to the old one never carries the key meant for the new address. The env file is written first; a failed config edit puts it back. A backend left
+  out of a `PUT` is removed with its key; a new id never inherits a key left under its variable.
+- **Write-only keys.** `api_key` sets, `clear_key: true` removes, neither keeps. Answers carry `key_set` only, never
+  the key or its variable. A changed `url` without a new key or `clear_key` is `409 key_for_other_host`: an old key
+  never follows its backend to a new host. URLs are read back (these routes are the owner's), never with a login or
+  query: one with either is refused when saved.
+- **Loopback by default.** A URL is this computer's only when it names `localhost`, 127.x or `::1` itself; any other
+  address or name (ElevenLabs included) needs `allow_remote: true` on that backend (`403 remote_backend`). A key over
+  plain HTTP goes only to an address the URL itself names as this computer or a mesh VPN IP (`400 plaintext_key`):
+  never a name, whose answer can change after it is saved (another network, a captive portal's DNS). A mesh VPN's
+  names work over HTTPS. A backend whose address no longer passes is left out at use, with one ERROR. A server's
+  error text is quoted in a log line only with its key, if it echoed it, taken out first.
+- **One writer at a time.** A `PUT` is refused (`409 config_changed`) when prometheus.yaml changed between its
+  reading and its writing (another route, a hand edit), so neither edit is lost silently.
+- **The fallback order.** Each transcription, `speak` stream and reply stream starts on the first backend that may
+  be used (`Voice.ready`): only `unreachable` and `refused` move down the list, never `rejected`, which is about the
+  request. A backend never checked is checked first when another follows it. A stream stays on the backend it
+  started on: a failure mid-reply ends it `unavailable`, as in section 7, and the next request moves on. Which one
+  served is never hidden: `backend` and `fallback` on `GET /api/speech`'s halves, the transcription answer and the
+  stream's `start` line. The daemon's own engines are still never a fallback here (D3).
+- **Checks.** `GET /api/speech` checks down the list only as far as the first backend that is up. ElevenLabs is
+  checked for reachability only, without its key (every keyed route costs credits); a refused key is learnt from a
+  call or a test. `GET /api/speech/backends` checks nothing.
+- **No proxy.** A saved backend's key never goes through a proxy variable, the system proxy or `~/.netrc`, on the
+  speech route or on Telegram's and the tools' calls (`trust_env=False`).
+- **The test route** makes one real request with the saved key (half a second of silence, or "Testing.") within
+  15 s, and answers `{id, ok, state, message?, ms}` in this route's words; the server's own text is never passed on.
+  The read-only `config` and `piece` rows are in both halves, so their test takes `?half=stt|tts`.
+- **Elsewhere.** Telegram voice notes and the `tts` / speech-to-text tools (`voice_remote.remote_settings`) use the
+  first saved `oara_voice` / `openai_compatible` backend of a half, between prometheus.yaml's url and a piece, with
+  their own local fallback as before. ElevenLabs is the speech route's only.
+- **The settings pass-through** (section 11) answers `501 settings_not_supported` when the backend in use is a saved
+  one that is not `oara_voice`.
+- **Owner only.** All three routes are in `route_access.OPERATOR_ONLY`.
+
+The full client contract (fields, presets and every error code) is in the PR that added these routes.

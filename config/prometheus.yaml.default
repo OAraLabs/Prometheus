@@ -127,7 +127,7 @@ model:
   # Non-read-only flail with divergence disabled still rides to this cap.
   max_tool_iterations: 500              # Max tool calls per user message before hard stop (local/llama)
   max_tool_iterations_cloud: 500        # Cloud (tier=off) cap. EQUAL to local since 2026-09-07: one ceiling per session, so a turn that routes to cloud mid-run does not change its iteration budget. Cost is governed by the budget/quota layer + the provider plan, not by this backstop.
-  max_turns: 200                        # Max MODEL ROUNDS in one turn (a round can carry several tool calls). Reaching it is a budget stop, not a failure: the turn's work is kept and saved, and the next message continues from it (#774).
+  max_turns: 500                        # Max MODEL ROUNDS in one turn (a round can carry several tool calls). Reaching it is a budget stop, not a failure: the turn's work is kept and saved, and the next message continues from it (#774).
 
 # Assembly-time context compaction (the relief valve). Sprint 2 (OAra):
 # this was config-dark since birth — the compactor only exists when
@@ -826,6 +826,24 @@ tts:
   voice: ""                # the server's voice name; empty = the server's default
   timeout_seconds: 60
 
+# The voice box's runtime settings (voice, speed, engine, silence threshold),
+# read and changed by the owner through GET/PUT /api/speech/settings (Beacon's
+# Voice panel). They go to the box the tts: (else stt:) block above names.
+# Only a box on this computer (a loopback address) is reached unless
+# allow_remote is true: changing a box's settings is a control act, and a box
+# on another machine is opted in on purpose.
+#
+# Voice backends, set from the owner's apps (GET/PUT /api/speech/backends,
+# Beacon's Voice panel): per half, an ordered list (the first one that is up
+# is used, the rest are the fallback order). The daemon writes this line
+# itself; the keys go to the env file, never here. A stt.url / tts.url above
+# wins for its half. A backend not on this computer needs allow_remote: true
+# on that backend.
+speech:
+  settings:
+    allow_remote: false
+  backends: {"stt": [], "tts": []}
+
 # NOTE — this section was named `model_router:` before GRAFT-ROUTER-WIRE v3.
 # The old key is no longer shipped here because nothing reads it: a config
 # that still carries one gets a boot WARNING from create_model_router() and
@@ -1294,8 +1312,9 @@ web:
   bind:                  # e.g. "127.0.0.1"
 
   # Reverse proxies whose X-Forwarded-For / X-Forwarded-Proto headers are
-  # believed: addresses or networks, e.g. ["127.0.0.1"] for a tunnel or
-  # `tailscale serve` on this machine, or ["10.0.0.0/8"]. Empty (the default)
+  # believed: addresses or networks, e.g. ["127.0.0.1"] for a tunnel on this
+  # machine, or ["10.0.0.0/8"]. NOT for `tailscale serve`: that has its own
+  # `tailscale` block below, and a loopback entry here turns it off. Empty (the default)
   # believes NO forwarded header: the address every rate limit and every
   # same-machine check uses is the TCP peer, so a client cannot choose its own
   # by sending a header. An entry that would believe everyone (`*`, 0.0.0.0/0)
@@ -1311,8 +1330,23 @@ web:
   # reverse proxy's public name (the proxy must pass the Host header on). A name
   # that is not listed here is refused with 421 `host_not_mine`, on purpose: a
   # relay at another name must not get a signature for it. Names are never
-  # looked up in DNS. Plain host names or IP addresses only, no port.
+  # looked up in DNS. Plain host names or IP addresses only, no port. The one
+  # name `tailscale.name` below is set up for is added by the daemon itself.
   identity_hosts: []
+
+  # HTTPS over Tailscale with `tailscale serve`: the daemon stays on this
+  # machine (bind: 127.0.0.1) and Serve answers the tailnet over HTTPS with the
+  # machine's real certificate, relaying to the daemon. `oara tailscale setup`
+  # writes this block for you (see docs/guide/install.md, "HTTPS over Tailscale");
+  # it is off until `enabled: true`, and it needs an API token. `name` is this
+  # machine's tailnet name, lowercase, `<machine>.<tailnet>.ts.net` (it goes into
+  # public certificate-transparency logs). The two ports are the ones Serve
+  # listens on, different from each other.
+  tailscale:
+    enabled: false
+    name:                # e.g. "my-server.tail1234.ts.net"
+    rest_port: 443
+    ws_port: 8443
 
 # Image generation — the image_generate tool's backend selection + per-backend
 # settings. CLOUD EXPANSION (2026-07) adds the PAID DashScope backend (WAN 2.5).
@@ -1654,6 +1688,19 @@ mcp:
   # Populated in the live config; empty here.
 hooks: {}
 
+# Blackboard (coordination pillar) — experimental, off by default. The
+# protocol draft is docs/contracts/blackboard.md. run_events.enabled wires
+# the hooks/1.1 run-level events (D17): terminal coding-run task signals
+# become run_finished / run_failed for whatever hooks subscribe above
+# (observe-only; a pillar's actions go through the daemon API under the
+# gate, never through a hook response). With it false nothing is
+# subscribed and no payload is built. The other run events (run_started,
+# worker_escalated, worker_context_pressure, merge_result, mission_amended)
+# land with their own PRs; the names exist on HookEvent already.
+blackboard:
+  run_events:
+    enabled: false
+
 evals:
   results_dir: "~/.prometheus/eval_results"
   skip_network_tasks: true
@@ -1794,3 +1841,23 @@ escalation:
   max_tokens: 4096
   teacher_model:            # required — no code default
   teacher_provider: anthropic
+
+# ACP — the Agent Client Protocol at the edge (EXPERIMENTAL, off by default).
+# Editors and outside agents speak ACP v2 to Prometheus; the internal session
+# model is unchanged. With enabled: false nothing in prometheus/acp/ runs and
+# no route imports it. Design: docs/design/acp-core.md. Approvals over ACP
+# are a lower-trust channel: ordinary actions only, critical ones never
+# (docs/design/acp-approval-channel.md).
+acp:
+  enabled: false
+  # Outside agents Prometheus may DRIVE as an ACP client (the registry ships
+  # EMPTY; each entry is an explicit operator grant, like a paired device).
+  # A driven agent's permission requests go through the same gate as
+  # Prometheus's own tool calls: a gate ALLOW answers the agent directly
+  # (audited, naming the agent), a gate APPROVE asks the owner approve-once;
+  # nothing outside this registry launches. Example:
+  #   clients:
+  #     claude-code:
+  #       command: ["claude-code-acp"]
+  #       description: "Claude Code over ACP"
+  clients: {}

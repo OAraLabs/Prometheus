@@ -6,7 +6,11 @@ The decision table, verbatim from the spec:
                                  phone is the point. Category APPROVAL,
                                  time-sensitive, mutable-content.
   turn_completed               → only to devices with NO live WS client. TURN.
-  task_completed / task_failed → only when no live WS client. TASK.
+  task_completed / task_failed → only when no live WS client. TASK. At most
+                                 one per device per session per
+                                 kind per ``TASK_ALERT_WINDOW_SECONDS``: a turn that
+                                 starts tasks in a loop is one alert, not one
+                                 per task.
   coding_complete              → only when no live WS client. TASK.
   a NEW pause (engine/pause.py)  → owner devices with no live WS client, one
                                  alert "Prometheus paused", no category
@@ -55,6 +59,15 @@ ACTIVITY_THROTTLE_SECONDS = 10.0
 #: How many approval requests the dispatcher remembers it pushed, and to which devices, so that the end of one can
 #: take its notification back (``_push_resolved``). Requests expire in minutes; this is far more than are ever open.
 PUSHED_REQUESTS_REMEMBERED = 512
+#: A background task's end alerts a device at most once per session in this many seconds (completed and failed
+#: have a window each, so a failure after a success still alerts). A model that runs
+#: ``task_create`` in a loop (2026-11-30: one Telegram turn ended about 230 tasks in 12 minutes, and the phone got an
+#: alert for each) is one alert; the rest are counted in the log. Approvals, pauses, turn ends and coding runs are
+#: not throttled here.
+TASK_ALERT_WINDOW_SECONDS = 120.0
+#: Throttled kinds, and how many (device, session) pairs are remembered for the window.
+_THROTTLED_KINDS = frozenset({"task_completed", "task_failed"})
+TASK_ALERTS_REMEMBERED = 512
 
 # Signal kinds → notification category. approval_pending is handled apart.
 _QUIET_KINDS = {
@@ -125,6 +138,8 @@ class PushDispatcher:
         # request_id -> how it ended, for requests that ended while (or before) their approval push was still going
         # out: a device the fan-out reaches after the end is cleared at once instead of being left with a live Approve.
         self._ended: OrderedDict[str, str] = OrderedDict()
+        # (device_id, session_id or "", kind) -> wall time of the last task-end alert to that device for that session.
+        self._task_alerted_at: OrderedDict[tuple[str, str, str], float] = OrderedDict()
         # Whether a name is a registered tool (set by the launcher from the tool registry). A turn's ``detail`` is
         # a tool name only when it is one; None means nothing is: the generic word (push/job_activity.py).
         self.known_tool: Callable[[str], bool] | None = None
@@ -381,7 +396,26 @@ class PushDispatcher:
             # push; a device whose socket died (backgrounded phone) does.
             if target.id in live:
                 continue
+            if kind in _THROTTLED_KINDS and self._task_alert_throttled(target.id, kind, payload):
+                continue
             await self._deliver(target, body)
+
+    def _task_alert_throttled(self, device_id: str, kind: str, payload: dict) -> bool:
+        """True when *device_id* already had a *kind* alert for this session inside the window (the send is then
+        skipped and logged). Otherwise remembers this one and says False. Counted at the attempt, not the
+        delivery, so a run of failed sends cannot become a run of retries either."""
+        key = (device_id, str(payload.get("session_id") or ""), kind)
+        now = self._now()
+        last = self._task_alerted_at.get(key)
+        if last is not None and now - last < TASK_ALERT_WINDOW_SECONDS:
+            logger.info("push TASK → device %s: skipped (%s alerted for this session %.0fs ago)",
+                        device_id, kind, now - last)
+            return True
+        self._task_alerted_at[key] = now
+        self._task_alerted_at.move_to_end(key)
+        while len(self._task_alerted_at) > TASK_ALERTS_REMEMBERED:
+            self._task_alerted_at.popitem(last=False)
+        return False
 
     # ------------------------------------------------------------------
     # Live Activity (bridge-emitted events, not bus signals)

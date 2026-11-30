@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -18,16 +19,32 @@ from typing import Any
 from uuid import uuid4
 
 from prometheus.engine.tool_context import RUN_SESSION
+from prometheus.permissions import approver as _approver
 from prometheus.permissions.approver import Approver
 from prometheus.permissions.argument_view import (
     MAX_ARGUMENTS,
     format_arguments,
-    redact_arguments,
+    render_arguments,
     view_was_cut,
 )
 from prometheus.permissions.critical import is_critical
 
 logger = logging.getLogger(__name__)
+
+
+#: The one shape of a request id, minted by :func:`new_request_id` for every queue (the approval queue, the
+#: computer-use channel, hold lifts). The REST approve and deny routes take nothing else (web/server.py).
+_REQUEST_ID = re.compile(r"[0-9a-f]{8}")
+
+
+def new_request_id() -> str:
+    """A fresh request id: 8 lowercase hex characters."""
+    return uuid4().hex[:8]
+
+
+def is_request_id(value: Any) -> bool:
+    """Is *value* a request id as :func:`new_request_id` makes them? Not ``all``, not a scope word, nothing else."""
+    return isinstance(value, str) and _REQUEST_ID.fullmatch(value) is not None
 
 
 #: SPRINT-CONSENT Phase 4. Was 300 (5 minutes), and the field incident is the
@@ -113,6 +130,10 @@ class PendingAction:
     #: The arguments were cut or masked when captured (``argument_view.view_was_cut``): what a surface shows
     #: is not the whole call, so it is answered in the app (``permissions/critical.py``).
     arguments_cut: bool = False
+    #: Something a person would want to see was NOT sent (``argument_view.RenderedArguments.left_out``: an argument named
+    #: ``_x`` left out, a value cut, an overflow, a worker's unsent arguments; a mask alone is not). This is the wire's
+    #: ``arguments_cut`` (``serialize_pending``); the field above is the broader "answer it in the app" reason.
+    arguments_left_out: bool = False
     #: What the owner's critical lists matched at capture, from the RAW arguments (``CriticalRules.matches``).
     critical_matches: tuple[str, ...] = ()
     #: The chat the prompt went to (Telegram), so a withdrawal is told where the request was asked. None: no chat.
@@ -419,6 +440,10 @@ class ApprovalQueue:
     constructor argument now, so that queue can no longer be built.
     """
 
+    #: True on a channel that exists for prompts of its OWN kind (desktop tasks, hold lifts) and answers them only
+    #: through a person check. ``worker_queue`` prefers a queue where this is False.
+    own_prompts_only = False
+
     def __init__(
         self,
         *,
@@ -564,6 +589,11 @@ class ApprovalQueue:
             # None means "this call had no arguments worth showing", which is
             # different from {} and Beacon may render the difference.
             "arguments": action.arguments,
+            # ONLY when something a person would want to see was not sent (a key left out, a value cut, an overflow, a
+            # worker's unsent arguments), and absent otherwise, never false: a client that does not know the field
+            # reads nothing, and a call with nothing left out is as before. A mask alone is not one (the value is
+            # there, and says ``***``).
+            **({"arguments_cut": True} if action.arguments_left_out else {}),
             # A desktop task's prompt says which task and session asked, and
             # that it is approve-once. ABSENT for every other request, so no
             # existing payload changes shape.
@@ -688,8 +718,11 @@ class ApprovalQueue:
             # not approved on a view that leaves some out.
             logger.warning("approval for %s refused: %d arguments cannot be shown", tool_name, len(arguments))
             return ApprovalResult.DENIED
-        request_id = uuid4().hex[:8]
-        view = redact_arguments(arguments, wire=worker_task_id is not None)
+        request_id = new_request_id()
+        # A desktop action (the gate passes its extent) carries three validated handles on every call: left out of its view.
+        rendered = render_arguments(arguments, wire=worker_task_id is not None,
+                                    desktop=grant_computer_action is not None)
+        view = rendered.view
         action = PendingAction(
             request_id=request_id,
             tool_name=tool_name,
@@ -705,6 +738,7 @@ class ApprovalQueue:
             arguments=view,
             # What the view itself says it masked, cut or left out: the ⚠ line or the overflow row (argument_view).
             arguments_cut=view_was_cut(view),
+            arguments_left_out=rendered.left_out,
             critical_matches=self._critical_rules().matches(tool_name, arguments, grant_file_path),
             session_id=session_id or RUN_SESSION.get(),
             once_only=once_only,
@@ -712,91 +746,94 @@ class ApprovalQueue:
             notify_chat=chat_id or self._default_chat_id,
         )
         self._register(action)
-        await self._emit("approval_pending", self.serialize_pending(action))
-
-        # Send notification via Telegram
-        target_chat = chat_id or self._default_chat_id
-        if self._telegram and target_chat:
-            # The bare forms lead: when this is the only pending request the
-            # id is optional, and copying an 8-hex id back is precisely the
-            # friction that made operators type `/approve` alone and get
-            # usage text instead of an approval.
-            # Each scope verb is offered WITH the extent it would grant.
-            # "session" is gone: there is one gate per process and _grants is
-            # never cleared, so it never meant a session — "until restart" is
-            # the true boundary and states it at consent time.
-            # PRESENTATION ONLY — ``prospective_extents`` is unchanged and is
-            # still the single source of the extents. What moved is WHERE they
-            # are rendered.
-            #
-            # The prompt carried all four verb+extent lines on EVERY request:
-            # eleven non-blank lines, four of them repeating the same two
-            # paths twice each. Grants are rare and approve-once is common, so
-            # the common case was paying the rare case's cost every time.
-            #
-            # The four lines now live behind ``/remember``, which reproduces
-            # them verbatim. ⚠ THE VERB AND ITS EXTENT STAY ON ONE LINE, there
-            # and here — that is the property this sprint exists to hold
-            # (consent obtained under a false description), and a menu that
-            # named the verbs while deferring their extents to a second round
-            # trip would reintroduce exactly the defect. The round trip costs
-            # a message only when a lasting grant is actually wanted.
-            extents = prospective_extents(action)
-            lines = [
-                "Permission requested:",
-                f"Tool: {tool_name}",
-                f"Action: {description}",
-            ]
-            # THE ARGUMENTS BEING APPROVED. Above the verbs, not below them:
-            # for `type_text` the arguments ARE the decision, and a prompt
-            # that puts the answer options before the thing being decided
-            # invites the reflex answer. Already redacted and truncated at
-            # construction — `action.arguments` is never raw.
-            arg_lines = format_arguments(action.arguments)
-            if arg_lines:
-                lines.append("With:")
-                lines.extend(arg_lines)
-            lines += [
-                "",
-                "/approve — approve this ONCE (or /deny)",
-            ]
-            if extents:
-                lines.append(
-                    "/remember — options that create a lasting grant"
-                )
-            # ``/approve all`` is offered ONLY when it differs from
-            # ``/approve``, and never without its extent. See the module note
-            # on why it is not hidden behind /remember: it creates no grant.
-            n_pending = len(self.pending)
-            if n_pending > 1:
-                lines.append(
-                    f"/approve all — approve the {n_pending} pending requests, "
-                    f"once each; creates no lasting grant"
-                )
-            lines += [
-                "",
-                f"Expires in {_humanise_window(self._timeout)} if unanswered.",
-                f"id: {request_id} (only needed if several are pending)",
-            ]
-            msg = "\n".join(lines)
-            try:
-                await self._telegram.send(target_chat, msg, parse_mode=None)
-            except Exception as exc:
-                logger.warning("Failed to send approval request: %s", exc)
-
-        # Wait for response or timeout. The pop is in a FINALLY (D14): a
-        # caller cancelled while it waited — a stopped desktop task, a
-        # shut-down turn — used to leave its request pending forever, still
-        # answerable, with nothing waiting on the answer.
+        # From here the request is listed, so EVERY way out of this call must end it: the signal and the chat notice
+        # below are awaits too, and a cancelled asker (a worker whose call dropped or whose process ended) used to
+        # leave the entry pending in the window before the wait began: listed, unanswerable, nothing to pop it.
         try:
+            await self._emit("approval_pending", self.serialize_pending(action))
+
+            # Send notification via Telegram
+            target_chat = chat_id or self._default_chat_id
+            if self._telegram and target_chat:
+                # The bare forms lead: when this is the only pending request the
+                # id is optional, and copying an 8-hex id back is precisely the
+                # friction that made operators type `/approve` alone and get
+                # usage text instead of an approval.
+                # Each scope verb is offered WITH the extent it would grant.
+                # "session" is gone: there is one gate per process and _grants is
+                # never cleared, so it never meant a session — "until restart" is
+                # the true boundary and states it at consent time.
+                # PRESENTATION ONLY — ``prospective_extents`` is unchanged and is
+                # still the single source of the extents. What moved is WHERE they
+                # are rendered.
+                #
+                # The prompt carried all four verb+extent lines on EVERY request:
+                # eleven non-blank lines, four of them repeating the same two
+                # paths twice each. Grants are rare and approve-once is common, so
+                # the common case was paying the rare case's cost every time.
+                #
+                # The four lines now live behind ``/remember``, which reproduces
+                # them verbatim. ⚠ THE VERB AND ITS EXTENT STAY ON ONE LINE, there
+                # and here — that is the property this sprint exists to hold
+                # (consent obtained under a false description), and a menu that
+                # named the verbs while deferring their extents to a second round
+                # trip would reintroduce exactly the defect. The round trip costs
+                # a message only when a lasting grant is actually wanted.
+                extents = prospective_extents(action)
+                lines = [
+                    "Permission requested:",
+                    f"Tool: {tool_name}",
+                    f"Action: {description}",
+                ]
+                # THE ARGUMENTS BEING APPROVED. Above the verbs, not below them:
+                # for `type_text` the arguments ARE the decision, and a prompt
+                # that puts the answer options before the thing being decided
+                # invites the reflex answer. Already redacted and truncated at
+                # construction — `action.arguments` is never raw.
+                arg_lines = format_arguments(action.arguments)
+                if arg_lines:
+                    lines.append("With:")
+                    lines.extend(arg_lines)
+                lines += [
+                    "",
+                    "/approve — approve this ONCE (or /deny)",
+                ]
+                if extents:
+                    lines.append(
+                        "/remember — options that create a lasting grant"
+                    )
+                # ``/approve all`` is offered ONLY when it differs from
+                # ``/approve``, and never without its extent. See the module note
+                # on why it is not hidden behind /remember: it creates no grant.
+                n_pending = len(self.pending)
+                if n_pending > 1:
+                    lines.append(
+                        f"/approve all — approve the {n_pending} pending requests, "
+                        f"once each; creates no lasting grant"
+                    )
+                lines += [
+                    "",
+                    f"Expires in {_humanise_window(self._timeout)} if unanswered.",
+                    f"id: {request_id} (only needed if several are pending)",
+                ]
+                msg = "\n".join(lines)
+                try:
+                    await self._telegram.send(target_chat, msg, parse_mode=None)
+                except Exception as exc:
+                    logger.warning("Failed to send approval request: %s", exc)
+
+            # Wait for response or timeout. The pop is in a FINALLY (D14): a
+            # caller cancelled while it waited — a stopped desktop task, a
+            # shut-down turn — used to leave its request pending forever, still
+            # answerable, with nothing waiting on the answer.
             async with self._worker_clock_for(action):
                 await self._wait_for_answer(action, request_id, target_chat)
-        except asyncio.CancelledError:
-            # The asker was cancelled while it waited: the turn that raised this request ended (a stopped turn, a
-            # parent whose subagent was waiting, a shut-down loop). Nothing is left to act on an answer, so say
-            # so the way a worker's end does (``withdraw``): every client drops the card, the chat that was asked
-            # is told, and a resolution row is written. Until #791 this popped the request silently, so a card
-            # and a Telegram prompt stayed up for a request that was already gone.
+        except BaseException:
+            # The asker was cancelled (a CancelledError is not an Exception), or failed, before or while it waited:
+            # the turn that raised this request ended (a stopped turn, a parent whose subagent was waiting, a
+            # shut-down loop, a worker whose call dropped). Nothing is left to act on an answer, so say so the way a
+            # worker's end does (``withdraw``): every client drops the card, the chat that was asked is told, and a
+            # resolution row is written. A request that already has an answer keeps it (``withdraw`` leaves it).
             await self._withdraw_asker_gone(request_id)
             raise
         finally:
@@ -943,6 +980,24 @@ class ApprovalQueue:
         if action is None or request_id in self._finished:
             # Gone, or already answered and waiting for its waiter to pop it: a second answer resolves nothing.
             return False
+        # ACP IS A LOWER-TRUST CHANNEL (the approval rule, decided 2026-11-25).
+        # A paired ACP client may approve ordinary actions; anything CRITICAL
+        # (permissions/critical.py — desktop, hold lifts, cut arguments, long
+        # descriptions, the owner's critical lists) is answered only from a
+        # paired Beacon device or the owner's chat, never over ACP. Refused
+        # HERE, in the one queue every surface reaches, so no route can forget
+        # it; the request stays PENDING for a person to answer.
+        if by.kind == _approver.ACP and is_critical(action):
+            logger.warning("approval %s: refused a CRITICAL approval over ACP from %s", request_id, by.label)
+            return False
+        # ACP APPROVALS ARE ONCE ONLY (D13 amended 2026-11-26). An ACP answer
+        # never carries a lasting scope and never creates a remembered grant:
+        # lasting grants come only from Beacon or the owner's chat. Refused
+        # here, before any mutation, so no surface can mint or persist a grant
+        # from an ACP answer — the request stays PENDING for a person.
+        if by.kind == _approver.ACP and ((scope is not None and scope != SCOPE_ONCE) or grant is not None):
+            logger.warning("approval %s: refused a lasting scope/grant over ACP from %s", request_id, by.label)
+            return False
         action._result = ApprovalResult.APPROVED
         action._event.set()
         self._remember_end(request_id, "approved")
@@ -981,8 +1036,12 @@ class ApprovalQueue:
         return True
 
     def list_pending(self) -> list[PendingAction]:
-        """Return all pending approval requests."""
-        return list(self.pending.values())
+        """Return all pending approval requests: those with no answer yet.
+
+        A request that has an answer is not pending, whether or not its waiter has popped it from ``pending`` yet
+        (``_finished`` holds it from the moment it is answered, expired or withdrawn), so a client is never shown a
+        card that cannot be answered."""
+        return [a for rid, a in self.pending.items() if rid not in self._finished]
 
     # -- withdrawal: the asker is gone ------------------------------------------------------------------------------
 
@@ -1000,6 +1059,10 @@ class ApprovalQueue:
 
         action = self.pending.pop(request_id, None)
         if action is None:
+            return False
+        if request_id in self._finished:
+            # Already answered (or expired) and only waiting for its waiter to pop it: that answer stands. A
+            # withdrawal must not turn an approval into a denial after the fact, or tell clients a second story.
             return False
         action._result = ApprovalResult.DENIED
         action._event.set()
@@ -1102,7 +1165,13 @@ class ApprovalQueues:
         return None
 
     def list_pending(self) -> list[PendingAction]:
-        return list(self.pending.values())
+        """Each queue's own pending requests (its ``list_pending`` leaves out any that already has an answer)."""
+        merged: dict[str, PendingAction] = {}
+        for q in self._queues:
+            lister = getattr(q, "list_pending", None)
+            if lister is not None:
+                merged.update({a.request_id: a for a in lister()})
+        return list(merged.values())
 
     @property
     def _security_gate(self) -> Any:
@@ -1156,6 +1225,37 @@ class ApprovalQueues:
         for q in self._queues:
             withdrawn += await q.withdraw_all(why=why)
         return withdrawn
+
+
+def worker_queue(surface: Any) -> Any | None:
+    """The queue a spawned worker's request is filed in: the gate-wide queue when there is one.
+
+    A worker's request is an ordinary tool-approval request, answered under the rules of the gate-wide queue (a
+    device token, never the API token: ``approve_action``). The desktop channel and the hold-lift channel are
+    queues of their OWN prompts, answered only by a person marked for them; a worker's request filed there (what
+    ``queues[0]`` gave when ``security.approval_queue.enabled`` is false, which is how Prometheus ships: the
+    hold-lift channel is always built) met their person check, and an owner device with no computer-use mark was
+    refused. So the gate-wide queue is looked for first, through any nesting. With none, a channel still hosts the
+    request (a worker can still ask), and the channel does not person-check what is not its own prompt.
+    """
+    flat: list[Any] = []
+
+    def walk(q: Any) -> None:
+        if q is None:
+            return
+        inner = getattr(q, "queues", None)
+        if inner is not None and not hasattr(q, "request_approval"):
+            for sub in inner:
+                walk(sub)
+        else:
+            flat.append(q)
+
+    walk(surface)
+    askable = [q for q in flat if hasattr(q, "request_approval")]
+    for q in askable:
+        if not getattr(q, "own_prompts_only", False):
+            return q
+    return askable[0] if askable else None
 
 
 def is_desktop_request(action: Any) -> bool:
