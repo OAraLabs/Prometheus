@@ -1,3 +1,5 @@
+![The banner oara daemon prints on a terminal: the PROMETHEUS wordmark, the line “a fire you own doesn't go out”, then the port it listens on, the model it serves and where to get Beacon](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/term-startup-banner.svg)
+
 # Prometheus
 
 [![GitHub stars](https://img.shields.io/github/stars/OAraLabs/Prometheus?style=social)](https://github.com/OAraLabs/Prometheus/stargazers)
@@ -11,9 +13,9 @@ Prometheus is an AI agent that runs as a daemon on hardware you own, and keeps w
 
 > If Prometheus is useful to you, or any of this code helps your own project, a ⭐ on the repo helps other people find it.
 
-![Beacon's Mission home — the Armilla telemetry sphere beside Mission Control: agent state, scheduled jobs, local backends, and tool-call telemetry](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/panel-mission-home.png)
+![Beacon on two devices reading the same daemon: on the desktop, the Mission home, with the Armilla telemetry sphere beside Mission Control (agent state, scheduled jobs, local backends and tool-call telemetry); on an iPhone, Beacon iOS's Status screen, with the same sphere, an ONLINE chip and the daemon idle](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/readme-hero-two-device.png)
 
-*The counters in this screenshot are one rig's, not a benchmark. SENTINEL shows as active because that rig turned it on; it ships off.*
+*Beacon's Mission home on the desktop (macOS / Linux) and Beacon iOS (public beta) on its Status screen, both connected to the same daemon. The counters are one rig's, not a benchmark. SENTINEL shows as active because that rig turned it on; it ships off.*
 
 Prometheus is two pieces that pair with a 6-digit code:
 
