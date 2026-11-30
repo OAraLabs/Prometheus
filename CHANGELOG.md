@@ -11,6 +11,7 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 - README: the page (and so the PyPI page) opens with an image of the banner `oara daemon` prints on a terminal, rendered from `prometheus.banner.render_banner` by `scripts/render_startup_banner_svg.py` (`--check` exits 1 when the card is stale; a test holds the checked-in card to a fresh render, ignoring version numbers).
 - README: the hero image shows Beacon on two devices, the desktop's Mission home and Beacon iOS's Status screen, both connected to the same daemon. The caption covers both screens.
 - Memory store: a tool result that microcompaction trims during a run is now stored whole in lcm.db. Microcompaction cut old results to an excerpt in place, on the same message objects the session later persisted, so a run with five or more tool rounds on a local tier stored its earliest results as `[microcompacted] …` excerpts, and `lcm_grep`, `lcm_expand`, the memory extractor and trace exports read those. The model still sees the excerpt; only lcm.db gets the whole result, redacted on insert as before, and no request or API/WS frame carries it. Rows already stored trimmed cannot be recovered.
+- Docs: the in-repo gym is called the Tool-Calling Bench in the README and docs (it measures and collects), so it is not confused with the separate OAra Gym extension, where the training step lives (early). Code paths, `gym/`, `prometheus.gym` and `/pairs` are unchanged.
 
 ## 0.9.27 (2026-11-30)
 
