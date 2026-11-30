@@ -80,7 +80,7 @@ from prometheus.computer.driver import (
     DriverUnavailable,
     StaleSnapshot,
 )
-from prometheus.computer.types import Element, Observation
+from prometheus.computer.types import Element, Observation, WindowCapture
 from prometheus.permissions.computer_schema import DELIVERY_BACKGROUND
 
 logger = logging.getLogger(__name__)
@@ -195,6 +195,8 @@ class CuaDriverAdapter:
         #:    failure is loud rather than silent — which is why this is a gap
         #:    and not a defect.
         self._snapshots: dict[tuple[int, int], str] = {}
+        #: Why a window's snapshot was dropped after an action failed, so the next refusal can say so.
+        self._dropped: dict[tuple[int, int], str] = {}
         #: Windows whose CURRENT snapshot was unusable (empty or degraded),
         #: and why. ``act`` refuses them: the wrapped-tool path reaches
         #: ``act`` without a candidate table, so the refusal cannot live only
@@ -395,6 +397,7 @@ class CuaDriverAdapter:
         # The NEW snapshot is current whether or not it is usable: the driver
         # has invalidated every earlier token for this window either way.
         self._snapshots[key] = snapshot_id
+        self._dropped.pop(key, None)
         if unusable:
             self._unusable[key] = unusable
         else:
@@ -425,6 +428,62 @@ class CuaDriverAdapter:
                 any(_is_web_or_document(e) for e in raw) if raw else None),
         )
 
+    def capture(
+        self, target: str, app: str, pid: int, window_id: int, *,
+        max_dimension: int,
+    ) -> WindowCapture:
+        """One window-scoped snapshot WITH its pixels (PR 6b, design §5.2.5).
+
+        The SAME ``get_window_state`` call ``observe`` makes, with the
+        screenshot turned on — one call, so the tree the password check reads
+        and the pixels a person sees describe the same moment. Two rules make
+        this safe and both are enforced here, not downstream:
+
+        * **The whole walk, tokenless nodes included.** ``observe`` filters to
+          token-bearing elements (only those are addressable); the password
+          check must see nodes a filter would drop, because a password field
+          is exactly such a node. So ``roles`` keeps every node's role.
+        * **It invalidates the snapshot.** This call mints a new snapshot, so
+          every element token the loop holds dies — ``_forget`` it, same as a
+          failed observe. Safe in the run only because a capture happens after
+          the step executed and the next step re-observes; a capture that let
+          the old snapshot stand would arm a stale-token action.
+
+        Returns a ``WindowCapture`` (our type) — the SDK never escapes this
+        method, which is why the whole rule engine in ``thumbnails.py`` is
+        CI-coverable with no SDK installed.
+
+        ⚠ NOT VERIFIED ON 0.28.2: whether ``images`` is populated inline or
+        only ``screenshot_file_path`` is set. We read ``images[0]`` and never
+        the file path — a screenshot on disk is a second copy of the desktop
+        whose lifetime we do not control. If the on-box check shows ``images``
+        empty on 0.28.2, the fix is here and only here.
+        """
+        self._assert_target(target)
+        self.start()
+        key = (pid, window_id)
+        try:
+            out = self._await(self._driver.get_window_state(
+                _window_state_input(
+                    self._sdk, pid=pid, window_id=window_id,
+                    session=self._session,
+                    include_screenshot=True, max_dimension=max_dimension)))
+        except DriverUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # A capture that failed or timed out may still have minted a new
+            # snapshot. Forget it — the record can no longer be vouched for.
+            self._forget(key)
+            raise DriverUnavailable(
+                f"capture failed on {target}: "
+                f"{exc.__class__.__name__}: {exc}"
+            ) from exc
+
+        # Whatever came back, the OLD snapshot is superseded: fail closed.
+        self._forget(key)
+
+        return _window_capture(out, target, app, pid, window_id)
+
     def act(self, verb: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Dispatch one bounded action, and rule on what came back."""
         self._assert_target(arguments.get("target", self._target))
@@ -439,9 +498,27 @@ class CuaDriverAdapter:
         #
         # ⚠ AND BEFORE start(), so a call that was always going to be refused
         # does not spin up the Cua runtime on its way to being refused.
+        builder = _BUILDERS.get(verb)
+        if builder is None:
+            # Not a generic dispatch: a verb with no builder is one this
+            # adapter deliberately does not implement. Checked first, so an
+            # observe or verify sent here hears that, not "observe first".
+            raise DriverUnavailable(
+                f"{verb!r} is not implemented by this adapter (implemented: "
+                f"{', '.join(sorted(_BUILDERS))})"
+            )
         snapshot = arguments.get("snapshot_id")
         current = self._snapshots.get(key)
-        if snapshot and current is None:
+        if not snapshot:
+            # Every action names the observation it was built from; an empty one would skip both checks below.
+            raise StaleSnapshot(
+                f"{verb} names no observation (snapshot_id is empty) — observe before acting")
+        if current is None and key in self._dropped:
+            raise StaleSnapshot(
+                f"{self._dropped[key]}, so its observation of pid {pid} window "
+                f"{window_id} was dropped — observe again before acting on this window"
+            )
+        if current is None:
             # NO RECORD IS "CANNOT DETERMINE", NOT "FRESH". This read
             # `if snapshot and current and ...`, so a missing record made the
             # whole check evaporate and the action went to the driver
@@ -474,19 +551,15 @@ class CuaDriverAdapter:
             )
         self.start()
 
-        builder = _BUILDERS.get(verb)
-        if builder is None:
-            # Not a generic dispatch: a verb with no builder is one this
-            # adapter deliberately does not implement.
-            raise DriverUnavailable(
-                f"{verb!r} is not implemented by this adapter (implemented: "
-                f"{', '.join(sorted(_BUILDERS))})"
-            )
         method_name, make_input = builder
         try:
-            result = self._await(_dispatch(
-                self._driver, method_name,
-                make_input(self._sdk, arguments, self._session)))
+            action_input = make_input(self._sdk, arguments, self._session)
+        except (KeyError, AttributeError, TypeError, ValueError) as exc:
+            # Nothing was sent: a malformed request, refused as such (the snapshot stays).
+            raise DriverUnavailable(
+                f"{verb} was not sent: its arguments are malformed ({exc.__class__.__name__}: {exc})") from exc
+        try:
+            result = self._await(_dispatch(self._driver, method_name, action_input))
         except TimeoutError as exc:
             # ⚠ NOT "FAILED" (D13). The wait gave up; the action did not.
             # Forget the snapshot so nothing can act on this window again
@@ -501,21 +574,43 @@ class CuaDriverAdapter:
         except DriverUnavailable:
             raise  # DriverBusy: refused before anything was sent
         except Exception as exc:  # noqa: BLE001
+            # The action was sent and failed: what the window looks like now is unknown (Will, 2026-11-14).
+            self._forget(key, f"the last {verb} on this window failed")
             text = f"{exc}".lower()
             if any(m in text for m in _STALE_MARKERS):
-                raise StaleSnapshot(str(exc)) from exc
+                raise StaleSnapshot(f"{exc} — observe again before acting on this window") from exc
             raise DriverUnavailable(
-                f"{verb} failed: {exc.__class__.__name__}: {exc}") from exc
+                f"{verb} failed: {exc.__class__.__name__}: {exc} — observe again before acting on this "
+                f"window") from exc
 
-        return _verdict(verb, result, arguments)
+        try:
+            return _verdict(verb, result, arguments)
+        except DriverUnavailable as exc:
+            # A FAILED ACTION DROPS THE SNAPSHOT (Will, 2026-11-14). The driver ran it and it did not land (or said
+            # it failed), so the window may have changed: the model must observe again before it can act on this
+            # window, rather than retrying on an observation nobody can vouch for any more. (A PARTIAL success is
+            # not a failure and keeps it; the loop verifies against fresh state.)
+            self._forget(key, f"the last {verb} on this window failed")
+            raise type(exc)(f"{exc} — observe again before acting on this window") from exc
+        except StaleSnapshot as exc:
+            self._forget(key, f"the last {verb} on this window was refused as stale")
+            raise StaleSnapshot(f"{exc} — observe again before acting on this window") from exc
+        except Exception:
+            self._forget(key, f"the last {verb} on this window failed")
+            raise
 
     # ── internals ──────────────────────────────────────────────────────
 
-    def _forget(self, key: tuple[int, int]) -> None:
+    def _forget(self, key: tuple[int, int], why: str | None = None) -> None:
         """Drop what we know about a window's snapshot: it cannot be vouched
-        for, so ``act`` refuses until the next ``observe``."""
+        for, so ``act`` refuses until the next ``observe``. *why* is what the
+        next refusal tells the model."""
         self._snapshots.pop(key, None)
         self._unusable.pop(key, None)
+        if why:
+            self._dropped[key] = why
+        else:
+            self._dropped.pop(key, None)  # dropped for another reason: no old story outlives it
 
     def _assert_target(self, target: str) -> None:
         """Refuse an action labelled for another machine.
@@ -532,11 +627,18 @@ class CuaDriverAdapter:
 
 
 def _window_state_input(
-    sdk: Any, *, pid: int, window_id: int, session: str | None
+    sdk: Any, *, pid: int, window_id: int, session: str | None,
+    include_screenshot: bool = False, max_dimension: int | None = None,
 ) -> Any:
     """The observe call's input. A function so the real-SDK tests can build it
-    with the PINNED types — from 0.28.3 it gains a required keyword this
-    call does not pass, which is what the exact pin exists to keep out."""
+    with the PINNED types. 0.28.3 added a required ``max_image_dimension``;
+    it is passed empty, which leaves the driver's own default.
+
+    ``include_screenshot``/``max_dimension`` are keyword-only and default to
+    observe's values (no picture), so every existing call site and the pin
+    asserting ``include_screenshot is False`` are unchanged. Only PR 6b's
+    capture passes them.
+    """
     return sdk.GetWindowStateInput(
         pid=pid,
         window_id=window_id,
@@ -547,11 +649,12 @@ def _window_state_input(
         # candidate table, it is the expensive half of the call, and a frame
         # we do not need is a frame that could end up somewhere it should not
         # be (see the capture ruling).
-        include_screenshot=False,
+        include_screenshot=include_screenshot,
         screenshot_out_file=None,
         max_elements=MAX_ELEMENTS,
         max_depth=None,
-        max_dimension=None,
+        max_dimension=max_dimension,
+        max_image_dimension=None,  # 0.28.3: required; None is the driver's default
     )
 
 
@@ -575,6 +678,37 @@ def _opt_int(value: Any) -> int | None:
 
 def _opt_str(value: Any) -> str | None:
     return None if value is None else str(value)
+
+
+def _window_capture(out: Any, target: str, app: str, pid: int,
+                    window_id: int) -> WindowCapture:
+    """A ``WindowCapture`` from one ``get_window_state`` answer with pixels."""
+    raw = list(getattr(out, "elements", None) or [])
+    images = list(getattr(out, "images", None) or [])
+    first = images[0] if images else None
+    data = getattr(first, "data_base64", None) if first else None
+    mime = getattr(first, "mime_type", None) if first else None
+    return WindowCapture(
+        target=target, app=app, pid=pid, window_id=window_id,
+        # ⚠ THE DRIVER'S ANSWER OR NONE (D19). Never `or app`: an empty
+        # app_name makes the identity gate skip as window_changed, which
+        # is the fail-closed answer, not the caller's claim.
+        app_name=_opt_str(getattr(out, "app_name", None)),
+        # The WHOLE walk's roles, tokenless included — see the docstring.
+        roles=tuple(str(getattr(e, "role", "") or "") for e in raw),
+        unnamed_text_fields=sum(
+            1 for e in raw
+            if str(getattr(e, "role", "") or "").lower() == "text box"
+            and not str(getattr(e, "label", "") or "").strip()),
+        degraded=bool(getattr(out, "degraded", False)),
+        truncated=bool(getattr(out, "truncated", False)),
+        frame_valid=_opt_bool(
+            getattr(out, "screenshot_frame_valid", None)),
+        image_mime=_opt_str(mime),
+        image_base64=data if isinstance(data, str) else None,
+        image_width=_opt_int(getattr(out, "screenshot_width", None)),
+        image_height=_opt_int(getattr(out, "screenshot_height", None)),
+    )
 
 
 def _element(e: Any) -> Element:
@@ -617,6 +751,24 @@ def _verdict(verb: str, result: Any, arguments: dict[str, Any]) -> dict[str, Any
             f"{verb} did not land: the driver reported an error ({detail})"
         )
     action = _action_of(result)
+    error = getattr(action, "error", None)
+    if error is not None:
+        # 0.28.3: the driver says why the action failed, as a code and an optional hint (both machine tokens).
+        # That is a failed action whatever the effect says, and the failure carries those words. ``summary`` is
+        # left out: it can read back window content (an element's value), which stays out of reasons and logs.
+        # The adapter never tries again; what happens next is the loop's or the model's decision.
+        code = str(getattr(error, "code", "") or "unspecified").strip()
+        hint = str(getattr(error, "hint", "") or "").strip()
+        detail = code + (f": {hint}" if hint else "")
+        if any(m in code.lower() for m in _STALE_MARKERS):
+            # The same rule as an is_error result: a stale element token is a stale snapshot, refused as such.
+            raise StaleSnapshot(f"{verb}: {detail}")
+        effect = _effect_name(action)
+        if effect in ("REFUSED", "SUSPECTED_NOOP"):
+            raise DriverUnavailable(f"{verb} did not land: the driver reported an error ({detail})")
+        raise DriverUnavailable(
+            f"{verb} failed: the driver reported {effect} with an error ({detail}); it may have partly "
+            f"landed, so observe before acting again")
     effect = _effect_name(action)
     if effect in _EFFECT_BAD:
         raise DriverUnavailable(

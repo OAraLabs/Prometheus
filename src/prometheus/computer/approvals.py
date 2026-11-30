@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from uuid import uuid4
 
 from prometheus.computer.door import OnceOnly, PersonCheck
 from prometheus.permissions.approval_queue import (
@@ -41,15 +40,20 @@ from prometheus.permissions.approval_queue import (
     ApprovalResult,
     PendingAction,
     _humanise_window,
+    is_desktop_request,
+    is_worker_request,
+    new_request_id,
 )
 from prometheus.permissions.approver import Approver
-from prometheus.permissions.argument_view import format_arguments, redact_arguments
+from prometheus.permissions.argument_view import format_arguments, render_arguments, view_was_cut
 
 logger = logging.getLogger(__name__)
 
 
 class ComputerApprovalChannel(ApprovalQueue):
     """See the module docstring."""
+
+    own_prompts_only = True
 
     def __init__(
         self,
@@ -84,20 +88,24 @@ class ComputerApprovalChannel(ApprovalQueue):
         ``on_pending(action)`` runs once the request exists — the action log
         uses it to say the step is waiting, with the request's id.
         """
-        request_id = uuid4().hex[:8]
+        request_id = new_request_id()
         raw_text = (arguments or {}).get("text")
+        rendered = render_arguments(arguments, desktop=True)
         action = PendingAction(
             request_id=request_id,
             tool_name=tool_name,
             description=description,
             grant_computer_action=extent,
-            arguments=redact_arguments(arguments),
+            arguments=rendered.view,
+            arguments_cut=view_was_cut(rendered.view),
+            arguments_left_out=rendered.left_out,
             task_id=task_id,
             session_id=session_id,
             once_only=True,
             text_chars=len(raw_text) if isinstance(raw_text, str) else None,
+            notify_chat=chat_id,
         )
-        self.pending[request_id] = action
+        self._register(action)
         await self._emit("approval_pending", self.serialize_pending(action))
         if on_pending is not None:
             try:
@@ -140,6 +148,13 @@ class ComputerApprovalChannel(ApprovalQueue):
         action = self.pending.get(request_id)
         if action is None:
             return False
+        if is_worker_request(action) and not is_desktop_request(action) and getattr(action, "hold_device_id", None) is None:
+            # POSITIVELY a worker-ONLY request (worker_task_id, set only by /api/workers/approvals, and NO
+            # desktop/hold marker): answered under its own rules (a device token, ``approve_action``), so the
+            # base queue answers it and it needs no computer-use mark. Anything ELSE keeps the person check —
+            # a desktop prompt filed without its task_id must fail CLOSED, and a request carrying BOTH the
+            # worker marker and a desktop/hold marker keeps the check too (review #2 hardening nit).
+            return await super().approve(request_id, by=by, scope=scope, grant=grant)
         if (scope not in (None, SCOPE_ONCE)) or grant is not None:
             raise OnceOnly(
                 "A desktop request can only be approved once — nothing is "

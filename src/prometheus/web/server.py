@@ -6,7 +6,7 @@ Run alongside the main Prometheus process, not as a replacement.
 Usage:
     from prometheus.web.server import create_app, start_web
     app = create_app(config, signal_bus, session_mgr, telemetry, ...)
-    await start_web(app, host="0.0.0.0", port=8005)
+    await start_web(app, host="127.0.0.1", port=8005)
 """
 
 from __future__ import annotations
@@ -15,22 +15,43 @@ import asyncio
 import logging
 import os
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.background import BackgroundTask
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from prometheus.web import hello as hello_mod
+from prometheus.web.bind import DEFAULT_BIND
+from prometheus.web.loopback import is_loopback_host_header, is_same_machine
+from prometheus.web.route_access import is_scoped_allowed
+from prometheus.web.public_routes import is_public_route
+from prometheus.web.pause_routes import paused_response, register_pause_routes
+from prometheus.web.serving import bound_port
+from prometheus.web.session_scope import (
+    Scope,
+    SessionAccess,
+    scope_for,
+    session_exists,
+)
 from prometheus.web.strict_query import StrictQueryRoute
 
-from prometheus.config.node_identity import get_instance_id, get_node_pubkey
+from prometheus.config import api_token as api_token_module
+from prometheus.config import local_pairing
+from prometheus.config.device_store import registry_platform
+from prometheus.config.node_identity import get_instance_id, get_node_pubkey, identity_fields
 from prometheus.config.paths import get_wiki_root
+from prometheus.engine import pause as pause_state
 from prometheus.context.environment import (
     booted_from as _booted_from,
     deployment_freshness,
     git_head_sha,
+    is_source_checkout,
+    runtime_report as _runtime_report,
 )
 from prometheus.version import package_version
 
@@ -38,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 # Cap on the coding diff payload (matches the files-preview 256 KB cap).
 _CODING_DIFF_CAP = 256 * 1024
+
+# Cap on GET /api/soul. A generated SOUL.md is a few KB; one past this is refused unread.
+SOUL_MAX_BYTES = 256 * 1024
 
 
 def _yaml_block(lines: list[str], lo: int, hi: int, key: str
@@ -73,6 +97,39 @@ def _yaml_block(lines: list[str], lo: int, hi: int, key: str
     return None
 
 
+def _insert_in_block(
+    lines: list[str], lo: int, hi: int, parent_indent: int, rest: "list[str]", literal: str
+) -> str:
+    """Add the key path *rest* inside the section whose body is ``lines[lo:hi]``.
+
+    It goes after the section's last real line, not at ``hi``: the blank line and
+    comment that open the NEXT section sit between the two and belong to it. It
+    takes the indentation the section's own keys already use (two spaces deeper
+    than the section when it has none yet).
+    """
+    child = parent_indent + 2
+    last = lo
+    first_seen = False
+    for j in range(lo, hi):
+        stripped = lines[j].lstrip()
+        if not stripped.strip() or stripped.startswith("#"):
+            continue
+        if not first_seen:
+            child = len(lines[j]) - len(stripped)
+            first_seen = True
+        last = j + 1
+    block: list[str] = []
+    pad = " " * child
+    for key in rest[:-1]:
+        block.append(f"{pad}{key}:\n")
+        pad += "  "
+    block.append(f"{pad}{rest[-1]}: {literal}\n")
+    head = lines[:last]
+    if head and not head[-1].endswith("\n"):
+        head[-1] += "\n"
+    return "".join(head + block + lines[last:])
+
+
 def _set_yaml_scalar_preserving_comments(
     text: str, path_keys: "list[str]", literal: str
 ) -> str:
@@ -103,12 +160,20 @@ def _set_yaml_scalar_preserving_comments(
     If the key path does not exist, the missing levels are appended rather than
     threaded in — appending cannot disturb what is already there, and a config
     that never mentioned the key has no comments attached to it to preserve.
+    "Appended" means at the end of the SECTION that does exist: a path whose
+    first levels are present goes inside the last of them (see
+    :func:`_insert_in_block`). It used to go at the end of the FILE, indented,
+    which attaches it to whichever section happens to be last. The edit is only
+    as good as the section it names, so a caller that writes must still re-parse
+    the result before it trusts it (both do).
     """
     lines = text.splitlines(keepends=True)
     lo, hi, indent = 0, len(lines), -1
 
     for depth, key in enumerate(path_keys):
         found = _yaml_block(lines, lo, hi, key)
+        if found is None and depth:
+            return _insert_in_block(lines, lo, hi, indent, path_keys[depth:], literal)
         if found is None:
             # Append the remaining path as a fresh block at the end of file.
             tail = "" if not lines or lines[-1].endswith("\n") else "\n"
@@ -243,6 +308,24 @@ def _routed_path(scope: dict[str, Any]) -> str:
     return path
 
 
+
+def _wire_is_trusted(part: Any) -> bool:
+    """``is_trusted`` as the history API reports a row.
+
+    The flag says whether INJECTED material may be read as instructions; the
+    model only ever sees it on a user-role turn of non-user provenance
+    (engine/messages._needs_banner). Nothing sets it on the model's own replies,
+    so every assistant row since 2026-06-10 is stored with the dataclass default,
+    False, and Beacon badged every reply "untrusted". An assistant row of user
+    provenance, a reply in an ordinary exchange, is reported trusted. Every
+    other row is reported as stored: a tool result or an injected turn keeps
+    its False.
+    """
+    if getattr(part, "role", None) == "assistant" and (getattr(part, "provenance", "user") or "user") == "user":
+        return True
+    return bool(getattr(part, "is_trusted", True))
+
+
 def create_app(
     config: dict[str, Any],
     signal_bus: Any | None = None,
@@ -265,6 +348,7 @@ def create_app(
     backend_registry: Any | None = None,
     computer_integration: Any | None = None,
     computer_runner: Any | None = None,
+    hold_lifts: Any | None = None,
 ) -> FastAPI:
     """Create the FastAPI application with all routes.
 
@@ -319,6 +403,61 @@ def create_app(
             _device_store_holder[0] = DeviceStore()
         return _device_store_holder[0]
 
+    # A device the operator HOLDS to a profile holds every run under its sessions to that profile
+    # (PUT /api/devices/{id}/profile). The one profile state the loops resolve through reads the holds here.
+    if profile_state is not None and hasattr(profile_state, "session_hold"):
+        profile_state.session_hold = lambda session_id: _devices_or_create().session_hold(session_id)
+
+    # ── Device scoping ───────────────────────────────────────────────
+    # A device token sees and manages only the sessions that device owns; the
+    # global token (and a daemon with auth off) is unrestricted. The rule lives
+    # in web/session_scope.py and is shared with the WebSocket bridge. Here:
+    #   * every route with a {session_id} path parameter is guarded by ONE
+    #     router-level dependency — a session route added tomorrow is covered
+    #     without anyone remembering to;
+    #   * routes that carry a session id in a body or query, or that return
+    #     conversation content across sessions, call _access themselves.
+    # "Not yours" is a 404 identical to "not there": no oracle for session ids.
+    def _conversation_store() -> Any:
+        _lcm = getattr(app.state, "lcm_engine", None)
+        return _lcm.conversation_store if _lcm is not None else None
+
+    _access = SessionAccess(
+        _devices_or_create,
+        lambda sid: session_exists(session_mgr, _conversation_store(), sid),
+    )
+
+    def _scope(request: Request) -> Scope:
+        return scope_for(getattr(request.state, "device_identity", None),
+                         auth_required=bool(_api_token))
+
+    def _unknown_session() -> JSONResponse:
+        return JSONResponse(status_code=404, content={"error": "unknown session"})
+
+    class _SessionNotYours(Exception):
+        """Raised by the path guard; answered with the same 404 as a missing session."""
+
+    @app.exception_handler(_SessionNotYours)
+    async def _answer_session_not_yours(request: Request, exc: _SessionNotYours) -> JSONResponse:
+        return _unknown_session()
+
+    async def _guard_session_path(request: Request) -> None:
+        sid = request.path_params.get("session_id")
+        if sid is None:
+            return
+        # A read never creates anything. A write may bring a brand-new id into
+        # existence (a client that mints its own id and configures it before its
+        # first message) — admit() claims it for the device, on the same terms as
+        # a first send. Everything else is the owner's or the operator's.
+        reads = request.method in ("GET", "HEAD", "OPTIONS")
+        scope = _scope(request)
+        if not (_access.owns(scope, sid) if reads else _access.admit(scope, sid)):
+            raise _SessionNotYours()
+
+    # Must be appended BEFORE the first route is registered: add_api_route copies
+    # the router's dependencies at the moment each route is created.
+    app.router.dependencies.append(Depends(_guard_session_path))
+
     # ── Bearer token auth + body-size guard on /api/* routes ────────
 
     _MAX_BODY_BYTES = 2 * 1024 * 1024  # REST bodies are JSON/text; file uploads use the WS, not /api
@@ -327,6 +466,11 @@ def create_app(
     # extension, which has no WS client. Capped separately.
     _MAX_RECORDING_BODY_BYTES = 32 * 1024 * 1024
     _RECORDING_UPLOAD_PATH = "/api/learning/live-upload"
+    # A chat project's reference file (PUT /api/chat-projects/{id}/files/{name}): up to 20 MB, read by the route with a
+    # running count, so a chunked body is cut off too. Exactly that route shape, PUT only.
+    _MAX_PROJECT_FILE_BYTES = 20 * 1024 * 1024
+    import re as _re
+    _PROJECT_FILE_PATH = _re.compile(r"^/api/chat-projects/[^/]+/files/[^/]+$")
 
     @app.middleware("http")
     async def _check_bearer_token(request: Request, call_next):
@@ -346,13 +490,26 @@ def create_app(
             body_cap = (
                 _MAX_RECORDING_BODY_BYTES
                 if path == _RECORDING_UPLOAD_PATH
+                else _MAX_PROJECT_FILE_BYTES
+                if request.method == "PUT" and _PROJECT_FILE_PATH.match(path)
                 else _MAX_BODY_BYTES
             )
             try:
                 if int(cl) > body_cap:
-                    return JSONResponse(status_code=413, content={"error": "request body too large"})
+                    return JSONResponse(status_code=413, content={"error": "request body too large",
+                                                                  "kind": "too_large"})
             except ValueError:
                 return JSONResponse(status_code=400, content={"error": "invalid Content-Length"})
+        # The EXACT list of routes that answer without a token (web/public_routes.py); each does its own
+        # checks, because this gate no longer does. A request from a browser (an Origin header) is refused
+        # first: these routes are for apps on this machine, never for a web page. The refusal is returned
+        # from here, which wraps the CORS layer, so it carries no CORS headers.
+        if is_public_route(request.method, path):
+            if request.headers.get("origin"):
+                return JSONResponse(status_code=400, content={
+                    "error": "browser_not_allowed",
+                    "detail": "this route is for the app on this Mac, not for a web page"})
+            return await call_next(request)
         # /v1 is the OpenAI-compatible surface (web/openai_api.py): same
         # bearer, same device tokens. A route prefix outside this tuple is
         # an UNAUTHENTICATED route — widen here, never elsewhere.
@@ -371,7 +528,96 @@ def create_app(
             if identity is None:
                 return JSONResponse(status_code=401, content={"error": "unauthorized — set Authorization: Bearer <token>"})
             request.state.device_identity = identity
+            # DEFAULT-DENY for a scoped device (web/route_access.py): the global token and an owner device are
+            # the operator, and everyone else holds a token that may use only what that module lists. 403, not
+            # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
+            if not identity.is_operator and not is_scoped_allowed(
+                    request.method, path,
+                    marked=lambda: bool(_devices_or_create().computer_allowed(identity.id))):
+                return JSONResponse(status_code=403, content={
+                    "error": "operator_only",
+                    "detail": "this device may chat and manage its own sessions and device; "
+                              "everything else belongs to the owner (the master token or an owner device)"})
         return await call_next(request)
+
+    # ── /api/pair/local — same-Mac pairing with the one-time file secret ─────
+    #
+    # The one route that answers without a bearer (web/public_routes.py). It exists only on the app install
+    # (PROMETHEUS_INSTALL_KIND=app), where Beacon on the SAME Mac has no other way to get a credential after
+    # a reinstall: the secret is written by `Prometheus --pair` into a file only this user can read. It
+    # requires a loopback peer AND a loopback Host header (DNS rebinding), refuses a browser (done by the
+    # middleware above), compares the secret in constant time, and uses it exactly once. Wrong guesses never
+    # lock anything: a 256-bit secret cannot be guessed, and a lockout here would only let another local
+    # process stop the real client from pairing.
+    @app.post("/api/pair/local")
+    async def pair_local(request: Request):
+        if not local_pairing.enabled():
+            return JSONResponse(status_code=404, content={"error": "not_found"})
+        if not (is_same_machine(request) and is_loopback_host_header(request.headers.get("host"))):
+            logger.warning("Same-Mac pairing refused: the request did not come from this Mac")
+            return JSONResponse(status_code=403, content={
+                "error": "not_loopback",
+                "detail": "this pairing secret is only accepted from this Mac, over localhost"})
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict) or not str(body.get("code") or "").strip():
+            return JSONResponse(status_code=400, content={
+                "error": "bad_request", "detail": 'expected a JSON body: {"code": "<secret>"}'})
+        if not local_pairing.consume_if_matches(str(body["code"]).strip()):
+            logger.warning("Same-Mac pairing attempt failed (wrong or already-used secret)")
+            return JSONResponse(status_code=401, content={
+                "error": "invalid_code", "detail": "wrong or already-used pairing secret"})
+        web_cfg = config.get("web") or {}
+        # The credential is a token for THIS device alone (an owner device in the shared registry), not the
+        # daemon's API token; the client may name it, and nothing else in the body changes what is issued.
+        issued = api_token_module.issue_owner_credential(
+            config, devices=_devices_or_create(),
+            name=_clean_device_name(body.get("name"), api_token_module.DEFAULT_OWNER_DEVICE_NAME))
+        logger.info("Same-Mac pairing successful (secret consumed; credential value never logged)")
+        # The ports this daemon is LISTENING on, read from its own sockets. The config says what was asked for at
+        # start; it may have been edited since, or have asked for 0, and a client told the wrong port pairs and
+        # then cannot connect. The config answers only when no listener can be asked (Starlette's test client).
+        bridge = getattr(request.app.state, "ws_bridge", None)
+        return {
+            "token": issued.token,
+            # Additive: how many earlier owner credentials of this Mac this pairing replaced.
+            "revoked_previous": issued.revoked_previous,
+            "api_base_port": bound_port(getattr(request.app.state, "http_server", None))
+                             or int(web_cfg.get("api_port", 8005) or 8005),
+            "ws_port": getattr(bridge, "bound_port", None) or int(web_cfg.get("ws_port", 8010) or 8010),
+            # The node key to pin for the identity challenge, and the instance it belongs to (as /api/status).
+            **identity_fields(),
+        }
+
+    def _clean_device_name(raw: Any, default: str) -> str:
+        """A device name the person will read in a list: printable, trimmed, at most 64 characters."""
+        text = "".join(ch for ch in str(raw or "") if ch.isprintable()).strip()
+        return text[:64].strip() or default
+
+    # ── /api/restart — the operator applies a saved setting (Beacon's v0.4 spec, 2.4) ─────
+    #
+    # PUT /api/network only saves; listeners are bound at start. This answers 202 and THEN asks the daemon to
+    # restart (a background task, so the answer is sent first): its ordinary graceful shutdown, then a re-exec of
+    # the same command line in the same process (daemon.reexec), so it comes back under launchd, systemd or a
+    # terminal alike, with the same instance key and so the same hello fp. Operator only: the gate refuses a
+    # scoped device (web/route_access.OPERATOR_ONLY). A process with no hook (not started as the daemon) says so.
+    @app.post("/api/restart")
+    async def restart_daemon(request: Request):
+        # Never a web page's to ask for, whatever credential it carries: a browser shows itself by Origin.
+        if request.headers.get("origin"):
+            return JSONResponse(status_code=400, content={
+                "error": "browser_not_allowed",
+                "detail": "a restart is not accepted from a web page (the request carried an Origin header)"})
+        request_restart = getattr(request.app.state, "request_restart", None)
+        if request_restart is None:
+            return JSONResponse(status_code=503, content={
+                "error": "restart_unavailable",
+                "detail": "this process cannot restart itself: it was not started as the daemon"})
+        logger.info("Restart requested over the API")
+        return JSONResponse(status_code=202, content={"restarting": True},
+                            background=BackgroundTask(request_restart))
 
     # ── /api/devices — enrolment, listing, revocation (GRAFT 1) ─────
 
@@ -391,11 +637,34 @@ def create_app(
         name = str(body.get("name") or "").strip()
         if not name:
             return JSONResponse(status_code=400, content={"error": "name is required"})
-        platform = str(body.get("platform") or "").strip().lower()
-        if platform not in ("ios", "macos"):
-            platform = "other"
+        platform = registry_platform(body.get("platform"))
+        owner = body.get("owner", False)
+        if not isinstance(owner, bool):
+            return JSONResponse(status_code=400, content={"error": "owner must be true or false"})
         # The response is the ONLY copy of the plaintext token that will ever
         # exist — the store keeps a SHA-256.
+        if owner:
+            # The global token minting an OWNER device — the person's own cockpit on THIS Mac trading the
+            # setup-mode token for one of its own. This route issues owner tokens for THIS Mac only (Will,
+            # 2026-10-08): from any other address it is refused, and the other computer is enrolled as an
+            # ordinary, scoped device, or becomes an owner device only through a one-time code the person
+            # mints on this machine (`oara pair --owner`, web/owner_code_routes.py). From this Mac's loopback
+            # address it carries the same-Mac source and replaces the earlier same-Mac credentials, exactly as a
+            # re-pairing does.
+            # (The test is `is_same_machine`: a loopback TCP peer AND no relay header (X-Forwarded-For, Forwarded,
+            # X-Real-IP, Via, ...). A proxy on this machine (`tailscale serve`, cloudflared, nginx) connects from
+            # loopback and relays requests from anywhere; a header it adds gives it away, and one that adds none
+            # (nginx's bare proxy_pass, a TCP forwarder) is not seen by any peer test.)
+            if not is_same_machine(request):
+                return JSONResponse(status_code=403, content={
+                    "error": "owner devices are issued only for this Mac, from this Mac; enrol another "
+                             "computer without owner (an ordinary, scoped device), or make it an owner device "
+                             "with a code from `oara pair --owner` run on this machine"})
+            minted = _devices_or_create().mint_owner(
+                name, platform, by=api_token_module.OWNER_SOURCE_SAME_MAC_MINT,
+                replaces=api_token_module.SAME_MAC_OWNER_SOURCES)
+            minted["revoked_previous"] = len(minted["revoked_previous"])
+            return minted
         return _devices_or_create().mint(name, platform)
 
     @app.get("/api/devices")
@@ -404,6 +673,13 @@ def create_app(
         self_id = identity.id if identity is not None else ""
         _store = _devices_or_create()
         _marked = _store.computer_device_ids()
+        _owners = _store.owner_sources(include_revoked=True)  # a tombstone keeps its history
+        _held = _store.device_profiles()
+        # An operator (the global token or an owner device) sees every device. A SCOPED device sees itself:
+        # a client still finds its own row (is_self, its id, its push state), and learns nothing about who
+        # else is enrolled (names, platforms, last seen, the owner flag), which an approved device is
+        # otherwise handed. With auth off everyone is the operator.
+        _everyone = not _api_token or (identity is not None and identity.is_operator)
         return [{
             "id": d.id, "name": d.name, "platform": d.platform,
             "created_at": d.created_at, "last_seen_at": d.last_seen_at,
@@ -415,7 +691,14 @@ def create_app(
             # Computer use v1.1 (W3): a PERSON marked this device. Only a
             # marked device may start a desktop task or answer its prompts.
             "computer": d.id in _marked,
-        } for d in _store.list_devices()]
+            # P2: the person's OWN device (operator-equivalent for sessions and devices, not root),
+            # and the route that issued it ("same-mac-pairing", "global-token"), so a standing owner
+            # credential is visible and revocable rather than something nobody can see.
+            "owner": d.id in _owners,
+            "owner_source": _owners.get(d.id),
+            # The profile the operator holds this device to (every run under its sessions), or None.
+            "profile": _held.get(d.id),
+        } for d in _store.list_devices() if _everyone or d.id == self_id]
 
     def _may_manage_push(request: Request, device_id: str):
         """Push/activity registration is the device's own business (or the
@@ -454,6 +737,41 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": f"unknown device {device_id}"})
         return {"ok": True}
 
+    #: A push-to-start or activity token is a short hex string; anything far longer is not one.
+    _ACTIVITY_TOKEN_CAP = 512
+
+    def _activity_key(body: dict):
+        """``(kind, id)`` from an activity body, or an error response.
+
+        ``{kind, id}`` with kind ``turn | task | coding | desktop`` (Piece 18), or the older ``{session_id}``, which
+        keeps meaning ``kind: turn``. A turn is keyed by its session id and stored apart from every other kind, so
+        session ``coding:c1`` and coding run ``c1`` never share a token."""
+        from prometheus.push.job_activity import ID_CAP, JOB_KINDS
+
+        if "kind" in body or "id" in body:
+            kind = str(body.get("kind") or "").strip()
+            job_id = str(body.get("id") or "").strip()
+            if kind not in JOB_KINDS or not job_id:
+                return JSONResponse(status_code=400, content={
+                    "error": f"need kind ({' | '.join(JOB_KINDS)}) and id"})
+        else:
+            kind, job_id = "turn", str(body.get("session_id") or "").strip()
+            if not job_id:
+                return JSONResponse(status_code=400, content={"error": "need session_id, or kind and id"})
+        if len(job_id) > ID_CAP:
+            return JSONResponse(status_code=400, content={"error": f"id longer than {ID_CAP} characters"})
+        return kind, job_id
+
+    def _may_follow(request: Request, kind: str, job_id: str):
+        """A live activity streams a job's progress to the phone. A turn: for a session the device owns (an
+        operator, any; not-yours is the 404 a missing session gets). Every other kind is the operator's: a scoped
+        device sees no task, coding run or desktop task anywhere else either."""
+        if kind == "turn":
+            return None if _access.owns(_scope(request), job_id) else _unknown_session()
+        if not _scope(request).unrestricted:
+            return JSONResponse(status_code=403, content={"error": "operator_only"})
+        return None
+
     @app.post("/api/devices/{device_id}/activity")
     async def register_activity(device_id: str, request: Request):
         if (err := _may_manage_push(request, device_id)) is not None:
@@ -462,12 +780,26 @@ def create_app(
             body = await request.json()
         except Exception:
             return JSONResponse(status_code=400, content={"error": "body must be JSON"})
-        session_id = str(body.get("session_id") or "").strip()
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
+        key = _activity_key(body)
+        if isinstance(key, JSONResponse):
+            return key
+        kind, job_id = key
         activity_token = str(body.get("activity_token") or "").strip()
-        if not session_id or not activity_token:
-            return JSONResponse(status_code=400, content={
-                "error": "need session_id and activity_token"})
-        _devices_or_create().set_activity_token(device_id, session_id, activity_token)
+        if not activity_token or len(activity_token) > _ACTIVITY_TOKEN_CAP:
+            return JSONResponse(status_code=400, content={"error": "need activity_token"})
+        if (err := _may_follow(request, kind, job_id)) is not None:
+            return err
+        # A token for a job that ended before the phone registered it (the end went to nobody) is answered with the
+        # end at once and not stored (push/job_activity.py, end_if_ended).
+        watcher = getattr(app.state, "job_activity_watcher", None)
+        if watcher is not None and await watcher.end_if_ended(device_id, kind, job_id, activity_token):
+            return {"ok": True, "ended": True}
+        if kind == "turn":
+            _devices_or_create().set_activity_token(device_id, job_id, activity_token)
+        else:
+            _devices_or_create().set_job_activity_token(device_id, kind, job_id, activity_token)
         return {"ok": True}
 
     @app.delete("/api/devices/{device_id}/activity")
@@ -478,20 +810,118 @@ def create_app(
             body = await request.json()
         except Exception:
             body = {}
-        session_id = str(body.get("session_id") or "").strip()
-        if not session_id:
-            return JSONResponse(status_code=400, content={"error": "need session_id"})
-        _devices_or_create().clear_activity_token(device_id, session_id)
+        key = _activity_key(body if isinstance(body, dict) else {})
+        if isinstance(key, JSONResponse):
+            return key
+        kind, job_id = key
+        if kind == "turn":
+            _devices_or_create().clear_activity_token(device_id, job_id)
+        else:
+            _devices_or_create().clear_job_activity_token(device_id, kind, job_id)
+        return {"ok": True}
+
+    @app.put("/api/devices/{device_id}/activity-start")
+    async def register_activity_start(device_id: str, request: Request):
+        """A phone's push-to-start token (iOS 17.2), so the daemon can start a Live Activity on it for a job it did
+        not start (push/job_activity.py). Body ``{"token": str}``. The device's own registration, like ``/push``.
+        Never listed by ``GET /api/devices``."""
+        if (err := _may_manage_push(request, device_id)) is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "body must be JSON"})
+        token = str((body if isinstance(body, dict) else {}).get("token") or "").strip()
+        if not token or len(token) > _ACTIVITY_TOKEN_CAP:
+            return JSONResponse(status_code=400, content={"error": "need token"})
+        if not _devices_or_create().set_activity_start_token(device_id, token):
+            return JSONResponse(status_code=404, content={"error": f"unknown or revoked device {device_id}"})
+        return {"ok": True}
+
+    @app.delete("/api/devices/{device_id}/activity-start")
+    async def unregister_activity_start(device_id: str, request: Request):
+        if (err := _may_manage_push(request, device_id)) is not None:
+            return err
+        if not _devices_or_create().clear_activity_start_token(device_id):
+            return JSONResponse(status_code=404, content={"error": f"unknown device {device_id}"})
         return {"ok": True}
 
     @app.delete("/api/devices/{device_id}")
-    async def revoke_device(device_id: str):
-        # Deliberately open to ANY valid token: a phone revokes itself on
-        # "Sign out". Revocation is a tombstone; the next request or WS
+    async def revoke_device(device_id: str, request: Request):
+        # A device revokes ITSELF (a phone on "Sign out"); the global token and an
+        # OWNER device (the person's own — operator-equivalent) revoke any device.
+        # A device naming another is refused BEFORE the
+        # lookup, so an unknown id and somebody else's get the same answer.
+        # 403, not 401: the token is valid — it is the target that is not its
+        # to revoke, and a client that read 401 as "my token died" would
+        # sign itself out. Revocation is a tombstone; the next request or WS
         # connect with that device's token fails auth.
+        _who = _scope(request)
+        if not _who.unrestricted and _who.device_id != device_id:
+            return JSONResponse(status_code=403, content={
+                "error": "a device may only revoke itself"})
         if not _devices_or_create().revoke(device_id):
             return JSONResponse(status_code=404, content={"error": f"unknown device {device_id}"})
         return {"ok": True, "id": device_id}
+
+    @app.put("/api/devices/{device_id}/profile")
+    async def hold_device_to_profile(device_id: str, request: Request):
+        """Hold a device to a profile, or lift its hold. Body: ``{"profile": str}``; null or blank lifts it.
+
+        Every run under one of the device's sessions is then held to that profile: offered only its tools,
+        refused any other at the call, with no fallback that widens it. For a caller beside the owner's own
+        assistant that must stay read-only. The operator's (the middleware refuses a scoped device), and an owner
+        device cannot be held: it is the operator, and could lift it.
+
+        Setting a hold on a device with none applies at once. Lifting or changing one answers 202 with a pending
+        request: a consent prompt only a person can approve (the Telegram owner, or a Beacon device a person
+        marked), never the API token. The hold stands until then.
+        """
+        from prometheus.permissions import approver as _approver
+
+        if not _scope(request).unrestricted:
+            return JSONResponse(status_code=403, content={"error": "operator_only"})
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        raw = body.get("profile") if isinstance(body, dict) else None
+        if raw is not None and not isinstance(raw, str):
+            return JSONResponse(status_code=400, content={"error": "profile must be a string or null"})
+        name = (raw or "").strip()
+        store = _devices_or_create()
+        device = next((d for d in store.list_devices() if d.id == device_id and d.revoked_at is None), None)
+        if device is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown device {device_id}"})
+        if name:
+            if store.is_owner(device_id):
+                return JSONResponse(status_code=400, content={
+                    "error": "an owner device cannot be held to a profile: it is the operator, and could lift "
+                             "the hold itself. Hold a scoped device instead."})
+            if profile_state is None:
+                return JSONResponse(status_code=503, content={"error": "profile store unavailable"})
+            if profile_state._store.get(name) is None:
+                return JSONResponse(status_code=400, content={
+                    "error": f"unknown profile {name!r}", "known": profile_state._store.names()})
+        current = store.device_profile(device_id)
+        if current and (name or None) != current:
+            # LIFTING or CHANGING a hold widens what the device may run, and no credential this route can see
+            # proves a person: the API token sits where a model's shell can read it. So it asks the owner, on the
+            # approval surfaces, and the hold stands until a person approves (permissions/hold_lifts.py).
+            channel = app.state.hold_lifts
+            if getattr(channel.people, "devices", None) is None:
+                channel.people.bind_device_store(store)
+            request_id = channel.request_lift(device_id, device.name, current=current, to=name or None,
+                                              by=_approver.from_request(request))
+            return JSONResponse(status_code=202, content={
+                "id": device_id, "profile": current,
+                "pending": {"request_id": request_id, "to": name or None,
+                            "detail": "The hold stands until the owner approves this from Telegram or Beacon."}})
+        if current == (name or None):
+            return {"id": device_id, "profile": current}
+        if not store.set_profile(device_id, name or None, by=_approver.from_request(request).label):
+            return JSONResponse(status_code=404, content={"error": f"unknown device {device_id}"})
+        return {"id": device_id, "profile": name or None}
 
     # Store references for route handlers
     app.state.config = config
@@ -557,6 +987,29 @@ def create_app(
         ):
             app.state.approval_queue = ApprovalQueues(_current, _channel)
 
+    # Lifting a device's hold asks a person (permissions/hold_lifts.py): a consent prompt beside tool and desktop
+    # prompts, on the same approval surface. The daemon passes its channel (its gate, Telegram, signal bus); a
+    # bare app builds one, which still asks and still refuses every credential but a person's.
+    if hold_lifts is None:
+        from prometheus.computer.door import PersonCheck
+        from prometheus.config.shipped_defaults import resolve_owner_chat_id, resolve_telegram_owner_ids
+        from prometheus.permissions.hold_lifts import HoldLiftChannel
+
+        _gateway_cfg = (config or {}).get("gateway")
+        hold_lifts = HoldLiftChannel(
+            people=PersonCheck(device_store=_devices(),
+                               telegram_user_ids=resolve_telegram_owner_ids(_gateway_cfg)),
+            devices=_devices_or_create,
+            security_gate=getattr(app.state.approval_queue, "_security_gate", None),
+            owner_chat_id=resolve_owner_chat_id(_gateway_cfg),
+        )
+    app.state.hold_lifts = hold_lifts
+    from prometheus.permissions.approval_queue import ApprovalQueues as _Queues
+
+    _surface = app.state.approval_queue
+    if not (isinstance(_surface, _Queues) and hold_lifts in _surface.queues):
+        app.state.approval_queue = _Queues(_surface, hold_lifts)
+
     def _resolved_context_limit(
         model: str | None = None,
         backend: str | None = None,
@@ -611,10 +1064,19 @@ def create_app(
         motivated this was three disagreeing values (config 72000, server
         32768, panel 24000) with no surface that showed them together.
         """
+        from prometheus.context.budget import FALLBACK_SOURCES
+        from prometheus.context.window_report import last_report
+
         limit, source = _resolved_context_limit()
         return {
             "limit": limit,
             "source": source,
+            # True when nothing measured or declared this window (a config
+            # global, the cloud default, or nothing): a client can say so.
+            "fallback": source in FALLBACK_SOURCES,
+            # context.model_overrides keys no served model matches (logged as
+            # a WARNING at boot): entries that are never applied.
+            "unmatched_overrides": last_report().get("unmatched_overrides", []),
             # None = detection never ran or the backend was unreachable. The
             # budget then comes from config, which is a HINT: correct only
             # until the served model changes underneath it.
@@ -655,11 +1117,35 @@ def create_app(
         coding_stream.subscribe_lifecycle()
     app.state.coding_stream = coding_stream
 
+    # Run-level events (hooks/1.1, D17) — off by default. Wired HERE, beside
+    # the coding live-stream that reads the same terminal task signals, so it
+    # does not depend on SENTINEL being enabled. With the key absent or false
+    # nothing is subscribed; with it true, terminal coding-run signals become
+    # run_finished / run_failed for whatever hooks subscribe (observe-only).
+    try:
+        from prometheus.hooks.run_events import RunEventEmitter, run_events_enabled
+
+        if run_events_enabled(config) and signal_bus is not None:
+            _hook_exec = getattr(agent_loop, "_hook_executor", None) if agent_loop else None
+            if _hook_exec is not None:
+                _run_emitter = RunEventEmitter(_hook_exec)
+                _run_emitter.subscribe(signal_bus)
+                app.state.run_event_emitter = _run_emitter
+                logger.info("Run-level events enabled (hooks/1.1, observe-only)")
+            else:
+                logger.warning("blackboard.run_events.enabled but no hook executor — run events not wired")
+    except Exception:
+        logger.warning("Run-event wiring failed", exc_info=True)
+
     # ── Boot-SHA staleness (merged-but-dark detector) ───────────────
     # running_sha = repo HEAD captured at process boot (frozen on app.state);
     # tree_head = live repo HEAD now. They differ when new code is on disk that
     # this process hasn't loaded. "unknown" on either side → never stale.
-    def _staleness() -> tuple[str, str, bool]:
+    # Not a Prometheus checkout (Homebrew, pip, the Mac app) → both null: any
+    # repository above the package is someone else's (environment.py).
+    def _staleness() -> tuple[str | None, str | None, bool]:
+        if is_source_checkout() is False:
+            return None, None, False
         running = getattr(app.state, "boot_sha", "unknown")
         tree = git_head_sha()
         stale = running != "unknown" and tree != "unknown" and running != tree
@@ -686,6 +1172,53 @@ def create_app(
             getattr(app.state, "boot_sha", "unknown"),
             fetch_state=getattr(fetcher, "state", None),
         )
+
+    # ── Hello (unauthenticated: a device with no address or token asks this first) ──
+    # A public route (web/public_routes.py), so the bearer gate does not apply and the route does its own
+    # checking: no browsers, a per-peer limit, no CORS, no disk writes. Contract: docs/PAIRING-APPROVAL-API.md.
+    _hello_limiter = hello_mod.new_limiter()
+    from prometheus.web.identity_challenge import identity_hosts as _identity_hosts_of
+
+    _identity_hosts = _identity_hosts_of(config)
+
+    def _hello_payload(tls: bool = False) -> dict[str, Any]:
+        """*tls*: whether the port being described speaks TLS (the asked port for the route, the advertised
+        port for mDNS)."""
+        return hello_mod.build_hello(
+            config, auth_on=bool(_api_token),
+            approval=app.state.pairing.settings.requests_enabled, tls=tls)
+
+    # ONE builder for the route and for the mDNS TXT record (web/discovery.py reads it from here), so what the
+    # daemon announces on the network and what it answers over HTTP cannot drift.
+    app.state.hello_payload = _hello_payload
+
+    @app.get("/api/hello")
+    async def hello(request: Request):
+        # Per listener: the port this request came in on speaks TLS or it does not.
+        tls = request.url.scheme == "https"
+        return hello_mod.hello_response(request, _hello_limiter, lambda: _hello_payload(tls))
+
+    # ── Identity challenge (unauthenticated: a paired client checks who it reached BEFORE sending its token) ──
+    # web/identity_challenge.py. Hello's limiter and browser refusal; stateless, writes nothing.
+    @app.post("/api/identity/challenge")
+    async def identity_challenge(request: Request):
+        from prometheus.web import identity_challenge as challenge_mod
+
+        from prometheus.web.loopback import local_address
+
+        tls = request.url.scheme == "https"
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001 - no body or not JSON: the nonce check refuses it
+            body = None
+        # v2 (GHSA-75cg-fxc2-f93j) binds the host the client dialled: the Host header exactly as received (one of
+        # them, never X-Forwarded-Host) and the local address the connection arrived on.
+        hosts = [v for k, v in request.scope.get("headers") or () if k.lower() == b"host"]
+        host_header = hosts[0].decode("latin-1") if len(hosts) == 1 else None
+        return hello_mod.guarded_response(
+            request, _hello_limiter,
+            lambda: challenge_mod.answer(body, tls=tls, host_header=host_header, local_ip=local_address(request),
+                                         extra_hosts=_identity_hosts))
 
     # ── Root ────────────────────────────────────────────────────────
 
@@ -767,11 +1300,15 @@ def create_app(
         There is no single "effective" number to report: the guard picks between
         these two per check, on ``adapter.tier == "off"``, because the adapter
         can swap mid-loop via _try_model_fallback. Hence two labelled values.
+
+        ``max_turns`` is the separate ROUND cap (``model.max_turns``, #774): it
+        counts model rounds, not tool calls, and whichever limit is reached
+        first ends the turn.
         """
         bridge = getattr(app.state, "ws_bridge", None)
         ctx = getattr(bridge, "loop_context", None) if bridge else None
         if ctx is None:
-            return {"wired": False, "local": None, "cloud": None}
+            return {"wired": False, "local": None, "cloud": None, "max_turns": None}
         return {
             "wired": True,
             "local": getattr(ctx, "max_tool_iterations", None),
@@ -779,6 +1316,7 @@ def create_app(
             "cloud_falls_back_to_local": (
                 getattr(ctx, "max_tool_iterations_cloud", None) is None
             ),
+            "max_turns": getattr(ctx, "max_turns", None),
         }
 
     async def _floor_state() -> dict:
@@ -825,6 +1363,30 @@ def create_app(
             # for when something is wrong, and "we could not tell" must not
             # render as "nothing is wrong".
             return {"error": f"floor state unavailable: {exc}", "dark": None}
+
+    def _status_warnings(security_state: dict) -> list[dict[str, str]]:
+        """The ``warnings`` list of /api/status. Today one finding: the API token where a floored shell can read
+        it (config/api_token.py). Judged on the read-floor state this request already probed, so it costs nothing
+        and says exactly what ``security`` says. Never names the token or a token file's path."""
+        from prometheus.config.api_token import (
+            TOKEN_LOCATION_WARNING_CODE,
+            token_location_fix,
+            token_location_warning,
+        )
+        from prometheus.permissions import confinement as _confinement
+
+        cfg = app.state.config if isinstance(app.state.config, dict) else {}
+        read_state = ((security_state or {}).get("bash_read_floor") or {}).get("state")
+        items: list[dict[str, str]] = []
+        try:
+            message = token_location_warning(cfg, read_floor_active=read_state == _confinement.STATE_ACTIVE)
+        except Exception as exc:  # noqa: BLE001 — status must still render
+            logger.warning("token-location check failed: %s", exc)
+            message = None
+        if message:
+            items.append({"code": TOKEN_LOCATION_WARNING_CODE, "level": "warning", "message": message,
+                          "fix": token_location_fix()})
+        return items
 
     async def _computer_state() -> dict:
         """The ``computer`` block, probed off the loop like the bash floors.
@@ -925,9 +1487,18 @@ def create_app(
         _live_state = (
             _state_ref.get("state") if isinstance(_state_ref, dict) else None
         ) or getattr(app.state, "agent_state", "idle")
+        security_state = await _floor_state()
+        hello_now = _hello_payload()
+        _paused = pause_state.current()
         return {
             "state": _live_state,
+            # Pause everything (engine/pause.py): null, or {since, by, reason}.
+            "paused": _paused.to_dict() if _paused is not None else None,
             "model": app.state.current_model,
+            # WHAT NEEDS THE OPERATOR, as a list a client can show as-is: {code, level, message, fix}. Each item
+            # comes from a probe or a check, never from config read back. The bash floors' own `dark` stays in
+            # `security` below; this is for findings with no other home.
+            "warnings": _status_warnings(security_state),
             # Full config_pins detail: bearer-gated, unlike /health's counts.
             "config_pins": _config_pins_detail(),
             # WS delivery counters. Monotonic since boot. One line an
@@ -965,6 +1536,11 @@ def create_app(
             # agree perfectly while the update sits in a different clone. See
             # environment.booted_from for the incident.
             "checkout": _booted_from(),
+            # WHAT this process loaded, read from the inside: its pid, its venv, whether
+            # anything is mapped from a user site, and whether it is dumpable. deploy.sh B5
+            # reads it because the daemon is non-dumpable and its /proc/<pid>/maps is
+            # root-owned to every other process (security/nondumpable.py).
+            "runtime": _runtime_report(),
             "stale": stale,
             # Full two-axis freshness. `stale` is the process-vs-tree axis
             # restated; `tree_vs_origin` is the one it could never see.
@@ -985,7 +1561,7 @@ def create_app(
             #
             # `dark` is the field to alert on: asked for, not happening, and
             # bash running anyway.
-            "security": await _floor_state(),
+            "security": security_state,
             # COMPUTER USE — the substrate, probed, both halves separately.
             # Same law as `security` above: a key saying a capability is on is
             # not evidence it is on. Stronger here, because the two halves
@@ -1040,12 +1616,17 @@ def create_app(
             # Bearer-gated deliberately: neither belongs on /health.
             "node_pub": get_node_pubkey(),
             "instance_id": get_instance_id(),
+            # The name and fp hello advertises, from hello's own builder, so the two routes cannot drift
+            # (fp is "" until the instance key exists; reading it mints nothing). Siblings of the two
+            # above, for a client that tells several Prometheus instances apart.
+            "name": hello_now["name"],
+            "fp": hello_now["fp"],
         }
 
     # ── Sessions ────────────────────────────────────────────────────
 
     @app.get("/api/sessions")
-    async def list_sessions():
+    async def list_sessions(request: Request):
         """Durable-first session index (feat/durable-session-index).
 
         Enumerates from the LCM store — so the list SURVIVES a daemon restart —
@@ -1108,6 +1689,16 @@ def create_app(
                     "pinned": store.is_session_pinned(sid) if store is not None else False,
                     "live": True,
                 }
+        # A device sees only the sessions it owns (the durable rows AND the live
+        # overlay are filtered alike); the operator sees them all.
+        _mine = _access.owned_ids(_scope(request))
+        if _mine is not None:
+            by_id = {sid: row for sid, row in by_id.items() if sid in _mine}
+        # Chat projects (docs/design/chat-projects.md 3.3): one lookup AFTER both branches, so the live overlay,
+        # which replaces the durable dict, cannot drop it.
+        _filed = store.chat_projects().projects_of(by_id.keys()) if store is not None and by_id else {}
+        for _sid, _row in by_id.items():
+            _row["chat_project_id"] = _filed.get(_sid)
         return sorted(
             by_id.values(), key=lambda s: s["last_active"] or 0.0, reverse=True
         )
@@ -1136,6 +1727,7 @@ def create_app(
         import uuid
 
         gateway = "desktop"
+        chat_project_id: Any = None
         try:
             body = await request.json()
             # PRESENT-but-empty is a caller bug, not "unspecified" — it falls
@@ -1143,8 +1735,27 @@ def create_app(
             # becoming "desktop". Absent key / no body → the default.
             if isinstance(body, dict) and "gateway" in body:
                 gateway = str(body["gateway"] or "").strip()
+            if isinstance(body, dict):
+                chat_project_id = body.get("chat_project_id")
         except Exception:
             pass  # no/invalid body → the default; this route has no required input
+        # Starting in a chat project (docs/design/chat-projects.md 3.2): the owner's only, checked before an id is
+        # minted, so a refusal creates nothing.
+        if chat_project_id is not None:
+            if not isinstance(chat_project_id, str):
+                return JSONResponse(status_code=400, content={"error": "chat_project_id must be a string",
+                                                              "kind": "bad_request"})
+            if not _scope(request).unrestricted:
+                return JSONResponse(status_code=403, content={"error": "only the owner may start a conversation "
+                                                              "in a project", "kind": "operator_only"})
+            _checked = app.state.chat_projects.precheck(chat_project_id)
+            if isinstance(_checked, JSONResponse):
+                return _checked
+            from prometheus.memory.session_kind import is_machine_session as _is_machine
+
+            if _is_machine(f"{str(gateway).strip().lower()}:x"):
+                return JSONResponse(status_code=400, content={
+                    "error": "a machine session cannot be started in a project", "kind": "machine_session"})
 
         # The id is parsed by splitting on the FIRST colon, so a colon in the
         # gateway would silently truncate it. Keep the charset boring.
@@ -1158,9 +1769,39 @@ def create_app(
             )
 
         sid = f"{gateway.lower()}:{uuid.uuid4()}"
+        # A device that mints a session owns it from this moment, before its
+        # first message — nobody else can be handed the id in between.
+        if not _access.mint(_scope(request), sid):
+            return _unknown_session()
         if session_mgr:
             session_mgr.get_or_create(sid)
+        if chat_project_id is not None:
+            _filed = await app.state.chat_projects.file(sid, chat_project_id)
+            if isinstance(_filed, JSONResponse):
+                return _filed
+            return {"session_id": sid, "gateway": gateway.lower(), "chat_project_id": chat_project_id,
+                    "workspace": _filed["workspace"]}
         return {"session_id": sid, "gateway": gateway.lower()}
+
+    # client_msg_ids this daemon has accepted on /api/chat/send, newest last: (session, id) -> the run it answered
+    # with. In memory so a retry that arrives while the first is still in flight is caught, and bounded; the
+    # stored rows (message_client_ids) answer for anything older or from before a restart.
+    from collections import OrderedDict as _OrderedDict
+
+    _sent_client_ids: "_OrderedDict[tuple[str, str], str]" = _OrderedDict()
+    _SENT_CLIENT_IDS_MAX = 4096
+    # The claims whose first send is still being dispatched: a repeat that arrives meanwhile WAITS for it, and is
+    # then answered by how it went (sent: a duplicate; failed: the repeat sends it itself). Answering "sent" at
+    # once would tell a client that a message whose dispatch then failed had arrived, and it would never retry.
+    _sending_client_ids: dict[tuple[str, str], asyncio.Future] = {}
+
+    def _client_id_stored(session_id: str, client_msg_id: str) -> bool:
+        store = _conversation_store()
+        try:
+            return bool(store is not None and store.has_message_client_id(session_id, client_msg_id))
+        except Exception:                        # noqa: BLE001 - a store that cannot say counts as "not seen"
+            logger.debug("client_msg_id lookup failed", exc_info=True)
+            return False
 
     @app.post("/api/chat/send")
     async def send_chat(request: Request):
@@ -1182,6 +1823,9 @@ def create_app(
             disabled but route still mounted) — explicit so the caller
             doesn't think a queued message succeeded
         """
+        # Paused (engine/pause.py): nothing new runs, and the message is not kept to run on resume.
+        if (refusal := paused_response(request)) is not None:
+            return refusal
         try:
             body = await request.json()
         except Exception:
@@ -1196,6 +1840,20 @@ def create_app(
                 content={"error": "body must be a JSON object"},
             )
 
+        # The three names the in-memory table of recent sends keeps (session, idempotency key, client_msg_id) are
+        # short strings: a longer one, or one that is not a string, is a 400, not a 500 and not a pinned table row.
+        from prometheus.memory.lcm_conversation_store import CLIENT_MSG_ID_MAX as _CID_MAX
+
+        _limits = {"session_id": 256, "idempotency_key": _CID_MAX, "client_msg_id": _CID_MAX}
+        for _field, _max in _limits.items():
+            _raw = body.get(_field)
+            if _raw is not None and not isinstance(_raw, str):
+                return JSONResponse(status_code=400, content={"error": f"{_field} must be a string", "kind": "bad_request"})
+            if isinstance(_raw, str) and len(_raw.strip()) > _max:
+                return JSONResponse(status_code=400, content={
+                    "error": f"{_field} is longer than {_max} characters", "kind": "bad_request"})
+        if body.get("message") is not None and not isinstance(body.get("message"), str):
+            return JSONResponse(status_code=400, content={"error": "message must be a string", "kind": "bad_request"})
         session_id = (body.get("session_id") or "").strip()
         message = (body.get("message") or "").strip()
         if not session_id:
@@ -1237,6 +1895,12 @@ def create_app(
             tool_choice = _normalize_tc(_tc_raw, _valid) if _tc_raw is not None else None
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
+        # Device scoping: from here the session is USED (references resolve against
+        # its workspace, then the message is written into it). A device may send to
+        # a session it owns or to a brand-new id — which becomes its own — and to
+        # nothing else. After validation, so a malformed request claims nothing.
+        if not _access.admit(_scope(request), session_id):
+            return _unknown_session()
         # Item 6 @-references: ``references: [{type: file|diff|url, target}]``.
         # Resolved BEFORE dispatch so the caller gets the refusal (4xx + reason)
         # instead of a turn that silently ran with less context than the chips
@@ -1265,10 +1929,55 @@ def create_app(
                     blocks = await bridge.resolve_references(session_id, refs)
                 except ReferenceRefused as exc:
                     return JSONResponse(status_code=exc.status, content={"error": str(exc), "kind": exc.kind})
-        await bridge.dispatch_user_message(
-            session_id, message, client_msg_id=client_msg_id, mode=mode, tool_choice=tool_choice,
-            **({"blocks": blocks} if blocks else {}),
-        )
+        # A repeat of a client_msg_id in the same session is the SAME message: the client sent it, did not hear
+        # back, and sent it again. Answer with the first one's run and dispatch nothing. Checked here, after every
+        # refusal above (a refused request claims nothing, and a session that is not the caller's has already
+        # been turned away, so this cannot say anything about another device's ids), and claimed BEFORE the
+        # first await so two requests in flight at once cannot both pass.
+        claim = None
+        sending: asyncio.Future | None = None
+        if client_msg_id:
+            claim = (session_id, client_msg_id)
+            while (first := _sending_client_ids.get(claim)) is not None:
+                await asyncio.shield(first)          # never raises: it is only ever given a result
+            seen = _sent_client_ids.get(claim)
+            if seen is None and _client_id_stored(session_id, client_msg_id):
+                seen = idempotency_key
+            if seen is not None:
+                return {"run_id": seen, "status": "sent", "duplicate": True}
+            _sent_client_ids[claim] = idempotency_key
+            while len(_sent_client_ids) > _SENT_CLIENT_IDS_MAX:
+                _sent_client_ids.popitem(last=False)
+            sending = asyncio.get_running_loop().create_future()
+            _sending_client_ids[claim] = sending
+        # The turn's VOICE origin, from the credential only (permissions/origins.py): a device the operator
+        # marked as a voice node runs its turns under that origin's held capability profile on EVERY route.
+        # An unmarked scoped device keeps today's behaviour (None). Never read from the body.
+        _origin = None
+        _identity = getattr(request.state, "device_identity", None)
+        if _identity is not None and not _identity.is_operator:
+            from prometheus.permissions.origins import origin_for_identity
+            _origin = origin_for_identity(_identity, marked_origin=_devices_or_create().device_origin(_identity.id))
+        try:
+            await bridge.dispatch_user_message(
+                session_id, message, client_msg_id=client_msg_id, mode=mode, tool_choice=tool_choice,
+                **({"blocks": blocks} if blocks else {}),
+                # A scoped device's commands are default-deny (web/route_access.SCOPED_SLASH_COMMANDS). The keyword
+                # rides only when it is False, so a duck-typed bridge that predates it still works.
+                **({} if _scope(request).unrestricted else {"operator": False}),
+                **({"origin": _origin} if _origin else {}),
+            )
+        except BaseException:
+            # Not sent: a retry must be able to send it.
+            if claim is not None:
+                _sent_client_ids.pop(claim, None)
+            raise
+        finally:
+            if claim is not None and sending is not None:
+                if _sending_client_ids.get(claim) is sending:
+                    del _sending_client_ids[claim]
+                if not sending.done():
+                    sending.set_result(None)
         return {"run_id": idempotency_key, "status": "sent"}
 
     @app.post("/api/chat/interrupt")
@@ -1301,6 +2010,11 @@ def create_app(
                 status_code=503,
                 content={"error": "chat interrupt unavailable — ws_bridge not wired"},
             )
+        if not _access.owns(_scope(request), session_id):
+            # Stopping a quiet session is already "stopped: false, not an error", so
+            # a session that is not the caller's gets exactly that answer — and
+            # nothing is stopped.
+            return {"session_id": session_id, "stopped": False}
         return {"session_id": session_id, "stopped": bridge.interrupt_turn(session_id)}
 
     @app.post("/api/paperclip/wake")
@@ -1323,6 +2037,9 @@ def create_app(
           * 503 when ``gateway.paperclip.enabled`` is false / gateway unwired
           * 400 on malformed JSON or a body missing ``runId``/``agentId``
         """
+        # Paused (engine/pause.py): nothing new runs, and the message is not kept to run on resume.
+        if (refusal := paused_response(request)) is not None:
+            return refusal
         gateway = getattr(app.state, "paperclip_gateway", None)
         if gateway is None or not hasattr(gateway, "start_heartbeat"):
             return JSONResponse(
@@ -1364,7 +2081,8 @@ def create_app(
           and a client that renders role alone shows them as chat bubbles the human
           never typed. Filter or badge on ``provenance != "user"``. ``is_trusted``
           distinguishes machinery-authored injections (true) from third-party data
-          the model must treat as untrusted (false).
+          the model must treat as untrusted (false). An ordinary assistant reply is
+          always true (``_wire_is_trusted``); the stored flag is not set on those.
         * ``ordinal`` is ``turn_index``: the message's prompt position, unique within its
           session (docs/audits/LCM-TURN-INDEX-DUPLICATES.md). It orders a session the way
           the model saw it, which can differ from ``message_id`` order when a message
@@ -1476,7 +2194,7 @@ def create_app(
                 # this a client renders them as the user's own chat bubbles.
                 # "user" = a real human. See from_injected / Provenance.
                 "provenance": getattr(p, "provenance", "user") or "user",
-                "is_trusted": bool(getattr(p, "is_trusted", True)),
+                "is_trusted": _wire_is_trusted(p),
                 "timestamp": p.timestamp,
             }
             for p in parts
@@ -1503,9 +2221,67 @@ def create_app(
             store.tombstone_session(session_id)
         return {"ok": True}
 
+    _NO_MEMORY_STORE = (
+        "no memory store is running, so facts learned from this chat could not be listed or retracted"
+    )
+
+    def _derived_handles():
+        """The memory store and wiki compiler the daemon built, or ``(None, None)`` when memory is off."""
+        memory_store = getattr(app.state, "memory_store", None)
+        if memory_store is None:
+            return None, None
+        wiki_compiler = getattr(app.state, "wiki_compiler", None)
+        if wiki_compiler is None:
+            from prometheus.memory.wiki_compiler import WikiCompiler
+
+            wiki_compiler = WikiCompiler(store=memory_store)
+        return memory_store, wiki_compiler
+
+    @app.get("/api/sessions/{session_id}/purge-preview")
+    async def purge_preview(session_id: str, forget_notes: bool = False):
+        """What ``POST /api/sessions/{id}/purge`` would remove, without removing anything.
+
+        A purge is irreversible, so a client shows this and asks again before confirming. Besides the
+        chat itself it lists what the assistant LEARNED from it: facts learned only from this chat
+        (they go), facts a surviving chat also supports (they stay, minus this chat as a source), the
+        wiki and insight pages that follow, and filed answers that mention a removed entity and are
+        left for the owner to review. ``/note`` facts tied to the chat stay and are listed as
+        ``notes_kept``; ``?forget_notes=true`` previews the purge that also forgets them.
+        ``not_covered`` says what a purge does not reach.
+
+        Read-only by construction: planning writes no row and no file.
+        """
+        from prometheus.memory.purge_derived import NOT_COVERED, plan_retraction
+
+        lcm = getattr(app.state, "lcm_engine", None)
+        store = lcm.conversation_store if lcm is not None else None
+        if store is None:
+            return JSONResponse(status_code=503, content={
+                "error": "no LCM store; nothing to preview", "session_id": session_id})
+        memory_store, wiki_compiler = _derived_handles()
+        if memory_store is None:
+            derived: dict[str, Any] = {"available": False, "reason": _NO_MEMORY_STORE}
+        else:
+            plan = await asyncio.to_thread(
+                plan_retraction, session_id, conversation_store=store,
+                memory_store=memory_store, wiki_root=wiki_compiler.wiki_root,
+                forget_notes=forget_notes)
+            derived = plan.to_preview()
+        return {
+            "session_id": session_id,
+            "messages": store.count_all(session_id),
+            "branches": [f["session_id"] for f in store.list_session_forks(session_id)],
+            "derived": derived,
+            "not_covered": list(NOT_COVERED),
+            "reversible": False,
+        }
+
     @app.post("/api/sessions/{session_id}/purge")
     async def purge_session(session_id: str, request: Request):
         """IRREVERSIBLY delete a session's content (#353). Body: {"confirm": "<session_id>"}.
+
+        Optional ``"forget_notes": true`` also forgets the ``/note`` facts tied to the chat (default
+        false: notes stay). Anything but a boolean there is a 400, and nothing is purged.
 
         DELETE /api/sessions/{id} is a tombstone: it hides a session and leaves
         the rows. That is the right answer to "clear my list" and the wrong one
@@ -1519,6 +2295,12 @@ def create_app(
         Forks are NOT followed. A branch holds its own copies, so it survives —
         reported as `branches` so the caller can purge those too rather than
         discover them later.
+
+        What the assistant LEARNED from the chat goes with it: a fact learned only
+        from this chat is deleted, a fact a surviving chat also supports stays
+        without this chat as a source, and the wiki and insight pages follow
+        (memory/purge_derived.py). That runs first, so a failure leaves the chat
+        untouched; ``GET .../purge-preview`` shows it before the owner confirms.
         """
         try:
             body = await request.json()
@@ -1529,6 +2311,12 @@ def create_app(
                 "error": "purge requires {\"confirm\": \"<session_id>\"} matching the path",
                 "session_id": session_id,
             })
+        forget_notes = body.get("forget_notes", False)
+        if not isinstance(forget_notes, bool):
+            return JSONResponse(status_code=400, content={
+                "error": "forget_notes must be true or false; nothing was purged",
+                "session_id": session_id,
+            })
         lcm = getattr(app.state, "lcm_engine", None)
         store = lcm.conversation_store if lcm is not None else None
         if store is None:
@@ -1536,12 +2324,54 @@ def create_app(
             # otherwise is the failure #349 was about.
             return JSONResponse(status_code=503, content={
                 "error": "no LCM store; nothing was purged", "session_id": session_id})
+        from prometheus.memory.purge_derived import (
+            NOT_COVERED,
+            retract_before_purge,
+            sweep_after_purge,
+        )
+
         branches = [f["session_id"] for f in store.list_session_forks(session_id)]
+
+        # What the assistant LEARNED from this chat goes first. The chat's message ids are how a fact
+        # names its sources, and they cannot be mapped back to a chat once the rows are deleted. A
+        # failure here stops the purge before it starts: the chat is untouched and a retry is safe.
+        memory_store, wiki_compiler = _derived_handles()
+        plan = None
+        derived: dict[str, Any]
+        if memory_store is None:
+            logger.warning(
+                "purge %s: %s; facts learned from it were NOT retracted", session_id, _NO_MEMORY_STORE)
+            derived = {"available": False, "reason": _NO_MEMORY_STORE}
+        else:
+            try:
+                plan, applied = await asyncio.to_thread(
+                    retract_before_purge, session_id, conversation_store=store,
+                    memory_store=memory_store, wiki_compiler=wiki_compiler,
+                    forget_notes=forget_notes)
+            except Exception:
+                logger.exception(
+                    "purge %s: retracting what was learned from it failed; nothing was purged", session_id)
+                return JSONResponse(status_code=500, content={
+                    "error": "what was learned from this chat could not be retracted; nothing was purged",
+                    "session_id": session_id})
+            derived = {"available": True, **applied}
+
         counts = store.purge_session(session_id)
+        if plan is not None:
+            # A fact the extractor wrote from these messages while the purge was running.
+            try:
+                late = await asyncio.to_thread(
+                    sweep_after_purge, plan, conversation_store=store,
+                    memory_store=memory_store, wiki_compiler=wiki_compiler)
+                derived["late_sweep"] = {"ok": True, "facts_removed": late["facts_removed"]}
+            except Exception:
+                logger.exception("purge %s: the final sweep for late-written facts failed", session_id)
+                derived["late_sweep"] = {
+                    "ok": False, "error": "the final sweep for facts written during the purge failed"}
         if session_mgr:
             session_mgr.remove(session_id)
-        return {"ok": True, "session_id": session_id, "purged": counts,
-                "branches": branches, "reversible": False}
+        return {"ok": True, "session_id": session_id, "purged": counts, "derived": derived,
+                "not_covered": list(NOT_COVERED), "branches": branches, "reversible": False}
 
     @app.put("/api/sessions/{session_id}/title")
     async def set_session_title(session_id: str, request: Request):
@@ -1641,12 +2471,19 @@ def create_app(
         new_id = body.get("session_id")
         if new_id is not None and (not isinstance(new_id, str) or not new_id.strip()):
             return JSONResponse({"error": "session_id must be a non-empty string"}, status_code=400)
-        if not new_id:
+        server_minted = not new_id
+        if server_minted:
             prefix = session_id.split(":", 1)[0] if ":" in session_id else "session"
             new_id = f"{prefix}:{_uuid.uuid4().hex}"
         if new_id == session_id:
             # Forking onto itself would interleave copies with the original's own history.
             return JSONResponse({"error": "a fork cannot target its own origin"}, status_code=400)
+        # The fork copies the origin's history INTO new_id, so new_id must be the caller's
+        # to take: a device may fork into a fresh id (which becomes its own) and never into
+        # a session that already exists — that would write the origin's content into it.
+        _taken = (_access.mint if server_minted else _access.admit)(_scope(request), new_id)
+        if not _taken:
+            return _unknown_session()
 
         try:
             record = store.fork_session(session_id, at_rowid, new_id)
@@ -1669,16 +2506,26 @@ def create_app(
             "forks": store.list_session_forks(session_id),
         }
 
+    def _session_hold(session_id: str) -> str | None:
+        """The profile this session's device is held to, or None."""
+        return _devices_or_create().session_hold(session_id) if _devices() is not None else None
+
     @app.get("/api/sessions/{session_id}/profile")
     async def get_session_profile(session_id: str):
         """Which profile this session runs under, and WHY.
 
         `source` is the point: `session` means someone chose it for this conversation,
-        `global` means it follows the daemon-wide active profile. Returning only the
+        `global` means it follows the daemon-wide active profile, and `held` means its device is held to a
+        profile, which no binding can change (PUT /api/devices/{id}/profile). Returning only the
         effective name would make "chosen" and "inherited" indistinguishable — and a
         client cannot offer "reset to automatic" for a value it cannot tell apart from
         a default.
         """
+        held = _session_hold(session_id)
+        if held:
+            # Its device is held to a profile, which wins over any binding and cannot be changed here.
+            return {"session_id": session_id, "profile": held, "effective": held, "source": "held",
+                    "dangling": profile_state is None or profile_state._store.get(held) is None}
         lcm = getattr(app.state, "lcm_engine", None)
         store = lcm.conversation_store if lcm is not None else None
         bound = store.get_session_profile(session_id) if store is not None else None
@@ -1700,6 +2547,12 @@ def create_app(
     # relative paths resolve, and where project instruction files are read.
     # Setting it is therefore a security-relevant write, validated here.
     from prometheus.context.workspace import validate_workspace_path as _validate_workspace
+
+    def _git_touch(session_id: str) -> None:
+        """The binding changed: owner devices watching this session's git state are told if it differs now."""
+        watch = getattr(app.state, "git_watch", None)
+        if watch is not None:
+            watch.touch(session_id)
 
     @app.get("/api/sessions/{session_id}/workspace")
     async def get_session_workspace(session_id: str):
@@ -1741,6 +2594,7 @@ def create_app(
         if not raw:
             store.set_session_workspace(session_id, "", set_by="rest")
             logger.info("session workspace CLEARED for %s (rest)", session_id)
+            _git_touch(session_id)
             return {"ok": True, "session_id": session_id, "workspace": None}
         resolved, why = _validate_workspace(raw, config.get("security", {}) or {})
         if resolved is None:
@@ -1750,6 +2604,7 @@ def create_app(
         # where an operator reading the journal will see it.
         logger.warning("session workspace SET for %s → %s (rest) — this is now that "
                        "conversation's write boundary", session_id, resolved)
+        _git_touch(session_id)
         return {"ok": True, "session_id": session_id, "workspace": str(resolved)}
 
     @app.delete("/api/sessions/{session_id}/workspace")
@@ -1760,6 +2615,7 @@ def create_app(
             return JSONResponse({"error": "no durable store — session workspaces unavailable"}, status_code=503)
         store.set_session_workspace(session_id, "", set_by="rest")
         logger.info("session workspace CLEARED for %s (rest)", session_id)
+        _git_touch(session_id)
         return {"ok": True, "session_id": session_id, "workspace": None}
 
     # ── File checkpoints (item 4, 2026-09-01) ─────────────────────────
@@ -1811,9 +2667,19 @@ def create_app(
         dry_run = bool(body.get("dry_run", False))
         if not dry_run and body.get("confirm") != checkpoint_id:
             return JSONResponse({"error": "confirm must equal the checkpoint id — a restore overwrites files"}, status_code=400)
+        # The workspace a restore writes is the conversation's own binding, never the one the checkpoint records:
+        # the store refuses a checkpoint taken anywhere else (checkpoints/store.py, "What a restore trusts").
+        lcm = getattr(app.state, "lcm_engine", None)
+        conversations = lcm.conversation_store if lcm is not None else None
+        if conversations is None:
+            return JSONResponse({"error": "no durable store — session workspaces unavailable"}, status_code=503)
+        workspace = conversations.get_session_workspace(session_id)
+        if not workspace:
+            return JSONResponse({"error": f"session {session_id!r} has no workspace now: bind it to {rec.workspace} "
+                                          "to restore this checkpoint"}, status_code=409)
         import asyncio as _asyncio
         try:
-            result = await _asyncio.to_thread(store.restore, checkpoint_id, dry_run=dry_run)
+            result = await _asyncio.to_thread(store.restore, checkpoint_id, workspace=workspace, dry_run=dry_run)
         except Exception as exc:
             return JSONResponse({"error": f"restore refused: {exc}"}, status_code=409)
         if not dry_run:
@@ -1830,6 +2696,11 @@ def create_app(
         something that can never resolve, and the failure would surface later as
         "why is this conversation not using my profile" with nothing to point at.
         """
+        held = _session_hold(session_id)
+        if held:
+            return JSONResponse({"error": f"this conversation belongs to a device held to profile {held!r}; "
+                                          f"lift the hold first (PUT /api/devices/<id>/profile)",
+                                 "profile": held}, status_code=409)
         lcm = getattr(app.state, "lcm_engine", None)
         store = lcm.conversation_store if lcm is not None else None
         if store is None:
@@ -3060,13 +3931,33 @@ def create_app(
         limit = max(1, min(limit, _SEARCH_MAX_LIMIT))
         return q, session_id or None, scope, limit
 
-    async def _do_search(q, session_id, scope, limit):
+    async def _do_search(q, session_id, scope, limit, who: Scope):
         from datetime import datetime, timezone
 
         try:
             q, session_id, scope, limit = _search_params(q, session_id, scope, limit)
         except ValueError as e:
             return JSONResponse(status_code=400, content={"error": str(e)})
+        # Device scoping. Naming a session you do not own is a 404; naming none
+        # means "every session", which for a device means every session IT owns
+        # (searched one at a time, then merged by score — the store takes a single
+        # session id, and filtering after the fact would let other sessions' hits
+        # use up the limit).
+        _mine = _access.owned_ids(who)
+        if _mine is not None and session_id is not None and session_id not in _mine:
+            return _unknown_session()
+        _targets: list[str | None] = (
+            [session_id] if (session_id is not None or _mine is None) else sorted(_mine)
+        )
+
+        async def _hits(search_fn):
+            found: list[dict] = []
+            for _sid in _targets:
+                found.extend(await asyncio.to_thread(search_fn, q, session_id=_sid, limit=limit))
+            if len(_targets) > 1:  # merged across a device's own sessions: best (lowest) rank first
+                found.sort(key=lambda h: h["score"])
+                found = found[:limit]
+            return found
 
         lcm = getattr(app.state, "lcm_engine", None)
         if lcm is None:
@@ -3079,12 +3970,7 @@ def create_app(
         summaries_out: list[dict] = []
 
         if scope in ("messages", "both"):
-            hits = await asyncio.to_thread(
-                lcm.conversation_store.search_snippets,
-                q,
-                session_id=session_id,
-                limit=limit,
-            )
+            hits = await _hits(lcm.conversation_store.search_snippets)
             messages_out = [
                 {
                     "kind": "message",
@@ -3102,12 +3988,7 @@ def create_app(
             ]
 
         if scope in ("summaries", "both"):
-            hits = await asyncio.to_thread(
-                lcm.summary_store.search_snippets,
-                q,
-                session_id=session_id,
-                limit=limit,
-            )
+            hits = await _hits(lcm.summary_store.search_snippets)
             # One batched UUID→rowid lookup across every hit's anchors: the rowid is
             # the durable scroll cursor (same id space as ?since= / message_id above),
             # which is what lets a client jump to the exact anchored message.
@@ -3162,6 +4043,7 @@ def create_app(
             body.get("session_id"),
             body.get("scope", "both"),
             body.get("limit", _SEARCH_DEFAULT_LIMIT),
+            _scope(request),
         )
 
     # ── SENTINEL ────────────────────────────────────────────────────
@@ -3208,6 +4090,7 @@ def create_app(
 
     @app.get("/api/events/recent")
     async def get_events_recent(
+        request: Request,
         limit: int = 50, type: str | None = None, types: str | None = None,
         since: str | None = None, session_id: str | None = None,
     ):
@@ -3230,6 +4113,11 @@ def create_app(
         """
         from prometheus.telemetry.tracker import get_telemetry_handle
 
+        # Device scoping: another session's events are conversation content (a
+        # teacher escalation carries the user's request and the model's reply).
+        who = _scope(request)
+        if session_id and not _access.owns(who, session_id):
+            return _unknown_session()
         tel = get_telemetry_handle()
         if tel is None:
             return []
@@ -3243,8 +4131,10 @@ def create_app(
             session_id=session_id or None,
         )
         # Already shaped as the spec expects (dicts with id, timestamp,
-        # signal_type, payload, source_subsystem). Return as-is.
-        return rows
+        # signal_type, payload, source_subsystem). A device gets the rows that name
+        # its sessions plus the daemon-level ones that name none, so it can come
+        # back with fewer than `limit` rows.
+        return [r for r in rows if _access.frame_visible(who, {"payload": r.get("payload")})]
 
     # ── Activity feed (Polish sprint WS2) ──────────────────────────
     # Alias for /api/events/recent under the "activity" namespace. The
@@ -3252,7 +4142,7 @@ def create_app(
     # subscribing to the WebSocket.
 
     @app.get("/api/activity/recent")
-    async def get_activity_recent(limit: int = 100, type: str | None = None):
+    async def get_activity_recent(request: Request, limit: int = 100, type: str | None = None):
         """Recent durable signal-bus events, capped at *limit* (max 500)."""
         from prometheus.telemetry.tracker import get_telemetry_handle
 
@@ -3260,7 +4150,45 @@ def create_app(
         if tel is None:
             return []
         capped = max(1, min(int(limit), 500))
-        return tel.signal_events_since(signal_type=type, limit=capped)
+        rows = tel.signal_events_since(signal_type=type, limit=capped)
+        # Same rule as /api/events/recent: a device's feed holds only its own sessions' events
+        # and the daemon-level ones.
+        who = _scope(request)
+        return [r for r in rows if _access.frame_visible(who, {"payload": r.get("payload")})]
+
+    # ── Persona ────────────────────────────────────────────────────
+
+    @app.get("/api/soul")
+    async def get_soul():
+        """The persona (``<config dir>/SOUL.md``) the daemon puts into every prompt, for the owner to read.
+
+        Operator only (route_access.OPERATOR_ONLY): a scoped device is refused by the middleware. The file is opened
+        without following a link, so a SOUL.md pointed at a key or another floored file answers 409, never its
+        contents; a file over ``SOUL_MAX_BYTES`` answers 413 unread.
+        """
+        import stat as _stat
+
+        from prometheus.config.paths import config_dir_path
+
+        path = config_dir_path() / "SOUL.md"
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        except FileNotFoundError:
+            return JSONResponse(status_code=404, content={"error": "not_found"})
+        except OSError:
+            if path.is_symlink():
+                return JSONResponse(status_code=409, content={"error": "not_a_regular_file"})
+            return JSONResponse(status_code=503, content={"error": "unreadable"})
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not _stat.S_ISREG(st.st_mode):
+                return JSONResponse(status_code=409, content={"error": "not_a_regular_file"})
+            if st.st_size > SOUL_MAX_BYTES:
+                return JSONResponse(status_code=413, content={"error": "too_large", "limit": SOUL_MAX_BYTES})
+            raw = fh.read(SOUL_MAX_BYTES + 1)
+        if len(raw) > SOUL_MAX_BYTES:
+            return JSONResponse(status_code=413, content={"error": "too_large", "limit": SOUL_MAX_BYTES})
+        return {"content": raw.decode("utf-8", errors="replace"), "bytes": len(raw), "modified_at": st.st_mtime}
 
     # ── Memory (Polish sprint WS2) ─────────────────────────────────
 
@@ -3493,9 +4421,15 @@ def create_app(
         cfg = _deferred_cfg()
         configured = _normalize_enabled(cfg.get("enabled", "auto"))
         loader, adapter = _tool_loader()
+        full = stubs = None
+        catalog_mode = getattr(loader, "catalog_mode", None)
         if loader is not None and hasattr(loader, "resolve_deferred"):
             effective, source = loader.resolve_deferred(adapter)
-            advertised = len(loader.schemas_for_run(effective))
+            if hasattr(loader, "offered_for_run"):
+                full, stubs = (len(x) for x in loader.offered_for_run(effective))
+                advertised = full + stubs
+            else:
+                advertised = len(loader.schemas_for_run(effective))
             total = len(loader.schemas_for_run(False))
         else:
             # Web-only mode (no agent loop wired): report config, not effect.
@@ -3505,9 +4439,15 @@ def create_app(
             "configured": configured,
             "effective": effective,
             "source": source,
+            # Tools the next run offers: every one under local_catalog
+            # "stubs" (full schema + stubs), the always_loaded set under "names".
             "advertised_count": advertised,
+            "full_schema_count": full,
+            "stub_count": stubs,
+            "local_catalog": catalog_mode,
             "total_tools": total,
             "always_loaded": list(cfg.get("always_loaded", [])),
+            "always_loaded_applies": catalog_mode == "names" if catalog_mode else None,
             # The UI must repeat this verbatim: nothing here is live-applied.
             "applies": "next run start",
         }
@@ -3743,10 +4683,13 @@ def create_app(
         return {"ok": True, "name": name}
 
     @app.post("/api/cron/{name}/run")
-    async def run_cron_job_now(name: str):
+    async def run_cron_job_now(name: str, request: Request):
         """Trigger a job immediately. Fire-and-forget: a job may run up to 300s, so
         the executor is dispatched as a background task and the call returns at once;
         the outcome surfaces via the job's last_run/last_status (re-GET /api/cron)."""
+        # Paused (engine/pause.py): nothing new runs. Said here, not as a 'skipped' run after a 200.
+        if (refusal := paused_response(request)) is not None:
+            return refusal
         import asyncio
 
         from prometheus.gateway.cron_scheduler import execute_job
@@ -4424,11 +5367,101 @@ def create_app(
 
     # ── Approvals ──────────────────────────────────────────────────
 
+    def _scoped_pending(request: Request) -> dict[str, Any] | None:
+        """The pending requests THIS caller may see and answer, by id; None for the operator (no restriction).
+
+        A scoped device gets the tool calls raised inside sessions it owns (``PendingAction.session_id``, stamped
+        from the run in progress when the request was created) and nothing else: not another device's, not one
+        raised by Telegram or a cron job, not one raised outside any run. Its id must be exactly a pending id,
+        which also closes the route's other door: the handler builds ``"<scope> <id>"`` for the command parser,
+        so an id with a space in it (``always all``) would otherwise be a second argument.
+        """
+        scope = _scope(request)
+        if scope.unrestricted:
+            return None
+        queue = app.state.approval_queue
+        if not queue:
+            return {}
+        # A device an operator MARKED for computer use is a person (the door's W3 ruling), and a desktop prompt
+        # is answered by a person, so it also sees and may answer those (the door still refuses an unmarked
+        # device, a lasting scope and a client that cannot show the arguments).
+        try:
+            person = bool(scope.device_id) and bool(_devices_or_create().computer_allowed(scope.device_id))
+        except Exception:  # noqa: BLE001 - fail closed on any doubt
+            person = False
+        return {a.request_id: a for a in queue.list_pending()
+                if (a.session_id and _access.owns(scope, a.session_id))
+                or (person and a.task_id is not None)}
+
+    def _not_mine(request: Request, request_id: str) -> JSONResponse | None:
+        """The 404 for a scoped caller naming a request that is not one of its own sessions', else None.
+
+        Not yours looks exactly like not there, the way a session that is not yours does. A helper, not inline,
+        because ``approve_action`` is pinned (tests/test_api_approve_reports_what_it_did.py) to contain no
+        membership test, so that its response flags can never come back to being inferred from the message text.
+        """
+        mine = _scoped_pending(request)
+        if mine is not None and request_id not in mine:
+            return JSONResponse(status_code=404, content={"error": "unknown request"})
+        return None
+
+    def _no_longer_active(request: Request, request_id: str) -> JSONResponse | None:
+        """The 410 for an answer to a request that is not pending any more, else None.
+
+        A late approve or deny acts on nothing, and says why: withdrawn (the worker that asked ended, or the daemon
+        went down: the queue's ``finished`` has the reason), already approved, already denied, expired, or no record
+        at all (the queue is memory only, so a restart ends every request). ``ok: false`` stays in the body for
+        clients that read only that. A scoped caller hears this only about its own conversation's request; anything
+        else stays ``_not_mine``'s 404, so not yours still looks exactly like not there. A helper, like ``_not_mine``, because ``approve_action`` is pinned to contain no membership test.
+        """
+        queue = app.state.approval_queue
+        if not queue:
+            return None
+        ended = getattr(queue, "finished", lambda _rid: None)(request_id)
+        if ended is None and request_id in (getattr(queue, "pending", {}) or {}):
+            return None                                   # still waiting for an answer
+        scope = _scope(request)
+        if not scope.unrestricted:
+            origin = getattr(queue, "origin_of", lambda _rid: None)(request_id)
+            if origin is None or not origin[0] or not _access.owns(scope, origin[0]):
+                return None
+        resolution, why = ended if ended else (None, "")
+        detail = {
+            "withdrawn": f"This request is no longer active: it was withdrawn ({why}). Nothing was approved.",
+            "approved": "This request is no longer active: it was already approved.",
+            "denied": "This request is no longer active: it was already denied.",
+            "expired": "This request is no longer active: it expired unanswered.",
+        }.get(resolution or "", "This request is no longer active: this daemon has no record of it (it may have "
+                                "restarted since it was asked, which ends every request).")
+        # The approve route's usual keys too, so a client that parses only those still reads "nothing happened".
+        return JSONResponse(status_code=410, content={
+            "ok": False, "remembered": False, "grant_id": None, "message": detail, "skipped": 0,
+            "error": "no_longer_active", "resolution": resolution, "detail": detail})
+
+    def _scope_refusal(request: Request, action: Any) -> JSONResponse | None:
+        """The 403 for a scoped caller approving anything but a desktop prompt, else None.
+
+        A scoped device sees and denies its own sessions' requests and never approves one: only the owner does.
+        Whatever sits behind a device token (an upstream app, a relay, a client that read injected text) could
+        otherwise sanction the call the gate stopped for the owner to see, in the same breath as it asked for
+        it. A desktop prompt is the door's: a device a person marked for computer use answers it, and
+        :func:`_desktop_approve_refusal` holds every other credential to that.
+        """
+        if _scope(request).unrestricted:
+            return None
+        if action is not None and getattr(action, "task_id", None) is not None:
+            return None
+        return JSONResponse(status_code=403, content={
+            "error": "operator_only",
+            "detail": "only the owner approves a tool call; this device may deny its own session's requests, "
+                      "and the owner answers the rest from Telegram or their own device"})
+
     @app.get("/api/approvals")
-    async def get_approvals():
+    async def get_approvals(request: Request):
         queue = app.state.approval_queue
         if not queue:
             return []
+        mine = _scoped_pending(request)
         # SPRINT-CONSENT 0e: the payload carries the COMPUTED EXTENT of each
         # scope verb. Beacon renders this field; Telegram formats the same
         # dict into prose. Neither re-derives it — ``prospective_extents``
@@ -4444,7 +5477,8 @@ def create_app(
         # the WS ``approval_pending`` signal returns the SAME dict, so the REST
         # list and the push frame cannot drift. Provenance of the fields lives
         # on the serializer's docstring, where it is actually used.
-        return [queue.serialize_pending(a) for a in queue.list_pending()]
+        return [queue.serialize_pending(a) for a in queue.list_pending()
+                if mine is None or a.request_id in mine]
 
     @app.post("/api/approvals/{request_id}/approve")
     async def approve_action(
@@ -4480,6 +5514,22 @@ def create_app(
         queue = app.state.approval_queue
         if not queue:
             return JSONResponse(status_code=404, content={"error": "approval queue not enabled"})
+        # ONE request id, and nothing else (2026-11-13): the approve path used to build chat-command text from this
+        # segment, so "all" answered every pending request. A client acts on exactly the request it shows; several at
+        # once is a chat command, not offered over REST. Anything that is not an id the queues mint is a 404, before
+        # anything reads it.
+        from prometheus.permissions.approval_queue import is_request_id as _is_request_id
+
+        if not _is_request_id(request_id):
+            return JSONResponse(status_code=404, content={"error": "unknown request"})
+        # A request that has ended (a worker that asked is gone, it was answered, it expired) is a 410 that acts on
+        # nothing. Before ownership: _no_longer_active keeps the 404 for a request that is not the caller's own.
+        if (refusal := _no_longer_active(request, request_id)) is not None:
+            return refusal
+        # A scoped device answers only the calls of its own sessions (web/route_access.py). Ownership comes
+        # first, so a request that is not its own is a 404 whatever else is wrong with the call.
+        if (refusal := _not_mine(request, request_id)) is not None:
+            return refusal
         # SPRINT-CONSENT: validated through the ONE definition, not a second
         # hand-written list. The previous literal tuple here asserted the
         # pre-#232 verbs and 400'd "until-restart" and "always here" — the
@@ -4496,12 +5546,27 @@ def create_app(
             )
         from prometheus.gateway import commands as _cmds
 
+        _pending = getattr(queue, "pending", {}) or {}
+        _desk = _pending.get(request_id)
+        # Approving is the owner's: a scoped device is refused (403) whatever the scope, and nothing was approved.
+        if (refusal := _scope_refusal(request, _desk)) is not None:
+            return refusal
         # A DESKTOP TASK'S PROMPT (computer-use v1.1): approve-once, only a
         # person, and only a client that can SHOW what it approves.
-        _pending = getattr(queue, "pending", {}) or {}
-        _desk = _pending.get(request_id) if request_id != "all" else None
         if _desk is not None and getattr(_desk, "task_id", None) is not None:
             refusal = _desktop_approve_refusal(request, _desk, scope)
+            if refusal is not None:
+                return refusal
+        # Any approve-once request (a spawned worker's, PR-6) refuses a lasting
+        # scope by name, rather than approving once and remembering nothing.
+        if _desk is not None and getattr(_desk, "once_only", False) and scope != "once":
+            return JSONResponse(status_code=409, content={
+                "error": "This request can only be approved once.", "code": "once_only"})
+        # A WORKER'S REQUEST is a person's to answer (#720): the owner's device
+        # (a scoped device was refused above, even the one whose conversation it
+        # is). Never the API token: a worker's model shell can reach it.
+        if _desk is not None and getattr(_desk, "worker_task_id", None) is not None:
+            refusal = _worker_approve_refusal(request)
             if refusal is not None:
                 return refusal
 
@@ -4530,9 +5595,30 @@ def create_app(
             "remembered": outcome.remembered,
             "grant_id": outcome.grant_id,
             "message": outcome.message,
-            # Desktop prompts an "all" left alone (each is answered on its own).
+            # Always 0 on this route (one id answers one request and skips nothing); kept for a client that reads it.
             "skipped": outcome.skipped,
         }
+
+    def _worker_approve_refusal(request: Request):
+        """Why a worker's request may not be approved by THIS request, or None.
+
+        Only a device token is a person's here. The API token is not: a model
+        can read it (its parent's environment, a plain file). An open daemon
+        cannot tell a person from a model at all. Unlike a desktop prompt it
+        needs no computer-use mark, and computer use may be off.
+        """
+        from prometheus.permissions import approver as _approver
+
+        by = _approver.from_request(request)
+        if by.kind == _approver.DEVICE:
+            return None
+        why = ("the API token cannot do this: a model can read it"
+               if by.kind == _approver.GLOBAL_TOKEN else
+               "no API token is configured, so no caller can be told apart from a model")
+        return JSONResponse(status_code=401, content={
+            "error": f"Only a person may approve a worker's request: {why}. "
+                     "Answer it from Beacon or the chat it came from.",
+            "code": "not_a_person"})
 
     def _desktop_approve_refusal(request: Request, action: Any, scope: str):
         """Why a desktop prompt may not be approved by THIS request, or None.
@@ -4642,11 +5728,50 @@ def create_app(
             )
         return {"ok": True, "id": grant_id, "revoked": described}
 
+    # Registered AFTER ``/api/approvals/grants``: routes match in order, so "grants" keeps its own handler.
+    @app.get("/api/approvals/{request_id}")
+    async def get_approval(request_id: str, request: Request):
+        """One request by id (Beacon iOS "Piece 16b"): a notification opened later can tell whether it is live.
+
+        ``200`` with the ``serialize_pending`` dict while pending (the list's entry, byte for byte); ``410`` with
+        ``resolution`` and ``detail`` once it has ended (``_no_longer_active``, the approve route's own answer);
+        ``404`` when it is not the caller's or this daemon has no record of it. Not the approve route's "no record
+        is a 410": a read has nothing to act on, and "never raised here" is what a phone paired with several
+        daemons needs to hear. Same ownership rule and order as approve: a scoped device hears only about its own
+        sessions' requests, and anything else is the same 404 as "never existed".
+        """
+        queue = app.state.approval_queue
+        if not queue or request_id == "all":
+            return JSONResponse(status_code=404, content={"error": "unknown request"})
+        pending = (getattr(queue, "pending", {}) or {}).get(request_id)
+        ended = getattr(queue, "finished", lambda _rid: None)(request_id)
+        if ended is not None:
+            if (refusal := _no_longer_active(request, request_id)) is not None:
+                return refusal
+            return JSONResponse(status_code=404, content={"error": "unknown request"})
+        if pending is None:
+            return JSONResponse(status_code=404, content={"error": "unknown request"})
+        if (refusal := _not_mine(request, request_id)) is not None:
+            return refusal
+        return queue.serialize_pending(pending)
+
     @app.post("/api/approvals/{request_id}/deny")
     async def deny_action(request_id: str, request: Request):
         queue = app.state.approval_queue
         if not queue:
             return JSONResponse(status_code=404, content={"error": "approval queue not enabled"})
+        # ONE request id, and nothing else (2026-11-13): the approve path used to build chat-command text from this
+        # segment, so "all" answered every pending request. A client acts on exactly the request it shows; several at
+        # once is a chat command, not offered over REST. Anything that is not an id the queues mint is a 404, before
+        # anything reads it.
+        from prometheus.permissions.approval_queue import is_request_id as _is_request_id
+
+        if not _is_request_id(request_id):
+            return JSONResponse(status_code=404, content={"error": "unknown request"})
+        if (refusal := _no_longer_active(request, request_id)) is not None:
+            return refusal
+        if (refusal := _not_mine(request, request_id)) is not None:
+            return refusal
         from prometheus.permissions import approver as _approver
 
         ok = await queue.deny(request_id, by=_approver.from_request(request))
@@ -4655,7 +5780,7 @@ def create_app(
     # ── Chat ───────────────────────────────────────────────────────
 
     @app.post("/api/chat")
-    async def post_chat(body: dict):
+    async def post_chat(body: dict, request: Request):
         """Send a message to the agent and wait for the reply.
 
         The synchronous sibling of ``/api/chat/send``: it runs the turn
@@ -4669,10 +5794,32 @@ def create_app(
         name resolved to whichever came last. Renamed while wiring the lint
         gate (ruff F811).
         """
+        # Paused (engine/pause.py): nothing new runs, and the message is not kept to run on resume.
+        if (refusal := paused_response(request)) is not None:
+            return refusal
         session_id = body.get("session_id", "")
         content = body.get("content", "")
         if not session_id or not content:
             return JSONResponse(status_code=400, content={"error": "session_id and content required"})
+        # Headers for named MCP servers, for THIS turn only (a caller's user-bound
+        # token for its own tool server). Checked before anything runs: one that
+        # cannot be delivered is refused, never dropped. Never stored or logged.
+        turn_headers = None
+        if body.get("mcp_headers") is not None:
+            _mcp = getattr(app.state, "mcp_runtime", None)
+            if _mcp is None:
+                return JSONResponse(status_code=400, content={
+                    "error": "mcp_headers given, but no MCP servers are connected"})
+            try:
+                turn_headers = _mcp.check_turn_headers(body["mcp_headers"])
+            except ValueError as exc:
+                return JSONResponse(status_code=400, content={"error": str(exc)})
+        # Device scoping. This route keeps its conversation under web:<id> — that
+        # is the session a device must own, whatever it called the id. Refused
+        # before anything else is checked; claimed only where the session is used.
+        _web_sid = f"web:{session_id}"
+        if not _access.may_use(_scope(request), _web_sid):
+            return _unknown_session()
         if not agent_loop:
             return JSONResponse(status_code=503, content={"error": "agent loop not available"})
         if not session_mgr:
@@ -4692,6 +5839,8 @@ def create_app(
                 content={"error": "system prompt unavailable — ws_bridge not wired"},
             )
 
+        if not _access.admit(_scope(request), _web_sid):
+            return _unknown_session()
         # Restore a cold session's recent conversation first, as every send
         # path does, or the model answers blind after a restart.
         if hasattr(session_mgr, "rehydrate_if_cold"):
@@ -4707,13 +5856,20 @@ def create_app(
         # its next tick, so AutoDream pauses. Never raises.
         activity.note_user_activity()
         outcomes.note_user_message(f"web:{session_id}", content)
-        session.add_user_message(content)
+        # A scoped device is not the owner: its message is marked as its own, so it teaches nothing.
+        from prometheus.engine.messages import SCOPED_DEVICE_AUTHOR
+        _identity = getattr(request.state, "device_identity", None)
+        _scoped = _identity is not None and not getattr(_identity, "is_operator", False)
+        session.add_user_message(content, **({"author": SCOPED_DEVICE_AUTHOR} if _scoped else {}))
         # pre_len AFTER the user append — the index in result.messages where
         # the loop's new content starts, same as every gateway adapter. The
         # old ``len(...) - 1`` here re-included the user turn: re-appended in
         # memory and re-persisted to LCM every call (the duplicate user rows
         # the 2026-08-11 survey found on web: sessions).
         pre_len = len(session.get_messages())
+
+        from prometheus.engine.agent_loop import MaxTurnsExhausted
+        from prometheus.engine.tool_context import turn_mcp_headers
 
         try:
             # NO `tools=` ARGUMENT. This line used to read
@@ -4736,24 +5892,44 @@ def create_app(
             # every gateway adapter work. Passing the "right" registry here
             # would have been a no-op that read like a fix and taught the next
             # reader that this route selects its own tools. It does not.
-            result = await agent_loop.run_async(
-                system_prompt=system_prompt,
-                messages=session.get_messages(),
-                # RECORD-ONLY (WP-X.21 T4): the telemetry rows name the
-                # conversation this turn is persisted under. NOT session_id:
-                # that would change the permission origin and the router's
-                # override lookup for this route, which stays 'system'.
-                record_session_id=f"web:{session_id}",
-                surface="rest",
-            )
+            with turn_mcp_headers(turn_headers):
+                # A task of its own, so a pause can cancel this turn (and only it): engine/pause.py.
+                result = await pause_state.run_as_turn(agent_loop.run_async(
+                    system_prompt=system_prompt,
+                    messages=session.get_messages(),
+                    # RECORD-ONLY (WP-X.21 T4): the telemetry rows name the
+                    # conversation this turn is persisted under. NOT session_id:
+                    # that would change the permission origin and the router's
+                    # override lookup for this route, which stays 'system'.
+                    record_session_id=f"web:{session_id}",
+                    surface="rest",
+                ))
             session.add_result_messages(result.messages, pre_len)
-            return {
+            reply = {
                 "text": result.text,
                 "turns": result.turns,
                 "usage": {
                     "input_tokens": result.usage.input_tokens,
                     "output_tokens": result.usage.output_tokens,
                 },
+            }
+            # The model that answered, which a fallback makes differ from the configured one.
+            # Omitted, not null, when no model answered (an ending the loop wrote itself).
+            served_by = getattr(result, "served_model", None)
+            if served_by:
+                reply["served_by"] = served_by
+            return reply
+        except pause_state.Paused:
+            return paused_response(request) or JSONResponse(status_code=423, content={"error": "paused"})
+        except MaxTurnsExhausted as cap:
+        # #774: a turn that hit its round cap kept its work — save it, never
+        # roll it back. run_async handed the loop a COPY of the session list,
+        # so the turn is on the exception, not on the session.
+            session.add_result_messages(cap.messages, pre_len)
+            return {
+                "text": cap.notice,
+                "stop_reason": "max_turns_exhausted",
+                "max_turns": cap.max_turns,
             }
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": str(exc)})
@@ -4821,11 +5997,25 @@ def create_app(
         # provider would actually use, so UIs can say how it's connected.
         from prometheus.providers.credentials import credential_status
 
+        from prometheus.providers.backends import ENGINE_NAMES, _short_model
+
         primary_model = config.get("model", {}).get("model", "unknown")
         primary_provider = config.get("model", {}).get("provider", "local")
+        # The primary as the registry last saw it (list_models re-probes it first when stale). Reachability, the
+        # model it serves and its path come from that probe, as for the backend rows; a primary the registry does not
+        # probe (no registry; LM Studio, vLLM or a cloud primary) has no health to go by and stays available.
+        reg = _registry()
+        st = reg.status(_LOCAL_MODEL_KEY) if reg is not None else None
+        probed = st if st is not None and st.probed else None
+        served = (probed.model_path or probed.model) if probed is not None else None
+        engine = ENGINE_NAMES.get(primary_provider) or _PRESET_LABELS.get(primary_provider) or primary_provider
         catalog = [{
-            "key": _LOCAL_MODEL_KEY, "label": "Local", "provider": primary_provider,
-            "model": primary_model, "is_default": True, "available": True,
+            "key": _LOCAL_MODEL_KEY,
+            "label": f"{engine} · {_short_model(served or primary_model) or '?'}",
+            "detail": probed.model_path if probed is not None else None,
+            "provider": primary_provider,
+            "model": primary_model, "is_default": True,
+            "available": bool(probed.ok) if probed is not None else True,
             "auth": None,
             # DETECTED, never asserted. This flag gates the image-block path, and
             # the value is the boot provider's own `supports_vision` — the mmproj
@@ -5090,6 +6280,9 @@ def create_app(
 
     @app.post("/api/computer/tasks", status_code=202)
     async def computer_task_start(request: Request):
+        # Paused (engine/pause.py): no new desktop task starts.
+        if (refusal := paused_response(request)) is not None:
+            return refusal
         runner, err = _door_runner()
         if err is not None:
             return err
@@ -5102,6 +6295,10 @@ def create_app(
         if not session_id or not goal:
             return JSONResponse(status_code=400, content={
                 "error": "session_id and goal are required"})
+        # Device scoping: a desktop task runs inside a chat session, so it is the
+        # session's owner who may start one there.
+        if not _access.admit(_scope(request), session_id):
+            return _unknown_session()
         for key in ("app", "text", "target"):
             if body.get(key) is not None and not isinstance(body.get(key), str):
                 return JSONResponse(status_code=400, content={
@@ -5122,12 +6319,14 @@ def create_app(
             "app": task.app, "session_id": task.session_id})
 
     @app.get("/api/computer/tasks/{task_id}")
-    async def computer_task_get(task_id: str):
+    async def computer_task_get(task_id: str, request: Request):
         runner, err = _door_runner()
         if err is not None:
             return err
         task = runner.get(task_id)
-        if task is None:
+        # The task carries its goal text and session id: a device reads only its own.
+        # (STOP below stays open to every valid token on purpose — it can only end a task.)
+        if task is None or not _access.owns(_scope(request), task.session_id):
             return JSONResponse(status_code=404, content={"error": "no such task"})
         return task.as_dict()
 
@@ -5144,19 +6343,71 @@ def create_app(
 
     @app.put("/api/devices/{device_id}/computer")
     async def computer_device_mark(device_id: str, request: Request):
-        """Mark a device for computer use. Only a person: a device that is
-        itself marked (the first mark comes from Telegram: /computer allow)."""
+        """Mark a device for computer use, or remove a mark.
+
+        Marking is a person's act (W3): a device that is itself marked; the
+        first mark comes from Telegram (/computer allow). Removing a mark never
+        grants anything, but a device marked a minute ago must not strip the
+        owner's: a device removes only its OWN mark, and anyone else's takes
+        Telegram (/computer disallow) or the daemon's API token. The token may
+        remove a mark and never set one (a model can read it)."""
+        from prometheus.permissions import approver as _approver
+
         runner, err = _door_runner()
-        if err is not None:
-            return err
-        by, err = _door_person(request, runner)
         if err is not None:
             return err
         body = await _door_body(request)
         on = body.get("computer") is True
-        if not _devices_or_create().set_computer(device_id, on, by=by.label):
+        by = _approver.from_request(request)
+        if on or by.kind != _approver.GLOBAL_TOKEN:
+            by, err = _door_person(request, runner)
+            if err is not None:
+                return err
+            if not on and not (by.kind == _approver.DEVICE and by.id == device_id):
+                return JSONResponse(status_code=403, content={
+                    "error": "only_own_mark",
+                    "detail": ("A device may remove only its own computer-use mark. Removing another device's "
+                               "mark takes Telegram (/computer disallow <device id>) or the API token.")})
+        try:
+            marked = _devices_or_create().set_computer(device_id, on, by=by.label)
+        except ValueError as exc:  # a held device is never marked
+            return JSONResponse(status_code=409, content={"error": "held_device", "detail": str(exc)})
+        if not marked:
             return JSONResponse(status_code=404, content={"error": "no live device"})
         return {"id": device_id, "computer": on}
+
+    @app.put("/api/devices/{device_id}/origin")
+    async def device_origin_mark(device_id: str, request: Request):
+        """Mark a scoped device's voice origin, or clear the mark. OPERATOR ONLY.
+
+        The mark declares what a node IS (a voice box, a carried PTT device); the daemon derives the turn's
+        capability set from it (permissions/origins.py). It is the operator's explicit grant — a device can
+        never set or change its own origin, and the global token may (an operator at the machine). The body's
+        ``origin`` is one of the policy's names, or null to clear; an unknown name is refused, never guessed.
+        """
+        identity = getattr(request.state, "device_identity", None)
+        if identity is None or not identity.is_operator:
+            return JSONResponse(status_code=403, content={"error": "operator_only"})
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        if not isinstance(body, dict) or "origin" not in body:
+            return JSONResponse(status_code=400, content={"error": 'send {"origin": "<name>"} or {"origin": null}'})
+        from prometheus.permissions.origins import _CAPABILITY_SETS
+
+        origin = body["origin"]
+        if origin is not None and origin not in _CAPABILITY_SETS:
+            return JSONResponse(status_code=400, content={
+                "error": "unknown_origin",
+                "detail": f"origin is one of {', '.join(sorted(_CAPABILITY_SETS))}, or null to clear"})
+        from prometheus.permissions import approver as _approver
+
+        by = _approver.from_request(request)
+        marked = _devices_or_create().set_origin(device_id, origin, by=by.label)
+        if not marked:
+            return JSONResponse(status_code=404, content={"error": "no live device"})
+        return {"id": device_id, "origin": origin}
 
     # The catalog is a list of DEFAULTS, not the set of models this daemon can
     # run. The model string in prometheus.yaml is free-form — only the PROVIDER
@@ -5195,11 +6446,170 @@ def create_app(
     async def list_models():
         if getattr(app.state, "model_router", None) is None:
             return JSONResponse(status_code=503, content={"error": "model router unavailable"})
+        # The Local row reports the primary's reachability: ask it again first when the last answer is past the TTL
+        # (bounded by the probe timeout; concurrent requests share one probe).
+        reg = _registry()
+        if reg is not None and reg.get(_LOCAL_MODEL_KEY) is not None and reg.is_stale(_LOCAL_MODEL_KEY):
+            await reg.probe(_LOCAL_MODEL_KEY)
         return {
             "models": _model_catalog(),
             "default_key": _LOCAL_MODEL_KEY,
             "catalog_note": _CATALOG_NOTE,
         }
+
+    # ── Worker model (Beacon Settings → Worker model) ────────────────
+    # The one operator choice for spawned workers (tasks/worker_settings.py).
+    # null = Same as chat: a worker runs on its conversation's route. A key is
+    # a picker key from the catalog above, validated here and stored by the
+    # setting itself (never in prometheus.yaml); its credential is checked at
+    # spawn, where a missing one is refused with that reason.
+
+    def _worker_model_view() -> dict:
+        from prometheus.tasks.worker_settings import get_worker_model_setting
+
+        setting = get_worker_model_setting()
+        key = setting.current()
+        return {
+            "model": key,
+            "same_as_chat": key is None,
+            "source": setting.source,
+            "choices": [
+                {"key": row.get("key"), "label": row.get("label"),
+                 "provider": row.get("provider"), "model": row.get("model")}
+                for row in _model_catalog()
+            ],
+        }
+
+    @app.get("/api/workers/model")
+    async def get_worker_model():
+        return _worker_model_view()
+
+    @app.put("/api/workers/model")
+    async def set_worker_model(body: dict):
+        from prometheus.tasks.worker_settings import get_worker_model_setting
+
+        raw = body.get("model")
+        key = str(raw).strip() if raw else None
+        try:
+            get_worker_model_setting().set(key)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        return _worker_model_view()
+
+    # ── A spawned worker asks its parent conversation for approval (PR-6) ──
+    # A public route (web/public_routes.py): a worker has no API token, it has
+    # a per-worker token the task manager minted and holds in memory. The
+    # request is filed in the approval queue under the worker's PARENT
+    # conversation, approve-once, and this waits for a PERSON's answer.
+    # Nothing here approves anything: no queue, a wrong token, a stopped
+    # worker or a remote peer is a refusal.
+    from prometheus.tasks.worker_auth import RateLimiter as _WorkerRateLimiter
+
+    _worker_rate = _WorkerRateLimiter()
+
+    _withdrawing_for: weakref.WeakSet = weakref.WeakSet()
+
+    def _withdraw_when_workers_end(manager: Any) -> None:
+        """Have *manager* tell this app the moment a worker's process ends, so its approval requests are withdrawn
+        (``ApprovalQueue.withdraw_worker``): a request nothing can act on must not wait on anyone's screen. Wired on
+        a worker's first request, once per manager, and reads the queue at the time of the end."""
+        if manager in _withdrawing_for:
+            return
+
+        async def withdraw(task_id: str, why: str) -> None:
+            queue = app.state.approval_queue
+            if queue is not None and hasattr(queue, "withdraw_worker"):
+                await queue.withdraw_worker(task_id, why=why)
+
+        manager.add_process_end_listener(withdraw)
+        _withdrawing_for.add(manager)
+
+    @app.post("/api/workers/approvals")
+    async def worker_approval(request: Request):
+        # In this order, so nothing about the caller is trusted before it is
+        # checked and no body is read for a caller that fails a check:
+        # same machine -> the worker's token (HEADERS) -> its pending cap and
+        # rate limit -> a capped body (chunked or not) -> cleaned card text.
+        import json as _wjson
+
+        from prometheus.tasks import worker_auth as wa
+        from prometheus.tasks.manager import get_task_manager
+
+        if not (is_same_machine(request) and is_loopback_host_header(request.headers.get("host"))):
+            return JSONResponse(status_code=403, content={
+                "error": "not_loopback",
+                "detail": "a worker's approval request is only accepted from this machine"})
+        manager = get_task_manager()
+        task = manager.verify_worker_token(
+            request.headers.get(wa.HEADER_TASK, ""), request.headers.get(wa.HEADER_TOKEN, ""))
+        if task is None:
+            return JSONResponse(status_code=401, content={
+                "error": "unknown_worker",
+                "detail": "no running worker holds that token"})
+        _withdraw_when_workers_end(manager)
+        queue = app.state.approval_queue
+        from prometheus.permissions.approval_queue import worker_queue as _worker_queue
+
+        primary = _worker_queue(queue)
+        if primary is None or not hasattr(primary, "request_approval"):
+            return {"result": "denied",
+                    "reason": "no approval queue: nobody can approve a worker's request"}
+        # A worker's limit is WORKING time (workers.timeout_minutes): while its request waits for a person, the queue
+        # stops the worker's clock with the task manager's (ApprovalQueue.worker_clock). Bound once per queue.
+        _clock = getattr(get_task_manager(), "waiting_for_approval", None)
+        if _clock is not None and getattr(primary, "worker_clock", None) is None:
+            primary.worker_clock = _clock
+        open_now = sum(1 for a in primary.list_pending()
+                       if getattr(a, "worker_task_id", None) == task.id)
+        if open_now >= wa.MAX_PENDING_PER_WORKER:
+            return JSONResponse(status_code=429, content={
+                "result": "denied",
+                "reason": f"this worker already has {open_now} requests waiting for a person"})
+        if not _worker_rate.allow(task.id):
+            return JSONResponse(status_code=429, content={
+                "result": "denied", "reason": "too many approval requests from this worker"})
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > wa.MAX_BODY_BYTES:
+                return JSONResponse(status_code=413, content={
+                    "result": "denied", "reason": "approval request body too large"})
+        try:
+            body = _wjson.loads(bytes(raw) or b"{}")
+        except ValueError:
+            return JSONResponse(status_code=400, content={
+                "result": "denied", "reason": "approval request body is not JSON"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={
+                "result": "denied", "reason": "approval request body is not an object"})
+        session = task.session_id or ""
+        chat_id = None
+        if session.startswith("telegram:") and session.split(":", 1)[1].lstrip("-").isdigit():
+            chat_id = int(session.split(":", 1)[1])
+        # The model's words, on a card a person reads: one line each, capped,
+        # no control characters (worker_auth.clean_card_text).
+        tool_name = wa.clean_card_text(body.get("tool_name") or "?", wa.TOOL_NAME_CHARS)
+        reason = wa.clean_card_text(body.get("reason") or tool_name, wa.REASON_CHARS)
+        what = wa.clean_card_text(task.description, wa.DESCRIPTION_CHARS)
+        arguments = body.get("arguments") if isinstance(body.get("arguments"), dict) else None
+        # The body was read (awaited) since the token was checked, and the worker may have ended meanwhile, after
+        # its end was announced: a request filed now would wait on screen for nobody. So check again, and file it
+        # with no await in between (request_approval registers before its first await), so any end from here on
+        # reaches the listener above and withdraws it.
+        if manager.verify_worker_token(
+                request.headers.get(wa.HEADER_TASK, ""), request.headers.get(wa.HEADER_TOKEN, "")) is None:
+            return JSONResponse(status_code=401, content={
+                "error": "unknown_worker", "detail": "the worker ended while it was asking"})
+        result = await primary.request_approval(
+            tool_name,
+            f"Worker {task.id} ({what}) asks: {reason}",
+            chat_id=chat_id,
+            arguments=arguments,
+            once_only=True,
+            worker_task_id=task.id,
+            session_id=task.session_id,
+        )
+        return {"result": getattr(result, "value", str(result))}
 
     @app.get("/api/sessions/{session_id}/model")
     async def get_session_model(session_id: str):
@@ -5291,8 +6701,42 @@ def create_app(
 
     _KEY_VALUE_MAX_CHARS = 4096  # sanity cap; real provider keys are far shorter
 
-    def _provider_keys_payload() -> dict:
+    from prometheus.providers import plans as _plans
+
+    def _plan_fields(service_id: str) -> dict:
+        # Subscription plans (providers/plans.py), in the shape the apps record against
+        # (docs/reference/subscription-plans.md). No host anywhere: a client picks a plan by id, and the plan in use
+        # is an id too ("workspace" for a workspace host, "custom" for a hand-set endpoint on no list).
+        plans = _plans.plans_for(service_id)
+        endpoint_env = _plans.endpoint_env_for(service_id)
         return {
+            "plans": [
+                {
+                    "id": p.id,
+                    "label": p.label,
+                    "subscription": p.terms == _plans.TERMS_INTERACTIVE,
+                    # The terms label: the one-line note for a plan its provider limits to interactive use, else null.
+                    "terms": p.terms_note if p.terms == _plans.TERMS_INTERACTIVE else None,
+                    "default": i == 0,
+                    # True for the plan that takes input of its own (a workspace id and region).
+                    "custom": p.id == _plans.WORKSPACE_PLAN,
+                    # The region slugs a custom (workspace) plan accepts; empty for every other plan.
+                    "regions": list(_plans.WORKSPACE_REGIONS) if p.id == _plans.WORKSPACE_PLAN else [],
+                    "separate_keys": p.separate_keys,
+                    "models": list(p.models),
+                }
+                for i, p in enumerate(plans)
+            ],
+            "plan": _plans.active_plan(service_id, config),
+            "endpoint_set": bool(endpoint_env and os.environ.get(endpoint_env)),
+            "plan_pinned_in_config": bool(plans) and _plans.base_url_pinned_in_config(service_id, config),
+        }
+
+    def _provider_keys_payload() -> dict:
+        warnings = _plans.unattended_warnings(config)
+        return {
+            "capabilities": {"plans": 1},
+            "workspace_regions": list(_plans.WORKSPACE_REGIONS),
             "services": [
                 {
                     "id": svc.id,
@@ -5304,6 +6748,8 @@ def create_app(
                     ],
                     "docs_url": svc.docs_url,
                     "default_model": svc.default_model,
+                    **_plan_fields(svc.id),
+                    "warnings": warnings.get(svc.id, []),
                 }
                 for svc in provider_key_services(config)
             ]
@@ -5317,7 +6763,7 @@ def create_app(
     async def put_provider_keys(service_id: str, body: dict):
         import logging as _logging
 
-        from prometheus.config.env_file import set_env_value
+        from prometheus.config.env_file import set_env_values
 
         svc = next(
             (s for s in provider_key_services(config) if s.id == service_id),
@@ -5348,24 +6794,90 @@ def create_app(
             if len(value) > _KEY_VALUE_MAX_CHARS:
                 return JSONResponse(status_code=400, content={
                     "error": f"value for {name} is implausibly long"})
-            if any(ord(ch) < 0x20 for ch in value):
+            from prometheus.config.env_file import env_value_problem
+
+            if problem := env_value_problem(value):
                 # The env file is line-based — a control character (esp. \n)
                 # in a value could inject a second VAR= assignment.
                 return JSONResponse(status_code=400, content={
-                    "error": f"value for {name} contains control characters"})
+                    "error": f"value for {name} {problem}"})
             cleaned[name] = value
 
-        for name, value in cleaned.items():
+        # A plan, when one is sent, is saved TOGETHER with the key: a plan's host takes only that plan's key, so
+        # moving an old key to a new host is never what a person meant. The endpoint is written only from the
+        # fixed list in providers/plans.py (or the one workspace pattern), never from the body.
+        endpoint_write: tuple[str, str] | None = None
+        if "plan" in body or "workspace" in body:
+            plan_id = body.get("plan")
+            plan = _plans.plan_by_id(service_id, plan_id) if isinstance(plan_id, str) else None
+            if not _plans.plans_for(service_id):
+                return JSONResponse(status_code=400, content={
+                    "error": f"service {service_id!r} has no plans"})
+            if plan is None:
+                return JSONResponse(status_code=400, content={
+                    "error": "plan must be one of: "
+                             + ", ".join(p.id for p in _plans.plans_for(service_id))})
+            if _plans.active_plan(service_id, config) is None:
+                # prometheus.yaml points this service at another provider, which never reads the plan's variable.
+                return JSONResponse(status_code=409, content={
+                    "error": f"prometheus.yaml sets slash_commands.{service_id}.provider, so a plan would not "
+                             "apply; remove it to choose a plan here"})
+            key_var = svc.env_vars[0]
+            if not cleaned.get(key_var):
+                return JSONResponse(status_code=400, content={
+                    "error": f"a plan is saved together with its key: send {key_var} in values"})
+            # An endpoint set by hand (on no list) is the owner's own; replacing it is said out loud.
+            if _plans.active_plan(service_id, config) == _plans.CUSTOM_PLAN and body.get("replace_custom") is not True \
+                    and not _plans.base_url_pinned_in_config(service_id, config):
+                return JSONResponse(status_code=409, content={
+                    "error": "this provider uses an endpoint set by hand; send \"replace_custom\": true to "
+                             "replace it with a plan"})
+            if _plans.base_url_pinned_in_config(service_id, config):
+                return JSONResponse(status_code=409, content={
+                    "error": f"prometheus.yaml sets slash_commands.{service_id}.base_url, which wins over a "
+                             "saved plan; remove it to choose a plan here"})
+            if plan.id == _plans.WORKSPACE_PLAN:
+                ws = body.get("workspace")
+                if not isinstance(ws, dict):
+                    return JSONResponse(status_code=400, content={
+                        "error": 'the workspace plan needs "workspace": {"id": ..., "region": ...}'})
+                try:
+                    endpoint = _plans.workspace_endpoint(ws.get("id"), ws.get("region"))
+                except _plans.PlanError as exc:
+                    return JSONResponse(status_code=400, content={"error": str(exc)})
+            elif body.get("workspace") is not None:
+                return JSONResponse(status_code=400, content={
+                    "error": "workspace is only for the workspace plan"})
+            else:
+                # The default plan clears the variable, so the provider's own default applies.
+                endpoint = "" if plan is _plans.plans_for(service_id)[0] else plan.endpoint
+            endpoint_write = (_plans.endpoint_env_for(service_id), endpoint)
+
+        # One rewrite of the env file for the key and its endpoint together, then the live environment: a failed
+        # write changes neither, so a key is never left paired with the wrong host.
+        file_writes = dict(cleaned)
+        if endpoint_write is not None:
+            file_writes[endpoint_write[0]] = endpoint_write[1]
+        set_env_values(file_writes)  # a blank value is a deliberate blank line, api_token-style
+        for name, value in file_writes.items():
             if value:
-                set_env_value(name, value)
                 os.environ[name] = value
             else:
-                set_env_value(name, "")  # deliberate blank line, api_token-style
                 os.environ.pop(name, None)
+        for name, value in cleaned.items():
             _logging.getLogger(__name__).info(
                 "provider key %s: %s %s",
                 service_id, "set" if value else "cleared", name,
             )
+        if endpoint_write is not None:
+            # The plan id, never the endpoint: a workspace host names the account.
+            _logging.getLogger(__name__).info(
+                "provider plan %s: %s (%s)", service_id, body.get("plan"), endpoint_write[0])
+
+        # Sessions already on this provider rebuild against what was just saved on their next turn: no restart.
+        router = getattr(app.state, "model_router", None)
+        if router is not None and svc.kind == "llm":
+            router.refresh_preset(service_id, config)
 
         # Same booleans as GET so the client refreshes its view from us.
         return _provider_keys_payload()
@@ -5432,7 +6944,10 @@ def create_app(
         return {"logged_out": xai_oauth.logout()}
 
     @app.post("/api/code")
-    async def create_coding_run(body: dict):
+    async def create_coding_run(body: dict, request: Request):
+        # Paused (engine/pause.py): no new coding run starts.
+        if (refusal := paused_response(request)) is not None:
+            return refusal
         from uuid import uuid4 as _uuid4
 
         from prometheus.coding.managed import create_coding_managed_task
@@ -5854,12 +7369,15 @@ def create_app(
         return {"ok": True, "count": len(items)}
 
     @app.post("/api/stories/{story_pk}/dispatch")
-    async def dispatch_story(story_pk: str, body: dict):
+    async def dispatch_story(story_pk: str, body: dict, request: Request):
         """Send a story's task to a gateway session, then stamp it in-progress.
 
         Reuses the same ws_bridge path as POST /api/chat/send. Matches the web
         semantics: if no bridge is wired, 503 WITHOUT stamping (the task did not
         actually go out)."""
+        # Paused (engine/pause.py): nothing new runs, and the message is not kept to run on resume.
+        if (refusal := paused_response(request)) is not None:
+            return refusal
         from prometheus.kanban import get_kanban_store
 
         store = get_kanban_store()
@@ -5869,6 +7387,9 @@ def create_app(
         session_key = str(body.get("session_key", "")).strip()
         if not session_key:
             return JSONResponse(status_code=400, content={"error": "session_key is required"})
+        # This writes a user turn into session_key: a device may do that only in its own.
+        if not _access.admit(_scope(request), session_key):
+            return _unknown_session()
 
         bridge = getattr(app.state, "ws_bridge", None)
         if bridge is None or not hasattr(bridge, "dispatch_user_message"):
@@ -5896,6 +7417,9 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "story not found"})
         return {"ok": True, "story": updated}
 
+    # ── Pause everything (Beacon iOS Piece 17; web/pause_routes.py) ─────────
+    register_pause_routes(app, devices=_devices_or_create)
+
     # ── OpenAI-compatible surface (item 2, 2026-09-01) ─────────────────────
     # Registered BEFORE the static catch-all below, like every route.
     from prometheus.web.openai_api import register_openai_routes
@@ -5905,6 +7429,92 @@ def create_app(
         config=config,
         model_catalog=_model_catalog,
         resolve_model_target=lambda key: _resolve_model_target(key, config),
+    )
+
+    # ── Pairing requests (docs/PAIRING-APPROVAL-API.md) ────────────────────
+    # A new device asks to join, the owner approves, a scoped token arrives sealed. Registered BEFORE the
+    # static catch-all, like every route; three of the six are public (web/public_routes.py).
+    from prometheus.web.pairing_routes import register_pairing_routes
+
+    register_pairing_routes(
+        app, config=config, devices=_devices_or_create, auth_on=lambda: bool(_api_token))
+
+    # ── Owner codes (oara pair --owner): a Beacon on another computer becomes the owner's own device ────
+    # Minted by the global token from this host only, redeemed on one public route (web/owner_code_routes.py).
+    from prometheus.web.owner_code_routes import register_owner_code_routes
+
+    register_owner_code_routes(
+        app, config=config, devices=_devices_or_create, auth_on=lambda: bool(_api_token))
+
+    # ── Network mode and discovery (GET/PUT /api/network; docs/PAIRING-APPROVAL-API.md 2.2) ────
+    # Read by anyone with a token, changed only by an operator. The launcher sets resolved_bind, config_path
+    # and advertiser on app.state; the route says so where one is absent instead of guessing.
+    from prometheus.web.network_routes import register_network_routes
+
+    register_network_routes(app, auth_on=lambda: bool(_api_token))
+
+    # ── Provider, model and API key after setup (GET/PUT /api/model, POST /api/model/check-key) ────
+    # The same shape as /api/network: the operator's, saved to the config file and applied on restart.
+    from prometheus.web.model_routes import register_model_routes
+
+    register_model_routes(app, auth_on=lambda: bool(_api_token))
+
+    # ── Pieces: the services Prometheus connects out to (GET /api/pieces; docs/contracts/pieces.md) ────
+    # The owner's fleet view, read from the pieces table in devices.db. Operator only.
+    from prometheus.web.pieces_routes import register_pieces_routes
+
+    register_pieces_routes(app, devices=_devices_or_create, auth_on=lambda: bool(_api_token))
+
+    # ── Chat projects: a named folder with instructions, conversations filed in it (docs/design/chat-projects.md) ──
+    # Owner for everything; a chat-only device sees only the projects its own sessions are in.
+    from prometheus.web.chat_projects_routes import register_chat_projects_routes
+
+    register_chat_projects_routes(
+        app, config=config, conversation_store=_conversation_store, devices=_devices_or_create,
+        is_owner=lambda request: _scope(request).unrestricted,
+        owned_ids=lambda request: _access.owned_ids(_scope(request)),
+        session_exists=lambda sid: session_exists(session_mgr, _conversation_store(), sid),
+    )
+
+    # ── Speech: a reply read aloud through the voice box (docs/design/speech-route.md) ────
+    # The owner's and chat-only devices', like chat (web/route_access.py). The launcher lets the reply holder hear
+    # the bridge's frames (speech_routes.attach_bridge).
+    from prometheus.web.speech_routes import register_speech_routes
+
+    register_speech_routes(app, config=config, devices=_devices, auth_on=lambda: bool(_api_token))
+
+    # The voice box's runtime settings (voice, speed, engine...): the OWNER's only (OPERATOR_ONLY in route_access).
+    from prometheus.web.speech_settings_routes import register_speech_settings_routes
+
+    register_speech_settings_routes(app)
+
+    # Where speech-to-text and text-to-speech go, and their keys: the OWNER's only (OPERATOR_ONLY in route_access).
+    from prometheus.web.speech_backends_routes import register_speech_backends_routes
+
+    register_speech_backends_routes(app)
+
+    # ── Voice events: wake / PTT envelopes from the OAra Voice front ends (Phase 1) ────
+    # One door for every node; the origin comes from the credential (permissions/origins.py).
+    from prometheus.web.voice_events import register_voice_event_route
+
+    register_voice_event_route(app, config=config, devices=_devices_or_create)
+
+    # ── Git status of a conversation's work folder (capability git/1; contract: Beacon's git-status.md) ────
+    # Read-only, owner only (web/route_access.py); the launcher lets the watcher hear the bridge's frames.
+    from prometheus.web.git_routes import register_git_routes
+
+    register_git_routes(app, config=config, conversation_store=_conversation_store)
+
+    # ── Extensions: out-of-process companion services (OAra Gym, OAra Voice; docs/design/extension-hooks.md) ──
+    # Operator only (web/route_access.py); read and control URLs stay strictly separated.
+    from prometheus.web.extension_routes import register_extension_routes
+
+    register_extension_routes(
+        app,
+        config=config,
+        telemetry_db_path=lambda: (
+            Path(getattr(telemetry, "db_path", DEFAULT_DB_PATH)) if telemetry is not None else None
+        ),
     )
 
     # ── Static files (must be last — catch-all) ─────────────────────
@@ -5982,6 +7592,13 @@ def _static_security_headers(config: dict[str, Any], scope=None) -> list[tuple[b
     ws_sources = (
         f"ws://{host}:{ws_port} wss://{host}:{ws_port}" if host else "'none'"
     )
+    # Relayed by `tailscale serve` (web/tailscale_serve.py): the page is on the tailnet name over TLS, and its
+    # socket is the bridge's Serve port there, nothing plain.
+    from prometheus.web.tailscale_serve import came_through_serve
+
+    serve = came_through_serve(scope) if scope is not None else None
+    if serve is not None:
+        ws_sources = f"wss://{serve.name}:{serve.ws_port}"
     policy = "; ".join((
         "default-src 'self'",
         "script-src 'self'",
@@ -6071,8 +7688,18 @@ def _sanitize_config(config: dict[str, Any]) -> dict[str, Any]:
     return safe
 
 
-async def start_web(app: FastAPI, host: str = "0.0.0.0", port: int = 8005) -> None:
-    """Start the FastAPI server using uvicorn.
+async def start_web(app: FastAPI, host: str = DEFAULT_BIND, port: int = 8005,
+                    config: dict[str, Any] | None = None, *, tls: Any = None) -> None:
+    """Start the FastAPI server using uvicorn, listening on *host*.
+
+    *host* is whatever the daemon resolved from ``--bind`` /
+    ``PROMETHEUS_WEB_BIND`` / ``web.bind`` (web/bind.py). A loopback *host* also
+    puts the Host-header check in front of the app (DNS rebinding, see
+    web/loopback.py); any other host is left unrestricted, as before.
+
+    *config* is the daemon's configuration, read only for ``web.trusted_proxies``: forwarded headers are
+    ignored unless a proxy is named there (web/serving.py says why). The server is published as
+    ``app.state.http_server`` so a caller that needs to stop it cleanly can.
 
     FIRSTLIGHT FL-1 note, verified by mutation: uvicorn's
     ``capture_signals()`` looks like it steals SIGTERM/SIGINT from the
@@ -6090,11 +7717,24 @@ async def start_web(app: FastAPI, host: str = "0.0.0.0", port: int = 8005) -> No
     component of the chain, this one included.
     """
     import uvicorn
-    config = uvicorn.Config(app, host=host, port=port, log_level="info",
-                            # log_config=None: uvicorn must NOT install its own handlers.
-                            # Its default config gives uvicorn.access/uvicorn.error handlers
-                            # with propagate=False — a path around the root handlers, i.e.
-                            # around log redaction (security/log_redaction.py) and rotation.
-                            log_config=None)
-    server = uvicorn.Server(config)
-    await server.serve()
+
+    from prometheus.web.serving import serve_config
+
+    server = uvicorn.Server(serve_config(app, host, port, config, tls=tls))
+    # The home-network TLS listener is a second server over the same app (pairing PR 5); it never replaces
+    # the plain one a caller stops or asks for its port.
+    if tls is None:
+        app.state.http_server = server
+    else:
+        app.state.https_server = server
+    try:
+        await server.serve()
+    except asyncio.CancelledError:
+        # The daemon stops the web bridge by cancelling its task. Cancelled mid-serve, uvicorn never runs its own
+        # shutdown, so lifespan.shutdown is never sent: the app's shutdown handlers would run only when asyncio.run
+        # cancels the orphaned lifespan task at teardown, which uvicorn logs as a CancelledError traceback at ERROR.
+        # Shut it down properly here (bounded by timeout_graceful_shutdown), then let the cancel go on.
+        if server.started:
+            server.should_exit = True
+            await server.shutdown()
+        raise

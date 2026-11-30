@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 from typing import Any
 
 from prometheus.providers.base import ModelProvider
@@ -26,7 +27,9 @@ CLOUD_DEFAULTS: dict[str, dict[str, Any]] = {
     },
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "model": "gemini-2.5-flash",
+        # gemini-3.5-flash-lite is the replacement Google names for gemini-2.5-flash, which it routes there from
+        # 2026-12-01 (aistudio.google.com/docs/deprecations, read 2026-11-23). Stable; tools and images supported.
+        "model": "gemini-3.5-flash-lite",
         "default_env": "GEMINI_API_KEY",
         "default_base_url_env": "GEMINI_BASE_URL",
     },
@@ -76,6 +79,18 @@ CLOUD_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_env": "ZAI_API_KEY",
         "default_base_url_env": "ZAI_BASE_URL",
     },
+    "openrouter": {
+        # One account for many vendors' models, OpenAI-compatible. Beacon's "Sign in with OpenRouter" produces the
+        # key; setup (POST /api/setup/configure {"provider": "openrouter", "api_key": ...}) stores it.
+        "base_url": "https://openrouter.ai/api/v1",
+        # A mid-tier PAID model, never a free one: free models are capped at 50 requests a day and their hosts
+        # often train on what they are sent. The id is OpenRouter's own (vendor/model); it is the entry in their
+        # public catalog (GET /api/v1/models, read 2026-10-11): $2 / $10 per Mtok, tool calls supported. Recorded
+        # in tests/fixtures/provider_key_checks/openrouter_default_model.json, which the tests hold this to.
+        "model": "anthropic/claude-sonnet-5",
+        "default_env": "OPENROUTER_API_KEY",
+        "default_base_url_env": "OPENROUTER_BASE_URL",
+    },
     "mimo": {
         # Xiaomi MiMo first-party hosted platform.
         "base_url": "https://api.xiaomimimo.com/v1",
@@ -123,7 +138,7 @@ CLOUD_DEFAULTS: dict[str, dict[str, Any]] = {
 
 # Providers that use the OpenAI-compatible wire format
 _OPENAI_COMPAT_PROVIDERS = {
-    "openai", "gemini", "xai", "deepseek", "kimi", "glm", "mimo", "qwen",
+    "openai", "gemini", "xai", "deepseek", "kimi", "glm", "mimo", "qwen", "openrouter",
 }
 
 # Local servers that speak the OpenAI wire but are NOT cloud services: LM Studio
@@ -137,7 +152,9 @@ _OPENAI_COMPAT_PROVIDERS = {
 # membership is what `is_cloud()` answers (cost accounting, teacher/student
 # corpus labelling) and what routes key resolution through `_resolve_api_key`,
 # which RAISES when no key is configured. Neither server needs a key.
-_LOCAL_OPENAI_COMPAT_PROVIDERS = {"lm_studio", "vllm"}
+# openai_compatible: an app that answers only as OpenAI-compatible (setup's probe
+# could not say which app it is). Always configured with its own base_url.
+_LOCAL_OPENAI_COMPAT_PROVIDERS = {"lm_studio", "vllm", "openai_compatible"}
 
 # Endpoints for the pair above. Separate from CLOUD_DEFAULTS on purpose: that
 # dict is iterated as "the cloud catalogue" (web/server.py builds /api/models
@@ -152,6 +169,10 @@ LOCAL_OPENAI_COMPAT_DEFAULTS: dict[str, dict[str, Any]] = {
     "vllm": {
         "base_url": "http://localhost:8000/v1",
         "default_base_url_env": "VLLM_BASE_URL",
+    },
+    "openai_compatible": {
+        "base_url": "",
+        "default_base_url_env": "OPENAI_COMPATIBLE_BASE_URL",
     },
 }
 
@@ -168,8 +189,8 @@ _LOCAL_PROVIDERS = {"llama_cpp", "ollama"} | _LOCAL_OPENAI_COMPAT_PROVIDERS
 
 # Every key ProviderRegistry.create reads, per provider. A router rule or
 # fallback entry carrying any other key is refused at load: a key create()
-# never reads is a setting that silently does nothing (an `api_key_env` on a
-# llama.cpp entry sends no key at all). Pinned to create() itself by
+# never reads is a setting that silently does nothing (an `api_key_env` on an
+# Ollama entry sends no key at all). Pinned to create() itself by
 # tests/test_model_router.py, which records the keys it actually reads.
 _KEYED_ENDPOINT_KEYS = frozenset({
     "provider", "api_key", "api_key_env", "base_url", "base_url_env", "model", "timeout",
@@ -180,7 +201,7 @@ PROVIDER_CONFIG_KEYS: dict[str, frozenset[str]] = {
         for name in _OPENAI_COMPAT_PROVIDERS | _LOCAL_OPENAI_COMPAT_PROVIDERS
     },
     "anthropic": _KEYED_ENDPOINT_KEYS | {"prompt_caching"},
-    "llama_cpp": frozenset({"provider", "base_url", "timeout", "suppress_thinking"}),
+    "llama_cpp": frozenset({"provider", "base_url", "timeout", "suppress_thinking", "api_key", "api_key_env"}),
     "ollama": frozenset({"provider", "base_url", "timeout"}),
     "stub": frozenset({"provider", "base_url", "timeout"}),
 }
@@ -197,6 +218,20 @@ def _provider_defaults(provider_name: str) -> dict[str, Any]:
         or LOCAL_OPENAI_COMPAT_DEFAULTS.get(provider_name)
         or {}
     )
+
+
+def resolve_model_base_url(model_cfg: Mapping[str, Any] | None) -> str:
+    """The address the configured provider is reached at, for a caller that probes it (doctor): ``model.base_url``,
+    else the provider's base-URL variable, else its default (llama.cpp :8080, Ollama :11434, LM Studio :1234/v1,
+    vLLM :8000/v1). The same answers ``create()`` and the backend registry reach it at. Empty for a cloud provider
+    with none configured."""
+    cfg = dict(model_cfg or {})
+    provider = str(cfg.get("provider") or "llama_cpp")
+    if provider == "llama_cpp":
+        return str(cfg.get("base_url") or "http://localhost:8080").rstrip("/")
+    if provider == "ollama":
+        return str(cfg.get("base_url") or "http://localhost:11434").rstrip("/")
+    return _resolve_base_url(cfg, provider).rstrip("/")
 
 
 def _resolve_base_url(config: dict[str, Any], provider_name: str) -> str:
@@ -275,6 +310,66 @@ def _resolve_api_key(config: dict[str, Any], provider_name: str) -> str:
         )
 
     raise ValueError(f"No API key source found for provider {provider_name}")
+
+
+def _resolve_optional_key(config: Mapping[str, Any]) -> str | None:
+    """An optional key for a server you own that may be started with one (llama.cpp's ``--api-key``).
+
+    ``api_key`` (direct), else the variable ``api_key_env`` names. A named variable that is unset raises, as it
+    does for every provider: asking for a key and getting silence is a mistake worth hearing about. Neither set
+    (or both empty, as a template leaves them) means no key, the normal state of a server on your own desk.
+    """
+    direct = config.get("api_key", "")
+    env_name = config.get("api_key_env", "")
+    if direct:
+        return str(direct)
+    if env_name:
+        key = os.environ.get(env_name, "")
+        if key:
+            return key
+        raise ValueError(
+            f"Environment variable {env_name} is not set. "
+            f"Set it with: export {env_name}=your-key"
+        )
+    return None
+
+
+def read_key_variable(name: str) -> str:
+    """A key variable's value where the daemon finds it: the environment, then the env file.
+
+    For callers that run without the env file loaded into the environment (``oara doctor``, the terminal chat).
+    Empty when it is set in neither.
+    """
+    value = os.environ.get(name, "")
+    if value:
+        return value
+    try:
+        from prometheus.config.env_file import parse_env_file
+
+        return parse_env_file().get(name, "")
+    except OSError as exc:
+        log.warning("cannot read the env file for $%s (%s)", name, type(exc).__name__)
+        return ""
+
+
+def local_server_headers(model_cfg: Mapping[str, Any] | None) -> dict[str, str]:
+    """The ``Authorization`` header a probe of the configured local server sends, or none.
+
+    The same key the provider sends (``api_key``, else the variable ``api_key_env`` names), for llama.cpp and the
+    local OpenAI-compatible servers; Ollama takes no key, so it gets none. The variable is read from the environment,
+    then the env file. A named variable set in neither is a ``ValueError`` naming it, so a probe can say that instead
+    of "not responding".
+    """
+    cfg = model_cfg or {}
+    provider = str(cfg.get("provider") or "llama_cpp")
+    if provider != "llama_cpp" and provider not in _LOCAL_OPENAI_COMPAT_PROVIDERS:
+        return {}
+    direct = cfg.get("api_key", "")
+    env_name = cfg.get("api_key_env", "")
+    key = str(direct) if direct else (read_key_variable(str(env_name)) if env_name else "")
+    if env_name and not key:
+        raise ValueError(f"the key variable {env_name} is set neither in the environment nor in the env file")
+    return {"Authorization": f"Bearer {key}"} if key else {}
 
 
 def _resolve_local_bearer(config: dict[str, Any], provider_name: str) -> str:
@@ -411,7 +506,7 @@ class ProviderRegistry:
                 base_url=_resolve_base_url(config, provider_name),
                 api_key=api_key,
                 model=config.get("model", defaults.get("model", "")),
-                default_max_tokens=config.get("max_tokens", 4096),
+                route_max_tokens=config.get("max_tokens"),
                 timeout=config.get("timeout", 120.0),
                 # The registry is the only place that still knows which
                 # service this is; the provider instance cannot infer it.
@@ -459,6 +554,7 @@ class ProviderRegistry:
                 # burning their token budgets on a thought channel and emitting
                 # empty content (briefing, memory extractor, tool calls).
                 suppress_thinking=config.get("suppress_thinking", True),
+                api_key=_resolve_optional_key(config),
             )
 
         if provider_name == "ollama":
@@ -491,7 +587,7 @@ class ProviderRegistry:
     def list_providers() -> list[str]:
         """Return all supported provider names."""
         return [
-            "llama_cpp", "ollama", "lm_studio", "vllm", "stub", "openai",
+            "llama_cpp", "ollama", "lm_studio", "vllm", "openai_compatible", "stub", "openai",
             "anthropic", "gemini", "xai", "deepseek", "kimi", "glm", "mimo",
-            "qwen",
+            "qwen", "openrouter",
         ]

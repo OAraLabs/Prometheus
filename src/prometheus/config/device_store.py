@@ -12,17 +12,31 @@ revoked token can never be re-minted into validity by accident.
 from __future__ import annotations
 
 import hashlib
+import logging
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from prometheus.config.paths import get_devices_db_path
 
+logger = logging.getLogger(__name__)
+
 # last_seen_at is stamped at most this often per device — a hot client must
 # not turn every request into a write.
 LAST_SEEN_THROTTLE_SECONDS = 60.0
+
+
+def registry_platform(value: object) -> str:
+    """The platform the device registry keeps for a device: ``ios``, ``macos`` or ``other``.
+
+    One narrowing for every enrolment path (``POST /api/devices`` and a pairing approval), so a device
+    called "windows" is ``other`` in the registry however it arrived.
+    """
+    platform = str(value or "").strip().lower()
+    return platform if platform in ("ios", "macos") else "other"
 
 
 def token_digest(token: str) -> str:
@@ -79,6 +93,8 @@ class DeviceStore:
         self._migrate_push_columns()
         # Throttle memory: device_id -> monotonic-ish wall time of last stamp.
         self._last_touch: dict[str, float] = {}
+        # Called with the ids of devices that were just revoked (see add_revoke_listener).
+        self._revoke_listeners: list[Callable[[list[str]], None]] = []
 
     def _migrate_push_columns(self) -> None:
         """GRAFT Piece 2: push registration lives on the device row. ALTER is
@@ -118,6 +134,13 @@ class DeviceStore:
     def mint(self, name: str, platform: str) -> dict:
         """Enrol a device. Returns the ONLY copy of the plaintext token that
         will ever exist — the store keeps the digest."""
+        minted = self._new_device(name, platform)
+        self._conn.commit()
+        return minted
+
+    def _new_device(self, name: str, platform: str) -> dict:
+        """INSERT one device row and return its mint record. Does NOT commit: the caller owns the
+        transaction (mint commits at once; mint_owner commits the device and its owner mark together)."""
         import secrets
 
         device_id = uuid.uuid4().hex
@@ -128,14 +151,46 @@ class DeviceStore:
             " VALUES (?, ?, ?, ?, ?)",
             (device_id, name, platform, token_digest(token), now),
         )
-        self._conn.commit()
         return {"id": device_id, "name": name, "platform": platform,
                 "token": token, "created_at": now}
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """The registry's SQLite connection, for a store that must commit TOGETHER with a device row.
+
+        Pairing requests (``config/pair_requests.py``) live in this file and approve in one transaction
+        with the device they mint. Not for general use: anything that writes through it owns the
+        transaction and the lazily created table it writes to.
+        """
+        return self._conn
+
+    def mint_in_transaction(self, name: str, platform: str) -> dict:
+        """Enrol an ORDINARY (scoped) device inside a transaction the CALLER owns and commits.
+
+        The same row ``mint`` writes, without the commit, so an approval can record itself and mint its
+        device atomically: a failure after this rolls the device back, and there is never a live token
+        nobody holds. There is no tier parameter, as with ``mint``: an owner device is only ever
+        ``mint_owner`` (same-Mac pairing, or an owner code minted at this machine), never the product of an
+        approval.
+        """
+        return self._new_device(name, platform)
 
     def lookup(self, digest: str) -> DeviceRow | None:
         """The live (non-revoked) device for a token digest, or None."""
         row = self._conn.execute(
             "SELECT * FROM api_devices WHERE token_sha256 = ? AND revoked_at IS NULL",
+            (digest,),
+        ).fetchone()
+        return self._row(row) if row else None
+
+    def lookup_revoked(self, digest: str) -> DeviceRow | None:
+        """The REVOKED device a token digest belongs to, or None (#760).
+
+        For the rejection log only — naming which device a stale client is.
+        Never an authentication path: :meth:`lookup` is, and it excludes these.
+        """
+        row = self._conn.execute(
+            "SELECT * FROM api_devices WHERE token_sha256 = ? AND revoked_at IS NOT NULL",
             (digest,),
         ).fetchone()
         return self._row(row) if row else None
@@ -171,7 +226,29 @@ class DeviceStore:
                 (time.time(), device_id),
             )
             self._conn.commit()
+            self._notify_revoked([device_id])
         return True
+
+    def add_revoke_listener(self, listener: Callable[[list[str]], None]) -> None:
+        """Be told, AFTER the commit, which devices were just revoked — by :meth:`revoke` or by an owner
+        mint replacing earlier ones. The WebSocket bridge uses it to close a revoked token's open
+        sockets: revocation is a tombstone and authentication only happens at connect, so without
+        this a revoked device kept its live socket (and its frames) until it chose to leave.
+
+        Listeners run synchronously on the revoking thread, in registration order. One that raises is
+        logged and skipped: the revocation is already durable and nothing here may undo it, or the
+        mint that triggered it."""
+        self._revoke_listeners.append(listener)
+
+    def _notify_revoked(self, device_ids: list[str]) -> None:
+        if not device_ids:
+            return
+        for listener in tuple(self._revoke_listeners):
+            try:
+                listener(list(device_ids))
+            except Exception:
+                logger.warning("a device-revocation listener failed; the revocation stands",
+                               exc_info=True)
 
     # ------------------------------------------------------------------
     # Push registration (GRAFT Piece 2)
@@ -251,6 +328,27 @@ class DeviceStore:
                            push_failures=int(r["push_failures"] or 0))
                 for r in rows]
 
+    def quiet_push_targets(self, session_id: str | None) -> list[PushTarget]:
+        """The push targets a QUIET push (turn or task finished) may reach: live owner devices, and the live device
+        that owns *session_id*. Such a push carries a line of content (a turn's is the first line of the reply), so a
+        scoped device hears only about its own sessions. No session: owners only."""
+        allowed = set(self.owner_device_ids())
+        if session_id:
+            owner = self.session_owner(session_id)
+            if owner:
+                allowed.add(owner)
+        return [t for t in self.push_targets() if t.id in allowed]
+
+    def approval_push_targets(self, *, desktop: bool) -> list[PushTarget]:
+        """The push targets an APPROVAL push may reach: live owner devices, and, for a desktop prompt (whose push
+        carries no content at all), also the live devices marked for computer use, which are the ones that may
+        answer it. A scoped device approves nothing but a desktop prompt, so a push naming another session's tool
+        and action must not reach it."""
+        allowed = set(self.owner_device_ids())
+        if desktop:
+            allowed |= self.computer_device_ids()
+        return [t for t in self.push_targets() if t.id in allowed]
+
     # ------------------------------------------------------------------
     # Live Activity tokens (GRAFT Piece 2)
     # ------------------------------------------------------------------
@@ -271,17 +369,160 @@ class DeviceStore:
         self._conn.commit()
 
     def activity_targets(self, session_id: str) -> list[tuple[PushTarget, str]]:
-        """(push target, activity_token) pairs for a session's live activities.
-        Joined on live push-registered devices: a revoked or push-cleared
-        device's activity token is unreachable and simply drops out."""
+        """(push target, activity_token) pairs for a session's live activities, on LIVE devices: a revoked
+        device's activity token drops out. NOT joined on an alert registration (Piece 18 review): the activity token
+        is its own APNs address, and Live Activities need no notification permission, so a phone that declined
+        notifications still gets its activity's updates and end. The environment is then ``production`` and the
+        topic the sender's own."""
         rows = self._conn.execute(
             "SELECT d.id, d.apns_token, d.apns_environment, d.apns_bundle_id,"
             "       d.push_failures, a.activity_token"
             "  FROM activity_tokens a JOIN api_devices d ON d.id = a.device_id"
-            " WHERE a.session_id = ? AND d.revoked_at IS NULL AND d.apns_token IS NOT NULL",
+            " WHERE a.session_id = ? AND d.revoked_at IS NULL",
             (session_id,),
         ).fetchall()
-        return [(PushTarget(id=r["id"], apns_token=r["apns_token"],
+        return [(PushTarget(id=r["id"], apns_token=r["apns_token"] or "",
+                            environment=r["apns_environment"] or "production",
+                            bundle_id=r["apns_bundle_id"] or "",
+                            push_failures=int(r["push_failures"] or 0)),
+                 r["activity_token"]) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Live Activities the DAEMON starts (Beacon iOS "Piece 18")
+    # ------------------------------------------------------------------
+    #
+    # Two tables, each created on the FIRST write rather than at open, like computer_devices below: a daemon whose
+    # phones never register for one keeps its schema, and the parity fixtures, which record every table in this
+    # file, stay as they are. Reads treat a missing table as empty.
+    #
+    #   activity_start_tokens  one push-to-start token per device (iOS 17.2): what lets the daemon start a Live
+    #                          Activity on a phone for a job the phone did not start.
+    #   job_activity_tokens    an activity's update token for a task, a coding run or a desktop task, keyed by
+    #                          (device, kind, job id). A turn's stays in activity_tokens, keyed by session id, so a
+    #                          turn in session ``coding:c1`` and coding run ``c1`` can never share a row.
+    #
+    # Neither token is ever on DeviceRow: GET /api/devices must not list them.
+
+    def _has_table(self, name: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    def set_activity_start_token(self, device_id: str, token: str) -> bool:
+        """Register (or replace) a LIVE device's push-to-start token. False for an unknown or revoked device."""
+        live = self._conn.execute(
+            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL", (device_id,)).fetchone()
+        if live is None:
+            return False
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS activity_start_tokens (
+              device_id  TEXT PRIMARY KEY,
+              token      TEXT NOT NULL,
+              updated_at REAL NOT NULL
+            );
+        """)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO activity_start_tokens (device_id, token, updated_at) VALUES (?, ?, ?)",
+            (device_id, token, time.time()))
+        self._conn.commit()
+        return True
+
+    def clear_activity_start_token(self, device_id: str, token: str | None = None) -> bool:
+        """Drop a device's push-to-start token (or only *token*, when it is still the one stored: a 410 for an old
+        token must not drop the new one the phone registered meanwhile). True if the device exists at all."""
+        exists = self._conn.execute("SELECT 1 FROM api_devices WHERE id = ?", (device_id,)).fetchone()
+        if self._has_table("activity_start_tokens"):
+            if token is None:
+                self._conn.execute("DELETE FROM activity_start_tokens WHERE device_id = ?", (device_id,))
+            else:
+                self._conn.execute("DELETE FROM activity_start_tokens WHERE device_id = ? AND token = ?",
+                                   (device_id, token))
+            self._conn.commit()
+        return exists is not None
+
+    def activity_start_targets(self) -> list[tuple[PushTarget, str]]:
+        """(push target, push-to-start token) for every LIVE device that registered one.
+
+        The target's environment and bundle come from the device's push registration when it has one; a device
+        without one (Live Activities need no notification permission) is reached as ``production`` on the
+        sender's own topic."""
+        if not self._has_table("activity_start_tokens"):
+            return []
+        rows = self._conn.execute(
+            "SELECT d.id, d.apns_token, d.apns_environment, d.apns_bundle_id, d.push_failures, s.token"
+            "  FROM activity_start_tokens s JOIN api_devices d ON d.id = s.device_id"
+            " WHERE d.revoked_at IS NULL ORDER BY d.created_at").fetchall()
+        return [(PushTarget(id=r["id"], apns_token=r["apns_token"] or "",
+                            environment=r["apns_environment"] or "production",
+                            bundle_id=r["apns_bundle_id"] or "",
+                            push_failures=int(r["push_failures"] or 0)),
+                 r["token"]) for r in rows]
+
+    def set_job_activity_token(self, device_id: str, kind: str, job_id: str, token: str) -> None:
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS job_activity_tokens (
+              device_id      TEXT NOT NULL,
+              kind           TEXT NOT NULL,
+              job_id         TEXT NOT NULL,
+              activity_token TEXT NOT NULL,
+              updated_at     REAL NOT NULL,
+              PRIMARY KEY (device_id, kind, job_id)
+            );
+        """)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO job_activity_tokens (device_id, kind, job_id, activity_token, updated_at)"
+            " VALUES (?, ?, ?, ?, ?)", (device_id, kind, job_id, token, time.time()))
+        self._conn.commit()
+
+    def clear_job_activity_token(self, device_id: str, kind: str, job_id: str) -> None:
+        if not self._has_table("job_activity_tokens"):
+            return
+        self._conn.execute("DELETE FROM job_activity_tokens WHERE device_id = ? AND kind = ? AND job_id = ?",
+                           (device_id, kind, job_id))
+        self._conn.commit()
+
+    def clear_job_activity_tokens(self, kind: str, job_id: str) -> None:
+        """Drop every device's token for one job (it ended)."""
+        if not self._has_table("job_activity_tokens"):
+            return
+        self._conn.execute("DELETE FROM job_activity_tokens WHERE kind = ? AND job_id = ?", (kind, job_id))
+        self._conn.commit()
+
+    def push_target(self, device_id: str) -> PushTarget | None:
+        """One LIVE device as a push target (its alert token may be empty), or None."""
+        r = self._conn.execute(
+            "SELECT id, apns_token, apns_environment, apns_bundle_id, push_failures FROM api_devices"
+            " WHERE id = ? AND revoked_at IS NULL", (device_id,)).fetchone()
+        if r is None:
+            return None
+        return PushTarget(id=r["id"], apns_token=r["apns_token"] or "",
+                          environment=r["apns_environment"] or "production",
+                          bundle_id=r["apns_bundle_id"] or "", push_failures=int(r["push_failures"] or 0))
+
+    def all_job_activity_tokens(self) -> list[tuple[str, str, PushTarget, str]]:
+        """Every job token row on a live device, as (kind, job id, target, token): what the boot sweep ends."""
+        if not self._has_table("job_activity_tokens"):
+            return []
+        rows = self._conn.execute(
+            "SELECT j.kind, j.job_id, d.id, d.apns_token, d.apns_environment, d.apns_bundle_id, d.push_failures,"
+            "       j.activity_token"
+            "  FROM job_activity_tokens j JOIN api_devices d ON d.id = j.device_id"
+            " WHERE d.revoked_at IS NULL").fetchall()
+        return [(r["kind"], r["job_id"],
+                 PushTarget(id=r["id"], apns_token=r["apns_token"] or "",
+                            environment=r["apns_environment"] or "production",
+                            bundle_id=r["apns_bundle_id"] or "", push_failures=int(r["push_failures"] or 0)),
+                 r["activity_token"]) for r in rows]
+
+    def job_activity_targets(self, kind: str, job_id: str) -> list[tuple[PushTarget, str]]:
+        """(push target, activity token) for one job's live activities, on LIVE devices (a revoked device's token
+        drops out). Unlike a turn's, not joined on an alert registration: see :meth:`activity_start_targets`."""
+        if not self._has_table("job_activity_tokens"):
+            return []
+        rows = self._conn.execute(
+            "SELECT d.id, d.apns_token, d.apns_environment, d.apns_bundle_id, d.push_failures, j.activity_token"
+            "  FROM job_activity_tokens j JOIN api_devices d ON d.id = j.device_id"
+            " WHERE j.kind = ? AND j.job_id = ? AND d.revoked_at IS NULL", (kind, job_id)).fetchall()
+        return [(PushTarget(id=r["id"], apns_token=r["apns_token"] or "",
                             environment=r["apns_environment"] or "production",
                             bundle_id=r["apns_bundle_id"] or "",
                             push_failures=int(r["push_failures"] or 0)),
@@ -305,12 +546,18 @@ class DeviceStore:
 
     def set_computer(self, device_id: str, on: bool, *, by: str) -> bool:
         """Mark (or unmark) a LIVE device for computer use. ``by`` names who
-        did it (an approver label). False for an unknown or revoked id."""
+        did it (an approver label). False for an unknown or revoked id;
+        ValueError for marking a device held to a profile."""
         live = self._conn.execute(
             "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL",
             (device_id,)).fetchone()
         if live is None:
             return False
+        if on and self.device_profile(device_id):
+            # A held device stays off the desktop: the hold limits what its runs may do, and the computer-use
+            # door is a runner of its own that no profile reaches.
+            raise ValueError(f"device {device_id} is held to profile {self.device_profile(device_id)!r}, and a "
+                             f"held device cannot be marked for computer use")
         if not on:
             if self._has_computer_table():
                 self._conn.execute(
@@ -342,6 +589,59 @@ class DeviceStore:
             "AND d.revoked_at IS NULL", (device_id,)).fetchone()
         return row is not None
 
+    # ------------------------------------------------------------------
+    # The ORIGIN mark: which voice surface a scoped device's turns run under
+    # ------------------------------------------------------------------
+    #
+    # permissions/origins.py maps the mark to a held capability profile. The mark is the operator's explicit
+    # grant, set only through an operator route (PUT /api/devices/{id}/origin); an unmarked scoped device is
+    # voice_box, the smallest surface. Its own table, created on the FIRST mark like computer_devices.
+
+    def _has_origin_table(self) -> bool:
+        return self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='device_origins'"
+        ).fetchone() is not None
+
+    def set_origin(self, device_id: str, origin: str | None, *, by: str) -> bool:
+        """Mark a LIVE device's voice origin, or clear the mark (None). False for an unknown or revoked id.
+
+        The caller validates the origin name (permissions/origins.py); the store keeps whatever it is given,
+        the same way it keeps a device name. ``by`` names who marked it.
+        """
+        live = self._conn.execute(
+            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL",
+            (device_id,)).fetchone()
+        if live is None:
+            return False
+        if origin is None:
+            if self._has_origin_table():
+                self._conn.execute("DELETE FROM device_origins WHERE device_id = ?", (device_id,))
+                self._conn.commit()
+            return True
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS device_origins (
+              device_id  TEXT PRIMARY KEY,
+              origin     TEXT NOT NULL,
+              marked_at  REAL NOT NULL,
+              marked_by  TEXT NOT NULL
+            );
+        """)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO device_origins (device_id, origin, marked_at, marked_by) "
+            "VALUES (?, ?, ?, ?)", (device_id, origin, time.time(), by))
+        self._conn.commit()
+        return True
+
+    def device_origin(self, device_id: str) -> str | None:
+        """The LIVE device's origin mark, or None. A revoked device has none, whatever its mark says."""
+        if not self._has_origin_table():
+            return None
+        row = self._conn.execute(
+            "SELECT o.origin FROM device_origins o JOIN api_devices d "
+            "ON d.id = o.device_id WHERE o.device_id = ? AND d.revoked_at IS NULL",
+            (device_id,)).fetchone()
+        return str(row["origin"]) if row is not None else None
+
     def computer_device_ids(self) -> set[str]:
         if not self._has_computer_table():
             return set()
@@ -349,6 +649,302 @@ class DeviceStore:
             "SELECT c.device_id FROM computer_devices c JOIN api_devices d "
             "ON d.id = c.device_id WHERE d.revoked_at IS NULL").fetchall()
         return {r["device_id"] for r in rows}
+
+    # ------------------------------------------------------------------
+    # The PERSON mark: the one thing that lets a device resume a pause
+    # ------------------------------------------------------------------
+    #
+    # It does nothing else (engine/pause.py, web/pause_routes.py): not computer use, not approvals. Set and cleared
+    # only from the owner's Telegram (/person allow|disallow, gateway/commands.py cmd_person); no REST route sets
+    # it, so neither the API token nor a device can. Its own table, created on the FIRST mark like
+    # computer_devices, so a daemon that never marks one never grows it and the parity fixtures stay as they are.
+
+    def _has_person_table(self) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='person_devices'").fetchone() is not None
+
+    def set_person(self, device_id: str, on: bool, *, by: str) -> bool:
+        """Mark (or unmark) a LIVE device as a person's. False for an unknown or revoked id; ValueError for
+        marking a device held to a profile (a held device is a caller with limited reach, never a person)."""
+        live = self._conn.execute(
+            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL", (device_id,)).fetchone()
+        if live is None:
+            return False
+        if on and self.device_profile(device_id):
+            raise ValueError(f"device {device_id} is held to profile {self.device_profile(device_id)!r}, and a "
+                             f"held device cannot be marked as a person's")
+        if not on:
+            if self._has_person_table():
+                self._conn.execute("DELETE FROM person_devices WHERE device_id = ?", (device_id,))
+                self._conn.commit()
+            return True
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS person_devices (
+              device_id  TEXT PRIMARY KEY,
+              marked_at  REAL NOT NULL,
+              marked_by  TEXT NOT NULL
+            );
+        """)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO person_devices (device_id, marked_at, marked_by) VALUES (?, ?, ?)",
+            (device_id, time.time(), by))
+        self._conn.commit()
+        return True
+
+    def person_allowed(self, device_id: str) -> bool:
+        """Is this LIVE device marked as a person's? A revoked device never is, whatever its mark says."""
+        if not self._has_person_table():
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM person_devices p JOIN api_devices d ON d.id = p.device_id "
+            "WHERE p.device_id = ? AND d.revoked_at IS NULL", (device_id,)).fetchone()
+        return row is not None
+
+    def person_device_ids(self) -> set[str]:
+        if not self._has_person_table():
+            return set()
+        rows = self._conn.execute(
+            "SELECT p.device_id FROM person_devices p JOIN api_devices d "
+            "ON d.id = p.device_id WHERE d.revoked_at IS NULL").fetchall()
+        return {r["device_id"] for r in rows}
+
+    # ------------------------------------------------------------------
+    # A profile the operator HOLDS a device to
+    # ------------------------------------------------------------------
+    #
+    # A server-to-server caller beside the owner's own assistant: its device is held to a profile (read-only
+    # tools, say), and every run under one of its sessions is held to it (config/profiles.py,
+    # ActiveProfileState.get). Its own table, created on the FIRST hold, like computer_devices: a daemon
+    # that never holds a device never grows it, and the parity fixtures stay as they are.
+
+    def _has_profile_table(self) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='device_profiles'").fetchone() is not None
+
+    def set_profile(self, device_id: str, profile: str | None, *, by: str) -> bool:
+        """Hold a LIVE device to *profile*, or lift its hold (None or blank). ``by`` names who did it.
+        False for an unknown or revoked id. Whether the profile exists, and whether the device may be held,
+        is the caller's to check (web/server.py)."""
+        live = self._conn.execute(
+            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL",
+            (device_id,)).fetchone()
+        if live is None:
+            return False
+        name = (profile or "").strip()
+        if not name:
+            if self._has_profile_table():
+                self._conn.execute("DELETE FROM device_profiles WHERE device_id = ?", (device_id,))
+                self._conn.commit()
+            return True
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS device_profiles (
+              device_id  TEXT PRIMARY KEY,
+              profile    TEXT NOT NULL,
+              held_at    REAL NOT NULL,
+              held_by    TEXT NOT NULL
+            );
+        """)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO device_profiles (device_id, profile, held_at, held_by)"
+            " VALUES (?, ?, ?, ?)", (device_id, name, time.time(), by))
+        self._conn.commit()
+        return True
+
+    def device_profile(self, device_id: str) -> str | None:
+        """The profile *device_id* is held to, or None. A revoked device's hold still answers: its sessions
+        stay held for whoever reads them later."""
+        if not device_id or not self._has_profile_table():
+            return None
+        row = self._conn.execute(
+            "SELECT profile FROM device_profiles WHERE device_id = ?", (device_id,)).fetchone()
+        return row["profile"] if row else None
+
+    def device_profiles(self) -> dict[str, str]:
+        """Every hold, device id -> profile."""
+        if not self._has_profile_table():
+            return {}
+        rows = self._conn.execute("SELECT device_id, profile FROM device_profiles").fetchall()
+        return {r["device_id"]: r["profile"] for r in rows}
+
+    def session_hold(self, session_id: str) -> str | None:
+        """The profile a run under *session_id* is held to: its owner device's hold, or None (not a device's
+        session, or a device that is not held). A lock or I/O error raises; it is not "not held"."""
+        owner = self.session_owner(session_id)
+        return self.device_profile(owner) if owner else None
+
+    # ------------------------------------------------------------------
+    # Session ownership: which device brought a session into existence
+    # ------------------------------------------------------------------
+    #
+    # A device token sees and manages only the sessions it owns; the operator's
+    # global token sees all (web/session_scope.py is the policy, this is the
+    # record). A session with no row here belongs to the operator — a Telegram
+    # chat, or anything that predates device scoping.
+    #
+    # One row per session, first writer wins, never reassigned and never
+    # deleted: ownership must not change under a session that is mid-turn, and
+    # a purged or revoked-device session must not become claimable by someone
+    # else. Revoking a device leaves its rows; the operator still reads them.
+    # Anything that adds a way to REASSIGN a session (approve-to-pair handing
+    # one over) must do it here, in one UPDATE, and nowhere else.
+    #
+    # Its own table, created on the FIRST claim rather than at open, like
+    # computer_devices above: a daemon with no device activity never grows it,
+    # and the parity fixtures, which record every table in this file, stay as
+    # they are.
+
+    def claim_session(self, session_id: str, device_id: str) -> bool:
+        """Record *device_id* as the owner of *session_id*, if nobody owns it.
+
+        True when the device owns the session afterwards (it already did, or this
+        call took it); False when another device owns it or *device_id* is not a
+        live device. Check that the session does not exist elsewhere BEFORE
+        calling — this only arbitrates between devices; it cannot know that a
+        Telegram chat already holds the id.
+        """
+        live = self._conn.execute(
+            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL",
+            (device_id,)).fetchone()
+        if live is None or not session_id:
+            return False
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS device_sessions (
+              session_id TEXT PRIMARY KEY,
+              device_id  TEXT NOT NULL,
+              claimed_at REAL NOT NULL
+            );
+        """)
+        self._conn.execute(
+            "INSERT OR IGNORE INTO device_sessions (session_id, device_id, claimed_at)"
+            " VALUES (?, ?, ?)", (session_id, device_id, time.time()))
+        self._conn.commit()
+        return self.session_owner(session_id) == device_id
+
+    def session_owner(self, session_id: str) -> str | None:
+        """The device id that owns *session_id*, or None (the operator's)."""
+        try:
+            row = self._conn.execute(
+                "SELECT device_id FROM device_sessions WHERE session_id = ?",
+                (session_id,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):  # a lock or I/O error is not "unowned"
+                raise
+            return None  # nothing was ever claimed
+        return row["device_id"] if row else None
+
+    def owned_session_ids(self, device_id: str) -> set[str]:
+        """Every session id *device_id* owns."""
+        try:
+            rows = self._conn.execute(
+                "SELECT session_id FROM device_sessions WHERE device_id = ?",
+                (device_id,)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            return set()
+        return {r["session_id"] for r in rows}
+
+    # ------------------------------------------------------------------
+    # The OWNER tier: the person's own device (P2)
+    # ------------------------------------------------------------------
+    #
+    # Two ways to mint a device, on purpose, and the tier is not a parameter on either:
+    #
+    #   mint()        an ordinary device. Scoped to its own sessions (web/session_scope.py), cannot
+    #                 approve anything. This is what a device approved from Telegram or by another
+    #                 device gets.
+    #   mint_owner()  the person's OWN device (same-Mac pairing, the global token minting one
+    #                 for its owner's cockpit, or a one-time owner code the person minted at this
+    #                 machine for a Beacon on another computer, web/owner_code_routes.py).
+    #                 Operator-equivalent for session scoping and device
+    #                 management; ``DeviceIdentity.is_operator`` is true. NOT root: it still cannot
+    #                 enrol devices or define MCP servers (those stay global-token-only).
+    #
+    # The marker is its own table, created on the FIRST owner mint, like computer_devices and
+    # device_sessions: api_devices keeps its columns and a daemon that never has an owner device
+    # keeps its schema, and the parity fixtures, which record both, stay as they are. The device
+    # row and its mark are written in ONE transaction, so there is never a token that
+    # authenticates without its mark or the reverse. ``marked_by`` names the route that issued
+    # it (OWNER_SOURCE_SAME_MAC, or the label of the approver who minted it).
+
+    def mint_owner(self, name: str, platform: str, *, by: str,
+                   replaces: Iterable[str] = ()) -> dict:
+        """Enrol the person's own device. Returns what :meth:`mint` returns, plus ``owner: True``.
+
+        ``replaces`` names SOURCES (``marked_by`` values): every LIVE owner device marked with one of
+        them is revoked in the SAME transaction as this mint, so a crash leaves neither zero owners nor
+        two — the earlier credentials stand until this one exists. A re-pairing replaces the install it
+        came from instead of stacking a second standing operator credential nobody holds. Owner devices
+        from other sources (another computer's), and ordinary devices, are never touched, and neither
+        is the device being minted. The ids revoked come back as ``revoked_previous`` and are announced
+        to the revoke listeners once the commit is durable.
+        """
+        if not by:
+            raise ValueError("an owner device must say who marked it (by=)")
+        sources = tuple(replaces)
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS owner_devices (
+              device_id TEXT PRIMARY KEY,
+              marked_at REAL NOT NULL,
+              marked_by TEXT NOT NULL
+            );
+        """)
+        try:
+            revoked: list[str] = []
+            if sources:
+                marks = ",".join("?" for _ in sources)
+                rows = self._conn.execute(
+                    "SELECT o.device_id FROM owner_devices o JOIN api_devices d"
+                    f" ON d.id = o.device_id WHERE o.marked_by IN ({marks})"
+                    " AND d.revoked_at IS NULL", sources).fetchall()
+                revoked = [r["device_id"] for r in rows]
+                now = time.time()
+                for device_id in revoked:
+                    self._conn.execute(
+                        "UPDATE api_devices SET revoked_at = ? WHERE id = ?", (now, device_id))
+            minted = self._new_device(name, platform)
+            self._conn.execute(
+                "INSERT INTO owner_devices (device_id, marked_at, marked_by) VALUES (?, ?, ?)",
+                (minted["id"], minted["created_at"], by))
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        minted["owner"] = True
+        minted["revoked_previous"] = revoked
+        self._notify_revoked(revoked)
+        return minted
+
+    def is_owner(self, device_id: str) -> bool:
+        """Is this LIVE device an owner device? A revoked device never is."""
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM owner_devices o JOIN api_devices d ON d.id = o.device_id"
+                " WHERE o.device_id = ? AND d.revoked_at IS NULL", (device_id,)).fetchone()
+        except sqlite3.OperationalError as exc:  # runs on EVERY authenticated request
+            if "no such table" not in str(exc):
+                raise
+            return False
+        return row is not None
+
+    def owner_device_ids(self) -> set[str]:
+        return set(self.owner_sources())
+
+    def owner_sources(self, *, include_revoked: bool = False) -> dict[str, str]:
+        """{device id: who marked it} for every LIVE owner device — or, with ``include_revoked``,
+        for every device ever marked (the device list shows a replaced credential as what it was)."""
+        live = "" if include_revoked else " WHERE d.revoked_at IS NULL"
+        try:
+            rows = self._conn.execute(
+                "SELECT o.device_id, o.marked_by FROM owner_devices o JOIN api_devices d"
+                f" ON d.id = o.device_id{live}").fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):  # a lock is not 'no owner devices'
+                raise
+            return {}
+        return {r["device_id"]: r["marked_by"] for r in rows}
 
     # ------------------------------------------------------------------
 

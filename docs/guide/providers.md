@@ -8,8 +8,8 @@ Prometheus is built for local inference first — llama.cpp or Ollama on your ow
 
 Prometheus talks to any inference server over HTTP; localhost or remote, it doesn't care.
 
-- **llama.cpp** (`provider: llama_cpp`, default port 8080) — the first-class backend. This is the only backend that gets **GBNF grammar enforcement**: when the model is asked to emit a tool call, Prometheus sends a grammar that makes malformed JSON structurally impossible at the token level. Controlled by `model.grammar_enforcement: true` (the default). The loaded model is auto-detected from the server at startup — swap the GGUF, restart, done.
-- **Ollama** (`provider: ollama`, default port 11434) — fully supported, and the default fallback (`model.fallback_provider`).
+- **llama.cpp** (`provider: llama_cpp`, default port 8080) — the first-class backend. This is the only backend that gets **GBNF grammar enforcement**: when the server isn't parsing the model's tool calls natively (adapter tier `full`, or a round that forces a tool), Prometheus sends a grammar, so tool calls are constrained while the model is still generating. Models the server parses natively (tier `light`) send their tools in the request and get no Prometheus grammar. Controlled by `model.grammar_enforcement: true` (the default). The loaded model is auto-detected from the server at startup — swap the GGUF, restart, done. A llama-server started with `--api-key` works too: put the key in the env file and name its variable in `model.api_key_env` (or a backend's `api_key_env`); it is sent as a bearer token on every request, and never logged. Without one, no `Authorization` header is sent.
+- **Ollama** (`provider: ollama`, default port 11434) — fully supported. A fallback model, Ollama or any other, is set under `model.fallback`.
 - **LM Studio, vLLM, LiteLLM, Together, …** — anything that serves the OpenAI-compatible chat API works: use `provider: openai` with a `base_url` pointing at it. `oara setup` probes the standard ports for all four local servers (llama.cpp :8080, Ollama :11434, LM Studio :1234, vLLM :8000) and writes the config for whichever it finds.
 
 ### Multi-machine setups
@@ -28,6 +28,8 @@ model:
       model: "claude-haiku-4-5-20251001"
 ```
 
+To move the main model without editing the file (a container, or one config shared by two boxes), set `PROMETHEUS_LLAMA_CPP_URL` or `PROMETHEUS_OLLAMA_URL`. Each replaces `model.base_url` while `model.provider` is its own provider (`llama_cpp` is the default when none is named), and the daemon logs a warning naming it when it is not. `fallback` entries and named backends keep their own URLs. Give the server's origin, `http://gpu-machine:8080`; the provider adds `/v1/chat/completions` itself.
+
 ### Named backends — the registry
 
 Every local inference box the daemon can be pointed at lives in one table: the primary from `model:` (registered automatically as `local`) plus each entry under `backends:` in `prometheus.yaml`. The daemon probes them all at boot, in parallel, bounded by one timeout each, and again on demand — so "what is the 4090 serving right now" is a question the daemon answers, not one you curl by hand.
@@ -37,6 +39,7 @@ backends:
   4090:
     provider: llama_cpp
     base_url: http://gpu-box:8080
+    api_key_env: GPU_BOX_LLAMA_KEY                       # only if llama-server runs with --api-key
   mini:
     provider: ollama
     base_url: http://localhost:11434
@@ -89,13 +92,20 @@ Every cloud provider except Anthropic rides the same OpenAI-compatible wire form
 |----------|-------------|---------|---------------|
 | OpenAI | `openai` | `OPENAI_API_KEY` | `gpt-5.6-luna` |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-4-5-20251001` |
-| Google Gemini | `gemini` | `GEMINI_API_KEY` | `gemini-2.5-flash` |
+| Google Gemini | `gemini` | `GEMINI_API_KEY` | `gemini-3.5-flash-lite` |
 | xAI (Grok) | `xai` | `XAI_API_KEY` *or* SuperGrok OAuth | `grok-4.5` |
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | Kimi (Moonshot) | `kimi` | `MOONSHOT_API_KEY` | `kimi-k2.6` |
 | GLM (Z.ai / Zhipu) | `glm` | `ZAI_API_KEY` | `glm-5.3` |
 | MiMo (Xiaomi) | `mimo` | `MIMO_API_KEY` | `mimo-v2.6-pro` |
 | Qwen (Alibaba Model Studio) | `qwen` | `QWEN_API_KEY` | `qwen3.8-max` |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `anthropic/claude-sonnet-5` |
+
+**Every provider in this table can be chosen in setup:** `POST /api/setup/configure` with `{"provider": "gemini", "api_key": "..."}` (and optionally `model`), `oara setup --provider gemini` with the key already in the environment or the env file, or the interactive menu. `GET /api/setup/detect` lists them all with whether the daemon already holds each key (never the value). Setup writes the key under the variable in the table, and only that one: `GEMINI_API_KEY`, not `GOOGLE_API_KEY`, which the daemon does not read. xAI's SuperGrok sign-in is a route of the running daemon, so setup itself takes an `XAI_API_KEY`.
+
+**OpenRouter** is one account in front of many vendors' models, OpenAI-compatible, so it goes through the same provider class as the others and runs under tier `off` (the API enforces tool-call structure). Its model ids are OpenRouter's own, `vendor/model`. The setup default is a mid-tier **paid** model, never a free one: free models are capped at 50 requests a day and their hosts often train on what they are sent. It needs credit on the OpenRouter account; with none, requests are refused with HTTP 402 and `POST /api/setup/check-key` says `no_credit`. Spend on a priced OpenRouter model is metered like any cloud model; a model OpenRouter lists that Prometheus has no price row for is reported as unpriced (`unknown`), never as free. Setup is `POST /api/setup/configure` with `{"provider": "openrouter", "api_key": "..."}`, or `oara setup --fast --provider openrouter` with the key in the env file; `POST /api/setup/check-key` tells you first whether a key works. That check knows OpenRouter, Anthropic, OpenAI, Gemini and xAI; for every other provider a key is saved unconfirmed and the answer says so (`key_unchecked`).
+
+**Changing your mind after setup** needs no reinstall. `PUT /api/model` with `{"provider": "anthropic", "api_key": "..."}` (and optionally `"model"`) switches the provider, model or key of a configured daemon; `GET /api/model` says what is running, what is saved and whether a restart is waiting, and `POST /api/model/check-key` asks whether a key works first. The key is checked before anything is saved, a refused key saves nothing, and the change takes effect when the daemon restarts (`POST /api/restart`). It switches between the cloud providers setup offers; moving to a local server is `oara setup`. A provider fixed by `PROMETHEUS_PROVIDER` or `PROMETHEUS_MODEL` in the daemon's environment cannot be changed here, and the route says so (`model_overridden`).
 
 The defaults live in `src/prometheus/providers/registry.py` (`CLOUD_DEFAULTS`) and carry some hard-won footnotes:
 
@@ -148,7 +158,7 @@ slash_commands:
   gemini:
     provider: gemini
     api_key_env: GEMINI_API_KEY
-    model: gemini-2.5-pro
+    model: gemini-3.8-flash
   xai:
     provider: xai
     api_key_env: XAI_API_KEY
@@ -185,7 +195,7 @@ slash_commands:
 
 ### Endpoint overrides: `<PROVIDER>_BASE_URL`
 
-Every cloud provider also reads an endpoint variable from the env file: `OPENAI_BASE_URL`, `GEMINI_BASE_URL`, `XAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `DEEPSEEK_BASE_URL`, `MOONSHOT_BASE_URL`, `ZAI_BASE_URL`, `MIMO_BASE_URL`, `QWEN_BASE_URL`.
+Every cloud provider also reads an endpoint variable from the env file: `OPENAI_BASE_URL`, `GEMINI_BASE_URL`, `XAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `DEEPSEEK_BASE_URL`, `MOONSHOT_BASE_URL`, `ZAI_BASE_URL`, `MIMO_BASE_URL`, `QWEN_BASE_URL`, `OPENROUTER_BASE_URL`.
 
 Resolution order is `base_url` in config → `<PROVIDER>_BASE_URL` → the built-in default. Unset simply falls through, so these cost nothing until you use one.
 
@@ -311,7 +321,7 @@ router:
 
 **Defaults, honestly:** the router object is built on every boot — that is what makes the override commands above work out of the box — but its autonomous halves ship **inert**: `rules` and `fallback` are empty, `smart_routing` and `escalation` are off. The per-chat overrides (`router.overrides`) are a separate, lightweight mechanism and ship **on**.
 
-**Rules and fallback entries take a provider config** — `provider`, `model`, plus whatever that provider reads (`api_key_env`, `base_url`, `timeout`, …), and a rule adds `task_type` and `min_confidence`. An entry with no `provider`, an unknown one, or a key its provider never reads is skipped at boot. It gets one WARNING naming the entry and the key, and the same line appears under **Router** in `/doctor` and `oara doctor`. The daemon still starts with everything else. This catches a misspelt `api_key_env`, or one on a `llama_cpp` entry, which sends no key.
+**Rules and fallback entries take a provider config** — `provider`, `model`, plus whatever that provider reads (`api_key_env`, `base_url`, `timeout`, …), and a rule adds `task_type` and `min_confidence`. An entry with no `provider`, an unknown one, or a key its provider never reads is skipped at boot. It gets one WARNING naming the entry and the key, and the same line appears under **Router** in `/doctor` and `oara doctor`. The daemon still starts with everything else. This catches a misspelt `api_key_env`, or one on an `ollama` entry, which sends no key.
 
 **How the fallback chain is walked:** when the circuit breaker trips on tool-call formatting errors, the turn moves to the first `fallback` entry that is not the provider that just failed, and each later trip moves on again. The failed provider is known only by its provider name, so a failed `ollama` skips *every* `ollama` entry, including one on another box. List a chain whose neighbours are different providers. When no entry is left, a WARNING names the provider that failed and why each entry was skipped.
 

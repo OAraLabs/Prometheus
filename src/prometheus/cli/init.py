@@ -37,6 +37,7 @@ import yaml
 
 from prometheus.config.paths import get_config_dir
 from prometheus.config.shipped_defaults import SHIPPED_MAX_TOOL_ITERATIONS
+from prometheus.web.bind import FRESH_INSTALL_BIND
 
 # ---------------------------------------------------------------------------
 # Local inference-server detection
@@ -214,8 +215,11 @@ def _default_config(server: DetectedServer | None, model: str | None) -> dict[st
         },
         "context": {
             "effective_limit": 24000,
-            "compression_trigger": 0.75,
-            "reserved_output": 2000,
+        },
+        # The template's value. Absent, from_config builds no compactor: every config this wrote ran without one
+        # (tests/test_fresh_install_compacts.py holds the writers to the template).
+        "compaction": {
+            "enabled": True,
         },
         # The tri-state only: always_loaded stays out so the install follows
         # the shipped tool set (see above). The template also carries
@@ -270,7 +274,7 @@ _ENV_TEMPLATE = """# Prometheus environment file — secrets live here, not in p
 # Telegram — get a token by messaging @BotFather (/newbot); also set
 # gateway.telegram_enabled: true in prometheus.yaml:
 #   PROMETHEUS_TELEGRAM_TOKEN=
-#   PROMETHEUS_TELEGRAM_CHAT_IDS=
+# and list the chats it may answer in gateway.allowed_chat_ids (prometheus.yaml).
 #
 # Slack — create an app at https://api.slack.com/apps, enable Socket Mode,
 # install it; needs BOTH tokens (bot xoxb-... + app xapp-...) and
@@ -286,7 +290,9 @@ _ENV_TEMPLATE = """# Prometheus environment file — secrets live here, not in p
 # Cloud providers (optional):
 #   ANTHROPIC_API_KEY=
 #   OPENAI_API_KEY=
-#   GOOGLE_API_KEY=
+#   GEMINI_API_KEY=        # aistudio.google.com/apikey — /gemini override
+#   XAI_API_KEY=           # console.x.ai — /xai override
+#   OPENROUTER_API_KEY=    # openrouter.ai/keys — one account, many vendors' models
 #   DEEPSEEK_API_KEY=      # platform.deepseek.com — /deepseek override
 #   MOONSHOT_API_KEY=      # platform.moonshot.ai — /kimi override
 #   ZAI_API_KEY=           # z.ai API console — /glm override
@@ -331,6 +337,16 @@ _CLOUD_FAST_PROVIDERS: dict[str, tuple[str, str, int]] = {
     "glm": ("ZAI_API_KEY", "glm-5.3", 64000),
     "mimo": ("MIMO_API_KEY", "mimo-v2.6-pro", 64000),
     "qwen": ("QWEN_API_KEY", "qwen3.8-max", 64000),
+    # OpenRouter (Beacon's Recommended "sign in, no key to copy"). The model is OpenRouter's own id and must agree
+    # with providers/registry.CLOUD_DEFAULTS (tests/test_openrouter_provider.py); the context budget is the one the
+    # same Claude model gets on the direct route. No slash-command preset: it is chosen at setup, not by /command.
+    "openrouter": ("OPENROUTER_API_KEY", "anthropic/claude-sonnet-5", 100000),
+    # Gemini and xAI: the daemon always ran them (registry, presets, pricing, wizard) but setup over the API and
+    # without a prompt could not choose them, because this table did not list them. The key variable and model are
+    # CLOUD_DEFAULTS' and OVERRIDE_PRESETS' (tests/test_model_catalog_consistency.py holds the three together); the
+    # budget is the wizard's (setup_wizard.PROVIDER_EFFECTIVE_LIMITS).
+    "gemini": ("GEMINI_API_KEY", "gemini-3.5-flash-lite", 64000),
+    "xai": ("XAI_API_KEY", "grok-4.5", 64000),
 }
 
 
@@ -345,6 +361,51 @@ def _cloud_default_config(provider: str, api_key_env: str, model: str) -> dict[s
     }
     config["context"]["effective_limit"] = _CLOUD_FAST_PROVIDERS[provider][2]
     return config
+
+
+def apply_web_bind_policy(config: dict[str, Any], target_path: Path) -> None:
+    """Decide ``web.bind`` for a config about to be written over *target_path*.
+
+    A NEW install listens on this machine only (``web.bind: 127.0.0.1``). A config that is already
+    there is never flipped: its ``web.bind`` is carried over as it was, and left absent if it was absent,
+    because an unset bind means every interface and a remote deployment (a Mac mini over Tailscale)
+    depends on that. ``--fast`` replaces the whole file, so without the carry-over a rerun would also
+    drop a bind its owner had chosen.
+    """
+    web = config.setdefault("web", {})
+    if not target_path.exists():
+        web["bind"] = FRESH_INSTALL_BIND
+        return
+    try:
+        prior = yaml.safe_load(target_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return  # unreadable: nothing to carry, and not ours to guess a bind for
+    prior_web = prior.get("web") if isinstance(prior, dict) else None
+    if isinstance(prior_web, dict) and prior_web.get("bind") is not None:
+        web["bind"] = prior_web["bind"]
+
+
+def apply_permission_mode_policy(config: dict[str, Any], target_path: Path) -> None:
+    """Decide ``security.permission_mode`` for a config about to be written over *target_path*.
+
+    A NEW config gets :func:`~prometheus.permissions.modes.fresh_install_mode`: ``cautious`` on the app install,
+    ``default`` elsewhere. A config that is already there keeps its mode: carried over as it was, and
+    ``default`` (what an absent key has always meant) when it had none. ``--fast`` replaces the whole file, so
+    without the carry-over a rerun would reset a mode its owner chose.
+    """
+    from prometheus.permissions.modes import fresh_install_mode
+
+    security = config.setdefault("security", {})
+    if not target_path.exists():
+        security["permission_mode"] = fresh_install_mode()
+        return
+    try:
+        prior = yaml.safe_load(target_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return  # unreadable: nothing to carry; the builder's "default" is what an unset mode means
+    prior_security = prior.get("security") if isinstance(prior, dict) else None
+    if isinstance(prior_security, dict) and prior_security.get("permission_mode") is not None:
+        security["permission_mode"] = prior_security["permission_mode"]
 
 
 def write_config(
@@ -498,8 +559,12 @@ def _prompt_cloud_provider(env_path: Path) -> dict[str, Any] | None:
     )
     if key and len(key) > 10:
         write_env_template(env_path)  # make sure the commented template exists
-        from prometheus.config.env_file import set_env_value
-        set_env_value(key_env, key, env_path)
+        from prometheus.config.env_file import EnvValueError, set_env_value
+        try:
+            set_env_value(key_env, key, env_path)
+        except EnvValueError as exc:
+            print(f"  ! Not saved: {exc}. Paste the key alone, on one line.")
+            return None
         os.environ.setdefault(key_env, key)
         print(f"  + Key saved to {env_path} (as {key_env})")
     elif not os.environ.get(key_env):
@@ -567,9 +632,13 @@ def _cloud_config_noninteractive(
         return None
     if source == "environment":
         write_env_template(env_path)  # make sure the commented template exists
-        from prometheus.config.env_file import set_env_value
+        from prometheus.config.env_file import EnvValueError, set_env_value
 
-        set_env_value(key_env, os.environ[key_env], env_path)
+        try:
+            set_env_value(key_env, os.environ[key_env], env_path)
+        except EnvValueError as exc:
+            print(f"  ! ${key_env} was not copied to {env_path}: {exc}.")
+            return None
         print(f"  + {provider}: using ${key_env} from your environment "
               f"(copied to {env_path} so the daemon has it too)")
     else:
@@ -597,8 +666,7 @@ def _handle_no_server(
             "No local inference server was found. What now?",
             [
                 "Point Prometheus at a remote server URL",
-                "Use a cloud provider (Anthropic / OpenAI / DeepSeek / "
-                "Kimi / GLM / MiMo)",
+                f"Use a cloud provider ({', '.join(_CLOUD_FAST_PROVIDERS)})",
                 "Show install instructions for a local server and exit",
             ],
             default_index=2,
@@ -786,6 +854,11 @@ def run_init(
         config["gateway"]["slack"]["enabled"] = True
     if gateway_choice in ("discord", "all"):
         config["gateway"]["discord"]["enabled"] = True
+
+    # New install: this machine only. Existing config: its web.bind is carried over, never flipped.
+    apply_web_bind_policy(config, cfg_path)
+    # New app install: cautious. Existing config: its permission mode is carried over, never changed.
+    apply_permission_mode_policy(config, cfg_path)
 
     # Backup existing config if present
     backup = write_config(config, cfg_path, backup_existing=True)

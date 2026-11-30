@@ -54,13 +54,17 @@ from prometheus.config.shipped_defaults import (
     SHIPPED_DENIED_PATHS,
     SHIPPED_MAX_TOOL_ITERATIONS,
     SHIPPED_MAX_TOOL_ITERATIONS_CLOUD,
+    SHIPPED_MAX_TURNS,
     SHIPPED_TELEGRAM_ENABLED,
     SHIPPED_WORKSPACE_ROOT,
     always_loaded_origin,
+    denied_paths_is_earlier_default,
+    media_allowlist_is_earlier_default,
     resolve_always_loaded,
     resolve_denied_paths,
     resolve_max_tool_iterations,
     resolve_max_tool_iterations_cloud,
+    resolve_max_turns,
     resolve_media_allowlist,
     resolve_telegram_enabled,
     resolve_workspace_root,
@@ -198,6 +202,10 @@ GOVERNED: tuple[_Governed, ...] = (
         _admits_positive_int,
     ),
     _Governed(
+        "model.max_turns", ("model",), "max_turns",
+        SHIPPED_MAX_TURNS, resolve_max_turns, _admits_positive_int,
+    ),
+    _Governed(
         "gateway.telegram_enabled", ("gateway",), "telegram_enabled",
         SHIPPED_TELEGRAM_ENABLED, resolve_telegram_enabled, _admits_anything,
     ),
@@ -208,6 +216,7 @@ GOVERNED: tuple[_Governed, ...] = (
     _Governed(
         "security.denied_paths", ("security",), "denied_paths",
         SHIPPED_DENIED_PATHS, resolve_denied_paths, _admits_list,
+        was_shipped=denied_paths_is_earlier_default,
     ),
     _Governed(
         "gateway.media.allowed_image_types", ("gateway", "media"),
@@ -220,6 +229,7 @@ GOVERNED: tuple[_Governed, ...] = (
         "allowed_audio_types", SHIPPED_ALLOWED_AUDIO_TYPES,
         lambda cfg: resolve_media_allowlist(cfg, "allowed_audio_types"),
         _admits_list,
+        was_shipped=lambda cfg: media_allowlist_is_earlier_default(cfg, "allowed_audio_types"),
     ),
     _Governed(
         "gateway.media.allowed_document_types", ("gateway", "media"),

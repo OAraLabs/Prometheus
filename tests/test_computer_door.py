@@ -48,7 +48,7 @@ SESSION = "telegram:456"
 TYPED = "hello from the test"
 
 #: The person: a Telegram user whose own id is on the allowlist.
-PERSON = Approver("telegram", "456", "will")
+PERSON = Approver("telegram", "456", "will", owner=True)  # the owner: only their chat answers count
 #: What a prompt-injected model can hold: the daemon's API token.
 MODEL = Approver("global-token", "global", "API token")
 
@@ -695,6 +695,75 @@ async def test_telegram_stop_stops_a_running_task(tmp_path):
     assert rig.driver.dispatched == []
 
 
+async def test_telegram_yes_while_everything_is_paused_starts_nothing(tmp_path):
+    """Pause everything (engine/pause.py; second review of #919): the 423 sat on the web route only, so Telegram's
+    /computer yes still started a desktop task. The runner itself refuses now, for every door."""
+    from prometheus.engine import pause
+    from prometheus.gateway.commands import cmd_computer
+
+    rig = _rig(tmp_path, ["click-0"], telegram=_Telegram())
+    kw = dict(by=PERSON, surface="telegram", session_id=SESSION, chat_id=456, notify=None)
+    assert "/computer yes" in await cmd_computer(rig.runner, "save the document", **kw)
+    state = pause.PauseState(tmp_path / "pause.json")
+    pause.install(state)
+    try:
+        state.pause(by="owner", reason="")
+        reply = await cmd_computer(rig.runner, "yes", **kw)
+    finally:
+        pause.install(None)
+    assert "paused" in reply.lower()
+    assert rig.runner.tasks(SESSION) == [] and rig.driver.dispatched == []
+
+
+async def test_the_runner_refuses_to_start_while_paused(tmp_path):
+    from prometheus.computer.door import DoorRefused
+    from prometheus.engine import pause
+
+    rig = _rig(tmp_path, ["click-0"])
+    await _bind(rig)
+    state = pause.PauseState(tmp_path / "pause.json")
+    pause.install(state)
+    try:
+        state.pause(by="owner", reason="private words")
+        with pytest.raises(DoorRefused) as refused:
+            await _start(rig)
+    finally:
+        pause.install(None)
+    assert refused.value.status == 423 and refused.value.code == "paused"
+    assert "private words" not in str(refused.value) and "owner" not in str(refused.value)
+    assert rig.runner.tasks(SESSION) == [] and rig.driver.dispatched == []
+
+
+async def test_a_pause_landing_while_start_looks_for_the_app_starts_nothing(tmp_path):
+    """Round 2 of #919's review: the first check runs before start() awaits the driver and app discovery, and the
+    task is only listed after them, so a pause landing in between found nothing to stop and the task then ran. It
+    is checked again after the last await, before the task is listed (nothing yields in between)."""
+    from prometheus.computer.door import DoorRefused
+    from prometheus.engine import pause
+
+    rig = _rig(tmp_path, ["click-0"])
+    await _bind(rig)
+    state = pause.PauseState(tmp_path / "pause.json")
+    pause.install(state)
+    real = rig.runner._discover
+
+    async def discover_then_pause(driver):
+        out = await real(driver)
+        state.pause(by="owner", reason="")
+        assert rig.runner.running() == []                  # the pause's sweep sees nothing to stop
+        return out
+
+    rig.runner._discover = discover_then_pause
+    try:
+        with pytest.raises(DoorRefused) as refused:
+            await _start(rig)
+        await asyncio.sleep(0.1)
+    finally:
+        pause.install(None)
+    assert refused.value.code == "paused"
+    assert rig.runner.tasks(SESSION) == [] and rig.driver.dispatched == []
+
+
 async def test_telegram_stranger_cannot_start(tmp_path):
     from prometheus.gateway.commands import cmd_computer
 
@@ -786,11 +855,14 @@ def test_the_global_token_gets_401_on_every_door_route(rest):
         assert res.status_code == 401, (method, path, res.status_code, res.text)
 
 
-def test_a_device_not_marked_for_computer_use_gets_401(rest):
+def test_a_device_not_marked_for_computer_use_is_refused_at_the_gate(rest):
+    """It used to reach the door and get its 401. A scoped device is now denied the computer routes before the
+    door is asked (web/route_access.MARKED_DEVICE_ALLOWED): 403, because the token is valid and the route is not
+    its to use. The door's own refusal is unchanged for everyone who gets past the gate."""
     res = rest.client.post("/api/computer/tasks",
                            json={"session_id": "web:abc", "goal": "x"},
                            headers=_h(rest.other["token"]))
-    assert res.status_code == 401, res.text
+    assert res.status_code == 403 and res.json()["error"] == "operator_only", res.text
 
 
 def test_rest_first_use_asks_then_the_pick_is_the_consent(rest):
@@ -824,11 +896,63 @@ def test_only_a_marked_device_may_mark_another(rest):
     c = rest.client
     res = c.put(f"/api/devices/{rest.other['id']}/computer",
                 json={"computer": True}, headers=_h(rest.other["token"]))
-    assert res.status_code == 401
+    assert res.status_code == 403 and res.json()["error"] == "operator_only"
     res = c.put(f"/api/devices/{rest.other['id']}/computer",
                 json={"computer": True}, headers=_h(rest.phone["token"]))
     assert res.status_code == 200, res.text
     assert rest.store.computer_allowed(rest.other["id"])
+
+
+# ── who may remove a mark ────────────────────────────────────────────────────
+#
+# W3: a person marks, and a person is an allowlisted Telegram sender or a device already marked. Removing a mark
+# never grants anything, but a device marked a minute ago must not be able to strip the owner's: a device removes
+# only its OWN mark; anyone else's takes Telegram (/computer disallow <device id>) or the daemon's API token.
+
+def _put_mark(rest, target, token, on):
+    return rest.client.put(f"/api/devices/{target}/computer", json={"computer": on}, headers=_h(token))
+
+
+def test_a_newly_marked_device_cannot_strip_the_owners_mark(rest):
+    assert _put_mark(rest, rest.other["id"], rest.phone["token"], True).status_code == 200
+    res = _put_mark(rest, rest.phone["id"], rest.other["token"], False)
+    assert res.status_code == 403 and res.json()["error"] == "only_own_mark", res.text
+    assert rest.store.computer_allowed(rest.phone["id"]), "the owner's mark must still be there"
+
+
+def test_a_marked_device_may_remove_its_own_mark(rest):
+    res = _put_mark(rest, rest.phone["id"], rest.phone["token"], False)
+    assert res.status_code == 200 and res.json() == {"id": rest.phone["id"], "computer": False}, res.text
+    assert not rest.store.computer_allowed(rest.phone["id"])
+
+
+def test_the_api_token_may_remove_any_mark_but_never_set_one(rest):
+    res = _put_mark(rest, rest.phone["id"], TOKEN, False)
+    assert res.status_code == 200, res.text
+    assert not rest.store.computer_allowed(rest.phone["id"])
+    res = _put_mark(rest, rest.phone["id"], TOKEN, True)
+    assert res.status_code == 401 and res.json()["error"] == "not_a_person", res.text
+    assert not rest.store.computer_allowed(rest.phone["id"])
+    assert _put_mark(rest, "no-such-device", TOKEN, False).status_code == 404
+
+
+def test_an_unmarked_owner_device_is_not_a_person(rest):
+    """An owner device passes the route gate (it is the operator) and the door still asks for a person: owning
+    the Mac is not the mark."""
+    owner = rest.store.mint_owner("Will's Mac", "macos", by="test")
+    for target, on in ((rest.other["id"], True), (rest.phone["id"], False)):
+        res = _put_mark(rest, target, owner["token"], on)
+        assert res.status_code == 401 and res.json()["error"] == "not_a_person", (on, res.text)
+    assert rest.store.computer_allowed(rest.phone["id"]) and not rest.store.computer_allowed(rest.other["id"])
+
+
+def test_marks_chain_a_device_a_marked_device_marked_may_mark_a_third(rest):
+    """W3 ("from Telegram or an existing device"): a device marked by a marked device is a person too."""
+    third = rest.store.mint("laptop", "macos")
+    assert _put_mark(rest, rest.other["id"], rest.phone["token"], True).status_code == 200
+    res = _put_mark(rest, third["id"], rest.other["token"], True)
+    assert res.status_code == 200, res.text
+    assert rest.store.computer_allowed(third["id"])
 
 
 def _desk_prompt(rest, *, arguments):
@@ -871,14 +995,15 @@ def test_an_old_ios_build_cannot_approve_typed_text(rest):
     assert action._result is ApprovalResult.APPROVED
 
 
-def test_rest_approve_all_skips_desktop_prompts(rest):
+def test_rest_approve_all_does_not_answer_a_desktop_prompt(rest):
+    """Changed on purpose (2026-11-13): the approve and deny routes take one request id, so REST "all" is a 404 and
+    answers nothing, a desktop prompt included (tests/test_approve_deny_take_one_id.py). The queue's own rule, that a
+    chat "approve all" leaves desktop prompts alone, is tested at the command layer."""
     from prometheus.permissions.approval_queue import ApprovalResult
 
     action = _desk_prompt(rest, arguments=None)
-    res = rest.client.post("/api/approvals/all/approve", json={"scope": "once"},
-                           headers=_h(rest.phone["token"]))
-    assert res.status_code == 200, res.text
-    assert res.json().get("skipped") == 1
+    res = rest.client.post("/api/approvals/all/approve", json={"scope": "once"}, headers=_h(TOKEN))
+    assert res.status_code == 404, res.text
     assert action._result is not ApprovalResult.APPROVED
 
 

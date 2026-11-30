@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from prometheus.coordinator.agent_definitions import get_agent_definition
+from prometheus.coordinator.agent_definitions import get_agent_definition, get_all_agent_definitions
 from prometheus.engine.agent_loop import AgentLoop, RunResult
 from prometheus.providers.base import ModelProvider
 from prometheus.tools.base import ToolRegistry
@@ -53,6 +53,7 @@ class SubagentSpawner:
         cwd: Path | None = None,
         adapter: Any | None = None,
         telemetry: Any | None = None,
+        permission_checker: Any | None = None,
     ) -> None:
         self._provider = provider
         self._parent_registry = parent_tool_registry
@@ -61,20 +62,51 @@ class SubagentSpawner:
         self._cwd = cwd or Path.cwd()
         self._adapter = adapter
         self._telemetry = telemetry
+        # The gate each subagent's loop runs under. None keeps the old behaviour (no gate at all); see
+        # attach_subagent_spawner for why the daemon always passes one.
+        self._permission_checker = permission_checker
         self._active: dict[str, asyncio.Task] = {}
 
     def _build_tool_registry(self, tool_names: list[str] | None) -> ToolRegistry | None:
-        """Build a subset registry from the parent, or return the full parent."""
+        """Build a subset registry from the parent, or return the full parent.
+
+        Cut to the spawning run's profile as well: a subagent's loop resolves no profile of its own, so its
+        registry is the only place the parent's limits can hold. Without this a session whose profile left
+        out bash and write_file could spawn a ``worker`` and get both.
+        """
+        from prometheus.config.profiles import current_run_profile, profile_permits
+
         if self._parent_registry is None:
             return None
+        profile = current_run_profile()
         if tool_names is None:
-            return self._parent_registry
+            if profile is None:
+                return self._parent_registry
+            tool_names = [t.name for t in self._parent_registry.list_tools()]
 
         subset = ToolRegistry()
+        unresolved: list[str] = []
+        withheld = [name for name in tool_names if not profile_permits(profile, name)]
+        if withheld:
+            logger.info(
+                "Subagent tools withheld by profile %r: %s",
+                profile.name if profile is not None else None, ", ".join(withheld),
+            )
+            tool_names = [name for name in tool_names if name not in withheld]
         for name in tool_names:
             tool = self._parent_registry.get(name)
             if tool is not None:
                 subset.register(tool)
+            else:
+                unresolved.append(name)
+        if unresolved:
+            # Lookup is exact (the convention in tests/test_tool_name_convention.py), so a miscased or misspelt
+            # name resolves to nothing. Silently dropping it is how every built-in subagent ended up with no
+            # tools at all (#790): say so, once per spawn.
+            logger.warning(
+                "Subagent tool list names tools the parent registry does not have, so they are dropped: %s",
+                ", ".join(unresolved),
+            )
         return subset
 
     async def spawn(
@@ -111,13 +143,30 @@ class SubagentSpawner:
         record_session_id = f"subagent:{parent_session_id or 'none'}:{agent_id}"
         defn = get_agent_definition(agent_type)
 
+        # A subagent only ever gets tools something NAMED. An agent type with no definition and no explicit tool
+        # list used to fall through to the parent's WHOLE registry (``tools_subset`` None), and so did a
+        # definition that listed no tools (``defn.tools or None``): two silent ways to hand a model every tool
+        # the daemon has (#790). The first is refused with the valid types named, so the model can correct
+        # itself; the second is now simply no tools.
+        if defn is None and tools_subset is None:
+            known = ", ".join(sorted(get_all_agent_definitions()))
+            logger.warning("Refusing to spawn a subagent of unlisted type %r (known types: %s)", agent_type, known)
+            return SubagentResult(
+                agent_id=agent_id,
+                agent_type=agent_type,
+                text="",
+                turns=0,
+                success=False,
+                error=f"unknown agent type {agent_type!r}; known types: {known}",
+            )
+
         effective_prompt = system_prompt
         effective_tools = tools_subset
         effective_max_turns = max_turns or 50
 
         if defn is not None:
             effective_prompt = effective_prompt or defn.system_prompt
-            effective_tools = effective_tools if tools_subset is not None else (defn.tools or None)
+            effective_tools = effective_tools if tools_subset is not None else list(defn.tools)
             effective_max_turns = max_turns or defn.max_turns
         else:
             effective_prompt = effective_prompt or "You are a helpful assistant."
@@ -133,6 +182,7 @@ class SubagentSpawner:
             adapter=self._adapter,
             telemetry=self._telemetry,
             cwd=self._cwd,
+            permission_checker=self._permission_checker,
         )
 
         logger.info(
@@ -178,3 +228,39 @@ class SubagentSpawner:
         """
         coros = [self.spawn(**t) for t in tasks]
         return list(await asyncio.gather(*coros))
+
+
+def attach_subagent_spawner(agent_loop: AgentLoop) -> SubagentSpawner:
+    """Give ``agent_loop``'s tools a spawner, so the ``agent`` tool can run (#761).
+
+    ``AgentTool`` reads ``context.metadata["subagent_spawner"]``. The loop builds that metadata for every
+    tool call from its ``tool_metadata``, so the spawner is attached there once the loop exists, the way
+    ``run_daemon()`` attaches the printing-press registry. Nothing set the key before, so the tool was
+    offered to the model and always answered "SubagentSpawner not configured".
+
+    Everything the spawner needs is read from the loop it serves, so a subagent uses the same provider,
+    model, tools, adapter and telemetry as the turn that spawned it.
+
+    The spawner is also handed the loop's ``permission_checker``. This is a safety property, not a
+    convenience: a loop with no checker skips the permission block altogether, so a subagent built without
+    one would run every tool it is given (an unknown ``subagent_type`` gets the parent's whole registry)
+    with no gate, no approvals, no denied paths and no audit rows. A subagent's loop has no session of
+    its own, so the gate sees it as the stricter ``system`` origin.
+
+    Not covered here: a subagent gets no hooks, and it carries no spawner of its own, so a subagent
+    cannot spawn another (``agent`` inside one answers "not configured").
+    """
+    spawner = SubagentSpawner(
+        provider=agent_loop._provider,
+        parent_tool_registry=agent_loop._tool_registry,
+        model=agent_loop._model,
+        max_tokens=agent_loop._max_tokens,
+        cwd=agent_loop._cwd,
+        adapter=agent_loop._adapter,
+        telemetry=agent_loop._telemetry,
+        permission_checker=agent_loop._permission_checker,
+    )
+    if agent_loop._tool_metadata is None:
+        agent_loop._tool_metadata = {}
+    agent_loop._tool_metadata["subagent_spawner"] = spawner
+    return spawner
