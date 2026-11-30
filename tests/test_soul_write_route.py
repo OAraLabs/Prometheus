@@ -234,3 +234,12 @@ def test_the_floors_still_protect_soul_from_a_model_written_write():
     from prometheus.permissions.confinement import TRUSTED_FILES
 
     assert "SOUL.md" in TRUSTED_FILES   # the shell floors and the gate's file-tool question both read this list
+
+
+def test_the_capability_is_advertised():
+    from prometheus.web.ws_server import WebSocketBridge
+
+    bridge = WebSocketBridge.__new__(WebSocketBridge)
+    bridge.config = {}
+    caps = WebSocketBridge._server_capabilities(bridge)
+    assert "soul_write" in caps

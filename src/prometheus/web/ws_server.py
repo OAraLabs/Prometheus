@@ -1170,6 +1170,7 @@ class WebSocketBridge:
             caps.append("job_activities")
         caps.append("pause")          # PUT/DELETE /api/pause, `paused` on /api/status (engine/pause.py)
         caps.append("plans")          # subscription plans on /api/providers/keys (providers/plans.py)
+        caps.append("soul_write")     # PUT /api/soul: the owner edits or creates SOUL.md (web/soul_routes.py)
         from prometheus.security.git_read import capability_ready
 
         if capability_ready():        # GET /api/sessions/{id}/git: only where the startup self-test proved the floor
