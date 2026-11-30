@@ -60,6 +60,8 @@ uv tool install 'oara-prometheus[full] @ git+https://github.com/OAraLabs/Prometh
 # or: pipx install 'oara-prometheus[full] @ git+https://github.com/OAraLabs/Prometheus'
 ```
 
+Both put `oara` in `~/.local/bin`. If a new terminal says `oara: command not found`, that folder is not on your `PATH` yet: run `uv tool update-shell` (or `pipx ensurepath`) and open a new terminal.
+
 **From source** — best if you want to read or change the code, or run the test suite:
 
 ```bash
@@ -297,6 +299,8 @@ oara pair --owner
 
 It prints a one-time code — 8 digits, shown as `1234-5678` — good for **5 minutes** and one use, then waits and tells you who used it and from which address. Type the code into **Settings** in the Beacon you want as your own, on this computer or another. That Beacon gets its own owner device token, the terminal says whether it was on this Mac or another computer (and from which address), and it warns as soon as anyone types a wrong code. Ctrl-C cancels.
 
+If a terminal says `oara: command not found`, see [`oara` is not found](#oara-is-not-found) below.
+
 Worth knowing:
 
 - The code prints **only to a terminal**. Piped, or run by the agent's own shell, it asks for no code at all — so it can't end up in a transcript or a log. Over ssh, use `ssh -t`.
@@ -306,6 +310,12 @@ Worth knowing:
 - Re-pairing the daemon's own Mac never revokes this device, and neither does another computer redeeming its own code. Each computer keeps its own owner device; you revoke one from the device list in Beacon.
 
 Full behavior, including every route and its error codes, is in the [API guide](api.md#ports--remote-access) and `docs/contracts/device-scoping.md`.
+
+### `oara` is not found
+
+- **Installed with `uv tool` or `pipx`:** the folder they install into, `~/.local/bin`, is not on your `PATH`. Run `uv tool update-shell` or `pipx ensurepath`, then open a new terminal.
+- **A server deployed with `scripts/deploy.sh`:** that deploy runs the code from a checkout and installs no package, so there is no `oara` entry point. `deploy.sh` writes a small launcher, `~/prometheus-venvs/bin/oara`, that runs the deployed venv on the deployed code with the service's settings, and follows every later deploy and rollback. That folder is one the agent's shell cannot write (the bash profile and the write floor both refuse `~/prometheus-venvs`), so a model-written command cannot replace the launcher you run. It is not added to your `PATH`: run `~/prometheus-venvs/bin/oara pair --owner`, or add the folder to `PATH` yourself. The script refuses `~/.local/bin` and `~/bin`, which the agent's shell can write, and if an older launcher is in `~/.local/bin` it says so; remove it. On a machine deployed before this, write it once: `bash ~/prometheus-deploy/scripts/install_oara_command.sh --bin-dir ~/prometheus-venvs/bin --unit prometheus.service ~/prometheus-venvs/current ~/prometheus-deploy/src`. It never replaces an `oara` it did not write, and writes no secret.
+- **The Mac app:** the app does not put an `oara` command on your `PATH`. Its own Python runs the same program: `/Applications/Prometheus.app/Contents/Resources/python/bin/python3.12 -I -B -m prometheus pair --owner`.
 
 ## Known issues
 
@@ -318,6 +328,15 @@ The daemon doesn't have to be on the same machine as Beacon. For HTTPS with a re
 Nothing but the daemon's address and the token leave your machine, and the token is stored in the OS keychain — it never reaches Beacon's renderer process again after you save it.
 
 A new install listens on **this machine only** (`web.bind: 127.0.0.1`), so for remote access you set the bind on purpose: `web.bind: 0.0.0.0` (every interface) or a tailnet address, in `prometheus.yaml`, or `oara daemon --bind …`, or `PROMETHEUS_WEB_BIND` in the environment (highest first). An install that predates that default, with no `web.bind` at all, still listens on **every interface** and keeps working. Either way it is plain HTTP with no TLS, so the bearer token is the only access control between the API and whoever can route to the machine, unless home-network mode is on: `network.home_network: true` serves the LAN over TLS on 8006 and 8011 and keeps plain HTTP on 127.0.0.1 (see [the API guide](api.md#ports--remote-access)). `oara doctor` warns while `web.bind` is unset and the daemon would listen on every interface. A headless box you set up from another machine (Beacon driving setup mode) ends up loopback-only afterwards unless you started it with `--bind`: set `web.bind` on the box to reach it again. The flag also covers setup mode, whose pairing endpoint is reachable for up to 15 minutes. The full rules are in [the API guide](api.md#listening-on-this-machine-only).
+
+**Pairing a phone over Tailscale by its full name.** A phone that has no pin yet can ask the daemon to sign the host it dialled (the v2 identity challenge, `docs/guide/api.md`). The daemon signs only for its own names: loopback, the address the phone connected to, this machine's host name and `<name>.local`. A Tailscale name such as `my-server.tail1234.ts.net` is none of those, so list it:
+
+```yaml
+web:
+  identity_hosts: ["my-server.tail1234.ts.net"]
+```
+
+Without it the phone is told `421 host_not_mine` and says so. (The one name `web.tailscale` is set up for, below, is added by the daemon itself.) List the exact name: the daemon does not accept `*.ts.net` as a whole, because every machine on every tailnet has a name under it, and it never decides by suffix on its own. Names are never looked up in DNS. A reverse proxy in front of the daemon must pass the `Host` header on, and its public name goes in the same list.
 
 ## HTTPS over Tailscale (`tailscale serve`)
 
@@ -345,7 +364,8 @@ answer the tailnet); and no loopback entry in `web.trusted_proxies` (the tailsca
 still pairs to the machine's plain-HTTP address, keep the old bind until it has re-paired to the new name.
 
 **3. Set it up.** `oara tailscale setup` prints the plan; `--apply` does it: it checks it can edit `prometheus.yaml`,
-runs `tailscale serve --bg --https=<port> http://127.0.0.1:<port>` for the REST port and the WebSocket port, and writes
+runs `tailscale serve --bg --https=<serve port> http://127.0.0.1:<daemon port>` twice, once for the REST port (Serve
+443 to the daemon's 8005) and once for the WebSocket port (Serve 8443 to the daemon's 8010), and writes
 the `web.tailscale` block. If port 443 already serves something else on this machine, it leaves that alone and says
 so: pick other ports.
 
@@ -369,7 +389,8 @@ entries, Funnel (it must be off), the bind, and a live check that the certificat
 
 **5. Pair a device to the new name.** In Beacon, pair to `https://<machine>.<tailnet>.ts.net` (with `:8443` or whatever
 REST port you chose, if not 443). A device paired this way trusts the certificate the normal way and proves it is
-talking to your Prometheus with the node-key challenge before it sends its token.
+talking to your Prometheus with the node-key challenge before it sends its token. The daemon counts that one name as
+its own for the challenge, so there is no `web.identity_hosts` entry to add; no other name under `ts.net` is accepted.
 
 **Turning it off:** `oara tailscale off --apply` removes only the Serve entries that relay exactly to this daemon's own ports
 and sets `web.tailscale.enabled: false`; restart the daemon.

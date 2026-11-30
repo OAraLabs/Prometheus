@@ -72,6 +72,50 @@ _MIME = {".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg",
          ".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
          ".webm": "audio/webm", ".flac": "audio/flac"}
 
+#: What a voice box's OpenAI-compatible endpoint is promised to decode: WAV. A real cloud server takes more,
+#: but the contract this daemon ships against (the voice plugin's compat routes) decodes 16-bit mono WAV and
+#: answers a named 415 for anything else. A voice note is rarely WAV — Telegram sends ogg/opus, Beacon m4a or
+#: webm — so the upload is converted BEFORE it goes up, the same conversion the local engines already use.
+_REMOTE_DECODABLE = {".wav"}
+
+
+async def _to_wav_for_remote(audio_path: Path) -> tuple[Path, Path | None]:
+    """*audio_path* as 16 kHz mono WAV for the remote: (path to send, tmp to clean).
+
+    A WAV goes as it is. Anything else is converted with ffmpeg when it is installed; without ffmpeg the
+    original goes up unconverted — a cloud server may still take it, and a box that cannot answers a named
+    415, which falls back to local exactly as any other refusal does. Never a silent drop: the fallback path
+    is the existing one, and the local engines convert the same way.
+    """
+    if audio_path.suffix.lower() in _REMOTE_DECODABLE:
+        return audio_path, None
+    import shutil
+
+    if shutil.which("ffmpeg") is None:
+        return audio_path, None
+    import asyncio
+    import tempfile
+
+    tmp = Path(tempfile.mktemp(suffix=".wav"))
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-i", str(audio_path), "-ar", "16000", "-ac", "1", "-y", str(tmp),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        tmp.unlink(missing_ok=True)
+        logger.warning("ffmpeg conversion of %s timed out; sending the original audio", audio_path.name)
+        return audio_path, None
+    if proc.returncode != 0:
+        logger.warning("ffmpeg could not convert %s (%s); sending the original audio",
+                       audio_path.name, stderr.decode(errors="replace")[:200])
+        tmp.unlink(missing_ok=True)
+        return audio_path, None
+    return tmp, tmp
+
 
 @dataclass(frozen=True)
 class RemoteVoice:
@@ -83,6 +127,12 @@ class RemoteVoice:
     model: str
     voice: str
     timeout_seconds: float
+    #: Set for a backend the owner saved from an app (speech/backends.py): its id, preset and wire. A log line names
+    #: the id, never the variable. Empty for prometheus.yaml's own url and for an approved piece.
+    backend_id: str = ""
+    preset: str = ""
+    #: ``openai`` (the OpenAI audio API) or ``elevenlabs``. Only ``openai`` settings ever reach this module's calls.
+    wire: str = "openai"
 
     @property
     def label(self) -> str:
@@ -99,13 +149,32 @@ class RemoteVoice:
             from prometheus.config.env_file import parse_env_file
             return parse_env_file().get(self.api_key_env, "")
         except OSError as exc:
-            logger.warning("%s: cannot read the env file for $%s (%s)",
-                           self.label, self.api_key_env, exc)
+            logger.warning("%s: cannot read the env file for %s (%s)",
+                           self.label, self.key_hint(), exc)
             return ""
 
     def headers(self) -> dict[str, str]:
         key = self.api_key()
-        return {"Authorization": f"Bearer {key}"} if key else {}
+        if not key:
+            return {}
+        return {"xi-api-key": key} if self.wire == "elevenlabs" else {"Authorization": f"Bearer {key}"}
+
+    def server_words(self, text: str, limit: int = 200) -> str:
+        """*text* (a server's error body) for a log line: the key, if the server echoed it, replaced BEFORE the cut,
+        so neither the whole key nor a cut piece of it is written."""
+        try:
+            key = self.api_key()
+        except Exception:  # noqa: BLE001 - no key to hide
+            key = ""
+        text = text[: 4 * limit + len(key) * 4] if key else text[: 4 * limit]
+        if key:
+            text = text.replace(key, "<key>")
+        return text.strip()[:limit]
+
+    def key_hint(self) -> str:
+        """Where a log line points the owner for this key: the saved backend's id, else ``$VARIABLE``."""
+        return f"the key saved for speech backend {self.backend_id}" if self.backend_id and self.backend_id not in (
+            "config", "piece") else f"${self.api_key_env}"
 
     def timeout(self, total: float | None = None) -> httpx.Timeout:
         return httpx.Timeout(total or self.timeout_seconds, connect=_CONNECT_TIMEOUT)
@@ -150,6 +219,13 @@ def remote_settings(
     if _yaml_url(kind, config):
         # Set in the file: it decides, even when it is refused (a bad api_key_env means the local engine).
         return configured_remote(kind, config)
+    # No url in prometheus.yaml: a backend the owner saved from an app (speech/backends.py), the first one that
+    # speaks the OpenAI audio API. A saved list, even one whose every entry is refused, is the owner's choice for the
+    # half: an approved piece is not quietly used instead.
+    from prometheus.speech import backends as _backends
+
+    if _backends.saved_any(config, kind):
+        return _backends.first_openai(kind, config)
     # No url in prometheus.yaml: a piece the owner approved for this use (docs/contracts/pieces.md). The yaml
     # entry, when there is one, wins (section 10). Its key, if the owner gave one, comes with it only on loopback or
     # a mesh VPN address; otherwise none is sent.
@@ -214,21 +290,28 @@ def _remote(kind: str, block: Mapping[str, Any], *, url: str, api_key_env: str) 
     )
 
 
-def _async_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout)
+def _async_client(timeout: httpx.Timeout, *, trust_env: bool = True) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env)
 
 
-def _sync_client(timeout: httpx.Timeout) -> httpx.Client:
-    return httpx.Client(timeout=timeout)
+def _sync_client(timeout: httpx.Timeout, *, trust_env: bool = True) -> httpx.Client:
+    return httpx.Client(timeout=timeout, trust_env=trust_env)
+
+
+def _saved(settings: RemoteVoice) -> bool:
+    """A backend the owner saved from an app (speech/backends.py): its key never goes through a proxy variable, the
+    system proxy or ~/.netrc, as on the speech route. prometheus.yaml's own url and a piece keep what they shipped
+    with."""
+    return settings.backend_id not in ("", "config", "piece")
 
 
 def _log_failure(settings: RemoteVoice, detail: str, status: int | None = None) -> None:
     """The one line a failed remote call leaves behind."""
     if status in (401, 403):
         logger.error(
-            "%s at %s refused the request (HTTP %s) — check $%s; falling back "
+            "%s at %s refused the request (HTTP %s) — check %s; falling back "
             "to the local engine", settings.label, settings.shown_url(), status,
-            settings.api_key_env,
+            settings.key_hint(),
         )
         return
     if status == 400:
@@ -272,7 +355,8 @@ def _came_back(settings: RemoteVoice, notices: list[str] | None) -> None:
 
 async def _post(settings: RemoteVoice, notices: list[str] | None, **kwargs: Any) -> httpx.Response | None:
     try:
-        async with _async_client(settings.timeout()) as client:
+        async with (_async_client(settings.timeout(), trust_env=False) if _saved(settings)
+                    else _async_client(settings.timeout())) as client:
             resp = await client.post(settings.url, headers=settings.headers(), **kwargs)
     except httpx.HTTPError as exc:
         _log_failure(settings, f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
@@ -282,7 +366,7 @@ async def _post(settings: RemoteVoice, notices: list[str] | None, **kwargs: Any)
         detail = f"HTTP {resp.status_code}"
         if resp.status_code == 400 and resp.text:
             # The server's reason ("unknown voice") is the useful part.
-            detail += f": {resp.text.strip()[:200]}"
+            detail += f": {settings.server_words(resp.text) if _saved(settings) else resp.text.strip()[:200]}"
         _log_failure(settings, detail, resp.status_code)
         _went_down(settings, notices, resp.status_code)
         return None
@@ -299,16 +383,21 @@ async def transcribe_remote(
     server down after it was up, or answering after it was down.
     """
     path = Path(audio_path)
+    send_path, tmp_wav = await _to_wav_for_remote(path)
     try:
-        audio = path.read_bytes()
-    except OSError as exc:
-        _log_failure(settings, f"cannot read {path.name}: {exc}")
-        return None
-    data = {"model": settings.model, "response_format": "json"}
-    if language:
-        data["language"] = language
-    files = {"file": (path.name, audio, _MIME.get(path.suffix.lower(), "application/octet-stream"))}
-    resp = await _post(settings, notices, data=data, files=files)
+        try:
+            audio = send_path.read_bytes()
+        except OSError as exc:
+            _log_failure(settings, f"cannot read {send_path.name}: {exc}")
+            return None
+        data = {"model": settings.model, "response_format": "json"}
+        if language:
+            data["language"] = language
+        files = {"file": (send_path.name, audio, _MIME.get(send_path.suffix.lower(), "application/octet-stream"))}
+        resp = await _post(settings, notices, data=data, files=files)
+    finally:
+        if tmp_wav is not None:
+            tmp_wav.unlink(missing_ok=True)
     if resp is None:
         return None
     try:
@@ -378,7 +467,8 @@ def probe(settings: RemoteVoice, timeout: float = 5.0) -> tuple[str, int | None]
     """
     health_url, models_url = probe_urls(settings)
     headers = settings.headers()
-    with _sync_client(settings.timeout(timeout)) as client:
+    with (_sync_client(settings.timeout(timeout), trust_env=False) if _saved(settings)
+          else _sync_client(settings.timeout(timeout))) as client:
         try:
             health = client.get(health_url, headers=headers)
         except httpx.HTTPError:

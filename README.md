@@ -1,3 +1,5 @@
+![The banner oara daemon prints on a terminal: the PROMETHEUS wordmark, the line “a fire you own doesn't go out”, then the port it listens on, the model it serves and where to get Beacon](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/term-startup-banner.svg)
+
 # Prometheus
 
 [![GitHub stars](https://img.shields.io/github/stars/OAraLabs/Prometheus?style=social)](https://github.com/OAraLabs/Prometheus/stargazers)
@@ -11,9 +13,9 @@ Prometheus is an AI agent that runs as a daemon on hardware you own, and keeps w
 
 > If Prometheus is useful to you, or any of this code helps your own project, a ⭐ on the repo helps other people find it.
 
-![Beacon's Mission home — the Armilla telemetry sphere beside Mission Control: agent state, scheduled jobs, local backends, and tool-call telemetry](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/panel-mission-home.png)
+![Beacon on two devices reading the same daemon: on the desktop, the Mission home, with the Armilla telemetry sphere beside Mission Control (agent state, scheduled jobs, local backends and tool-call telemetry); on an iPhone, Beacon iOS's Status screen, with the same sphere, an ONLINE chip and the daemon idle](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/readme-hero-two-device.png)
 
-*The counters in this screenshot are one rig's, not a benchmark. SENTINEL shows as active because that rig turned it on; it ships off.*
+*Beacon's Mission home on the desktop (macOS / Linux) and Beacon iOS (public beta) on its Status screen, both connected to the same daemon. The counters are one rig's, not a benchmark. SENTINEL shows as active because that rig turned it on; it ships off.*
 
 Prometheus is two pieces that pair with a 6-digit code:
 
@@ -82,7 +84,7 @@ The interesting work is original:
 - **SENTINEL** — a proactive layer that watches for idle time and acts, instead of only reacting to prompts. Nudges, dreams, synthesizes. Opt-in: it ships off.
 - **Wiki Knowledge System** — turns every conversation into a compounding knowledge base that cross-references itself over time.
 - **The coding engine's iterate-to-green policy** — "done" is a verdict, not a claim: sandboxed rounds until the acceptance command exits 0, with failure-fingerprint step-back and zero-progress aborts.
-- **The fine-tuning gym** — frozen task-sets, dual scoring (raw emission vs post-repair execution), and a refusal to declare winners it can't statistically back.
+- **The Tool-Calling Bench** — it measures and collects: frozen task-sets, dual scoring (raw emission vs post-repair execution), and a refusal to declare winners it can't statistically back.
 - **SYMBIOTE** — code assimilation *and* self-modification. Scout researches GitHub, Harvest clones and vets (license gate, AST-level security scan), Graft adapts and integrates with provenance headers and a full test run, and MorphEngine hot-swaps the result via blue-green deploy with automatic rollback, backed by a backup vault. **Experimental, off by default** — powerful and unstable; treat it as a research feature.
 
 ### The guards
@@ -171,7 +173,7 @@ Three commitments run through everything below:
 - Deferred tool loading (tri-state, default `auto`): cloud models get the full tool catalog; local models get a compact deferred catalog that hands back roughly 8K tokens of context on a 32K window
 - Cache-shaped context: the tool catalog is frozen at run start, any history rewrite is flagged, and mid-run compaction stays off on cloud providers — your prompt prefix is treated as a cache asset
 - Fallback chains that **degrade loudly**: when a provider fails terminally the turn moves to the configured fallback and says so — a `provider_degraded` frame on the wire, a line in history, and a named reason when a fallback *declines* (the context doesn't fit, the key is missing) instead of silence
-- The loop stops itself: 3 identical calls in a 10-call window that return nothing new, or 6 adjacent calls to the same read-only tool that return nothing new, halts the turn; a 500-call ceiling is the backstop (the same for local and cloud, the live value reported on `/api/status`) — so a flailing model ends the turn instead of burning the budget
+- The loop stops itself: 3 identical calls in a 10-call window that return nothing new, or 6 adjacent calls to the same read-only tool that return nothing new, halts the turn; a 500-call ceiling and a 500-model-round ceiling (`model.max_turns`) are the backstops (the same for local and cloud, the live values reported on `/api/status`) — so a flailing model ends the turn instead of burning the budget
 - Thinking blocks persist and round-trip across providers with one wire vocabulary, so a reasoning model's traces survive a restart and a client switch
 - A **backend registry** owns "which local boxes exist and what each is serving" — the model picker, the per-chat override, the fallback chain, Anatomy and `/api/status` all read it, so no two surfaces can disagree about a box. It reports; it never restarts a server (llama-server is one model per process, and swapping it is that box's business)
 
@@ -228,7 +230,7 @@ Why this only works here: a screen recording of you doing your job is among the 
 
 ### Security
 
-- 4-level trust model (BLOCKED → APPROVE → AUTO → AUTONOMOUS), origin-aware: background work (SENTINEL, cron, gym) faces stricter gates than what you ask for directly
+- 4-level trust model (BLOCKED → APPROVE → AUTO → AUTONOMOUS), origin-aware: background work (SENTINEL, cron, the Tool-Calling Bench) faces stricter gates than what you ask for directly
 - A small hardcoded floor no mode can waive — a recursive `rm` aimed at `/`, `~`, `~/.prometheus` or a workspace root is refused, and file tools can never touch `~/.ssh`, `~/.gnupg` or a `~/.config/*/…env` file — plus configurable deny lists (`security.denied_commands`, `security.denied_paths`), bash intent analysis, and a workspace boundary on `write_file` / `edit_file` — **a speed bump, not confinement**: `bash` is gated on the command string, not on the paths a command writes to, so a shell redirect goes anywhere. `denied_paths` is the hard stop, a turn-end check detects writes that landed outside the permitted area — after the fact — and for a conversation with a workspace every turn takes a file checkpoint first, so its writes can be undone over REST or from Beacon. With bubblewrap available, the **bash write floor** makes the boundary real in the kernel: the filesystem is mounted read-only except the workspace, and the gate follows the conversation's `/workspace`. [What each one actually catches](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/features.md#security--permissions)
 - Provenance and fencing: every message carries a provenance tag, and a background task's result returning to a conversation is wrapped as data — not instructions — before it reaches the model. Cron output and file contents are not fenced
 - Secret-named variables stripped: the agent's shell, and cron jobs the agent creates, drop variables whose names look like keys, tokens or secrets. The match is by name (`security/env_scrub.py`), so a secret under an ordinary name is not caught, and a cron job you write yourself keeps the daemon's environment. Key updates reject control characters, and key reads return booleans — never values
@@ -277,18 +279,18 @@ Why this only works here: a screen recording of you doing your job is among the 
 - `video_generate`: Kling 3.0 text/image-to-video (paid, dormant until keyed).
 - Details in the [providers guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/providers.md).
 
-### Fine-Tuning Flywheel (in progress)
+### Fine-Tuning Flywheel (early)
 
 - Successful tool-call traces and adapter repair-pairs are captured, stored, and mined into an exportable dataset (capture → store → miner → export); browse with `/pairs`
 - Using the big model *is* collecting the corpus: first-try cloud successes are flagged golden at write time and banked as training examples for the local model
-- A gym runs frozen task-sets against live models with deterministic **dual scoring** (raw emission vs post-repair execution) and refuses to declare winners below sample-size thresholds
-- The gym also refuses untrustable results by construction: it probes the backend before starting, rejects two-variable experiments outright, and pins task-set and manifest hashes into every run
+- The Tool-Calling Bench runs frozen task-sets against live models with deterministic **dual scoring** (raw emission vs post-repair execution) and refuses to declare winners below sample-size thresholds
+- The bench also refuses untrustable results by construction: it probes the backend before starting, rejects two-variable experiments outright, and pins task-set and manifest hashes into every run
 - Corpus harvesting is Goodhart-proofed: pairs are classified by transition type with per-type caps, after one harvest came back 97% a single pattern
-- This is the data-collection half of a LoRA loop for the local model; the training step itself is still on the roadmap
+- The training half is early. It lives in the companion Extension **[OAra Gym](https://github.com/OAraLabs/oara-gym)** (`v0.1.0`, MIT): LoRA/QLoRA SFT and DPO training, GGUF quantization, statistical gates and a two-step promote/rollback, connected out-of-process over Prometheus's Extension hooks (see [extension-hooks.md](docs/design/extension-hooks.md)), so no ML dependencies enter Prometheus core. No adapter has passed its gates and been promoted yet
 
 ### Observability
 
-**Telemetry that stays home.** Local-first people rightly refuse telemetry — because it usually means someone else's server. Prometheus inverts it: every tool call, repair, token count, and failure is recorded to SQLite on your own disk and sent nowhere — the telemetry module contains no network code at all, and the optional tracing exporter is off by default and points at localhost. It exists so *you* hold the data the big labs keep for themselves: the per-model success rates that tune the adapter, the golden traces a fine-tuning loop would learn from (capture and export exist; training is not built), and the receipts for what your model actually did. And it's neither slow nor bloated — WAL-mode appends cost sub-milliseconds next to tool calls that take seconds, and months of heavy daily use produce a database around 11 MB. Don't want it anyway? `infrastructure.telemetry_enabled: false` turns it off (from v0.9.7), and `prometheus --reset-telemetry` wipes the slate whenever you like.
+**Telemetry that stays home.** Local-first people rightly refuse telemetry — because it usually means someone else's server. Prometheus inverts it: every tool call, repair, token count, and failure is recorded to SQLite on your own disk and sent nowhere — the telemetry module contains no network code at all, and the optional tracing exporter is off by default and points at localhost. It exists so *you* hold the data the big labs keep for themselves: the per-model success rates that tune the adapter, the golden traces a fine-tuning loop learns from (captured and exported by Prometheus; training and gating, still early, run out-of-process in [OAra Gym](https://github.com/OAraLabs/oara-gym)), and the receipts for what your model actually did. And it's neither slow nor bloated — WAL-mode appends cost sub-milliseconds next to tool calls that take seconds, and months of heavy daily use produce a database around 11 MB. Don't want it anyway? `infrastructure.telemetry_enabled: false` turns it off (from v0.9.7), and `prometheus --reset-telemetry` wipes the slate whenever you like.
 
 - Tool-call telemetry (SQLite) — success rates per model per tool, surfaced in Beacon's Tool Feed and `/health` — with honest denominators: a correctly executed command whose task fails (pytest exit 1) is not counted against the model
 - Every claimed file mutation is verified against disk — created / modified / deleted / **no change** — and "CLAIMED but NO CHANGE ON DISK" goes back to the model on its next turn
@@ -629,7 +631,7 @@ prometheus/
 │   ├── kanban/          # Projects + stories store
 │   ├── sentinel/        # Observer, AutoDream, wiki lint, consolidation, digest
 │   ├── mcp/  lsp/       # MCP runtime · language-server client
-│   ├── evals/  gym/     # Local-judge evals · fine-tuning gym (dual scoring)
+│   ├── evals/  gym/     # Local-judge evals · Tool-Calling Bench (dual scoring)
 │   ├── coordinator/     # Subagent spawning, divergence detection
 │   ├── learning/        # Skill creator/refiner, curator, GEPA, pair capture,
 │   │                    #   live recorder + video ingest (Record a Skill)
@@ -642,7 +644,7 @@ prometheus/
 ├── tests/               # pytest suite (see Tests below)
 ├── docs/                # Guides, architecture, sprint reports
 │   └── guide/           # Install · features · Beacon · coding · skills · memory · providers · API
-├── gym/                 # Frozen task-sets, harvest corpus
+├── gym/                 # Tool-Calling Bench task-sets, harvest corpus
 ├── packaging/           # systemd unit
 └── PROMETHEUS.md        # Agent instructions (CLAUDE.md, AGENTS.md, GEMINI.md… also read)
 ```
