@@ -5,6 +5,7 @@ Schema mirrors OpenClaw's proven memories table structure.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -706,7 +707,7 @@ class MemoryStore:
                 sources |= set(json.loads(loser["source_event_ids"] or "[]"))
                 mentions += loser["mention_count"]
                 conf = max(conf, loser["confidence"])
-                self.delete_memory(loser["id"])
+                self.delete_memory(loser["id"], record_suppression=False)
                 removed += 1
             self.update_memory(
                 survivor["id"],
@@ -843,12 +844,94 @@ class MemoryStore:
 
         self._write(_op)
 
-    def delete_memory(self, memory_id: str) -> None:
-        """Delete a memory (its FTS entry follows via the AD trigger)."""
+    @staticmethod
+    def fact_suppression_hash(entity_name: str, fact: str) -> str:
+        """One-way SHA-256 digest of a normalized (entity_name, fact) pair.
+
+        Used to prevent cursor rewinds from resurrecting facts the owner
+        deleted in the memory editor, retracted, or archived via repair,
+        without keeping deleted fact plaintext on disk.
+        """
+        norm_entity = " ".join((entity_name or "").casefold().split())
+        norm_fact = " ".join((fact or "").casefold().split())
+        return hashlib.sha256(f"{norm_entity}\x00{norm_fact}".encode("utf-8")).hexdigest()
+
+    @property
+    def _suppression_path(self) -> Path | None:
+        if str(self._db_path) == ":memory:":
+            return None
+        return self._db_path.with_name("memory-suppressed-hashes.txt")
+
+    def _load_suppressed_hashes(self) -> set[str]:
+        cached = getattr(self, "_suppressed_hashes_cache", None)
+        path = self._suppression_path
+        if path is None:
+            return set() if cached is None else set(cached)
+        if not path.exists():
+            return set() if cached is None else set(cached)
+        try:
+            mtime = path.stat().st_mtime
+            if cached is not None and getattr(self, "_suppressed_hashes_mtime", None) == mtime:
+                return set(cached)
+            hashes = {
+                line.strip()
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            }
+            self._suppressed_hashes_cache = hashes
+            self._suppressed_hashes_mtime = mtime
+            return set(hashes)
+        except OSError:
+            return set() if cached is None else set(cached)
+
+    def record_suppressed_fact(self, entity_name: str, fact: str) -> None:
+        """Record a one-way digest so a future re-mine will not resurrect this fact."""
+        digest = self.fact_suppression_hash(entity_name, fact)
+        with self._lock:
+            existing = self._load_suppressed_hashes()
+            if digest in existing:
+                return
+            existing.add(digest)
+            self._suppressed_hashes_cache = existing
+            path = self._suppression_path
+            if path is not None:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("a", encoding="utf-8") as fh:
+                        fh.write(digest + "\n")
+                    self._suppressed_hashes_mtime = path.stat().st_mtime
+                except OSError:
+                    log.warning("Could not write fact suppression hash to %s", path, exc_info=True)
+
+    def is_fact_suppressed(self, entity_name: str, fact: str) -> bool:
+        """True if *(entity_name, fact)* was explicitly deleted/retracted/archived."""
+        digest = self.fact_suppression_hash(entity_name, fact)
+        with self._lock:
+            return digest in self._load_suppressed_hashes()
+
+    def delete_memory(self, memory_id: str, *, record_suppression: bool = True) -> None:
+        """Delete a memory (its FTS entry follows via the AD trigger).
+
+        By default records a one-way suppression hash so an extractor cursor
+        rewind will not resurrect an owner-deleted fact. Internal dedup/decay
+        callers pass ``record_suppression=False``.
+        """
+        deleted_pair: tuple[str, str] | None = None
+
         def _op(conn):
+            nonlocal deleted_pair
+            if record_suppression:
+                row = conn.execute(
+                    "SELECT entity_name, fact FROM memories WHERE id = ?",
+                    (memory_id,),
+                ).fetchone()
+                if row is not None:
+                    deleted_pair = (str(row["entity_name"] or ""), str(row["fact"] or ""))
             conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
 
         self._write(_op)
+        if deleted_pair is not None:
+            self.record_suppressed_fact(deleted_pair[0], deleted_pair[1])
 
     # ------------------------------------------------------------------
     # Retraction (an owner's explicit purge of a chat)
@@ -918,13 +1001,21 @@ class MemoryStore:
         strip_set = set(strip_message_ids)
         summary_list = list(dict.fromkeys(legacy_summary_ids))
 
+        retracted_pairs: list[tuple[str, str]] = []
+
         def _op(conn):
             counts = {"deleted": 0, "rewritten": 0, "legacy_messages": 0,
                       "legacy_summaries": 0, "cursors": 0}
             for start in range(0, len(delete_list), 500):
                 chunk = delete_list[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for row in conn.execute(
+                    f"SELECT entity_name, fact FROM memories WHERE id IN ({placeholders})",  # noqa: S608
+                    chunk,
+                ):
+                    retracted_pairs.append((str(row["entity_name"] or ""), str(row["fact"] or "")))
                 counts["deleted"] += conn.execute(
-                    f"DELETE FROM memories WHERE id IN ({','.join('?' * len(chunk))})",  # noqa: S608
+                    f"DELETE FROM memories WHERE id IN ({placeholders})",  # noqa: S608
                     chunk,
                 ).rowcount
             for memory_id in strip_list:
@@ -988,6 +1079,8 @@ class MemoryStore:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._conn.execute("VACUUM")
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for entity_name, fact_text in retracted_pairs:
+            self.record_suppressed_fact(entity_name, fact_text)
         return counts
 
     def get_memory(self, memory_id: str) -> dict | None:

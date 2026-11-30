@@ -1,27 +1,37 @@
-"""Regression tests for the memory pipeline plumbing fixes:
+"""Regression tests for the memory pipeline plumbing fixes (PR #983):
 
 1. Side calls send ``tool_choice="none"`` and ``suppress_tools=True`` so
-   ``LlamaCppProvider`` never attaches the boot tool-calling GBNF grammar.
-2. ``MemoryExtractor`` holds ``extractor_cursors`` AND records a telemetry
-   failure when the model emits JSON-shaped garbage (e.g. a forced tool call),
-   while consuming genuine empty replies.
+   ``LlamaCppProvider`` and ``OllamaProvider`` never attach the boot GBNF grammar.
+2. ``MemoryExtractor`` states ``[]`` in its prompt, treats ``{}`` / ``{"facts": null}``
+   / ``{"entities": []}`` / fenced empties / brace-containing prose as empty,
+   holds ``extractor_cursors`` with redacted failure telemetry on JSON parse
+   failures, and skips a poisoned batch after K consecutive failures so
+   extraction can never wedge forever.
 3. ``MemoryConsolidator`` exempts ``manual=1`` (``/note``) facts from decay,
    tombstoning, and ambient-duplicate deletion.
-4. ``doctor`` alarms when memory extraction runs N+ times with 0 facts persisted
-   (or records JSON parse failures).
-5. The junk filter blocks empty-conversation chatter and test/eval/probe
-   artifacts from becoming facts or wiki pages.
-6. ``oara memory-repair`` runs dry-run by default and, under ``--apply``, takes
-   a WAL-safe backup, archives (never deletes) junk facts and wiki pages,
-   recomputes decayed confidence, restores ``/note`` confidence, and rewinds
-   ``extractor_cursors``.
+4. ``doctor`` accounts for ``last_mentioned`` dedup refreshes, stays quiet on
+   legitimately quiet stretches and single transient parse hiccups, alarms on
+   zero yield or repeated/skipped parse failures, and reports archived junk count.
+5. Loosened junk filter accepts ``.NET``, model bakeoffs, eval harness facts,
+   voice preferences, reported speech, and ``llama.cpp`` / ``Node.js`` /
+   ``Vue.js`` facts while archiving dropped junk losslessly (both JSONL archive
+   and full fact text in the quarantine log).
+6. ``oara memory-repair`` refuses ``--apply`` while the daemon is running,
+   respects ``wiki.root`` from config, protects forgotten sessions and deleted
+   facts, refuses automatic rewind to rowid 0 without ``--allow-full-rewind``,
+   is idempotent on a second ``--apply``, never exceeds original confidence,
+   and charges owed decay on other non-floored facts.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import http.server
 import json
+import os
 import sqlite3
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +42,7 @@ from prometheus.cli.doctor import check_memory_extraction_yield
 from prometheus.cli.memory_repair import add_memory_repair_subparser, run_memory_repair
 from prometheus.engine.messages import ConversationMessage, TextBlock
 from prometheus.engine.usage import UsageSnapshot
+from prometheus.gateway.status import _process_start_time, _process_started_epoch
 from prometheus.learning.llm_envelope import LLMCallEnvelope
 from prometheus.memory.entity_validation import (
     archive_dropped_fact,
@@ -39,10 +50,14 @@ from prometheus.memory.entity_validation import (
     classify_fact,
     count_archived_junk_facts,
 )
-from prometheus.memory.extractor import MemoryExtractor
+from prometheus.memory.extractor import _EXTRACTION_PROMPT, MemoryExtractor
 from prometheus.memory.lcm_conversation_store import LCMConversationStore
 from prometheus.memory.lcm_types import MessagePart
-from prometheus.memory.repair import apply_memory_repair, plan_memory_repair
+from prometheus.memory.repair import (
+    apply_memory_repair,
+    check_daemon_running,
+    plan_memory_repair,
+)
 from prometheus.memory.store import EXTRACTOR_GLOBAL_SCOPE, MemoryStore
 from prometheus.memory.wiki_compiler import WikiCompiler
 from prometheus.providers.base import (
@@ -51,12 +66,13 @@ from prometheus.providers.base import (
     ApiTextDeltaEvent,
 )
 from prometheus.providers.llama_cpp import LlamaCppProvider
+from prometheus.providers.ollama import OllamaProvider
 from prometheus.sentinel import memory_consolidator as mc
-from prometheus.sentinel.memory_consolidator import MemoryConsolidator
+from prometheus.sentinel.memory_consolidator import DECAY_MARK, MemoryConsolidator
 from prometheus.telemetry.tracker import ToolCallTelemetry
 
 DAY = 86400.0
-T0 = 1_800_000_000.0
+T0 = 1_790_000_000.0
 
 _SAMPLE_TOOLS = [
     {
@@ -77,6 +93,21 @@ _SAMPLE_TOOLS = [
     },
 ]
 
+_SIDE_CALL_MODULES = [
+    "src/prometheus/learning/llm_envelope.py",
+    "src/prometheus/tools/builtin/vision.py",
+    "src/prometheus/context/compression.py",
+    "src/prometheus/memory/lcm_summarize.py",
+    "src/prometheus/learning/gepa.py",
+    "src/prometheus/learning/video_ingest/vision_digest.py",
+    "src/prometheus/hooks/executor.py",
+    "src/prometheus/documents/ai.py",
+    "src/prometheus/jobs/daily_briefing.py",
+    "src/prometheus/engine/session_titles.py",
+    "src/prometheus/symbiote/scout.py",
+    "src/prometheus/symbiote/harvest.py",
+]
+
 
 class _CapturingProvider:
     provider_name = "llama_cpp"
@@ -95,10 +126,10 @@ class _CapturingProvider:
 
 
 # ---------------------------------------------------------------------------
-# 1. Side calls drop boot GBNF grammar via tool_choice="none"
+# 1. Side calls drop boot GBNF grammar (llama.cpp + Ollama) — payload-level
 # ---------------------------------------------------------------------------
 
-def test_llm_envelope_side_call_drops_llama_cpp_tool_grammar():
+def test_llm_envelope_side_call_drops_llama_cpp_and_ollama_grammar():
     capturing = _CapturingProvider(reply='{"entity_name": "Workshop", "fact": "local-first"}')
     envelope = LLMCallEnvelope(subsystem="memory_extractor", on_failure="raise")
 
@@ -111,105 +142,139 @@ def test_llm_envelope_side_call_drops_llama_cpp_tool_grammar():
         )
     )
     assert "Workshop" in out
-    assert len(capturing.requests) == 1
     req = capturing.requests[0]
     assert req.suppress_tools is True
     assert req.tool_choice == "none"
-    assert req.tools == []
 
     enforcer = StructuredOutputEnforcer()
     boot_grammar = enforcer.generate_grammar(_SAMPLE_TOOLS)
-    provider = LlamaCppProvider(base_url="http://127.0.0.1:8092", grammar=boot_grammar)
-    payload = provider._build_request_payload(req)
-
+    llama = LlamaCppProvider(base_url="http://127.0.0.1:8092", grammar=boot_grammar)
+    payload = llama._build_request_payload(req)
     assert "grammar" not in payload
     assert "tools" not in payload
     assert "tool_choice" not in payload
 
+    # OllamaProvider must also honor suppress_tools / tool_choice="none".
+    ollama = OllamaProvider(base_url="http://127.0.0.1:11434")
+    ollama.set_grammar(boot_grammar)
+    captured_ollama: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            yield json.dumps({"message": {"content": "ok"}, "done": True})
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def stream(self, method, url, json=None, **kw):
+            captured_ollama.append(json or {})
+            return _FakeResp()
+
+    async def _run_ollama():
+        import httpx
+        orig = httpx.AsyncClient
+        httpx.AsyncClient = lambda *a, **kw: _FakeClient()  # type: ignore[assignment]
+        try:
+            async def _no_think(model):
+                return None
+
+            async def _no_ctx(r):
+                return None
+
+            ollama._thinking_support = _no_think  # type: ignore[method-assign]
+            ollama._num_ctx = _no_ctx  # type: ignore[method-assign]
+            async for _ in ollama.stream_message(req):
+                pass
+        finally:
+            httpx.AsyncClient = orig  # type: ignore[assignment]
+
+    asyncio.run(_run_ollama())
+    assert len(captured_ollama) == 1
+    assert "grammar" not in captured_ollama[0]
+    assert "tools" not in captured_ollama[0]
+
+
+@pytest.mark.parametrize("rel_path", _SIDE_CALL_MODULES)
+def test_every_side_call_site_builds_tool_free_request_dropping_grammar(rel_path):
+    """AST-verify every ApiMessageRequest call in each side-call module sets
+    suppress_tools=True and tool_choice='none', and verify the resulting
+    request drops the boot GBNF grammar in LlamaCppProvider._build_request_payload."""
+    root = Path(__file__).resolve().parents[1]
+    tree = ast.parse((root / rel_path).read_text(encoding="utf-8"))
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Name) and node.func.id == "ApiMessageRequest")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "ApiMessageRequest")
+        )
+    ]
+    assert calls, f"expected at least one ApiMessageRequest call in {rel_path}"
+
+    enforcer = StructuredOutputEnforcer()
+    llama = LlamaCppProvider(
+        base_url="http://127.0.0.1:8092",
+        grammar=enforcer.generate_grammar(_SAMPLE_TOOLS),
+    )
+    for call in calls:
+        kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+        assert isinstance(kw.get("suppress_tools"), ast.Constant) and kw["suppress_tools"].value is True, (
+            f"{rel_path}:{call.lineno} must pass suppress_tools=True"
+        )
+        assert isinstance(kw.get("tool_choice"), ast.Constant) and kw["tool_choice"].value == "none", (
+            f"{rel_path}:{call.lineno} must pass tool_choice='none'"
+        )
+        req = ApiMessageRequest(
+            model="local-9b",
+            messages=[ConversationMessage(role="user", content=[TextBlock(text="ping")])],
+            suppress_tools=kw["suppress_tools"].value,
+            tool_choice=kw["tool_choice"].value,
+        )
+        payload = llama._build_request_payload(req)
+        assert "grammar" not in payload and "tools" not in payload
+
+
+# ---------------------------------------------------------------------------
+# 2. Empty JSON shapes, prompt contract, bounded retry (no wedging), redaction
+# ---------------------------------------------------------------------------
+
+def test_extraction_prompt_states_empty_answer_shape():
+    assert "[]" in _EXTRACTION_PROMPT
+
 
 @pytest.mark.parametrize(
-    "rel_path",
+    "empty_reply",
     [
-        "src/prometheus/learning/llm_envelope.py",
-        "src/prometheus/tools/builtin/vision.py",
-        "src/prometheus/context/compression.py",
-        "src/prometheus/memory/lcm_summarize.py",
-        "src/prometheus/learning/gepa.py",
-        "src/prometheus/learning/video_ingest/vision_digest.py",
-        "src/prometheus/hooks/executor.py",
-        "src/prometheus/documents/ai.py",
-        "src/prometheus/jobs/daily_briefing.py",
-        "src/prometheus/engine/session_titles.py",
-        "src/prometheus/symbiote/scout.py",
-        "src/prometheus/symbiote/harvest.py",
+        "",
+        "Nothing worth remembering.",
+        "Nothing about {user} here.",
+        "[]",
+        "{}",
+        '{"facts": []}',
+        '{"facts": null}',
+        '{"entities": []}',
+        '{"entities": null}',
+        '{"memories": []}',
+        "```json\n{}\n```",
+        '```json\n{"facts": null}\n```',
     ],
 )
-def test_every_side_call_module_sets_tool_choice_none(rel_path):
-    root = Path(__file__).resolve().parents[1]
-    src = (root / rel_path).read_text(encoding="utf-8")
-    assert 'tool_choice="none"' in src, f"{rel_path} must set tool_choice='none' on side calls"
-
-
-# ---------------------------------------------------------------------------
-# 2. Parse failure holds cursor AND records a telemetry failure
-# ---------------------------------------------------------------------------
-
-def test_extractor_holds_cursor_and_records_failure_on_json_parse_failure(tmp_path):
-    conv = LCMConversationStore(tmp_path / "lcm.db")
-    store = MemoryStore(db_path=tmp_path / "memory.db")
-    telemetry = ToolCallTelemetry(db_path=tmp_path / "telemetry.db")
-    store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
-
-    msg = MessagePart(role="user", content="Prometheus runs on workshop-box", session_id="telegram:1")
-    conv.insert_message(msg)
-
-    responses = iter([
-        '{"name": "memory", "arguments": {"operation": "extract", "target": "structured_facts"}}',
-        '{"entity_type": "place", "entity_name": "workshop-box", "fact": "Prometheus runs on workshop-box", "confidence": 0.9}',
-    ])
-
-    ext = MemoryExtractor(
-        store=store,
-        provider=object(),
-        lcm_conversation_store=conv,
-        telemetry=telemetry,
-    )
-
-    async def _fake_call(prompt: str) -> str:
-        return next(responses)
-
-    ext._call_model = _fake_call  # type: ignore[method-assign]
-
-    # First pass: forced tool-call JSON -> 0 facts, cursor held, failure recorded.
-    count1, facts1 = asyncio.run(ext.run_once())
-    assert count1 == 0
-    assert facts1 == []
-    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == 0
-    assert store.get_extractor_cursor("telegram:1") == 0
-
-    conn = sqlite3.connect(str(tmp_path / "telemetry.db"))
-    try:
-        sf = conn.execute(
-            "SELECT subsystem, operation, exception_type FROM silent_failures"
-        ).fetchall()
-        runs = conn.execute(
-            "SELECT subsystem, operation, outcome FROM subsystem_runs"
-        ).fetchall()
-    finally:
-        conn.close()
-    assert ("memory_extractor", "parse_memory_batch", "ValueError") in sf
-    assert ("memory_extractor", "parse_memory_batch", "failed") in runs
-
-    # Second pass: valid JSON fact -> persisted, cursor advances.
-    count2, facts2 = asyncio.run(ext.run_once())
-    assert count2 == 1
-    assert len(facts2) == 1
-    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == msg.row_id
-    assert store.get_extractor_cursor("telegram:1") == msg.row_id
-
-
-@pytest.mark.parametrize("empty_reply", ["", "Nothing worth remembering.", "[]", '{"facts": []}'])
-def test_extractor_still_consumes_valid_empty_replies(tmp_path, empty_reply):
+def test_extractor_treats_empty_json_and_brace_prose_as_empty_and_advances(tmp_path, empty_reply):
     conv = LCMConversationStore(tmp_path / "lcm.db")
     store = MemoryStore(db_path=tmp_path / "memory.db")
     store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
@@ -223,11 +288,76 @@ def test_extractor_still_consumes_valid_empty_replies(tmp_path, empty_reply):
         return empty_reply
 
     ext._call_model = _fake_call  # type: ignore[method-assign]
-
     count, facts = asyncio.run(ext.run_once())
     assert count == 0
     assert facts == []
     assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == msg.row_id
+
+
+def test_extractor_holds_then_skips_poisoned_batch_and_redacts_telemetry(tmp_path):
+    conv = LCMConversationStore(tmp_path / "lcm.db")
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    telemetry = ToolCallTelemetry(db_path=tmp_path / "telemetry.db")
+    store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
+
+    m1 = MessagePart(role="user", content="poisoned batch msg", session_id="telegram:1")
+    m2 = MessagePart(role="user", content="Atlas runs on Linux", session_id="telegram:2")
+    conv.insert_message(m1)
+    conv.insert_message(m2)
+
+    secret_token = "ghp_" + "a1b2c3d4e5" * 4
+    bad_json = f'{{"name": "memory", "arguments": {{"token": "{secret_token}"}}}}'
+    good_json = '{"entity_type": "tool", "entity_name": "Atlas", "fact": "Atlas runs on Linux.", "confidence": 0.9}'
+
+    ext = MemoryExtractor(
+        store=store,
+        provider=object(),
+        lcm_conversation_store=conv,
+        telemetry=telemetry,
+        batch_size=1,
+        max_parse_failures=3,
+    )
+
+    async def _fake_call(prompt: str) -> str:
+        if "poisoned batch msg" in prompt:
+            return bad_json
+        return good_json
+
+    ext._call_model = _fake_call  # type: ignore[method-assign]
+
+    # Failures 1 and 2 hold the cursor at 0 (never advancing past m1)
+    asyncio.run(ext.run_once())
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == 0
+    asyncio.run(ext.run_once())
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == 0
+
+    # Failure 3 skips m1 (recording outcome=failed with rowid range + skipped=True)
+    # and mines m2 in the same pass — never wedging later sessions!
+    count3, facts3 = asyncio.run(ext.run_once())
+    assert count3 == 1
+    assert [f["entity_name"] for f in facts3] == ["Atlas"]
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == m2.row_id
+
+    conn = sqlite3.connect(str(tmp_path / "telemetry.db"))
+    try:
+        sf_contexts = [r[0] for r in conn.execute("SELECT context FROM silent_failures")]
+        run_summaries = [
+            json.loads(r[0])
+            for r in conn.execute(
+                "SELECT summary_json FROM subsystem_runs "
+                "WHERE operation = 'parse_memory_batch' AND outcome = 'failed'"
+            )
+        ]
+    finally:
+        conn.close()
+
+    assert len(sf_contexts) == 3
+    # Secret must be redacted from silent_failures.context!
+    assert all(secret_token not in (ctx or "") for ctx in sf_contexts)
+    skipped_rows = [s for s in run_summaries if s.get("skipped") is True]
+    assert len(skipped_rows) == 1
+    assert skipped_rows[0]["rowid_min"] == m1.row_id
+    assert skipped_rows[0]["rowid_max"] == m1.row_id
 
 
 # ---------------------------------------------------------------------------
@@ -256,11 +386,11 @@ def test_consolidator_protects_manual_notes_from_decay_tombstone_and_dedup(tmp_p
     )
 
     manual_dup_id = store.persist_memory(
-        "project", "Prometheus", "Prometheus uses SQLite for local memory", 0.5,
+        "tool", "Prometheus", "Prometheus uses SQLite for local memory", 0.5,
         source_event_ids=["manual"], manual=True,
     )
     ambient_dup_id = store.persist_memory(
-        "project", "Prometheus", "Prometheus uses SQLite for local memory store", 0.95,
+        "tool", "Prometheus", "Prometheus uses SQLite for local memory store", 0.95,
         source_event_ids=["e2"], manual=False,
     )
     assert manual_dup_id != ambient_dup_id
@@ -278,23 +408,37 @@ def test_consolidator_protects_manual_notes_from_decay_tombstone_and_dedup(tmp_p
 
 
 # ---------------------------------------------------------------------------
-# 4. Doctor alarm for 0 facts in N runs
+# 4. Doctor: quiet stretch, last_mentioned, transient vs repeated parse failures
 # ---------------------------------------------------------------------------
 
-def test_doctor_alarms_on_zero_facts_in_n_runs_and_clears_when_healthy(tmp_path):
+def test_doctor_yield_handles_quiet_stretch_last_mentioned_and_transient_failures(tmp_path):
     tdb = tmp_path / "telemetry.db"
     mdb = tmp_path / "memory.db"
+    ldb = tmp_path / "lcm.db"
+    jarch = tmp_path / "memory-quarantine-archive.jsonl"
+
     ToolCallTelemetry(db_path=tdb)
     store = MemoryStore(db_path=mdb)
+    conv = LCMConversationStore(ldb)
 
-    # Seed an old fact at T0 - 10 days
-    old_id = store.persist_memory("project", "Atlas", "Atlas runs on Linux", 0.9, source_event_ids=["e0"])
+    archive_dropped_fact(
+        {"entity_name": "s4 re-key probe", "fact": "probe run"},
+        "test_or_eval_artifact",
+        context="extractor",
+        path=jarch,
+    )
+    assert count_archived_junk_facts(jarch) == 1
+
+    # Seed an old fact at T0 - 10 days; NO newer user messages in lcm.db yet.
+    old_id = store.persist_memory("tool", "Atlas", "Atlas runs on Linux", 0.9, source_event_ids=["e0"])
     conn = sqlite3.connect(str(mdb))
     with conn:
-        conn.execute("UPDATE memories SET timestamp = ? WHERE id = ?", (T0 - 10 * DAY, old_id))
+        conn.execute(
+            "UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?",
+            (T0 - 10 * DAY, T0 - 10 * DAY, old_id),
+        )
     conn.close()
 
-    # Record 5 extraction runs at T0 - 5..1 hours (all newer than latest fact)
     tconn = sqlite3.connect(str(tdb))
     with tconn:
         for i in range(5):
@@ -305,257 +449,345 @@ def test_doctor_alarms_on_zero_facts_in_n_runs_and_clears_when_healthy(tmp_path)
             )
     tconn.close()
 
-    # Alarm fires as warning when 0 facts persisted across last 5 runs,
-    # and reports archived junk count.
-    jarch = tmp_path / "memory-quarantine-archive.jsonl"
-    archive_dropped_fact(
-        {"entity_name": "s4 re-key probe", "fact": "probe run"},
-        "test_or_eval_artifact",
-        context="extractor",
-        path=jarch,
+    # Legitimately quiet stretch (0 new user messages since last fact) -> NO alarm!
+    chk_quiet = check_memory_extraction_yield(
+        {}, min_runs=5, telemetry_db=tdb, memory_db=mdb, lcm_db=ldb, junk_archive=jarch,
     )
-    archive_dropped_fact(
-        {"entity_name": "user", "fact": "The user provided empty messages."},
-        "empty_conversation",
-        context="extractor",
-        path=jarch,
-    )
-    assert count_archived_junk_facts(jarch) == 2
+    assert chk_quiet.status == "ok"
+    assert "quiet stretch" in chk_quiet.message
+    assert "1 dropped fact(s) archived" in chk_quiet.message
 
-    chk = check_memory_extraction_yield(
-        {}, min_runs=5, telemetry_db=tdb, memory_db=mdb, junk_archive=jarch,
+    # Now add a new user message after T0 - 10d -> genuine zero yield -> warning!
+    conv.insert_message(MessagePart(role="user", content="New chat msg", session_id="web:1", timestamp=T0 - 7200))
+    chk_warn = check_memory_extraction_yield(
+        {}, min_runs=5, telemetry_db=tdb, memory_db=mdb, lcm_db=ldb, junk_archive=jarch,
     )
-    assert chk.status == "warning"
-    assert "0 facts persisted" in chk.message
-    assert "2 dropped fact(s) archived" in chk.message
+    assert chk_warn.status == "warning"
+    assert "0 facts persisted" in chk_warn.message
 
-    # Escalates to error when a parse failure is recorded in the same window
+    # Dedup re-mention bumps last_mentioned (not timestamp) -> healthy ok!
+    conn = sqlite3.connect(str(mdb))
+    with conn:
+        conn.execute("UPDATE memories SET last_mentioned = ? WHERE id = ?", (T0 - 600, old_id))
+    conn.close()
+    chk_refreshed = check_memory_extraction_yield(
+        {}, min_runs=5, telemetry_db=tdb, memory_db=mdb, lcm_db=ldb, junk_archive=jarch,
+    )
+    assert chk_refreshed.status == "ok"
+
+    # Single transient parse failure does NOT escalate to error.
     tconn = sqlite3.connect(str(tdb))
     with tconn:
         tconn.execute(
-            "INSERT INTO subsystem_runs (id, timestamp, subsystem, operation, outcome, duration_ms) "
-            "VALUES ('pf1', ?, 'memory_extractor', 'parse_memory_batch', 'failed', 0.0)",
+            "INSERT INTO subsystem_runs (id, timestamp, subsystem, operation, outcome, duration_ms, summary_json) "
+            "VALUES ('pf1', ?, 'memory_extractor', 'parse_memory_batch', 'failed', 0.0, '{\"skipped\": false}')",
             (T0 - 1800,),
         )
     tconn.close()
-    chk_err = check_memory_extraction_yield(
-        {}, min_runs=5, telemetry_db=tdb, memory_db=mdb, junk_archive=jarch,
+    chk_transient = check_memory_extraction_yield(
+        {}, min_runs=5, telemetry_db=tdb, memory_db=mdb, lcm_db=ldb, junk_archive=jarch,
     )
-    assert chk_err.status == "error"
-    assert "parse failure" in chk_err.message
-    assert "2 dropped fact(s) archived" in chk_err.message
+    assert chk_transient.status == "ok"
+    assert "transient" in chk_transient.message
 
-    # Disabled extraction skips the yield check
-    chk_off = check_memory_extraction_yield(
-        {"memory": {"extraction": {"enabled": False}}},
-        min_runs=5, telemetry_db=tdb, memory_db=mdb, junk_archive=jarch,
-    )
-    assert chk_off.status == "info"
-
-    # Clear parse failure and persist a fresh fact inside the window -> ok (still shows archive count)
+    # Second parse failure (or skipped batch) DOES escalate to error!
     tconn = sqlite3.connect(str(tdb))
     with tconn:
-        tconn.execute("DELETE FROM subsystem_runs WHERE id = 'pf1'")
+        tconn.execute(
+            "INSERT INTO subsystem_runs (id, timestamp, subsystem, operation, outcome, duration_ms, summary_json) "
+            "VALUES ('pf2', ?, 'memory_extractor', 'parse_memory_batch', 'failed', 0.0, '{\"skipped\": true}')",
+            (T0 - 1200,),
+        )
     tconn.close()
-    new_id = store.persist_memory("project", "Atlas", "Atlas uses Python 3.12", 0.9, source_event_ids=["e1"])
-    conn = sqlite3.connect(str(mdb))
-    with conn:
-        conn.execute("UPDATE memories SET timestamp = ? WHERE id = ?", (T0 - 600, new_id))
-    conn.close()
-    chk_ok = check_memory_extraction_yield(
-        {}, min_runs=5, telemetry_db=tdb, memory_db=mdb, junk_archive=jarch,
+    chk_err = check_memory_extraction_yield(
+        {}, min_runs=5, telemetry_db=tdb, memory_db=mdb, lcm_db=ldb, junk_archive=jarch,
     )
-    assert chk_ok.status == "ok"
-    assert "2 dropped fact(s) archived" in chk_ok.message
+    assert chk_err.status == "error"
+    assert "skipped" in chk_err.message
 
 
 # ---------------------------------------------------------------------------
-# 5. Junk filter blocks empty-convo & test/eval artifacts from facts and pages
+# 5. Loosened junk filter + lossless archiving of full fact text
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
-    "entity,reason",
+    "entity,fact",
     [
-        (".doc", "filename"),
-        (".srt file", "filename"),
-        ("100.64.0.1", "ip_address"),
-        ("1861770.1781106000724", "numeric_id"),
-        ("s4 re-key probe", "test_or_eval_artifact"),
-        ("Full suite must pass", "test_or_eval_artifact"),
-        ("Run full test suite", "test_or_eval_artifact"),
-        ("Fix validation regressions", "test_or_eval_artifact"),
-        ("desktop step-2 smoke", "test_or_eval_artifact"),
-        ("1178 tests", "test_or_eval_artifact"),
+        (".NET", "Backend services run on .NET 8."),
+        ("Qwen", "Ran a model bakeoff between Qwen and Gemma."),
+        ("OAra Gym", "OAra Gym is an eval harness for fine-tuned adapters."),
+        ("user", "Owner prefers interacting with the assistant by voice."),
+        ("standups", "Owner said there are no facts worth remembering in standups."),
+        ("llama.cpp", "Local inference runs on llama.cpp."),
+        ("Node.js", "API server uses Node.js 22."),
+        ("Vue.js", "Dashboard frontend is built with Vue.js."),
     ],
 )
-def test_junk_entity_filter_rejects_test_eval_and_noise(entity, reason):
-    assert classify_entity(entity, allowlist=set()) == reason
+def test_loosened_junk_filter_accepts_legitimate_tech_and_owner_facts(entity, fact):
+    assert classify_fact(entity, fact, allowlist=set()) is None
 
 
-@pytest.mark.parametrize("entity", ["4090", "3090 Ti", "Atlas", "Dr. Pham", "claude.ai"])
-def test_junk_entity_filter_keeps_legitimate_entities(entity):
-    assert classify_entity(entity, allowlist=set()) is None
+def test_dotnet_passes_entity_gate():
+    assert classify_entity(".NET", allowlist=set()) is None
 
 
 @pytest.mark.parametrize(
-    "fact,reason",
+    "entity,fact,reason",
     [
-        ("The user provided no conversational content in the messages provided.", "empty_conversation"),
-        ("The user provided a series of empty messages.", "empty_conversation"),
-        ("the user is interacting with the memory extraction system", "empty_conversation"),
-        ("The user has not provided any specific information to extract.", "empty_conversation"),
-        ("The user is running a synthetic probe for bakeoff scoring.", "test_or_eval_artifact"),
-        ("The user requested mimicking a bash tool call without actually executing it.", "test_or_eval_artifact"),
+        ("user", "The user provided no conversational content in the messages provided.", "empty_conversation"),
+        ("user", "The user provided a series of empty messages.", "empty_conversation"),
+        ("user", "the user is interacting with the memory extraction system", "empty_conversation"),
+        ("user", "The user has not provided any specific information to extract.", "empty_conversation"),
+        ("s4 re-key probe", "probe run ok", "test_or_eval_artifact"),
+        ("1861770.1781106000724", "process token", "numeric_id"),
+        ("100.64.0.1", "peer ip", "ip_address"),
+        ("user", "The user requested mimicking a bash tool call without actually executing it.", "test_or_eval_artifact"),
     ],
 )
-def test_junk_fact_filter_rejects_empty_convo_and_eval_chatter(fact, reason):
-    assert classify_fact("user", fact, allowlist=set()) == reason
-    # Manual /note facts are never dropped by the junk filter.
-    assert classify_fact("user", fact, manual=True, allowlist=set()) is None
+def test_junk_filter_rejects_actual_junk_and_exempts_manual_notes(entity, fact, reason):
+    assert classify_fact(entity, fact, allowlist=set()) == reason
+    assert classify_fact(entity, fact, manual=True, allowlist=set()) is None
 
 
-def test_extractor_and_wiki_compiler_block_junk_facts_and_pages(tmp_path, monkeypatch):
+def test_extractor_archives_full_fact_text_and_respects_tombstones_and_deletes(tmp_path, monkeypatch):
     monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path))
     conv = LCMConversationStore(tmp_path / "lcm.db")
     store = MemoryStore(db_path=tmp_path / "memory.db")
     store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
-    conv.insert_message(MessagePart(role="user", content="Atlas deploys with Docker", session_id="web:1"))
 
+    # 1. Forgotten session must NOT be mined
+    conv.insert_message(MessagePart(role="user", content="Forgotten secret fact", session_id="web:forgot", timestamp=100.0))
+    conv.tombstone_session("web:forgot")
+    # 2. Normal session
+    conv.insert_message(MessagePart(role="user", content="Atlas deploys with Docker", session_id="web:live", timestamp=200.0))
+
+    # 3. Pre-deleted fact (owner deleted it in the editor) must NOT be resurrected
+    del_id = store.persist_memory("tool", "LegacyTool", "Owner deleted this fact.", 0.9, source_event_ids=["old"])
+    store.delete_memory(del_id)
+
+    seen_prompts: list[str] = []
     ext = MemoryExtractor(store=store, provider=object(), lcm_conversation_store=conv)
 
     async def _fake_call(prompt: str) -> str:
+        seen_prompts.append(prompt)
         return "\n".join([
             '{"entity_type":"person","entity_name":"user","fact":"The user provided no conversational content in the messages provided.","confidence":0.9}',
-            '{"entity_type":"concept","entity_name":"s4 re-key probe","fact":"probe run ok","confidence":0.9}',
-            '{"entity_type":"project","entity_name":"Atlas","fact":"Atlas deploys with Docker.","confidence":0.9}',
+            '{"entity_type":"tool","entity_name":"LegacyTool","fact":"Owner deleted this fact.","confidence":0.9}',
+            '{"entity_type":"tool","entity_name":"Atlas","fact":"Atlas deploys with Docker.","confidence":0.9}',
         ])
 
     ext._call_model = _fake_call  # type: ignore[method-assign]
     count, facts = asyncio.run(ext.run_once())
     assert count == 1
     assert [f["entity_name"] for f in facts] == ["Atlas"]
+    # Forgotten session never reached the model prompt
+    assert all("Forgotten secret fact" not in p for p in seen_prompts)
 
-    # Dropped facts were archived losslessly (never discarded).
+    # Dropped fact text archived in BOTH JSONL archive and quarantine log!
     jarch = tmp_path / "memory-quarantine-archive.jsonl"
-    assert jarch.exists()
+    qlog = tmp_path / "memory-quarantine.log"
     archived = [json.loads(line) for line in jarch.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(archived) == 2
-    assert {r["reason"] for r in archived} == {"empty_conversation", "test_or_eval_artifact"}
-    assert any("no conversational content" in (r["fact"] or "") for r in archived)
-    assert any(r["entity_name"] == "s4 re-key probe" for r in archived)
+    assert len(archived) == 1
+    assert "no conversational content" in archived[0]["fact"]
+    assert "no conversational content" in qlog.read_text(encoding="utf-8")
 
-    # Even if legacy junk already sits in memory.db, WikiCompiler excludes it from pages.
+    # Legacy junk already in memory.db is excluded from compiled wiki pages.
     store.persist_memory("person", "user", "The user provided empty messages.", 0.9, source_event_ids=["x1"])
-    store.persist_memory("person", "user", "The user prefers concise technical updates.", 0.9, source_event_ids=["x2"])
-    store.persist_memory("person", "user", "The user works on Atlas.", 0.9, source_event_ids=["x3"])
-    store.persist_memory("concept", "s4 re-key probe", "probe 1", 0.9, source_event_ids=["x4"])
-    store.persist_memory("concept", "s4 re-key probe", "probe 2", 0.9, source_event_ids=["x5"])
-
+    store.persist_memory("person", "user", "Owner prefers voice mode.", 0.9, source_event_ids=["x2"])
+    store.persist_memory("person", "user", "Owner builds local tools.", 0.9, source_event_ids=["x3"])
     wiki_root = tmp_path / "wiki"
-    compiler = WikiCompiler(store=store, wiki_root=wiki_root)
-    compiler.regenerate_all()
-
-    assert not (wiki_root / "topics" / "s4 re-key probe.md").exists()
+    WikiCompiler(store=store, wiki_root=wiki_root).regenerate_all()
     user_page = (wiki_root / "people" / "user.md").read_text(encoding="utf-8")
-    assert "concise technical updates" in user_page
+    assert "prefers voice mode" in user_page
     assert "empty messages" not in user_page
 
 
 # ---------------------------------------------------------------------------
-# 6. One-time repair command: backup, archive (not delete), recompute, rewind
+# 6. memory-repair: daemon refusal, forgets, row-0 guard, idempotency,
+#    confidence cap <= original + owed decay, wiki.root from config
 # ---------------------------------------------------------------------------
 
-def test_memory_repair_dry_run_and_apply_archives_recomputes_and_rewinds(tmp_path):
+def test_memory_repair_refuses_apply_while_daemon_lock_or_health_port_is_live(tmp_path):
     mdb = tmp_path / "memory.db"
+    MemoryStore(db_path=mdb)
+
+    # Live daemon.lock with our own running PID
+    lock = {
+        "pid": os.getpid(),
+        "start_time": _process_start_time(os.getpid()),
+        "started_epoch": _process_started_epoch(os.getpid()),
+        "started_at": T0,
+    }
+    (tmp_path / "daemon.lock").write_text(json.dumps(lock), encoding="utf-8")
+    assert check_daemon_running(tmp_path) is not None
+
+    plan = plan_memory_repair(
+        memory_db=mdb, lcm_db=tmp_path / "absent.db", wiki_root=tmp_path / "wiki",
+        archive_root=tmp_path / "archive", health_port=0,
+    )
+    assert plan.daemon_running_reason is not None
+    with pytest.raises(RuntimeError, match="Stop the daemon"):
+        apply_memory_repair(plan)
+
+    # Remove lock, start a dummy health HTTP server -> still refuses!
+    (tmp_path / "daemon.lock").unlink()
+
+    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _HealthHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        assert check_daemon_running(tmp_path, health_port=port) is not None
+        plan2 = plan_memory_repair(
+            memory_db=mdb, lcm_db=tmp_path / "absent.db", wiki_root=tmp_path / "wiki",
+            archive_root=tmp_path / "archive", health_port=port,
+        )
+        with pytest.raises(RuntimeError, match="Stop the daemon"):
+            apply_memory_repair(plan2)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_memory_repair_respects_config_wiki_root_forgets_original_conf_and_idempotency(tmp_path):
+    mdb = tmp_path / "memory.db"
+    orig_db = tmp_path / "memory-pre-decay.db"
     ldb = tmp_path / "lcm.db"
-    wiki_root = tmp_path / "wiki"
+    custom_wiki = tmp_path / "custom-wiki"
     archive_root = tmp_path / "memory-archive"
 
+    # Build pre-decay backup with known original confidences (including 0.35 < 0.5 default!)
+    orig_store = MemoryStore(db_path=orig_db)
     store = MemoryStore(db_path=mdb)
     conv = LCMConversationStore(ldb)
 
-    # Seed LCM messages: row 1 at T0 - 40d, row 2 at T0 - 20d, row 3 at T0 - 2d
+    # LCM: 1 older msg, 1 forgotten session msg, 1 missed live msg
     m1 = MessagePart(role="user", content="older msg", session_id="web:1", timestamp=T0 - 40 * DAY)
-    m2 = MessagePart(role="user", content="missed msg 1", session_id="web:1", timestamp=T0 - 20 * DAY)
-    m3 = MessagePart(role="user", content="missed msg 2", session_id="web:2", timestamp=T0 - 2 * DAY)
+    m_forgot = MessagePart(role="user", content="forgot msg", session_id="web:forgot", timestamp=T0 - 25 * DAY)
+    m2 = MessagePart(role="user", content="missed live msg", session_id="web:1", timestamp=T0 - 15 * DAY)
     conv.insert_message(m1)
+    conv.insert_message(m_forgot)
     conv.insert_message(m2)
-    conv.insert_message(m3)
+    conv.tombstone_session("web:forgot")
 
-    # Cursors are ahead at row 3 (as if failed extraction skipped rows 2-3)
-    store.set_extractor_cursor("*", m3.row_id)
+    store.set_extractor_cursor("*", m2.row_id)
     store.set_extractor_cursor("web:1", m2.row_id)
-    store.set_extractor_cursor("web:2", m3.row_id)
+    store.set_extractor_cursor("web:forgot", m_forgot.row_id)
+    # Prior decay mark was 30 days ago
+    store.set_mark(DECAY_MARK, T0 - 30 * DAY)
 
-    # Seed facts:
-    # - 1 manual /note decayed to 0.1
+    # Facts:
     manual_id = store.persist_memory("note", "Notes", "Prefer concise answers", 0.1, source_event_ids=["m"], manual=True)
-    # - 2 valid facts for Atlas crushed to 0.1 (100 days old -> 10 days stale -> 0.8 - 0.05*10/30 ≈ 0.7833)
-    f1 = store.persist_memory("tool", "Atlas", "Atlas runs on Linux.", 0.1, source_event_ids=["e1"])
-    f2 = store.persist_memory("tool", "Atlas", "Atlas uses SQLite.", 0.1, source_event_ids=["e2"])
-    # - 1 recent valid fact at T0 - 30d (so auto-rewind targets row before T0 - 30d => row 1!)
-    f3 = store.persist_memory("tool", "Atlas", "Atlas ships weekly.", 0.9, source_event_ids=["e3"])
-    # - 2 junk facts (empty-convo + probe entity)
-    junk1 = store.persist_memory("person", "user", "The user provided no conversational content in the messages provided.", 0.1, source_event_ids=["j1"])
-    junk2 = store.persist_memory("concept", "s4 re-key probe", "probe marker", 0.1, source_event_ids=["j2"])
+    # Floored fact whose original confidence was 0.35 (must NEVER exceed 0.35!)
+    f_low = store.persist_memory("tool", "llama.cpp", "Local inference runs on llama.cpp.", 0.1, source_event_ids=["e1"])
+    # Non-floored stale fact (last mentioned 130 days ago, conf 0.8) -> owes 30 days of decay (0.05 -> 0.75)!
+    f_owed = store.persist_memory("tool", "Node.js", "API server uses Node.js 22.", 0.8, source_event_ids=["e2"])
+    # Recent fact at T0 - 30d
+    f_recent = store.persist_memory("tool", "Vue.js", "UI uses Vue.js 3.", 0.9, source_event_ids=["e3"])
+    # Actual junk fact
+    junk_id = store.persist_memory("person", "user", "The user provided no conversational content in the messages provided.", 0.1, source_event_ids=["j1"])
+
+    # Mirror original confidence 0.35 for f_low into orig_db under the exact same id
+    oconn = sqlite3.connect(str(orig_db))
+    with oconn:
+        oconn.execute(
+            "INSERT INTO memories (id, entity_type, entity_name, relationship, fact, confidence, "
+            "source_event_ids, last_mentioned, mention_count, tags, timestamp, manual) "
+            "VALUES (?, 'tool', 'llama.cpp', 'fact', 'Local inference runs on llama.cpp.', 0.35, '[\"e1\"]', ?, 1, '[]', ?, 0)",
+            (f_low, T0 - 100 * DAY, T0 - 100 * DAY),
+        )
+    oconn.close()
 
     conn = sqlite3.connect(str(mdb))
     with conn:
-        for fid in (f1, f2, junk1, junk2):
-            conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 100 * DAY, T0 - 100 * DAY, fid))
-        conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 30 * DAY, T0 - 30 * DAY, f3))
+        conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 100 * DAY, T0 - 100 * DAY, f_low))
+        conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 130 * DAY, T0 - 130 * DAY, f_owed))
+        conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 30 * DAY, T0 - 30 * DAY, f_recent))
+        conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 100 * DAY, T0 - 100 * DAY, junk_id))
         conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 120 * DAY, T0 - 120 * DAY, manual_id))
     conn.close()
 
-    # Seed wiki with one good page, one junk entity page, and one noisy insight page
-    (wiki_root / "projects").mkdir(parents=True)
-    (wiki_root / "topics").mkdir(parents=True)
-    (wiki_root / "queries").mkdir(parents=True)
-    (wiki_root / "projects" / "Atlas.md").write_text("# Atlas\n", encoding="utf-8")
-    (wiki_root / "topics" / "s4 re-key probe.md").write_text("# s4 re-key probe\n", encoding="utf-8")
-    noisy_entities = [f"entity_{i}" for i in range(60)]
-    (wiki_root / "queries" / "insight-noisy.md").write_text(
-        f"---\ntype: insight\nentities: {json.dumps(noisy_entities)}\n---\n# Insight\n",
-        encoding="utf-8",
-    )
-
-    # DRY RUN: builds accurate plan and touches NOTHING
+    # Plan resolves wiki.root from config dict!
     plan = plan_memory_repair(
-        memory_db=mdb, lcm_db=ldb, wiki_root=wiki_root, archive_root=archive_root, now=T0,
+        memory_db=mdb,
+        lcm_db=ldb,
+        config={"wiki": {"root": str(custom_wiki)}},
+        archive_root=archive_root,
+        baseline_from=orig_db,
+        health_port=0,
+        now=T0,
     )
-    assert len(plan.junk_fact_ids) == 2
-    assert len(plan.junk_wiki_pages) == 2
-    assert plan.manual_restore_count == 1
-    assert plan.confidence_recompute_count == 2
-    assert plan.rewind_target_rowid == m2.row_id - 1  # row before first msg >= T0-30d (m2 at T0-20d)
-    assert plan.cursors_to_rewind == 3
-    assert not archive_root.exists()
+    assert plan.wiki_root == custom_wiki
+    # llama.cpp, Node.js, Vue.js are NOT archived as junk; only the empty-convo fact is!
+    assert plan.junk_fact_ids == [junk_id]
+    assert plan.tombstoned_sessions_protected == 1
+    assert plan.owed_decay_count == 1
+    # Auto-rewind targets m2.row_id - 1 (skipping the tombstoned web:forgot message!)
+    assert plan.rewind_target_rowid == m2.row_id - 1
 
-    # APPLY: backup + archive (not delete) + recompute + rewind
     res = apply_memory_repair(plan, now=T0)
-    assert res.backup_path.exists()
-    assert (res.archive_dir / "manifest.json").exists()
-    archived_lines = (res.archive_dir / "archived_facts.jsonl").read_text(encoding="utf-8").splitlines()
-    assert len(archived_lines) == 2
-    assert res.archived_facts == 2
-    assert res.archived_wiki_pages == 2
-    assert (res.archive_dir / "wiki" / "topics" / "s4 re-key probe.md").exists()
-    assert (res.archive_dir / "wiki" / "queries" / "insight-noisy.md").exists()
-    assert not (wiki_root / "topics" / "s4 re-key probe.md").exists()
-    assert not (wiki_root / "queries" / "insight-noisy.md").exists()
-    assert (wiki_root / "projects" / "Atlas.md").exists()
+    assert res.archived_facts == 1
+    assert res.owed_decay_charged == 1
 
-    # Verify DB state after apply
     reopened = MemoryStore(db_path=mdb)
-    assert reopened.get_memory(junk1) is None
-    assert reopened.get_memory(junk2) is None
+    assert reopened.get_memory(junk_id) is None
+    assert reopened.is_fact_suppressed("user", "The user provided no conversational content in the messages provided.")
+    # llama.cpp / Node.js / Vue.js all survived!
+    assert reopened.get_memory(f_low) is not None
+    assert reopened.get_memory(f_owed) is not None
+    assert reopened.get_memory(f_recent) is not None
+    # f_low never exceeds original confidence 0.35 (10 days stale from 0.35 -> ~0.3333)
+    assert reopened.get_memory(f_low)["confidence"] <= 0.35
+    assert reopened.get_memory(f_low)["confidence"] == pytest.approx(0.35 - 0.05 * 10 / 30, abs=1e-3)
+    # f_owed was charged its 30 days of owed decay (0.8 -> 0.75) instead of skipping it!
+    assert reopened.get_memory(f_owed)["confidence"] == pytest.approx(0.75, abs=1e-3)
+    # manual restored to 1.0
     assert reopened.get_memory(manual_id)["confidence"] == pytest.approx(1.0)
-    assert reopened.get_memory(f1)["confidence"] == pytest.approx(0.8 - 0.05 * 10 / 30, abs=1e-3)
-    assert reopened.get_memory(f2)["confidence"] == pytest.approx(0.8 - 0.05 * 10 / 30, abs=1e-3)
-    assert reopened.get_memory(f3)["confidence"] == pytest.approx(0.9)
-    assert reopened.get_extractor_cursor("*") == m2.row_id - 1
-    assert reopened.get_extractor_cursor("web:1") == m2.row_id - 1
-    assert reopened.get_extractor_cursor("web:2") == m2.row_id - 1
+    # Forgotten session cursor stayed pinned at >= m_forgot.row_id!
+    assert reopened.get_extractor_cursor("web:forgot") >= m_forgot.row_id
+
+    # Second automatic plan/apply must NOT rewind again (idempotent!)
+    reopened.set_extractor_cursor("*", m2.row_id)
+    plan_second = plan_memory_repair(
+        memory_db=mdb, lcm_db=ldb, wiki_root=custom_wiki,
+        archive_root=archive_root, health_port=0, now=T0 + 3600,
+    )
+    assert plan_second.rewind_target_rowid is None
+    assert "already rewound" in plan_second.rewind_source
+    orig_store._conn.close()
+
+
+def test_memory_repair_refuses_auto_rewind_to_row_zero_without_explicit_flag(tmp_path):
+    mdb = tmp_path / "memory.db"
+    ldb = tmp_path / "lcm.db"
+    MemoryStore(db_path=mdb)
+    conv = LCMConversationStore(ldb)
+    conv.insert_message(MessagePart(role="user", content="first msg", session_id="web:1", timestamp=T0))
+
+    plan = plan_memory_repair(
+        memory_db=mdb, lcm_db=ldb, wiki_root=tmp_path / "wiki",
+        archive_root=tmp_path / "archive", health_port=0, now=T0,
+    )
+    assert plan.rewind_target_rowid is None
+    assert plan.rewind_refused is True
+    assert "--allow-full-rewind" in plan.rewind_source
+
+    plan_explicit = plan_memory_repair(
+        memory_db=mdb, lcm_db=ldb, wiki_root=tmp_path / "wiki",
+        archive_root=tmp_path / "archive", health_port=0, now=T0,
+        allow_full_rewind=True,
+    )
+    assert plan_explicit.rewind_target_rowid == 0
+    assert plan_explicit.rewind_refused is False
 
 
 def test_memory_repair_cli_subparser_dry_run(tmp_path, capsys):

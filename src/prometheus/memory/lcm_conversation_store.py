@@ -914,12 +914,17 @@ class LCMConversationStore:
         limit: int = 10_000,
         session_id: str | None = None,
         include_compacted: bool = True,
+        exclude_tombstoned: bool = False,
     ) -> list[MessagePart]:
         """Durable, restart-stable read: messages with ``rowid > row_id``, ordered by
         ``rowid`` ASC (insertion order, monotonic and unique). Insertion order is not
         always prompt order: a message sent in the middle of a turn is persisted at
         once, ahead of the tail its turn writes when it ends, and ``turn_index``
         (unique per session, the prompt position) is what puts it back in place.
+
+        When ``exclude_tombstoned=True`` (used by ``MemoryExtractor``), messages
+        belonging to a forgotten session whose ``timestamp <= deleted_at`` are
+        omitted so a cursor rewind can never re-mine a forgotten chat.
 
         This is the canonical history + incremental cursor for the REST surface: the
         rowid is the durable message identity (the store is append-only, so rowids never
@@ -934,6 +939,13 @@ class LCMConversationStore:
             params.append(session_id)
         if not include_compacted:
             sql += " AND compacted = 0"
+        if exclude_tombstoned:
+            sql += (
+                " AND NOT EXISTS ("
+                "SELECT 1 FROM session_tombstones t "
+                "WHERE t.session_id = lcm_messages.session_id "
+                "AND t.deleted_at >= lcm_messages.timestamp)"
+            )
         sql += " ORDER BY rowid ASC LIMIT ?"
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()

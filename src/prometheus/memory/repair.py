@@ -1,26 +1,34 @@
 """One-time repair for ``memory.db`` and the compiled Prometheus wiki.
 
 DRY RUN BY DEFAULT. Run ``oara memory-repair`` to inspect the plan without
-touching any files, then ``oara memory-repair --apply`` (with the daemon
-stopped) to execute after a WAL-safe SQLite backup.
+touching any files, then stop the daemon and run ``oara memory-repair --apply``
+to execute after a WAL-safe SQLite backup. ``--apply`` refuses while the daemon
+is running (checked via ``daemon.lock`` PID/start-time and the web health port).
 
 Repairs performed (each reversible via the backup + timestamped archive):
 
 1. **Archive junk facts and wiki pages (never delete).** Any non-manual fact
-   flagged by :func:`prometheus.memory.entity_validation.classify_fact` is
-   written to ``<archive>/archived_facts.jsonl`` before being removed from the
-   active ``memories`` table (and ``memories_fts`` is rebuilt). Junk entity
-   pages and noisy insight pages in ``wiki/`` are moved into
-   ``<archive>/wiki/`` before regenerating ``index.md``.
+   flagged by :func:`prometheus.memory.entity_validation.classify_fact` (the
+   fact-junk reasons only — never retroactive structural ``filename`` /
+   ``code_identifier`` checks, so existing ``llama.cpp`` / ``Node.js`` /
+   ``Vue.js`` facts stay intact) is written to ``<archive>/archived_facts.jsonl``
+   before being removed from ``memories`` (with ``memories_fts`` rebuilt and
+   suppression hashes recorded so a rewind cannot resurrect them). Junk wiki
+   pages and noisy insight pages are moved into ``<archive>/wiki/`` before
+   regenerating ``index.md``.
 2. **Recompute decayed confidence.** Restores ``manual=1`` (``/note``) rows to
    ``1.0`` and recomputes elapsed-time confidence for non-manual rows sitting
-   at or below ``min_confidence`` (the historical casualty of per-cycle decay
-   before elapsed-time decay landed), then updates ``decay_charged_through``.
-3. **Rewind extraction cursors.** Clamps ``extractor_cursors`` back to a target
-   ``lcm_messages`` rowid (auto-detected from the newest surviving ambient fact
-   timestamp, or specified via ``--rewind-since`` / ``--rewind-to-rowid``) so
-   the next ``MemoryExtractor`` pass re-mines conversations that were skipped
-   during an extraction failure.
+   at or below ``min_confidence`` without ever exceeding a fact's original
+   confidence (reads exact pre-decay confidences from ``--baseline-from`` when
+   supplied, else uses the conservative extractor default ``0.5``). Charges
+   owed elapsed decay on all other non-floored facts from the prior
+   ``decay_charged_through`` mark before advancing the mark to ``now``.
+3. **Rewind extraction cursors safely.** Auto-detects the rewind point from the
+   newest surviving ambient fact timestamp (refusing an automatic rewind to
+   rowid ``0`` unless ``--allow-full-rewind`` or explicit ``--rewind-to-rowid``
+   is passed), protects forgotten sessions (``session_tombstones``) so they are
+   never re-mined, and records a ``store_marks`` watermark so a second
+   ``--apply`` never re-mines already-mined rows.
 """
 
 from __future__ import annotations
@@ -29,6 +37,8 @@ import json
 import shutil
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,17 +46,24 @@ from typing import Any
 
 import yaml
 
-from prometheus.config.paths import config_dir_path, get_wiki_root, lcm_db_path
+from prometheus.config.paths import (
+    config_dir_path,
+    lcm_db_path,
+    resolve_wiki_root,
+)
 from prometheus.memory.entity_validation import classify_entity, classify_fact
 from prometheus.memory.store import MemoryStore
 from prometheus.memory.wiki_compiler import WikiCompiler, _safe_filename
 from prometheus.sentinel.memory_consolidator import DECAY_MARK
 
-DEFAULT_BASELINE_CONFIDENCE = 0.8
+# Conservative default matching MemoryExtractor's own fallback confidence (0.5),
+# never inflating facts whose pre-decay confidence is unknown.
+DEFAULT_BASELINE_CONFIDENCE = 0.5
 DEFAULT_STALE_DAYS = 90
 DEFAULT_DECAY_RATE = 0.05
 DEFAULT_MIN_CONFIDENCE = 0.1
 DEFAULT_MAX_INSIGHT_ENTITIES = 50
+REPAIR_REWIND_MARK = "memory_repair_last_rewind_rowid"
 
 
 @dataclass
@@ -57,16 +74,24 @@ class MemoryRepairPlan:
     lcm_db: Path | None
     wiki_root: Path
     archive_root: Path
+    config_dir: Path
+    health_port: int | None = None
+    daemon_running_reason: str | None = None
     total_memories: int = 0
     junk_fact_ids: list[str] = field(default_factory=list)
     junk_reasons: dict[str, int] = field(default_factory=dict)
     junk_wiki_pages: list[Path] = field(default_factory=list)
     manual_restore_count: int = 0
     confidence_recompute_count: int = 0
+    owed_decay_count: int = 0
     rewind_target_rowid: int | None = None
     rewind_source: str = "none"
+    rewind_refused: bool = False
     cursors_to_rewind: int = 0
     current_global_cursor: int = 0
+    tombstoned_sessions_protected: int = 0
+    tombstoned_session_floors: dict[str, int] = field(default_factory=dict)
+    baseline_from: Path | None = None
 
 
 @dataclass
@@ -79,13 +104,92 @@ class MemoryRepairResult:
     archived_wiki_pages: int = 0
     manual_restored: int = 0
     confidence_recomputed: int = 0
+    owed_decay_charged: int = 0
     cursors_rewound: int = 0
+    tombstoned_sessions_pinned: int = 0
     rewind_target_rowid: int | None = None
     wiki_pages_regenerated: int = 0
 
 
 def _stamp() -> str:
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def _load_config_dict(config_path: Path | None = None) -> dict[str, Any]:
+    """Best-effort read of ``prometheus.yaml`` (returns ``{}`` if absent)."""
+    candidates: list[Path] = []
+    if config_path is not None:
+        candidates.append(config_path)
+    else:
+        candidates.append(config_dir_path() / "prometheus.yaml")
+    for path in candidates:
+        if path.is_file():
+            try:
+                data = yaml.safe_load(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, yaml.YAMLError):
+                return {}
+    return {}
+
+
+def check_daemon_running(
+    config_dir: Path | None = None,
+    *,
+    health_port: int | None = None,
+) -> str | None:
+    """Return a human-readable reason if a Prometheus daemon appears to be running.
+
+    Checks both ``<config_dir>/daemon.lock`` (using the same PID + process
+    start-time/epoch verification as :mod:`prometheus.gateway.status`) and,
+    when *health_port* is set, ``http://127.0.0.1:<health_port>/health``.
+    Returns ``None`` when no live daemon is detected.
+    """
+    from prometheus.gateway.status import (
+        _process_alive,
+        _process_start_time,
+        _process_started_epoch,
+        _started_after_lock_was_written,
+    )
+
+    cfg_dir = config_dir or config_dir_path()
+    lock_path = cfg_dir / "daemon.lock"
+    if lock_path.exists():
+        try:
+            existing = json.loads(lock_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing = None
+        if isinstance(existing, dict):
+            old_pid = existing.get("pid", -1)
+            if isinstance(old_pid, int) and old_pid > 0 and _process_alive(old_pid):
+                old_start = existing.get("start_time")
+                current_start = _process_start_time(old_pid)
+                if old_start is not None and current_start is not None and old_start == current_start:
+                    return f"daemon.lock held by live PID {old_pid}"
+                if old_start is None:
+                    old_epoch = existing.get("started_epoch")
+                    current_epoch = (
+                        _process_started_epoch(old_pid)
+                        if isinstance(old_epoch, (int, float))
+                        else None
+                    )
+                    if current_epoch is not None:
+                        if current_epoch == old_epoch:
+                            return f"daemon.lock held by live PID {old_pid}"
+                    elif not _started_after_lock_was_written(old_pid, existing.get("started_at")):
+                        return f"daemon.lock held by live PID {old_pid}"
+
+    if health_port is not None and health_port > 0:
+        url = f"http://127.0.0.1:{int(health_port)}/health"
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=0.35) as resp:  # noqa: S310
+                if 200 <= resp.status < 500:
+                    return f"daemon health endpoint responding on 127.0.0.1:{int(health_port)}"
+        except (urllib.error.URLError, OSError, TimeoutError):
+            pass
+
+    return None
 
 
 def _backup_sqlite(db: Path, stamp: str) -> Path:
@@ -132,6 +236,47 @@ def _elapsed_confidence(
     return max(min_confidence, round(baseline - decay_rate * periods, 4))
 
 
+def _owed_decay_confidence(
+    current_conf: float,
+    last_mentioned: float,
+    charged_through: float | None,
+    *,
+    now: float,
+    stale_days: int,
+    decay_rate: float,
+    min_confidence: float,
+) -> float:
+    """Exact same elapsed-time decay math as MemoryConsolidator._decay_confidence."""
+    if current_conf <= min_confidence:
+        return current_conf
+    stale_since = last_mentioned + stale_days * 86400.0
+    start = stale_since if charged_through is None else max(stale_since, charged_through)
+    if now <= start:
+        return current_conf
+    periods = (now - start) / (30.0 * 86400.0)
+    return max(min_confidence, current_conf - decay_rate * periods)
+
+
+def _load_original_confidences(baseline_from: Path | None) -> dict[str, float]:
+    """Read ``{memory_id: confidence}`` from an optional pre-decay backup DB."""
+    if baseline_from is None or not baseline_from.exists():
+        return {}
+    conn = sqlite3.connect(f"file:{baseline_from}?mode=ro", uri=True)
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+        ).fetchone()
+        if not has_table:
+            return {}
+        return {
+            str(r[0]): float(r[1])
+            for r in conn.execute("SELECT id, confidence FROM memories")
+            if r[0] is not None and r[1] is not None
+        }
+    finally:
+        conn.close()
+
+
 def _is_noisy_insight_page(page_path: Path, max_entities: int) -> bool:
     """True if a ``queries/insight-*.md`` page's frontmatter carries junk or
     an oversized entity cluster."""
@@ -171,20 +316,60 @@ def _parse_since_timestamp(value: str) -> float:
     return dt.timestamp()
 
 
+def _load_tombstoned_session_floors(lcm_db: Path | None) -> dict[str, int]:
+    """Return ``{session_id: max_tombstoned_rowid}`` for forgotten sessions in *lcm_db*."""
+    if lcm_db is None or not lcm_db.exists():
+        return {}
+    conn = sqlite3.connect(f"file:{lcm_db}?mode=ro", uri=True)
+    try:
+        has_tomb = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_tombstones'"
+        ).fetchone()
+        has_msgs = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_messages'"
+        ).fetchone()
+        if not has_tomb or not has_msgs:
+            return {}
+        rows = conn.execute(
+            "SELECT m.session_id, MAX(m.rowid) "
+            "FROM lcm_messages m "
+            "JOIN session_tombstones t ON t.session_id = m.session_id "
+            "WHERE m.timestamp <= t.deleted_at "
+            "GROUP BY m.session_id"
+        ).fetchall()
+        return {str(sid): int(mx) for sid, mx in rows if sid and mx is not None}
+    finally:
+        conn.close()
+
+
 def _resolve_rewind_rowid(
     *,
     lcm_db: Path | None,
     latest_ambient_ts: float | None,
+    prior_repair_rewind: float | None,
     rewind_to_rowid: int | None,
     rewind_since: str | None,
     no_rewind: bool,
-) -> tuple[int | None, str]:
+    allow_full_rewind: bool,
+) -> tuple[int | None, str, bool]:
+    """Return ``(target_rowid, source_label, refused)``."""
     if no_rewind:
-        return None, "disabled"
+        return None, "disabled", False
     if rewind_to_rowid is not None:
-        return max(0, int(rewind_to_rowid)), f"explicit rowid {max(0, int(rewind_to_rowid))}"
+        val = max(0, int(rewind_to_rowid))
+        return val, f"explicit rowid {val}", False
     if lcm_db is None or not lcm_db.exists():
-        return None, "lcm.db not found"
+        return None, "lcm.db not found", False
+
+    # Idempotency: a second automatic --apply must never pick a newer auto
+    # target and re-mine rows already mined (mention_count inflation).
+    if rewind_since is None and prior_repair_rewind is not None:
+        return (
+            None,
+            f"already rewound to rowid {int(prior_repair_rewind)} by prior memory-repair "
+            "(pass --rewind-since or --rewind-to-rowid to override)",
+            False,
+        )
 
     since_ts: float | None = None
     label = "auto"
@@ -196,7 +381,14 @@ def _resolve_rewind_rowid(
         iso = datetime.fromtimestamp(since_ts, tz=timezone.utc).strftime("%Y-%m-%d")
         label = f"auto (newest fact {iso})"
     else:
-        return 0, "auto (no ambient facts — rewind to 0)"
+        if allow_full_rewind:
+            return 0, "explicit --allow-full-rewind (no ambient facts -> rowid 0)", False
+        return (
+            None,
+            "refused (no ambient facts; automatic rewind to rowid 0 requires "
+            "--allow-full-rewind, --rewind-since, or --rewind-to-rowid)",
+            True,
+        )
 
     conn = sqlite3.connect(f"file:{lcm_db}?mode=ro", uri=True)
     try:
@@ -204,21 +396,37 @@ def _resolve_rewind_rowid(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_messages'"
         ).fetchone()
         if not has_table:
-            return None, "lcm_messages table absent"
-        row = conn.execute(
-            "SELECT MIN(rowid) FROM lcm_messages WHERE timestamp >= ?",
-            (since_ts,),
+            return None, "lcm_messages table absent", False
+        has_tomb = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_tombstones'"
         ).fetchone()
+        sql = "SELECT MIN(rowid) FROM lcm_messages WHERE timestamp >= ?"
+        if has_tomb:
+            sql += (
+                " AND NOT EXISTS (SELECT 1 FROM session_tombstones t "
+                "WHERE t.session_id = lcm_messages.session_id "
+                "AND t.deleted_at >= lcm_messages.timestamp)"
+            )
+        row = conn.execute(sql, (since_ts,)).fetchone()
         if row and row[0] is not None:
-            return max(0, int(row[0]) - 1), label
-        # Every message is older than since_ts -> nothing to rewind past.
+            target = max(0, int(row[0]) - 1)
+            if target == 0 and rewind_since is None and not allow_full_rewind:
+                return (
+                    None,
+                    "refused (auto target resolved to rowid 0; pass --allow-full-rewind "
+                    "or --rewind-to-rowid 0 to confirm full-history re-mine)",
+                    True,
+                )
+            return target, label, False
         mx = conn.execute("SELECT MAX(rowid) FROM lcm_messages").fetchone()
-        return int(mx[0] or 0), label
+        return int(mx[0] or 0), label, False
     finally:
         conn.close()
 
 
-def _load_memory_rows_ro(memory_db: Path) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def _load_memory_state_ro(
+    memory_db: Path,
+) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, float]]:
     conn = sqlite3.connect(f"file:{memory_db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -230,7 +438,14 @@ def _load_memory_rows_ro(memory_db: Path) -> tuple[list[dict[str, Any]], dict[st
         if has_cursors:
             for r in conn.execute("SELECT scope, last_row_id FROM extractor_cursors"):
                 cursors[str(r["scope"])] = int(r["last_row_id"])
-        return rows, cursors
+        marks: dict[str, float] = {}
+        has_marks = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='store_marks'"
+        ).fetchone()
+        if has_marks:
+            for r in conn.execute("SELECT name, value FROM store_marks"):
+                marks[str(r["name"])] = float(r["value"])
+        return rows, cursors, marks
     finally:
         conn.close()
 
@@ -241,6 +456,10 @@ def plan_memory_repair(
     lcm_db: Path | None = None,
     wiki_root: Path | None = None,
     archive_root: Path | None = None,
+    config_path: Path | None = None,
+    config: dict[str, Any] | None = None,
+    health_port: int | None = None,
+    baseline_from: Path | None = None,
     now: float | None = None,
     baseline_confidence: float = DEFAULT_BASELINE_CONFIDENCE,
     stale_days: int = DEFAULT_STALE_DAYS,
@@ -249,30 +468,49 @@ def plan_memory_repair(
     max_insight_entities: int = DEFAULT_MAX_INSIGHT_ENTITIES,
     rewind_to_rowid: int | None = None,
     rewind_since: str | None = None,
+    allow_full_rewind: bool = False,
     no_rewind: bool = False,
     no_archive: bool = False,
     no_recompute: bool = False,
 ) -> MemoryRepairPlan:
     """Inspect ``memory.db``, ``lcm.db`` and ``wiki/`` read-only and build a repair plan."""
     cfg_dir = config_dir_path()
+    cfg = config if config is not None else _load_config_dict(config_path)
     mdb = memory_db or (cfg_dir / "memory.db")
     ldb = lcm_db if lcm_db is not None else lcm_db_path()
-    wroot = wiki_root or get_wiki_root()
+    wroot = wiki_root or resolve_wiki_root(cfg)
     aroot = archive_root or (cfg_dir / "memory-archive")
     now_ts = time.time() if now is None else now
+
+    effective_port = health_port
+    if effective_port is None and isinstance(cfg.get("web"), dict):
+        web_cfg = cfg["web"]
+        if web_cfg.get("enabled", True) and web_cfg.get("api_port"):
+            effective_port = int(web_cfg["api_port"])
+
+    # Scope daemon lock check to the target config_dir (or memory_db's parent if custom).
+    lock_dir = mdb.parent if memory_db is not None else cfg_dir
+    daemon_reason = check_daemon_running(lock_dir, health_port=effective_port)
 
     plan = MemoryRepairPlan(
         memory_db=mdb,
         lcm_db=ldb,
         wiki_root=wroot,
         archive_root=aroot,
+        config_dir=lock_dir,
+        health_port=effective_port,
+        daemon_running_reason=daemon_reason,
+        baseline_from=baseline_from,
     )
     if not mdb.exists():
         return plan
 
-    rows, cursors = _load_memory_rows_ro(mdb)
+    rows, cursors, marks = _load_memory_state_ro(mdb)
     plan.total_memories = len(rows)
     plan.current_global_cursor = cursors.get("*", 0)
+    charged_through = marks.get(DECAY_MARK)
+    prior_repair_rewind = marks.get(REPAIR_REWIND_MARK)
+    orig_confs = _load_original_confidences(baseline_from)
 
     surviving_rows: list[dict[str, Any]] = []
     junk_ids: list[str] = []
@@ -280,6 +518,9 @@ def plan_memory_repair(
 
     for r in rows:
         is_manual = bool(r.get("manual"))
+        # Archive ONLY by the new fact-junk reasons (classify_fact), never the
+        # legacy structural filename/code_identifier check — existing facts for
+        # llama.cpp, Node.js, Vue.js, .NET stay untouched.
         reason = (
             None
             if (no_archive or is_manual)
@@ -294,7 +535,8 @@ def plan_memory_repair(
     plan.junk_fact_ids = junk_ids
     plan.junk_reasons = reasons
 
-    # Wiki pages to archive (entity pages with no surviving valid entity + noisy insights)
+    # Wiki pages to archive (entity pages whose entity fails junk filter or has
+    # 0 surviving valid facts + noisy insight pages).
     if not no_archive and wroot.is_dir():
         surviving_linkable = WikiCompiler.page_entities_for(surviving_rows)
         valid_stems = {_safe_filename(name).casefold() for name in surviving_linkable}
@@ -315,45 +557,73 @@ def plan_memory_repair(
                 if _is_noisy_insight_page(page, max_insight_entities):
                     plan.junk_wiki_pages.append(page)
 
-    # Confidence recomputation preview over surviving rows
+    # Confidence recomputation preview over surviving rows.
     if not no_recompute:
         for r in surviving_rows:
             conf = float(r.get("confidence", 0.0))
+            last = float(r.get("last_mentioned") or r.get("timestamp") or 0.0)
             if r.get("manual"):
                 if conf < 1.0:
                     plan.manual_restore_count += 1
             elif conf <= min_confidence:
-                last = float(r.get("last_mentioned") or r.get("timestamp") or 0.0)
+                eff_base = baseline_confidence
+                rid = str(r["id"])
+                if rid in orig_confs:
+                    eff_base = min(eff_base, orig_confs[rid])
                 target = _elapsed_confidence(
                     last,
                     now=now_ts,
-                    baseline=baseline_confidence,
+                    baseline=eff_base,
                     stale_days=stale_days,
                     decay_rate=decay_rate,
                     min_confidence=min_confidence,
                 )
+                if rid in orig_confs:
+                    target = min(target, orig_confs[rid])
                 if target > conf:
                     plan.confidence_recompute_count += 1
+            else:
+                decayed = _owed_decay_confidence(
+                    conf,
+                    last,
+                    charged_through,
+                    now=now_ts,
+                    stale_days=stale_days,
+                    decay_rate=decay_rate,
+                    min_confidence=min_confidence,
+                )
+                if decayed < conf:
+                    plan.owed_decay_count += 1
 
-    # Rewind preview
+    # Forgotten sessions (session_tombstones) protection.
+    tomb_floors = _load_tombstoned_session_floors(ldb)
+    plan.tombstoned_session_floors = tomb_floors
+    plan.tombstoned_sessions_protected = len(tomb_floors)
+
+    # Rewind preview.
     ambient_ts = [
         float(r["timestamp"])
         for r in surviving_rows
         if not r.get("manual") and r.get("timestamp") is not None
     ]
     latest_ambient = max(ambient_ts) if ambient_ts else None
-    target_rowid, source = _resolve_rewind_rowid(
+    target_rowid, source, refused = _resolve_rewind_rowid(
         lcm_db=ldb,
         latest_ambient_ts=latest_ambient,
+        prior_repair_rewind=prior_repair_rewind,
         rewind_to_rowid=rewind_to_rowid,
         rewind_since=rewind_since,
         no_rewind=no_rewind,
+        allow_full_rewind=allow_full_rewind,
     )
     plan.rewind_target_rowid = target_rowid
     plan.rewind_source = source
+    plan.rewind_refused = refused
     if target_rowid is not None:
         plan.cursors_to_rewind = sum(
-            1 for v in cursors.values() if v > target_rowid
+            1
+            for scope, v in cursors.items()
+            if v > max(target_rowid, tomb_floors.get(scope, 0))
         )
     return plan
 
@@ -369,8 +639,16 @@ def apply_memory_repair(
     no_archive: bool = False,
     no_recompute: bool = False,
     no_rewind: bool = False,
+    check_daemon: bool = True,
 ) -> MemoryRepairResult:
-    """Execute *plan* after taking a WAL-safe backup of ``memory.db``."""
+    """Execute *plan* after refusing if the daemon is running and taking a WAL-safe backup."""
+    if check_daemon:
+        running = check_daemon_running(plan.config_dir, health_port=plan.health_port)
+        if running is not None:
+            raise RuntimeError(
+                f"Prometheus daemon appears to be running ({running}). "
+                "Stop the daemon before running `oara memory-repair --apply`."
+            )
     if not plan.memory_db.exists():
         raise FileNotFoundError(f"memory.db not found at {plan.memory_db}")
 
@@ -378,8 +656,10 @@ def apply_memory_repair(
     stamp = _stamp()
     backup_path = _backup_sqlite(plan.memory_db, stamp)
     archive_dir = _unique_archive_dir(plan.archive_root, stamp)
+    orig_confs = _load_original_confidences(plan.baseline_from)
 
     result = MemoryRepairResult(backup_path=backup_path, archive_dir=archive_dir)
+    archived_pairs: list[tuple[str, str]] = []
 
     conn = sqlite3.connect(str(plan.memory_db))
     conn.row_factory = sqlite3.Row
@@ -391,7 +671,9 @@ def apply_memory_repair(
             archived_rows: list[dict[str, Any]] = []
             for r in conn.execute("SELECT * FROM memories"):
                 if str(r["id"]) in junk_set:
-                    archived_rows.append(dict(r))
+                    d = dict(r)
+                    archived_rows.append(d)
+                    archived_pairs.append((str(d.get("entity_name") or ""), str(d.get("fact") or "")))
             with archive_jsonl.open("w", encoding="utf-8") as fh:
                 for row_dict in archived_rows:
                     fh.write(json.dumps(row_dict, sort_keys=True) + "\n")
@@ -407,28 +689,61 @@ def apply_memory_repair(
                     conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
             result.archived_facts = len(archived_rows)
 
-        # 2. Recompute decayed confidence on surviving rows.
+        # 2. Recompute decayed confidence on floored rows AND charge owed decay
+        # on all other non-floored rows before advancing decay_charged_through.
         if not no_recompute:
+            has_marks = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='store_marks'"
+            ).fetchone()
+            charged_through: float | None = None
+            if has_marks:
+                mrow = conn.execute(
+                    "SELECT value FROM store_marks WHERE name = ?", (DECAY_MARK,)
+                ).fetchone()
+                if mrow is not None:
+                    charged_through = float(mrow["value"])
+
             updates: list[tuple[float, str]] = []
             for r in conn.execute("SELECT id, confidence, last_mentioned, timestamp, manual FROM memories"):
+                rid = str(r["id"])
                 conf = float(r["confidence"])
+                last = float(r["last_mentioned"] or r["timestamp"] or 0.0)
                 if r["manual"]:
                     if conf < 1.0:
-                        updates.append((1.0, str(r["id"])))
+                        updates.append((1.0, rid))
                         result.manual_restored += 1
                 elif conf <= min_confidence:
-                    last = float(r["last_mentioned"] or r["timestamp"] or 0.0)
+                    eff_base = baseline_confidence
+                    if rid in orig_confs:
+                        eff_base = min(eff_base, orig_confs[rid])
                     target = _elapsed_confidence(
                         last,
                         now=now_ts,
-                        baseline=baseline_confidence,
+                        baseline=eff_base,
                         stale_days=stale_days,
                         decay_rate=decay_rate,
                         min_confidence=min_confidence,
                     )
+                    if rid in orig_confs:
+                        target = min(target, orig_confs[rid])
                     if target > conf:
-                        updates.append((target, str(r["id"])))
+                        updates.append((target, rid))
                         result.confidence_recomputed += 1
+                else:
+                    # Charge owed elapsed decay on non-floored facts so advancing
+                    # decay_charged_through never lets them skip decay.
+                    decayed = _owed_decay_confidence(
+                        conf,
+                        last,
+                        charged_through,
+                        now=now_ts,
+                        stale_days=stale_days,
+                        decay_rate=decay_rate,
+                        min_confidence=min_confidence,
+                    )
+                    if decayed < conf:
+                        updates.append((decayed, rid))
+                        result.owed_decay_charged += 1
             with conn:
                 if updates:
                     conn.executemany(
@@ -439,26 +754,60 @@ def apply_memory_repair(
                     "CREATE TABLE IF NOT EXISTS store_marks ("
                     "name TEXT PRIMARY KEY, value REAL NOT NULL, updated_at REAL NOT NULL)"
                 )
-                conn.execute(
-                    "INSERT INTO store_marks (name, value, updated_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                    (DECAY_MARK, now_ts, now_ts),
-                )
+                if charged_through is None or now_ts > charged_through:
+                    conn.execute(
+                        "INSERT INTO store_marks (name, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (DECAY_MARK, now_ts, now_ts),
+                    )
 
-        # 3. Rewind extractor_cursors.
+        # 3. Rewind extractor_cursors while protecting tombstoned sessions.
         if not no_rewind and plan.rewind_target_rowid is not None:
             has_cursors = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extractor_cursors'"
             ).fetchone()
             if has_cursors:
+                tomb_floors = plan.tombstoned_session_floors
+                rewound = 0
+                pinned = 0
                 with conn:
-                    cur = conn.execute(
-                        "UPDATE extractor_cursors SET last_row_id = ?, updated_at = ? "
-                        "WHERE last_row_id > ?",
-                        (plan.rewind_target_rowid, now_ts, plan.rewind_target_rowid),
+                    existing_cursors = [
+                        (str(r["scope"]), int(r["last_row_id"]))
+                        for r in conn.execute("SELECT scope, last_row_id FROM extractor_cursors")
+                    ]
+                    for scope, cur_val in existing_cursors:
+                        floor = max(plan.rewind_target_rowid, tomb_floors.get(scope, 0))
+                        if cur_val > floor:
+                            conn.execute(
+                                "UPDATE extractor_cursors SET last_row_id = ?, updated_at = ? "
+                                "WHERE scope = ?",
+                                (floor, now_ts, scope),
+                            )
+                            rewound += 1
+                    # Pin every tombstoned session's cursor at >= its tombstoned max_rowid
+                    # so neither sweep nor flush can re-mine forgotten messages.
+                    for sid, tomb_max in tomb_floors.items():
+                        conn.execute(
+                            "INSERT INTO extractor_cursors (scope, last_row_id, updated_at) "
+                            "VALUES (?, ?, ?) "
+                            "ON CONFLICT(scope) DO UPDATE SET "
+                            "last_row_id = MAX(last_row_id, excluded.last_row_id), "
+                            "updated_at = excluded.updated_at",
+                            (sid, tomb_max, now_ts),
+                        )
+                        pinned += 1
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS store_marks ("
+                        "name TEXT PRIMARY KEY, value REAL NOT NULL, updated_at REAL NOT NULL)"
                     )
-                    result.cursors_rewound = cur.rowcount
-                    result.rewind_target_rowid = plan.rewind_target_rowid
+                    conn.execute(
+                        "INSERT INTO store_marks (name, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (REPAIR_REWIND_MARK, float(plan.rewind_target_rowid), now_ts),
+                    )
+                result.cursors_rewound = rewound
+                result.tombstoned_sessions_pinned = pinned
+                result.rewind_target_rowid = plan.rewind_target_rowid
 
         # Checkpoint WAL cleanly.
         try:
@@ -467,6 +816,12 @@ def apply_memory_repair(
             pass
     finally:
         conn.close()
+
+    # Record suppression hashes for archived junk facts so rewind never resurrects them.
+    if archived_pairs:
+        store_for_hashes = MemoryStore(db_path=plan.memory_db)
+        for entity_name, fact_text in archived_pairs:
+            store_for_hashes.record_suppressed_fact(entity_name, fact_text)
 
     # 4. Archive junk wiki pages (move — never delete) and rebuild index cleanly.
     if not no_archive and plan.junk_wiki_pages:
@@ -491,7 +846,6 @@ def apply_memory_repair(
             regen = compiler.regenerate_all()
             result.wiki_pages_regenerated = regen.get("pages", 0)
 
-    # Write machine-readable archive manifest for auditability / rollback.
     manifest = {
         "stamp": stamp,
         "backup_path": str(backup_path),
@@ -499,7 +853,9 @@ def apply_memory_repair(
         "archived_wiki_pages": result.archived_wiki_pages,
         "manual_restored": result.manual_restored,
         "confidence_recomputed": result.confidence_recomputed,
+        "owed_decay_charged": result.owed_decay_charged,
         "cursors_rewound": result.cursors_rewound,
+        "tombstoned_sessions_pinned": result.tombstoned_sessions_pinned,
         "rewind_target_rowid": result.rewind_target_rowid,
         "junk_reasons": plan.junk_reasons,
     }

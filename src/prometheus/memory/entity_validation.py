@@ -34,16 +34,18 @@ MAX_ENTITY_CHARS = 80
 # File extensions that mark a token as a filename. These are FILE extensions,
 # NOT domain TLDs — ``.ai`` / ``.io`` / ``.com`` are intentionally absent so
 # domains like ``claude.ai`` stay valid entities.
-_FILE_EXT_RE = re.compile(
-    r"\.(py|pyc|js|mjs|cjs|ts|tsx|jsx|md|markdown|txt|rst|json|ya?ml|toml|ini|cfg|"
+_KNOWN_FILE_EXTS = (
+    r"py|pyc|js|mjs|cjs|ts|tsx|jsx|md|markdown|txt|rst|json|ya?ml|toml|ini|cfg|"
     r"conf|sh|bash|zsh|fish|rs|go|c|cc|cpp|cxx|h|hpp|java|rb|php|pl|swift|kt|scala|"
     r"sql|csv|tsv|parquet|log|db|sqlite|srt|vtt|html?|css|scss|sass|xml|svg|lock|"
-    r"gguf|safetensors|bin|png|jpe?g|gif|webp|pdf|zip|tar|gz|whl|docx?|xlsx?|pptx?)$",
-    re.IGNORECASE,
+    r"gguf|safetensors|bin|png|jpe?g|gif|webp|pdf|zip|tar|gz|whl|docx?|xlsx?|pptx?"
 )
+_FILE_EXT_RE = re.compile(rf"\.({_KNOWN_FILE_EXTS})$", re.IGNORECASE)
 
-# Bare extension mentions such as ".doc", ".srt file", ".pdf file".
-_BARE_EXT_RE = re.compile(r"^\.[a-z0-9]{2,6}(?:\s+file)?$", re.IGNORECASE)
+# Bare known-extension mentions such as ".doc", ".srt file", ".pdf file".
+# Anchored strictly to _KNOWN_FILE_EXTS so dotted technology names such as
+# ".NET" are never flagged.
+_BARE_EXT_RE = re.compile(rf"^\.(?:{_KNOWN_FILE_EXTS})(?:\s+file)?$", re.IGNORECASE)
 
 # Bare IPv4 address literal (network address, not a durable entity).
 _IP_ADDR_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
@@ -71,30 +73,32 @@ _TEST_EVAL_ENTITY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Empty-conversation / extraction-meta chatter where the extractor narrates
-# empty input or its own system prompt instead of a real user fact.
+# Empty-conversation / extraction-meta chatter anchored strictly to the
+# extractor's own narration of empty input or its own prompt — never matching
+# real owner preferences ("prefers interacting with the assistant by voice")
+# or reported speech ("said there are no facts worth remembering in standups").
 _EMPTY_CONVO_FACT_RE = re.compile(
     r"(?:"
-    r"\bprovided\s+no\s+(?:conversational|substantive|specific)\s+(?:content|information)\b|"
-    r"\bhas\s+not\s+provided\s+any\s+(?:specific|substantive|conversational)\s+(?:information|content)\b|"
-    r"\bprovided\s+(?:a\s+series\s+of\s+)?empty\s+messages?\b|"
-    r"\bno\s+(?:substantive|conversational)\s+content\s+(?:in\s+the\s+messages|to\s+extract)\b|"
-    r"\bno\s+facts\s+(?:worth\s+remembering|to\s+extract)\b|"
-    r"\binteracting\s+with\s+the\s+(?:memory\s+extraction\s+system|assistant)\b|"
-    r"\bprovided\s+a\s+system-internal\s+instruction\b"
+    r"^(?:the\s+)?user\s+provided\s+no\s+(?:conversational|substantive|specific)\s+(?:content|information)\b|"
+    r"^(?:the\s+)?user\s+has\s+not\s+provided\s+any\s+(?:specific|substantive|conversational)\s+(?:information|content)\b|"
+    r"^(?:the\s+)?user\s+has\s+provided\s+(?:no\s+(?:substantive|conversational)\s+content|(?:a\s+series\s+of\s+)?empty\s+messages?)\b|"
+    r"^(?:the\s+)?user\s+provided\s+(?:a\s+series\s+of\s+)?empty\s+messages?\b|"
+    r"^(?:there\s+(?:is|are|was|were)\s+)?no\s+(?:substantive|conversational)\s+content\s+(?:in\s+the\s+messages|to\s+extract)\b|"
+    r"^(?:there\s+(?:are|were)\s+)?no\s+facts\s+(?:worth\s+remembering|to\s+extract)\b|"
+    r"^(?:the\s+)?user\s+is\s+(?:currently\s+)?interacting\s+with\s+the\s+(?:memory\s+extraction\s+system|assistant)\s*\.?$|"
+    r"^(?:the\s+)?user\s+provided\s+a\s+system-internal\s+instruction\b"
     r")",
     re.IGNORECASE,
 )
 
-# Synthetic test, eval, and probe-harness fact text.
+# Synthetic test and probe-harness fact text. Deliberately omits real owner
+# engineering terms like "bakeoff" and "eval harness".
 _TEST_EVAL_FACT_RE = re.compile(
     r"(?:"
     r"\bre-key\s+probe\b|"
     r"\bpaste-marker\b|"
     r"\bstep-\d+\s+smoke\b|"
     r"\bsynthetic\s+(?:probe|fixture|eval)\b|"
-    r"\beval(?:uation)?\s+harness\b|"
-    r"\bbakeoff\b|"
     r"\bmimicking\s+a\s+\w+\s+tool\s+call\s+without\s+actually\s+executing\s+it\b|"
     r"\bfinding\s+and\s+fixing\s+a\s+regression\s+in\s+the\s+test\s+suite\s+without\s+modifying\s+any\s+tests\b"
     r")",
@@ -202,20 +206,29 @@ def classify_fact(
     manual: bool = False,
     allowlist: set[str] | None = None,
 ) -> str | None:
-    """Return a rejection reason if *fact* is empty-conversation or test/eval junk.
+    """Return a rejection reason if *(entity_name, fact)* is empty-conversation
+    or synthetic test/probe junk.
 
     Manual ``/note`` facts (``manual=True``) are explicitly authored by the
-    operator and are never rejected here. Entity structural checks are still
-    handled by :func:`classify_entity` (called first unless allow-listed).
+    operator and are never rejected here. Deliberately does NOT apply the
+    structural ``filename`` / ``code_identifier`` gate so existing facts about
+    dotted technology names (e.g. ``llama.cpp``, ``Node.js``, ``Vue.js``,
+    ``.NET``) are never retroactively flagged as fact junk.
     """
     if manual:
         return None
     if fact is None or not fact.strip():
         return "empty_fact"
-    entity_reason = classify_entity(entity_name, allowlist=allowlist)
-    if entity_reason is not None:
-        return entity_reason
-    if _EMPTY_CONVO_FACT_RE.search(fact):
+    entity_text = (entity_name or "").strip()
+    al = allowlist if allowlist is not None else get_allowlist()
+    if entity_text and entity_text.lower() not in al:
+        if _IP_ADDR_RE.match(entity_text):
+            return "ip_address"
+        if _NUMERIC_ID_RE.match(entity_text):
+            return "numeric_id"
+        if _TEST_EVAL_ENTITY_RE.search(entity_text):
+            return "test_or_eval_artifact"
+    if _EMPTY_CONVO_FACT_RE.search(fact.strip()):
         return "empty_conversation"
     if _TEST_EVAL_FACT_RE.search(fact):
         return "test_or_eval_artifact"
@@ -256,20 +269,25 @@ def archive_dropped_fact(
     """Append a full lossless JSON record for a fact dropped by the junk filter.
 
     Junk-filtered facts are archived rather than discarded so an operator can
-    audit false positives and recover any entry. Best-effort: I/O failures are
-    logged loudly and never raise.
+    audit false positives and recover any entry. Secrets are redacted before
+    writing. Best-effort: I/O failures are logged loudly and never raise.
     """
+    from prometheus.security.log_redaction import redact_secrets
+
     target = path or _default_junk_archive_path()
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
+        raw_fact = fact.get("fact")
+        raw_entity = fact.get("entity_name")
+        raw_rel = fact.get("relationship")
         record = {
             "archived_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "reason": reason,
             "context": context,
             "entity_type": fact.get("entity_type"),
-            "entity_name": fact.get("entity_name"),
-            "relationship": fact.get("relationship"),
-            "fact": fact.get("fact"),
+            "entity_name": redact_secrets(raw_entity) if isinstance(raw_entity, str) else raw_entity,
+            "relationship": redact_secrets(raw_rel) if isinstance(raw_rel, str) else raw_rel,
+            "fact": redact_secrets(raw_fact) if isinstance(raw_fact, str) else raw_fact,
             "confidence": fact.get("confidence"),
             "tags": fact.get("tags", []),
             "source_event_ids": list(source_event_ids or fact.get("source_event_ids") or []),
@@ -298,11 +316,13 @@ def quarantine(
     reason: str,
     *,
     context: str = "",
+    fact: str | None = None,
     path: Path | None = None,
 ) -> None:
-    """Append a rejected entity candidate to the inspectable quarantine log.
+    """Append a rejected entity/fact candidate to the inspectable quarantine log.
 
-    Tab-separated: ``<iso-utc>\\t<reason>\\t<name>\\t<context>``. Failure to
+    Tab-separated: ``<iso-utc>\\t<reason>\\t<name>\\t<context>`` (plus optional
+    ``\\t<fact>`` when *fact* is supplied, redacted for secrets). Failure to
     write is logged loudly but never raises — quarantining must not break the
     extraction pass.
     """
@@ -313,6 +333,12 @@ def quarantine(
         line = f"{ts}\t{reason}\t{name!r}"
         if context:
             line += f"\t{context}"
+        if fact is not None:
+            from prometheus.security.log_redaction import redact_secrets
+
+            if not context:
+                line += "\t"
+            line += f"\t{redact_secrets(fact)!r}"
         with target.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
     except OSError:

@@ -38,7 +38,12 @@ import re
 import time
 from typing import TYPE_CHECKING, Callable
 
-from prometheus.memory.entity_validation import archive_dropped_fact, classify_fact, quarantine
+from prometheus.memory.entity_validation import (
+    archive_dropped_fact,
+    classify_entity,
+    classify_fact,
+    quarantine,
+)
 from prometheus.memory.store import EXTRACTOR_GLOBAL_SCOPE, MemoryStore
 from prometheus.utils.file_extract import owner_words
 
@@ -69,6 +74,7 @@ Rules:
 - Skip generic statements ("the user said hello").
 - Confidence >= 0.8: explicitly stated. 0.5-0.8: implied. < 0.5: uncertain.
 - Output ONLY JSON objects, one per line. No prose, no markdown.
+- If there are no facts worth extracting, output: []
 
 Messages:
 {messages}
@@ -76,6 +82,10 @@ Messages:
 
 _BATCH_SIZE = 15  # messages per extraction call
 _DEFAULT_CADENCE_SECONDS = 1800  # 30 minutes
+_DEFAULT_MAX_PARSE_FAILURES = 3  # consecutive format failures on one batch before skipping it
+_STUCK_ROWID_MARK = "extractor_stuck_rowid"
+_STUCK_COUNT_MARK = "extractor_stuck_count"
+_JSON_KEY_OPEN_RE = re.compile(r'\{\s*"')
 
 # ------------------------------------------------------------------
 # Extraction hygiene (2026-07 wiki-quality audit)
@@ -199,6 +209,7 @@ class MemoryExtractor:
         *,
         model: str = "default",
         batch_size: int = _BATCH_SIZE,
+        max_parse_failures: int = _DEFAULT_MAX_PARSE_FAILURES,
         post_extract_callback: Callable[[list[dict]], None] | None = None,
         signal_bus: object | None = None,
         telemetry: object | None = None,
@@ -210,6 +221,7 @@ class MemoryExtractor:
         self._provider = provider
         self._model = model
         self._batch_size = batch_size
+        self._max_parse_failures = max(1, int(max_parse_failures))
         self._post_extract_callback = post_extract_callback
         self._signal_bus = signal_bus
         self._last_run: float = 0.0
@@ -296,10 +308,16 @@ class MemoryExtractor:
         # row compacted before extraction reaches it is skipped AND the cursor
         # moves past it. Compaction is therefore still the deadline it always
         # was; this fix is about restarts, not about that race.
-        parts = conv_store.messages_after_id(
-            since_row_id, limit=500, session_id=session_id,
-            include_compacted=False,
-        )
+        try:
+            parts = conv_store.messages_after_id(
+                since_row_id, limit=500, session_id=session_id,
+                include_compacted=False, exclude_tombstoned=True,
+            )
+        except TypeError:
+            parts = conv_store.messages_after_id(
+                since_row_id, limit=500, session_id=session_id,
+                include_compacted=False,
+            )
         rows_read = parts  # the unfiltered read, for a held advance below
 
         # The cursor advances over EVERY row READ this pass — including rows
@@ -365,20 +383,20 @@ class MemoryExtractor:
             batch = messages[i : i + self._batch_size]
             result = await self._process_batch(batch)
             if result is None:
-                # The model call failed (outage, rate limit, timeout). Advancing
-                # past this batch would mark rows that were never mined as
-                # consumed, a permanent loss. So the cursor stops just below it,
-                # and the pass stops too: a later batch mined now could not be
-                # advanced past this one, and would be mined again on the retry.
-                # No retry limit: a long outage must not end in skipped rows.
+                # The model call failed (outage, rate limit, timeout) OR hit a
+                # format failure under its retry cap. Advancing past this batch
+                # would mark rows that were never mined as consumed, a permanent
+                # loss. So the cursor stops just below it, and the pass stops too:
+                # a later batch mined now could not be advanced past this one, and
+                # would be mined again on the retry.
                 held_at = min(m["row_id"] for m in batch)
                 max_row_by_scope = self._max_row_by_scope(
                     rows_read, session_id, below=held_at,
                 )
                 log.warning(
-                    "MemoryExtractor: model call failed for a batch of %d "
-                    "message(s); holding the cursor below rowid %d so they "
-                    "are retried next pass", len(batch), held_at,
+                    "MemoryExtractor: batch of %d message(s) failed; holding "
+                    "the cursor below rowid %d so they are retried next pass",
+                    len(batch), held_at,
                 )
                 break
             persisted, facts = result
@@ -602,24 +620,58 @@ class MemoryExtractor:
             return None
 
         facts, format_failed = self._parse_facts_result(raw)
+        row_ids = [int(m.get("row_id") or 0) for m in messages if m.get("row_id")]
+        rowid_min = min(row_ids) if row_ids else 0
+        rowid_max = max(row_ids) if row_ids else 0
         if format_failed:
             # JSON-shaped output that yielded zero valid facts (e.g. a
             # misconfigured grammar forcing tool-call JSON, or broken schema)
-            # is a failed extraction, not "nothing worth remembering". Record
-            # the failure in telemetry and return None so run_once holds the
-            # cursor instead of skipping the batch.
-            self._record_parse_failure(raw, len(messages))
+            # is a failed extraction, not "nothing worth remembering". Hold
+            # the cursor up to ``_max_parse_failures`` consecutive attempts on
+            # the same batch, then skip the poisoned batch so later sessions
+            # are never wedged forever.
+            consecutive = self._bump_stuck_batch(rowid_min)
+            skipped = consecutive >= self._max_parse_failures
+            self._record_parse_failure(
+                raw,
+                len(messages),
+                rowid_min=rowid_min,
+                rowid_max=rowid_max,
+                consecutive=consecutive,
+                skipped=skipped,
+            )
+            if skipped:
+                log.error(
+                    "MemoryExtractor: skipping batch rowids %d..%d after %d "
+                    "consecutive JSON parse failures so extraction does not wedge",
+                    rowid_min, rowid_max, consecutive,
+                )
+                self._clear_stuck_batch()
+                return 0, []
             return None
+
+        self._clear_stuck_batch()
         source_ids = [m["id"] for m in messages]
         persisted = 0
         persisted_facts: list[dict] = []
         for fact in facts:
+            entity_name = fact.get("entity_name", "")
+            fact_text = fact.get("fact")
+            # Never resurrect a fact explicitly deleted, retracted, or archived.
+            if (
+                isinstance(fact_text, str)
+                and hasattr(self._store, "is_fact_suppressed")
+                and self._store.is_fact_suppressed(str(entity_name), fact_text)
+            ):
+                log.debug(
+                    "MemoryExtractor: skipping suppressed fact for %r", entity_name
+                )
+                continue
             # Structural + junk gate: never persist paths, code identifiers,
             # test/eval artifacts, or empty-conversation meta chatter as facts.
             # Rejections are archived losslessly (never discarded) and logged
-            # to the quarantine log for auditability.
-            entity_name = fact.get("entity_name", "")
-            reason = classify_fact(entity_name, fact.get("fact"))
+            # with full fact text to the quarantine log for auditability.
+            reason = classify_entity(entity_name) or classify_fact(entity_name, fact_text)
             if reason is not None:
                 archive_dropped_fact(
                     fact,
@@ -627,7 +679,12 @@ class MemoryExtractor:
                     context="extractor",
                     source_event_ids=source_ids,
                 )
-                quarantine(str(entity_name), reason, context="extractor")
+                quarantine(
+                    str(entity_name),
+                    reason,
+                    context="extractor",
+                    fact=fact_text if isinstance(fact_text, str) else None,
+                )
                 continue
             # Near-duplicate folding: rewrite a paraphrase to the stored
             # canonical text so persist_memory's exact-normalized dedup merges
@@ -694,13 +751,56 @@ class MemoryExtractor:
             )
         return None
 
-    def _record_parse_failure(self, raw: str, batch_size: int) -> None:
+    def _bump_stuck_batch(self, rowid_min: int) -> int:
+        """Increment and return consecutive parse-failure count for *rowid_min*."""
+        try:
+            prev_row = self._store.get_mark(_STUCK_ROWID_MARK)
+            prev_cnt = self._store.get_mark(_STUCK_COUNT_MARK)
+            if prev_row is not None and int(prev_row) == int(rowid_min):
+                count = int(prev_cnt or 0) + 1
+            else:
+                count = 1
+            self._store.set_mark(_STUCK_ROWID_MARK, float(rowid_min))
+            self._store.set_mark(_STUCK_COUNT_MARK, float(count))
+            return count
+        except Exception:
+            # Minimal mock stores without store_marks fall back to in-memory tracking.
+            if getattr(self, "_mem_stuck_rowid", None) == rowid_min:
+                self._mem_stuck_count = getattr(self, "_mem_stuck_count", 0) + 1
+            else:
+                self._mem_stuck_rowid = rowid_min
+                self._mem_stuck_count = 1
+            return self._mem_stuck_count
+
+    def _clear_stuck_batch(self) -> None:
+        self._mem_stuck_rowid = None
+        self._mem_stuck_count = 0
+        try:
+            if self._store.get_mark(_STUCK_COUNT_MARK):
+                self._store.set_mark(_STUCK_COUNT_MARK, 0.0)
+        except Exception:
+            pass
+
+    def _record_parse_failure(
+        self,
+        raw: str,
+        batch_size: int,
+        *,
+        rowid_min: int = 0,
+        rowid_max: int = 0,
+        consecutive: int = 1,
+        skipped: bool = False,
+    ) -> None:
         """Record a JSON format failure in telemetry (best-effort, never raises)."""
         if self._telemetry is None:
             return
+        from prometheus.security.log_redaction import redact_secrets
+
+        safe_head = redact_secrets(raw[:120])
         exc = ValueError(
             f"MemoryExtractor: no facts parsed from {len(raw)} chars of "
             f"JSON-shaped model output"
+            + (f" (skipped rowids {rowid_min}..{rowid_max} after {consecutive} attempts)" if skipped else "")
         )
         try:
             if hasattr(self._telemetry, "record_silent_failure"):
@@ -711,7 +811,11 @@ class MemoryExtractor:
                     context={
                         "output_chars": len(raw),
                         "batch_size": batch_size,
-                        "head": raw[:120],
+                        "rowid_min": rowid_min,
+                        "rowid_max": rowid_max,
+                        "consecutive_failures": consecutive,
+                        "skipped": skipped,
+                        "head": safe_head,
                     },
                 )
             if hasattr(self._telemetry, "record_run"):
@@ -722,6 +826,10 @@ class MemoryExtractor:
                     summary={
                         "output_chars": len(raw),
                         "batch_size": batch_size,
+                        "rowid_min": rowid_min,
+                        "rowid_max": rowid_max,
+                        "consecutive_failures": consecutive,
+                        "skipped": skipped,
                     },
                     model=self._model,
                 )
@@ -786,12 +894,25 @@ class MemoryExtractor:
         return facts
 
     @staticmethod
-    def _parse_facts_result(raw: str) -> tuple[list[dict], bool]:
+    def _is_empty_json_reply(value: object) -> bool:
+        """True when a parsed JSON document cleanly means 'no facts here'."""
+        if value is None or value == [] or value == {}:
+            return True
+        if isinstance(value, dict):
+            # Wrapper envelopes like {"facts": []}, {"facts": null},
+            # {"entities": []}, {"memories": null}, etc.
+            return all(v in (None, [], {}) for v in value.values())
+        return False
+
+    @classmethod
+    def _parse_facts_result(cls, raw: str) -> tuple[list[dict], bool]:
         """Return ``(facts, format_failed)``.
 
         ``format_failed`` is True only when the model emitted JSON-shaped text
-        (containing ``{``) that yielded zero valid fact objects and was not a
-        well-formed empty reply (``[]`` or ``{"facts": []}``).
+        that yielded zero valid fact objects and was not a well-formed empty
+        reply (``[]``, ``{}``, ``{"facts": []}``, ``{"facts": null}``,
+        ``{"entities": []}``, etc.) or prose that merely contains braces
+        (e.g. ``"Nothing about {user} here."``).
         """
         required = {"entity_name", "fact"}
         text = raw.strip()
@@ -806,6 +927,8 @@ class MemoryExtractor:
             if lines and lines[-1].strip() == "```":
                 lines = lines[:-1]
             text = "\n".join(lines).strip()
+            if not text:
+                return [], False
 
         def valid_facts(value: object) -> list[dict]:
             if isinstance(value, dict):
@@ -821,6 +944,7 @@ class MemoryExtractor:
                 if isinstance(item, dict) and required.issubset(item)
             ]
 
+        parsed_any_json_obj = False
         # Preferred path: one complete JSON document (object or array).
         try:
             document = json.loads(text)
@@ -830,16 +954,18 @@ class MemoryExtractor:
             parsed = valid_facts(document)
             if parsed:
                 return parsed, False
-            if document == [] or (
-                isinstance(document, dict) and document.get("facts") == []
-            ):
+            if cls._is_empty_json_reply(document):
                 # The model's way of saying "nothing here", not a format failure.
                 return [], False
+            if isinstance(document, (dict, list)):
+                parsed_any_json_obj = True
 
         # Fallback: decode consecutive JSON values from prose/NDJSON. Unlike
         # splitlines(), raw_decode supports pretty-printed, multi-line objects.
         decoder = json.JSONDecoder()
         facts: list[dict] = []
+        all_decoded_empty = True
+        decoded_count = 0
         pos = 0
         while pos < len(text):
             start = text.find("{", pos)
@@ -850,16 +976,29 @@ class MemoryExtractor:
             except json.JSONDecodeError:
                 pos = start + 1
                 continue
+            decoded_count += 1
+            if not cls._is_empty_json_reply(obj):
+                all_decoded_empty = False
             facts.extend(valid_facts(obj))
             pos = end
-        if not facts and "{" in text:
+
+        if facts:
+            return facts, False
+        if decoded_count > 0 and all_decoded_empty:
+            return [], False
+
+        json_shaped = parsed_any_json_obj or decoded_count > 0 or bool(_JSON_KEY_OPEN_RE.search(text))
+        if json_shaped:
             # JSON-shaped output that yields nothing is a format failure, and
             # without this it reads exactly like "nothing worth remembering"
-            # (#798). A prose reply carries no brace and does not trip it.
+            # (#798). Prose (even with placeholder braces like "{user}") does
+            # not trip it.
+            from prometheus.security.log_redaction import redact_secrets
+
             log.warning(
                 "MemoryExtractor: no facts parsed from %d chars of JSON-shaped "
                 "model output; head: %r",
-                len(raw), raw[:120],
+                len(raw), redact_secrets(raw[:120]),
             )
             return [], True
-        return facts, False
+        return [], False
