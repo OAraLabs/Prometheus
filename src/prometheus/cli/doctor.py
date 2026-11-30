@@ -1474,13 +1474,17 @@ def check_memory_extraction_yield(
             ).fetchall()
             parse_failures = len(pf_rows)
             skipped_batches = 0
+            systemic_holds = 0
             for (sj,) in pf_rows:
                 if not sj:
                     continue
                 try:
                     data = json.loads(sj)
-                    if isinstance(data, dict) and data.get("skipped"):
-                        skipped_batches += 1
+                    if isinstance(data, dict):
+                        if data.get("skipped"):
+                            skipped_batches += 1
+                        if data.get("systemic"):
+                            systemic_holds += 1
                 except ValueError:
                     pass
         finally:
@@ -1491,7 +1495,12 @@ def check_memory_extraction_yield(
             message=f"could not read telemetry.db ({type(exc).__name__}: {exc}){junk_suffix}",
         )
 
-    if len(runs) < min_runs and parse_failures < min_parse_failures and skipped_batches == 0:
+    if (
+        len(runs) < min_runs
+        and parse_failures < min_parse_failures
+        and skipped_batches == 0
+        and systemic_holds == 0
+    ):
         transient = f"; {parse_failures} transient parse failure" if parse_failures else ""
         return DiagnosticCheck(
             name="Memory extraction yield", category="resources", status="ok",
@@ -1549,7 +1558,9 @@ def check_memory_extraction_yield(
         except (OSError, ValueError, sqlite3.Error):
             new_user_messages = None
 
-    repeated_parse_failure = parse_failures >= min_parse_failures or skipped_batches > 0
+    repeated_parse_failure = (
+        parse_failures >= min_parse_failures or skipped_batches > 0 or systemic_holds > 0
+    )
     zero_yield = (
         len(runs) >= min_runs
         and (latest_activity_ts is None or latest_activity_ts < window_floor)
@@ -1560,7 +1571,9 @@ def check_memory_extraction_yield(
         parts: list[str] = []
         if zero_yield:
             parts.append(f"0 facts persisted or refreshed across the last {len(runs)} extraction run(s)")
-        if skipped_batches > 0:
+        if systemic_holds > 0:
+            parts.append(f"systemic JSON parse failure holding cursor ({systemic_holds} hold event(s))")
+        elif skipped_batches > 0:
             parts.append(f"{skipped_batches} batch(es) skipped after repeated parse failures")
         elif parse_failures > 0:
             parts.append(f"{parse_failures} JSON parse failure(s) in recent window")

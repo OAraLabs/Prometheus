@@ -102,24 +102,28 @@ def add_memory_repair_subparser(subparsers: argparse._SubParsersAction) -> None:
 
 
 def run_memory_repair(args: argparse.Namespace) -> int:
-    plan = plan_memory_repair(
-        memory_db=args.memory_db,
-        lcm_db=args.lcm_db,
-        wiki_root=args.wiki_root,
-        archive_root=args.archive_root,
-        config_path=args.config,
-        baseline_from=args.baseline_from,
-        baseline_confidence=args.baseline_confidence,
-        stale_days=args.stale_days,
-        decay_rate=args.decay_rate,
-        min_confidence=args.min_confidence,
-        rewind_to_rowid=args.rewind_to_rowid,
-        rewind_since=args.rewind_since,
-        allow_full_rewind=args.allow_full_rewind,
-        no_rewind=args.no_rewind,
-        no_archive=args.no_archive,
-        no_recompute=args.no_recompute,
-    )
+    try:
+        plan = plan_memory_repair(
+            memory_db=args.memory_db,
+            lcm_db=args.lcm_db,
+            wiki_root=args.wiki_root,
+            archive_root=args.archive_root,
+            config_path=args.config,
+            baseline_from=args.baseline_from,
+            baseline_confidence=args.baseline_confidence,
+            stale_days=args.stale_days,
+            decay_rate=args.decay_rate,
+            min_confidence=args.min_confidence,
+            rewind_to_rowid=args.rewind_to_rowid,
+            rewind_since=args.rewind_since,
+            allow_full_rewind=args.allow_full_rewind,
+            no_rewind=args.no_rewind,
+            no_archive=args.no_archive,
+            no_recompute=args.no_recompute,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 1
 
     if not plan.memory_db.exists():
         print(f"memory.db not found at {plan.memory_db}")
@@ -138,7 +142,7 @@ def run_memory_repair(args: argparse.Namespace) -> int:
     print(f"  junk wiki pages        {len(plan.junk_wiki_pages):6d}  (moved to archive, never deleted)")
     print(f"  manual /note restore   {plan.manual_restore_count:6d}  (-> confidence 1.0)")
     base_note = (
-        f"from {plan.baseline_from.name} capped at {args.baseline_confidence}"
+        f"exact pre-decay from {plan.baseline_from.name} (fallback {args.baseline_confidence})"
         if plan.baseline_from
         else f"conservative baseline {args.baseline_confidence}"
     )

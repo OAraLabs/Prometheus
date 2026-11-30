@@ -119,7 +119,7 @@ class MemoryConsolidator:
                         to_delete.add(remove["id"])
 
             for mid in to_delete:
-                self._store.delete_memory(mid, record_suppression=False)
+                self._store.delete_memory(mid, record_rewind_guard=False)
                 merged += 1
 
         return merged
@@ -183,6 +183,6 @@ class MemoryConsolidator:
             if mem.get("manual"):
                 continue
             if mem["confidence"] < self._min_confidence:
-                self._store.delete_memory(mem["id"], record_suppression=False)
+                self._store.delete_memory(mem["id"], record_rewind_guard=False)
                 removed += 1
         return removed

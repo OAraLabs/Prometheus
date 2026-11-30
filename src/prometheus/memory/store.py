@@ -6,6 +6,7 @@ Schema mirrors OpenClaw's proven memories table structure.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -707,7 +708,7 @@ class MemoryStore:
                 sources |= set(json.loads(loser["source_event_ids"] or "[]"))
                 mentions += loser["mention_count"]
                 conf = max(conf, loser["confidence"])
-                self.delete_memory(loser["id"], record_suppression=False)
+                self.delete_memory(loser["id"], record_rewind_guard=False)
                 removed += 1
             self.update_memory(
                 survivor["id"],
@@ -844,94 +845,205 @@ class MemoryStore:
 
         self._write(_op)
 
-    @staticmethod
-    def fact_suppression_hash(entity_name: str, fact: str) -> str:
-        """One-way SHA-256 digest of a normalized (entity_name, fact) pair.
+    _REWIND_GUARD_KEY_ID = 1
 
-        Used to prevent cursor rewinds from resurrecting facts the owner
-        deleted in the memory editor, retracted, or archived via repair,
-        without keeping deleted fact plaintext on disk.
+    @staticmethod
+    def _ensure_rewind_guard_tables(conn: sqlite3.Connection) -> None:
+        """Lazily create private rewind-guard tables inside ``memory.db``.
+
+        Created only when a deletion/repair guard is actually written, so a
+        fresh store's schema stays unchanged and no loose sidecar file ever
+        touches disk. Neither table contains plaintext or TEXT columns.
         """
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS store_keys ("
+            "key_id INTEGER PRIMARY KEY, "
+            "key BLOB NOT NULL, "
+            "created_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS deleted_fact_guards ("
+            "digest BLOB PRIMARY KEY, "
+            "deleted_at REAL NOT NULL, "
+            "max_message_rowid INTEGER NOT NULL DEFAULT 0)"
+        )
+
+    @classmethod
+    def _get_or_create_guard_key(cls, conn: sqlite3.Connection) -> bytes:
+        cls._ensure_rewind_guard_tables(conn)
+        row = conn.execute(
+            "SELECT key FROM store_keys WHERE key_id = ?",
+            (cls._REWIND_GUARD_KEY_ID,),
+        ).fetchone()
+        if row is not None:
+            return bytes(row["key"])
+        key = os.urandom(32)
+        conn.execute(
+            "INSERT INTO store_keys (key_id, key, created_at) VALUES (?, ?, ?)",
+            (cls._REWIND_GUARD_KEY_ID, key, time.time()),
+        )
+        return key
+
+    @classmethod
+    def _get_guard_key(cls, conn: sqlite3.Connection) -> bytes | None:
+        has_keys = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='store_keys'"
+        ).fetchone()
+        if not has_keys:
+            return None
+        row = conn.execute(
+            "SELECT key FROM store_keys WHERE key_id = ?",
+            (cls._REWIND_GUARD_KEY_ID,),
+        ).fetchone()
+        return bytes(row["key"]) if row is not None else None
+
+    @staticmethod
+    def _rewind_guard_digest(key: bytes, entity_name: str, fact: str) -> bytes:
+        """Keyed HMAC-SHA256 digest of a normalized ``(entity_name, fact)`` pair."""
         norm_entity = " ".join((entity_name or "").casefold().split())
         norm_fact = " ".join((fact or "").casefold().split())
-        return hashlib.sha256(f"{norm_entity}\x00{norm_fact}".encode("utf-8")).hexdigest()
+        return hmac.new(
+            key,
+            f"{norm_entity}\x00{norm_fact}".encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
 
-    @property
-    def _suppression_path(self) -> Path | None:
-        if str(self._db_path) == ":memory:":
-            return None
-        return self._db_path.with_name("memory-suppressed-hashes.txt")
+    @staticmethod
+    def _current_max_cursor(conn: sqlite3.Connection) -> int:
+        has_cursors = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extractor_cursors'"
+        ).fetchone()
+        if not has_cursors:
+            return 0
+        row = conn.execute(
+            "SELECT COALESCE(MAX(last_row_id), 0) FROM extractor_cursors"
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
 
-    def _load_suppressed_hashes(self) -> set[str]:
-        cached = getattr(self, "_suppressed_hashes_cache", None)
-        path = self._suppression_path
-        if path is None:
-            return set() if cached is None else set(cached)
-        if not path.exists():
-            return set() if cached is None else set(cached)
-        try:
-            mtime = path.stat().st_mtime
-            if cached is not None and getattr(self, "_suppressed_hashes_mtime", None) == mtime:
-                return set(cached)
-            hashes = {
-                line.strip()
-                for line in path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            }
-            self._suppressed_hashes_cache = hashes
-            self._suppressed_hashes_mtime = mtime
-            return set(hashes)
-        except OSError:
-            return set() if cached is None else set(cached)
+    def record_rewind_guard(
+        self,
+        entity_name: str,
+        fact: str,
+        *,
+        deleted_at: float | None = None,
+        max_message_rowid: int | None = None,
+    ) -> None:
+        """Record a DB-private keyed rewind guard for *(entity_name, fact)*.
 
-    def record_suppressed_fact(self, entity_name: str, fact: str) -> None:
-        """Record a one-way digest so a future re-mine will not resurrect this fact."""
-        digest = self.fact_suppression_hash(entity_name, fact)
-        with self._lock:
-            existing = self._load_suppressed_hashes()
-            if digest in existing:
-                return
-            existing.add(digest)
-            self._suppressed_hashes_cache = existing
-            path = self._suppression_path
-            if path is not None:
-                try:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with path.open("a", encoding="utf-8") as fh:
-                        fh.write(digest + "\n")
-                    self._suppressed_hashes_mtime = path.stat().st_mtime
-                except OSError:
-                    log.warning("Could not write fact suppression hash to %s", path, exc_info=True)
-
-    def is_fact_suppressed(self, entity_name: str, fact: str) -> bool:
-        """True if *(entity_name, fact)* was explicitly deleted/retracted/archived."""
-        digest = self.fact_suppression_hash(entity_name, fact)
-        with self._lock:
-            return digest in self._load_suppressed_hashes()
-
-    def delete_memory(self, memory_id: str, *, record_suppression: bool = True) -> None:
-        """Delete a memory (its FTS entry follows via the AD trigger).
-
-        By default records a one-way suppression hash so an extractor cursor
-        rewind will not resurrect an owner-deleted fact. Internal dedup/decay
-        callers pass ``record_suppression=False``.
+        Applies ONLY during a cursor rewind to messages older than *deleted_at*
+        (and at or below *max_message_rowid* when known). A fact spoken again in
+        a newer conversation is re-learned normally.
         """
-        deleted_pair: tuple[str, str] | None = None
+        ts = time.time() if deleted_at is None else float(deleted_at)
 
         def _op(conn):
-            nonlocal deleted_pair
-            if record_suppression:
+            key = self._get_or_create_guard_key(conn)
+            digest = self._rewind_guard_digest(key, entity_name, fact)
+            cutoff_rowid = (
+                self._current_max_cursor(conn)
+                if max_message_rowid is None
+                else max(0, int(max_message_rowid))
+            )
+            conn.execute(
+                "INSERT INTO deleted_fact_guards (digest, deleted_at, max_message_rowid) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(digest) DO UPDATE SET "
+                "deleted_at = MAX(deleted_at, excluded.deleted_at), "
+                "max_message_rowid = MAX(max_message_rowid, excluded.max_message_rowid)",
+                (digest, ts, cutoff_rowid),
+            )
+
+        self._write(_op)
+
+    def is_fact_rewind_suppressed(
+        self,
+        entity_name: str,
+        fact: str,
+        *,
+        batch_max_timestamp: float | None = None,
+        batch_max_rowid: int | None = None,
+    ) -> bool:
+        """True only if *(entity_name, fact)* has a rewind guard AND the batch
+        being mined predates that deletion.
+
+        Messages newer than ``deleted_at`` (or with rowid above the cursor at
+        deletion time) are NEVER suppressed so re-learning in new chats works.
+        """
+        if batch_max_timestamp is None and batch_max_rowid is None:
+            return False
+
+        def _op(conn):
+            key = self._get_guard_key(conn)
+            if key is None:
+                return None
+            has_guards = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deleted_fact_guards'"
+            ).fetchone()
+            if not has_guards:
+                return None
+            digest = self._rewind_guard_digest(key, entity_name, fact)
+            return conn.execute(
+                "SELECT deleted_at, max_message_rowid FROM deleted_fact_guards WHERE digest = ?",
+                (digest,),
+            ).fetchone()
+
+        row = self._read(_op)
+        if row is None:
+            return False
+        deleted_at = float(row["deleted_at"])
+        guard_rowid = int(row["max_message_rowid"] or 0)
+        if batch_max_timestamp is not None and float(batch_max_timestamp) > deleted_at:
+            return False
+        if guard_rowid > 0 and batch_max_rowid is not None and int(batch_max_rowid) > guard_rowid:
+            return False
+        return True
+
+    def delete_memory(
+        self,
+        memory_id: str,
+        *,
+        record_rewind_guard: bool = True,
+        deleted_at: float | None = None,
+        max_message_rowid: int | None = None,
+    ) -> None:
+        """Delete a memory (its FTS entry follows via the AD trigger).
+
+        When ``record_rewind_guard=True`` (the default for direct user deletes),
+        records a DB-private keyed rewind guard scoped to messages older than
+        the deletion so a ``memory-repair`` rewind cannot resurrect it while
+        new chats can still re-learn it. Internal dedup/decay callers pass
+        ``record_rewind_guard=False``.
+        """
+        ts = time.time() if deleted_at is None else float(deleted_at)
+
+        def _op(conn):
+            pair: tuple[str, str] | None = None
+            if record_rewind_guard:
                 row = conn.execute(
                     "SELECT entity_name, fact FROM memories WHERE id = ?",
                     (memory_id,),
                 ).fetchone()
                 if row is not None:
-                    deleted_pair = (str(row["entity_name"] or ""), str(row["fact"] or ""))
+                    pair = (str(row["entity_name"] or ""), str(row["fact"] or ""))
             conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            if pair is not None:
+                key = self._get_or_create_guard_key(conn)
+                digest = self._rewind_guard_digest(key, pair[0], pair[1])
+                cutoff_rowid = (
+                    self._current_max_cursor(conn)
+                    if max_message_rowid is None
+                    else max(0, int(max_message_rowid))
+                )
+                conn.execute(
+                    "INSERT INTO deleted_fact_guards (digest, deleted_at, max_message_rowid) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(digest) DO UPDATE SET "
+                    "deleted_at = MAX(deleted_at, excluded.deleted_at), "
+                    "max_message_rowid = MAX(max_message_rowid, excluded.max_message_rowid)",
+                    (digest, ts, cutoff_rowid),
+                )
 
         self._write(_op)
-        if deleted_pair is not None:
-            self.record_suppressed_fact(deleted_pair[0], deleted_pair[1])
 
     # ------------------------------------------------------------------
     # Retraction (an owner's explicit purge of a chat)
@@ -1001,19 +1113,40 @@ class MemoryStore:
         strip_set = set(strip_message_ids)
         summary_list = list(dict.fromkeys(legacy_summary_ids))
 
-        retracted_pairs: list[tuple[str, str]] = []
-
         def _op(conn):
             counts = {"deleted": 0, "rewritten": 0, "legacy_messages": 0,
                       "legacy_summaries": 0, "cursors": 0}
+            guard_key = self._get_guard_key(conn)
+            has_guards = bool(
+                guard_key is not None
+                and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deleted_fact_guards'"
+                ).fetchone()
+            )
             for start in range(0, len(delete_list), 500):
                 chunk = delete_list[start : start + 500]
                 placeholders = ",".join("?" * len(chunk))
-                for row in conn.execute(
-                    f"SELECT entity_name, fact FROM memories WHERE id IN ({placeholders})",  # noqa: S608
-                    chunk,
-                ):
-                    retracted_pairs.append((str(row["entity_name"] or ""), str(row["fact"] or "")))
+                if has_guards and guard_key is not None:
+                    # Purge must leave zero trace and never block re-learning:
+                    # drop any pre-existing rewind guard for retracted facts.
+                    digests = [
+                        (
+                            self._rewind_guard_digest(
+                                guard_key,
+                                str(row["entity_name"] or ""),
+                                str(row["fact"] or ""),
+                            ),
+                        )
+                        for row in conn.execute(
+                            f"SELECT entity_name, fact FROM memories WHERE id IN ({placeholders})",  # noqa: S608
+                            chunk,
+                        )
+                    ]
+                    if digests:
+                        conn.executemany(
+                            "DELETE FROM deleted_fact_guards WHERE digest = ?",
+                            digests,
+                        )
                 counts["deleted"] += conn.execute(
                     f"DELETE FROM memories WHERE id IN ({placeholders})",  # noqa: S608
                     chunk,
@@ -1079,8 +1212,6 @@ class MemoryStore:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._conn.execute("VACUUM")
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        for entity_name, fact_text in retracted_pairs:
-            self.record_suppressed_fact(entity_name, fact_text)
         return counts
 
     def get_memory(self, memory_id: str) -> dict | None:

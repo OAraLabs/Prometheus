@@ -32,6 +32,7 @@ never written to directly from here.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -83,9 +84,21 @@ Messages:
 _BATCH_SIZE = 15  # messages per extraction call
 _DEFAULT_CADENCE_SECONDS = 1800  # 30 minutes
 _DEFAULT_MAX_PARSE_FAILURES = 3  # consecutive format failures on one batch before skipping it
-_STUCK_ROWID_MARK = "extractor_stuck_rowid"
-_STUCK_COUNT_MARK = "extractor_stuck_count"
+_STUCK_ROWID_MARK_PREFIX = "extractor_stuck_rowid:"
+_STUCK_COUNT_MARK_PREFIX = "extractor_stuck_count:"
+_LAST_SKIP_ROWID_MARK_PREFIX = "extractor_last_skip_rowid:"
 _JSON_KEY_OPEN_RE = re.compile(r'\{\s*"')
+
+
+def _supports_exclude_tombstoned(fn: object) -> bool:
+    """Return True if *fn* accepts ``exclude_tombstoned`` (or ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return "exclude_tombstoned" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 # ------------------------------------------------------------------
 # Extraction hygiene (2026-07 wiki-quality audit)
@@ -308,16 +321,14 @@ class MemoryExtractor:
         # row compacted before extraction reaches it is skipped AND the cursor
         # moves past it. Compaction is therefore still the deadline it always
         # was; this fix is about restarts, not about that race.
-        try:
-            parts = conv_store.messages_after_id(
-                since_row_id, limit=500, session_id=session_id,
-                include_compacted=False, exclude_tombstoned=True,
-            )
-        except TypeError:
-            parts = conv_store.messages_after_id(
-                since_row_id, limit=500, session_id=session_id,
-                include_compacted=False,
-            )
+        read_kwargs: dict[str, object] = {
+            "limit": 500,
+            "session_id": session_id,
+            "include_compacted": False,
+        }
+        if _supports_exclude_tombstoned(conv_store.messages_after_id):
+            read_kwargs["exclude_tombstoned"] = True
+        parts = conv_store.messages_after_id(since_row_id, **read_kwargs)
         rows_read = parts  # the unfiltered read, for a held advance below
 
         # The cursor advances over EVERY row READ this pass — including rows
@@ -377,11 +388,12 @@ class MemoryExtractor:
             log.debug("MemoryExtractor: no new user-provenance messages to process")
             return 0, []
 
+        scope_key = session_id if session_id is not None else EXTRACTOR_GLOBAL_SCOPE
         total_persisted = 0
         all_facts: list[dict] = []
         for i in range(0, len(messages), self._batch_size):
             batch = messages[i : i + self._batch_size]
-            result = await self._process_batch(batch)
+            result = await self._process_batch(batch, scope_key=scope_key)
             if result is None:
                 # The model call failed (outage, rate limit, timeout) OR hit a
                 # format failure under its retry cap. Advancing past this batch
@@ -547,6 +559,8 @@ class MemoryExtractor:
         for scope, row_id in max_row_by_scope.items():
             try:
                 self._store.set_extractor_cursor(scope, row_id)
+                if row_id > 0:
+                    self._clear_stuck_batch(scope, cursor_rowid=row_id)
             except Exception:
                 log.warning(
                     "MemoryExtractor: failed to advance cursor for scope %r to "
@@ -602,7 +616,10 @@ class MemoryExtractor:
     # ------------------------------------------------------------------
 
     async def _process_batch(
-        self, messages: list[dict],
+        self,
+        messages: list[dict],
+        *,
+        scope_key: str = EXTRACTOR_GLOBAL_SCOPE,
     ) -> tuple[int, list[dict]] | None:
         """Send one batch to the LLM and persist extracted facts.
 
@@ -628,10 +645,14 @@ class MemoryExtractor:
             # misconfigured grammar forcing tool-call JSON, or broken schema)
             # is a failed extraction, not "nothing worth remembering". Hold
             # the cursor up to ``_max_parse_failures`` consecutive attempts on
-            # the same batch, then skip the poisoned batch so later sessions
-            # are never wedged forever.
-            consecutive = self._bump_stuck_batch(rowid_min)
-            skipped = consecutive >= self._max_parse_failures
+            # the same batch, then skip a single poisoned batch so later
+            # sessions are not wedged. If the very next batch after a skip ALSO
+            # reaches the cap with no success in between, treat it as a systemic
+            # format failure and hold instead of chewing through history.
+            consecutive = self._bump_stuck_batch(scope_key, rowid_min)
+            at_cap = consecutive >= self._max_parse_failures
+            systemic = at_cap and self._has_unrecovered_skip(scope_key)
+            skipped = at_cap and not systemic
             self._record_parse_failure(
                 raw,
                 len(messages),
@@ -639,32 +660,60 @@ class MemoryExtractor:
                 rowid_max=rowid_max,
                 consecutive=consecutive,
                 skipped=skipped,
+                systemic=systemic,
             )
+            if systemic:
+                log.error(
+                    "MemoryExtractor: systemic JSON parse failure in scope %r "
+                    "(batch rowids %d..%d reached %d failures right after a prior "
+                    "skipped batch); holding cursor instead of skipping history",
+                    scope_key, rowid_min, rowid_max, consecutive,
+                )
+                return None
             if skipped:
                 log.error(
-                    "MemoryExtractor: skipping batch rowids %d..%d after %d "
+                    "MemoryExtractor: skipping batch rowids %d..%d in scope %r after %d "
                     "consecutive JSON parse failures so extraction does not wedge",
-                    rowid_min, rowid_max, consecutive,
+                    rowid_min, rowid_max, scope_key, consecutive,
                 )
-                self._clear_stuck_batch()
+                self._mark_batch_skipped(scope_key, rowid_max or rowid_min)
+                self._clear_stuck_batch(scope_key, batch_rowid_min=rowid_min)
                 return 0, []
             return None
 
-        self._clear_stuck_batch()
+        # Only clear this scope's stuck counter if THIS exact stuck batch
+        # succeeded; unrelated successes never wipe another batch's or scope's
+        # failure count. Any successful parse clears the systemic-skip flag for
+        # this scope.
+        self._clear_stuck_batch(scope_key, batch_rowid_min=rowid_min)
+        self._clear_last_skip(scope_key)
+        timestamps = [
+            float(m["timestamp"])
+            for m in messages
+            if m.get("timestamp") is not None
+        ]
+        batch_max_ts = max(timestamps) if timestamps else None
+        batch_max_rowid = rowid_max if rowid_max > 0 else None
         source_ids = [m["id"] for m in messages]
         persisted = 0
         persisted_facts: list[dict] = []
         for fact in facts:
             entity_name = fact.get("entity_name", "")
             fact_text = fact.get("fact")
-            # Never resurrect a fact explicitly deleted, retracted, or archived.
+            # Rewind-only guard: never resurrect a deleted/archived fact from
+            # messages older than the deletion. Newer messages re-learn normally.
             if (
                 isinstance(fact_text, str)
-                and hasattr(self._store, "is_fact_suppressed")
-                and self._store.is_fact_suppressed(str(entity_name), fact_text)
+                and hasattr(self._store, "is_fact_rewind_suppressed")
+                and self._store.is_fact_rewind_suppressed(
+                    str(entity_name),
+                    fact_text,
+                    batch_max_timestamp=batch_max_ts,
+                    batch_max_rowid=batch_max_rowid,
+                )
             ):
                 log.debug(
-                    "MemoryExtractor: skipping suppressed fact for %r", entity_name
+                    "MemoryExtractor: skipping rewind-suppressed fact for %r", entity_name
                 )
                 continue
             # Structural + junk gate: never persist paths, code identifiers,
@@ -751,33 +800,103 @@ class MemoryExtractor:
             )
         return None
 
-    def _bump_stuck_batch(self, rowid_min: int) -> int:
-        """Increment and return consecutive parse-failure count for *rowid_min*."""
+    @staticmethod
+    def _stuck_marks(scope_key: str) -> tuple[str, str, str]:
+        return (
+            f"{_STUCK_ROWID_MARK_PREFIX}{scope_key}",
+            f"{_STUCK_COUNT_MARK_PREFIX}{scope_key}",
+            f"{_LAST_SKIP_ROWID_MARK_PREFIX}{scope_key}",
+        )
+
+    def _bump_stuck_batch(self, scope_key: str, rowid_min: int) -> int:
+        """Increment and return consecutive parse-failure count for *(scope_key, rowid_min)*."""
+        rowid_mark, count_mark, _ = self._stuck_marks(scope_key)
         try:
-            prev_row = self._store.get_mark(_STUCK_ROWID_MARK)
-            prev_cnt = self._store.get_mark(_STUCK_COUNT_MARK)
-            if prev_row is not None and int(prev_row) == int(rowid_min):
+            prev_row = self._store.get_mark(rowid_mark)
+            prev_cnt = self._store.get_mark(count_mark)
+            if prev_row is not None and int(prev_row) == int(rowid_min) and int(prev_cnt or 0) > 0:
                 count = int(prev_cnt or 0) + 1
             else:
                 count = 1
-            self._store.set_mark(_STUCK_ROWID_MARK, float(rowid_min))
-            self._store.set_mark(_STUCK_COUNT_MARK, float(count))
+            self._store.set_mark(rowid_mark, float(rowid_min))
+            self._store.set_mark(count_mark, float(count))
             return count
         except Exception:
-            # Minimal mock stores without store_marks fall back to in-memory tracking.
-            if getattr(self, "_mem_stuck_rowid", None) == rowid_min:
-                self._mem_stuck_count = getattr(self, "_mem_stuck_count", 0) + 1
+            # Minimal mock stores without store_marks fall back to per-scope in-memory tracking.
+            mem = getattr(self, "_mem_stuck", None)
+            if mem is None:
+                mem = {}
+                self._mem_stuck = mem
+            prev = mem.get(scope_key)
+            if prev is not None and prev[0] == rowid_min and prev[1] > 0:
+                count = prev[1] + 1
             else:
-                self._mem_stuck_rowid = rowid_min
-                self._mem_stuck_count = 1
-            return self._mem_stuck_count
+                count = 1
+            mem[scope_key] = (rowid_min, count)
+            return count
 
-    def _clear_stuck_batch(self) -> None:
-        self._mem_stuck_rowid = None
-        self._mem_stuck_count = 0
+    def _clear_stuck_batch(
+        self,
+        scope_key: str,
+        *,
+        batch_rowid_min: int | None = None,
+        cursor_rowid: int | None = None,
+    ) -> None:
+        """Clear *scope_key*'s stuck counter ONLY if that exact stuck batch
+        succeeded or the scope's cursor has moved to/past the stuck rowid."""
+        rowid_mark, count_mark, _ = self._stuck_marks(scope_key)
+        mem = getattr(self, "_mem_stuck", None)
+        if isinstance(mem, dict) and scope_key in mem:
+            stuck_row, stuck_cnt = mem[scope_key]
+            if stuck_cnt > 0 and (
+                (batch_rowid_min is not None and int(batch_rowid_min) == int(stuck_row))
+                or (cursor_rowid is not None and int(cursor_rowid) >= int(stuck_row))
+            ):
+                mem.pop(scope_key, None)
         try:
-            if self._store.get_mark(_STUCK_COUNT_MARK):
-                self._store.set_mark(_STUCK_COUNT_MARK, 0.0)
+            stuck_cnt = self._store.get_mark(count_mark)
+            if not stuck_cnt:
+                return
+            stuck_row = self._store.get_mark(rowid_mark)
+            if stuck_row is None:
+                return
+            if (
+                (batch_rowid_min is not None and int(batch_rowid_min) == int(stuck_row))
+                or (cursor_rowid is not None and int(cursor_rowid) >= int(stuck_row))
+            ):
+                self._store.set_mark(count_mark, 0.0)
+        except Exception:
+            pass
+
+    def _has_unrecovered_skip(self, scope_key: str) -> bool:
+        _, _, skip_mark = self._stuck_marks(scope_key)
+        try:
+            val = self._store.get_mark(skip_mark)
+            return bool(val and float(val) > 0.0)
+        except Exception:
+            mem = getattr(self, "_mem_last_skip", None)
+            return bool(isinstance(mem, dict) and mem.get(scope_key, 0) > 0)
+
+    def _mark_batch_skipped(self, scope_key: str, rowid: int) -> None:
+        _, _, skip_mark = self._stuck_marks(scope_key)
+        marker = max(1, int(rowid))
+        try:
+            self._store.set_mark(skip_mark, float(marker))
+        except Exception:
+            mem = getattr(self, "_mem_last_skip", None)
+            if mem is None:
+                mem = {}
+                self._mem_last_skip = mem
+            mem[scope_key] = marker
+
+    def _clear_last_skip(self, scope_key: str) -> None:
+        _, _, skip_mark = self._stuck_marks(scope_key)
+        mem = getattr(self, "_mem_last_skip", None)
+        if isinstance(mem, dict):
+            mem.pop(scope_key, None)
+        try:
+            if self._store.get_mark(skip_mark):
+                self._store.set_mark(skip_mark, 0.0)
         except Exception:
             pass
 
@@ -790,6 +909,7 @@ class MemoryExtractor:
         rowid_max: int = 0,
         consecutive: int = 1,
         skipped: bool = False,
+        systemic: bool = False,
     ) -> None:
         """Record a JSON format failure in telemetry (best-effort, never raises)."""
         if self._telemetry is None:
@@ -797,10 +917,17 @@ class MemoryExtractor:
         from prometheus.security.log_redaction import redact_secrets
 
         safe_head = redact_secrets(raw[:120])
+        suffix = ""
+        if systemic:
+            suffix = (
+                f" (systemic format failure — holding rowids {rowid_min}..{rowid_max} "
+                f"after {consecutive} attempts)"
+            )
+        elif skipped:
+            suffix = f" (skipped rowids {rowid_min}..{rowid_max} after {consecutive} attempts)"
         exc = ValueError(
             f"MemoryExtractor: no facts parsed from {len(raw)} chars of "
-            f"JSON-shaped model output"
-            + (f" (skipped rowids {rowid_min}..{rowid_max} after {consecutive} attempts)" if skipped else "")
+            f"JSON-shaped model output{suffix}"
         )
         try:
             if hasattr(self._telemetry, "record_silent_failure"):
@@ -815,6 +942,7 @@ class MemoryExtractor:
                         "rowid_max": rowid_max,
                         "consecutive_failures": consecutive,
                         "skipped": skipped,
+                        "systemic": systemic,
                         "head": safe_head,
                     },
                 )
@@ -830,6 +958,7 @@ class MemoryExtractor:
                         "rowid_max": rowid_max,
                         "consecutive_failures": consecutive,
                         "skipped": skipped,
+                        "systemic": systemic,
                     },
                     model=self._model,
                 )

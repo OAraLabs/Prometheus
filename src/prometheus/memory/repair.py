@@ -13,9 +13,9 @@ Repairs performed (each reversible via the backup + timestamped archive):
    ``code_identifier`` checks, so existing ``llama.cpp`` / ``Node.js`` /
    ``Vue.js`` facts stay intact) is written to ``<archive>/archived_facts.jsonl``
    before being removed from ``memories`` (with ``memories_fts`` rebuilt and
-   suppression hashes recorded so a rewind cannot resurrect them). Junk wiki
-   pages and noisy insight pages are moved into ``<archive>/wiki/`` before
-   regenerating ``index.md``.
+   DB-private keyed rewind guards recorded in ``memory.db`` so a rewind of older
+   messages cannot resurrect them). Junk wiki pages and noisy insight pages are
+   moved into ``<archive>/wiki/`` before regenerating ``index.md``.
 2. **Recompute decayed confidence.** Restores ``manual=1`` (``/note``) rows to
    ``1.0`` and recomputes elapsed-time confidence for non-manual rows sitting
    at or below ``min_confidence`` without ever exceeding a fact's original
@@ -46,6 +46,7 @@ from typing import Any
 
 import yaml
 
+from prometheus.config.defaults import config_search_paths
 from prometheus.config.paths import (
     config_dir_path,
     lcm_db_path,
@@ -63,6 +64,7 @@ DEFAULT_STALE_DAYS = 90
 DEFAULT_DECAY_RATE = 0.05
 DEFAULT_MIN_CONFIDENCE = 0.1
 DEFAULT_MAX_INSIGHT_ENTITIES = 50
+DEFAULT_HEALTH_PORT = 8005
 REPAIR_REWIND_MARK = "memory_repair_last_rewind_rowid"
 
 
@@ -116,13 +118,13 @@ def _stamp() -> str:
 
 
 def _load_config_dict(config_path: Path | None = None) -> dict[str, Any]:
-    """Best-effort read of ``prometheus.yaml`` (returns ``{}`` if absent)."""
-    candidates: list[Path] = []
-    if config_path is not None:
-        candidates.append(config_path)
-    else:
-        candidates.append(config_dir_path() / "prometheus.yaml")
-    for path in candidates:
+    """Best-effort read of the same ``prometheus.yaml`` the daemon uses.
+
+    Uses :func:`prometheus.config.defaults.config_search_paths` so repo-local
+    ``config/prometheus.yaml`` is checked first on checkout/deploy-clone
+    installs, falling back to ``<config_dir>/prometheus.yaml``.
+    """
+    for path in config_search_paths(config_path):
         if path.is_file():
             try:
                 data = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -136,14 +138,16 @@ def _load_config_dict(config_path: Path | None = None) -> dict[str, Any]:
 def check_daemon_running(
     config_dir: Path | None = None,
     *,
-    health_port: int | None = None,
+    health_port: int | None = DEFAULT_HEALTH_PORT,
 ) -> str | None:
     """Return a human-readable reason if a Prometheus daemon appears to be running.
 
     Checks both ``<config_dir>/daemon.lock`` (using the same PID + process
     start-time/epoch verification as :mod:`prometheus.gateway.status`) and,
-    when *health_port* is set, ``http://127.0.0.1:<health_port>/health``.
-    Returns ``None`` when no live daemon is detected.
+    when *health_port* is set (default ``8005``), ``http://127.0.0.1:<port>/health``.
+    Any HTTP response — including 4xx/5xx error replies — proves a server is
+    listening and is treated as running. Returns ``None`` when no live daemon
+    is detected.
     """
     from prometheus.gateway.status import (
         _process_alive,
@@ -184,8 +188,17 @@ def check_daemon_running(
         req = urllib.request.Request(url, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=0.35) as resp:  # noqa: S310
-                if 200 <= resp.status < 500:
-                    return f"daemon health endpoint responding on 127.0.0.1:{int(health_port)}"
+                return (
+                    f"daemon health endpoint responding (HTTP {resp.status}) "
+                    f"on 127.0.0.1:{int(health_port)}"
+                )
+        except urllib.error.HTTPError as exc:
+            # Any HTTP status (401/403/404/500/503) proves something is bound
+            # and answering on the daemon's port — fail closed as running.
+            return (
+                f"daemon health endpoint responding (HTTP {exc.code}) "
+                f"on 127.0.0.1:{int(health_port)}"
+            )
         except (urllib.error.URLError, OSError, TimeoutError):
             pass
 
@@ -307,10 +320,15 @@ def _is_noisy_insight_page(page_path: Path, max_entities: int) -> bool:
 def _parse_since_timestamp(value: str) -> float:
     """Parse ``YYYY-MM-DD`` or ISO-8601 timestamp into UTC epoch seconds."""
     text = value.strip()
-    if len(text) == 10:
-        dt = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    dt = datetime.fromisoformat(text)
+    try:
+        if len(text) == 10:
+            dt = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid --rewind-since value {value!r}: expected YYYY-MM-DD or ISO-8601 timestamp"
+        ) from exc
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp()
@@ -483,10 +501,14 @@ def plan_memory_repair(
     now_ts = time.time() if now is None else now
 
     effective_port = health_port
-    if effective_port is None and isinstance(cfg.get("web"), dict):
-        web_cfg = cfg["web"]
-        if web_cfg.get("enabled", True) and web_cfg.get("api_port"):
-            effective_port = int(web_cfg["api_port"])
+    if effective_port is None:
+        raw_web = cfg.get("web")
+        web_cfg: dict[str, Any] = raw_web if isinstance(raw_web, dict) else {}
+        if web_cfg.get("enabled", True):
+            raw_port = web_cfg.get("api_port")
+            effective_port = int(raw_port) if raw_port else DEFAULT_HEALTH_PORT
+    elif effective_port <= 0:
+        effective_port = None
 
     # Scope daemon lock check to the target config_dir (or memory_db's parent if custom).
     lock_dir = mdb.parent if memory_db is not None else cfg_dir
@@ -566,10 +588,9 @@ def plan_memory_repair(
                 if conf < 1.0:
                     plan.manual_restore_count += 1
             elif conf <= min_confidence:
-                eff_base = baseline_confidence
                 rid = str(r["id"])
-                if rid in orig_confs:
-                    eff_base = min(eff_base, orig_confs[rid])
+                orig = orig_confs.get(rid)
+                eff_base = orig if orig is not None else baseline_confidence
                 target = _elapsed_confidence(
                     last,
                     now=now_ts,
@@ -578,8 +599,8 @@ def plan_memory_repair(
                     decay_rate=decay_rate,
                     min_confidence=min_confidence,
                 )
-                if rid in orig_confs:
-                    target = min(target, orig_confs[rid])
+                if orig is not None:
+                    target = min(target, orig)
                 if target > conf:
                     plan.confidence_recompute_count += 1
             else:
@@ -649,6 +670,11 @@ def apply_memory_repair(
                 f"Prometheus daemon appears to be running ({running}). "
                 "Stop the daemon before running `oara memory-repair --apply`."
             )
+    if not no_rewind and plan.rewind_refused:
+        raise RuntimeError(
+            f"Rewind refused: {plan.rewind_source}. "
+            "Pass --rewind-since, --rewind-to-rowid, --allow-full-rewind, or --no-rewind."
+        )
     if not plan.memory_db.exists():
         raise FileNotFoundError(f"memory.db not found at {plan.memory_db}")
 
@@ -660,10 +686,20 @@ def apply_memory_repair(
 
     result = MemoryRepairResult(backup_path=backup_path, archive_dir=archive_dir)
     archived_pairs: list[tuple[str, str]] = []
+    pre_rewind_max_cursor = plan.current_global_cursor
 
     conn = sqlite3.connect(str(plan.memory_db))
     conn.row_factory = sqlite3.Row
     try:
+        has_cursors_pre = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='extractor_cursors'"
+        ).fetchone()
+        if has_cursors_pre:
+            mx_row = conn.execute(
+                "SELECT COALESCE(MAX(last_row_id), 0) FROM extractor_cursors"
+            ).fetchone()
+            if mx_row is not None:
+                pre_rewind_max_cursor = max(pre_rewind_max_cursor, int(mx_row[0] or 0))
         # 1. Archive junk facts (write full JSONL copy BEFORE deleting from active table).
         if not no_archive and plan.junk_fact_ids:
             junk_set = set(plan.junk_fact_ids)
@@ -713,9 +749,8 @@ def apply_memory_repair(
                         updates.append((1.0, rid))
                         result.manual_restored += 1
                 elif conf <= min_confidence:
-                    eff_base = baseline_confidence
-                    if rid in orig_confs:
-                        eff_base = min(eff_base, orig_confs[rid])
+                    orig = orig_confs.get(rid)
+                    eff_base = orig if orig is not None else baseline_confidence
                     target = _elapsed_confidence(
                         last,
                         now=now_ts,
@@ -724,8 +759,8 @@ def apply_memory_repair(
                         decay_rate=decay_rate,
                         min_confidence=min_confidence,
                     )
-                    if rid in orig_confs:
-                        target = min(target, orig_confs[rid])
+                    if orig is not None:
+                        target = min(target, orig)
                     if target > conf:
                         updates.append((target, rid))
                         result.confidence_recomputed += 1
@@ -817,11 +852,20 @@ def apply_memory_repair(
     finally:
         conn.close()
 
-    # Record suppression hashes for archived junk facts so rewind never resurrects them.
+    # Record DB-private keyed rewind guards for archived junk facts so rewinding
+    # older messages cannot resurrect them (newer conversations are unaffected).
     if archived_pairs:
-        store_for_hashes = MemoryStore(db_path=plan.memory_db)
-        for entity_name, fact_text in archived_pairs:
-            store_for_hashes.record_suppressed_fact(entity_name, fact_text)
+        store_for_guards = MemoryStore(db_path=plan.memory_db)
+        try:
+            for entity_name, fact_text in archived_pairs:
+                store_for_guards.record_rewind_guard(
+                    entity_name,
+                    fact_text,
+                    deleted_at=now_ts,
+                    max_message_rowid=pre_rewind_max_cursor,
+                )
+        finally:
+            store_for_guards.close()
 
     # 4. Archive junk wiki pages (move — never delete) and rebuild index cleanly.
     if not no_archive and plan.junk_wiki_pages:

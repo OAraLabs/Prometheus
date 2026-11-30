@@ -249,6 +249,135 @@ def test_every_side_call_site_builds_tool_free_request_dropping_grammar(rel_path
         assert "grammar" not in payload and "tools" not in payload
 
 
+def test_every_side_call_site_runtime_payload_drops_grammar(tmp_path):
+    """Invoke EVERY side-call site for real with a capturing provider and verify
+    the actual LlamaCppProvider._build_request_payload wire JSON drops grammar/tools."""
+    import base64
+
+    from prometheus.context.compression import ContextCompressor
+    from prometheus.documents.ai import generate_suggestions
+    from prometheus.engine.session_titles import generate_title
+    from prometheus.hooks.executor import HookExecutionContext, HookExecutor
+    from prometheus.hooks.registry import HookRegistry
+    from prometheus.hooks.schemas import PromptHookDefinition
+    from prometheus.jobs.daily_briefing import _summarize as briefing_summarize
+    from prometheus.learning.gepa import GEPAOptimizer
+    from prometheus.learning.video_ingest.vision_digest import _call_vision
+    from prometheus.memory.lcm_summarize import LCMSummarizer
+    from prometheus.symbiote.harvest import HarvestEngine
+    from prometheus.symbiote.scout import ScoutEngine
+    from prometheus.tools.base import ToolExecutionContext
+    from prometheus.tools.builtin.vision import VisionInput, VisionTool
+
+    boot_grammar = StructuredOutputEnforcer().generate_grammar(_SAMPLE_TOOLS)
+    llama = LlamaCppProvider(base_url="http://127.0.0.1:8092", grammar=boot_grammar)
+
+    # 1x1 transparent PNG for VisionTool
+    tiny_png = tmp_path / "pixel.png"
+    tiny_png.write_bytes(
+        base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg"
+            "YGBgAAAABQABpfZFQAAAAABJRU5ErkJggg=="
+        )
+    )
+
+    async def _invoke_all() -> dict[str, ApiMessageRequest]:
+        captured: dict[str, ApiMessageRequest] = {}
+
+        async def _run_site(name: str, coro_fn, reply: str = "ok"):
+            prov = _CapturingProvider(reply=reply)
+            await coro_fn(prov)
+            assert prov.requests, f"{name} made no provider request"
+            captured[name] = prov.requests[0]
+
+        await _run_site(
+            "llm_envelope",
+            lambda p: LLMCallEnvelope(subsystem="memory_extractor", on_failure="raise").call(
+                provider=p, model="local-9b", prompt="Extract", operation="extract",
+            ),
+        )
+        await _run_site(
+            "compression",
+            lambda p: ContextCompressor._call_summarize(p, "conversation text"),
+        )
+        await _run_site(
+            "lcm_summarize",
+            lambda p: LCMSummarizer(provider=p, model="local-9b")._call_model("summarize"),
+        )
+
+        def _gepa(p):
+            obj = GEPAOptimizer.__new__(GEPAOptimizer)
+            obj._provider = p
+            obj._model = "local-9b"
+            return obj._call_provider("refine skill")
+
+        await _run_site("gepa", _gepa)
+        await _run_site(
+            "vision_digest",
+            lambda p: _call_vision(p, "local-9b", [{"type": "text", "text": "frame"}], 256),
+        )
+        await _run_site(
+            "hooks_executor",
+            lambda p: HookExecutor(
+                HookRegistry(),
+                HookExecutionContext(cwd=tmp_path, provider=p, default_model="local-9b"),
+            )._ask_prompt_like_hook(
+                PromptHookDefinition(type="prompt", prompt="check"),
+                {},
+                agent_mode=False,
+            ),
+            reply='{"ok": true}',
+        )
+        await _run_site(
+            "documents_ai",
+            lambda p: generate_suggestions(p, "local-9b", "hello world", "tighten"),
+            reply="[]",
+        )
+        await _run_site(
+            "daily_briefing",
+            lambda p: briefing_summarize(p, "local-9b", "top headlines"),
+        )
+        await _run_site(
+            "session_titles",
+            lambda p: generate_title(p, "local-9b", "hi", "hello"),
+            reply="Greeting",
+        )
+
+        def _scout(p):
+            obj = ScoutEngine.__new__(ScoutEngine)
+            obj._provider = p
+            obj._model = "local-9b"
+            return obj._call_provider("evaluate repo")
+
+        await _run_site("symbiote_scout", _scout)
+
+        def _harvest(p):
+            obj = HarvestEngine.__new__(HarvestEngine)
+            obj._provider = p
+            obj._model = "local-9b"
+            return obj._call_provider("harvest repo")
+
+        await _run_site("symbiote_harvest", _harvest)
+        await _run_site(
+            "vision_tool",
+            lambda p: VisionTool().execute(
+                VisionInput(image_path=str(tiny_png), question="describe"),
+                ToolExecutionContext(cwd=tmp_path, metadata={"provider": p}),
+            ),
+        )
+        return captured
+
+    reqs = asyncio.run(_invoke_all())
+    assert len(reqs) == 12
+    for site_name, req in reqs.items():
+        assert req.suppress_tools is True, f"{site_name} missing suppress_tools=True"
+        assert req.tool_choice == "none", f"{site_name} missing tool_choice='none'"
+        payload = llama._build_request_payload(req)
+        assert "grammar" not in payload, f"{site_name} leaked boot GBNF grammar!"
+        assert "tools" not in payload, f"{site_name} leaked tools!"
+        assert "tool_choice" not in payload, f"{site_name} leaked tool_choice!"
+
+
 # ---------------------------------------------------------------------------
 # 2. Empty JSON shapes, prompt contract, bounded retry (no wedging), redaction
 # ---------------------------------------------------------------------------
@@ -358,6 +487,152 @@ def test_extractor_holds_then_skips_poisoned_batch_and_redacts_telemetry(tmp_pat
     assert len(skipped_rows) == 1
     assert skipped_rows[0]["rowid_min"] == m1.row_id
     assert skipped_rows[0]["rowid_max"] == m1.row_id
+
+
+def test_stuck_batch_counter_is_per_scope_and_not_reset_by_unrelated_success(tmp_path):
+    """Reproduces round-2 review finding #2: a poisoned row at the head of the
+    global sweep followed by a successful flush of another session must NEVER
+    reset the sweep's stuck counter, and two stuck scopes must not reset each other."""
+    conv = LCMConversationStore(tmp_path / "lcm.db")
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
+
+    m_poison = MessagePart(role="user", content="poisoned head row", session_id="web:s1")
+    m_other = MessagePart(role="user", content="Atlas runs locally", session_id="web:s2")
+    m_s3_poison = MessagePart(role="user", content="s3 poisoned row", session_id="web:s3")
+    conv.insert_message(m_poison)
+    conv.insert_message(m_other)
+    conv.insert_message(m_s3_poison)
+
+    bad_json = '{"name": "memory", "arguments": {}}'
+    good_json = '{"entity_type": "tool", "entity_name": "Atlas", "fact": "Atlas runs locally.", "confidence": 0.9}'
+
+    ext = MemoryExtractor(
+        store=store,
+        provider=object(),
+        lcm_conversation_store=conv,
+        batch_size=1,
+        max_parse_failures=3,
+    )
+
+    async def _fake_call(prompt: str) -> str:
+        if "poisoned" in prompt:
+            return bad_json
+        return good_json
+
+    ext._call_model = _fake_call  # type: ignore[method-assign]
+
+    # Sweep 1 fails on m_poison -> count=1; then flush of web:s2 succeeds AND flush of web:s3 fails!
+    asyncio.run(ext.run_once())
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == 0
+    c_s2, _ = asyncio.run(ext.run_once(session_id="web:s2"))
+    assert c_s2 == 1
+    assert store.get_extractor_cursor("web:s2") == m_other.row_id
+    asyncio.run(ext.run_once(session_id="web:s3"))
+    assert store.get_extractor_cursor("web:s3") == 0
+
+    # Sweep 2 fails on m_poison -> count=2 (NOT reset by web:s2 success or web:s3 failure!)
+    asyncio.run(ext.run_once())
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == 0
+
+    # Sweep 3 fails on m_poison -> hits cap=3 and skips m_poison!
+    asyncio.run(ext.run_once())
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) >= m_poison.row_id
+
+    # web:s3's own stuck counter stayed at 1 -> fails on pass 2 (still held), skips on pass 3.
+    asyncio.run(ext.run_once(session_id="web:s3"))
+    assert store.get_extractor_cursor("web:s3") == 0
+    asyncio.run(ext.run_once(session_id="web:s3"))
+    assert store.get_extractor_cursor("web:s3") == m_s3_poison.row_id
+
+
+def test_systemic_format_failure_holds_cursor_instead_of_skipping_history(tmp_path):
+    """If the very next batch after a skipped batch ALSO reaches K failures with
+    no success in between, treat it as a systemic format failure and hold."""
+    conv = LCMConversationStore(tmp_path / "lcm.db")
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    telemetry = ToolCallTelemetry(db_path=tmp_path / "telemetry.db")
+    store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
+
+    msgs = [
+        MessagePart(role="user", content=f"turn {i}", session_id="web:1")
+        for i in range(4)
+    ]
+    for m in msgs:
+        conv.insert_message(m)
+
+    ext = MemoryExtractor(
+        store=store,
+        provider=object(),
+        lcm_conversation_store=conv,
+        telemetry=telemetry,
+        batch_size=1,
+        max_parse_failures=2,
+    )
+
+    broken = True
+
+    async def _fake_call(prompt: str) -> str:
+        if broken:
+            return '{"name": "tool_search", "arguments": {"query": "bad"}}'
+        return '{"entity_type": "tool", "entity_name": "Atlas", "fact": "Atlas recovered.", "confidence": 0.9}'
+
+    ext._call_model = _fake_call  # type: ignore[method-assign]
+
+    # Run 6 passes under a systemic format failure:
+    # - batch 0 (msgs[0]) fails twice -> skipped on pass 2; pass 2 then hits batch 1 (fail 1 -> holds at msgs[0]).
+    # - pass 3 hits batch 1 (fail 2 == cap) WITH unrecovered skip -> SYSTEMIC HOLD at msgs[0]!
+    # - passes 4, 5, 6 continue holding at msgs[0] — batches 1, 2, 3 are NEVER chewed through!
+    for _ in range(6):
+        asyncio.run(ext.run_once())
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == msgs[0].row_id
+
+    # Doctor must alarm with status="error" mentioning systemic hold.
+    chk = check_memory_extraction_yield(
+        {},
+        min_runs=5,
+        telemetry_db=tmp_path / "telemetry.db",
+        memory_db=tmp_path / "memory.db",
+        lcm_db=tmp_path / "lcm.db",
+        junk_archive=tmp_path / "absent.jsonl",
+    )
+    assert chk.status == "error"
+    assert "systemic" in chk.message
+
+    # Once the systemic bug is fixed, the remaining batches mine cleanly!
+    broken = False
+    count, _ = asyncio.run(ext.run_once())
+    assert count == 3
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == msgs[-1].row_id
+
+
+def test_extractor_checks_messages_after_id_signature_not_bare_typeerror(tmp_path):
+    """An unrelated TypeError inside messages_after_id must propagate, never
+    silently retry without exclude_tombstoned=True."""
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 1)
+
+    class _BuggyStore:
+        def max_rowid_all(self) -> int:
+            return 1
+
+        def list_sessions(self) -> list[dict]:
+            return []
+
+        def messages_after_id(
+            self,
+            after_row_id: int,
+            *,
+            limit: int = 500,
+            session_id: str | None = None,
+            include_compacted: bool = False,
+            exclude_tombstoned: bool = False,
+        ):
+            raise TypeError("unrelated internal bug")
+
+    ext = MemoryExtractor(store=store, provider=object(), lcm_conversation_store=_BuggyStore())
+    with pytest.raises(TypeError, match="unrelated internal bug"):
+        asyncio.run(ext.run_once())
 
 
 # ---------------------------------------------------------------------------
@@ -561,9 +836,12 @@ def test_extractor_archives_full_fact_text_and_respects_tombstones_and_deletes(t
     # 2. Normal session
     conv.insert_message(MessagePart(role="user", content="Atlas deploys with Docker", session_id="web:live", timestamp=200.0))
 
-    # 3. Pre-deleted fact (owner deleted it in the editor) must NOT be resurrected
+    # 3. Pre-deleted fact (owner deleted it at T=500) must NOT be resurrected
+    #    from older messages (timestamp=200 <= 500), AND no loose sidecar file
+    #    may exist on disk.
     del_id = store.persist_memory("tool", "LegacyTool", "Owner deleted this fact.", 0.9, source_event_ids=["old"])
-    store.delete_memory(del_id)
+    store.delete_memory(del_id, deleted_at=500.0, max_message_rowid=50)
+    assert not (tmp_path / "memory-suppressed-hashes.txt").exists()
 
     seen_prompts: list[str] = []
     ext = MemoryExtractor(store=store, provider=object(), lcm_conversation_store=conv)
@@ -583,6 +861,21 @@ def test_extractor_archives_full_fact_text_and_respects_tombstones_and_deletes(t
     # Forgotten session never reached the model prompt
     assert all("Forgotten secret fact" not in p for p in seen_prompts)
 
+    # 4. If the owner mentions the SAME deleted fact again in a NEW chat AFTER
+    #    the deletion (timestamp=900 > 500), it MUST be re-learned normally!
+    conv.insert_message(
+        MessagePart(role="user", content="Actually we use LegacyTool again", session_id="web:new", timestamp=900.0)
+    )
+
+    async def _relearn_call(prompt: str) -> str:
+        return '{"entity_type":"tool","entity_name":"LegacyTool","fact":"Owner deleted this fact.","confidence":0.9}'
+
+    ext._call_model = _relearn_call  # type: ignore[method-assign]
+    count_new, facts_new = asyncio.run(ext.run_once())
+    assert count_new == 1
+    assert [f["entity_name"] for f in facts_new] == ["LegacyTool"]
+    assert not (tmp_path / "memory-suppressed-hashes.txt").exists()
+
     # Dropped fact text archived in BOTH JSONL archive and quarantine log!
     jarch = tmp_path / "memory-quarantine-archive.jsonl"
     qlog = tmp_path / "memory-quarantine.log"
@@ -600,6 +893,80 @@ def test_extractor_archives_full_fact_text_and_respects_tombstones_and_deletes(t
     user_page = (wiki_root / "people" / "user.md").read_text(encoding="utf-8")
     assert "prefers voice mode" in user_page
     assert "empty messages" not in user_page
+
+
+def test_purge_retract_leaves_zero_trace_and_never_blocks_relearning(tmp_path):
+    """Purge (MemoryStore.retract) must leave NO sidecar file, NO rewind guard
+    in memory.db, and must NEVER block re-learning the same fact later."""
+    mdb = tmp_path / "memory.db"
+    store = MemoryStore(db_path=mdb)
+    mid = store.persist_memory(
+        "person", "Sam", "Sam likes espresso.", 0.9, source_event_ids=["m1"],
+    )
+    # Even if a rewind guard previously existed for this fact, retract removes it.
+    store.record_rewind_guard("Sam", "Sam likes espresso.", deleted_at=T0, max_message_rowid=100)
+    store.retract(delete_ids=[mid])
+
+    assert not (tmp_path / "memory-suppressed-hashes.txt").exists()
+    assert not store.is_fact_rewind_suppressed(
+        "Sam", "Sam likes espresso.", batch_max_timestamp=T0 - 10, batch_max_rowid=5,
+    )
+    # Raw memory.db bytes must hold zero trace of the purged fact text.
+    raw_bytes = mdb.read_bytes()
+    assert b"espresso" not in raw_bytes
+
+    # Re-learning the same fact in a new chat works cleanly.
+    conv = LCMConversationStore(tmp_path / "lcm.db")
+    store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
+    conv.insert_message(MessagePart(role="user", content="Sam likes espresso", session_id="web:2", timestamp=T0 + 60))
+    ext = MemoryExtractor(store=store, provider=object(), lcm_conversation_store=conv)
+
+    async def _call(prompt: str) -> str:
+        return '{"entity_type":"person","entity_name":"Sam","fact":"Sam likes espresso.","confidence":0.9}'
+
+    ext._call_model = _call  # type: ignore[method-assign]
+    count, facts = asyncio.run(ext.run_once())
+    assert count == 1
+    assert [f["entity_name"] for f in facts] == ["Sam"]
+
+
+def test_rewind_guard_is_keyed_hmac_in_memory_db_not_plaintext_or_sidecar(tmp_path):
+    mdb = tmp_path / "memory.db"
+    store = MemoryStore(db_path=mdb)
+    mid = store.persist_memory("tool", "Cobalt", "Cobalt uses port 9443.", 0.9, source_event_ids=["m1"])
+    store.set_extractor_cursor("*", 42)
+    store.delete_memory(mid, deleted_at=T0)
+    store.close()
+
+    assert not (tmp_path / "memory-suppressed-hashes.txt").exists()
+    conn = sqlite3.connect(str(mdb))
+    try:
+        guards = conn.execute("SELECT digest, deleted_at, max_message_rowid FROM deleted_fact_guards").fetchall()
+        keys = conn.execute("SELECT key_id, key FROM store_keys").fetchall()
+    finally:
+        conn.close()
+    assert len(keys) == 1 and len(keys[0][1]) == 32
+    assert len(guards) == 1
+    assert isinstance(guards[0][0], bytes) and len(guards[0][0]) == 32
+    assert guards[0][2] == 42
+
+    # Unkeyed SHA-256 of the fact does NOT match the stored digest (keyed HMAC!).
+    import hashlib
+    unsalted = hashlib.sha256(b"cobalt\x00cobalt uses port 9443.").digest()
+    assert guards[0][0] != unsalted
+
+    reopened = MemoryStore(db_path=mdb)
+    # Older message (ts <= T0, rowid <= 42) IS suppressed during rewind.
+    assert reopened.is_fact_rewind_suppressed(
+        "Cobalt", "Cobalt uses port 9443.", batch_max_timestamp=T0 - 60, batch_max_rowid=10,
+    )
+    # Newer message (ts > T0) is NOT suppressed.
+    assert not reopened.is_fact_rewind_suppressed(
+        "Cobalt", "Cobalt uses port 9443.", batch_max_timestamp=T0 + 60, batch_max_rowid=43,
+    )
+    # Missing timestamps/rowids never silently suppress.
+    assert not reopened.is_fact_rewind_suppressed("Cobalt", "Cobalt uses port 9443.")
+    reopened.close()
 
 
 # ---------------------------------------------------------------------------
@@ -629,24 +996,25 @@ def test_memory_repair_refuses_apply_while_daemon_lock_or_health_port_is_live(tm
     with pytest.raises(RuntimeError, match="Stop the daemon"):
         apply_memory_repair(plan)
 
-    # Remove lock, start a dummy health HTTP server -> still refuses!
+    # Remove lock, start a dummy health HTTP server returning 500 -> STILL treated as running!
     (tmp_path / "daemon.lock").unlink()
 
-    class _HealthHandler(http.server.BaseHTTPRequestHandler):
+    class _ErrorHealthHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200)
+            self.send_response(500)
             self.end_headers()
-            self.wfile.write(b'{"status":"ok"}')
+            self.wfile.write(b"internal error")
 
         def log_message(self, *a):
             pass
 
-    srv = http.server.HTTPServer(("127.0.0.1", 0), _HealthHandler)
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _ErrorHealthHandler)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        assert check_daemon_running(tmp_path, health_port=port) is not None
+        reason = check_daemon_running(tmp_path, health_port=port)
+        assert reason is not None and "500" in reason
         plan2 = plan_memory_repair(
             memory_db=mdb, lcm_db=tmp_path / "absent.db", wiki_root=tmp_path / "wiki",
             archive_root=tmp_path / "archive", health_port=port,
@@ -656,6 +1024,41 @@ def test_memory_repair_refuses_apply_while_daemon_lock_or_health_port_is_live(tm
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_memory_repair_reads_repo_local_config_first_and_defaults_to_port_8005(tmp_path, monkeypatch):
+    """Repair reads config_search_paths (repo-local config/prometheus.yaml first)
+    and probes port 8005 by default unless web.enabled is false."""
+    import prometheus.memory.repair as repair_mod
+
+    repo_cfg = tmp_path / "repo-prometheus.yaml"
+    user_cfg = tmp_path / "user-prometheus.yaml"
+    repo_wiki = tmp_path / "repo-wiki"
+    user_wiki = tmp_path / "user-wiki"
+    repo_cfg.write_text(f"wiki:\n  root: {repo_wiki}\n", encoding="utf-8")
+    user_cfg.write_text(f"wiki:\n  root: {user_wiki}\n", encoding="utf-8")
+
+    monkeypatch.setattr(repair_mod, "config_search_paths", lambda explicit=None: [repo_cfg, user_cfg])
+    probed_ports: list[int | None] = []
+    monkeypatch.setattr(
+        repair_mod,
+        "check_daemon_running",
+        lambda cfg_dir=None, *, health_port=8005: probed_ports.append(health_port) or None,
+    )
+
+    mdb = tmp_path / "memory.db"
+    MemoryStore(db_path=mdb)
+    plan = plan_memory_repair(memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive")
+    assert plan.wiki_root == repo_wiki
+    assert plan.health_port == 8005
+    assert probed_ports == [8005]
+
+    # When web.enabled is explicitly false, no port is probed.
+    repo_cfg.write_text(f"wiki:\n  root: {repo_wiki}\nweb:\n  enabled: false\n", encoding="utf-8")
+    probed_ports.clear()
+    plan_noweb = plan_memory_repair(memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive")
+    assert plan_noweb.health_port is None
+    assert probed_ports == [None]
 
 
 def test_memory_repair_respects_config_wiki_root_forgets_original_conf_and_idempotency(tmp_path):
@@ -689,6 +1092,8 @@ def test_memory_repair_respects_config_wiki_root_forgets_original_conf_and_idemp
     manual_id = store.persist_memory("note", "Notes", "Prefer concise answers", 0.1, source_event_ids=["m"], manual=True)
     # Floored fact whose original confidence was 0.35 (must NEVER exceed 0.35!)
     f_low = store.persist_memory("tool", "llama.cpp", "Local inference runs on llama.cpp.", 0.1, source_event_ids=["e1"])
+    # Floored fact whose original confidence was 0.90 (must use exact 0.90 from --baseline-from, NOT clip to 0.5!)
+    f_high = store.persist_memory("tool", "SQLite", "Memory uses SQLite WAL mode.", 0.1, source_event_ids=["e4"])
     # Non-floored stale fact (last mentioned 130 days ago, conf 0.8) -> owes 30 days of decay (0.05 -> 0.75)!
     f_owed = store.persist_memory("tool", "Node.js", "API server uses Node.js 22.", 0.8, source_event_ids=["e2"])
     # Recent fact at T0 - 30d
@@ -696,7 +1101,7 @@ def test_memory_repair_respects_config_wiki_root_forgets_original_conf_and_idemp
     # Actual junk fact
     junk_id = store.persist_memory("person", "user", "The user provided no conversational content in the messages provided.", 0.1, source_event_ids=["j1"])
 
-    # Mirror original confidence 0.35 for f_low into orig_db under the exact same id
+    # Mirror original confidences (0.35 for f_low, 0.90 for f_high) into orig_db
     oconn = sqlite3.connect(str(orig_db))
     with oconn:
         oconn.execute(
@@ -705,11 +1110,18 @@ def test_memory_repair_respects_config_wiki_root_forgets_original_conf_and_idemp
             "VALUES (?, 'tool', 'llama.cpp', 'fact', 'Local inference runs on llama.cpp.', 0.35, '[\"e1\"]', ?, 1, '[]', ?, 0)",
             (f_low, T0 - 100 * DAY, T0 - 100 * DAY),
         )
+        oconn.execute(
+            "INSERT INTO memories (id, entity_type, entity_name, relationship, fact, confidence, "
+            "source_event_ids, last_mentioned, mention_count, tags, timestamp, manual) "
+            "VALUES (?, 'tool', 'SQLite', 'fact', 'Memory uses SQLite WAL mode.', 0.90, '[\"e4\"]', ?, 1, '[]', ?, 0)",
+            (f_high, T0 - 100 * DAY, T0 - 100 * DAY),
+        )
     oconn.close()
 
     conn = sqlite3.connect(str(mdb))
     with conn:
         conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 100 * DAY, T0 - 100 * DAY, f_low))
+        conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 100 * DAY, T0 - 100 * DAY, f_high))
         conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 130 * DAY, T0 - 130 * DAY, f_owed))
         conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 30 * DAY, T0 - 30 * DAY, f_recent))
         conn.execute("UPDATE memories SET timestamp = ?, last_mentioned = ? WHERE id = ?", (T0 - 100 * DAY, T0 - 100 * DAY, junk_id))
@@ -740,14 +1152,30 @@ def test_memory_repair_respects_config_wiki_root_forgets_original_conf_and_idemp
 
     reopened = MemoryStore(db_path=mdb)
     assert reopened.get_memory(junk_id) is None
-    assert reopened.is_fact_suppressed("user", "The user provided no conversational content in the messages provided.")
-    # llama.cpp / Node.js / Vue.js all survived!
+    assert not (tmp_path / "memory-suppressed-hashes.txt").exists()
+    # Archived junk has a DB-private keyed rewind guard scoped to older messages only.
+    assert reopened.is_fact_rewind_suppressed(
+        "user",
+        "The user provided no conversational content in the messages provided.",
+        batch_max_timestamp=T0 - 100 * DAY,
+        batch_max_rowid=m2.row_id,
+    )
+    assert not reopened.is_fact_rewind_suppressed(
+        "user",
+        "The user provided no conversational content in the messages provided.",
+        batch_max_timestamp=T0 + 60,
+        batch_max_rowid=m2.row_id + 1,
+    )
+    # llama.cpp / Node.js / Vue.js / SQLite all survived!
     assert reopened.get_memory(f_low) is not None
+    assert reopened.get_memory(f_high) is not None
     assert reopened.get_memory(f_owed) is not None
     assert reopened.get_memory(f_recent) is not None
     # f_low never exceeds original confidence 0.35 (10 days stale from 0.35 -> ~0.3333)
     assert reopened.get_memory(f_low)["confidence"] <= 0.35
     assert reopened.get_memory(f_low)["confidence"] == pytest.approx(0.35 - 0.05 * 10 / 30, abs=1e-3)
+    # f_high uses its exact pre-decay confidence 0.90 (10 days stale from 0.90 -> ~0.8833, NOT clipped to 0.5!)
+    assert reopened.get_memory(f_high)["confidence"] == pytest.approx(0.90 - 0.05 * 10 / 30, abs=1e-3)
     # f_owed was charged its 30 days of owed decay (0.8 -> 0.75) instead of skipping it!
     assert reopened.get_memory(f_owed)["confidence"] == pytest.approx(0.75, abs=1e-3)
     # manual restored to 1.0
@@ -790,17 +1218,25 @@ def test_memory_repair_refuses_auto_rewind_to_row_zero_without_explicit_flag(tmp
     assert plan_explicit.rewind_refused is False
 
 
-def test_memory_repair_cli_subparser_dry_run(tmp_path, capsys):
+def test_memory_repair_cli_subparser_dry_run_bad_since_and_refused_apply(tmp_path, capsys):
     import argparse
 
     mdb = tmp_path / "memory.db"
+    ldb = tmp_path / "lcm.db"
     MemoryStore(db_path=mdb)
+    conv = LCMConversationStore(ldb)
+    conv.insert_message(MessagePart(role="user", content="first msg", session_id="web:1", timestamp=T0))
+    cfg = tmp_path / "prometheus.yaml"
+    cfg.write_text("web:\n  enabled: false\n", encoding="utf-8")
 
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command")
     add_memory_repair_subparser(sub)
+
+    # 1. Dry run
     args = parser.parse_args([
         "memory-repair",
+        "--config", str(cfg),
         "--memory-db", str(mdb),
         "--lcm-db", str(tmp_path / "absent-lcm.db"),
         "--wiki-root", str(tmp_path / "wiki"),
@@ -811,3 +1247,35 @@ def test_memory_repair_cli_subparser_dry_run(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "DRY RUN" in out
     assert not (tmp_path / "archive").exists()
+
+    # 2. Bad --rewind-since prints clean error and exits non-zero (no traceback)
+    args_bad = parser.parse_args([
+        "memory-repair",
+        "--config", str(cfg),
+        "--memory-db", str(mdb),
+        "--lcm-db", str(ldb),
+        "--wiki-root", str(tmp_path / "wiki"),
+        "--archive-root", str(tmp_path / "archive"),
+        "--rewind-since", "not-a-date",
+    ])
+    rc_bad = run_memory_repair(args_bad)
+    assert rc_bad == 1
+    out_bad = capsys.readouterr().out
+    assert "ERROR:" in out_bad and "not-a-date" in out_bad
+
+    # 3. Refused rewind under --apply exits non-zero and mutates NOTHING!
+    args_refused = parser.parse_args([
+        "memory-repair",
+        "--apply",
+        "--config", str(cfg),
+        "--memory-db", str(mdb),
+        "--lcm-db", str(ldb),
+        "--wiki-root", str(tmp_path / "wiki"),
+        "--archive-root", str(tmp_path / "archive"),
+    ])
+    rc_refused = run_memory_repair(args_refused)
+    assert rc_refused == 1
+    out_refused = capsys.readouterr().out
+    assert "REFUSED:" in out_refused
+    assert not (tmp_path / "archive").exists()
+    assert not list(tmp_path.glob("memory.db.pre-repair-*"))
