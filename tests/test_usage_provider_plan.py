@@ -248,14 +248,15 @@ def test_old_unstamped_rows_report_null(tmp_path, monkeypatch):
     assert seg["provider"] is None and seg["plan"] is None
 
 
-def test_an_unstamped_segment_beside_a_stamped_one_reads_mixed_not_the_stamped_value(tmp_path, monkeypatch):
+def test_an_unstamped_segment_is_left_out_of_the_row_summary(tmp_path, monkeypatch):
     tel = ToolCallTelemetry(db_path=tmp_path / "t.db")
     tel.record_run("llm", "completion", "success", input_tokens=10, output_tokens=1, model="claude-haiku-4-5",
                    billing_mode="metered")
     _call(tel, _provider("anthropic", model="claude-haiku-4-5"), "claude-haiku-4-5")
     row = _model(_usage(tel, monkeypatch), "claude-haiku-4-5")
     assert row["billing"] == "metered"
-    assert row["provider"] == "mixed", "naming claude for the whole model would overstate what was recorded"
+    # Older (unstamped) rows do not drag every model to "mixed" after an upgrade; their segment still says null.
+    assert row["provider"] == "claude"
     assert {b["provider"] for b in row["billing_breakdown"]} == {None, "claude"}
 
 

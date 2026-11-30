@@ -2931,8 +2931,9 @@ def create_app(
         ``llama_cpp``) and ``plan`` (a ``providers/plans.py`` plan id, ``custom`` or
         ``workspace``). Both are ``null`` on rows written before they were recorded, and ``plan``
         is ``null`` on a provider without plans. Never a host. The model row keeps ONE ROW PER
-        MODEL and carries the same two fields: the value when every segment agrees, ``null`` when
-        every segment is ``null``, and ``"mixed"`` otherwise, as ``billing`` does.
+        MODEL and carries the same two fields, summarised over its STAMPED segments (provider
+        recorded): the value when they agree, ``"mixed"`` when they differ, ``null`` when none is
+        stamped. Unstamped (older) segments are left out of that summary but keep ``null``.
         Nothing is re-derived from today's configuration: a plan changed later does not move a
         row that was spent under the old one.
         """
@@ -3008,13 +3009,19 @@ def create_app(
                 return None
             return (inp * price[0] + out * price[1]) / 1_000_000
 
-        def _one_or_mixed(values) -> str | None:
-            # A model row's provider / plan: the value when every segment agrees (None included,
-            # which is "not recorded" or "no plan"), else "mixed" — the split is in the breakdown.
-            # An unstamped segment beside a stamped one is "mixed" too: its value is unknown, so
-            # naming the stamped one for the whole model would overstate what was recorded.
-            distinct = set(values)
-            return distinct.pop() if len(distinct) == 1 else "mixed"
+        def _row_provider_plan(breakdown: list[dict]) -> tuple[str | None, str | None]:
+            # A model row's provider / plan, from its STAMPED segments only (provider recorded):
+            # the value when they agree, "mixed" when they differ, null when none is stamped.
+            # Rows written before the fields existed are left out of the summary, or nearly
+            # every model would read "mixed" for weeks after an upgrade; their segments still
+            # say null. Within stamped segments a null plan is a real "no plan" and counts.
+            stamped = [b for b in breakdown if b["provider"] is not None]
+            if not stamped:
+                return None, None
+            providers = {b["provider"] for b in stamped}
+            plans = {b["plan"] for b in stamped}
+            return (providers.pop() if len(providers) == 1 else "mixed",
+                    plans.pop() if len(plans) == 1 else "mixed")
 
         models: list[dict] = []
         coverage: dict[str, dict] = {}
@@ -3098,8 +3105,8 @@ def create_app(
                 "billing_reason": reason,
                 # null, NOT 0.0 — see the docstring. A client rendering this as $0.00 is a bug.
                 "cost_usd": None if model_cost is None else round(model_cost, 4),
-                "provider": _one_or_mixed(b["provider"] for b in breakdown),
-                "plan": _one_or_mixed(b["plan"] for b in breakdown),
+                "provider": _row_provider_plan(breakdown)[0],
+                "plan": _row_provider_plan(breakdown)[1],
                 "billing_breakdown": breakdown,
                 "first_seen": iso(m["first_seen"]),
                 "last_seen": iso(m["last_seen"]),
