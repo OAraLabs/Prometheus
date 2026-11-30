@@ -40,6 +40,8 @@ async def launch_web(
     mcp_runtime: Any | None = None,
     on_tools_changed: Any | None = None,
     checkpoint_store: Any | None = None,
+    memory_store: Any | None = None,
+    wiki_compiler: Any | None = None,
     static_dir: str | None = None,
     detected_context_size: int | None = None,
     local_model: str | None = None,
@@ -47,6 +49,7 @@ async def launch_web(
     backend_registry: Any | None = None,
     computer_integration: Any | None = None,
     computer_runner: Any | None = None,
+    hold_lifts: Any | None = None,
     origin_fetcher: Any | None = None,
     bind: str | None = None,
     bind_source: str | None = None,
@@ -133,6 +136,13 @@ async def launch_web(
         from prometheus.permissions.approval_queue import ApprovalQueues
 
         approval_queue = ApprovalQueues(approval_queue, computer_runner.channel)
+    # Lifting a device's hold asks a person (permissions/hold_lifts.py): the holds live in THIS store, and the
+    # request is answered through the same surfaces as every other approval, the WebSocket's included.
+    if hold_lifts is not None:
+        from prometheus.permissions.approval_queue import ApprovalQueues
+
+        hold_lifts.bind_device_store(device_store)
+        approval_queue = ApprovalQueues(approval_queue, hold_lifts)
 
     # Create FastAPI app
     app = create_app(
@@ -159,7 +169,14 @@ async def launch_web(
         backend_registry=backend_registry,
         computer_integration=computer_integration,
         computer_runner=computer_runner,
+        hold_lifts=hold_lifts,
     )
+
+    # The facts store and the wiki built from it. A session purge reads and retracts both so that
+    # what was learned from a purged chat goes with it. None when memory is not running; the purge
+    # route then says so instead of reporting a retraction that did not happen.
+    app.state.memory_store = memory_store
+    app.state.wiki_compiler = wiki_compiler
 
     # Wire agent state ref into the app
     app.state.agent_state_ref = agent_state_ref
@@ -242,6 +259,15 @@ async def launch_web(
     # POST /api/chat/send) can dispatch user messages through the same flow
     # the WebSocket uses, without duplicating the session+agent plumbing.
     app.state.ws_bridge = bridge
+    # The speech route's reply holder hears every frame the bridge broadcasts (web/speech_routes.py).
+    from prometheus.web.speech_routes import attach_bridge
+
+    attach_bridge(app, bridge)
+    # The git status of a work folder (web/git_routes.py): the watcher hears the bridge's frames and tells owner
+    # sockets when a folder changed; its startup proves the process limit holds before git/1 is advertised.
+    from prometheus.web.git_routes import attach_bridge as attach_git_watch
+
+    attach_git_watch(app, bridge)
     # POST /api/restart: the daemon's own restart, when it was started as the daemon.
     if request_restart is not None:
         app.state.request_restart = request_restart
@@ -303,6 +329,9 @@ async def launch_web(
             keep_per_session=keep_per_session_from(config),
             thumbnail_sink=bridge, thumb_config=thumb_config,
             thumbnail_data_dir=str(data_dir_path()))
+        # No pick survives a restart: end the ones the durable log still
+        # shows as on, so a reconnecting Beacon does not show a stale pick.
+        await computer_runner.live.end_stale_picks()
 
     # GRAFT Piece 2: APNs push. Enabled-but-broken fails the BOOT, loudly —
     # a missing key or missing deps must not degrade to silent no-pushes
@@ -326,6 +355,33 @@ async def launch_web(
         bridge.push_dispatcher = dispatcher
         if signal_bus:
             signal_bus.subscribe("*", dispatcher.on_signal)
+        # Piece 18: a Live Activity for a job the phone did not start. One 10 s tick over what is running; the
+        # sources are the bridge's turns, the TaskManager's tasks and coding runs, and the desktop tasks.
+        from prometheus.push.job_activity import (
+            DesktopSource,
+            JobActivityWatcher,
+            JobSource,
+            TaskSource,
+            TurnSource,
+        )
+
+        def _known_tool(name: str) -> bool:
+            # Read at each call: tools are registered and dropped after boot (MCP servers, packs).
+            registry = getattr(loop_context, "tool_registry", None)
+            return registry is not None and registry.get(name) is not None
+
+        dispatcher.known_tool = _known_tool
+        coding_source = TaskSource(get_task_manager(), kind="coding", known_tool=_known_tool)
+        job_sources: list[JobSource] = [TurnSource(bridge, known_tool=_known_tool),
+                                        TaskSource(get_task_manager(), kind="task"), coding_source]
+        if computer_runner is not None:
+            job_sources.append(DesktopSource(computer_runner))
+        if signal_bus:
+            signal_bus.subscribe("coding_round", coding_source.on_signal)
+            signal_bus.subscribe("coding_tool", coding_source.on_signal)
+        job_watcher = JobActivityWatcher(dispatcher, device_store, sources=job_sources)
+        job_watcher.start()
+        app.state.job_activity_watcher = job_watcher
         logger.info("APNs push enabled — topic %s, key %s",
                     apns_config.topic, apns_config.key_id)
 
@@ -377,5 +433,8 @@ async def launch_web(
         if notice.code != ALL_INTERFACES:
             logger.warning("network: %s", notice.message)
 
+    # The git self-test (is git held by the process limit here?) runs BEFORE any listener binds, so no client's
+    # `subscribed` ack can be built before `git/1` is decided (web/git_routes.py).
+    await app.state.git_watch.prepare()
     # Run every listener concurrently
     await asyncio.gather(*servers)

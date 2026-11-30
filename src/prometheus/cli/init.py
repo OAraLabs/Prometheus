@@ -216,6 +216,11 @@ def _default_config(server: DetectedServer | None, model: str | None) -> dict[st
         "context": {
             "effective_limit": 24000,
         },
+        # The template's value. Absent, from_config builds no compactor: every config this wrote ran without one
+        # (tests/test_fresh_install_compacts.py holds the writers to the template).
+        "compaction": {
+            "enabled": True,
+        },
         # The tri-state only: always_loaded stays out so the install follows
         # the shipped tool set (see above). The template also carries
         # mcp_always_deferred / search_mcp — read by mcp.bootstrap since
@@ -269,7 +274,7 @@ _ENV_TEMPLATE = """# Prometheus environment file — secrets live here, not in p
 # Telegram — get a token by messaging @BotFather (/newbot); also set
 # gateway.telegram_enabled: true in prometheus.yaml:
 #   PROMETHEUS_TELEGRAM_TOKEN=
-#   PROMETHEUS_TELEGRAM_CHAT_IDS=
+# and list the chats it may answer in gateway.allowed_chat_ids (prometheus.yaml).
 #
 # Slack — create an app at https://api.slack.com/apps, enable Socket Mode,
 # install it; needs BOTH tokens (bot xoxb-... + app xapp-...) and
@@ -340,7 +345,7 @@ _CLOUD_FAST_PROVIDERS: dict[str, tuple[str, str, int]] = {
     # without a prompt could not choose them, because this table did not list them. The key variable and model are
     # CLOUD_DEFAULTS' and OVERRIDE_PRESETS' (tests/test_model_catalog_consistency.py holds the three together); the
     # budget is the wizard's (setup_wizard.PROVIDER_EFFECTIVE_LIMITS).
-    "gemini": ("GEMINI_API_KEY", "gemini-2.5-flash", 64000),
+    "gemini": ("GEMINI_API_KEY", "gemini-3.5-flash-lite", 64000),
     "xai": ("XAI_API_KEY", "grok-4.5", 64000),
 }
 
@@ -554,8 +559,12 @@ def _prompt_cloud_provider(env_path: Path) -> dict[str, Any] | None:
     )
     if key and len(key) > 10:
         write_env_template(env_path)  # make sure the commented template exists
-        from prometheus.config.env_file import set_env_value
-        set_env_value(key_env, key, env_path)
+        from prometheus.config.env_file import EnvValueError, set_env_value
+        try:
+            set_env_value(key_env, key, env_path)
+        except EnvValueError as exc:
+            print(f"  ! Not saved: {exc}. Paste the key alone, on one line.")
+            return None
         os.environ.setdefault(key_env, key)
         print(f"  + Key saved to {env_path} (as {key_env})")
     elif not os.environ.get(key_env):
@@ -623,9 +632,13 @@ def _cloud_config_noninteractive(
         return None
     if source == "environment":
         write_env_template(env_path)  # make sure the commented template exists
-        from prometheus.config.env_file import set_env_value
+        from prometheus.config.env_file import EnvValueError, set_env_value
 
-        set_env_value(key_env, os.environ[key_env], env_path)
+        try:
+            set_env_value(key_env, os.environ[key_env], env_path)
+        except EnvValueError as exc:
+            print(f"  ! ${key_env} was not copied to {env_path}: {exc}.")
+            return None
         print(f"  + {provider}: using ${key_env} from your environment "
               f"(copied to {env_path} so the daemon has it too)")
     else:

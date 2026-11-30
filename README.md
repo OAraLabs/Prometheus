@@ -171,7 +171,7 @@ Three commitments run through everything below:
 - Deferred tool loading (tri-state, default `auto`): cloud models get the full tool catalog; local models get a compact deferred catalog that hands back roughly 8K tokens of context on a 32K window
 - Cache-shaped context: the tool catalog is frozen at run start, any history rewrite is flagged, and mid-run compaction stays off on cloud providers — your prompt prefix is treated as a cache asset
 - Fallback chains that **degrade loudly**: when a provider fails terminally the turn moves to the configured fallback and says so — a `provider_degraded` frame on the wire, a line in history, and a named reason when a fallback *declines* (the context doesn't fit, the key is missing) instead of silence
-- The loop stops itself: 3 identical calls in a 10-call window that return nothing new, or 6 adjacent calls to the same read-only tool that return nothing new, halts the turn; a 500-call ceiling is the backstop (the same for local and cloud, the live value reported on `/api/status`) — so a flailing model ends the turn instead of burning the budget
+- The loop stops itself: 3 identical calls in a 10-call window that return nothing new, or 6 adjacent calls to the same read-only tool that return nothing new, halts the turn; a 500-call ceiling and a 500-model-round ceiling (`model.max_turns`) are the backstops (the same for local and cloud, the live values reported on `/api/status`) — so a flailing model ends the turn instead of burning the budget
 - Thinking blocks persist and round-trip across providers with one wire vocabulary, so a reasoning model's traces survive a restart and a client switch
 - A **backend registry** owns "which local boxes exist and what each is serving" — the model picker, the per-chat override, the fallback chain, Anatomy and `/api/status` all read it, so no two surfaces can disagree about a box. It reports; it never restarts a server (llama-server is one model per process, and swapping it is that box's business)
 
@@ -277,24 +277,24 @@ Why this only works here: a screen recording of you doing your job is among the 
 - `video_generate`: Kling 3.0 text/image-to-video (paid, dormant until keyed).
 - Details in the [providers guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/providers.md).
 
-### Fine-Tuning Flywheel (in progress)
+### Fine-Tuning Flywheel (early)
 
 - Successful tool-call traces and adapter repair-pairs are captured, stored, and mined into an exportable dataset (capture → store → miner → export); browse with `/pairs`
 - Using the big model *is* collecting the corpus: first-try cloud successes are flagged golden at write time and banked as training examples for the local model
 - A gym runs frozen task-sets against live models with deterministic **dual scoring** (raw emission vs post-repair execution) and refuses to declare winners below sample-size thresholds
 - The gym also refuses untrustable results by construction: it probes the backend before starting, rejects two-variable experiments outright, and pins task-set and manifest hashes into every run
 - Corpus harvesting is Goodhart-proofed: pairs are classified by transition type with per-type caps, after one harvest came back 97% a single pattern
-- This is the data-collection half of a LoRA loop for the local model; the training step itself is still on the roadmap
+- The training half is early. It lives in the companion Extension **[OAra Gym](https://github.com/OAraLabs/oara-gym)** (`v0.1.0`, MIT): LoRA/QLoRA SFT and DPO training, GGUF quantization, statistical gates and a two-step promote/rollback, connected out-of-process over Prometheus's Extension hooks (see [extension-hooks.md](docs/design/extension-hooks.md)), so no ML dependencies enter Prometheus core. No adapter has passed its gates and been promoted yet
 
 ### Observability
 
-**Telemetry that stays home.** Local-first people rightly refuse telemetry — because it usually means someone else's server. Prometheus inverts it: every tool call, repair, token count, and failure is recorded to SQLite on your own disk and sent nowhere — the telemetry module contains no network code at all, and the optional tracing exporter is off by default and points at localhost. It exists so *you* hold the data the big labs keep for themselves: the per-model success rates that tune the adapter, the golden traces a fine-tuning loop would learn from (capture and export exist; training is not built), and the receipts for what your model actually did. And it's neither slow nor bloated — WAL-mode appends cost sub-milliseconds next to tool calls that take seconds, and months of heavy daily use produce a database around 11 MB. Don't want it anyway? `infrastructure.telemetry_enabled: false` turns it off (from v0.9.7), and `prometheus --reset-telemetry` wipes the slate whenever you like.
+**Telemetry that stays home.** Local-first people rightly refuse telemetry — because it usually means someone else's server. Prometheus inverts it: every tool call, repair, token count, and failure is recorded to SQLite on your own disk and sent nowhere — the telemetry module contains no network code at all, and the optional tracing exporter is off by default and points at localhost. It exists so *you* hold the data the big labs keep for themselves: the per-model success rates that tune the adapter, the golden traces a fine-tuning loop learns from (captured and exported by Prometheus; training and gating, still early, run out-of-process in [OAra Gym](https://github.com/OAraLabs/oara-gym)), and the receipts for what your model actually did. And it's neither slow nor bloated — WAL-mode appends cost sub-milliseconds next to tool calls that take seconds, and months of heavy daily use produce a database around 11 MB. Don't want it anyway? `infrastructure.telemetry_enabled: false` turns it off (from v0.9.7), and `prometheus --reset-telemetry` wipes the slate whenever you like.
 
 - Tool-call telemetry (SQLite) — success rates per model per tool, surfaced in Beacon's Tool Feed and `/health` — with honest denominators: a correctly executed command whose task fails (pytest exit 1) is not counted against the model
 - Every claimed file mutation is verified against disk — created / modified / deleted / **no change** — and "CLAIMED but NO CHANGE ON DISK" goes back to the model on its next turn
 - Every model call wrapped in an `LLMCallEnvelope` — per-round token accounting, and every swallowed exception lands in a queryable silent-failure ledger before any failure policy runs
 - Per-round prompt-cache stats (cached vs cache-write tokens, hit ratio) across providers — a provider that doesn't report is recorded as unknown, never as a fake zero
-- The daemon knows when it's stale on **both** axes: `/api/status` reports the running SHA against the checkout's HEAD *and* the checkout against `origin/main`, so neither merged-but-not-restarted nor merged-but-not-pulled can masquerade as deployed. The first axis alone reported `stale: false` while two merged commits sat undeployed — both operands came from the same clone. When freshness cannot be determined the answer is `unknown`, never `current`
+- The daemon knows when it's stale on **both** axes: `/api/status` reports the running SHA against the checkout's HEAD *and* the checkout against `origin/main`, so neither merged-but-not-restarted nor merged-but-not-pulled can masquerade as deployed. The first axis alone reported `stale: false` while two merged commits sat undeployed — both operands came from the same clone. When freshness cannot be determined the answer is `unknown`, never `current`. An install that is not a source checkout (Homebrew, pip, the Mac app) reports `not_checkout` and no SHAs, rather than the commits of whatever repository happens to enclose it
 - The ledger is readable over the API: `GET /api/tools/recent` (the per-call tool history, not the loop's echo), `GET /api/usage` (token cost that states what it does **not** know), `GET /api/tasks` (background work, all of it — not just since the last restart), the wiki's pages and search, and the approval lifecycle pushed over the WebSocket
 - Configuration honesty: a config read that substitutes a default has to say so, a missing key has one of three rulings (absent / null / present-but-empty), config pins correct the *running* config and leave the file alone, and `/api/status` reports which checkout booted
 - Phoenix/OpenTelemetry tracing — env-gated, zero-cost no-ops when off
@@ -369,7 +369,7 @@ oara setup --gateway-only    # add/change Telegram, Slack, or Discord later
 oara setup --provider anthropic --api-key-env ANTHROPIC_API_KEY --model claude-sonnet-5   # no local GPU yet: start on a cloud model, switch later
 ```
 
-Prefer doing setup from a couch? Skip `oara setup`, run `oara daemon` bare, and it boots in **setup mode** — a pairing-only API that prints a one-time 6-digit code. Beacon's wizard takes it from there (detects backends, names the agent, configures gateways) and the daemon wakes fully configured:
+Prefer doing setup from Beacon? Skip `oara setup`, run `oara daemon` bare, and it boots in **setup mode** — a pairing-only API that prints a one-time 6-digit code and listens on this machine only. Beacon's wizard takes it from there (detects backends, names the agent, configures gateways) and the daemon wakes fully configured. To set up a headless box from another computer, start it with `oara daemon --bind 0.0.0.0` instead: setup mode then listens on every interface, and so does the daemon it becomes (the pairing code is the only lock until setup finishes, so do this on a network you trust):
 
 ![Setup-mode pairing banner](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/term-pairing-banner.svg)
 
@@ -492,7 +492,10 @@ an identity, nothing more:
 - **Nothing is transmitted anywhere.** The key exists locally and is inert
   until you deliberately turn on something that uses it. There is no
   telemetry-home, no registration, no callback. The public half is shown on
-  your own daemon's `/api/status` and that is all.
+  your own daemon's `/api/status`, and an app you paired (Beacon) can ask
+  the daemon to sign a one-time challenge with it, to check it reached the
+  right Prometheus before it sends its token. That signature proves which
+  machine answered; it never stands in for your token.
 - **It never encrypts your data.** Losing the key can never make local files
   unreadable.
 - Your **vault** carries a separate `instance_id` (a UUID in

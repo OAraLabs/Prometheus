@@ -32,7 +32,7 @@
      "content_json": {
       "$json": [
        {
-        "id": "QK2lUOpBE0Bk8gUX9fqMVDtvBXTChumD",
+        "id": "qE7zh65Gtz2X8QfM99oa3MuIgI2Eqymn",
         "input": {
          "path": "/tmp/prometheus-parity/ws/atlas/data.txt"
         },
@@ -52,7 +52,7 @@
        {
         "content": "     1\ttally-source\n     2\tred: 4\n     3\tblue: 9\n     4\tgreen: 2",
         "is_error": false,
-        "tool_use_id": "QK2lUOpBE0Bk8gUX9fqMVDtvBXTChumD",
+        "tool_use_id": "qE7zh65Gtz2X8QfM99oa3MuIgI2Eqymn",
         "type": "tool_result"
        }
       ]
@@ -62,11 +62,11 @@
      "role": "user"
     },
     {
-     "content": "Codename: **ATLAS-7**\n\nThe tally for blue is **9** (from line 3 of data.txt: `blue: 9`).",
+     "content": "The project codename is **ATLAS-7**.\n\nReading data.txt, the tally for blue is **9**.",
      "content_json": {
       "$json": [
        {
-        "text": "Codename: **ATLAS-7**\n\nThe tally for blue is **9** (from line 3 of data.txt: `blue: 9`).",
+        "text": "The project codename is **ATLAS-7**.\n\nReading data.txt, the tally for blue is **9**.",
         "type": "text"
        }
       ]
@@ -77,7 +77,7 @@
     }
    ],
    "op": "chat",
-   "reply": "Codename: **ATLAS-7**\n\nThe tally for blue is **9** (from line 3 of data.txt: `blue: 9`).",
+   "reply": "The project codename is **ATLAS-7**.\n\nReading data.txt, the tally for blue is **9**.",
    "session": "desktop:parity-atlas"
   },
   {
@@ -103,12 +103,6 @@
  "stores": {
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
-  },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
   },
   "home/.prometheus/checkpoints/blobs/5c/5c70a535cb206a5c5e9e59e03bc13c5d4c1f1063d95f00255942871c4ad12f8d": {
    "text": "# Project Atlas\n\nThis is a synthetic test project used by the Prometheus parity harness.\n\n- The project codename is ATLAS-7.\n- When you report a count from data.txt, call it \"the tally\".\n"
@@ -233,6 +227,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -259,7 +279,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": [
       [
@@ -280,7 +301,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:2>",
@@ -291,7 +313,7 @@
        {
         "$json": [
          {
-          "id": "QK2lUOpBE0Bk8gUX9fqMVDtvBXTChumD",
+          "id": "qE7zh65Gtz2X8QfM99oa3MuIgI2Eqymn",
           "input": {
            "path": "/tmp/prometheus-parity/ws/atlas/data.txt"
           },
@@ -304,7 +326,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:3>",
@@ -317,7 +340,7 @@
          {
           "content": "     1\ttally-source\n     2\tred: 4\n     3\tblue: 9\n     4\tgreen: 2",
           "is_error": false,
-          "tool_use_id": "QK2lUOpBE0Bk8gUX9fqMVDtvBXTChumD",
+          "tool_use_id": "qE7zh65Gtz2X8QfM99oa3MuIgI2Eqymn",
           "type": "tool_result"
          }
         ]
@@ -326,27 +349,29 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:4>",
        "desktop:parity-atlas",
        3,
        "assistant",
-       "Codename: **ATLAS-7**\n\nThe tally for blue is **9** (from line 3 of data.txt: `blue: 9`).",
+       "The project codename is **ATLAS-7**.\n\nReading data.txt, the tally for blue is **9**.",
        {
         "$json": [
          {
-          "text": "Codename: **ATLAS-7**\n\nThe tally for blue is **9** (from line 3 of data.txt: `blue: 9`).",
+          "text": "The project codename is **ATLAS-7**.\n\nReading data.txt, the tally for blue is **9**.",
           "type": "text"
          }
         ]
        },
-       22,
+       21,
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ]
      ]
     },
@@ -365,7 +390,7 @@
        ""
       ],
       [
-       "Codename: **ATLAS-7**\n\nThe tally for blue is **9** (from line 3 of data.txt: `blue: 9`)."
+       "The project codename is **ATLAS-7**.\n\nReading data.txt, the tally for blue is **9**."
       ]
      ]
     },
@@ -390,7 +415,7 @@
       [
        1,
        {
-        "$bytes_sha256": "7fc31a3a83d5c4b8",
+        "$bytes_sha256": "773fab8c595b73d5",
         "len": 2
        }
       ],
@@ -411,8 +436,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "90741f58bf00c9d2",
-        "len": 143
+        "$bytes_sha256": "a3d6b9d0a676b016",
+        "len": 135
        }
       ]
      ]
@@ -447,7 +472,7 @@
       [
        4,
        {
-        "$bytes_sha256": "4a64a107f0cb3253",
+        "$bytes_sha256": "dc0e9c3658a1a3ed",
         "len": 1
        }
       ]
@@ -565,6 +590,14 @@
      ],
      "rows": []
     },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
     "session_forks": {
      "columns": [
       "session_id",
@@ -598,7 +631,7 @@
      "rows": [
       [
        "desktop:parity-atlas",
-       "ATLAS-7 Blue Tally Inquiry",
+       "Project Codename and Blue Tally",
        "<time>"
       ]
      ]
@@ -960,7 +993,7 @@
        "<uuid:5>",
        "llama_cpp",
        "light",
-       32768,
+       65536,
        "ace59500b5eb5a30",
        "tool_call",
        1,
@@ -979,12 +1012,12 @@
        "<uuid:6>",
        "llama_cpp",
        "light",
-       32768,
+       65536,
        "ace59500b5eb5a30",
        "prose",
        0,
-       88,
-       "Codename: **ATLAS-7**\n\nThe tally for blue is **9** (from line 3 of data.txt: `blue: 9`).",
+       84,
+       "The project codename is **ATLAS-7**.\n\nReading data.txt, the tally for blue is **9**.",
        "agent",
        "beacon",
        null
@@ -1671,7 +1704,7 @@
        null,
        null,
        "desktop:parity-atlas",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        null,
        null,
        null,
@@ -1688,17 +1721,17 @@
        "success",
        {
         "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "tool_calls"
         }
        },
-       7562,
+       7566,
        34,
        0,
        "desktop:parity-atlas",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
-       5451,
+       0,
        null,
        "<node>",
        "local",
@@ -1713,17 +1746,17 @@
        "success",
        {
         "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "stop"
         }
        },
-       7644,
-       34,
+       7648,
+       25,
        1,
        "desktop:parity-atlas",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
-       7595,
+       7599,
        null,
        "<node>",
        "local",
@@ -1738,17 +1771,17 @@
        "success",
        {
         "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "stop"
         }
        },
-       117,
-       9,
+       108,
+       8,
        null,
        "desktop:parity-atlas",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
-       0,
+       15,
        null,
        "<node>",
        "local",
@@ -1787,7 +1820,7 @@
       [
        "<uuid:32>",
        "<time>",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "read_file",
        1,
        0,
@@ -1805,7 +1838,7 @@
        },
        0,
        0,
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "desktop:parity-atlas",
        {
         "$json": {
@@ -1848,7 +1881,7 @@
        "<node>",
        "<turn:1>",
        0,
-       "QK2lUOpBE0Bk8gUX9fqMVDtvBXTChumD",
+       "qE7zh65Gtz2X8QfM99oa3MuIgI2Eqymn",
        null,
        null,
        0,
@@ -1857,7 +1890,7 @@
       [
        "<uuid:33>",
        "<time>",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "_loop_transition",
        1,
        0,
@@ -1985,11 +2018,11 @@
        "<time>",
        "<time>",
        2,
-       15206,
-       68,
+       15214,
+       59,
        {
         "$json": [
-         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+         "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf"
         ]
        },
        {

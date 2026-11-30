@@ -243,6 +243,10 @@ def test_no_mapped_parameter_is_missing_from_its_tool():
     from prometheus.__main__ import create_tool_registry
 
     by_name = {s["name"]: s for s in create_tool_registry({}, None).list_schemas()}
+    # Tools registered only when their subsystem is on: checked against their own input model.
+    from prometheus.tools.builtin.lsp import LSPTool
+    for conditional in (LSPTool(),):
+        by_name.setdefault(conditional.name, {"input_schema": conditional.input_model.model_json_schema()})
     for tool, param in TOOL_PATH_PARAM.items():
         schema = by_name.get(tool)
         assert schema, f"TOOL_PATH_PARAM names {tool!r}, which is not registered"
@@ -347,11 +351,92 @@ _DIRECT_EVALUATE_TESTS: dict[str, str] = {
         "not the proof."
     ),
     "test_cautious_permission_mode.py": (
-        "the new `cautious` mode's decision table (every model-run bash and every file write asks; reads and "
-        "user-typed commands do not), read straight out of evaluate(). The same file then drives a write and a "
+        "the new `cautious` mode's decision table (every model-run bash and every file write asks, in both "
+        "origins; reads do not), read straight out of evaluate(). The same file then drives a write and a "
         "shell command through _execute_tool_call with a prompt that answers no, and asserts nothing landed, so "
         "the direct calls are the table and the dispatch tests are the proof. Registered, not exempted: if that "
         "file stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_cautious_asks_in_every_turn.py": (
+        "cautious's shell rule in the OWNER's turns (user origin), read straight out of evaluate(), with a trusted "
+        "command and a read as controls. The same file drives a held write_file and then the same write through "
+        "bash in a user-origin session through _execute_tool_call with a prompt that answers no, and asserts the "
+        "file is not there, so the direct calls are the table and the dispatch test is the proof."
+    ),
+    "test_devices_db_floor.py": (
+        "the device registry joins the always-denied floor: direct evaluate(file_path=…) calls read the gate's "
+        "decision for each spelling of the registry (default home, -wal, a Linux home, a moved data directory, a "
+        "workspace covering it), so the floor table is the subject. The same file drives write_file through "
+        "run_loop → _execute_tool_call against a real registry and asserts nothing landed (and that an ordinary "
+        "write beside it did), so the direct calls are the table and the loop test is the proof. Registered, not "
+        "exempted: if that file stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_trusted_state_floor.py": (
+        "trusted state (the config, identity files, memory, skills): direct evaluate(file_path=…) calls read the "
+        "gate's decision under each config shape (default, gate off, a workspace covering it, a remembered grant), "
+        "so the ask-table is the subject. The same file drives write_file through run_loop → _execute_tool_call "
+        "against a scratch config directory with the owner's answer as the prompt, and asserts a refused write "
+        "landed nothing and an approved one landed. Registered, not exempted: if that file stops calling evaluate "
+        "directly this entry fails as stale."
+    ),
+    "test_cron_floor.py": (
+        "the scheduled-jobs files join the always-denied floor: direct evaluate(file_path=...) calls read the "
+        "gate's decision for each cron file under each config shape (default, gate off, a workspace covering it), "
+        "so the floor table is the subject. The real shell refusal is proven on macOS in the same file. "
+        "Registered, not exempted: if that file stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_pause_floor.py": (
+        "the pause-everything state joins the always-denied floor: direct evaluate(file_path=...) calls read the "
+        "gate's decision for pause.json and its temp file under each config shape (default, gate off, a workspace "
+        "covering it), so the floor table is the subject. The real shell refusal is proven on macOS in the same "
+        "file. Registered, not exempted: if that file stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_startup_floor.py": (
+        "what starts Prometheus joins the write floor: direct evaluate(file_path=...) calls read the gate's decision "
+        "for each service file and install folder under each config shape (default, autonomous, a workspace covering "
+        "it, this process's own install), so the floor table is the subject. The same file drives write_file "
+        "through run_loop → _execute_tool_call against scratch unit, LaunchAgents and venv folders and asserts "
+        "nothing landed (and that an ordinary write beside them did), and proves the shell refusal on macOS. "
+        "Registered, not exempted: if that file stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_state_floor_keys_launch.py": (
+        "the node keys, the MCP store and launch configuration join the floor: direct evaluate(file_path=...) calls "
+        "read the gate's decision for each file under each config shape (default, gate off, a workspace covering "
+        "it, any home, a moved config or node directory), so the floor table is the subject. The same file drives "
+        "write_file through run_loop → _execute_tool_call against a scratch config directory and asserts nothing "
+        "landed (and that an ordinary write beside it did), and proves the shell refusal on macOS. Registered, not "
+        "exempted: if that file stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_instruction_file_writes.py": (
+        "project instruction files (the assembler's CONVENTION_FILES and .prometheus/rules/*.md): direct "
+        "evaluate(file_path=…) calls read the gate's decision for each name, nesting, case and config shape, so "
+        "the ask-table is the subject. The same file drives write_file through run_loop → _execute_tool_call with "
+        "the owner's answer as the prompt, and asserts a refused write landed nothing and an approved one landed. "
+        "Registered, not exempted: if that file stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_configured_grants_survive_a_restart.py": (
+        "A remembered approval or a hand-written security.grants row must be in force after the daemon restarts "
+        "(the daemon's factory never passed grants=). Direct evaluate(file_path=…) calls read the gate's DECISION "
+        "for one target before and after a restart, with the workspace roots the agent loop supplies, so the "
+        "subject is what the rebuilt gate remembers, not whether a caller delivers a path. The delivery half is "
+        "covered in the same file through _execute_tool_call: a write into a granted folder asks before the grant "
+        "is loaded and does not after. Registered, not exempted: if that file stops calling evaluate directly "
+        "this entry fails as stale."
+    ),
+    "test_bridge_reads_only_its_own_attachments.py": (
+        "GHSA-v65x: a message's text never becomes a file read. One CONTROL calls evaluate(file_path=…) directly to "
+        "read the gate's DECISION for a picture under ~/.ssh, so the test can show the gate denies it before it shows "
+        "that the old \"[Image: /path]\" marker no longer reaches it; the subject is that nothing opens the path, "
+        "not whether a caller delivers one. The delivery half is the same file driving the bridge's own send and "
+        "upload paths. Registered, not exempted: if that file stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_credentials_folder_floor.py": (
+        "the credentials folder (~/.config/prometheus) is denied whole: direct evaluate(file_path=…) calls read the "
+        "gate's DECISION for each file in it (the env file's backup, the APNs signing key, a token file) for a read "
+        "and a write, with and without a configured denied_paths list, so the floor table is the subject, not "
+        "whether a caller delivers a path. The delivery half is covered by the tests of the file tools that "
+        "pass file_path to the gate, and the shell's half by the profile tests beside it. Registered, not exempted: "
+        "if that file stops calling evaluate directly this entry fails as stale."
     ),
     "test_denied_prune.py": (
         "P4.1 matcher-drift fix: THREE readers share one deny list — the gate, "

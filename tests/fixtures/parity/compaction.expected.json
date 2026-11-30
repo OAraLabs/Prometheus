@@ -153,12 +153,6 @@
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
   },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
-  },
   "home/.prometheus/checkpoints/checkpoints.db": {
    "sqlite": {
     "checkpoint_files": {
@@ -248,6 +242,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -274,7 +294,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": [
       [
@@ -295,7 +316,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:2>",
@@ -315,7 +337,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:3>",
@@ -335,7 +358,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:4>",
@@ -355,7 +379,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:5>",
@@ -375,7 +400,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:6>",
@@ -395,7 +421,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:7>",
@@ -415,7 +442,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:8>",
@@ -435,7 +463,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ]
      ]
     },
@@ -781,6 +810,14 @@
       "key",
       "set_by",
       "updated_at"
+     ],
+     "rows": []
+    },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
      ],
      "rows": []
     },
@@ -2089,6 +2126,31 @@
       [
        "<uuid:37>",
        "<time>",
+       "session_titles",
+       "generate",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       82,
+       5,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       78,
+       null,
+       "<node>",
+       "local",
+       null
+      ],
+      [
+       "<uuid:38>",
+       "<time>",
        "agent_loop",
        "tool_advertisement",
        "<ms>",
@@ -2114,31 +2176,6 @@
        null,
        "<node>",
        null,
-       null
-      ],
-      [
-       "<uuid:38>",
-       "<time>",
-       "session_titles",
-       "generate",
-       "<ms>",
-       "success",
-       {
-        "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-         "stop_reason": "stop"
-        }
-       },
-       82,
-       5,
-       null,
-       "desktop:parity-compact",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       0,
-       78,
-       null,
-       "<node>",
-       "local",
        null
       ],
       [

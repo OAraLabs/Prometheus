@@ -13,9 +13,13 @@
 # agent unusable (fixed deliberately in 1da4dd2). rm, git push, package
 # installs, migrations and repo edits must all keep working with no prompt.
 #
-# It exists to make exactly three paths unreachable (and the folder above the
-# third impossible to move out from under it), because the permission
-# gate cannot reach them: SecurityGate._check_denied_path is nested under
+# It exists to make three paths and the machine's private keys unreachable
+# (and the folder above the third impossible to move out from under it), and
+# Prometheus's own trusted state and launch configuration unwritable (the
+# device registry, the config, identity, memory, skills and profiles, what
+# the daemon starts or pins at boot, its service files and install, and the
+# folders above them), because the permission gate cannot reach
+# them: SecurityGate._check_denied_path is nested under
 # `if file_path:`, and bash is handed a command string, so the denied-path
 # floor covers the path-declaring tools and misses bash at BOTH origins.
 # Every check on the command string is defeated by ordinary shell
@@ -27,7 +31,7 @@
 # are different mechanisms. This profile touches only the second. Nothing
 # here introduces a prompt: the command runs, and open() returns EACCES.
 #
-# The three patterns mirror _ALWAYS_DENIED_PATHS in
+# The patterns mirror _ALWAYS_DENIED_PATHS in
 # src/prometheus/permissions/checker.py.
 # ---------------------------------------------------------------------------
 
@@ -60,6 +64,11 @@ profile prometheus-bash flags=(attach_disconnected) {
   deny @{HOME}/.ssh/{,**}         rwlkmx,
   deny @{HOME}/.gnupg/{,**}       rwlkmx,
   deny @{HOME}/.config/*/*env     rwlkmx,
+  # The credentials folder, whole. `*env` named one file, and a shell read its siblings: `env.bak-<date>` (a copy
+  # of the env file), the APNs signing key `AuthKey_<id>.p8` (push.apns.key_path) and any token file beside them.
+  # Nothing a shell needs lives here (the configuration is in ~/.prometheus), so the rule is the folder, as for
+  # ~/.ssh: `{,**}` takes the folder itself, so it cannot be renamed out from under the rule either.
+  deny @{HOME}/.config/prometheus/{,**} rwlkmx,
 
   # No renaming or replacing ~/.config ITSELF (#766). The env rule names the
   # files, so `mv ~/.config ~/cfg` was allowed (~/.config matches nothing
@@ -70,6 +79,98 @@ profile prometheus-bash flags=(attach_disconnected) {
   # (both measured). .ssh and .gnupg need no such line: `{,**}` already covers
   # the directory itself, and renaming either was refused.
   deny @{HOME}/.config/           w,
+
+  # The device registry: who may call the API (a sha256 of each token), who is
+  # an owner, and which device may run desktop tasks. The daemon reads it
+  # live, so a row a shell wrote would be trusted at once. `devices.db*` takes
+  # its -wal, -shm and -journal files too (a planted -wal is replayed on the
+  # next open); `l` refuses a hard link to it, written through a second name.
+  # Reading it is not refused: it holds hashes, not tokens.
+  #
+  # The two folders above it cannot be renamed or replaced either, for the
+  # reason ~/.config cannot: a rule on the file is escaped by moving its
+  # parent. As for ~/.config, `w` on the folder's own path refuses only that;
+  # files beside the registry stay writable.
+  #
+  # This names the default place only. A data directory moved by
+  # PROMETHEUS_DATA_DIR or PROMETHEUS_CONFIG_DIR is outside it, and the boot
+  # probe says so at ERROR (permissions/confinement.py).
+  deny @{HOME}/.prometheus/data/devices.db* wl,
+  # The scheduled-jobs schedule (re-read every tick, so a planted job runs as the owner with no restart), its
+  # logs (the resend queue is sent to the owner verbatim) and the scheduler's PID file. The daemon writes them;
+  # a shell must not. The trailing * covers the schedule's .tmp and .corrupt side files: the daemon's
+  # open(tmp, "w") follows a symlink, so a planted one would redirect its write. `l` refuses the link itself.
+  deny @{HOME}/.prometheus/data/cron_{jobs.json,history.jsonl,undelivered.jsonl,scheduler.pid}* wl,
+  # The pause-everything state (engine/pause.py), read at boot: a shell that deleted or rewrote it would undo an
+  # emergency stop at the next restart. By prefix, so the daemon's pause.json.*.tmp files are covered too.
+  deny @{HOME}/.prometheus/data/pause.json* wl,
+  deny @{HOME}/.prometheus/data/  w,
+  deny @{HOME}/.prometheus/       w,
+
+  # Prometheus's trusted state: what the daemon reads as its own. The config
+  # file (the permission mode, these floors' modes, allowed commands and
+  # persisted grants, read at boot), the identity files that go into every
+  # prompt, MEMORY.md and USER.md (every prompt), and the skills. The
+  # daemon's own writers (the memory tool, the skill writers and their
+  # scanners) are unconfined; a shell a model wrote bypassed every one of
+  # them. Reading is not refused.
+  #
+  # The deploy clone's config (scripts/deploy.sh's default) is the loaded
+  # config on a deployed box. A config loaded from anywhere else, or a config
+  # directory moved by PROMETHEUS_CONFIG_DIR, is outside these rules, and the
+  # boot probe says so.
+  deny @{HOME}/.prometheus/{prometheus.yaml,SOUL.md,AGENTS.md,ANATOMY.md,MEMORY.md,USER.md} wl,
+  deny @{HOME}/.prometheus/skills/{,**} wl,
+  deny @{HOME}/prometheus-deploy/config/prometheus.yaml wl,
+
+  # The machine's private keys: node.key signs the identity challenge a
+  # paired client checks, and instance.key is the TLS key a paired client
+  # pins. A copy of both answers as this Prometheus, so reading is refused
+  # too, like ~/.ssh. The daemon reads them itself, unconfined. `{,**}` takes
+  # the directory itself, so it cannot be renamed out from under the rule.
+  deny @{HOME}/.prometheus/node/{,**} rwlkmx,
+  # The MCP store: servers the daemon STARTS at boot, outside this profile,
+  # and their own credentials. Read and write; the * takes its .tmp file.
+  deny @{HOME}/.prometheus/data/mcp_servers.json* rwlk,
+  # The xAI OAuth tokens (and their .tmp file): a credential, read and write.
+  deny @{HOME}/.prometheus/xai_oauth.json* rwlk,
+
+  # Launch configuration: what the daemon runs, or binds a conversation to.
+  # Reading is not refused. job-python/ is first on PATH for the owner's cron
+  # jobs (a planted `curl` there runs as the owner); lcm.db holds each
+  # conversation's workspace and profile binding (the * takes -wal, -shm and
+  # -journal); config_pins.yaml is re-applied over the config at every boot,
+  # any key; an owner's checkpoint restore writes what checkpoints/ names; and
+  # profiles/ limits a conversation's tools.
+  #
+  # Like the rules above, these name the default places. A node, data or
+  # config directory moved by PROMETHEUS_NODE_DIR, PROMETHEUS_DATA_DIR or
+  # PROMETHEUS_CONFIG_DIR is outside them, and the boot probe says so.
+  deny @{HOME}/.prometheus/data/job-python/{,**} wl,
+  deny @{HOME}/.prometheus/data/lcm.db* wl,
+  deny @{HOME}/.prometheus/config_pins.yaml wl,
+  deny @{HOME}/.prometheus/{checkpoints,profiles}/{,**} wl,
+
+  # What starts Prometheus: the systemd unit and its drop-in folder (where
+  # scripts/deploy.sh writes ExecStart=), the deploy's venv root (its
+  # `current` link picks the venv) and clone (src/ is the code it runs,
+  # scripts/deploy_guard.sh its ExecStartPre), and a pipx or `uv tool`
+  # install. Reading and running them is not refused. The folders above
+  # the unit and the clone cannot be renamed or replaced either, for the
+  # reason ~/.config cannot; files beside them stay writable.
+  #
+  # These name the default places. An install anywhere else (a venv of
+  # your own, a unit dir moved by PROMETHEUS_SYSTEMD_USER_DIR) is outside
+  # them, and the boot probe names it.
+  deny @{HOME}/.config/systemd/user/prometheus.service wl,
+  deny @{HOME}/.config/systemd/user/prometheus.service.d/{,**} wl,
+  deny @{HOME}/.config/systemd/      w,
+  deny @{HOME}/.config/systemd/user/ w,
+  deny @{HOME}/prometheus-venvs/{,**} wl,
+  deny @{HOME}/prometheus-deploy/{scripts,src}/{,**} wl,
+  deny @{HOME}/prometheus-deploy/   w,
+  deny @{HOME}/.local/share/pipx/venvs/oara-prometheus/{,**} wl,
+  deny @{HOME}/.local/share/uv/tools/oara-prometheus/{,**} wl,
 
   # --- NO CARVE-OUT, AND THAT IS NOT AN OVERSIGHT -------------------------
   # There is deliberately no exception here for the second compute backend's
@@ -91,4 +192,15 @@ profile prometheus-bash flags=(attach_disconnected) {
   # any path. Note that ssh also reads ~/.ssh/known_hosts, which is denied
   # above, so UserKnownHostsFile has to move with the key or ssh fails at
   # host-key verification rather than at the key. Both measured.
+
+  # --- MACHINE-LOCAL RULES -------------------------------------------------
+  # An owner's own folders (a backup folder, a mounted drive) are not this
+  # project's to name, and a rule added by hand to the installed profile is
+  # lost the next time a release installs this one. Put them in
+  # /etc/apparmor.d/local/prometheus-bash, which a deploy never replaces:
+  # rules only, no braces, e.g.  deny @{HOME}/backups/{,**} rwlkmx,
+  # `include if exists`, so a machine without the file is unaffected. Parsed
+  # last; `deny` beats any allow whatever its position, so this cannot loosen
+  # a rule above it, only add to it.
+  include if exists <local/prometheus-bash>
 }

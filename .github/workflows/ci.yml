@@ -78,7 +78,7 @@ jobs:
       # that is the exact change this comment exists to prevent. It reinstates a
       # third-party codeload fetch on every job in the matrix.
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install uv (from PyPI — deliberately not astral-sh/setup-uv)
@@ -140,7 +140,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python 3.14
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
       - name: Install uv (from PyPI — see the test job for why not setup-uv)
@@ -178,7 +178,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv (from PyPI — matching the test job)
@@ -187,6 +187,11 @@ jobs:
         # The SAME extras the suite uses. A narrower env would type-check a
         # different import graph than the one that ships.
         run: uv sync --extra web --extra mcp --group dev --group lint
+
+      - name: Tracked files (nothing under .claude/, no private machine name)
+        # Fails when a tracked file is under a .claude/ folder (an agent's private notes and settings) or holds a private
+        # machine name or home path. The names are known to the script only by digest (scripts/check_tracked_files.py).
+        run: python3 scripts/check_tracked_files.py
 
       - name: Lint (ruff, src/)
         # Config lives in pyproject [tool.ruff]; scope and next-widening plan
@@ -215,6 +220,23 @@ jobs:
           uv export --format requirements-txt --no-hashes --no-emit-project --all-extras > /tmp/requirements-audit.txt
           uv run pip-audit -r /tmp/requirements-audit.txt --no-deps --disable-pip --progress-spinner off
 
+      - name: A stock Mac installs from wheels (no compiler)
+        # `pip install oara-prometheus` on a Mac with no Apple command line tools must not compile anything, on the
+        # newest Python an installer may pick (uv picks 3.14 for a new user). Resolved for the Mac with wheels only,
+        # from pyproject (what a pip or uv install resolves), not the lock: a dependency that loses its macOS wheel for a
+        # new Python fails here before a user meets a compiler error. (watchdog 6.0.0 had no macOS cp314 wheel, so
+        # 0.9.18 marked it off there; 7.0 has them, and the floor is 7.0.)
+        # - The base install: Apple Silicon and Intel, macOS 13 (the oldest the app supports).
+        # - `[full]`: Apple Silicon, macOS 14 (onnxruntime, through piper-tts, ships macOS wheels for 14 and up only).
+        run: |
+          set -euo pipefail
+          for platform in aarch64-apple-darwin x86_64-apple-darwin; do
+            MACOSX_DEPLOYMENT_TARGET=13.0 uv pip compile pyproject.toml --python-platform "$platform" \
+              --python-version 3.14 --only-binary :all: --no-header -o "/tmp/wheels-$platform-base.txt"
+          done
+          MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile pyproject.toml --extra full --python-platform aarch64-apple-darwin \
+            --python-version 3.14 --only-binary :all: --no-header -o /tmp/wheels-aarch64-apple-darwin-full.txt
+
   # The security floors, actually executed. Until now they SKIPPED on every CI
   # run and had been proven only on the operator's own machine — and the files
   # themselves say "SKIPPED IS NOT PASSED: these are live holes, not covered
@@ -241,7 +263,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
@@ -295,6 +317,15 @@ jobs:
           printf '# placeholder for CI. No credentials. Exists so the confinement\n# floor test has a real file to be refused on.\n' > "$HOME/.config/prometheus/env"
           chmod 600 "$HOME/.config/prometheus/env"
           git clone --depth 1 "${{ github.server_url }}/${{ github.repository }}" "$HOME/prometheus-deploy"
+          # Matches the profile's `deny @{HOME}/.prometheus/data/devices.db* wl` rule: a real, EMPTY SQLite
+          # database (no devices, no tokens), so the tests can show writes refused and reads kept.
+          mkdir -p "$HOME/.prometheus/data" "$HOME/.prometheus/skills"
+          # Matches the trusted-state rules: an inert placeholder identity file the tests must be refused on.
+          printf '# placeholder for CI. Exists so the trusted-state floor test has a real file to be refused on.\n' > "$HOME/.prometheus/AGENTS.md"
+          python3 -c "import sqlite3; c = sqlite3.connect('$HOME/.prometheus/data/devices.db'); c.execute('create table ci_placeholder (x)'); c.commit()"
+          # Matches the profile's `deny @{HOME}/.prometheus/data/cron_{jobs.json,history.jsonl,undelivered.jsonl,scheduler.pid}* wl`
+          # rule: an inert, empty schedule (no jobs), so the tests can show writes, links and side files refused and reads kept.
+          printf '{"jobs": []}\n' > "$HOME/.prometheus/data/cron_jobs.json"
 
       - name: Refuse to continue if the floors are not actually active
         # THE POINT OF THE JOB. Without this, a future runner image that blocks
@@ -388,7 +419,7 @@ jobs:
           # has one, which is all it needs.
           fetch-depth: 1
       - name: Set up Python 3.12
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: FIRSTLIGHT ${{ matrix.leg }} leg (${{ matrix.install }} install)

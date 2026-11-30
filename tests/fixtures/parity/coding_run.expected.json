@@ -27,12 +27,6 @@
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
   },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
-  },
   "home/.prometheus/checkpoints/checkpoints.db": {
    "sqlite": {
     "checkpoint_files": {
@@ -200,6 +194,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -226,7 +246,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": []
     },
@@ -372,6 +393,14 @@
      ],
      "rows": []
     },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
     "session_forks": {
      "columns": [
       "session_id",
@@ -501,7 +530,7 @@
        "coding task cparity01: calc.add returns the wrong result. Fix add() in calc.py so that it returns the sum. Do not modify test_calc.py.",
        "/tmp/prometheus-parity/home",
        "/tmp/prometheus-parity/home/.prometheus/data/tasks/<task:1>.log",
-       "<python> -P -s -m prometheus code --repo /tmp/prometheus-parity/ws/calc --task 'calc.add returns the wrong result. Fix add() in calc.py so that it returns the sum. Do not modify test_calc.py.' --acceptance 'python test_calc.py' --task-id cparity01 --max-rounds 12 --max-wall-seconds 900 --control-dir /tmp/prometheus-parity/home/.prometheus/coding/control/cparity01",
+       "<python> -P -s -m prometheus --config /tmp/prometheus-parity/home/.prometheus/prometheus.yaml code --repo /tmp/prometheus-parity/ws/calc --task 'calc.add returns the wrong result. Fix add() in calc.py so that it returns the sum. Do not modify test_calc.py.' --acceptance 'python test_calc.py' --task-id cparity01 --max-rounds 12 --max-wall-seconds 900 --control-dir /tmp/prometheus-parity/home/.prometheus/coding/control/cparity01",
        null,
        "<time>",
        "<time>",

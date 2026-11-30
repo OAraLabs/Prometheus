@@ -19,9 +19,9 @@ credential.
 
 What a scoped device is: a chat client for its own conversations. It may use hello; its own device (list itself,
 sign itself out, its push and live-activity registration); chat; its own sessions (``SessionAccess`` already
-answers 404 for anyone else's); and approve or deny the tool calls of ITS OWN sessions, with the scope
-``once`` or ``until-restart`` only (:data:`SCOPED_APPROVE_SCOPES`). Everything else is the operator's: the global
-token or an owner device.
+answers 404 for anyone else's); and see and DENY the tool calls of ITS OWN sessions. It never approves one: only
+the owner does (the handler answers 403), so whatever sits behind a device token cannot sanction a call the gate
+stopped for the owner to see. Everything else is the operator's: the global token or an owner device.
 
 Two things are deliberately wider, because the computer-use door already decided them (docs/design, W3):
 
@@ -56,12 +56,6 @@ from collections.abc import Callable
 
 from prometheus.web.public_routes import _matches
 
-#: The approval scopes a scoped device may answer with. ``until-restart`` is process-wide (there is one gate per
-#: process and its grants are never cleared), so the grant a device makes for its own call applies to every
-#: matching call until the daemon restarts: this is the one place that reaches beyond the device's own sessions,
-#: and the reason it is a named constant to narrow to ``("once",)`` rather than an inline literal.
-SCOPED_APPROVE_SCOPES: tuple[str, ...] = ("once", "until-restart")
-
 #: Open by design and not under the bearer prefixes at all (the dashboard page and the health probe).
 OUTSIDE_THE_GATE: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/"),
@@ -77,6 +71,8 @@ SCOPED_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("DELETE", "/api/devices/{device_id}/push"),
     ("POST", "/api/devices/{device_id}/activity"),        # for a session it owns
     ("DELETE", "/api/devices/{device_id}/activity"),
+    ("PUT", "/api/devices/{device_id}/activity-start"),   # its own push-to-start token (another id is refused)
+    ("DELETE", "/api/devices/{device_id}/activity-start"),
     # chat
     ("POST", "/api/chat"),
     ("POST", "/api/chat/send"),
@@ -93,12 +89,25 @@ SCOPED_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/events/recent"),
     ("GET", "/api/activity/recent"),                      # session-filtered for a scoped caller, like events
     ("POST", "/api/search"),
+    # chat projects: only those its own sessions are in, as id and name (the handlers filter)
+    ("GET", "/api/chat-projects"),
+    ("GET", "/api/chat-projects/{project_id}"),
+    # speech, with chat's limits: a session's reply only for a session it owns (the session path guard)
+    ("GET", "/api/speech"),
+    ("POST", "/api/speech/transcribe"),
+    ("POST", "/api/speech/event"),                           # wake / PTT envelopes; origin from the credential
+    ("POST", "/api/speech/speak"),
+    ("GET", "/api/sessions/{session_id}/speech"),
     # the one desktop route open to every valid token: a stop can only end a task
     ("POST", "/api/computer/tasks/{task_id}/stop"),
-    # the tool calls of its own sessions (the handlers narrow to own sessions and to SCOPED_APPROVE_SCOPES)
+    # the tool calls of its own sessions: seen and denied. The approve route is listed for a desktop prompt, which
+    # a device a person marked answers (the door's rule); the handler refuses a scoped device any other approval.
     ("GET", "/api/approvals"),
+    ("GET", "/api/approvals/{request_id}"),               # one of them, by id; not its own is the 404 of none
     ("POST", "/api/approvals/{request_id}/approve"),
     ("POST", "/api/approvals/{request_id}/deny"),
+    # whether everything is paused, and since when: never who or why (GET /api/status, operator-only, has those)
+    ("GET", "/api/pause"),
 })
 
 #: What a device an operator MARKED for computer use may additionally do over REST (the door's W3 ruling: a marked
@@ -131,6 +140,9 @@ SCOPED_SLASH_COMMANDS: frozenset[str] = frozenset({
 #: listed. Includes the operator halves of the pairing routes, which also check ``is_operator`` themselves.
 OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     # /api/activity
+    # /api/pause: pausing is the operator's; resuming is a person's (an owner device), which the handler checks
+    ("PUT", "/api/pause"),
+    ("DELETE", "/api/pause"),
     # /api/approvals
     ("GET", "/api/approvals/grants"),
     ("DELETE", "/api/approvals/grants/{grant_id}"),
@@ -163,6 +175,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/cron/{name}/run"),
     # /api/devices
     ("POST", "/api/devices"),
+    ("PUT", "/api/devices/{device_id}/origin"),            # the operator declares what a voice node IS
     # /api/restart: the daemon restarts itself to apply a saved setting (Beacon's v0.4 spec, 2.4)
     ("POST", "/api/restart"),
     # /api/documents
@@ -212,6 +225,14 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("PUT", "/api/network"),
     # /api/packs
     ("GET", "/api/packs"),
+    # /api/pieces — the fleet view of the services Prometheus connects out to (docs/contracts/pieces.md);
+    # approving one is the owner's, and so is seeing them.
+    ("GET", "/api/pieces"),
+    ("POST", "/api/pieces/probe"),
+    ("POST", "/api/pieces/{piece_id}/approve"),
+    ("POST", "/api/pieces/{piece_id}/deny"),
+    ("POST", "/api/pieces/{piece_id}/ignore"),
+    ("DELETE", "/api/pieces/{piece_id}"),
     # /api/pair
     ("GET", "/api/pair/requests"),
     ("POST", "/api/pair/requests/{request_id}/approve"),
@@ -227,11 +248,23 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     # /api/profiles
     ("GET", "/api/profiles"),
     ("PUT", "/api/profiles/active"),
+    ("PUT", "/api/devices/{device_id}/profile"),     # holds a device to a profile; never the held device
     # /api/project-file
     ("GET", "/api/project-file"),
     ("PUT", "/api/project-file"),
     # /api/projects
     ("GET", "/api/projects"),
+    ("POST", "/api/chat-projects"),
+    ("GET", "/api/chat-project-suggestions"),
+    ("GET", "/api/chat-projects/{project_id}/instructions"),
+    ("PUT", "/api/chat-projects/{project_id}/instructions"),
+    ("GET", "/api/chat-projects/{project_id}/files"),
+    ("GET", "/api/chat-projects/{project_id}/files/{name}"),
+    ("PUT", "/api/chat-projects/{project_id}/files/{name}"),
+    ("DELETE", "/api/chat-projects/{project_id}/files/{name}"),
+    ("PUT", "/api/chat-projects/{project_id}"),
+    ("DELETE", "/api/chat-projects/{project_id}"),
+    ("PUT", "/api/sessions/{session_id}/project"),
     ("POST", "/api/projects"),
     ("DELETE", "/api/projects/{project_id}"),
     ("PUT", "/api/projects/{project_id}"),
@@ -246,6 +279,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     # /api/sessions
     ("GET", "/api/sessions/{session_id}/checkpoints"),
     ("GET", "/api/sessions/{session_id}/checkpoints/{checkpoint_id}"),
+    ("GET", "/api/sessions/{session_id}/git"),
     ("POST", "/api/sessions/{session_id}/checkpoints/{checkpoint_id}/restore"),
     ("DELETE", "/api/sessions/{session_id}/model"),
     ("GET", "/api/sessions/{session_id}/model"),
@@ -253,6 +287,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/sessions/{session_id}/profile"),
     ("PUT", "/api/sessions/{session_id}/profile"),
     ("POST", "/api/sessions/{session_id}/purge"),
+    ("GET", "/api/sessions/{session_id}/purge-preview"),
     ("DELETE", "/api/sessions/{session_id}/workspace"),
     ("GET", "/api/sessions/{session_id}/workspace"),
     ("PUT", "/api/sessions/{session_id}/workspace"),
@@ -262,8 +297,17 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/skills/{name}"),
     ("DELETE", "/api/skills/{name}/pin"),
     ("POST", "/api/skills/{name}/pin"),
+    # /api/soul — the persona every prompt carries (SOUL.md); the owner's to read
+    ("GET", "/api/soul"),
     # /api/status
     ("GET", "/api/status"),
+    # /api/speech/settings — the voice box's runtime settings, the same for every device: the owner's to change
+    ("GET", "/api/speech/settings"),
+    ("PUT", "/api/speech/settings"),
+    # /api/speech/backends — where speech-to-text and text-to-speech go, and their keys: the owner's to set
+    ("GET", "/api/speech/backends"),
+    ("PUT", "/api/speech/backends"),
+    ("POST", "/api/speech/backends/{backend_id}/test"),
     # /api/stories
     ("GET", "/api/stories"),
     ("POST", "/api/stories"),
@@ -276,6 +320,12 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/tasks"),
     ("GET", "/api/tasks/{task_id}"),
     ("POST", "/api/tasks/{task_id}/stop"),
+    # /api/extensions (out-of-process Extensions: OAra Gym, OAra Voice — operator only)
+    ("GET", "/api/extensions"),
+    ("GET", "/api/extensions/traces/export"),
+    ("GET", "/api/extensions/{name}/status"),
+    ("POST", "/api/extensions/{name}/control/intent"),
+    ("POST", "/api/extensions/{name}/control/confirm"),
     # /api/telemetry
     ("GET", "/api/telemetry"),
     # /api/tools
@@ -301,12 +351,22 @@ def _listed(table: frozenset[tuple[str, str]], method: str, path: str) -> bool:
     return any(m == verb and _matches(pattern, path) for m, pattern in table)
 
 
+_OPERATOR_ONLY_LITERALS: frozenset[tuple[str, str]] = frozenset(
+    (m, p) for m, p in OPERATOR_ONLY if "{" not in p)
+
+
 def is_scoped_allowed(method: str, path: str, *, marked: Callable[[], bool] | None = None) -> bool:
     """May a scoped device call *method* *path*? *path* is the ROUTED path (``scope["path"]``), never the URL.
 
     *marked* answers "has an operator marked THIS device for computer use?"; it is called only for a route in
     :data:`MARKED_DEVICE_ALLOWED`, so the common request never touches the registry for it. A failing answer is no.
     """
+    # A route NAMED operator-only wins over a placeholder pattern that also matches its path: ``{request_id}`` is
+    # any one segment, so ``GET /api/approvals/{request_id}`` also matches ``GET /api/approvals/grants``, and the
+    # handler that runs is not what decides this. Only literal paths are checked here (a pattern in both tables is
+    # the classification test's to refuse).
+    if _listed(_OPERATOR_ONLY_LITERALS, method, path):
+        return False
     if _listed(SCOPED_ALLOWED, method, path):
         return True
     if marked is not None and _listed(MARKED_DEVICE_ALLOWED, method, path):

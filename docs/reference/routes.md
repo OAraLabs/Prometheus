@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 123 paths
+## Daemon app — 158 paths
 
 | Path | Methods |
 |---|---|
@@ -18,6 +18,7 @@ one is the explanation.
 | `/api/approvals` | GET |
 | `/api/approvals/grants` | GET |
 | `/api/approvals/grants/{grant_id}` | DELETE |
+| `/api/approvals/{request_id}` | GET |
 | `/api/approvals/{request_id}/approve` | POST |
 | `/api/approvals/{request_id}/deny` | POST |
 | `/api/artifacts` | GET |
@@ -26,6 +27,12 @@ one is the explanation.
 | `/api/backends/{name}/probe` | POST |
 | `/api/benchmarks/run` | POST |
 | `/api/chat` | POST |
+| `/api/chat-project-suggestions` | GET |
+| `/api/chat-projects` | GET, POST |
+| `/api/chat-projects/{project_id}` | DELETE, GET, PUT |
+| `/api/chat-projects/{project_id}/files` | GET |
+| `/api/chat-projects/{project_id}/files/{name}` | DELETE, GET, PUT |
+| `/api/chat-projects/{project_id}/instructions` | GET, PUT |
 | `/api/chat/interrupt` | POST |
 | `/api/chat/send` | POST |
 | `/api/code` | POST |
@@ -46,16 +53,25 @@ one is the explanation.
 | `/api/devices` | GET, POST |
 | `/api/devices/{device_id}` | DELETE |
 | `/api/devices/{device_id}/activity` | DELETE, POST |
+| `/api/devices/{device_id}/activity-start` | DELETE, PUT |
 | `/api/devices/{device_id}/computer` | PUT |
+| `/api/devices/{device_id}/origin` | PUT |
+| `/api/devices/{device_id}/profile` | PUT |
 | `/api/devices/{device_id}/push` | DELETE, PUT |
 | `/api/documents` | GET |
 | `/api/documents/content` | GET, PUT |
 | `/api/documents/edit` | POST |
 | `/api/documents/suggest` | POST |
 | `/api/events/recent` | GET |
+| `/api/extensions` | GET |
+| `/api/extensions/traces/export` | GET |
+| `/api/extensions/{name}/control/confirm` | POST |
+| `/api/extensions/{name}/control/intent` | POST |
+| `/api/extensions/{name}/status` | GET |
 | `/api/files` | GET |
 | `/api/files/read` | GET |
 | `/api/hello` | GET |
+| `/api/identity/challenge` | POST |
 | `/api/integrations/computer` | GET |
 | `/api/integrations/computer/probe` | POST |
 | `/api/lcm/{session_id}` | GET |
@@ -84,6 +100,13 @@ one is the explanation.
 | `/api/pair/requests/{request_id}/deny` | POST |
 | `/api/pairs` | GET |
 | `/api/paperclip/wake` | POST |
+| `/api/pause` | DELETE, GET, PUT |
+| `/api/pieces` | GET |
+| `/api/pieces/probe` | POST |
+| `/api/pieces/{piece_id}` | DELETE |
+| `/api/pieces/{piece_id}/approve` | POST |
+| `/api/pieces/{piece_id}/deny` | POST |
+| `/api/pieces/{piece_id}/ignore` | POST |
 | `/api/profiles` | GET |
 | `/api/profiles/active` | PUT |
 | `/api/project-file` | GET, PUT |
@@ -103,17 +126,29 @@ one is the explanation.
 | `/api/sessions/{session_id}/checkpoints/{checkpoint_id}/restore` | POST |
 | `/api/sessions/{session_id}/computer` | DELETE, GET, PUT |
 | `/api/sessions/{session_id}/fork` | GET, POST |
+| `/api/sessions/{session_id}/git` | GET |
 | `/api/sessions/{session_id}/messages` | GET |
 | `/api/sessions/{session_id}/model` | DELETE, GET, POST |
 | `/api/sessions/{session_id}/pin` | PUT |
 | `/api/sessions/{session_id}/profile` | GET, PUT |
+| `/api/sessions/{session_id}/project` | PUT |
 | `/api/sessions/{session_id}/purge` | POST |
+| `/api/sessions/{session_id}/purge-preview` | GET |
+| `/api/sessions/{session_id}/speech` | GET |
 | `/api/sessions/{session_id}/title` | PUT |
 | `/api/sessions/{session_id}/workspace` | DELETE, GET, PUT |
 | `/api/skills` | GET |
 | `/api/skills/list` | GET |
 | `/api/skills/{name}` | GET |
 | `/api/skills/{name}/pin` | DELETE, POST |
+| `/api/soul` | GET |
+| `/api/speech` | GET |
+| `/api/speech/backends` | GET, PUT |
+| `/api/speech/backends/{backend_id}/test` | POST |
+| `/api/speech/event` | POST |
+| `/api/speech/settings` | GET, PUT |
+| `/api/speech/speak` | POST |
+| `/api/speech/transcribe` | POST |
 | `/api/status` | GET |
 | `/api/stories` | GET, POST |
 | `/api/stories/reorder` | POST |
@@ -137,7 +172,7 @@ one is the explanation.
 | `/v1/chat/completions` | POST |
 | `/v1/models` | GET |
 
-## Setup app — 9 paths
+## Setup app — 10 paths
 
 A separate FastAPI app (`web/setup_server.py`), not the daemon app
 behind a flag: the real route surface is deliberately never mounted
@@ -152,6 +187,7 @@ in setup mode.
 | `/api/setup/configure` | POST |
 | `/api/setup/detect` | GET |
 | `/api/setup/pair` | POST |
+| `/api/setup/probe` | POST |
 | `/api/setup/status` | GET |
 | `/{path:path}` | DELETE, GET, PATCH, POST, PUT |
 

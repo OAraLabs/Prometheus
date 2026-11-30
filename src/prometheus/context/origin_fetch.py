@@ -62,6 +62,22 @@ interval, and the subprocess goes off the event loop
 (``asyncio.to_thread``) — the daemon has already paid for that lesson once,
 when three synchronous phases in a 30-minute periodic task produced the idle
 loop-watchdog stalls fixed in #416.
+
+ONLY IN A PROMETHEUS CHECKOUT
+-----------------------------
+The fetch used to run in ``parents[3]`` of this file, whatever repository git
+found there. On a Homebrew install that path is inside ``/opt/homebrew``, which
+is Homebrew's own repository, so every interval the daemon fetched
+github.com/Homebrew/brew and wrote ``refs/remotes/origin/main`` into it. A
+package installed into a venv inside a user's own project would have done the
+same to that project. ``environment.source_checkout_root`` now decides, and
+the read side (the shas on /api/status) asks the same question: the package
+must sit at ``<root>/src/prometheus``, ``<root>/pyproject.toml`` must name this
+project, and git's toplevel from ``<root>`` must be ``<root>`` itself — not an
+enclosing repository. Anything else (Homebrew, pip, ``uv tool``, the Mac app)
+is not a checkout, and the refresh is skipped without a word in the log; the
+status block says ``not_checkout``. A fork still counts: it is a Prometheus
+checkout whose origin is the fork.
 """
 
 from __future__ import annotations
@@ -73,6 +89,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from prometheus.context.environment import own_checkout_root, source_checkout_root
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +135,9 @@ class FetchState:
     """
 
     enabled: bool = True
+    #: False once the fetcher has looked and found no Prometheus checkout
+    #: (source_checkout_root). Then there is no origin to refresh.
+    checkout: bool = True
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
     stale_after_seconds: int = DEFAULT_STALE_AFTER_SECONDS
     last_attempt_ts: float | None = None
@@ -132,9 +153,11 @@ class FetchState:
         return max(0, int(self._now() - self.last_success_ts))
 
     def state(self) -> str:
-        """``ok`` | ``failing`` | ``never`` | ``disabled``."""
+        """``ok`` | ``failing`` | ``never`` | ``disabled`` | ``not_checkout``."""
         if not self.enabled:
             return "disabled"
+        if not self.checkout:
+            return "not_checkout"
         if self.last_success_ts is None:
             # Distinct from `failing`: nothing has succeeded YET, which on a
             # fresh boot is a normal transient and not the same claim as
@@ -183,8 +206,12 @@ _FETCH_DETAIL: dict[str, str] = {
         "what the last deploy happened to cache — set "
         "deployment.origin_fetch.enabled to restore it."
     ),
+    "not_checkout": (
+        "This install is not a Prometheus source checkout (a Homebrew, pip, "
+        "uv tool or app install), so there is no origin to refresh and "
+        "tree_vs_origin does not apply. Nothing to fix."
+    ),
 }
-
 
 def fetch_origin_main(
     repo_dir: str | Path | None = None,
@@ -195,9 +222,15 @@ def fetch_origin_main(
     SYNCHRONOUS AND BLOCKING BY DESIGN — callers put it on a worker thread.
     Kept sync so it is testable without an event loop and so the one place
     that must not block (the request path) cannot call it by accident.
+
+    With no *repo_dir* it fetches only in the checkout this package came from
+    (:func:`~prometheus.context.environment.own_checkout_root`), and does
+    nothing if there is none.
     """
     if repo_dir is None:
-        repo_dir = Path(__file__).resolve().parents[3]
+        repo_dir = own_checkout_root()
+        if repo_dir is None:
+            return False, "not a Prometheus source checkout"
     cmd = [
         "git", "fetch", "--no-tags", "--no-write-fetch-head",
         "origin", MAIN_REFSPEC,
@@ -228,8 +261,14 @@ class OriginFetcher:
         stale_after_seconds: int = DEFAULT_STALE_AFTER_SECONDS,
         enabled: bool = True,
         now: Any = time.time,
+        package_file: str | Path | None = None,
     ) -> None:
-        self._repo_dir = repo_dir
+        # An explicit repo_dir is the caller's knowledge and is used as given.
+        # Without one, the checkout is found from this package's own location,
+        # once and off the event loop (run_forever), never at construction.
+        self._repo_dir: str | Path | None = repo_dir
+        self._resolved = repo_dir is not None
+        self._package_file = package_file
         self._now = now
         self.state = FetchState(
             enabled=enabled,
@@ -238,10 +277,31 @@ class OriginFetcher:
             _now=now,
         )
 
+    def repo(self) -> str | Path | None:
+        """The repository to fetch, or None when this is not a checkout.
+
+        Resolved once. Synchronous (it may run ``git rev-parse``), so
+        run_forever calls it on a worker thread.
+        """
+        if not self._resolved:
+            # The process's own answer, the one the read side uses too
+            # (environment.own_checkout_root).
+            self._repo_dir = (own_checkout_root() if self._package_file is None
+                              else source_checkout_root(self._package_file))
+            self._resolved = True
+            self.state.checkout = self._repo_dir is not None
+        return self._repo_dir
+
     def fetch_once(self) -> bool:
-        """One attempt, recording the outcome. Synchronous."""
+        """One attempt, recording the outcome. Synchronous.
+
+        Not a checkout: nothing is run and nothing is logged.
+        """
+        repo = self.repo()
+        if repo is None:
+            return False
         self.state.last_attempt_ts = self._now()
-        ok, error = fetch_origin_main(self._repo_dir)
+        ok, error = fetch_origin_main(repo)
         if ok:
             self.state.last_success_ts = self._now()
             self.state.consecutive_failures = 0
@@ -270,6 +330,11 @@ class OriginFetcher:
         if not self.state.enabled:
             logger.info("origin fetch disabled by config; tree_vs_origin will "
                         "degrade to unknown once its cached ref goes stale")
+            return
+        if await asyncio.to_thread(self.repo) is None:
+            # Not a Prometheus checkout (Homebrew, pip, the Mac app): there is
+            # no origin of ours to refresh. Silent by design; the status block
+            # says not_checkout.
             return
         while True:
             try:

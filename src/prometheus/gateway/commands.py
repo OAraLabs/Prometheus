@@ -10,9 +10,10 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from prometheus.config.paths import get_wiki_root
+from prometheus.memory.store import MANUAL_SOURCE
 from prometheus.permissions.approver import Approver
 
 if TYPE_CHECKING:
@@ -184,7 +185,7 @@ def cmd_note(store, raw: str) -> str:
             entity,
             text,
             1.0,
-            source_event_ids=["manual"],
+            source_event_ids=[MANUAL_SOURCE],
             manual=True,
         )
     except Exception as exc:  # noqa: BLE001 — surface, never false-ack
@@ -656,12 +657,22 @@ async def cmd_backends(args: str | list[str] | tuple[str, ...] | None = None) ->
     return registry.render_table()
 
 
-async def cmd_anatomy() -> str:
-    """Return infrastructure summary text."""
+async def cmd_anatomy(*, chat: bool = False) -> str:
+    """Return infrastructure summary text.
+
+    ``chat=True`` is for a chat relay (Telegram, Discord, Slack), which keeps the
+    reply on its own servers: hostnames, addresses, URLs and peer names are taken
+    out (infra/model_view.py) and the peer list is counted, unless
+    ``anatomy.include_addresses_in_chat`` is a literal true. A local surface (the
+    terminal, Beacon) calls it without ``chat`` and gets everything.
+    """
     try:
-        from prometheus.tools.builtin.anatomy import _scanner, _writer, _project_store
+        from prometheus.tools.builtin.anatomy import _config, _project_store, _scanner, _writer
     except ImportError:
         return "Anatomy module not available."
+    from prometheus.infra.model_view import include_addresses_in_chat
+
+    redact = chat and not include_addresses_in_chat(_config)
 
     if _scanner is None or _writer is None:
         return "Anatomy not initialized. Is the daemon running with anatomy enabled?"
@@ -725,6 +736,12 @@ async def cmd_anatomy() -> str:
                 f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({free_gb:.1f} GB free)"
             )
         lines.extend(_format_gpu_processes(state.gpu_processes))
+    elif state.gpu_is_remote and state.gpu_probe_method == "not_configured":
+        # No SSH user set: the card was never asked, so it is not "unreachable".
+        lines.append(
+            f"\nGPU (inference, remote @ {inference_host_label}): "
+            f"{state.gpu_probe_error or 'not configured'}"
+        )
     elif state.gpu_is_remote:
         # Remote inference but probe failed — be loud about WHY rather
         # than substituting local stats (the old bug). The agent should
@@ -760,7 +777,9 @@ async def cmd_anatomy() -> str:
             if isinstance(p, dict) and p.get("online")
         )
         lines.append(f"\nTailscale: {len(state.tailscale_peers)} peers ({online_count} online)")
-        for peer in state.tailscale_peers:
+        # On a chat relay the counts are the answer; each peer's name and
+        # address would stay on the relay's servers.
+        for peer in [] if redact else state.tailscale_peers:
             if isinstance(peer, dict):
                 icon = "\u2705" if peer.get("online") else "\u274c"
                 lines.append(f"  {peer['name']}: {peer.get('ip', '?')} {icon}")
@@ -789,7 +808,14 @@ async def cmd_anatomy() -> str:
         if active:
             lines.append(f"Config: {active.name} ({active.description})")
 
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if not redact:
+        return text
+    from prometheus.infra.model_view import network_names, without_addresses
+
+    seen = {inf_host, state.gpu_inference_host or ""}
+    seen |= {str(p.get("name") or "") if isinstance(p, dict) else str(p) for p in state.tailscale_peers}
+    return without_addresses(text, set(network_names(_config)) | {n.lower() for n in seen if n})
 
 
 def _read_uptime() -> str | None:
@@ -1201,6 +1227,11 @@ async def cmd_curator_run(*, dry_run: bool = False) -> str:
     instance = get_curator()
     if instance is None:
         return "Curator not wired (check learning.curator_enabled in config)."
+    from prometheus.engine import pause as _pause
+
+    if _pause.current() is not None:
+        # Its non-model pass archives skill files: nothing runs while everything is paused.
+        return "Prometheus is paused. The curator runs again once it is resumed."
     try:
         run = await instance.run_once(dry_run=dry_run)
     except Exception as exc:
@@ -1999,7 +2030,7 @@ def cmd_steer(session: Any, text: str) -> str:
     )
 
 
-def cmd_queue(session: Any, text: str) -> str:
+def cmd_queue(session: Any, text: str, *, sender: Any = None) -> str:
     """Queue ``text`` as a fresh turn after the current one ends.
 
     ``session`` should be a get_or_created ChatSession (a queued prompt on a
@@ -2015,7 +2046,7 @@ def cmd_queue(session: Any, text: str) -> str:
         )
     if session is None:
         return "No active session."
-    if not session.enqueue_prompt(text):
+    if not session.enqueue_prompt(text, **({"sender": sender} if sender is not None else {})):
         return "Empty prompt — nothing queued."
     return (
         f"📥 Queued: {_preview(text)}\n"
@@ -2531,10 +2562,13 @@ def _pending_actions(queue: Any) -> list:
         # differently. Report "nothing pending" rather than raising out of a
         # chat command — and never guess at a shape we cannot read.
         return []
+    # A request that already has an answer is not pending, even while its waiter has yet to pop it.
+    finished = getattr(queue, "finished", None)
+    live = [a for rid, a in pending.items() if not (callable(finished) and finished(rid) is not None)]
     try:
-        return sorted(pending.values(), key=lambda a: getattr(a, "created_at", 0.0))
+        return sorted(live, key=lambda a: getattr(a, "created_at", 0.0))
     except TypeError:
-        return list(pending.values())
+        return live
 
 
 def _short(text: str, limit: int = 70) -> str:
@@ -2698,6 +2732,8 @@ async def approve_detail(
             return ApproveOutcome("No pending approval requests.")
         from prometheus.permissions.approval_queue import (
             is_desktop_request,
+            is_hold_request,
+            is_private_request,
             is_worker_request,
         )
 
@@ -2705,9 +2741,11 @@ async def approve_detail(
         # W2). Draining a backlog must not approve "Set the field to <text>"
         # or "Click 'Send'" sight unseen; each is answered on its own. Nor is a
         # spawned WORKER's request: it asks for the worker, whose arguments
-        # the operator has not seen (#720).
+        # the operator has not seen (#720). Nor is lifting a device's hold:
+        # it widens what that device may run, so it is read on its own. Nor is a change to what the agent
+        # remembers: the owner reads the entry it will write (GHSA-f68r-xfv4-83fr).
         def _alone(a: Any) -> bool:
-            return is_desktop_request(a) or is_worker_request(a)
+            return is_desktop_request(a) or is_worker_request(a) or is_hold_request(a) or is_private_request(a)
 
         skipped = [a for a in pending if _alone(a)]
         approved: list[str] = []
@@ -2717,7 +2755,7 @@ async def approve_detail(
             rid = getattr(act, "request_id", "")
             if rid and await queue.approve(rid, by=by):
                 approved.append(rid)
-        note = (f" — skipped {len(skipped)} desktop or worker request(s); answer "
+        note = (f" — skipped {len(skipped)} desktop, worker or hold request(s); answer "
                 f"each with {prefix}approve <id>" if skipped else "")
         if not approved:
             if skipped:
@@ -2877,6 +2915,50 @@ async def approve_detail(
         grant_id=effective.grant_id,
     )
 
+#: What a chat gateway says to someone who is not its owner (the gateway's ``owner_user_ids``; on Telegram, by
+#: default, the private chats in ``allowed_chat_ids``). Group members may chat; they may not approve or teach.
+NOT_OWNER_APPROVE = "Only the owner can approve or deny tool calls."
+OWNER_ONLY_REPLY = "Only the owner can do that."
+
+# The commands only a gateway's owner may run: anything that answers an approval, changes what the agent may do or
+# where it writes, or changes what it learns. ONE rule, consulted at each gateway's single chokepoint (Telegram's
+# group -1 handler, Slack's global middleware, Discord's command callback), so a command added later is covered the
+# moment it is listed here. Reading (status, lists, help) and chatting stay open to everyone in an allowed chat.
+_OWNER_ALWAYS = frozenset({"approve", "deny", "revoke", "note", "steer"})
+_OWNER_TO_CHANGE = frozenset({"workspace", "profile", "model", "route"})   # bare = show
+_OWNER_SUBCOMMANDS: dict[str, Callable[[str], bool]] = {
+    "gate": lambda sub: sub not in ("", "status"),
+    "gepa": lambda sub: sub not in ("", "status", "history"),
+    "skills": lambda sub: sub in ("pin", "unpin"),
+    "curator": lambda sub: sub == "run",
+    "symbiote": lambda sub: sub not in ("", "status", "history", "backups", "help"),
+    "press": lambda sub: sub in ("install", "update"),
+}
+
+
+def _command_name(name: str) -> str:
+    """``/approve@my_bot``, ``/prometheus-approve`` and ``approve`` are all ``approve``."""
+    name = (name or "").strip().lower().lstrip("/").split("@", 1)[0]
+    return name[len("prometheus-"):] if name.startswith("prometheus-") else name
+
+
+def owner_only_command(name: str, args: str = "") -> bool:
+    """True when only the gateway's owner may run ``name`` with ``args``."""
+    command = _command_name(name)
+    args = (args or "").strip()
+    if command in _OWNER_ALWAYS:
+        return True
+    if command in _OWNER_TO_CHANGE:
+        return bool(args)
+    check = _OWNER_SUBCOMMANDS.get(command)
+    return bool(check and check(args.split(maxsplit=1)[0].lower() if args else ""))
+
+
+def owner_only_reply(name: str) -> str:
+    """What a non-owner is told when ``name`` is refused."""
+    return NOT_OWNER_APPROVE if _command_name(name) in ("approve", "deny") else OWNER_ONLY_REPLY
+
+
 async def cmd_approve(
     queue: Any, arg_text: str, *, by: Approver, prefix: str = "/",
 ) -> str:
@@ -2887,7 +2969,12 @@ async def cmd_approve(
     the structured facts to the REST surface. ONE core, two projections: a
     second implementation is exactly what drifted the verb list from the REST
     validator the day #232 landed.
+
+    A gateway sender who is not the owner (``by.owner is False``) is refused before the queue is touched, whatever
+    the form: an id, a bare /approve, ``all``, ``always``, ``until-restart``.
     """
+    if by.owner is False:
+        return NOT_OWNER_APPROVE
     return (await approve_detail(queue, arg_text, by=by, prefix=prefix)).message
 
 
@@ -2958,7 +3045,11 @@ async def cmd_deny(
     only when exactly one request is pending. Denying is the safe direction,
     but it stays symmetrical on purpose: an operator who learns the shortcut
     from one command should not be surprised by the other.
+
+    Owner-only on a chat gateway, as /approve is.
     """
+    if by.owner is False:
+        return NOT_OWNER_APPROVE
     request_id = (request_id or "").strip()
     if queue is None:
         return "Approval queue not active."
@@ -4643,6 +4734,82 @@ def _computer_stop(runner: Any, task_id: str, session_id: str) -> str:
     return "No desktop task is running here."
 
 
+def _is_owner_in_telegram(by: Approver) -> bool:
+    from prometheus.permissions import approver as _ap
+
+    return by.kind == _ap.TELEGRAM and by.owner is True
+
+
+async def cmd_pause(arg_text: str, *, by: Approver) -> str:
+    """/pause [reason]: pause everything (engine/pause.py), the same as ``PUT /api/pause``. The OWNER only, in their
+    own Telegram."""
+    if not _is_owner_in_telegram(by):
+        return "Only the owner, in their own Telegram, can pause Prometheus."
+    from prometheus.web.pause_routes import pause_from_chat
+
+    result = await pause_from_chat(by=f"owner in Telegram ({by.label})", reason=(arg_text or "").strip())
+    tail = "" if result.get("persisted", True) else (" It could NOT be written to disk, so a restart would "
+                                                      "undo it.")
+    stopped = result.get("stopped")
+    if stopped is None:                            # the web app is not up: only the state was set
+        return ("Prometheus is paused: nothing new starts until you /resume. Running work was not swept (the web "
+                f"app is not up), so pending approvals stand and a turn already running ends at its next round.{tail}")
+    counts = ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in stopped.items() if v) or "nothing was running"
+    return f"Prometheus is paused. Stopped: {counts}. Nothing new runs until you /resume.{tail}"
+
+
+async def cmd_resume(*, by: Approver) -> str:
+    """/resume: lift a pause. The OWNER only, in their own Telegram. Starts nothing: interrupted turns stay
+    interrupted, coding runs stay paused until each is resumed."""
+    if not _is_owner_in_telegram(by):
+        return "Only the owner, in their own Telegram, can resume Prometheus."
+    from prometheus.web.pause_routes import resume_from_chat
+
+    cleared = await resume_from_chat(by=f"owner in Telegram ({by.label})")
+    if cleared is None:
+        return "Prometheus is not paused."
+    return ("Prometheus resumed. Nothing was restarted: interrupted turns stay interrupted, and paused coding runs "
+            "stay paused until you resume each one.")
+
+
+def cmd_person(store: Any, arg_text: str, *, by: Approver, prefix: str = "/") -> str:
+    """/person: which devices may RESUME a pause (engine/pause.py), and nothing else.
+
+    ``/person`` lists the devices, ``/person allow <device id>`` marks one, ``/person disallow <device id>`` removes
+    the mark. The OWNER only, in their own Telegram: not another chat member, not the API token, not a device (no
+    REST route sets the mark). The mark is not computer use: it lets a device resume a pause and does nothing else.
+    """
+    from prometheus.permissions import approver as _ap
+
+    if by.kind != _ap.TELEGRAM or by.owner is not True:
+        return "Only the owner, in their own Telegram, can mark a device as a person's."
+    if store is None:
+        return "No device store on this daemon."
+    verb, _, device_id = (arg_text or "").strip().partition(" ")
+    verb, device_id = verb.lower(), device_id.strip()
+    if verb in ("", "devices", "list"):
+        live = [d for d in store.list_devices() if d.revoked_at is None]
+        if not live:
+            return "No Beacon device is enrolled."
+        marked = store.person_device_ids()
+        return "\n".join(
+            ["Beacon devices (✓ = may resume Prometheus after a pause; nothing else):"]
+            + [f"  {'✓' if d.id in marked else '·'} {d.id}  {d.name} ({d.platform})" for d in live]
+            + [f"Mark one: {prefix}person allow <device id>. Remove: {prefix}person disallow <device id>."])
+    if verb not in ("allow", "disallow"):
+        return f"Usage: {prefix}person | {prefix}person allow <device id> | {prefix}person disallow <device id>"
+    if not device_id:
+        return f"Name the device: {prefix}person {verb} <device id>."
+    try:
+        ok = store.set_person(device_id, verb == "allow", by=by.label)
+    except ValueError as exc:                     # a held device is never marked
+        return f"Not marked: {exc}."
+    if not ok:
+        return f"No live device {device_id}."
+    return (f"Device {device_id} may now resume Prometheus after a pause. It gains nothing else."
+            if verb == "allow" else f"Device {device_id} may no longer resume Prometheus after a pause.")
+
+
 def _computer_devices(runner: Any, verb: str, device_id: str, by: Approver) -> str:
     store = getattr(runner.people, "devices", None)
     if store is None:
@@ -4660,7 +4827,11 @@ def _computer_devices(runner: Any, verb: str, device_id: str, by: Approver) -> s
     runner.people.require(by)
     if not device_id:
         return f"Name the device: /computer {verb} <device-id>."
-    if not store.set_computer(device_id, verb == "allow", by=by.label):
+    try:
+        marked = store.set_computer(device_id, verb == "allow", by=by.label)
+    except ValueError as exc:  # a held device is never marked
+        return f"Not marked: {exc}."
+    if not marked:
         return f"No live device {device_id}."
     return (f"Device {device_id} may now start desktop tasks." if verb == "allow"
             else f"Device {device_id} may no longer start desktop tasks.")

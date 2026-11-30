@@ -91,6 +91,7 @@ from prometheus.computer.discovery import (
     resolve_window,
 )
 from prometheus.computer.door import (
+    AgentPaused,
     ComputerUseOff,
     InToolContext,
     IntegrationDown,
@@ -544,6 +545,13 @@ class SessionConsent:
         return True
 
 
+def _refuse_while_paused() -> None:
+    from prometheus.engine import pause as _pause
+
+    if _pause.current() is not None:
+        raise AgentPaused("Prometheus is paused. Nothing new starts until it is resumed.")
+
+
 class ComputerTaskRunner:
     """Every surface's door into a desktop task. See the module docstring."""
 
@@ -649,6 +657,7 @@ class ComputerTaskRunner:
                    by: Approver, surface: str) -> Binding:
         """A person picked ``app`` for ``session_id``. That IS the consent."""
         self._guard(by)
+        self.people.refuse_held_session(session_id)
         if scope not in (SCOPE_SESSION, SCOPE_TASK):
             raise ValueError(f"scope must be {SCOPE_SESSION!r} or {SCOPE_TASK!r}")
         res = await self._resolve(app)
@@ -662,7 +671,7 @@ class ComputerTaskRunner:
             target=target, app=res.app.name, scope=scope,
             set_by={"surface": surface, "by": by.label},
             created_at=now, expires_at=now + MAX_BINDING_SECONDS,
-            identity=AppIdentity.of(res.app))
+            identity=AppIdentity.of(res.app, res.window))
         self._bindings[session_id] = binding
         self._audit_note(by, f"computer binding {binding.binding_id} on: "
                              f"{binding.app} ({scope}) for {session_id}")
@@ -674,12 +683,18 @@ class ComputerTaskRunner:
         binding = self._bindings.get(session_id)
         if binding is not None and binding.expired(self._wall()):
             self._bindings.pop(session_id, None)
+            if self.live is not None:
+                self._spawn(self.live.binding_off(session_id, reason="expired"))
             return None
         return binding
 
     def unbind(self, session_id: str) -> bool:
         binding = self._bindings.pop(session_id, None)
         if binding is None:
+            # Nothing held here, but a client may still show a pick (one from
+            # before a restart): say "off" so it can pick again.
+            if self.live is not None:
+                self._spawn(self.live.binding_off(session_id, reason="cleared"))
             return False
         if self.live is not None:
             self._spawn(self.live.binding(binding, "off"))
@@ -699,6 +714,9 @@ class ComputerTaskRunner:
     ) -> ComputerTask:
         """Start a task. Returns at once; the task runs in the background."""
         self._guard(by)
+        self.people.refuse_held_session(session_id)
+        # Pause everything (engine/pause.py): no new desktop task from any door (Telegram's /computer yes included).
+        _refuse_while_paused()
         driver = await self._driver()
         target = inp.target or self._target()
         binding = self.binding_for(session_id)
@@ -725,6 +743,9 @@ class ComputerTaskRunner:
         if res.status != RESOLVED or res.app is None:
             raise NeedsConsent(res.question or f"{binding.app} is not on screen.",
                                options=res.options)
+        # Again after the last await: a pause that landed during the awaits above found nothing to stop, and
+        # nothing yields between here and the task being listed, where the pause's sweep will find it.
+        _refuse_while_paused()
         task = ComputerTask(
             task_id=uuid.uuid4().hex[:8], session_id=session_id,
             goal=inp.goal, app=binding.app, target=binding.target,
@@ -741,7 +762,7 @@ class ComputerTaskRunner:
                 chooser=str(getattr(chooser, "name", "rule")))
         task._handle = asyncio.create_task(
             self._run(task, driver, binding, res.app.pid, notify, chooser,
-                      identity=AppIdentity.of(res.app)),
+                      identity=AppIdentity.of(res.app, res.window)),
             name=f"computer-task-{task.task_id}")
         return task
 

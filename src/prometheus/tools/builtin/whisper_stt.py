@@ -21,7 +21,9 @@ transcribing audio it just produced via TTS), register via
 
 Counterpart to the existing TTSTool (tts.py).  Accepts an audio file path
 (typically .ogg from Telegram voice memos), converts to WAV if needed via
-ffmpeg, then transcribes via whisper CLI or faster-whisper.
+ffmpeg, then transcribes via whisper CLI or faster-whisper. When ``stt.url``
+names a remote server (see :mod:`prometheus.infra.voice_remote`) the original
+file goes there first, and the local engines are the fallback.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ import logging
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -55,11 +58,43 @@ class WhisperSTTTool(BaseTool):
     )
     input_model = WhisperSTTInput
 
+    def __init__(self, config: dict[str, Any] | None = None, *, notices: list[str] | None = None) -> None:
+        # The loaded prometheus.yaml, for ``stt.url``. None reads the file.
+        self._config = config
+        # Where a "your speech-to-text server isn't answering / is back" sentence goes. A gateway or the terminal
+        # passes a list and tells the person itself, so the transcription stays clean; without one (the model
+        # called the tool) the sentence rides at the end of the result.
+        self._notices = notices
+
     async def execute(self, arguments: WhisperSTTInput, context: ToolExecutionContext) -> ToolResult:
         audio_path = Path(arguments.audio_path)
         if not audio_path.is_file():
             return ToolResult(output=f"Audio file not found: {arguments.audio_path}", is_error=True)
 
+        from prometheus.infra.voice_remote import remote_settings, transcribe_remote
+
+        notices: list[str] = []
+        remote = remote_settings("stt", self._config)
+        if remote is not None:
+            # OpenAI-compatible servers take ogg/mp3/wav as sent, so the
+            # original file goes up unconverted. None means fall back.
+            text = await transcribe_remote(remote, audio_path, arguments.language, notices=notices)
+            if text is not None:
+                return self._with_notices(ToolResult(output=text or "(empty transcription)"), notices)
+        return self._with_notices(await self._local(audio_path, arguments), notices)
+
+    def _with_notices(self, result: ToolResult, notices: list[str]) -> ToolResult:
+        if not notices:
+            return result
+        if self._notices is not None:
+            self._notices.extend(notices)
+            return result
+        note = " ".join(notices)
+        return ToolResult(output=f"{result.output}\n\n[Note: {note}]", is_error=result.is_error,
+                          metadata=result.metadata)
+
+    async def _local(self, audio_path: Path, arguments: WhisperSTTInput) -> ToolResult:
+        """This computer's own Whisper."""
         # Convert to WAV if not already WAV (Whisper prefers WAV)
         wav_path = audio_path
         tmp_wav = None
@@ -223,6 +258,19 @@ class WhisperSTTTool(BaseTool):
 
     def is_read_only(self, arguments: BaseModel) -> bool:
         return True
+
+
+def whisper_engine_installed() -> bool:
+    """Whether :func:`_detect_whisper_engine` would find an engine, without importing the python one.
+
+    Importing ``faster_whisper`` loads its native runtime, which is seconds on a first import; this is asked on every
+    WebSocket ``subscribe`` (the ``voice_input`` capability), so it only looks.
+    """
+    import importlib.util
+
+    if any(shutil.which(name) for name in ("faster-whisper-xxl", "faster-whisper", "whisper")):
+        return True
+    return importlib.util.find_spec("faster_whisper") is not None
 
 
 def _detect_whisper_engine() -> str | None:

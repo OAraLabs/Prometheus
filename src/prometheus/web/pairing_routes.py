@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import inspect
+import base64
 import json
 import logging
 import math
@@ -50,12 +51,14 @@ from fastapi.responses import JSONResponse
 from prometheus.config import pair_seal
 from prometheus.config.device_store import DeviceStore
 from prometheus.config.instance_key import instance_public_key_der
+from prometheus.config.node_identity import identity_fields
 from prometheus.config.pair_requests import (
     APPROVED,
     CANCELED,
     DENIED,
     EXPIRED,
     PENDING,
+    RELAY_PREFIX,
     UNCOLLECTED,
     Approved,
     CodeMismatch,
@@ -68,6 +71,7 @@ from prometheus.config.pair_requests import (
     UnknownRequest,
 )
 from prometheus.web.source_limits import SourceLimiter
+from prometheus.web.tailscale_serve import came_through_serve
 from prometheus.web.tls import request_tls_plan, spki_sha256
 
 logger = logging.getLogger("prometheus.pairing")
@@ -275,7 +279,11 @@ def _json(status: int, content: dict[str, Any], **headers: str) -> JSONResponse:
 
 
 def _peer(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
+    """The requester's source as recorded, limited and shown: the TCP peer, or for a request relayed by
+    ``tailscale serve`` its tailnet caller marked as relayed, ``via-tailscale-serve:<address>`` (a local process
+    can name any tailnet address)."""
+    host = request.client.host if request.client else "unknown"
+    return f"{RELAY_PREFIX}{host}" if came_through_serve(request) is not None else host
 
 
 def operator_refusal(request: Request, auth_on: bool) -> JSONResponse | None:
@@ -357,6 +365,10 @@ def _endpoints(request: Request, web_config: dict[str, Any]) -> dict[str, str | 
     WebSocket port listens on this machine only in home-network mode and cannot be reached from another computer
     (§7.2, §7.3). Every other request keeps the plain answer.
     """
+    serve = came_through_serve(request)
+    if serve is not None:
+        # Relayed by ``tailscale serve`` (web/tailscale_serve.py): TLS on the tailnet name, at the Serve ports.
+        return {"rest": f"https://{serve.origin(serve.rest_port)}", "ws": f"wss://{serve.name}:{serve.ws_port}"}
     host = request.headers.get("host", "")
     match = _HOST_RE.fullmatch(host)
     if match is None or (match["port"] is not None and int(match["port"]) > 65535):
@@ -373,7 +385,14 @@ def _endpoints(request: Request, web_config: dict[str, Any]) -> dict[str, str | 
 
 
 def _tls_pin(request: Request) -> dict[str, str] | None:
-    """The poll's ``tls`` block: the full SPKI pin when the requester came in over TLS, else ``None`` (§7.2)."""
+    """The poll's ``tls`` block: the full SPKI pin when the requester came in over TLS, else ``None`` (§7.2).
+
+    Through ``tailscale serve`` the certificate is Tailscale's (a public CA's, renewed about every 90 days), not
+    the daemon's: ``{"trust": "ca", "host": <name>}`` says to verify it against the system trust store for that
+    name and never to pin it."""
+    serve = came_through_serve(request)
+    if serve is not None:
+        return {"trust": "ca", "host": serve.name}
     if request_tls_plan(request) is None:
         return None
     pin = spki_sha256()
@@ -473,6 +492,13 @@ def register_pairing_routes(
                 pair_seal.check_requester_key(pair_seal.b64url_decode(public_key))
             except ValueError:
                 fields.append("public_key")
+        # Which match code the requester computes (docs/PAIRING-APPROVAL-API.md 4.4). Absent or null: version 1,
+        # for requesters that predate version 2. A requester that asks for 2 refuses an answer that says 1.
+        version = body.get("match_code_version")
+        if version is None:
+            version = 1
+        elif isinstance(version, bool) or not isinstance(version, int) or version not in pair_seal.MATCH_CODE_VERSIONS:
+            fields.append("match_code_version")
         if fields or name is None or not isinstance(public_key, str):
             return _json(400, {"error": "invalid_request", "fields": fields})
 
@@ -481,11 +507,18 @@ def register_pairing_routes(
             logger.warning("pairing: a request was refused because this daemon has no readable instance key")
             return _json(503, {"error": "identity_unavailable",
                                "detail": "this daemon has no instance key yet; restart it"})
+        identity = identity_fields()
+        node_pub_raw = base64.b64decode(identity["node_pub"]) if identity["node_pub"] else None
+        if version == 2 and node_pub_raw is None:
+            logger.warning("pairing: a version-2 request was refused because this daemon has no node key")
+            return _json(503, {"error": "identity_unavailable",
+                               "detail": "this daemon has no node key yet; restart it"})
         await runtime.sweep()
         try:
             created = runtime.store().create(
                 device_name=name, platform=platform, public_key=public_key,
-                source=_peer(request), instance_public_key_der=instance_key)
+                source=_peer(request), instance_public_key_der=instance_key,
+                node_pub=node_pub_raw, match_code_version=version)
         except LimitExceeded as exc:
             logger.info("pairing: refused source=%s reason=%s", _peer(request), exc.reason)
             return _rate_limited(exc.reason, exc.retry_after)
@@ -496,7 +529,9 @@ def register_pairing_routes(
             runtime.mark_notified(req.id)
         return _json(201, {
             "request_id": req.id, "poll_secret": created.poll_secret, "match_code": req.match_code,
+            "match_code_version": version,
             "instance_public_key": pair_seal.b64url_encode(instance_key),
+            **identity,
             "expires_at": int(req.expires_at), "ttl_seconds": runtime.settings.request_ttl_seconds,
             "poll_interval_seconds": POLL_INTERVAL_SECONDS, "notified": notified,
         })
@@ -523,7 +558,7 @@ def register_pairing_routes(
                 return _json(200, {
                     "status": APPROVED, "device_id": req.device_id, "sealed": sealed,
                     "endpoints": _endpoints(request, runtime.web_config), "tls": _tls_pin(request),
-                    "approved_at": int(req.decided_at or 0)})
+                    "approved_at": int(req.decided_at or 0), **identity_fields()})
         status = EXPIRED if req.state in (UNCOLLECTED, APPROVED) else req.state
         return _json(200, {"status": status})
 

@@ -64,6 +64,93 @@ def _load_bootstrap_file(filename: str) -> str | None:
         return None
 
 
+#: What a held run is told when its profile names no bootstrap file that exists. Neutral on purpose: it names no
+#: machine, owner, path or fact, and the run's tools are the profile's alone.
+HELD_DEFAULT_INSTRUCTIONS = (
+    "You are an assistant working under a restricted profile. Use only the tools you are given; a tool you "
+    "were not given is not available to you. You have no knowledge of the machine you run on, its owner or "
+    "its files beyond what a tool you were given returns."
+)
+
+
+_HELD_FILE_WARNED: set[tuple[str, str, str]] = set()
+
+
+def _warn_once(profile_name: str, filename: object, folder: Path, why: str, hint: str = "") -> None:
+    key = (profile_name, str(filename), str(folder))
+    if key in _HELD_FILE_WARNED:
+        return
+    _HELD_FILE_WARNED.add(key)
+    log.warning(
+        "held profile %r names bootstrap file %r, which is not used: %s. A run held to a profile reads its "
+        "bootstrap files only from %s.%s",
+        profile_name, filename, why, folder, hint,
+    )
+
+
+def held_system_prompt(profile: object, client_instructions: str = "") -> str:
+    """The system prompt of a run the operator HOLDS to *profile*.
+
+    The files the profile itself names in ``bootstrap_files``, read ONLY from the profiles folder
+    (``~/.prometheus/profiles/``, the folder its YAML lives in and every write floor already covers, so a
+    model-written shell cannot rewrite what a restricted caller is told); a name is a plain ``.md`` file name,
+    never a path. Anything else a profile names is refused with a logged message that says where the file goes. Then
+    what the connecting client sent as instructions on the OpenAI-compatible route, and a neutral line when the
+    profile names no file that exists. NOTHING of the owner's prompt: the daemon's one boot-time prompt carries the
+    owner's persona and instructions, the machine and network summary, the "# Memory" section and the workspace's
+    project files, and a restricted caller is not the owner. A profile that did not name its bootstrap files
+    (``bootstrap_declared`` false) names none.
+    """
+    from prometheus.config.profiles import profiles_dir
+    from prometheus.config.paths import config_dir_path
+
+    sections: list[str] = []
+    name = str(getattr(profile, "name", "?"))
+    if getattr(profile, "bootstrap_declared", False):
+        folder = profiles_dir()
+        if folder.is_symlink():
+            _warn_once(name, "(the folder)", folder,
+                       "the profiles folder is a symbolic link, and the write floors cover the folder it points at "
+                       "only if that is also under the config folder")
+        files = getattr(profile, "bootstrap_files", None) or []
+        if isinstance(files, str):          # `bootstrap_files: SOUL.md` is one file, not its letters
+            files = [files]
+        for filename in files:
+            if (not isinstance(filename, str) or not filename.endswith(".md") or filename.startswith(".")
+                    or Path(filename).name != filename):
+                _warn_once(name, filename, folder, "it is not a plain .md file name (no path, no leading dot)")
+                continue
+            try:
+                real_folder = folder.resolve()
+                path = real_folder / filename
+                real = path.resolve()
+                if real.parent != real_folder:
+                    _warn_once(name, filename, folder, "it is a link that leaves that folder")
+                    continue
+                if not real.is_file():
+                    kept = config_dir_path() / filename
+                    hint = (f" A file of that name is in the config folder ({kept.parent}); copy it into {folder}."
+                            if kept.is_file() else f" Put the file in {folder}.")
+                    _warn_once(name, filename, folder, "there is no such file there", hint)
+                    continue
+                content = real.read_text(encoding="utf-8").strip()
+            except Exception:
+                log.warning("held profile %r: bootstrap file %r could not be read; skipped", name, filename,
+                            exc_info=True)
+                continue
+            if not content:
+                continue
+            if filename == "ANATOMY.md":
+                sections.append(_infrastructure_block(content, None))
+            else:
+                sections.append(f"<!-- Bootstrap: profiles/{filename} -->\n{content}")
+    if not sections:
+        sections.append(HELD_DEFAULT_INSTRUCTIONS)
+    if client_instructions.strip():
+        sections.append(client_instructions.strip())
+    return "\n\n".join(sections)
+
+
 def _load_memory_and_user() -> str:
     """Load MEMORY.md + USER.md content formatted for the system prompt.
 
@@ -98,6 +185,111 @@ def memory_section(memory_content: str | None = None) -> str | None:
     if not memory_content:
         return None
     return f"# Memory\n\n{_MEMORY_ETIQUETTE}\n\n{memory_content}"
+
+
+#: The machine-and-network section is fenced, so a request to a hosted model
+#: can drop it exactly (``infrastructure_for_route``). It names this machine's
+#: hardware, services, network and tailnet peers: fine for a model on the
+#: owner's own hardware, not something to send to a hosted provider on every
+#: turn. A hosted model gets it on demand from the ``anatomy`` tool instead.
+INFRASTRUCTURE_START = "<!-- Bootstrap: ~/.prometheus/ANATOMY.md -->"
+INFRASTRUCTURE_END = "<!-- /Bootstrap: ANATOMY.md -->"
+INFRASTRUCTURE_ON_DEMAND = (
+    "## Infrastructure\n"
+    "_This machine's hardware, services and network are not in this prompt. "
+    "Call the `anatomy` tool when a task needs them._"
+)
+
+
+def _infrastructure_block(body: str, config: dict | None) -> str:
+    """The fenced Infrastructure section, as the model may see it.
+
+    Hosts, addresses, URLs and the tailnet peer list are taken out unless
+    ``anatomy.include_addresses`` is a literal true (``infra/model_view.py``):
+    the model needs what the machines can do, not where they are.
+    """
+    from prometheus.infra.model_view import for_model
+
+    return f"{INFRASTRUCTURE_START}\n{for_model(body, config)}\n{INFRASTRUCTURE_END}"
+
+
+def is_hosted_provider(provider_name: str | None) -> bool:
+    """Does a request to this provider leave the owner's hardware?
+
+    Local means one of the providers that serve from a machine the owner runs
+    (llama.cpp, Ollama, LM Studio, vLLM). Anything else, an unknown or missing
+    name included, is hosted: the safe answer when the machine's layout is at
+    stake.
+    """
+    from prometheus.providers.registry import _LOCAL_PROVIDERS
+
+    return str(provider_name or "").strip().lower() not in _LOCAL_PROVIDERS
+
+
+def include_infrastructure_in_hosted_prompt(config: dict | None) -> bool:
+    """``anatomy.include_in_hosted_prompt``: only a literal ``true`` turns it
+    on, so a typo or a quoted value keeps the layout off hosted prompts."""
+    anatomy = (config or {}).get("anatomy") or {}
+    return isinstance(anatomy, dict) and anatomy.get("include_in_hosted_prompt", False) is True
+
+
+def infrastructure_for_route(
+    prompt: str, *, hosted: bool, include_on_hosted: bool = False,
+) -> str:
+    """*prompt* as a request to this route may carry it.
+
+    A local route, or a hosted one with ``anatomy.include_in_hosted_prompt``
+    on, gets the prompt unchanged. A hosted route gets every fenced
+    infrastructure section replaced by a one-line pointer to the ``anatomy``
+    tool. A start marker with no end is left alone: it is not a section this
+    module wrote, and cutting to the end would drop the rest of the prompt.
+    """
+    if not hosted or include_on_hosted:
+        return prompt
+    while True:
+        start = prompt.find(INFRASTRUCTURE_START)
+        if start < 0:
+            return prompt
+        end = prompt.find(INFRASTRUCTURE_END, start)
+        if end < 0:
+            return prompt
+        prompt = (prompt[:start] + INFRASTRUCTURE_ON_DEMAND
+                  + prompt[end + len(INFRASTRUCTURE_END):])
+
+
+def home_relative(prompt: str, home: str | Path | None = None) -> str:
+    """*prompt* with the home directory written as ``~``.
+
+    The working directory, the documents root, a session workspace and its
+    project files are absolute paths, and an absolute path under the home
+    directory carries the account's username (``/home/<user>/…``,
+    ``/Users/<user>/…``). ``~`` names the same place to every tool here: the
+    file tools and the gate expand it. Only a whole path segment is replaced,
+    so ``/home/alex`` never matches ``/home/alexandra``.
+    """
+    import re
+
+    root = str(Path(home) if home is not None else Path.home()).rstrip("/")
+    if not root or root == "/" or root == "~":
+        return prompt
+    return re.sub(re.escape(root) + r"(?=/|[\s`'\")\],;:]|$)", "~", prompt)
+
+
+def prompt_for_route(
+    prompt: str, *, hosted: bool, include_infrastructure: bool = False,
+    home: str | Path | None = None,
+) -> str:
+    """The system prompt as a request to this route may carry it.
+
+    Local: unchanged. Hosted: the machine-and-network section becomes a
+    pointer to the anatomy tool (unless ``include_infrastructure``), and paths
+    under the home directory are written ``~/…``.
+    """
+    if not hosted:
+        return prompt
+    out = infrastructure_for_route(prompt, hosted=True,
+                                   include_on_hosted=include_infrastructure)
+    return home_relative(out, home)
 
 
 def _load_anatomy_summary() -> str | None:
@@ -168,13 +360,44 @@ def project_files_section(config: dict, cwd: str | Path) -> str | None:
     # repo's AGENTS.md, which conflated the two documents.
     del bootstrap_cfg  # the registry gate lives in build_runtime_system_prompt
     registry_file = Path(get_config_dir()) / "AGENTS.md"
-    return load_project_files_prompt(
+    section = load_project_files_prompt(
         str(cwd),
         max_chars_per_file=max_chars,
         max_total_chars=max_total_chars,
         stack=stack_project_files,
         exclude_paths=(registry_file,),
     )
+    # A chat project's folder (docs/design/chat-projects.md 7): the names of its reference files, as data.
+    reference = _chat_project_reference(cwd)
+    if reference:
+        section = f"{section}\n\n{reference}" if section else reference
+    return section
+
+
+def _chat_project_reference(cwd: str | Path) -> str:
+    """The reference-file note when *cwd* is a chat project's folder, else ``""``. A read-only look-up; any failure is
+    ``""`` (a prompt is never refused for want of it)."""
+    import sqlite3
+
+    from prometheus.config import paths
+
+    try:
+        db = paths.get_lcm_db_path()
+        if not Path(db).exists():
+            return ""
+        folder = str(Path(cwd).resolve())
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT 1 FROM chat_projects WHERE folder = ?", (folder,)).fetchone()
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - no store, no table, a locked file: no note
+        return ""
+    if row is None:
+        return ""
+    from prometheus.projects.content import reference_section
+
+    return reference_section(folder)
 
 
 def build_runtime_system_prompt(
@@ -267,7 +490,9 @@ def build_runtime_system_prompt(
         # Profile controls which bootstrap files load
         for filename in profile_bootstrap:
             content = _load_bootstrap_file(filename)
-            if content:
+            if content and filename == "ANATOMY.md":
+                static_sections.append(_infrastructure_block(content, config))
+            elif content:
                 static_sections.append(
                     f"<!-- Bootstrap: ~/.prometheus/{filename} -->\n{content}"
                 )
@@ -292,9 +517,7 @@ def build_runtime_system_prompt(
         if anatomy_cfg.get("include_in_system_prompt", True):
             anatomy_summary = _load_anatomy_summary()
             if anatomy_summary:
-                static_sections.append(
-                    f"<!-- Bootstrap: ~/.prometheus/ANATOMY.md -->\n{anatomy_summary}"
-                )
+                static_sections.append(_infrastructure_block(anatomy_summary, config))
 
     # 3-4. Base system prompt + environment info
     custom_prompt = config.get("system_prompt")

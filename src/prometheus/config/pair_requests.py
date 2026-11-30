@@ -248,7 +248,7 @@ def mint_paired_device(devices: DeviceStore, name: str, platform: str) -> dict:
     passes no scope, no approver flag and no permission, because the request has no field to ask for any.
     Not ``mint_owner`` and not ``api_token.issue_owner_credential``: the owner tier comes only from the person
     at the machine (same-Mac pairing, Will 2026-10-08; an owner code from ``oara pair --owner``, 2026-10-11),
-    never from an approval, so Jennifer's Mac approved from Will's sees only its own conversations.
+    never from an approval, so Alex's Mac approved from Will's sees only its own conversations.
     """
     return devices.mint_in_transaction(name, registry_platform(platform))
 
@@ -272,6 +272,13 @@ def _request(row: sqlite3.Row, now: float) -> PairRequest:
         decided_by=row["decided_by"], approved_name=row["approved_name"], device_id=row["device_id"],
         delivery_deadline=row["delivery_deadline"],
     )
+
+
+#: The prefix a source relayed by ``tailscale serve`` carries (web/pairing_routes._peer). A local process can name any
+#: tailnet address there, so relayed sources also share a ceiling (:meth:`PairRequestStore._check_limits`). No
+#: whitespace, and with the longest tailnet address 59 characters: Beacon desktop's owner list drops a ``source_ip``
+#: with whitespace or longer than 64.
+RELAY_PREFIX = "via-tailscale-serve:"
 
 
 class PairRequestStore:
@@ -348,12 +355,16 @@ class PairRequestStore:
     # -- create -----------------------------------------------------------
 
     def create(self, *, device_name: str, platform: str, public_key: str, source: str,
-               instance_public_key_der: bytes) -> Created:
-        """Record a request, or raise :class:`LimitExceeded`. *public_key* is base64url, already validated."""
+               instance_public_key_der: bytes, node_pub: bytes | None = None, match_code_version: int = 1) -> Created:
+        """Record a request, or raise :class:`LimitExceeded`. *public_key* is base64url, already validated.
+
+        *match_code_version* 2 also hashes *node_pub* (the node key's 32 raw bytes) into the code the owner compares.
+        """
         now = self._clock()
         request_id = secrets.token_hex(16)
         poll_secret = secrets.token_urlsafe(32)
-        code = pair_seal.match_code(pair_seal.b64url_decode(public_key), instance_public_key_der, request_id)
+        code = pair_seal.match_code(pair_seal.b64url_decode(public_key), instance_public_key_der, request_id,
+                                    node_pub=node_pub, version=match_code_version)
         with self._write() as conn:
             self._check_limits(conn, source, now)
             conn.execute(
@@ -382,6 +393,21 @@ class PairRequestStore:
             (source, now - _HOUR)).fetchone()
         if count >= s.max_requests_per_source_per_hour:
             raise LimitExceeded("hourly", math.ceil(oldest + _HOUR - now))
+        if source.startswith(RELAY_PREFIX):
+            # Relayed sources together: a forger naming a new address per request still holds at most all but one
+            # pending slot, and gets the per-source hourly budget once, not once per address.
+            relayed = "substr(source, 1, ?) = ?"
+            args = (len(RELAY_PREFIX), RELAY_PREFIX)
+            count, soonest = conn.execute(
+                f"SELECT COUNT(*), MIN(expires_at) FROM pair_requests WHERE {live} AND {relayed}",
+                (now, *args)).fetchone()
+            if count >= max(1, s.max_pending - 1):
+                raise LimitExceeded("pending_full", math.ceil(soonest - now))
+            count, oldest = conn.execute(
+                f"SELECT COUNT(*), MIN(created_at) FROM pair_requests WHERE created_at > ? AND {relayed}",
+                (now - _HOUR, *args)).fetchone()
+            if count >= s.max_requests_per_source_per_hour:
+                raise LimitExceeded("hourly", math.ceil(oldest + _HOUR - now))
 
     # -- reading ----------------------------------------------------------
 

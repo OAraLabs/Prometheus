@@ -182,6 +182,27 @@ def test_the_artifact_is_verified_as_notarized_before_anything_is_attached(wf):
     assert verify < attach, names
 
 
+def test_the_verified_zip_is_named_by_the_manifest_not_by_a_glob_the_alias_also_matches(wf):
+    """v0.9.25 run #20: `ls dist/macos/Prometheus-*-arm64.zip` also matched the alias `Prometheus-mac-arm64.zip`,
+    so the verifier was handed two names in one argument and the run failed after notarizing."""
+    import fnmatch
+
+    assert fnmatch.fnmatch("Prometheus-mac-arm64.zip", "Prometheus-*-arm64.zip"), "the trap this test guards"
+    steps = _steps(wf)
+    verify = next(s for s in steps if "verify_app.py" in s.get("run", ""))
+    assert verify.get("id") == "zip"
+    assert "prometheus-mac.json" in verify["run"] and '"asset"' in verify["run"]
+    assert "ls dist/macos" not in verify["run"]
+    assert "cmp " in verify["run"], "the alias Beacon downloads must be the bytes that were verified"
+    assert "GITHUB_OUTPUT" in verify["run"]
+    upload = next(s for s in steps if "upload-artifact" in s.get("uses", ""))
+    attach = next(s for s in steps if "gh release" in s.get("run", ""))
+    for where, text in (("artifact", str(upload["with"]["path"])), ("release", attach["run"])):
+        assert "Prometheus-*-arm64.zip" not in text, f"{where} upload still globs the versioned zip"
+    assert "steps.zip.outputs.asset" in str(upload["with"]["path"])
+    assert attach["env"]["ASSET"] == "${{ steps.zip.outputs.asset }}" and '"dist/macos/$ASSET"' in attach["run"]
+
+
 def test_a_release_is_attached_only_for_a_tag_and_only_when_notarized(wf):
     attach = next(s for s in _steps(wf) if "gh release" in s.get("run", ""))
     condition = str(attach["if"])

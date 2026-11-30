@@ -11,6 +11,7 @@ checks a fresh install actually trips over:
 - API token set (auth ENABLED vs OPEN)
 - ~/.prometheus data dirs writable
 - whisper available when voice is enabled
+- a configured remote voice server (``stt.url`` / ``tts.url``) reachable
 
 Output is human-readable ✓/✗ lines; the exit code is nonzero when any
 check errors — "run oara doctor" is the eternal support answer.
@@ -46,6 +47,7 @@ from prometheus.infra.doctor import (
     ADVERTISED_TOOLS_ROW,
     DiagnosticCheck,
     always_loaded_case,
+    check_pause,
     check_router,
     yaml_error_summary,
 )
@@ -291,11 +293,29 @@ def check_inference(config: dict[str, Any], timeout: float = 5.0) -> tuple[Diagn
     # base_url is used for the REQUEST as written — userinfo included, since
     # httpx turns ``user:pass@`` into a Basic auth header. Only what is
     # DISPLAYED goes through redact_url below.
-    base_url = (model_cfg.get("base_url") or "http://localhost:8080").rstrip("/")
+    from prometheus.providers.openai_compat import models_url
+    from prometheus.providers.registry import local_server_headers, resolve_model_base_url
+
+    base_url = resolve_model_base_url(model_cfg)
+    try:
+        # A server started with a key (llama.cpp's --api-key) answers only with it.
+        headers = local_server_headers(model_cfg)
+    except ValueError as exc:
+        reach = DiagnosticCheck(
+            name="Inference", category="connectivity", status="error",
+            message=f"{provider} at {redact_url(base_url)}: {exc}",
+            fix=f"Add the key to {get_env_file_path()}, or clear model.api_key_env if the server takes none.",
+        )
+        model = DiagnosticCheck(
+            name="Model", category="model", status="error",
+            message="no model detected (the server's key is not set)",
+            fix=None,
+        )
+        return reach, model
     detected: list[str] = []
     error: str | None = None
     try:
-        resp = httpx.get(f"{base_url}/v1/models", timeout=timeout)
+        resp = httpx.get(models_url(base_url), timeout=timeout, headers=headers)
         resp.raise_for_status()
         detected = [str(m.get("id", "")) for m in resp.json().get("data", [])]
     except Exception as exc:
@@ -497,6 +517,36 @@ def check_token(config: dict[str, Any]) -> DiagnosticCheck:
         fix="Run `oara token rotate` (the daemon also mints one "
             "automatically on first start with web enabled).",
     )
+
+
+def check_token_location(config: dict[str, Any]) -> DiagnosticCheck:
+    """Is the API token somewhere a floored shell can still read it?
+
+    ``check_token`` says whether there is a token; this says where it sits. ``web.api_token`` in prometheus.yaml,
+    a ``PROMETHEUS_API_TOKEN_FILE`` outside ``~/.config/*/*env`` and a moved env file all leave it readable by
+    the agent's shell even with the read floor on — and the token reaches every authenticated route. Without
+    an active read floor every place is readable alike, so the row says that instead of judging.
+    """
+    from prometheus.config.api_token import read_floor_is_active, token_location_fix, token_location_warning
+
+    name = "API token location"
+    try:
+        active = read_floor_is_active(config)
+    except Exception as exc:  # noqa: BLE001 — a doctor row, never a doctor crash
+        return DiagnosticCheck(name=name, category="connectivity", status="info",
+                               message=f"not checked: the bash read floor could not be probed ({exc})")
+    if not active:
+        return DiagnosticCheck(
+            name=name, category="connectivity", status="info",
+            message="not judged: the bash read floor is not active, so the shell can read every place a token "
+                    "could be (see the Bash read floor row)",
+        )
+    message = token_location_warning(config, read_floor_active=True)
+    if message:
+        return DiagnosticCheck(name=name, category="connectivity", status="warning", message=message,
+                               fix=token_location_fix())
+    return DiagnosticCheck(name=name, category="connectivity", status="ok",
+                           message="the token is only where the bash read floor keeps the shell out")
 
 
 def check_dirs_writable() -> DiagnosticCheck:
@@ -716,6 +766,37 @@ def check_gateways(config: dict[str, Any]) -> list[DiagnosticCheck]:
     return [telegram, slack, discord]
 
 
+def check_approval_channel(config: dict[str, Any]) -> DiagnosticCheck:
+    """Can anything answer an approval prompt? The same answer as the daemon's startup warning
+    (permissions/approval_channel.py): ``approval_queue.enabled`` ships false, and without a queue every call that
+    needs an approval is refused in seconds."""
+    from prometheus.permissions.approval_channel import approval_channel_gap
+
+    name = "Approval prompts"
+    gap = approval_channel_gap(config)
+    if gap is None:
+        return DiagnosticCheck(name=name, category="connectivity", status="ok",
+                               message="an approval can be answered (or this mode asks nothing)")
+    return DiagnosticCheck(name=name, category="connectivity", status="warning", message=gap.message, fix=gap.fix)
+
+
+def check_gateway_owners(config: dict[str, Any]) -> list[DiagnosticCheck]:
+    """One row per enabled chat gateway with no owner named, saying what that means and which key to set.
+
+    The owner is the only person who may approve tool calls or teach Prometheus from a chat; everyone else in an
+    allowed chat may still chat. Same answer as the daemon's startup warning (gateway/owners.py).
+    """
+    from prometheus.gateway.owners import ownerless_gateways
+
+    return [
+        DiagnosticCheck(
+            name=f"{gap.gateway} owner", category="connectivity", status="warning",
+            message=gap.message, fix=gap.fix,
+        )
+        for gap in ownerless_gateways(config)
+    ]
+
+
 def check_advertised_tools(config: dict[str, Any]) -> DiagnosticCheck:
     """How many tools the model is actually OFFERED (FIRSTLIGHT FL-2u / A).
 
@@ -740,7 +821,10 @@ def check_advertised_tools(config: dict[str, Any]) -> DiagnosticCheck:
         # the process-wide shell floor (security/shell_floor.py), and a
         # registry built from an empty section would wire the shipped defaults
         # over the operator's in any process that later runs a model shell.
-        registry = create_tool_registry(config.get("security") or {})
+        from prometheus.memory.learning_switch import extraction_enabled
+
+        registry = create_tool_registry(
+            config.get("security") or {}, memory_extraction=extraction_enabled(config))
         loader = DynamicToolLoader(registry, deferred)
         # What a local (deferred) run offers: under local_catalog "stubs"
         # every tool, some as stubs; under "names" the always_loaded set.
@@ -1285,6 +1369,27 @@ def check_trajectory_export(config: dict[str, Any]) -> DiagnosticCheck:
     )
 
 
+def check_memory_extraction(config: dict[str, Any]) -> DiagnosticCheck:
+    """Is memory learned from chats? (``memory.extraction.enabled``)
+
+    Either answer is a choice, so both are ``ok``; the row exists so the choice
+    is visible without reading the config.
+    """
+    from prometheus.memory.learning_switch import extraction_enabled
+
+    if extraction_enabled(config):
+        return DiagnosticCheck(
+            name="Memory extraction", category="resources", status="ok",
+            message="on — facts are learned from chats into memory.db and the wiki, "
+                    "and the model has the memory tool",
+        )
+    return DiagnosticCheck(
+        name="Memory extraction", category="resources", status="ok",
+        message="off (memory.extraction.enabled: false) — nothing is learned from "
+                "chats; recall, /note and the memory editor still work",
+    )
+
+
 def check_whisper(config: dict[str, Any]) -> DiagnosticCheck:
     """Whisper available when voice is enabled?"""
     whisper_cfg = config.get("whisper", {}) or {}
@@ -1308,6 +1413,53 @@ def check_whisper(config: dict[str, Any]) -> DiagnosticCheck:
         fix="Install one: `pip install 'oara-prometheus[voice]'` "
             "(faster-whisper) or the `whisper` CLI.",
     )
+
+
+def check_voice_remotes(
+    config: dict[str, Any], timeout: float = 5.0,
+) -> list[DiagnosticCheck]:
+    """One row per configured remote voice server: does it answer?
+
+    No row when ``stt.url`` / ``tts.url`` are unset — local voice is the
+    default, not a missing piece. An unreachable server is a warning because
+    voice still works on the local engines; a refused key is an error because
+    it will not fix itself, matching the ERROR the daemon logs for it.
+    """
+    from prometheus.infra.voice_remote import KINDS, probe, remote_settings
+
+    rows: list[DiagnosticCheck] = []
+    for kind in KINDS:
+        settings = remote_settings(kind, config)
+        if settings is None:
+            continue
+        name = f"Remote {kind.upper()}"
+        shown = settings.shown_url()
+        state, status = probe(settings, timeout=timeout)
+        if state == "ok":
+            rows.append(DiagnosticCheck(
+                name=name, category="connectivity", status="ok",
+                message=f"reachable at {shown}",
+            ))
+        elif state == "refused":
+            rows.append(DiagnosticCheck(
+                name=name, category="connectivity", status="error",
+                message=f"{shown} refused the key (HTTP {status}) — "
+                        f"{settings.label} falls back to the local engine",
+                fix=(f"Save a new key for speech backend {settings.backend_id} from the app (Voice settings)."
+                     if settings.backend_id else
+                     f"Check ${settings.api_key_env} in the environment or {get_env_file_path()}."),
+            ))
+        else:
+            why = f"HTTP {status}" if status else "no answer"
+            rows.append(DiagnosticCheck(
+                name=name, category="connectivity", status="warning",
+                message=f"not reachable at {shown} ({why}) — "
+                        f"{settings.label} falls back to the local engine",
+                fix=(f"Start the voice server, or change speech backend {settings.backend_id} from the app."
+                     if settings.backend_id else
+                     f"Start the voice server, or fix {kind}.url in prometheus.yaml (empty = local only)."),
+            ))
+    return rows
 
 
 def check_pairing_telegram(config: dict[str, Any]) -> DiagnosticCheck | None:
@@ -1438,14 +1590,20 @@ def run_extended_checks(
         *([pairing_row] if pairing_row is not None else []),
         *([network_row] if network_row is not None else []),
         check_token(config),
+        check_token_location(config),
         *check_gateways(config),
+        *check_gateway_owners(config),
+        check_approval_channel(config),
         check_advertised_tools(config),
         check_coding_sandbox(config),
         *check_bash_floors(config),
         *check_operator_hooks(config),
         check_config_pins(),
         check_trajectory_export(config),
+        check_memory_extraction(config),
         check_whisper(config),
+        *check_voice_remotes(config, timeout=timeout),
+        check_pause(),
     ]
 
 
@@ -1459,15 +1617,7 @@ def run_anatomy_checks(config: dict[str, Any]) -> list[DiagnosticCheck]:
         from prometheus.infra.anatomy import AnatomyScanner
         from prometheus.infra.doctor import Doctor
 
-        model_cfg = config.get("model", {}) or {}
-        anatomy_cfg = config.get("anatomy", {}) or {}
-        scanner = AnatomyScanner(
-            llama_cpp_url=model_cfg.get("base_url", "http://localhost:8080"),
-            ollama_url=model_cfg.get("fallback_url", "http://localhost:11434"),
-            inference_engine=model_cfg.get("provider", "llama_cpp"),
-            ssh_user=anatomy_cfg.get("ssh_user"),
-            ssh_key=anatomy_cfg.get("ssh_key"),
-        )
+        scanner = AnatomyScanner.from_config(config)
 
         async def _scan_and_diagnose():
             state = await scanner.scan()
@@ -1478,14 +1628,16 @@ def run_anatomy_checks(config: dict[str, Any]) -> list[DiagnosticCheck]:
         for check in report.checks:
             # The extended checks above already cover these with the
             # documented search order / live probe — don't double-report
-            # (the class's Config check is also repo-root-relative, which
-            # is wrong for pip installs). "Telegram" is superseded by the
+            # (check_config also catches a config that is not a mapping).
+            # "Telegram" is superseded by the
             # per-gateway checks (SPRINT G3). "Router" is the same
             # check_router row the extended checks already carry, and
             # "Advertised tools" is check_advertised_tools' row, which adds
-            # the count of tools actually offered to the same case.
+            # the count of tools actually offered to the same case. "Pause" is
+            # check_pause, which the extended checks carry so it shows without
+            # the scan.
             if check.name in ("Config", "Inference", "Model", "Whisper STT",
-                              "Telegram", "Router", ADVERTISED_TOOLS_ROW):
+                              "Telegram", "Router", "Pause", ADVERTISED_TOOLS_ROW):
                 continue
             # Missing SOUL.md/AGENTS.md doesn't break the loop — the fast
             # setup path deliberately skips identity. Warn, don't fail.
