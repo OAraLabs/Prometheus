@@ -171,6 +171,7 @@ _n = {
     ("lcm.db", "session_profiles", "session_id"): SESSION,
     ("lcm.db", "session_titles", "session_id"): SESSION,
     ("lcm.db", "session_tombstones", "session_id"): SESSION,
+    ("lcm.db", "session_resets", "session_id"): SESSION,
     ("lcm.db", "chat_projects", "id"): "a chat project id the daemon mints (cp_ and 12 hex)",
     ("lcm.db", "chat_projects", "name_folded"): "a SHA-256 of the folded name (projects/store.fold_name)",
     ("lcm.db", "chat_projects", "folder"): "a project folder path the operator linked or the daemon made",
