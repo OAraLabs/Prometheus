@@ -314,7 +314,7 @@ Full behavior, including every route and its error codes, is in the [API guide](
 ### `oara` is not found
 
 - **Installed with `uv tool` or `pipx`:** the folder they install into, `~/.local/bin`, is not on your `PATH`. Run `uv tool update-shell` or `pipx ensurepath`, then open a new terminal.
-- **A server deployed with `scripts/deploy.sh`:** that deploy runs the code from a checkout and installs no package, so there is no `oara` entry point. `deploy.sh` now writes a small launcher, `~/.local/bin/oara`, that runs the deployed venv on the deployed code with the service's settings (and follows every later deploy and rollback). On a machine deployed before that, write it once: `bash ~/prometheus-deploy/scripts/install_oara_command.sh --unit prometheus.service ~/prometheus-venvs/current ~/prometheus-deploy/src`. It never replaces an `oara` it did not write, and writes no secret.
+- **A server deployed with `scripts/deploy.sh`:** that deploy runs the code from a checkout and installs no package, so there is no `oara` entry point. `deploy.sh` writes a small launcher, `~/prometheus-venvs/bin/oara`, that runs the deployed venv on the deployed code with the service's settings, and follows every later deploy and rollback. That folder is one the agent's shell cannot write (the bash profile and the write floor both refuse `~/prometheus-venvs`), so a model-written command cannot replace the launcher you run. It is not added to your `PATH`: run `~/prometheus-venvs/bin/oara pair --owner`, or add the folder to `PATH` yourself. The script refuses `~/.local/bin` and `~/bin`, which the agent's shell can write, and if an older launcher is in `~/.local/bin` it says so; remove it. On a machine deployed before this, write it once: `bash ~/prometheus-deploy/scripts/install_oara_command.sh --bin-dir ~/prometheus-venvs/bin --unit prometheus.service ~/prometheus-venvs/current ~/prometheus-deploy/src`. It never replaces an `oara` it did not write, and writes no secret.
 - **The Mac app:** the app does not put an `oara` command on your `PATH`. Its own Python runs the same program: `/Applications/Prometheus.app/Contents/Resources/python/bin/python3.12 -I -B -m prometheus pair --owner`.
 
 ## Known issues
@@ -328,6 +328,15 @@ The daemon doesn't have to be on the same machine as Beacon. If both are on your
 Nothing but the daemon's address and the token leave your machine, and the token is stored in the OS keychain — it never reaches Beacon's renderer process again after you save it.
 
 A new install listens on **this machine only** (`web.bind: 127.0.0.1`), so for remote access you set the bind on purpose: `web.bind: 0.0.0.0` (every interface) or a tailnet address, in `prometheus.yaml`, or `oara daemon --bind …`, or `PROMETHEUS_WEB_BIND` in the environment (highest first). An install that predates that default, with no `web.bind` at all, still listens on **every interface** and keeps working. Either way it is plain HTTP with no TLS, so the bearer token is the only access control between the API and whoever can route to the machine, unless home-network mode is on: `network.home_network: true` serves the LAN over TLS on 8006 and 8011 and keeps plain HTTP on 127.0.0.1 (see [the API guide](api.md#ports--remote-access)). `oara doctor` warns while `web.bind` is unset and the daemon would listen on every interface. A headless box you set up from another machine (Beacon driving setup mode) ends up loopback-only afterwards unless you started it with `--bind`: set `web.bind` on the box to reach it again. The flag also covers setup mode, whose pairing endpoint is reachable for up to 15 minutes. The full rules are in [the API guide](api.md#listening-on-this-machine-only).
+
+**Pairing a phone over Tailscale by its full name.** A phone that has no pin yet can ask the daemon to sign the host it dialled (the v2 identity challenge, `docs/guide/api.md`). The daemon signs only for its own names: loopback, the address the phone connected to, this machine's host name and `<name>.local`. A Tailscale name such as `my-server.tail1234.ts.net` is none of those, so list it:
+
+```yaml
+web:
+  identity_hosts: ["my-server.tail1234.ts.net"]
+```
+
+Without it the phone is told `421 host_not_mine` and says so. List the exact name: the daemon does not accept `*.ts.net` as a whole, because every machine on every tailnet has a name under it, and it never decides by suffix on its own. Names are never looked up in DNS. A reverse proxy in front of the daemon must pass the `Host` header on, and its public name goes in the same list.
 
 ## Troubleshooting
 

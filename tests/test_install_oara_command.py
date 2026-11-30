@@ -1,4 +1,7 @@
-"""scripts/install_oara_command.sh puts a working `oara` on PATH for a deploy that does not install the package.
+"""scripts/install_oara_command.sh writes a working `oara` for a deploy that does not install the package.
+
+The launcher goes beside the venvs (``~/prometheus-venvs/bin``), a folder the agent's shell cannot write, never
+``~/.local/bin`` or ``~/bin``, and is not put on PATH (Will, 2026-11-30).
 
 ``scripts/deploy.sh`` builds its venvs with ``uv sync --no-install-project``, so they hold no ``oara`` console script, and
 ``oara pair --owner`` (the owner step for a second computer) was "command not found" on the box that runs the daemon.
@@ -203,10 +206,56 @@ def test_an_explicit_setting_is_used_and_a_bad_one_is_refused(world):
 
 # ── telling the person ───────────────────────────────────────────────────────
 
-def test_a_bin_directory_that_is_not_on_path_is_said_plainly(world):
+def test_a_bin_directory_that_is_not_on_path_is_said_plainly_and_no_profile_is_edited(world):
     tmp, venv, src = world
-    result, _ = _install(tmp, venv, src)
-    assert "not on your PATH" in result.stdout + result.stderr and "export PATH=" in result.stdout + result.stderr
+    (tmp / "home").mkdir()
+    result, command = _install(tmp, venv, src)
+    out = result.stdout + result.stderr
+    assert "not on your PATH" in out and str(command) in out, "the full path to run is named"
+    assert ">> ~/.profile" not in out and "export PATH=" not in out, "no advice to edit a startup file the agent can write"
+    assert sorted(p.name for p in (tmp / "home").iterdir()) == [], "nothing is written in HOME"
+
+
+# ── where it goes (Will, 2026-11-30: never a folder the agent's shell can write) ─
+
+def _install_raw(tmp_path, *args):
+    run_env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")}
+    return subprocess.run(["bash", str(INSTALLER), *map(str, args)], capture_output=True, text=True, env=run_env,
+                          timeout=60)
+
+
+def test_the_default_is_the_bin_folder_beside_the_venvs_never_local_bin(world):
+    tmp, venv, src = world                          # venv = <tmp>/venvs/current, as deploy.sh's $ROOT/current
+    result = _install_raw(tmp, venv, src)
+    assert result.returncode == 0, result.stderr
+    assert (tmp / "venvs" / "bin" / "oara").is_file()
+    assert not (tmp / "home" / ".local" / "bin" / "oara").exists()
+
+
+@pytest.mark.parametrize("folder", [".local/bin", ".local/bin/", "bin"])
+def test_a_folder_the_agents_shell_can_write_is_refused(world, folder):
+    tmp, venv, src = world
+    result = _install_raw(tmp, "--bin-dir", tmp / "home" / folder, venv, src)
+    assert result.returncode == 2 and "agent's shell can write" in result.stderr
+    assert not (tmp / "home" / folder.rstrip("/") / "oara").exists()
+
+
+def test_the_bin_folder_from_the_environment_is_refused_too_when_writable(world):
+    tmp, venv, src = world
+    result = subprocess.run(["bash", str(INSTALLER), str(venv), str(src)], capture_output=True, text=True, timeout=60,
+                            env={"PATH": "/usr/bin:/bin", "HOME": str(tmp / "home"),
+                                 "PROMETHEUS_BIN_DIR": str(tmp / "home" / ".local" / "bin")})
+    assert result.returncode == 2 and "agent's shell can write" in result.stderr
+
+
+def test_an_older_launcher_in_local_bin_is_named_and_left(world):
+    tmp, venv, src = world
+    old = tmp / "home" / ".local" / "bin" / "oara"
+    old.parent.mkdir(parents=True)
+    old.write_text("#!/bin/sh\n# (prometheus oara launcher v1)\n")
+    result = _install_raw(tmp, venv, src)
+    assert result.returncode == 0 and "older launcher" in result.stdout and f"rm {old}" in result.stdout
+    assert old.exists(), "outside <bin-dir>: named, never deleted"
 
 
 def test_a_bin_directory_that_is_on_path_gets_no_warning(world):
@@ -234,6 +283,15 @@ def test_deploy_sh_installs_the_command_after_it_has_verified_and_never_fails_th
         i += 1
         statement.append(lines[i])
     assert "||" in " ".join(statement), "a failure to install the command must be a warning, not a failed deploy"
+    assert '--bin-dir "$ROOT/bin"' in " ".join(statement), "deploy.sh writes it beside the venvs, a floored folder"
+    assert ".local/bin" not in " ".join(statement)
+
+
+def test_the_launchers_folder_is_one_the_bash_profile_and_the_write_floor_refuse():
+    profile = (REPO / "deploy" / "apparmor" / "prometheus-bash").read_text()
+    assert "deny @{HOME}/prometheus-venvs/{,**} wl," in profile
+    floors = (REPO / "src" / "prometheus" / "permissions" / "confinement.py").read_text()
+    assert '"prometheus-venvs"' in floors
 
 
 def test_the_installer_never_asks_for_root():

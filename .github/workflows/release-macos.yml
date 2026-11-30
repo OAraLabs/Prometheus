@@ -221,13 +221,27 @@ jobs:
             --work "$RUNNER_TEMP/app-work" --out dist/macos
 
       # The same checks Beacon runs before it moves the app anywhere, on the zip a person would download.
+      # The zip is named by the manifest the build wrote, never by a glob: `Prometheus-*-arm64.zip` also
+      # matches the alias `Prometheus-mac-arm64.zip` (v0.9.25 run #20 handed the verifier both names). The
+      # alias is the URL Beacon downloads, so it must be the same bytes as the zip that was verified.
       - name: Verify the zip as Beacon will (signature, team, hardened runtime, notarization)
+        id: zip
         if: steps.mode.outputs.mode == 'notarized'
         shell: bash
         run: |
           set -euo pipefail
-          zip=$(ls dist/macos/Prometheus-*-arm64.zip)
+          asset=$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["asset"])' dist/macos/prometheus-mac.json)
+          case "$asset" in
+            */*) echo "::error title=Unexpected asset name::prometheus-mac.json names '$asset'."; exit 1 ;;
+            Prometheus-*-arm64.zip) ;;
+            *) echo "::error title=Unexpected asset name::prometheus-mac.json names '$asset'."; exit 1 ;;
+          esac
+          [ "$asset" != Prometheus-mac-arm64.zip ] || { echo "::error title=Manifest names the alias::prometheus-mac.json must name the versioned zip."; exit 1; }
+          zip="dist/macos/$asset"
+          [ -f "$zip" ] || { echo "::error title=Zip missing::$zip is not in dist/macos."; exit 1; }
+          cmp "$zip" dist/macos/Prometheus-mac-arm64.zip || { echo "::error title=Alias differs::Prometheus-mac-arm64.zip is not the same bytes as $asset."; exit 1; }
           PYTHONPATH=src python packaging/macos/verify_app.py "$zip" --notarized
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
 
       - name: Upload the app as a workflow artifact
         if: steps.mode.outputs.mode == 'notarized'
@@ -235,7 +249,7 @@ jobs:
         with:
           name: prometheus-macos
           path: |
-            dist/macos/Prometheus-*-arm64.zip
+            dist/macos/${{ steps.zip.outputs.asset }}
             dist/macos/Prometheus-mac-arm64.zip
             dist/macos/prometheus-mac.json
 
@@ -246,8 +260,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.zip.outputs.asset }}
         run: |
           set -euo pipefail
+          [ -n "$ASSET" ] || { echo "::error title=No verified zip::the verify step named no asset."; exit 1; }
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
             --title "Prometheus $GITHUB_REF_NAME" \
             --notes "Draft release for $GITHUB_REF_NAME — publish manually after review." \
@@ -258,7 +274,7 @@ jobs:
             exit 1
           fi
           gh release upload "$GITHUB_REF_NAME" \
-            dist/macos/Prometheus-*-arm64.zip dist/macos/Prometheus-mac-arm64.zip dist/macos/prometheus-mac.json \
+            "dist/macos/$ASSET" dist/macos/Prometheus-mac-arm64.zip dist/macos/prometheus-mac.json \
             --clobber
 
       # The import step removes it as soon as it is read; this is for a run that stopped before that line.

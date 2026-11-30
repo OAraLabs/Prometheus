@@ -69,7 +69,9 @@ def test_every_non_computer_decision_is_exactly_what_main_gave():
     """840 decisions — 3 modes x 2 origins x 7 grant sets x 20 calls — each
     compared field by field (allowed, requires_confirmation, action, trust
     level, reason) with the table captured on origin/main 856ebb8 BEFORE the
-    floor existed. Not an expectation table: both sides are live runs of the
+    floor existed. One deliberate change since: the 21 user-origin
+    ``bash-exfil`` rows (an owner turn's upload of a key now asks, and is
+    refused in autonomous; tests/test_exfiltration.py). Not an expectation table: both sides are live runs of the
     real gate (``tests/support/gate_matrix.py``)."""
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     now = json.loads(json.dumps(matrix()))

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Put the `oara` command on PATH for a deploy that does not install the package.
+# Write the `oara` command for a deploy that does not install the package.
 #
 # WHY THIS EXISTS
 # ---------------
@@ -10,8 +10,11 @@
 #
 # WHAT IT WRITES
 # --------------
-# One small launcher, <bin-dir>/oara (default ~/.local/bin, which a login shell has on PATH on the usual Linux
-# setups). It runs the deployed venv's interpreter on the deployed code with the service's own PROMETHEUS_* settings, so
+# One small launcher, <bin-dir>/oara. The default is the bin folder beside the venvs (for deploy.sh's <venv>,
+# ~/prometheus-venvs/current, that is ~/prometheus-venvs/bin), a folder the agent's shell cannot write: the bash
+# profile and the write floor both refuse ~/prometheus-venvs. It is NOT ~/.local/bin or ~/bin. The agent's shell can
+# write those, so a model-written command could replace the launcher the owner later runs, and they are refused. The
+# folder is not put on PATH: run the launcher by its full path, or add the folder to PATH yourself. It runs the deployed venv's interpreter on the deployed code with the service's own PROMETHEUS_* settings, so
 # the command sees the same config, data and logs as the daemon. Point <venv> at the `current` link deploy.sh moves and
 # the command follows every deploy and every rollback with no second step.
 #
@@ -19,7 +22,7 @@
 #
 #     <venv>      the deployed venv (normally $ROOT/current): its bin/python is what runs
 #     <src-dir>   the directory that holds the `prometheus` package (normally <clone>/src)
-#     --bin-dir   where to write the launcher                     [$PROMETHEUS_BIN_DIR or ~/.local/bin]
+#     --bin-dir   where to write the launcher        [$PROMETHEUS_BIN_DIR, or the bin folder beside <venv>]
 #     --unit      a systemd --user unit whose PROMETHEUS_* settings the command should share (deploy.sh passes it)
 #     --env       one more PROMETHEUS_* setting to bake in (may repeat)
 #
@@ -28,11 +31,12 @@
 #   * It never writes a secret: a setting whose name has TOKEN, SECRET, KEY or PASSWORD in it is refused. The API
 #     token stays in the env file, which the command reads itself.
 #   * It writes only inside <bin-dir>, never asks for root, and replaces its own launcher atomically.
+#   * It refuses a <bin-dir> the agent's shell can write (~/.local/bin, ~/bin) and edits no shell profile.
 #   * Exit 0 installed or left alone, 1 the venv or code is not usable, 2 bad usage, 3 installed but did not run.
 set -euo pipefail
 
 MARK='prometheus oara launcher v1'
-BIN="${PROMETHEUS_BIN_DIR:-$HOME/.local/bin}"
+BIN="${PROMETHEUS_BIN_DIR:-}"
 UNIT=""
 EXTRA=()
 
@@ -67,6 +71,16 @@ case "$VENV" in /*) ;; *) die "<venv> must be an absolute path: $VENV" ;; esac
 case "$SRC" in /*) ;; *) die "<src-dir> must be an absolute path: $SRC" ;; esac
 [ -x "$VENV/bin/python" ] || die "$VENV/bin/python is not an executable file; nothing was written" 1
 [ -f "$SRC/prometheus/__init__.py" ] || die "$SRC has no prometheus package; nothing was written" 1
+[ -n "$BIN" ] || BIN="$(dirname "$VENV")/bin"
+case "$BIN" in /*) ;; *) die "--bin-dir must be an absolute path: $BIN" 2 ;; esac
+# Folders the agent's shell can write. A launcher there could be replaced by a model-written command and then run by
+# the owner, so they are refused outright, with no override.
+BIN_NORM="${BIN%/}"
+for writable in "$HOME/.local/bin" "$HOME/bin"; do
+    if [ "$BIN_NORM" = "$writable" ]; then
+        die "refused --bin-dir $BIN: the agent's shell can write it, so the launcher could be replaced. Use a folder it cannot write (the default, beside the venvs)" 2
+    fi
+done
 
 # The service's own settings, when it is asked for and systemctl can say. Only PROMETHEUS_* ones, never the venv (this
 # launcher's is the one that matters) and never a secret.
@@ -125,10 +139,16 @@ say "installed $TARGET (venv $VENV, code $SRC)"
 case ":$PATH:" in
     *":$BIN:"*) ;;
     *)
-        say "$BIN is not on your PATH, so a new shell will say 'oara: command not found'. Add it:"
-        say "  echo 'export PATH=\"$BIN:\$PATH\"' >> ~/.profile   # then open a new terminal"
+        say "$BIN is not on your PATH. Run the command by its full path ($TARGET pair --owner), or add $BIN to PATH"
+        say "yourself. This script edits no shell profile."
         ;;
 esac
+# A launcher an earlier version of this script wrote into ~/.local/bin, which the agent's shell can write. Not removed
+# here (it is outside <bin-dir>); the owner is told.
+OLD="$HOME/.local/bin/oara"
+if [ "$OLD" != "$TARGET" ] && [ -f "$OLD" ] && [ ! -L "$OLD" ] && grep -q "$MARK" "$OLD" 2>/dev/null; then
+    say "note: $OLD is an older launcher in a folder the agent's shell can write. Remove it: rm $OLD"
+fi
 other="$(command -v oara 2>/dev/null || true)"
 if [ -n "$other" ] && [ "$other" != "$TARGET" ]; then
     say "note: $other comes first on PATH and will run instead of $TARGET"
