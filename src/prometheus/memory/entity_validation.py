@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import tempfile
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -258,6 +261,46 @@ def _default_junk_archive_path() -> Path:
     return get_config_dir() / "memory-quarantine-archive.jsonl"
 
 
+def _append_owner_only_line(target: Path, line: str) -> None:
+    """Append *line* to *target*, creating/tightening the file as owner-only (0600)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_rewrite_owner_only(target: Path, lines: list[str]) -> None:
+    """Atomically replace *target* with *lines* under mode 0600."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for line in lines:
+                fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(target))
+        os.chmod(str(target), 0o600)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def archive_dropped_fact(
     fact: dict[str, Any],
     reason: str,
@@ -270,13 +313,13 @@ def archive_dropped_fact(
 
     Junk-filtered facts are archived rather than discarded so an operator can
     audit false positives and recover any entry. Secrets are redacted before
-    writing. Best-effort: I/O failures are logged loudly and never raise.
+    writing and the file is owner-only (0600). Best-effort: I/O failures are
+    logged loudly and never raise.
     """
     from prometheus.security.log_redaction import redact_secrets
 
     target = path or _default_junk_archive_path()
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
         raw_fact = fact.get("fact")
         raw_entity = fact.get("entity_name")
         raw_rel = fact.get("relationship")
@@ -292,10 +335,94 @@ def archive_dropped_fact(
             "tags": fact.get("tags", []),
             "source_event_ids": list(source_event_ids or fact.get("source_event_ids") or []),
         }
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        _append_owner_only_line(target, json.dumps(record, sort_keys=True) + "\n")
     except OSError:
         log.warning("Could not write junk fact archive at %s", target, exc_info=True)
+
+
+def purge_archived_junk_facts(
+    purged_message_ids: Iterable[str],
+    *,
+    archive_path: Path | None = None,
+    log_path: Path | None = None,
+) -> int:
+    """Remove archived junk records whose ``source_event_ids`` overlap *purged_message_ids*.
+
+    Rewrites ``memory-quarantine-archive.jsonl`` atomically (mode 0600) so a
+    purged chat leaves zero trace of rejected facts on disk. Also removes any
+    corresponding extractor lines (same reason, entity, and timestamp window)
+    from ``memory-quarantine.log`` atomically (mode 0600). Returns the number
+    of archive records removed.
+    """
+    purged_set = {str(mid) for mid in purged_message_ids if mid}
+    if not purged_set:
+        return 0
+
+    target = archive_path or _default_junk_archive_path()
+    if not target.exists():
+        return 0
+
+    kept_lines: list[str] = []
+    removed_meta: list[tuple[float | None, str, str]] = []
+    removed = 0
+    for raw_line in target.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped)
+        except ValueError:
+            kept_lines.append(raw_line)
+            continue
+        sources = rec.get("source_event_ids") if isinstance(rec, dict) else None
+        if isinstance(sources, list) and any(str(s) in purged_set for s in sources):
+            removed += 1
+            arch_ts: float | None = None
+            raw_ts = rec.get("archived_at")
+            if isinstance(raw_ts, str):
+                try:
+                    arch_ts = datetime.fromisoformat(raw_ts).timestamp()
+                except ValueError:
+                    arch_ts = None
+            removed_meta.append(
+                (arch_ts, str(rec.get("reason") or ""), repr(str(rec.get("entity_name") or "")))
+            )
+            continue
+        kept_lines.append(raw_line if raw_line.endswith("\n") else raw_line + "\n")
+
+    if removed == 0:
+        return 0
+
+    _atomic_rewrite_owner_only(target, kept_lines)
+
+    # Also scrub matching extractor entries from the sibling quarantine log so
+    # rejected entity names (e.g. file paths) from a purged chat leave no trace.
+    qlog = log_path or target.with_name("memory-quarantine.log")
+    if qlog.exists() and removed_meta:
+        log_kept: list[str] = []
+        log_changed = False
+        for raw_line in qlog.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True):
+            parts = raw_line.rstrip("\r\n").split("\t")
+            matched = False
+            if len(parts) >= 4 and parts[3] == "extractor":
+                log_ts: float | None = None
+                try:
+                    log_ts = datetime.fromisoformat(parts[0]).timestamp()
+                except ValueError:
+                    log_ts = None
+                for arch_ts, reason, entity_repr in removed_meta:
+                    if parts[1] == reason and parts[2] == entity_repr:
+                        if arch_ts is None or log_ts is None or abs(log_ts - arch_ts) <= 2.0:
+                            matched = True
+                            break
+            if matched:
+                log_changed = True
+            else:
+                log_kept.append(raw_line if raw_line.endswith("\n") else raw_line + "\n")
+        if log_changed:
+            _atomic_rewrite_owner_only(qlog, log_kept)
+
+    return removed
 
 
 def count_archived_junk_facts(path: Path | None = None) -> int:
@@ -316,30 +443,21 @@ def quarantine(
     reason: str,
     *,
     context: str = "",
-    fact: str | None = None,
     path: Path | None = None,
 ) -> None:
-    """Append a rejected entity/fact candidate to the inspectable quarantine log.
+    """Append a rejected entity candidate to the inspectable quarantine log.
 
-    Tab-separated: ``<iso-utc>\\t<reason>\\t<name>\\t<context>`` (plus optional
-    ``\\t<fact>`` when *fact* is supplied, redacted for secrets). Failure to
-    write is logged loudly but never raises — quarantining must not break the
-    extraction pass.
+    Tab-separated: ``<iso-utc>\\t<reason>\\t<name>\\t<context>`` (owner-only
+    0600; full fact text lives exclusively in ``memory-quarantine-archive.jsonl``
+    so chat purges can remove it cleanly). Failure to write is logged loudly
+    but never raises — quarantining must not break the extraction pass.
     """
     target = path or _default_quarantine_path()
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
         line = f"{ts}\t{reason}\t{name!r}"
         if context:
             line += f"\t{context}"
-        if fact is not None:
-            from prometheus.security.log_redaction import redact_secrets
-
-            if not context:
-                line += "\t"
-            line += f"\t{redact_secrets(fact)!r}"
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+        _append_owner_only_line(target, line + "\n")
     except OSError:
         log.warning("Could not write entity quarantine log at %s", target, exc_info=True)

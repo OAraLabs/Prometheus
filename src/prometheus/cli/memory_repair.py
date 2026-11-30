@@ -85,7 +85,10 @@ def add_memory_repair_subparser(subparsers: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--baseline-confidence", type=float, default=DEFAULT_BASELINE_CONFIDENCE,
-        help=f"Baseline confidence cap before elapsed stale decay (default {DEFAULT_BASELINE_CONFIDENCE}).",
+        help=(
+            "Fallback baseline confidence before elapsed stale decay when "
+            f"--baseline-from is not supplied (default {DEFAULT_BASELINE_CONFIDENCE})."
+        ),
     )
     p.add_argument(
         "--stale-days", type=int, default=DEFAULT_STALE_DAYS,

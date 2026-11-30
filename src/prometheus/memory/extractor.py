@@ -389,11 +389,15 @@ class MemoryExtractor:
             return 0, []
 
         scope_key = session_id if session_id is not None else EXTRACTOR_GLOBAL_SCOPE
+        self._prefetched_next: tuple[int, str] | None = None
         total_persisted = 0
         all_facts: list[dict] = []
         for i in range(0, len(messages), self._batch_size):
             batch = messages[i : i + self._batch_size]
-            result = await self._process_batch(batch, scope_key=scope_key)
+            next_batch = messages[i + self._batch_size : i + 2 * self._batch_size]
+            result = await self._process_batch(
+                batch, scope_key=scope_key, next_batch=next_batch or None,
+            )
             if result is None:
                 # The model call failed (outage, rate limit, timeout) OR hit a
                 # format failure under its retry cap. Advancing past this batch
@@ -620,6 +624,7 @@ class MemoryExtractor:
         messages: list[dict],
         *,
         scope_key: str = EXTRACTOR_GLOBAL_SCOPE,
+        next_batch: list[dict] | None = None,
     ) -> tuple[int, list[dict]] | None:
         """Send one batch to the LLM and persist extracted facts.
 
@@ -627,31 +632,64 @@ class MemoryExtractor:
         when the model call failed. ``None`` is not ``(0, [])``: "the model
         found nothing" consumes the batch, a failed call must not.
         """
-        formatted = self._format_messages(messages)
-        prompt = _EXTRACTION_PROMPT.format(messages=formatted)
+        row_ids = [int(m.get("row_id") or 0) for m in messages if m.get("row_id")]
+        rowid_min = min(row_ids) if row_ids else 0
+        rowid_max = max(row_ids) if row_ids else 0
 
-        # Envelope returns None on failure (writes telemetry.silent_failures).
-        # Drops the redundant outer try/except per Sprint 4 audit.
-        raw = await self._call_model(prompt)
+        raw: str | None = None
+        prefetched = getattr(self, "_prefetched_next", None)
+        if prefetched is not None and prefetched[0] == rowid_min:
+            raw = prefetched[1]
+            self._prefetched_next = None
+        else:
+            self._prefetched_next = None
+            formatted = self._format_messages(messages)
+            prompt = _EXTRACTION_PROMPT.format(messages=formatted)
+            # Envelope returns None on failure (writes telemetry.silent_failures).
+            # Drops the redundant outer try/except per Sprint 4 audit.
+            raw = await self._call_model(prompt)
         if raw is None:
             return None
 
         facts, format_failed = self._parse_facts_result(raw)
-        row_ids = [int(m.get("row_id") or 0) for m in messages if m.get("row_id")]
-        rowid_min = min(row_ids) if row_ids else 0
-        rowid_max = max(row_ids) if row_ids else 0
         if format_failed:
             # JSON-shaped output that yielded zero valid facts (e.g. a
             # misconfigured grammar forcing tool-call JSON, or broken schema)
             # is a failed extraction, not "nothing worth remembering". Hold
             # the cursor up to ``_max_parse_failures`` consecutive attempts on
             # the same batch, then skip a single poisoned batch so later
-            # sessions are not wedged. If the very next batch after a skip ALSO
-            # reaches the cap with no success in between, treat it as a systemic
-            # format failure and hold instead of chewing through history.
+            # sessions are not wedged. When a second consecutive batch also
+            # hits the cap (looking systemic), probe the next batch ONCE if one
+            # is waiting: if that probe parses cleanly, skip this poisoned
+            # batch too so adjacent bad batches never wedge the sweep for good;
+            # hold only if the probe also fails (or no next batch exists yet).
             consecutive = self._bump_stuck_batch(scope_key, rowid_min)
             at_cap = consecutive >= self._max_parse_failures
-            systemic = at_cap and self._has_unrecovered_skip(scope_key)
+            systemic = False
+            if at_cap and self._has_unrecovered_skip(scope_key):
+                if next_batch:
+                    probe_prompt = _EXTRACTION_PROMPT.format(
+                        messages=self._format_messages(next_batch)
+                    )
+                    probe_raw = await self._call_model(probe_prompt)
+                    if probe_raw is None:
+                        systemic = True
+                    else:
+                        _probe_facts, probe_failed = self._parse_facts_result(probe_raw)
+                        if probe_failed:
+                            systemic = True
+                        else:
+                            next_rids = [
+                                int(m.get("row_id") or 0)
+                                for m in next_batch
+                                if m.get("row_id")
+                            ]
+                            self._prefetched_next = (
+                                min(next_rids) if next_rids else 0,
+                                probe_raw,
+                            )
+                else:
+                    systemic = True
             skipped = at_cap and not systemic
             self._record_parse_failure(
                 raw,
@@ -718,8 +756,9 @@ class MemoryExtractor:
                 continue
             # Structural + junk gate: never persist paths, code identifiers,
             # test/eval artifacts, or empty-conversation meta chatter as facts.
-            # Rejections are archived losslessly (never discarded) and logged
-            # with full fact text to the quarantine log for auditability.
+            # Full fact text is archived losslessly to the owner-only JSONL
+            # archive (scrubbed on chat purge); the .log records entity/reason
+            # only so fact text never lingers outside the archive.
             reason = classify_entity(entity_name) or classify_fact(entity_name, fact_text)
             if reason is not None:
                 archive_dropped_fact(
@@ -732,7 +771,6 @@ class MemoryExtractor:
                     str(entity_name),
                     reason,
                     context="extractor",
-                    fact=fact_text if isinstance(fact_text, str) else None,
                 )
                 continue
             # Near-duplicate folding: rewrite a paraphrase to the stored
@@ -864,7 +902,11 @@ class MemoryExtractor:
                 (batch_rowid_min is not None and int(batch_rowid_min) == int(stuck_row))
                 or (cursor_rowid is not None and int(cursor_rowid) >= int(stuck_row))
             ):
-                self._store.set_mark(count_mark, 0.0)
+                if hasattr(self._store, "delete_mark"):
+                    self._store.delete_mark(rowid_mark)
+                    self._store.delete_mark(count_mark)
+                else:
+                    self._store.set_mark(count_mark, 0.0)
         except Exception:
             pass
 
@@ -895,7 +937,9 @@ class MemoryExtractor:
         if isinstance(mem, dict):
             mem.pop(scope_key, None)
         try:
-            if self._store.get_mark(skip_mark):
+            if hasattr(self._store, "delete_mark"):
+                self._store.delete_mark(skip_mark)
+            elif self._store.get_mark(skip_mark):
                 self._store.set_mark(skip_mark, 0.0)
         except Exception:
             pass

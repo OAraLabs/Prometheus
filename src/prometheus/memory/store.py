@@ -609,6 +609,10 @@ class MemoryStore:
 
         self._write(_op)
 
+    def delete_mark(self, name: str) -> None:
+        """Delete mark *name* from ``store_marks`` if present."""
+        self._write(lambda conn: conn.execute("DELETE FROM store_marks WHERE name = ?", (name,)))
+
     def seed_extractor_cursor_if_absent(
         self, row_id: int, per_session: dict[str, int] | None = None,
     ) -> bool:
@@ -1002,17 +1006,17 @@ class MemoryStore:
         self,
         memory_id: str,
         *,
-        record_rewind_guard: bool = True,
+        record_rewind_guard: bool = False,
         deleted_at: float | None = None,
         max_message_rowid: int | None = None,
     ) -> None:
         """Delete a memory (its FTS entry follows via the AD trigger).
 
-        When ``record_rewind_guard=True`` (the default for direct user deletes),
-        records a DB-private keyed rewind guard scoped to messages older than
-        the deletion so a ``memory-repair`` rewind cannot resurrect it while
-        new chats can still re-learn it. Internal dedup/decay callers pass
-        ``record_rewind_guard=False``.
+        Defaults to ``record_rewind_guard=False`` so routine deletes never
+        write rewind guards by accident. Callers that explicitly want a
+        ``memory-repair`` rewind not to resurrect the deleted fact from older
+        messages pass ``record_rewind_guard=True`` (new chats still re-learn
+        it normally).
         """
         ts = time.time() if deleted_at is None else float(deleted_at)
 
@@ -1186,6 +1190,16 @@ class MemoryStore:
                 counts["cursors"] = conn.execute(
                     "DELETE FROM extractor_cursors WHERE scope = ?", (cursor_scope,)
                 ).rowcount
+                # Drop any per-scope stuck/skip marks for the purged session so
+                # purge leaves zero trace of the session id in store_marks.
+                conn.execute(
+                    "DELETE FROM store_marks WHERE name IN (?, ?, ?)",
+                    (
+                        f"extractor_stuck_rowid:{cursor_scope}",
+                        f"extractor_stuck_count:{cursor_scope}",
+                        f"extractor_last_skip_rowid:{cursor_scope}",
+                    ),
+                )
             now = time.time()
             for name, value in (marks or {}).items():
                 conn.execute(
@@ -1212,6 +1226,23 @@ class MemoryStore:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._conn.execute("VACUUM")
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        # Scrub matching records from quarantine archive/log on disk too so even
+        # direct retract() callers leave zero trace of purged chats.
+        if strip_set:
+            from prometheus.memory.entity_validation import (
+                _default_junk_archive_path,
+                purge_archived_junk_facts,
+            )
+
+            candidates: list[Path] = []
+            if str(self._db_path) != ":memory:":
+                candidates.append(self._db_path.with_name("memory-quarantine-archive.jsonl"))
+            default_arch = _default_junk_archive_path()
+            if all(c.resolve() != default_arch.resolve() for c in candidates):
+                candidates.append(default_arch)
+            for arch_path in candidates:
+                purge_archived_junk_facts(strip_set, archive_path=arch_path)
         return counts
 
     def get_memory(self, memory_id: str) -> dict | None:

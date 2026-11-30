@@ -606,6 +606,49 @@ def test_systemic_format_failure_holds_cursor_instead_of_skipping_history(tmp_pa
     assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == msgs[-1].row_id
 
 
+def test_two_adjacent_bad_batches_do_not_stop_sweep_when_next_batch_is_healthy(tmp_path):
+    """Reproduces round-3 finding: 30 poisoned messages (2 full batches of 15)
+    followed by 20 normal messages must NOT stop the sweep for good — probing
+    batch 3 proves the issue is not systemic, skips batch 2, and mines all 20
+    normal messages."""
+    conv = LCMConversationStore(tmp_path / "lcm.db")
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
+
+    bad_msgs = [
+        MessagePart(role="user", content=f"pasted tool json #{i}", session_id="web:1")
+        for i in range(30)
+    ]
+    good_msgs = [
+        MessagePart(role="user", content=f"normal message #{i}", session_id="web:1")
+        for i in range(20)
+    ]
+    for m in (*bad_msgs, *good_msgs):
+        conv.insert_message(m)
+
+    ext = MemoryExtractor(
+        store=store,
+        provider=object(),
+        lcm_conversation_store=conv,
+        batch_size=15,
+        max_parse_failures=3,
+    )
+
+    async def _fake_call(prompt: str) -> str:
+        if "pasted tool json" in prompt:
+            return '{"name": "tool_search", "arguments": {"query": "bad"}}'
+        return '{"entity_type": "tool", "entity_name": "Atlas", "fact": "Atlas runs locally.", "confidence": 0.9}'
+
+    ext._call_model = _fake_call  # type: ignore[method-assign]
+
+    persisted_total = 0
+    for _ in range(6):
+        c, _ = asyncio.run(ext.run_once())
+        persisted_total += c
+    assert persisted_total >= 2
+    assert store.get_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE) == good_msgs[-1].row_id
+
+
 def test_extractor_checks_messages_after_id_signature_not_bare_typeerror(tmp_path):
     """An unrelated TypeError inside messages_after_id must propagate, never
     silently retry without exclude_tombstoned=True."""
@@ -836,11 +879,11 @@ def test_extractor_archives_full_fact_text_and_respects_tombstones_and_deletes(t
     # 2. Normal session
     conv.insert_message(MessagePart(role="user", content="Atlas deploys with Docker", session_id="web:live", timestamp=200.0))
 
-    # 3. Pre-deleted fact (owner deleted it at T=500) must NOT be resurrected
-    #    from older messages (timestamp=200 <= 500), AND no loose sidecar file
-    #    may exist on disk.
+    # 3. Pre-deleted fact (explicitly opted into rewind guard at T=500) must NOT
+    #    be resurrected from older messages (timestamp=200 <= 500), AND no loose
+    #    sidecar file may exist on disk.
     del_id = store.persist_memory("tool", "LegacyTool", "Owner deleted this fact.", 0.9, source_event_ids=["old"])
-    store.delete_memory(del_id, deleted_at=500.0, max_message_rowid=50)
+    store.delete_memory(del_id, record_rewind_guard=True, deleted_at=500.0, max_message_rowid=50)
     assert not (tmp_path / "memory-suppressed-hashes.txt").exists()
 
     seen_prompts: list[str] = []
@@ -876,13 +919,18 @@ def test_extractor_archives_full_fact_text_and_respects_tombstones_and_deletes(t
     assert [f["entity_name"] for f in facts_new] == ["LegacyTool"]
     assert not (tmp_path / "memory-suppressed-hashes.txt").exists()
 
-    # Dropped fact text archived in BOTH JSONL archive and quarantine log!
+    # Dropped fact text archived in owner-only (0600) JSONL archive ONLY;
+    # memory-quarantine.log is also 0600 and does NOT record fact text.
+    import stat
+
     jarch = tmp_path / "memory-quarantine-archive.jsonl"
     qlog = tmp_path / "memory-quarantine.log"
+    assert stat.S_IMODE(jarch.stat().st_mode) == 0o600
+    assert stat.S_IMODE(qlog.stat().st_mode) == 0o600
     archived = [json.loads(line) for line in jarch.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(archived) == 1
     assert "no conversational content" in archived[0]["fact"]
-    assert "no conversational content" in qlog.read_text(encoding="utf-8")
+    assert "no conversational content" not in qlog.read_text(encoding="utf-8")
 
     # Legacy junk already in memory.db is excluded from compiled wiki pages.
     store.persist_memory("person", "user", "The user provided empty messages.", 0.9, source_event_ids=["x1"])
@@ -930,12 +978,88 @@ def test_purge_retract_leaves_zero_trace_and_never_blocks_relearning(tmp_path):
     assert [f["entity_name"] for f in facts] == ["Sam"]
 
 
+def test_purge_scrubs_quarantine_archive_log_and_per_scope_marks(tmp_path, monkeypatch):
+    """Reproduces round-3 finding #2: a rejected path fact from a purged chat
+    must leave ZERO trace in memory-quarantine-archive.jsonl, memory-quarantine.log,
+    or store_marks, while keeping other chats' quarantined entries intact and
+    preserving mode 0600 on both files."""
+    import stat
+
+    from prometheus.memory.purge_derived import retract_before_purge
+
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path))
+    conv = LCMConversationStore(tmp_path / "lcm.db")
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    wiki_root = tmp_path / "wiki"
+    compiler = WikiCompiler(store=store, wiki_root=wiki_root)
+    store.set_extractor_cursor(EXTRACTOR_GLOBAL_SCOPE, 0)
+
+    m_secret = MessagePart(
+        role="user", content="my settlement draft is in Documents/settlement.pdf",
+        session_id="web:secret", timestamp=T0,
+    )
+    m_other = MessagePart(
+        role="user", content="check scripts/build.py",
+        session_id="web:other", timestamp=T0 + 10,
+    )
+    conv.insert_message(m_secret)
+    conv.insert_message(m_other)
+
+    # Also seed per-scope stuck/skip marks for web:secret to confirm purge cleans them.
+    store.set_mark("extractor_stuck_rowid:web:secret", 1.0)
+    store.set_mark("extractor_stuck_count:web:secret", 2.0)
+    store.set_mark("extractor_last_skip_rowid:web:secret", 1.0)
+
+    ext = MemoryExtractor(store=store, provider=object(), lcm_conversation_store=conv, batch_size=1)
+
+    async def _fake_call(prompt: str) -> str:
+        if "settlement" in prompt:
+            return '{"entity_type":"tool","entity_name":"Documents/settlement.pdf","fact":"my settlement draft is in Documents/settlement.pdf","confidence":0.9}'
+        return '{"entity_type":"tool","entity_name":"scripts/build.py","fact":"build script lives at scripts/build.py","confidence":0.9}'
+
+    ext._call_model = _fake_call  # type: ignore[method-assign]
+    asyncio.run(ext.run_once())
+
+    jarch = tmp_path / "memory-quarantine-archive.jsonl"
+    qlog = tmp_path / "memory-quarantine.log"
+    assert "settlement" in jarch.read_text(encoding="utf-8")
+    assert "my settlement draft" not in qlog.read_text(encoding="utf-8")
+    assert stat.S_IMODE(jarch.stat().st_mode) == 0o600
+    assert stat.S_IMODE(qlog.stat().st_mode) == 0o600
+
+    # Purge web:secret even though it persisted 0 accepted rows in memories!
+    retract_before_purge(
+        "web:secret",
+        conversation_store=conv,
+        memory_store=store,
+        wiki_compiler=compiler,
+    )
+    # Also ensure direct retract cleans per-scope marks.
+    store.retract(cursor_scope="web:secret")
+
+    assert "settlement" not in jarch.read_text(encoding="utf-8")
+    assert "settlement" not in qlog.read_text(encoding="utf-8")
+    assert "scripts/build.py" in jarch.read_text(encoding="utf-8")
+    assert stat.S_IMODE(jarch.stat().st_mode) == 0o600
+    assert stat.S_IMODE(qlog.stat().st_mode) == 0o600
+    assert store.get_mark("extractor_stuck_rowid:web:secret") is None
+    assert store.get_mark("extractor_stuck_count:web:secret") is None
+    assert store.get_mark("extractor_last_skip_rowid:web:secret") is None
+
+
 def test_rewind_guard_is_keyed_hmac_in_memory_db_not_plaintext_or_sidecar(tmp_path):
     mdb = tmp_path / "memory.db"
     store = MemoryStore(db_path=mdb)
+    # Default delete_memory writes NO rewind guard (must opt in explicitly).
+    mid_default = store.persist_memory("tool", "TempTool", "TempTool runs on 8081.", 0.9, source_event_ids=["m0"])
+    store.delete_memory(mid_default)
+    assert not store.is_fact_rewind_suppressed(
+        "TempTool", "TempTool runs on 8081.", batch_max_timestamp=T0, batch_max_rowid=1,
+    )
+
     mid = store.persist_memory("tool", "Cobalt", "Cobalt uses port 9443.", 0.9, source_event_ids=["m1"])
     store.set_extractor_cursor("*", 42)
-    store.delete_memory(mid, deleted_at=T0)
+    store.delete_memory(mid, record_rewind_guard=True, deleted_at=T0)
     store.close()
 
     assert not (tmp_path / "memory-suppressed-hashes.txt").exists()
@@ -990,7 +1114,7 @@ def test_memory_repair_refuses_apply_while_daemon_lock_or_health_port_is_live(tm
 
     plan = plan_memory_repair(
         memory_db=mdb, lcm_db=tmp_path / "absent.db", wiki_root=tmp_path / "wiki",
-        archive_root=tmp_path / "archive", health_port=0,
+        archive_root=tmp_path / "archive", health_port=0, no_rewind=True,
     )
     assert plan.daemon_running_reason is not None
     with pytest.raises(RuntimeError, match="Stop the daemon"):
@@ -1017,7 +1141,7 @@ def test_memory_repair_refuses_apply_while_daemon_lock_or_health_port_is_live(tm
         assert reason is not None and "500" in reason
         plan2 = plan_memory_repair(
             memory_db=mdb, lcm_db=tmp_path / "absent.db", wiki_root=tmp_path / "wiki",
-            archive_root=tmp_path / "archive", health_port=port,
+            archive_root=tmp_path / "archive", health_port=port, no_rewind=True,
         )
         with pytest.raises(RuntimeError, match="Stop the daemon"):
             apply_memory_repair(plan2)
@@ -1048,7 +1172,9 @@ def test_memory_repair_reads_repo_local_config_first_and_defaults_to_port_8005(t
 
     mdb = tmp_path / "memory.db"
     MemoryStore(db_path=mdb)
-    plan = plan_memory_repair(memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive")
+    plan = plan_memory_repair(
+        memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive", no_rewind=True,
+    )
     assert plan.wiki_root == repo_wiki
     assert plan.health_port == 8005
     assert probed_ports == [8005]
@@ -1056,9 +1182,27 @@ def test_memory_repair_reads_repo_local_config_first_and_defaults_to_port_8005(t
     # When web.enabled is explicitly false, no port is probed.
     repo_cfg.write_text(f"wiki:\n  root: {repo_wiki}\nweb:\n  enabled: false\n", encoding="utf-8")
     probed_ports.clear()
-    plan_noweb = plan_memory_repair(memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive")
+    plan_noweb = plan_memory_repair(
+        memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive", no_rewind=True,
+    )
     assert plan_noweb.health_port is None
     assert probed_ports == [None]
+
+    # Missing lcm.db (without --no-rewind) and missing --baseline-from raise clean ValueErrors.
+    with pytest.raises(ValueError, match="lcm.db not found"):
+        plan_memory_repair(
+            memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive",
+        )
+    with pytest.raises(ValueError, match="invalid --rewind-since"):
+        plan_memory_repair(
+            memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive",
+            rewind_since="bad-date",
+        )
+    with pytest.raises(ValueError, match="--baseline-from database not found"):
+        plan_memory_repair(
+            memory_db=mdb, lcm_db=tmp_path / "absent.db", archive_root=tmp_path / "archive",
+            baseline_from=tmp_path / "missing-backup.db", no_rewind=True,
+        )
 
 
 def test_memory_repair_respects_config_wiki_root_forgets_original_conf_and_idempotency(tmp_path):
@@ -1233,12 +1377,13 @@ def test_memory_repair_cli_subparser_dry_run_bad_since_and_refused_apply(tmp_pat
     sub = parser.add_subparsers(dest="command")
     add_memory_repair_subparser(sub)
 
-    # 1. Dry run
+    # 1. Dry run (explicit --no-rewind when lcm.db is absent)
     args = parser.parse_args([
         "memory-repair",
         "--config", str(cfg),
         "--memory-db", str(mdb),
         "--lcm-db", str(tmp_path / "absent-lcm.db"),
+        "--no-rewind",
         "--wiki-root", str(tmp_path / "wiki"),
         "--archive-root", str(tmp_path / "archive"),
     ])

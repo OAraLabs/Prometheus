@@ -272,8 +272,10 @@ def _owed_decay_confidence(
 
 def _load_original_confidences(baseline_from: Path | None) -> dict[str, float]:
     """Read ``{memory_id: confidence}`` from an optional pre-decay backup DB."""
-    if baseline_from is None or not baseline_from.exists():
+    if baseline_from is None:
         return {}
+    if not baseline_from.is_file():
+        raise ValueError(f"--baseline-from database not found: {baseline_from}")
     conn = sqlite3.connect(f"file:{baseline_from}?mode=ro", uri=True)
     try:
         has_table = conn.execute(
@@ -373,11 +375,17 @@ def _resolve_rewind_rowid(
     """Return ``(target_rowid, source_label, refused)``."""
     if no_rewind:
         return None, "disabled", False
+    # Validate --rewind-since up front even if lcm.db is absent.
+    parsed_since_ts: float | None = None
+    if rewind_since is not None:
+        parsed_since_ts = _parse_since_timestamp(rewind_since)
     if rewind_to_rowid is not None:
         val = max(0, int(rewind_to_rowid))
         return val, f"explicit rowid {val}", False
     if lcm_db is None or not lcm_db.exists():
-        return None, "lcm.db not found", False
+        raise ValueError(
+            f"lcm.db not found at {lcm_db}; pass --lcm-db <path>, --rewind-to-rowid <n>, or --no-rewind"
+        )
 
     # Idempotency: a second automatic --apply must never pick a newer auto
     # target and re-mine rows already mined (mention_count inflation).
@@ -391,8 +399,8 @@ def _resolve_rewind_rowid(
 
     since_ts: float | None = None
     label = "auto"
-    if rewind_since:
-        since_ts = _parse_since_timestamp(rewind_since)
+    if parsed_since_ts is not None:
+        since_ts = parsed_since_ts
         label = f"since {rewind_since}"
     elif latest_ambient_ts is not None:
         since_ts = latest_ambient_ts
@@ -718,6 +726,27 @@ def apply_memory_repair(
                     "DELETE FROM memories WHERE id = ?",
                     [(rid,) for rid in plan.junk_fact_ids],
                 )
+                # Write DB-private keyed rewind guards in the same transaction
+                # BEFORE step 3 rewinds extractor_cursors, so a mid-repair crash
+                # can never leave cursors rewound without guards in place.
+                if archived_pairs:
+                    guard_key = MemoryStore._get_or_create_guard_key(conn)
+                    cutoff_rowid = max(0, int(pre_rewind_max_cursor))
+                    conn.executemany(
+                        "INSERT INTO deleted_fact_guards (digest, deleted_at, max_message_rowid) "
+                        "VALUES (?, ?, ?) "
+                        "ON CONFLICT(digest) DO UPDATE SET "
+                        "deleted_at = MAX(deleted_at, excluded.deleted_at), "
+                        "max_message_rowid = MAX(max_message_rowid, excluded.max_message_rowid)",
+                        [
+                            (
+                                MemoryStore._rewind_guard_digest(guard_key, ent, txt),
+                                now_ts,
+                                cutoff_rowid,
+                            )
+                            for ent, txt in archived_pairs
+                        ],
+                    )
                 has_fts = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts'"
                 ).fetchone()
@@ -851,21 +880,6 @@ def apply_memory_repair(
             pass
     finally:
         conn.close()
-
-    # Record DB-private keyed rewind guards for archived junk facts so rewinding
-    # older messages cannot resurrect them (newer conversations are unaffected).
-    if archived_pairs:
-        store_for_guards = MemoryStore(db_path=plan.memory_db)
-        try:
-            for entity_name, fact_text in archived_pairs:
-                store_for_guards.record_rewind_guard(
-                    entity_name,
-                    fact_text,
-                    deleted_at=now_ts,
-                    max_message_rowid=pre_rewind_max_cursor,
-                )
-        finally:
-            store_for_guards.close()
 
     # 4. Archive junk wiki pages (move — never delete) and rebuild index cleanly.
     if not no_archive and plan.junk_wiki_pages:
