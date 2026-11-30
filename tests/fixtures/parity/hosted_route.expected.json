@@ -42,7 +42,7 @@
        }
       ]
      },
-     "is_trusted": false,
+     "is_trusted": true,
      "provenance": "user",
      "role": "assistant"
     }
@@ -58,12 +58,6 @@
   },
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
-  },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
   },
   "home/.prometheus/checkpoints/checkpoints.db": {
    "sqlite": {
@@ -154,6 +148,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -180,7 +200,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": [
       [
@@ -201,7 +222,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:2>",
@@ -221,7 +243,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ]
      ]
     },
@@ -427,6 +450,14 @@
       ]
      ]
     },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
     "session_forks": {
      "columns": [
       "session_id",
@@ -460,7 +491,7 @@
      "rows": [
       [
        "desktop:parity-hosted",
-       "One Word Harbor Check",
+       "Harbor Doubts Software Parity Check",
        "<time>"
       ]
      ]
@@ -1468,10 +1499,12 @@
        {
         "$json": {
          "advertised": 51,
+         "catalog": "full",
          "deferred_active": false,
          "profile": "full",
          "registered_total": 51,
-         "source": "auto → disabled (cloud provider)"
+         "source": "auto → disabled (cloud provider)",
+         "stubs": 0
         }
        },
        null,
@@ -1525,7 +1558,7 @@
         }
        },
        105,
-       5,
+       9,
        null,
        "desktop:parity-hosted",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",

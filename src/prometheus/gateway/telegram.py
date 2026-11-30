@@ -33,6 +33,7 @@ from prometheus.config.paths import get_wiki_root
 from prometheus.gateway.config import Platform, PlatformConfig
 from prometheus.gateway.commands import cmd_anatomy, cmd_doctor, cmd_gate, cmd_profile
 from prometheus.sentinel.signals import ActivitySignal
+from prometheus.utils.file_extract import attachment_note, image_block, upload_block
 from prometheus.gateway.platform_base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -460,6 +461,9 @@ class TelegramAdapter(BasePlatformAdapter):
         self._app.add_handler(CommandHandler("backends", self._cmd_backends))
         # Computer use v1.1 — the door. A person starts a desktop task here.
         self._app.add_handler(CommandHandler("computer", self._cmd_computer))
+        self._app.add_handler(CommandHandler("person", self._cmd_person))
+        self._app.add_handler(CommandHandler("pause", self._cmd_pause))
+        self._app.add_handler(CommandHandler("resume", self._cmd_resume))
         # One command per configured local backend (`/4090`, `/mini`) — the
         # names come from the registry, so the command set follows the config.
         from prometheus.router.model_router import backend_command_names
@@ -813,6 +817,43 @@ class TelegramAdapter(BasePlatformAdapter):
 
         return SendResult(success=True, message_id=last_message_id)
 
+    # -- helpers for other subsystems (pairing prompts) ------------------------
+    #
+    # `send` cannot do these: it has no `reply_markup`, and a `parse_mode` of None there falls back to
+    # `config.parse_mode` (MarkdownV2 on a default install), which would let text a stranger typed be
+    # formatted. These pass `parse_mode=None` to the bot API explicitly, which means "no formatting".
+
+    def add_handler(self, handler: Any, group: int = 0) -> bool:
+        """Register an extra handler after start-up. Runs behind the group -1 authorisation like any other."""
+        if self._app is None:
+            return False
+        self._app.add_handler(handler, group)
+        return True
+
+    async def send_prompt(self, chat_id: int, text: str, keyboard: Any | None = None) -> int | None:
+        """Send PLAIN text, optionally with an inline keyboard. The message id, or None if it did not go."""
+        if self._app is None:
+            return None
+        try:
+            msg = await self._app.bot.send_message(
+                chat_id=chat_id, text=text, parse_mode=None, reply_markup=keyboard)
+        except Exception as exc:
+            logger.error("Failed to send a prompt to chat %d: %s", chat_id, exc)
+            return None
+        return msg.message_id
+
+    async def edit_prompt(self, chat_id: int, message_id: int, text: str) -> bool:
+        """Replace a message with PLAIN text and remove its buttons. False if Telegram would not."""
+        if self._app is None:
+            return False
+        try:
+            await self._app.bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id, text=text, parse_mode=None, reply_markup=None)
+        except Exception as exc:
+            logger.info("Could not edit message %s in chat %d: %s", message_id, chat_id, exc)
+            return False
+        return True
+
     async def _authorize_update(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -830,6 +871,7 @@ class TelegramAdapter(BasePlatformAdapter):
         if chat is None:
             return  # nothing to authorize; no handler acts without a chat
         if self.config.chat_allowed(chat.id):
+            await self._refuse_owner_only_command(update)
             return
         user = update.effective_user
         # Log the command name only — never the text, which for an
@@ -849,6 +891,27 @@ class TelegramAdapter(BasePlatformAdapter):
             getattr(user, "id", "?"),
             shown,
         )
+        raise ApplicationHandlerStop
+
+    async def _refuse_owner_only_command(self, update: Update) -> None:
+        """Stop a command only the owner may run, when someone else in an allowed chat sends it.
+
+        Part of the group -1 check, so it runs before every command handler, and covers one added later as soon as
+        it is listed in ``commands.owner_only_command``. The SENDER is checked, not the chat: an allowed group has
+        many members, and only the owner approves, changes settings or teaches.
+        """
+        from prometheus.gateway.commands import owner_only_command, owner_only_reply
+
+        text = (update.message.text or "") if update.message else ""
+        if not text.startswith("/"):
+            return
+        parts = text.split(maxsplit=1)
+        name, args = parts[0], (parts[1] if len(parts) > 1 else "")
+        if not owner_only_command(name, args):
+            return
+        if self.config.is_owner(getattr(update.effective_user, "id", None)):
+            return
+        await self.send(update.effective_chat.id, owner_only_reply(name), parse_mode=None)
         raise ApplicationHandlerStop
 
     async def on_message(self, event: MessageEvent) -> None:
@@ -1405,6 +1468,11 @@ class TelegramAdapter(BasePlatformAdapter):
         if update.effective_chat is None:
             return
         chat_id = update.effective_chat.id
+        # A max-trust fact: the owner's to write, not a group member's.
+        refused = self.owner_refusal(getattr(update.effective_user, "id", None))
+        if refused:
+            await self.send(chat_id, refused, parse_mode=None)
+            return
         raw = " ".join(context.args or [])
         from prometheus.gateway import commands as _cmds
         from prometheus.tools.builtin.wiki_compile import _memory_store
@@ -1545,7 +1613,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 f"telegram:{update.effective_chat.id}"
             )
         await self.send(
-            update.effective_chat.id, _cmds.cmd_queue(session, text), parse_mode=None
+            update.effective_chat.id,
+            _cmds.cmd_queue(session, text, sender=getattr(update.effective_user, "id", None)),
+            parse_mode=None,
         )
 
     async def _cmd_unqueue(
@@ -1967,6 +2037,7 @@ class TelegramAdapter(BasePlatformAdapter):
         session_id: str,
         provenance: str = "user",
         is_trusted: bool = True,
+        author: str | None = None,
     ) -> str:
         """Shared agent-turn core: append the turn, run the loop, persist, return text.
 
@@ -1984,7 +2055,7 @@ class TelegramAdapter(BasePlatformAdapter):
         async with self._turn_lock_for(session_id):
             return await self._run_agent_turn_locked(
                 session, content, session_id=session_id,
-                provenance=provenance, is_trusted=is_trusted,
+                provenance=provenance, is_trusted=is_trusted, author=author,
             )
 
     async def _run_agent_turn_locked(
@@ -1995,14 +2066,17 @@ class TelegramAdapter(BasePlatformAdapter):
         session_id: str,
         provenance: str = "user",
         is_trusted: bool = True,
+        author: str | None = None,
     ) -> str:
         """Serialized core of :meth:`_run_agent_turn` (holds the session lock)."""
-        session.add_user_message(content, provenance=provenance, is_trusted=is_trusted)
+        session.add_user_message(content, provenance=provenance, is_trusted=is_trusted, author=author)
         pre_len = len(session.get_messages())
         logger.debug(
             "THREAD session=%s messages=%d provenance=%s trusted=%s",
             session_id, pre_len, provenance, is_trusted,
         )
+        from prometheus.engine.agent_loop import MaxTurnsExhausted
+
         try:
             result = await self.agent_loop.run_async(
                 system_prompt=self.system_prompt,
@@ -2070,17 +2144,20 @@ class TelegramAdapter(BasePlatformAdapter):
             # SPRINT-TEACHER-ESCALATION Phase 3: same post-turn anchor as the
             # honesty validator. The engine fails loud in telemetry; the hook
             # itself must never break the reply path.
-            try:
-                response_text = await self._maybe_escalate_turn(
-                    session=session,
-                    session_id=session_id,
-                    response_text=response_text,
-                    new_messages=result.messages[pre_len:],
-                    user_request=content,
-                )
-            except Exception:
-                logger.exception(
-                    "teacher escalation hook failed (local reply unaffected)")
+            # Escalation writes a skill from this turn's request, so only the owner's own words may start it: never a
+            # group member's (gateway trust), nor an injected task result.
+            if provenance == "user" and is_trusted:
+                try:
+                    response_text = await self._maybe_escalate_turn(
+                        session=session,
+                        session_id=session_id,
+                        response_text=response_text,
+                        new_messages=result.messages[pre_len:],
+                        user_request=content,
+                    )
+                except Exception:
+                    logger.exception(
+                        "teacher escalation hook failed (local reply unaffected)")
             # Emit turn_completed so Beacon sees Telegram-originated turns.
             # The WS server's generic signal forwarder (_on_signal) picks this
             # up and broadcasts it to all connected clients — no WS-side
@@ -2093,6 +2170,20 @@ class TelegramAdapter(BasePlatformAdapter):
                 message_count=len(result.messages) - pre_len,
             )
             return response_text
+        except MaxTurnsExhausted as cap:
+        # #774: a turn that hit its round cap kept its work — save it, never
+        # roll it back. run_async handed the loop a COPY of the session list,
+        # so the turn is on the exception, not on the session.
+            session.add_result_messages(cap.messages, pre_len)
+            session.trim(self.session_manager.MAX_SESSION_MESSAGES)
+            await self._emit_turn_completed(
+                session_id=session_id,
+                provenance=provenance,
+                model_name=self._serving_model_name(session_id),
+                model_provider=self._serving_provider_name(session_id),
+                message_count=len(cap.messages) - pre_len,
+            )
+            return cap.notice
         except Exception as exc:
             logger.error("Agent error for session %s: %s", session_id, exc)
             session.rollback_last()
@@ -2286,6 +2377,13 @@ class TelegramAdapter(BasePlatformAdapter):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+    def _turn_trust(self, event: MessageEvent) -> dict:
+        """provenance / is_trusted / author for an inbound chat message: the owner's, or a group member's."""
+        author = f"telegram:{event.user_id}"
+        if self.config.is_owner(event.user_id):
+            return {"provenance": "user", "is_trusted": True, "author": author}
+        return {"provenance": "member", "is_trusted": False, "author": author}
+
     async def _dispatch_to_agent(self, event: MessageEvent) -> None:
         """Route a message through AgentLoop and send the response."""
         # feat/session-rehydrate — cold-start restore before the turn, same
@@ -2315,8 +2413,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 session,
                 event.text,
                 session_id=event.session_key(),
-                provenance="user",
-                is_trusted=True,
+                # Gateway trust: the owner's words are the owner's; a group member's are theirs, untrusted, and
+                # never teach (memory, skills, GEPA, training data). Both are answered.
+                **self._turn_trust(event),
             )
 
         # Voice-mode routing — prefer voice reply when the chat is in
@@ -2324,9 +2423,10 @@ class TelegramAdapter(BasePlatformAdapter):
         # any failure so a missing piper binary or bad model path never
         # silences the bot. See _voice_should_reply / _synthesize_voice.
         sent_voice = False
+        voice_notices: list[str] = []
         if self._voice_should_reply(event):
             try:
-                ogg_path = await self._synthesize_voice(response_text)
+                ogg_path = await self._synthesize_voice(response_text, notices=voice_notices)
             except Exception as exc:
                 logger.warning(
                     "Voice synthesis raised for chat %d: %s",
@@ -2345,6 +2445,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 strip_markdown(response_text),
                 reply_to=event.message_id,
             )
+        # The remote voice server went down or came back: said once, after the reply.
+        for notice in voice_notices:
+            await self.send(event.chat_id, notice)
 
         # SPRINT-2 WS1: after the turn ends, drain any queued prompts and
         # fire the next one as a fresh user turn. Loop until the queue is
@@ -2357,7 +2460,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 break
             queued_event = MessageEvent(
                 chat_id=event.chat_id,
-                user_id=event.user_id,
+                # Whoever QUEUED it, not whoever's turn drained it (gateway trust); unknown = nobody's, never the owner.
+                user_id=getattr(next_prompt, "sender", None) or 0,
                 text=next_prompt,
                 message_id=event.message_id,
                 platform=event.platform,
@@ -2422,7 +2526,7 @@ class TelegramAdapter(BasePlatformAdapter):
         """Handle /anatomy command — show infrastructure summary."""
         if update.effective_chat is None:
             return
-        text = await cmd_anatomy()
+        text = await cmd_anatomy(chat=True)
         await self.send(update.effective_chat.id, text, parse_mode=None)
 
     async def _cmd_doctor(
@@ -2547,6 +2651,12 @@ class TelegramAdapter(BasePlatformAdapter):
         chat_id = update.effective_chat.id
         args = (update.message.text or "").split(maxsplit=1)
         arg = args[1].strip() if len(args) > 1 else ""
+        # Reading the gate is anyone's; changing it is the owner's.
+        if arg.lower() not in ("", "status"):
+            refused = self.owner_refusal(getattr(update.effective_user, "id", None))
+            if refused:
+                await self.send(chat_id, refused, parse_mode=None)
+                return
         gate = getattr(self.agent_loop, "permission_checker", None)
         await self.send(chat_id, cmd_gate(gate, arg), parse_mode=None)
 
@@ -2572,7 +2682,7 @@ class TelegramAdapter(BasePlatformAdapter):
         # The SENDER, not the chat: an allowed group chat has many members
         # (W4 — recorded now, checked later).
         text = await _cmds.cmd_approve(
-            queue, arg_text, by=_approver.telegram(update.effective_user))
+            queue, arg_text, by=_approver.telegram(update.effective_user, owners=self.config.owner_ids()))
         await self.send(update.effective_chat.id, text, parse_mode=None)
 
     async def _cmd_computer(
@@ -2598,10 +2708,61 @@ class TelegramAdapter(BasePlatformAdapter):
 
         reply = await _cmds.cmd_computer(
             getattr(self, "_computer_runner", None), arg_text,
-            by=_approver.telegram(update.effective_user), surface="telegram",
+            by=_approver.telegram(update.effective_user, owners=self.config.owner_ids()), surface="telegram",
             session_id=f"{Platform.TELEGRAM.value}:{chat_id}", chat_id=chat_id,
             notify=notify)
         await self.send(chat_id, reply, parse_mode=None)
+
+    async def _cmd_pause(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/pause [reason] — pause everything (gateway/commands.py cmd_pause). The SENDER must be the owner."""
+        if not update.message or not update.effective_chat:
+            return
+        from prometheus.gateway import commands as _cmds
+        from prometheus.permissions import approver as _approver
+
+        parts = (update.message.text or "").split(maxsplit=1)
+        by = _approver.telegram(update.effective_user, owners=self.config.owner_ids())
+        reply = await _cmds.cmd_pause(parts[1] if len(parts) > 1 else "", by=by)
+        await self.send(update.effective_chat.id, reply, parse_mode=None)
+
+    async def _cmd_resume(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/resume — lift a pause (gateway/commands.py cmd_resume). The SENDER must be the owner."""
+        if not update.message or not update.effective_chat:
+            return
+        from prometheus.gateway import commands as _cmds
+        from prometheus.permissions import approver as _approver
+
+        by = _approver.telegram(update.effective_user, owners=self.config.owner_ids())
+        reply = await _cmds.cmd_resume(by=by)
+        await self.send(update.effective_chat.id, reply, parse_mode=None)
+
+    async def _cmd_person(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """/person — which devices may resume a pause, and nothing else (gateway/commands.py cmd_person). The
+        SENDER must be the owner."""
+        if not update.message or not update.effective_chat:
+            return
+        from prometheus.config.device_store import DeviceStore
+        from prometheus.gateway import commands as _cmds
+        from prometheus.permissions import approver as _approver
+
+        parts = (update.message.text or "").split(maxsplit=1)
+        by = _approver.telegram(update.effective_user, owners=self.config.owner_ids())
+        try:
+            store = DeviceStore()                  # the daemon's registry, the one the REST middleware reads
+        except Exception:  # noqa: BLE001 - say so rather than fail silently
+            store = None
+        try:
+            reply = _cmds.cmd_person(store, parts[1] if len(parts) > 1 else "", by=by)
+        finally:
+            if store is not None:
+                store.close()                      # one connection per command, closed with it
+        await self.send(update.effective_chat.id, reply, parse_mode=None)
 
     def _registered_commands(self) -> list[str]:
         """Every command name PTB actually has a handler for.
@@ -2675,7 +2836,7 @@ class TelegramAdapter(BasePlatformAdapter):
         from prometheus.permissions import approver as _approver
 
         text = await _cmds.cmd_deny(
-            queue, request_id, by=_approver.telegram(update.effective_user))
+            queue, request_id, by=_approver.telegram(update.effective_user, owners=self.config.owner_ids()))
         await self.send(update.effective_chat.id, text, parse_mode=None)
 
     async def _cmd_pending(
@@ -2710,6 +2871,10 @@ class TelegramAdapter(BasePlatformAdapter):
             return
         from prometheus.gateway import commands as _cmds
 
+        refused = self.owner_refusal(getattr(update.effective_user, "id", None))
+        if refused:
+            await self.send(update.effective_chat.id, refused, parse_mode=None)
+            return
         queue = getattr(self, "_approval_queue", None)
         arg = " ".join((update.message.text or "").split()[1:])
         text = _cmds.cmd_revoke(queue, arg)
@@ -2730,6 +2895,11 @@ class TelegramAdapter(BasePlatformAdapter):
         chat_id = update.effective_chat.id
         args = (update.message.text or "").split()
         sub = args[1].strip().lower() if len(args) > 1 else "status"
+        if sub not in ("status", "history"):
+            refused = self.owner_refusal(getattr(update.effective_user, "id", None))
+            if refused:
+                await self.send(chat_id, refused, parse_mode=None)
+                return
 
         text = await _cmds.cmd_gepa(
             getattr(self, "_gepa_engine", None),
@@ -2909,9 +3079,9 @@ class TelegramAdapter(BasePlatformAdapter):
         # Try vision analysis to describe the image
         description = await self._describe_image(cached_path)
         if description:
-            user_text = f"[Image: {description}]\n{caption}".strip()
+            user_text = f"{image_block(description)}\n{caption}".strip()
         elif caption:
-            user_text = f"[The user sent a photo with caption:] {caption}"
+            user_text = f"{attachment_note('The user sent a photo with caption:')} {caption}"
         else:
             user_text = "[The user sent a photo]"
 
@@ -2977,9 +3147,13 @@ class TelegramAdapter(BasePlatformAdapter):
                 "transcribed]"
             )
         else:
-            transcription = await self._transcribe_audio(cached_path)
+            notices: list[str] = []
+            transcription = await self._transcribe_audio(cached_path, notices=notices)
             if not transcription:
                 transcription = "[Voice memo received but transcription unavailable]"
+            # The remote speech-to-text server went down or came back: said once, in this chat.
+            for notice in notices:
+                await self.send(update.effective_chat.id, notice)
 
         event = MessageEvent(
             chat_id=update.effective_chat.id,
@@ -3077,11 +3251,11 @@ class TelegramAdapter(BasePlatformAdapter):
         if extracted:
             # Truncate if extracted text would overflow the context window
             extracted = self._truncate_for_context(extracted)
-            user_text = f"[Content of {original_name}]:\n{extracted}"
+            user_text = upload_block(original_name, extracted)
             if caption:
                 user_text = f"{caption}\n\n{user_text}"
         else:
-            user_text = caption or f"[The user sent a document: {original_name}]"
+            user_text = caption or attachment_note(f"The user sent a document: {original_name}")
 
         event = MessageEvent(
             chat_id=update.effective_chat.id,
@@ -3191,15 +3365,19 @@ class TelegramAdapter(BasePlatformAdapter):
 
         return await describe_image(image_path, provider=self._get_provider())
 
-    async def _transcribe_audio(self, audio_path: str) -> str | None:
+    async def _transcribe_audio(self, audio_path: str, notices: list[str] | None = None) -> str | None:
         """Run audio through WhisperSTT for transcription. Returns None on failure.
 
         SPRINT G2: delegates to the shared media_services module (same
         service Discord uses); behaviour pinned in test_gateway_media_pins.py.
+        *notices* collects the "speech-to-text server down / back" sentence.
         """
         from prometheus.gateway.media_services import transcribe_audio
 
-        return await transcribe_audio(audio_path)
+        return await transcribe_audio(
+            audio_path, config=getattr(self, "_prometheus_config", None) or {},
+            notices=notices,
+        )
 
     def _get_provider(self):
         """Return the model provider from the agent loop (for vision analysis)."""
@@ -3311,12 +3489,12 @@ class TelegramAdapter(BasePlatformAdapter):
         text = re.sub(r"\s+", " ", text).strip()
         return text
 
-    async def _synthesize_voice(self, text: str) -> str | None:
+    async def _synthesize_voice(self, text: str, notices: list[str] | None = None) -> str | None:
         """Synthesize *text* to an opus-encoded .ogg file for Telegram.
 
         Returns the absolute path on success, None on any failure
-        (caller should fall back to text). Uses piper if configured,
-        else espeak. Output is an opus-encoded ogg suitable for
+        (caller should fall back to text). Uses the remote server when
+        ``tts.url`` is set, then piper if configured, else espeak. Output is an opus-encoded ogg suitable for
         bot.send_voice() — Telegram voice messages require this format
         for the in-app waveform/playback UI.
         """
@@ -3333,7 +3511,14 @@ class TelegramAdapter(BasePlatformAdapter):
         engine = (cfg.get("engine") or "piper").lower()
         wav_path = tempfile.mktemp(suffix=".wav")
 
-        if engine == "piper":
+        from prometheus.infra.voice_remote import remote_settings, synthesize_remote
+
+        # tts.url first when set; the configured engine is the fallback.
+        prom_cfg = getattr(self, "_prometheus_config", None)
+        remote = remote_settings("tts", prom_cfg if isinstance(prom_cfg, dict) else {})
+        if remote is not None and await synthesize_remote(remote, clean, wav_path, notices=notices):
+            ok = True
+        elif engine == "piper":
             ok = await self._run_piper(clean, wav_path, cfg.get("model_path"))
         elif engine == "espeak":
             ok = await self._run_espeak(clean, wav_path)

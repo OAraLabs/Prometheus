@@ -61,6 +61,9 @@ helpers maps cleanly:
 
 The point is that *failure is always observable* in telemetry.db. The
 caller-visible behaviour stays compatible with the legacy contract.
+
+The policy covers a failed call, never a cancelled one: a Stop
+(``CancelledError``, ``KeyboardInterrupt``) re-raises under every mode.
 """
 
 from __future__ import annotations
@@ -221,6 +224,9 @@ class LLMCallEnvelope:
           - ``"return_none"`` — returns ``str | None`` (None on failure).
           - ``"log_only"``    — returns :class:`LLMCallResult` always.
 
+        A Stop (``CancelledError``, ``KeyboardInterrupt``) is not a failure and
+        always propagates, under every mode, after its ``partial`` run row.
+
         ``operation`` is recorded on both success and failure telemetry
         so a subsystem can distinguish "generate_skill" from "refine_skill"
         when multiple call paths share an envelope.
@@ -255,6 +261,19 @@ class LLMCallEnvelope:
             max_tokens=max_tokens,
         )
 
+        # PAUSE EVERYTHING (engine/pause.py): no side model call while paused (titles, compaction, extraction, the
+        # curator, synthesis). Not a failure of the call, so no silent_failures row; the caller's own policy decides
+        # what it gets back.
+        from prometheus.engine import pause as _pause
+
+        if (_paused := _pause.current()) is not None:
+            log.info("%s.%s: not called, Prometheus is paused", self._subsystem, operation)
+            if self._on_failure == "raise":
+                raise _pause.Paused(_paused)
+            if self._on_failure == "return_none":
+                return None
+            return LLMCallResult(text="", error=_pause.Paused(_paused), duration_ms=0.0)
+
         started = time.time()
         text_parts: list[str] = []
         usage = None
@@ -268,9 +287,15 @@ class LLMCallEnvelope:
             duration_ms = (time.time() - started) * 1000.0
             if isinstance(exc, _CANCELLATION):
                 # A Stop is not a failure: no silent_failures row, no traceback.
+                # Nor is it this call's to absorb, whatever ``on_failure`` says:
+                # a coroutine that catches CancelledError and returns is never
+                # cancelled again (3.11+), so returning None here swallowed a
+                # user's Stop — the compactor's summarizer, then the turn's own
+                # model call, ran on.
                 self._record_cancelled(operation, exc, duration_ms, model, provider,
                                        session_id=session_id)
                 log.info("%s.%s: LLM call cancelled", self._subsystem, operation)
+                raise
             else:
                 self._record_failure(operation, exc, context, duration_ms, model, provider,
                                      session_id=session_id)
@@ -337,8 +362,16 @@ class LLMCallEnvelope:
           model id, and the EFFECTIVE thinking flag for the call
           (``request.suppress_thinking`` when set, else the provider's
           configured default; NULL when the provider has no such knob).
+        - While paused (engine/pause.py) the provider is never asked: ``Paused`` is raised before anything is
+          recorded. Session titles and conversation summaries stream through here from background tasks a pause
+          does not cancel; a turn's own rounds are also stopped at run_loop's round check.
         """
+        from prometheus.engine import pause as _pause
         from prometheus.providers.base import ApiMessageCompleteEvent
+
+        if (_paused := _pause.current()) is not None:
+            log.info("%s.%s: not called, Prometheus is paused", self._subsystem, operation)
+            raise _pause.Paused(_paused)
 
         # Effective thinking flag — record what was actually sent.
         # ApiMessageRequest.suppress_thinking (None = provider default)

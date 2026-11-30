@@ -25,6 +25,78 @@ from typing import Iterator
 TOOL_EXECUTION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "prometheus_tool_execution", default=None)
 
+#: The conversation the agent run in progress is recorded under: set by the agent loop around a run, None on an
+#: ephemeral turn and outside any run. It lives here, not in ``agent_loop``, so the approval queue can read it
+#: without importing the loop. Two readers: the loop's telemetry rows (descriptive), and the approval queue,
+#: which stamps every pending request with the session that raised it so a SCOPED device is shown, and may answer,
+#: only the tool calls of its own sessions (``web/route_access.py``). The read-only calls of a round run under
+#: ``gather`` in tasks that copy the context, so they see it too.
+RUN_SESSION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "prometheus_run_session", default=None)
+
+
+#: Gateway trust (0.9.17): who asked for the turn in progress. (teaches, author): ``teaches`` is False when a group
+#: member who is not the owner wrote the turn's request, so nothing in it may teach (memory, skills, GEPA, training
+#: data); ``author`` names them. Set by the agent loop around a run; (True, None) outside one.
+TURN_TRUST: contextvars.ContextVar[tuple[bool, str | None]] = contextvars.ContextVar(
+    "prometheus_turn_trust", default=(True, None))
+
+
+#: True only while the agent loop runs a call the owner approved because the tool asked for it
+#: (``BaseTool.requires_owner_approval``). A ContextVar the loop sets around that one ``execute``, so nothing a
+#: caller passes in metadata can claim it.
+OWNER_APPROVED: contextvars.ContextVar[bool] = contextvars.ContextVar("prometheus_owner_approved", default=False)
+
+#: The exact reason the owner approved, beside OWNER_APPROVED: the card they read. A tool that shows the state it
+#: will change (the memory tool) rebuilds its card at the write and refuses if it differs, so a card that went
+#: stale between the ask and the answer changes nothing. None outside such a call.
+APPROVED_CARD: contextvars.ContextVar[str | None] = contextvars.ContextVar("prometheus_approved_card", default=None)
+
+
+#: Headers a chat request handed named MCP servers for this turn only: {server: {Header: value}}. Set by the route
+#: around the turn (``turn_mcp_headers``), read by the MCP adapter at each call; None outside such a turn. A
+#: ContextVar so it follows the turn and its tool tasks and nothing else: a concurrent turn never sees it. The
+#: values are credentials: nothing logs, stores or shows them.
+TURN_MCP_HEADERS: contextvars.ContextVar[dict[str, dict[str, str]] | None] = contextvars.ContextVar(
+    "prometheus_turn_mcp_headers", default=None)
+
+
+@contextlib.contextmanager
+def turn_mcp_headers(headers: dict[str, dict[str, str]] | None) -> Iterator[None]:
+    """Make *headers* the current turn's MCP headers for the span of the block."""
+    token = TURN_MCP_HEADERS.set(headers or None)
+    try:
+        yield
+    finally:
+        try:
+            TURN_MCP_HEADERS.reset(token)
+        except ValueError:
+            # Closed from another context (a streamed reply's generator finalised
+            # elsewhere): clear it there rather than leave it set.
+            TURN_MCP_HEADERS.set(None)
+
+
+def turn_trust_of(messages: list) -> tuple[bool, str | None]:
+    """(teaches, author) for a turn: from its request, the latest user message a person wrote (an owner's,
+    provenance "user", or a group member's, "member"). Tool results and injected turns are skipped: they are not
+    the request."""
+    for msg in reversed(messages or []):
+        if getattr(msg, "role", "") != "user":
+            continue
+        if any(getattr(block, "type", "") == "tool_result" for block in getattr(msg, "content", []) or []):
+            continue
+        provenance = getattr(msg, "provenance", "user")
+        if provenance == "member":
+            return False, getattr(msg, "author", None)
+        if provenance == "user":
+            return True, getattr(msg, "author", None)
+    return True, None
+
+
+def turn_teaches() -> bool:
+    """May what this turn produces teach (memory, skills, GEPA, training data)?"""
+    return TURN_TRUST.get()[0]
+
 
 def in_tool_execution() -> bool:
     """True inside any tool call the agent loop is running."""
@@ -43,3 +115,10 @@ def tool_execution(tool_name: str) -> Iterator[None]:
         yield
     finally:
         TOOL_EXECUTION.reset(token)
+
+
+#: The path the gate ruled on for the tool call whose post-result hooks are running, resolved; None when it had none.
+#: The LSP diagnostics hook reads THIS rather than resolving the tool's argument again (security/safe_fs.py,
+#: GHSA-wgcv-xw9m-9q9q): a second resolution, against the daemon's cwd, could follow a link swapped in since.
+DECIDED_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar("prometheus_decided_path", default=None)
+

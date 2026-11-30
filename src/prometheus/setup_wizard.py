@@ -27,6 +27,7 @@ import yaml
 
 from prometheus.config.paths import get_config_dir, get_wiki_root
 from prometheus.providers.registry import CLOUD_DEFAULTS, ProviderRegistry
+from prometheus.web.bind import FRESH_INSTALL_BIND
 
 import logging
 
@@ -59,7 +60,9 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
     "openai": [
         ("gpt-5.6-luna", "Fast + cheap", "$0.20/$1.20 per 1M tokens"),
         ("gpt-5.6-terra", "Balanced", "$2/$12 per 1M tokens"),
-        ("gpt-6-astra", "Flagship", "$10/$50 per 1M tokens"),
+        # OpenAI: "GPT-6 Astra ... support Chat Completions, but tool calling
+        # requires Responses", and Prometheus speaks Chat Completions.
+        ("gpt-6-astra", "Flagship; no tool calls", "$10/$50 per 1M tokens"),
     ],
     "anthropic": [
         ("claude-sonnet-5", "Best value", "$2/$10 per 1M tokens"),
@@ -67,8 +70,8 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
         ("claude-haiku-4-5-20251001", "Fast + cheap", "$1/$5 per 1M tokens"),
     ],
     "gemini": [
-        ("gemini-2.5-flash", "Fast + cheap", "$0.15/$0.60 per 1M tokens"),
-        ("gemini-2.5-pro", "Best quality", "$1.25/$10 per 1M tokens"),
+        ("gemini-3.5-flash-lite", "Fast + cheap", "$0.30/$2.50 per 1M tokens"),
+        ("gemini-3.8-flash", "Best quality", "$0.75/$3.75 per 1M tokens"),
     ],
     "xai": [
         # Single-entry ON PURPOSE, matching PRESET_MODEL_CHOICES: the alias
@@ -95,12 +98,16 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
         ("glm-5.3-flash", "Fast + cheap", "$0.15/$0.50 per 1M tokens"),
     ],
     "mimo": [
-        ("mimo-v2.5-pro", "Flagship", "$0.435/$0.87 per 1M tokens"),
+        # mimo-v2.5-pro and mimo-v2.5 stop working 2026-10-21 10:00 Beijing time,
+        # with no automatic replacement; Xiaomi recommends the v2.6 models.
+        ("mimo-v2.6-pro", "Flagship", "$0.435/$0.87 per 1M tokens"),
+        ("mimo-v2.6-flash", "Fast + cheap", "$0.14/$0.28 per 1M tokens"),
     ],
     "qwen": [
         # International pay-as-you-go endpoint. The Alibaba subscription plans
         # are different hosts with different keys and are NOT configured here.
         ("qwen3.8-max", "Flagship", "$2/$6 per 1M tokens"),
+        ("qwen4-max", "Newest flagship", "$1.50/$4.50 per 1M tokens"),
         ("qwen3.8-flash", "Fast + cheap", "$0.15/$0.48 per 1M tokens"),
     ],
 }
@@ -197,6 +204,10 @@ class SetupWizard:
         self._discord_token: str = ""
         self._discord_guild_ids: list[int] = []
         self._discord_bot_name: str = ""
+        # The owner per gateway (gateway trust): the only person there who approves tool calls or teaches.
+        self._telegram_owner_ids: list[int] = []
+        self._slack_owner_user_ids: list[str] = []
+        self._discord_owner_user_ids: list[int] = []
 
     @property
     def _config_path(self) -> Path:
@@ -472,14 +483,20 @@ class SetupWizard:
         elif len(key_input) > 20:
             # They pasted a raw key — persist it to the env file (the one
             # `oara daemon` and the systemd unit load), never the yaml.
-            from prometheus.config.env_file import get_env_file_path, set_env_value
+            from prometheus.config.env_file import EnvValueError, get_env_file_path, set_env_value
 
             self._api_key_env = default_env
             api_key = key_input
-            env_path = set_env_value(default_env, key_input, get_env_file_path())
-            print(f"\n  + Key saved to {env_path} (as {default_env}).")
-            print(f"  Config will reference ${default_env}, not store the key.\n")
-            os.environ[default_env] = key_input  # set for the smoke test
+            try:
+                env_path = set_env_value(default_env, key_input, get_env_file_path())
+            except EnvValueError as exc:
+                # Not saved: the config still references the variable, as when Enter is pressed.
+                print(f"\n  ! Not saved: {exc}. Paste the key alone, on one line, or set ${default_env}.\n")
+                api_key = os.environ.get(default_env, "")
+            else:
+                print(f"\n  + Key saved to {env_path} (as {default_env}).")
+                print(f"  Config will reference ${default_env}, not store the key.\n")
+                os.environ[default_env] = key_input  # set for the smoke test
         else:
             # Custom env var name
             self._api_key_env = key_input
@@ -672,6 +689,21 @@ Run this wizard again after you're ready:
                       f"(it may start with '-' for a group).")
                 if attempt == 2:
                     break
+        if self._telegram_chat_ids and self._telegram_chat_ids[0] < 0:
+            # A group: its id is not a person, so ask who the owner is.
+            print(
+                "\n  That is a group chat. Everyone in it can chat with Prometheus,"
+                "\n  but only the owner can approve tool calls or teach it."
+                "\n  Your own Telegram user ID (find it with @userinfobot):"
+            )
+            owner_str = _input("Your user ID", "").strip()
+            try:
+                self._telegram_owner_ids = [int(owner_str)] if owner_str else []
+            except ValueError:
+                self._telegram_owner_ids = []
+            if not self._telegram_owner_ids:
+                print("  ! No owner: nobody on Telegram will be able to approve tool calls."
+                      "\n    Add your id to gateway.owner_user_ids later, or re-run setup.")
         if not self._telegram_chat_ids:
             print(
                 "  ! No chat ID. The token is saved and gateway.telegram_enabled\n"
@@ -736,6 +768,17 @@ Run this wizard again after you're ready:
                 c.strip() for c in channels_str.split(",") if c.strip()
             ]
 
+        print(
+            "\n  Your Slack member ID (starts with U; your profile → ⋮ → Copy member ID)."
+            "\n  You are the owner: the only person who can approve tool calls or"
+            "\n  teach Prometheus from Slack. Others in the channel can still chat."
+        )
+        owner_str = _input("Member ID", "").strip()
+        self._slack_owner_user_ids = [owner_str] if owner_str else []
+        if not self._slack_owner_user_ids:
+            print("  ! No owner: nobody on Slack will be able to approve tool calls."
+                  "\n    Add your member ID to gateway.slack.owner_user_ids later.")
+
     def _setup_discord(self) -> None:
         """Collect and validate Discord bot token (SPRINT G3)."""
         print(
@@ -789,6 +832,19 @@ Run this wizard again after you're ready:
                 ]
             except ValueError:
                 print("  Invalid guild ID list, skipping the whitelist (DMs-only).")
+
+        print(
+            "\n  Optional: your Discord user ID (Developer Mode on, then right-click"
+            "\n  your name → Copy User ID). The owner is the only person who can"
+            "\n  approve tool calls or teach Prometheus from Discord. Leave blank"
+            "\n  to use the owner of the bot's Discord application."
+        )
+        owner_str = _input("Your user ID", "").strip()
+        try:
+            self._discord_owner_user_ids = [int(owner_str)] if owner_str else []
+        except ValueError:
+            print("  Not a Discord user ID; the bot application's owner will be used.")
+            self._discord_owner_user_ids = []
 
     def _test_discord_token(self, token: str) -> str | None:
         """Test a Discord bot token via /users/@me. Returns bot name or None."""
@@ -859,11 +915,25 @@ Run this wizard again after you're ready:
         """Write a fresh config, preserving defaults from the template."""
         print(f"\nWriting config to {self._config_path}...")
 
+        # A NEW install listens on this machine only. A config that is already there is never
+        # flipped (an unset web.bind means every interface, and a remote deployment depends on it),
+        # so the bind is decided by whether the FILE existed, not by whether it had a bind.
+        is_new_install = not self._config_path.exists()
+
         # Load template defaults
         base = self._load_existing_config() or {}
 
         # Update wizard-touched fields
         self._apply_wizard_fields(base)
+        if is_new_install:
+            base["web"]["bind"] = FRESH_INSTALL_BIND
+            # A new install starts from {}, not the template: write its compactor switch, or there is none
+            # (tests/test_fresh_install_compacts.py).
+            base.setdefault("compaction", {"enabled": True})
+            # A new app install asks before every shell command and file write (permissions/modes.py).
+            from prometheus.permissions.modes import fresh_install_mode
+
+            base.setdefault("security", {})["permission_mode"] = fresh_install_mode()
 
         self._save_config(base)
 
@@ -903,8 +973,6 @@ Run this wizard again after you're ready:
             else:
                 # Local provider: store URL
                 model["base_url"] = self._base_url
-                if self._provider == "ollama":
-                    model["fallback_url"] = self._base_url
                 model.pop("api_key_env", None)
 
             if self._model_name:
@@ -921,6 +989,8 @@ Run this wizard again after you're ready:
             gateway["telegram_enabled"] = True
             gateway["telegram_token"] = self._telegram_token
             gateway["allowed_chat_ids"] = self._telegram_chat_ids
+            if self._telegram_owner_ids:
+                gateway["owner_user_ids"] = self._telegram_owner_ids
         else:
             gateway["telegram_enabled"] = False
 
@@ -931,6 +1001,10 @@ Run this wizard again after you're ready:
             gateway["slack_bot_token"] = self._slack_bot_token
             gateway["slack_app_token"] = self._slack_app_token
             gateway["slack_channels"] = self._slack_channels
+            if self._slack_owner_user_ids:
+                slack = gateway.get("slack") if isinstance(gateway.get("slack"), dict) else {}
+                slack["owner_user_ids"] = self._slack_owner_user_ids
+                gateway["slack"] = slack
         else:
             gateway["slack_enabled"] = False
 
@@ -944,6 +1018,8 @@ Run this wizard again after you're ready:
             discord["token"] = self._discord_token
             discord["guild_ids"] = self._discord_guild_ids
             discord.setdefault("channel_ids", [])
+            if self._discord_owner_user_ids:
+                discord["owner_user_ids"] = self._discord_owner_user_ids
             gateway["discord"] = discord
         elif discord:
             discord["enabled"] = False
@@ -1463,3 +1539,6 @@ Run this wizard again after you're ready:
         self._slack_channels = gw.get("slack_channels") or (slack_nested or {}).get("allowed_channels", []) or []
         self._discord_token = (discord_cfg or {}).get("token", "")
         self._discord_guild_ids = (discord_cfg or {}).get("guild_ids", []) or []
+        self._telegram_owner_ids = gw.get("owner_user_ids", []) or []
+        self._slack_owner_user_ids = (slack_nested or {}).get("owner_user_ids", []) or []
+        self._discord_owner_user_ids = (discord_cfg or {}).get("owner_user_ids", []) or []

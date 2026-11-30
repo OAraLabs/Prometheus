@@ -197,6 +197,11 @@ class RouteDecision:
     # None for the primary and for cloud overrides. Downstream reads it for the
     # context window (that backend's REPORTED n_ctx) and the identity line.
     backend: str | None = None
+    # The picker key this decision serves (`qwen`, `qwen:qwen3.8-flash`,
+    # `4090`, `local` for the primary), when there is one: what a worker this
+    # turn spawns inherits (tasks/worker_route.py). None for a route the
+    # catalog does not name (a task rule, smart routing, escalation).
+    key: str | None = None
 
 
 @dataclass
@@ -310,7 +315,8 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
     "gemini": {
         "provider": "gemini",
         "api_key_env": "GEMINI_API_KEY",
-        "model": "gemini-2.5-flash",
+        # Google's named replacement for gemini-2.5-flash (routed there from 2026-12-01); see CLOUD_DEFAULTS.
+        "model": "gemini-3.5-flash-lite",
     },
     "xai": {
         "provider": "xai",
@@ -348,7 +354,9 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
     "mimo": {
         "provider": "mimo",
         "api_key_env": "MIMO_API_KEY",
-        "model": "mimo-v2.5-pro",
+        # mimo-v2.5-pro is retired 2026-10-21 with no automatic replacement;
+        # v2.6-pro is Xiaomi's recommended model at the same price.
+        "model": "mimo-v2.6-pro",
     },
     "qwen": {
         "provider": "qwen",
@@ -400,10 +408,14 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         "gpt-5.6-luna",
         "gpt-5.6-terra",
         "gpt-5.6-sol",
+        # Answers only: OpenAI allows no tool calls for GPT-6 Astra over Chat
+        # Completions ("tool calling requires Responses"), which is the API
+        # every OpenAI route here speaks. A turn that calls a tool fails.
         "gpt-6-astra",
         "gpt-5-nano",
     ),
-    "gemini": ("gemini-2.5-flash", "gemini-2.5-pro"),
+    # The replacements Google names for gemini-2.5-flash and gemini-2.5-pro (deprecations page, read 2026-11-23).
+    "gemini": ("gemini-3.5-flash-lite", "gemini-3.8-flash"),
     "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
     "glm": ("glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"),
     "kimi": (
@@ -412,13 +424,16 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         "kimi-k2.7-code",
         "kimi-k2.7-code-highspeed",
     ),
-    "mimo": ("mimo-v2.5-pro", "mimo-v2.5"),
+    "mimo": ("mimo-v2.6-pro", "mimo-v2.6-flash"),
     "qwen": (
         # The current commercial text family per Alibaba's own model list
         # (2026-09-21). qwen3.7-max is NOT on it any more — its PRICING row
         # stays for anyone still pinning it, since the model string is
         # free-form, but it is no longer offered as a choice.
         "qwen3.8-max",
+        # Alibaba's newest flagship (model page, 2026-11-23): offered, not the default, so a box on qwen3.8-max
+        # stays there until its owner picks it. Also on the Token Plan's model list.
+        "qwen4-max",
         "qwen3.8-flash",
         "qwen3.7-plus",
     ),
@@ -463,7 +478,16 @@ def resolve_slash_command_target(
     slash_section = cfg.get("slash_commands") or {}
     user_entry = slash_section.get(command_name) or {}
 
+    # A subscription plan with its own models (providers/plans.py) supplies the default model when the user's config
+    # names none: Kimi Code serves `kimi-for-coding`, not the pay-as-you-go default. The plan is read from the
+    # endpoint variable at call time, so a plan saved over REST applies to the next resolution with no restart.
+    from prometheus.providers.plans import active_plan_models
+
+    plan_models = active_plan_models(command_name, cfg)
+
     if not user_entry:
+        if plan_models:
+            return {**default_preset, "model": plan_models[0]}
         if command_name not in _FALLBACK_WARNED:
             _FALLBACK_WARNED.add(command_name)
             log.warning(
@@ -481,6 +505,8 @@ def resolve_slash_command_target(
         resolved["provider"] = user_entry["provider"]
     if user_entry.get("model"):
         resolved["model"] = user_entry["model"]
+    elif plan_models:
+        resolved["model"] = plan_models[0]
     if user_entry.get("api_key_env"):
         resolved["api_key_env"] = user_entry["api_key_env"]
     # base_url is absent from every built-in preset (each provider's default
@@ -798,7 +824,11 @@ def resolve_model_choices(
     elif isinstance(user_models, (list, tuple)) and user_models:
         candidates = [str(m).strip() for m in user_models if str(m).strip()]
     else:
-        candidates = list(PRESET_MODEL_CHOICES.get(command_name, ()))
+        from prometheus.providers.plans import active_plan_models
+
+        # A plan that serves its own models offers those, not the pay-as-you-go list it cannot serve.
+        candidates = list(active_plan_models(command_name, prometheus_config)
+                          or PRESET_MODEL_CHOICES.get(command_name, ()))
 
     ordered = [default_model] if default_model else []
     for model in candidates:
@@ -845,7 +875,7 @@ def log_slash_command_wiring(
 
         INFO  slash_commands.claude  → anthropic / claude-sonnet-4-5
         INFO  slash_commands.gpt     → openai / gpt-4o
-        INFO  slash_commands.gemini  → gemini / gemini-2.5-flash
+        INFO  slash_commands.gemini  → gemini / gemini-3.5-flash-lite
         INFO  slash_commands.xai     → xai / grok-4.5
 
     This is the diagnostic that makes "why is /claude returning Haiku?"
@@ -1017,6 +1047,53 @@ class ModelRouter:
                     stored_key, session_id,
                 )
 
+    def refresh_preset(self, preset: str, prometheus_config: dict[str, Any] | None) -> int:
+        """Rebuild what uses *preset*'s provider on its next turn, against the key and plan saved now.
+
+        A built provider holds the key and endpoint it was built with. After ``PUT /api/providers/keys`` changes
+        either, each session choice whose picker key is this preset (bare or ``preset:model``) is resolved again
+        and its provider dropped; a model the new plan does not serve falls back to the plan's default, and the
+        stored choice says so. The router's own lazily built providers of the same provider (fallback entries,
+        task rules, smart routing, escalation) are dropped too, so they rebuild from their config. The daemon's
+        primary provider is built once at boot and still applies on restart. Returns how many session choices
+        were refreshed.
+        """
+        provider_name = str(OVERRIDE_PRESETS.get(preset, {}).get("provider", ""))
+        refreshed = 0
+        for session_id, entry in self._overrides.items():
+            if not entry.key or split_model_key(entry.key)[0] != preset:
+                continue
+            target = resolve_model_target(entry.key, prometheus_config)
+            if target is None:
+                target = resolve_slash_command_target(preset, prometheus_config)
+                if target is None:
+                    continue
+                # The chosen model is not served on the new plan: the choice is now the preset's default.
+                entry.key = preset
+                if entry.persisted and self.persist_override is not None:
+                    try:
+                        self.persist_override(session_id, preset)
+                    except Exception:  # noqa: BLE001 — the choice is set; the log says it will not survive a restart
+                        log.exception("model choice for %s could not be stored after a plan change", session_id)
+            entry.provider_config = dict(target)
+            entry.provider = None
+            entry.adapter = None
+            refreshed += 1
+        if provider_name:
+            self._fallback_cache = [
+                (cfg, None if _entry_provider(cfg) == provider_name else cached)
+                for cfg, cached in self._fallback_cache
+            ]
+            if (self.config.simple_provider or {}).get("provider") == provider_name:
+                self._simple_provider = None
+            if (self.config.escalation_provider or {}).get("provider") == provider_name:
+                self._escalation_provider = None
+            marker = ("provider", repr(provider_name))
+            self._task_rule_providers = {
+                k: v for k, v in self._task_rule_providers.items() if marker not in k
+            }
+        return refreshed
+
     def clear_override(self, session_id: str, *, persist: bool = True) -> None:
         """Clear the override for one session (called by /local).
 
@@ -1134,6 +1211,7 @@ class ModelRouter:
             model_name=entry.provider_config.get("model", "unknown"),
             provider_name=entry.provider_config.get("provider", "unknown"),
             backend=entry.provider_config.get("backend"),
+            key=entry.key,
         )
         if not self.config.overrides_sticky:
             # One-shot mode — drop the override so the next message falls
@@ -1311,6 +1389,7 @@ class ModelRouter:
             # "(provider: llama_cpp)" to "(provider: unknown)" on every
             # primary turn — the one route that never had a name to give.
             provider_name=self.primary_provider_name,
+            key="local",
         )
 
     def get_fallback(self, failed_provider_name: str = "") -> RouteDecision | None:
@@ -1428,6 +1507,8 @@ def _build_adapter_for(provider_name: str) -> Any:
         # structure the same way — it must NOT fall through to the local
         # QwenFormatter default below just because it is named "qwen".
         "qwen",
+        # OpenRouter is a cloud API in front of other vendors' models, OpenAI-compatible tool calls included.
+        "openrouter",
     ):
         return ModelAdapter(
             formatter=PassthroughFormatter(),

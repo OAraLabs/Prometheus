@@ -27,6 +27,14 @@ class AssistantTurnComplete:
 
     message: ConversationMessage
     usage: UsageSnapshot
+    #: Why the LOOP ended the turn (``turns.forced_stop_reason``: the #356
+    #: context pre-flight, the iteration cap, ...); None when the model chose
+    #: to stop. A worker reports a non-None one as not finished.
+    stop_reason: str | None = None
+    #: The model that ANSWERED this round: what the server reported, else the
+    #: fallback that served it, else the model the round asked for. None on an
+    #: ending the loop wrote itself, where no model answered.
+    served_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,21 @@ class ProviderDegraded:
     served_model: str
     provider_name: str
     reason: str
+
+
+@dataclass(frozen=True)
+class RoundDiscarded:
+    """The round whose text was just streamed is DISCARDED (#772).
+
+    Emitted when the degenerate-output guard drops a round: its visible text
+    already went out as ``AssistantTextDelta`` events, but it is not part of
+    the turn and is never saved. A consumer that accumulates streamed text
+    (the web bridge's reply bubble, push summary and interrupt fallback)
+    drops everything since the last completed round. Consumers that cannot
+    retract (a terminal) may ignore it.
+    """
+
+    reason: str  # the guard test that fired: "control_bytes" | "letter_ratio"
 
 
 @dataclass(frozen=True)

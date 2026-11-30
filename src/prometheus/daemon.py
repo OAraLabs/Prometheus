@@ -24,6 +24,7 @@ from typing import Any
 
 import yaml
 
+from prometheus.banner import show_banner
 from prometheus.config.paths import (
     get_config_dir,
     get_logs_dir,
@@ -36,7 +37,11 @@ from prometheus.context.environment import git_head_sha
 from prometheus.context.origin_fetch import fetcher_from_config
 from prometheus.engine.agent_loop import AgentLoop
 from prometheus.config.divergence import warn_on_divergence
-from prometheus.config.shipped_defaults import resolve_max_tool_iterations, resolve_max_tool_iterations_cloud
+from prometheus.config.shipped_defaults import (
+    resolve_max_tool_iterations,
+    resolve_max_tool_iterations_cloud,
+    resolve_max_turns,
+)
 from prometheus.gateway.archive_writer import ArchiveWriter
 from prometheus.gateway.config import Platform, PlatformConfig
 from prometheus.gateway.cron_scheduler import run_scheduler_loop
@@ -54,7 +59,9 @@ from prometheus.__main__ import (
 )
 from prometheus.telemetry.tracker import TELEMETRY_OFF_NOTE, ToolCallTelemetry
 from prometheus.tools.base import ToolRegistry
+from prometheus.web.bind import BindError, app_install_lan_guard, resolve_bind
 from prometheus.engine.fallback import build_fallback_target
+from prometheus.providers.output_caps import OutputCaps
 
 logger = logging.getLogger("prometheus.daemon")
 
@@ -204,8 +211,26 @@ def _sentinel_enabled(sentinel_config: dict[str, Any]) -> bool:
 _ABSENT_GATE_WARNINGS: tuple[tuple[str, str, str, bool], ...] = (
     ("web", "enabled", "the web API does not start", True),
     ("trajectory_export", "enabled", "no trajectory export runs", False),
-    ("compaction", "enabled", "no compactor is constructed", True),
 )
+
+
+def _follow_shipped_compaction(config: dict[str, Any]) -> bool:
+    """An absent ``compaction.enabled`` follows the template (true) at boot; True when it did.
+
+    No longer shape B. Every config Prometheus itself wrote until now left the section out (setup mode's
+    configure, ``oara setup --fast``, the interactive wizard), so "absent" was never the operator's choice: it was
+    our writer's omission, and those installs ran with no compactor. Unlike a web server or an exporter, the compactor
+    starts nothing and reaches nothing; it keeps a turn inside the model's window. The file is not edited: an explicit
+    ``false`` is a decision and stays off, quietly.
+    """
+    section = config.get("compaction")
+    if isinstance(section, dict) and "enabled" in section:
+        return False
+    logger.warning(
+        "compaction.enabled is ABSENT from config — following the shipped template: the context compactor is ON. "
+        "Write `compaction.enabled: true` to say so, or `false` to turn it off.")
+    config["compaction"] = {**(section if isinstance(section, dict) else {}), "enabled": True}
+    return True
 
 
 def _warn_absent_gating_keys(config: dict[str, Any]) -> None:
@@ -219,7 +244,9 @@ def _warn_absent_gating_keys(config: dict[str, Any]) -> None:
             )
 
 
-def build_tool_registry(security_cfg: dict[str, Any] | None = None) -> ToolRegistry:
+def build_tool_registry(
+    security_cfg: dict[str, Any] | None = None, *, memory_extraction: bool = True,
+) -> ToolRegistry:
     """Create the tool registry with all builtin tools (same as CLI).
 
     Reuses create_tool_registry() from __main__ so daemon and CLI
@@ -229,7 +256,7 @@ def build_tool_registry(security_cfg: dict[str, Any] | None = None) -> ToolRegis
     """
     if security_cfg is None:
         security_cfg = {}
-    return create_tool_registry(security_cfg)
+    return create_tool_registry(security_cfg, memory_extraction=memory_extraction)
 
 
 async def _detect_loaded_model_with_retry(
@@ -339,6 +366,17 @@ def _wire_skill_creator(
     agent_loop.add_post_task_hook(skill_creator.maybe_create)
     logger.info("SkillCreator wired to agent loop post-task hook")
     return skill_creator
+
+
+def gateway_owner_warnings(config: dict | None) -> list[str]:
+    """One startup WARNING per enabled chat gateway with no owner named, each naming the key to set.
+
+    Same answer as ``oara doctor`` (gateway/owners.py). A pure function so the startup path is testable without
+    running the daemon.
+    """
+    from prometheus.gateway.owners import ownerless_gateways
+
+    return [f"{gap.gateway} gateway: {gap.message}. {gap.fix}" for gap in ownerless_gateways(config)]
 
 
 def telegram_gateway_decision(
@@ -599,6 +637,7 @@ def loop_ceiling_divergence(agent_loop: Any, loop_context: Any) -> list[tuple]:
     pairs = (
         ("max_tool_iterations", "_max_tool_iterations"),
         ("max_tool_iterations_cloud", "_max_tool_iterations_cloud"),
+        ("max_turns", "_max_turns"),
     )
     out = []
     for ctx_field, loop_attr in pairs:
@@ -613,12 +652,50 @@ def loop_ceiling_divergence(agent_loop: Any, loop_context: Any) -> list[tuple]:
     return out
 
 
-async def run_daemon(args: argparse.Namespace) -> None:
+def loop_tool_metadata_divergence(agent_loop: Any, loop_context: Any) -> list[str]:
+    """Tool-metadata keys one loop construction carries and the other does not.
+
+    The ``agent`` tool finds its spawner in the tool metadata, and so does the printing-press tool its
+    registry. #761 attached both to the AgentLoop only, so Beacon (the separately-built LoopContext) never
+    had a spawner. Empty when the two carry the same keys. Pure and module-level, like
+    :func:`loop_ceiling_divergence`, so it can be tested without running the daemon.
+    """
+    a = set(getattr(agent_loop, "_tool_metadata", None) or {})
+    b = set(getattr(loop_context, "tool_metadata", None) or {})
+    return sorted(a ^ b)
+
+
+def _loaded_config_path(explicit: str | None) -> str | None:
+    """The config file ``load_config`` read, as a path, or ``None`` when it read none.
+
+    ``find_config_file`` IS the search ``load_config`` uses (``config_search_paths``), so the two cannot
+    name different files.
+    """
+    from prometheus.web.setup_server import find_config_file
+
+    found = find_config_file(explicit)
+    return str(found) if found is not None else None
+
+
+async def run_daemon(args: argparse.Namespace) -> bool:
     """Main async entry point — start all subsystems."""
     config = load_config(args.config)
     model_config = config.get("model", {})
     gateway_config = config.get("gateway", {})
     security_config = config.get("security", {})
+
+    # ── Pause everything (engine/pause.py), read FIRST ──────────────────
+    # Before any gateway, scheduler, timer or turn exists: a daemon that was paused comes back paused, and an
+    # unreadable pause file means paused. Only a person resumes it.
+    from prometheus.engine import pause as _pause_mod
+
+    _pause_mod.install(_pause_mod.PauseState())
+    if (_paused_at_boot := _pause_mod.current()) is not None:
+        from datetime import datetime as _dt
+
+        logger.warning("Prometheus is PAUSED (since %s, by %s%s): nothing will run until a person resumes it",
+                       _dt.fromtimestamp(_paused_at_boot.since).strftime("%Y-%m-%d %H:%M"), _paused_at_boot.by,
+                       f", {_paused_at_boot.reason}" if _paused_at_boot.reason else "")
 
     # ── Env file (Onboarding Phase 0) ───────────────────────────────────
     # Under systemd the unit's EnvironmentFile= already populated these;
@@ -635,6 +712,28 @@ async def run_daemon(args: argparse.Namespace) -> None:
         logger.info(
             "Loaded %d variable(s) from %s", _env_loaded, get_env_file_path()
         )
+    # Set in main(), before logging existed; said here, once, with the outcome.
+    from prometheus.security import nondumpable as _nondumpable
+    if _nondumpable.STATE == "set":
+        logger.info("Daemon process is non-dumpable: another same-user process cannot inspect it")
+    elif _nondumpable.STATE.startswith("failed"):
+        logger.warning(
+            "Could not make the daemon process non-dumpable (%s): the process-hardening "
+            "layer is not active on this host (see security/nondumpable.py)",
+            _nondumpable.STATE,
+        )
+
+    # ── Listen address (--bind > PROMETHEUS_WEB_BIND > web.bind > 0.0.0.0) ──
+    # Resolved here, after the env file is loaded (so a PROMETHEUS_WEB_BIND kept
+    # there counts) and BEFORE anything is started or bound. An invalid value
+    # raises BindError and refuses the boot: it must never degrade to a wider
+    # address. Deliberately outside the try/except that guards the web bridge
+    # below — that block turns a failure into "Web bridge not available" and
+    # carries on, which for a bad bind would be exactly the wrong answer.
+    # `getattr`: callers that build their own Namespace predate the flag.
+    web_bind = resolve_bind(config, flag=getattr(args, "bind", None))
+    # The Mac app: plain HTTP on the LAN only if the owner opted in (web/bind.py app_install_lan_guard).
+    web_bind = app_install_lan_guard(web_bind, config)
 
     # ── Wiki root ───────────────────────────────────────────────────────
     # Resolved ONCE here and pinned process-wide; every consumer reads it back
@@ -691,6 +790,41 @@ async def run_daemon(args: argparse.Namespace) -> None:
         import platform as _platform
         enroll_node(vault_root, _node.pubkey, label=_platform.node() or "node")
 
+    # ── Instance key (pairing contract, section 7.3) ─────────────────────
+    # The P-256 key beside the node key that GET /api/hello fingerprints and a later TLS
+    # certificate is made from. Made here, never on a request: hello is unauthenticated and
+    # a GET must not write to disk. A file that cannot be loaded is reported and left alone;
+    # hello then advertises no fingerprint rather than the daemon refusing to start.
+    from prometheus.config import local_pairing
+    from prometheus.config.instance_key import ensure_instance_key, fingerprint_of
+    instance_fp = ""
+    try:
+        instance_fp = fingerprint_of(ensure_instance_key())
+        logger.info("Instance key: fp %s", instance_fp)
+    except Exception:
+        logger.warning(
+            "Instance key unavailable: GET /api/hello will advertise no fingerprint until "
+            "node/instance.key is a loadable P-256 key (it is never regenerated in place)",
+            exc_info=True)
+    # Same-Mac pairing (the app install only): pair.fp beside pair.secret says what hello says, so Beacon can
+    # check it is talking to this daemon before it sends the secret. "" removes an earlier one.
+    local_pairing.publish_fingerprint(instance_fp)
+
+    # ── Instance certificate (pairing PR 5) ──────────────────────────────
+    # Self-signed over the instance key, so the TLS handshake's SPKI is the key hello fingerprints
+    # (docs/design/lan-tls-pr5.md). Made at boot, re-issued over the same key near expiry, served
+    # only in home-network mode (web/tls.py). Without it nothing is served on the home network.
+    from prometheus.config.instance_cert import ensure_instance_certificate
+    instance_cert_ok = False
+    if instance_fp:
+        try:
+            ensure_instance_certificate()
+            instance_cert_ok = True
+        except Exception:
+            logger.warning(
+                "Instance certificate unavailable: the home network gets no TLS listener, and so "
+                "nothing is served on it", exc_info=True)
+
     # ── Boot-SHA staleness signal ───────────────────────────────────────
     # The repo HEAD at process start is the identity of the code THIS process
     # loaded. /api/status, /health, and the heartbeat compare it against the
@@ -713,7 +847,9 @@ async def run_daemon(args: argparse.Namespace) -> None:
     # Ollama, Anthropic, etc. are unaffected.
     apply_config_pins(config, get_config_dir() / "config_pins.yaml")
 
+    # An absent compactor switch follows the template (every config our own writers made lacked it), then the
     # PR-B shape-B ruling: absent gates that fail closed say so at boot.
+    _follow_shipped_compaction(config)
     _warn_absent_gating_keys(config)
     # Phase C: the config analogue of deploy_guard.sh's staleness check.
     # _warn_absent_gating_keys covers a key that is MISSING; this covers a key
@@ -737,7 +873,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
 
     # Archive writer
     archive = ArchiveWriter()
-    archive.archive_event("daemon_start", {"args": vars(args)})
+    archive.archive_event("daemon_start", {"args": daemon_start_args(args)})
 
     # Write daemon start time for uptime tracking
     import time as _time
@@ -905,6 +1041,21 @@ async def run_daemon(args: argparse.Namespace) -> None:
         logger.warning("Backend registry: boot probe did not finish cleanly: %s", exc)
     logger.info("%s", backend_registry.render_table())
 
+    # Where each context window came from, said once at boot: a WARNING for a
+    # window that is a guess and for an override no served model matches
+    # (audit 2026-10-16: both were silent). /api/status carries the result.
+    from prometheus.context.window_report import report_at_startup
+    try:
+        report_at_startup(
+            config, local_model=model_name, detected_limit=detected_ctx_size,
+            registry=backend_registry,
+            # A local server (llama.cpp, Ollama) has a window to detect; a cloud primary has none.
+            local_server=(getattr(provider, "provider_name", "") in ("llama_cpp", "ollama")
+                          or hasattr(provider, "detect_context_size")),
+        )
+    except Exception:  # noqa: BLE001 — a report must never stop a boot
+        logger.warning("context window report failed", exc_info=True)
+
     # Telemetry — shared instance for AgentLoop and SENTINEL digest, or None
     # when infrastructure.telemetry_enabled is false.
     # Wired BEFORE build_tool_registry so per-tool registration failures
@@ -949,7 +1100,10 @@ async def run_daemon(args: argparse.Namespace) -> None:
         )
 
     # Tool registry — same tools as CLI mode
-    registry = build_tool_registry(security_cfg=security_config)
+    from prometheus.memory.learning_switch import extraction_enabled
+
+    registry = build_tool_registry(
+        security_cfg=security_config, memory_extraction=extraction_enabled(config))
 
     # The read floor's state, said ONCE at boot. security.bash_confinement
     # ships "auto", so a host where the AppArmor profile did not verify runs
@@ -1018,13 +1172,17 @@ async def run_daemon(args: argparse.Namespace) -> None:
     # while the model was being offered 11 tools. A record that describes
     # the config instead of the runtime is CROSS-CUTTING §12, and the
     # upgrade harness caught it by reading this very line.
+    # Under local_catalog "stubs" a deferred run offers every tool (fix 3), so
+    # the line says how many go with a full schema and how many as stubs.
     _dl_cfg = config.get("tools", {}).get("deferred_loading") or {}
+    _full, _stubs = tool_loader.offered_for_run(True)
     logger.info(
-        "Tool advertisement baseline: %d always_loaded of %d registered "
-        "(deferred mode: %s)",
-        len(tool_loader.schemas_for_run(True)),
+        "Tool advertisement baseline: a deferred run offers %d of %d registered, "
+        "%d with a full schema and %d as stubs (deferred mode: %s, local_catalog: %s)",
+        len(_full) + len(_stubs),
         len(registry.list_tools()),
-        _dl_cfg.get("enabled", "auto"),
+        len(_full), len(_stubs),
+        _dl_cfg.get("enabled", "auto"), tool_loader.catalog_mode,
     )
 
     # Sprint 15 wiring fix: daemon was missing adapter, security_gate,
@@ -1038,10 +1196,11 @@ async def run_daemon(args: argparse.Namespace) -> None:
     # NOTHING either way (tests/test_computer_registration_pin.py).
     from prometheus.computer.wiring import wire_computer_use
     from prometheus.config.shipped_defaults import (
-        resolve_allowed_chat_ids as _computer_people,
+        resolve_telegram_owner_ids as _computer_people,
     )
     computer = wire_computer_use(
         config, gate=security_gate, registry=registry,
+        # The Telegram owner, the same one who approves tool calls (gateway trust).
         telegram_user_ids=_computer_people(gateway_config),
         integration=computer_integration,
     )
@@ -1058,6 +1217,12 @@ async def run_daemon(args: argparse.Namespace) -> None:
     # something unexpected.
     from prometheus.router.model_router import log_slash_command_wiring
     log_slash_command_wiring(config, logger)
+
+    # A route that runs with no person waiting on a plan sold for interactive use: warned, never refused.
+    from prometheus.providers.plans import unattended_warnings
+    for _plan_warnings in unattended_warnings(config).values():
+        for _line in _plan_warnings:
+            logger.warning("plans: %s", _line)
 
     divergence_detector = create_divergence_detector(config)
 
@@ -1200,18 +1365,29 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 "detected" if _resolved == (detected_ctx_size or -1)
                 else "config"
             )
+            _threshold, _threshold_source = compactor.threshold_for(model_name)
             logger.info(
                 "Context compactor ENABLED (limit=%d [%s], cloud_default=%d, "
-                "threshold=%.0f%%)",
+                "threshold=%d [%s], default %.0f%% of the window)",
                 _resolved,
                 _source,
                 compactor._cloud_default_limit,
+                _threshold,
+                _threshold_source,
                 compactor._threshold_pct * 100,
             )
         else:
             logger.info("Context compactor disabled (compaction.enabled unset)")
     except Exception as exc:
         logger.warning("Context compactor not available: %s", exc)
+    # Retired keys still in the config: said once, not ignored in silence (#773).
+    try:
+        from prometheus.config.retired import retired_key_warnings
+
+        for _retired in retired_key_warnings(config):
+            logger.warning("%s", _retired)
+    except Exception:
+        logger.debug("retired-key check failed", exc_info=True)
 
     # Agent profile state (selector survey 2026-08-11 → wired). ONE holder
     # every surface shares: profiles.default seeds it, /profile and Beacon's
@@ -1249,7 +1425,13 @@ async def run_daemon(args: argparse.Namespace) -> None:
     def _project_prompt_for(cwd: str):
         return _project_files_section(config, cwd)
 
-    _boot_project_prompt = _project_files_section(config, str(Path.cwd()))
+    # The daemon's own directory is its deploy checkout, not a project anyone
+    # is working in: its PROMETHEUS.md (~2.7k tokens of Prometheus's developer
+    # guide) rode every chat (audit 2026-10-16, fix 6). The boot prompt carries
+    # no project files; a session bound to a workspace (/workspace) gets that
+    # workspace's own, appended per run, so a session working in the
+    # Prometheus repo still reads its PROMETHEUS.md.
+    _boot_project_prompt = None
 
     # File memory (MEMORY.md + USER.md): run_loop re-reads it every run and
     # swaps the boot "# Memory" section by exact substring, so a memory-tool
@@ -1258,6 +1440,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
     # both loops are told to look for is the one the prompt carries.
     from prometheus.context.prompt_assembler import _load_memory_and_user
     from prometheus.context.prompt_assembler import memory_section as _memory_section
+    from prometheus.context.prompt_assembler import include_infrastructure_in_hosted_prompt
 
     _boot_memory_content = _load_memory_and_user()
     _boot_memory_prompt = _memory_section(_boot_memory_content)
@@ -1281,6 +1464,9 @@ async def run_daemon(args: argparse.Namespace) -> None:
     agent_loop = AgentLoop(
         provider=provider,
         model=model_name,
+        # Each request asks for its model's output cap, not one flat 4096 (max_tokens is the default for a
+        # model the caps do not know). Built the same way for the web LoopContext below.
+        output_caps=OutputCaps.from_config(config),
         workspace_resolver=_session_workspace,
         boot_project_prompt=_boot_project_prompt,
         project_prompt_builder=_project_prompt_for,
@@ -1307,6 +1493,8 @@ async def run_daemon(args: argparse.Namespace) -> None:
         # max_tool_iterations_cloud: 50 sitting correctly in the config —
         # the config was right, the daemon just never received it.
         max_tool_iterations_cloud=resolve_max_tool_iterations_cloud(model_config),
+        # #774: the ROUND cap, separate from the tool-call caps above.
+        max_turns=resolve_max_turns(model_config),
         tool_loader=tool_loader,
         nudge=nudge,
         file_mutation_verifier=fmv,
@@ -1320,10 +1508,18 @@ async def run_daemon(args: argparse.Namespace) -> None:
         tool_results_turn_budget=config.get("context", {}).get("tool_results_turn_budget", 8000),
         microcompact_after_turns=config.get("context", {}).get("microcompact_after_turns", 3),
         microcompact_on_cloud=config.get("context", {}).get("microcompact_on_cloud", False),
+        infrastructure_in_hosted_prompt=include_infrastructure_in_hosted_prompt(config),
         microcompact_keep_chars=config.get("context", {}).get("microcompact_keep_chars", 200),
         microcompact_keep_chars_no_lcm=config.get("context", {}).get("microcompact_keep_chars_no_lcm", 500),
         compactor=compactor,
     )
+
+    # The `agent` tool reads its spawner from the loop's tool metadata, and nothing ever set it: the tool
+    # was offered to the model and always answered "SubagentSpawner not configured" (#761). Attached here,
+    # right after the loop exists, the way the printing-press registry is attached further down. The
+    # spawner is given the loop's own gate, so a subagent's tool calls are checked like the parent's.
+    from prometheus.coordinator.subagent import attach_subagent_spawner
+    attach_subagent_spawner(agent_loop)
 
     # Shared session manager for all gateways
     from prometheus.engine.session import SessionManager
@@ -1442,6 +1638,16 @@ async def run_daemon(args: argparse.Namespace) -> None:
         release_daemon_lock()
         shutdown_event.set()
 
+    # POST /api/restart (Beacon's v0.4 spec, 2.4): the same graceful shutdown, then main() re-execs this
+    # process's own command line, so a saved network mode takes effect with nobody touching the machine.
+    restart_requested = False
+
+    def _request_restart() -> None:
+        nonlocal restart_requested
+        logger.info("Restart requested over the API: shutting down, then starting again in this process")
+        restart_requested = True
+        shutdown_event.set()
+
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, _signal_handler)
@@ -1458,9 +1664,12 @@ async def run_daemon(args: argparse.Namespace) -> None:
     # Telegram adapter
     telegram: TelegramAdapter | None = None
     telegram_token = gateway_config.get("telegram_token", "") or os.environ.get("PROMETHEUS_TELEGRAM_TOKEN", "")
-    from prometheus.config.shipped_defaults import resolve_allowed_chat_ids
+    from prometheus.config.shipped_defaults import resolve_allowed_chat_ids, resolve_owner_user_ids
 
     _tg_chat_ids = resolve_allowed_chat_ids(gateway_config)
+    # Gateway trust: say plainly which gateway has no owner, and the key that names one.
+    for _owner_warning in gateway_owner_warnings(config):
+        logger.warning("%s", _owner_warning)
 
     # ABSENCE IS NOT PERMISSION. This block used to read
     # `gateway_config.get("telegram_enabled", True)`, so a config that merely
@@ -1492,6 +1701,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 platform=Platform.TELEGRAM,
                 token=telegram_token,
                 allowed_chat_ids=_tg_chat_ids,
+                owner_user_ids=resolve_owner_user_ids(gateway_config),
                 proxy_url=gateway_config.get("proxy_url"),
                 max_file_size_mb=_media_cfg.get("max_file_size_mb", 20),
                 media_cache_dir=_media_cfg.get("cache_dir"),
@@ -1522,7 +1732,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
             from prometheus.context.prompt_assembler import build_runtime_system_prompt
             from prometheus.skills.loader import skills_for_prompt
             system_prompt = build_runtime_system_prompt(
-                cwd=str(Path.cwd()), config=config,
+                cwd=str(Path.cwd()), config=config, project_files=False,
                 skills=skills_for_prompt(),
                 memory_content=_boot_memory_content,
             )
@@ -1555,6 +1765,12 @@ async def run_daemon(args: argparse.Namespace) -> None:
             )
             telegram = None
 
+    # Where what is the owner's alone goes when it has no chat of its own: approval prompts for a request raised
+    # elsewhere, cron-failure notices and the heartbeat's task notices. Only ever the owner's PRIVATE chat, or
+    # nowhere; the old `allowed_chat_ids[0]` took a group whenever one was listed first. One answer for all three.
+    from prometheus.config.shipped_defaults import resolve_owner_chat_id
+    _owner_chat = resolve_owner_chat_id(gateway_config)
+
     if telegram is not None:
         # Sprint 15b GRAFT: wire approval queue if enabled.
         # NOTE: the queue's *prompt delivery* transport is still the Telegram
@@ -1564,7 +1780,6 @@ async def run_daemon(args: argparse.Namespace) -> None:
         approval_cfg = security_config.get("approval_queue", {})
         if approval_cfg.get("enabled", False):
             from prometheus.permissions.approval_queue import ApprovalQueue
-            default_chat = (gateway_config.get("allowed_chat_ids") or [None])[0]
             approval_queue = ApprovalQueue(
                 # The failing-OPEN hop, so it is a constructor argument and
                 # not a later assignment. Without it this queue records no
@@ -1579,15 +1794,26 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 # DEFAULT_APPROVAL_TIMEOUT_SECONDS by
                 # test_daemon_fallback_matches_the_named_default.
                 timeout_seconds=approval_cfg.get("timeout_seconds", 1800),
-                default_chat_id=default_chat,
+                default_chat_id=_owner_chat,
             )
             # The failing-CLOSED hop stays late-bound: absent,
             # request_approval returns False and the action is DENIED, which
             # is the safe direction. Its counterpart moved into the
             # constructor above, where absence cannot be silent.
             security_gate._approval_queue = approval_queue
+            # Which requests are answered in the app only (push.critical_*; permissions/critical.py).
+            from prometheus.permissions.critical import CriticalRules
+            approval_queue.critical_rules = CriticalRules.from_config(config)
             gateway_registry.attach("_approval_queue", approval_queue)
             logger.info("Approval queue wired to gateway adapters")
+
+    # Nothing to answer an approval prompt means every call that needs one is refused in seconds. Say so once, here,
+    # where the queue either exists or does not (oara doctor reads the same answer from the config).
+    from prometheus.permissions.approval_channel import approval_channel_gap
+    _approval_gap = approval_channel_gap(
+        config, queue_built=getattr(security_gate, "_approval_queue", None) is not None)
+    if _approval_gap is not None:
+        logger.warning("Approval queue: %s. %s", _approval_gap.message, _approval_gap.fix)
 
     if computer.runner is not None:
         # Desktop prompts go to the chat that started the task, and /approve
@@ -1598,6 +1824,22 @@ async def run_daemon(args: argparse.Namespace) -> None:
             "_approval_queue",
             computer.approvals_for(approval_queue if "approval_queue" in dir() else None))
         logger.info("Computer use: /computer wired to the gateways")
+
+    # Lifting a device's hold asks a person (permissions/hold_lifts.py): a prompt in the owner's chat, answered
+    # with /approve on any gateway or from Beacon, beside tool and desktop prompts. Always built: a hold can be
+    # set whatever else is on, and the way out of one must always need a person.
+    from prometheus.computer.door import PersonCheck as _HoldPeople
+    from prometheus.permissions.approval_queue import ApprovalQueues as _HoldSurface
+    from prometheus.permissions.hold_lifts import HoldLiftChannel
+
+    hold_lifts = HoldLiftChannel(
+        people=_HoldPeople(telegram_user_ids=_computer_people(gateway_config)),
+        security_gate=security_gate, telegram_adapter=telegram, owner_chat_id=_owner_chat,
+    )
+    _base_surface = approval_queue if "approval_queue" in dir() else None
+    if computer.runner is not None:
+        _base_surface = computer.approvals_for(_base_surface)
+    gateway_registry.attach("_approval_queue", _HoldSurface(_base_surface, hold_lifts))
 
     # WEAVE-PRESS: Printing Press CLI registry
     press_cfg = config.get("printing_press", {}) or {}
@@ -1680,6 +1922,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 platform=Platform.SLACK,
                 token=slack_bot_token,
                 app_token=slack_app_token,
+                owner_user_ids=resolve_owner_user_ids(slack_nested),
                 allowed_channels=(
                     gateway_config.get("slack_channels")
                     or (slack_nested or {}).get("allowed_channels", [])
@@ -1690,7 +1933,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 from prometheus.context.prompt_assembler import build_runtime_system_prompt
                 from prometheus.skills.loader import skills_for_prompt
                 system_prompt = build_runtime_system_prompt(
-                    cwd=str(Path.cwd()), config=config,
+                    cwd=str(Path.cwd()), config=config, project_files=False,
                     skills=skills_for_prompt(),
                     memory_content=_boot_memory_content,
                 )
@@ -1756,12 +1999,14 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 allowed_user_ids=[
                     int(u) for u in (discord_nested or {}).get("user_ids", []) or []
                 ],
+                # The owner (gateway trust). Empty: the bot application's owner, learned at connect.
+                owner_user_ids=resolve_owner_user_ids(discord_nested),
             )
             if "system_prompt" not in dir():
                 from prometheus.context.prompt_assembler import build_runtime_system_prompt
                 from prometheus.skills.loader import skills_for_prompt
                 system_prompt = build_runtime_system_prompt(
-                    cwd=str(Path.cwd()), config=config,
+                    cwd=str(Path.cwd()), config=config, project_files=False,
                     skills=skills_for_prompt(),
                     memory_content=_boot_memory_content,
                 )
@@ -1804,9 +2049,8 @@ async def run_daemon(args: argparse.Namespace) -> None:
     from prometheus.tasks.manager import get_task_manager
     from prometheus.tasks.store import TaskStore
     tasks_config = config.get("tasks", {})
-    _notify_chat = gateway_config.get("briefing_chat_id") or (
-        gateway_config.get("allowed_chat_ids") or [None]
-    )[0]
+    # The daemon's own notices (cron failures, task finish/fail): the owner's private chat, or nowhere.
+    _notify_chat = _owner_chat
     # Managed tasks: configure the singleton manager with durability (TaskStore)
     # and system-trust command vetting (same SecurityGate as cron/agent). The
     # SignalBus is wired later (after SENTINEL init) so task_completed/_failed
@@ -1828,6 +2072,22 @@ async def run_daemon(args: argparse.Namespace) -> None:
     task_manager.poll_max_interval = float(
         tasks_config.get("poll_max_interval_seconds", task_manager.poll_max_interval)
     )
+    # Workers resolve their route against THIS config (tasks/worker_route.py),
+    # and the worker-model setting is seeded from it (workers.model).
+    try:
+        from prometheus.config.defaults import resolve_config_path
+        from prometheus.tasks.worker_settings import (
+            WorkerModelSetting,
+            set_worker_model_setting,
+            worker_timeout_seconds,
+        )
+
+        task_manager.worker_timeout_seconds = worker_timeout_seconds(config)
+        task_manager.child_config_path = str(resolve_config_path(args.config))
+        set_worker_model_setting(WorkerModelSetting(config=config))
+    except Exception:
+        logger.warning("worker route wiring failed — workers resolve the config "
+                       "they find", exc_info=True)
     heartbeat = Heartbeat(
         gateway=telegram,
         task_manager=task_manager,
@@ -1922,7 +2182,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
     # Memory extractor (optional, from Sprint 5)
     memory_recall = None  # set below when the store comes up; web path reads it
     try:
-        from prometheus.memory.extractor import MemoryExtractor
+        from prometheus.memory.learning_switch import start_memory_extraction
         from prometheus.memory.recall import MemoryRecall, RecallConfig
         from prometheus.memory.store import MemoryStore
         from prometheus.memory.wiki_compiler import WikiCompiler
@@ -1954,26 +2214,23 @@ async def run_daemon(args: argparse.Namespace) -> None:
         else:
             logger.info("Memory recall disabled (memory.recall.enabled=false)")
 
-        extractor = MemoryExtractor(
+        # memory.extraction.enabled: false builds no extractor at all, so neither
+        # the sweep, the pre-compaction flush nor the wiki compile after it runs.
+        # The store, the wiki compiler and recall above stay: /note, purge, recall
+        # and wiki_query read or write through them.
+        _extractor, extractor_task = start_memory_extraction(
+            config,
             store=memory_store,
+            wiki_compiler=wiki_compiler,
             provider=provider,
             model=model_name,
-            post_extract_callback=wiki_compiler.compile,
             telemetry=telemetry,
+            lcm_engine=lcm_engine,
         )
-
-        # Wire extractor into LCM for pre-compaction flush
-        if lcm_engine is not None:
-            lcm_engine.set_memory_extractor(extractor)
-            logger.info("Memory extractor wired to LCM pre-compaction flush")
-
-        # SUNRISE: name the task so it's visible in asyncio.all_tasks() and logs.
-        extractor_task = asyncio.create_task(
-            extractor.run_forever(),
-            name="memory_extractor",
-        )
-        tasks.append(extractor_task)
-        logger.info("Memory extractor started (task=memory_extractor)")
+        if _extractor is not None:
+            extractor = _extractor
+        if extractor_task is not None:
+            tasks.append(extractor_task)
     except Exception as exc:
         logger.warning("Memory extractor not available: %s", exc)
 
@@ -2009,12 +2266,8 @@ async def run_daemon(args: argparse.Namespace) -> None:
             from prometheus.infra.project_configs import ProjectConfigStore
             from prometheus.tools.builtin.anatomy import set_anatomy_components
 
-            scanner = AnatomyScanner(
-                llama_cpp_url=model_config.get("base_url", "http://localhost:8080"),
-                ollama_url=model_config.get("fallback_url", "http://localhost:11434"),
-                inference_engine=model_config.get("provider", "llama_cpp"),
-                ssh_user=anatomy_config.get("ssh_user"),
-                ssh_key=anatomy_config.get("ssh_key"),
+            scanner = AnatomyScanner.from_config(
+                config,
                 # Model facts come from the registry's probe — one implementation,
                 # shared with the catalog and /api/backends; ANATOMY.md gains the
                 # backends table. The SSH GPU leg stays the scanner's.
@@ -2022,7 +2275,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
             )
             anatomy_writer = AnatomyWriter()
             project_store = ProjectConfigStore()
-            set_anatomy_components(scanner, anatomy_writer, project_store)
+            set_anatomy_components(scanner, anatomy_writer, project_store, config)
 
             if anatomy_config.get("scan_on_startup", True):
                 state = await scanner.scan()
@@ -2035,7 +2288,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 if doctor_cfg.get("startup_check", True):
                     try:
                         from prometheus.infra.doctor import Doctor
-                        doctor = Doctor(config)
+                        doctor = Doctor(config, config_path=args.config)
                         report = await doctor.diagnose(state)
                         for check in report.checks:
                             if check.status == "error":
@@ -2157,7 +2410,11 @@ async def run_daemon(args: argparse.Namespace) -> None:
                     logger.debug("SENTINEL: telemetry digest not available")
 
             knowledge_synth = None
-            if "memory_store" in dir() and sentinel_config.get("synthesis_enabled", True):
+            # Works from facts extracted from chats, so memory.extraction.enabled
+            # turns it off as well as its own key.
+            from prometheus.memory.learning_switch import insight_synthesis_enabled
+
+            if "memory_store" in dir() and insight_synthesis_enabled(config, sentinel_config):
                 knowledge_synth = KnowledgeSynthesizer(
                     store=memory_store,
                     provider=provider,
@@ -2202,6 +2459,8 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 approval_queue.signal_bus = signal_bus
             # Desktop prompts reach Beacon the same way (computer-use v1.1).
             computer.attach_signal_bus(signal_bus)
+            # And a request to lift a device's hold.
+            hold_lifts.signal_bus = signal_bus
             if "skill_refiner" in dir() and skill_refiner is not None:
                 skill_refiner.signal_bus = signal_bus
             # SPRINT-TEACHER-ESCALATION: golden traces + escalation events
@@ -2239,13 +2498,21 @@ async def run_daemon(args: argparse.Namespace) -> None:
             try:
                 from prometheus.tasks.completion_handler import TaskCompletionHandler
 
+                from prometheus.tasks.reengage import get_reengage_router
+
+                # Re-engagement goes to the conversation's own surface: a
+                # telegram:* chat through Telegram, anything else through the
+                # web bridge (set when the web launcher builds it), with or
+                # without Telegram configured (#704).
+                reengage = get_reengage_router()
+                reengage.telegram = (
+                    getattr(telegram, "inject_turn", None)
+                    if "telegram" in dir() and telegram is not None
+                    else None
+                )
                 task_completion = TaskCompletionHandler(
                     signal_bus=signal_bus,
-                    inject_turn=(
-                        getattr(telegram, "inject_turn", None)
-                        if "telegram" in dir() and telegram is not None
-                        else None
-                    ),
+                    inject_turn=reengage,
                     config=tasks_config,
                 )
                 await task_completion.start()
@@ -2536,6 +2803,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
 
     # Web bridge (Beacon dashboard backend)
     web_config = config.get("web", {})
+    banner_port: int | None = None
     if web_config.get("enabled", False):
         # ── API token bootstrap (Onboarding Phase 0, item 2) ────────────
         # Web-on must not mean open-by-accident: with no token configured
@@ -2546,6 +2814,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
             describe_web_auth,
             ensure_api_token,
             format_minted_banner,
+            warn_if_token_shell_readable,
             web_refused_on_bootstrap_failure,
         )
         # A bootstrap RAISE (unwritable env-file dir → a minted token cannot
@@ -2566,6 +2835,10 @@ async def run_daemon(args: argparse.Namespace) -> None:
         except Exception:
             _token_bootstrap_failed = True
             logger.error("API token bootstrap failed", exc_info=True)
+        # The token's LOCATION, not only its presence: web.api_token in prometheus.yaml, a token file outside
+        # ~/.config/*/*env, or a moved env file leave it readable by a floored shell. Said loudly at startup.
+        # A task, not awaited: the floor probe can take seconds, and the check never raises.
+        _token_location_check = asyncio.create_task(warn_if_token_shell_readable(config))
 
         # Refuse-to-serve: could not establish a token AND none is configured.
         # Serving now would expose the control plane unauthenticated, so the
@@ -2597,7 +2870,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 from prometheus.context.prompt_assembler import build_runtime_system_prompt
                 from prometheus.skills.loader import skills_for_prompt
                 system_prompt = build_runtime_system_prompt(
-                    cwd=str(Path.cwd()), config=config,
+                    cwd=str(Path.cwd()), config=config, project_files=False,
                     skills=skills_for_prompt(),
                     memory_content=_boot_memory_content,
                 )
@@ -2608,7 +2881,13 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 fallback=build_fallback_target(model_config, detected_model=model_name, registry=backend_registry),
                 system_prompt=system_prompt,
                 max_tokens=4096,
+                output_caps=OutputCaps.from_config(config),
                 tool_registry=registry,
+                # The SAME dict the AgentLoop's tools read, not a copy: the subagent spawner (#761) and the
+                # printing-press registry are attached there, and a Beacon turn built without them offered the
+                # `agent` tool and always answered "SubagentSpawner not configured". Sharing the object keeps a
+                # later attach reaching both loops. Checked at boot by loop_tool_metadata_divergence below.
+                tool_metadata=agent_loop._tool_metadata,
                 permission_checker=security_gate,
                 hook_executor=hook_executor,
                 adapter=adapter,
@@ -2628,6 +2907,7 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 tool_results_turn_budget=config.get("context", {}).get("tool_results_turn_budget", 8000),
                 microcompact_after_turns=config.get("context", {}).get("microcompact_after_turns", 3),
                 microcompact_on_cloud=config.get("context", {}).get("microcompact_on_cloud", False),
+                infrastructure_in_hosted_prompt=include_infrastructure_in_hosted_prompt(config),
                 microcompact_keep_chars=config.get("context", {}).get("microcompact_keep_chars", 200),
                 microcompact_keep_chars_no_lcm=config.get("context", {}).get("microcompact_keep_chars_no_lcm", 500),
                 # Phase 3.5: web bridge is its own session namespace.
@@ -2686,6 +2966,8 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 # it HERE too or Beacon quietly won't have it.
                 max_tool_iterations=resolve_max_tool_iterations(model_config),
                 max_tool_iterations_cloud=resolve_max_tool_iterations_cloud(model_config),
+                # #774: the ROUND cap, separate from the tool-call caps above.
+                max_turns=resolve_max_turns(model_config),
                 tool_loader=tool_loader,
                 # ...and the SAME LESSON, FOURTH TIME. `lsp.enabled: true` is
                 # live, so this list holds the LSPDiagnosticsHook that appends
@@ -2802,7 +3084,15 @@ async def run_daemon(args: argparse.Namespace) -> None:
                             "ceiling divergence: telemetry write failed",
                             exc_info=True,
                         )
-            else:
+            _md_diverged = loop_tool_metadata_divergence(agent_loop, loop_context)
+            if _md_diverged:
+                logger.error(
+                    "LOOP TOOL-METADATA DIVERGENCE — the telegram/CLI loop and the web/Beacon loop "
+                    "give their tools different metadata, so a tool that needs one of these keys works "
+                    "on one surface and fails on the other: %s",
+                    ", ".join(_md_diverged),
+                )
+            if not _diverged:
                 logger.info(
                     "Loop ceilings agree across both constructions: "
                     "local=%s cloud=%s",
@@ -2818,6 +3108,22 @@ async def run_daemon(args: argparse.Namespace) -> None:
 
             api_port = web_config.get("api_port", 8005)
             ws_port = web_config.get("ws_port", 8010)
+            # Home network (pairing PR 5): TLS on the LAN, plain HTTP on this machine only. Asked for
+            # without a certificate, NOTHING goes on the LAN: plain HTTP is kept on loopback, never
+            # put on the home network in TLS's place.
+            from prometheus.web.tls import LOOPBACK, decide_lan
+            lan = decide_lan(config, web_bind.address, cert_ok=instance_cert_ok)
+            lan_tls = lan.plan
+            loopback_only: dict[str, str] = {}
+            if lan.loopback_only:
+                logger.error(
+                    "network.home_network is on but there is no instance certificate, so nothing is "
+                    "served on the home network: plain HTTP stays on this machine only (%s)", LOOPBACK)
+                loopback_only = {"api_host": LOOPBACK, "ws_host": LOOPBACK}
+            elif lan.plaintext_lan:
+                logger.warning(
+                    "network.home_network is on with no instance certificate, and network.allow_plaintext_lan "
+                    "is on: the home network is served PLAIN HTTP (tokens and chat readable on the Wi-Fi)")
             # Live recorder: give the web layer the daemon's SkillCreator
             # (signal_bus-wired) and the live SkillRegistry so trace uploads
             # persist through THE auto-skill write path and the running
@@ -2827,6 +3133,15 @@ async def run_daemon(args: argparse.Namespace) -> None:
                 web_skill_registry = ts.get_skill_registry() if ts else None
             except Exception:
                 web_skill_registry = None
+
+            # The desktop cockpit (computer-use v1.1 PR 6) rides the SignalBus:
+            # the binding, every step, the end of a task, thumbnails, and the
+            # desktop prompts' push to Beacon. SENTINEL builds the bus, and it
+            # ships off, so a daemon with computer use on and SENTINEL off had
+            # NO cockpit — Beacon never saw its own app pick. Computer use
+            # gets a bus of its own then; nothing else is wired to it.
+            if computer.runner is not None and "signal_bus" not in dir():
+                signal_bus = computer.cockpit_bus(telemetry=telemetry)
 
             if _web_refused:
                 # Token bootstrap failed and nothing is configured: do NOT bind
@@ -2865,6 +3180,10 @@ async def run_daemon(args: argparse.Namespace) -> None:
                     on_tools_changed=_on_tools_changed,
                     # Item 4: the checkpoint routes read/restore through the same store.
                     checkpoint_store=checkpoint_store,
+                    # A session purge retracts what was learned from the chat. Unbound
+                    # when the extractor block failed to come up, and the route says so.
+                    memory_store=memory_store if "memory_store" in dir() else None,
+                    wiki_compiler=wiki_compiler if "wiki_compiler" in dir() else None,
                     # The window the server actually reported, and the model it
                     # reported it for. Same two values the compactor and the
                     # Telegram /context command are built from, so every surface
@@ -2875,14 +3194,36 @@ async def run_daemon(args: argparse.Namespace) -> None:
                     backend_registry=backend_registry,
                     computer_integration=computer_integration,
                     computer_runner=computer.runner,
+                    hold_lifts=hold_lifts,
+                    bind=web_bind.address,
+                    bind_source=web_bind.source,
+                    # PUT /api/network edits the file THIS daemon read, --config included.
+                    config_path=_loaded_config_path(args.config),
                     api_port=api_port,
                     ws_port=ws_port,
+                    lan_tls=lan_tls,
+                    **loopback_only,
+                    request_restart=_request_restart,
                 ))
             if web_task is not None:
                 tasks.append(web_task)
-                logger.info("Web bridge started (REST :%d, WS :%d)", api_port, ws_port)
+                banner_port = api_port
+                logger.info(
+                    "Web bridge started (REST :%d, WS :%d, listening on %s)",
+                    api_port, ws_port, web_bind.describe(),
+                )
         except Exception as exc:
             logger.warning("Web bridge not available: %s", exc)
+
+    # The banner says only what is true by now: the port when the web bridge was launched, the
+    # model the server reported. Printed here, after the boot logging, so it is the last thing on the
+    # terminal before "daemon running". Nothing is printed unless stdout is a terminal.
+    show_banner(
+        port=banner_port,
+        model=model_name,
+        backend=model_config.get("provider", "llama_cpp"),
+        quiet=getattr(args, "quiet", False),
+    )
 
     # Managed tasks durability: resume file_watch/poll watchers and reap
     # orphaned process tasks left "running" by a previous daemon process, so no
@@ -2901,6 +3242,14 @@ async def run_daemon(args: argparse.Namespace) -> None:
     # Graceful shutdown
     logger.info("Shutting down...")
     archive.archive_event("daemon_shutdown")
+
+    # Pending approvals live in this process's memory, and nothing that asked survives it (a restart re-execs, and
+    # the workers are reaped on boot). Withdraw them now, while Telegram and the sockets can still say so, so no card
+    # waits on screen for an answer that can reach nothing.
+    from prometheus.permissions.approval_queue import withdraw_pending_for_shutdown
+
+    await withdraw_pending_for_shutdown([approval_queue if "approval_queue" in dir() else None,
+                                         getattr(computer, "channel", None), hold_lifts])
 
     if lsp_orchestrator:
         await lsp_orchestrator.shutdown_all()
@@ -2926,6 +3275,49 @@ async def run_daemon(args: argparse.Namespace) -> None:
 
     await asyncio.gather(*tasks, return_exceptions=True)
     logger.info("Prometheus daemon stopped")
+    return restart_requested
+
+
+def release_daemon_lock() -> None:
+    """The gateway's daemon lock, released (module level so a re-exec can drop it before the new image takes it)."""
+    from prometheus.gateway.status import release_daemon_lock as _release
+
+    _release()
+
+
+#: The environment at first startup, before the env file is loaded into it (``snapshot_startup_env``).
+_STARTUP_ENV: dict[str, str] | None = None
+
+
+def snapshot_startup_env() -> None:
+    """Remember the environment as it was at startup, before ``run_daemon`` loads the env file into it (with
+    setdefault: the real environment wins). A restart runs with THIS, so the env file is read again: re-exec'd
+    with the current environment, every value from the old file would count as real and a changed one (a rotated
+    token, a new key) would never be read."""
+    global _STARTUP_ENV
+    _STARTUP_ENV = dict(os.environ)
+
+
+def restart_argv() -> list[str]:
+    """This process's own command line, interpreter flags included (``sys.orig_argv``), for this interpreter."""
+    return [sys.executable, *sys.orig_argv[1:]]
+
+
+def reexec() -> None:
+    """Replace this process with a fresh daemon on the same command line (``POST /api/restart``).
+
+    Called by :func:`main` after ``run_daemon``'s ordinary graceful shutdown, with the environment of first startup
+    (:func:`snapshot_startup_env`), so the env file is read again. Same process, so launchd, systemd and
+    a terminal all keep it; the instance key is a file, so hello's ``fp`` is the same after it. The daemon lock is
+    released first so the new image can take it, and the log handlers are flushed (not closed: a test calls this).
+    """
+    release_daemon_lock()
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    env = _STARTUP_ENV if _STARTUP_ENV is not None else dict(os.environ)
+    os.execve(sys.executable, restart_argv(), env)
 
 
 # Log rotation. Deliberately constants rather than config keys: there is no
@@ -2936,8 +3328,8 @@ _LOG_MAX_BYTES = 64 * 1024 * 1024
 _LOG_BACKUPS = 5
 
 
-def main() -> None:
-    """CLI entry point."""
+def build_parser() -> argparse.ArgumentParser:
+    """The daemon's command line. A function so a test can hold it against what the parity traces recorded."""
     parser = argparse.ArgumentParser(description="Prometheus daemon")
     parser.add_argument(
         "--config", type=str, default=None, help="Path to prometheus.yaml"
@@ -2950,11 +3342,69 @@ def main() -> None:
     parser.add_argument(
         "--debug", action="store_true", help="Enable debug logging"
     )
+    parser.add_argument(
+        "-q", "--quiet", action="store_true",
+        help="Do not print the startup banner (also off: OARA_NO_BANNER=1, "
+             "and it is never printed when stdout is not a terminal)",
+    )
+    parser.add_argument(
+        "--bind", metavar="ADDRESS", default=None,
+        help="Address the web API and WebSocket bridge listen on (also in "
+             "setup mode): 127.0.0.1 for this machine only, or an IPv4/IPv6 "
+             "address, or 0.0.0.0 for every interface (the default). Overrides "
+             "PROMETHEUS_WEB_BIND and web.bind in prometheus.yaml. An invalid "
+             "value refuses to start.",
+    )
+    return parser
+
+
+def daemon_start_args(args: argparse.Namespace) -> dict[str, Any]:
+    """The arguments the ``daemon_start`` archive event records: ``vars(args)``, except an unset ``--bind`` and ``--quiet``.
+
+    The 12 parity traces record this dict and the CI replay compares the daemon's whole archive against them.
+    Adding ``--bind`` added ``bind: null`` to every run, so every trace "changed" while nothing the daemon
+    does had. An option that was not given has nothing to record. An explicit ``--bind`` is a fact about the
+    run and stays. Every other argument is recorded as it always was, null or not.
+    """
+    recorded = dict(vars(args))
+    if recorded.get("bind") is None:
+        recorded.pop("bind", None)
+    # Presentation only, like `bind` above: a run without it records what it always recorded.
+    if not recorded.get("quiet"):
+        recorded.pop("quiet", None)
+    return recorded
+
+
+def main() -> None:
+    """CLI entry point."""
+    # First thing: harden this process so another same-user process cannot
+    # inspect it (Linux; a no-op elsewhere — security/nondumpable.py). Done
+    # before anything else so it covers the whole lifetime of the process.
+    # Logged by run_daemon once logging exists. A restart's execve resets the
+    # flag, and the new image sets it again here.
+    from prometheus.security.nondumpable import make_nondumpable
+    make_nondumpable()
+    # Before anything loads the env file: what a restart re-execs with (POST /api/restart).
+    snapshot_startup_env()
+    parser = build_parser()
     args = parser.parse_args()
 
     log_level = logging.DEBUG if args.debug else logging.INFO
 
     from prometheus.security import install_log_redaction
+
+    # ── A named token file that gives no token: refuse to start ─────────
+    # Before setup mode and before the real boot, because both would carry on
+    # without it: setup mode would mint a token at the first pairing, and the
+    # real daemon would refuse only its web plane and keep running. A
+    # container gets the reason in its log and its restart policy instead.
+    from prometheus.config.api_token import ApiTokenFileError, token_from_file
+
+    try:
+        token_from_file()
+    except ApiTokenFileError as exc:
+        print(f"Refusing to start: {exc}", file=sys.stderr)
+        sys.exit(2)
 
     # ── Setup mode (Onboarding Phase 1) ─────────────────────────────────
     # No config anywhere → don't half-start on defaults (the old dead
@@ -2981,7 +3431,18 @@ def main() -> None:
             handlers=[logging.StreamHandler(sys.stdout)],
         )
         install_log_redaction()
-        result = run_setup_mode()
+        # Setup mode has no config, so no web.bind: --bind > PROMETHEUS_WEB_BIND >
+        # 0.0.0.0. Resolved BEFORE the server exists; a bad value never listens.
+        from prometheus.web.setup_server import resolve_setup_choice
+
+        try:
+            setup_bind = resolve_setup_choice(args.bind)
+        except BindError as exc:
+            print(f"{exc}", file=sys.stderr)
+            sys.exit(2)
+        # Nothing is known yet, no model and no confirmed listener: the wordmark alone.
+        show_banner(quiet=args.quiet)
+        result = run_setup_mode(bind=setup_bind)
         # Phase 2: POST /api/setup/complete exits the serve loop with a
         # restart sentinel. RE-CHECK for config — present now → fall
         # through into the normal daemon boot IN THIS SAME PROCESS (no
@@ -3044,10 +3505,17 @@ def main() -> None:
     from prometheus.config.load import ConfigReadError
 
     try:
-        asyncio.run(run_daemon(args))
+        restart = asyncio.run(run_daemon(args))
     except ConfigReadError as exc:
         print(f"{exc}", file=sys.stderr)
         sys.exit(1)
+    except BindError as exc:
+        # An address we cannot honour is a refusal, not a fallback. Exit 2, like
+        # an argparse usage error: the invocation or the config is wrong.
+        print(f"{exc}", file=sys.stderr)
+        sys.exit(2)
+    if restart:
+        reexec()
 
 
 if __name__ == "__main__":

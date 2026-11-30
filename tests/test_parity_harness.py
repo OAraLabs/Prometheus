@@ -525,7 +525,7 @@ _TC = ["tool_name", "success", "raw_model_output", "parsed_tool_call"]
 NATIVE = _tel(tool_calls=(_TC, [["code_run", 1, "", _RUN]]))
 FROM_TEXT_XML = _tel(tool_calls=(_TC, [["code_run", 1, _XML_REPLY, _RUN]]))
 FROM_TEXT_JSON = _tel(tool_calls=(_TC, [["code_run", 1, '{"name": "code_run", "arguments": {"command": "python test_calc.py"}}', _RUN]]))
-SERVED = "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+SERVED = "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf"
 _TOOLS = [{"type": "function", "function": {"name": "code_run", "parameters": {}}}]
 _TASK = {"role": "user", "content": "Begin the coding task. Repository root: /x. Start by exploring the relevant files."}
 CODE_REQ = [{"model": SERVED, "tools": _TOOLS, "tool_choice": "auto",
@@ -586,6 +586,9 @@ HOSTED_REQ = [{"system": "- Model: claude-haiku-4-5 (provider: anthropic) — th
 SWITCH_REQS = [{"messages": [{"content": "one"}]}, {"messages": [{"content": "title"}]},
                {"messages": [{"content": "two"}]}]
 MEMORY = {"home/.prometheus/MEMORY.md": "- the parity canary colour is teal"}
+# Since 0.9.21 a memory change asks the owner, and nothing in the harness can answer: the call is refused.
+MEMORY_REFUSED = _tel(tool_calls=(["tool_name", "error_type"], [["memory", "permission_denied"]]))
+MEMORY_DONE = _tel(tool_calls=(["tool_name", "error_type"], [["memory", None]]))
 
 
 def _undo(reply: str, *, after_undo: dict | None = None) -> list[dict]:
@@ -637,13 +640,16 @@ RECORDING_RULES = [
            labels=["primary", "primary", "alt"]), "one, two, three"),
       (_ev(steps=[_chat("one"), _chat("two"), _chat("three")],
            requests=SWITCH_REQS + SWITCH_REQS[1:2], labels=["primary", "primary", "alt", "primary"]),
-       "identical completion request")]),
+       "identical turn request")]),
     ("hosted_route", _ev(steps=[{"op": "model"}, _chat("Welcome to the harbor!")],
                          requests=HOSTED_REQ, labels=["hosted"]),
      [(_ev(steps=[{"op": "model"}, _chat("Welcome aboard!")], requests=HOSTED_REQ, labels=["hosted"]),
        "harbor")]),
-    ("memory_write", _ev(stores=MEMORY, steps=[_chat("Saved.")]),
-     [(_ev(stores=MEMORY, steps=[_chat("")]), "no final reply")]),
+    ("memory_write", _ev(stores=MEMORY_REFUSED, steps=[_chat("I couldn't save that: memory changes need your approval.")]),
+     [(_ev(stores=MEMORY_REFUSED, steps=[_chat("")]), "no final reply"),
+      (_ev(stores={}, steps=[_chat("Saved.")]), "no memory call"),
+      (_ev(stores=MEMORY_DONE, steps=[_chat("Saved.")]), "not refused"),
+      (_ev(stores={**MEMORY_REFUSED, **MEMORY}, steps=[_chat("Saved.")]), "holds the fact")]),
     ("tier_full", _ev(stores=_depot(), steps=_full(), requests=FULL_REQ),
      [(_ev(stores=_depot(), steps=_full(), requests=FULL_TOOLED_REQ), "native tools"),
       (_ev(stores=_depot(FULL_XML_ROWS[:1]), steps=_full(), requests=FULL_REQ), ">=2 executed"),
@@ -700,9 +706,9 @@ def test_the_tier_full_scenario_pins_the_served_model_to_full():
     from parity.runner import HARNESS_OVERRIDES
 
     tiers = BY_NAME["tier_full"].config["adapter"]["model_tiers"]
-    assert tiers == {"qwen3.8-27b": "full"}
-    assert "qwen3.8-27b" in SERVED.lower()
-    assert "qwen3.8-27b" not in HARNESS_OVERRIDES["backends"]["alt"]["model"].lower()
+    assert tiers == {"27b": "full"}
+    assert "27b" in SERVED.lower()
+    assert "qwen2.5:7b" in HARNESS_OVERRIDES["backends"]["alt"]["model"].lower()
 
 
 @pytest.mark.parametrize("after_undo", [UNDO_LEFT_A_CHANGE, UNDO_LEFT_A_FILE],

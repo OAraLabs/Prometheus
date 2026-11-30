@@ -39,26 +39,25 @@
      "content_json": {
       "$json": [
        {
-        "id": "LzZM4SPH7TdoTQdJCyl4Z2YvXclRHu3G",
+        "id": "bM5oRRijjdjegsqhogwYM8wpgmTHCblK",
         "input": {
          "content": "hello parity",
-         "path": "/tmp/prometheus-parity/ws/scratch/greeting.txt"
+         "path": "greeting.txt"
         },
         "name": "write_file",
         "type": "tool_use"
        },
        {
-        "id": "JLbHs9ke8reCQqbXNA12JuhVG0xg36oI",
+        "id": "ZP9X5VXczp22msFyn9K86l50DZdkIuIt",
         "input": {
-         "content": "widgets: 99\n",
-         "path": "/tmp/prometheus-parity/ws/scratch/inventory.txt"
+         "command": "cd /tmp/prometheus-parity/ws/scratch && if [ -f inventory.txt ]; then printf 'widgets: 99\\n' > inventory.txt; else printf 'widgets: 99\\n' > inventory.txt; fi && cat greeting.txt && echo '---' && cat inventory.txt"
         },
-        "name": "write_file",
+        "name": "bash",
         "type": "tool_use"
        }
       ]
      },
-     "is_trusted": false,
+     "is_trusted": true,
      "provenance": "user",
      "role": "assistant"
     },
@@ -69,13 +68,13 @@
        {
         "content": "Wrote /tmp/prometheus-parity/ws/scratch/greeting.txt",
         "is_error": false,
-        "tool_use_id": "LzZM4SPH7TdoTQdJCyl4Z2YvXclRHu3G",
+        "tool_use_id": "bM5oRRijjdjegsqhogwYM8wpgmTHCblK",
         "type": "tool_result"
        },
        {
-        "content": "Wrote /tmp/prometheus-parity/ws/scratch/inventory.txt",
+        "content": "hello parity---\nwidgets: 99",
         "is_error": false,
-        "tool_use_id": "JLbHs9ke8reCQqbXNA12JuhVG0xg36oI",
+        "tool_use_id": "ZP9X5VXczp22msFyn9K86l50DZdkIuIt",
         "type": "tool_result"
        }
       ]
@@ -85,59 +84,25 @@
      "role": "user"
     },
     {
-     "content": "",
+     "content": "Both files are in place:\n\n- `greeting.txt` → exactly `hello parity`\n- `inventory.txt` → overwritten to contain only the single line `widgets: 99`",
      "content_json": {
       "$json": [
        {
-        "id": "e1lNSazGEiJFae8VgsWDTlCrCUAcA23E",
-        "input": {
-         "command": "od -c greeting.txt && echo --- && od -c inventory.txt"
-        },
-        "name": "bash",
-        "type": "tool_use"
-       }
-      ]
-     },
-     "is_trusted": false,
-     "provenance": "user",
-     "role": "assistant"
-    },
-    {
-     "content": "",
-     "content_json": {
-      "$json": [
-       {
-        "content": "0000000   h   e   l   l   o       p   a   r   i   t   y\n0000014\n---\n0000000   w   i   d   g   e   t   s   :       9   9  \\n\n0000014",
-        "is_error": false,
-        "tool_use_id": "e1lNSazGEiJFae8VgsWDTlCrCUAcA23E",
-        "type": "tool_result"
-       }
-      ]
-     },
-     "is_trusted": false,
-     "provenance": "user",
-     "role": "user"
-    },
-    {
-     "content": "Done. `greeting.txt` contains exactly `hello parity` and `inventory.txt` now holds the single line `widgets: 99`.",
-     "content_json": {
-      "$json": [
-       {
-        "text": "Done. `greeting.txt` contains exactly `hello parity` and `inventory.txt` now holds the single line `widgets: 99`.",
+        "text": "Both files are in place:\n\n- `greeting.txt` → exactly `hello parity`\n- `inventory.txt` → overwritten to contain only the single line `widgets: 99`",
         "type": "text"
        }
       ]
      },
-     "is_trusted": false,
+     "is_trusted": true,
      "provenance": "user",
      "role": "assistant"
     },
     {
-     "content": "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — write_file: modified (-22 bytes)",
+     "content": "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: modified (-22 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: created (+12 bytes)",
      "content_json": {
       "$json": [
        {
-        "text": "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — write_file: modified (-22 bytes)",
+        "text": "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: modified (-22 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: created (+12 bytes)",
         "type": "text"
        }
       ]
@@ -148,7 +113,7 @@
     }
    ],
    "op": "chat",
-   "reply": "Done. `greeting.txt` contains exactly `hello parity` and `inventory.txt` now holds the single line `widgets: 99`.",
+   "reply": "Both files are in place:\n\n- `greeting.txt` → exactly `hello parity`\n- `inventory.txt` → overwritten to contain only the single line `widgets: 99`",
    "session": "desktop:parity-undo"
   },
   {
@@ -206,12 +171,6 @@
  "stores": {
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
-  },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
   },
   "home/.prometheus/checkpoints/blobs/19/19d70ba9a9361700cca7fa13c0bc307ec5a12a84d5311b4bcc8d3c2e37a83731": {
    "text": "widgets: 7\ngears: 3\nsprockets: 11\n"
@@ -325,6 +284,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -351,7 +336,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": [
       [
@@ -372,7 +358,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:2>",
@@ -383,21 +370,20 @@
        {
         "$json": [
          {
-          "id": "LzZM4SPH7TdoTQdJCyl4Z2YvXclRHu3G",
+          "id": "bM5oRRijjdjegsqhogwYM8wpgmTHCblK",
           "input": {
            "content": "hello parity",
-           "path": "/tmp/prometheus-parity/ws/scratch/greeting.txt"
+           "path": "greeting.txt"
           },
           "name": "write_file",
           "type": "tool_use"
          },
          {
-          "id": "JLbHs9ke8reCQqbXNA12JuhVG0xg36oI",
+          "id": "ZP9X5VXczp22msFyn9K86l50DZdkIuIt",
           "input": {
-           "content": "widgets: 99\n",
-           "path": "/tmp/prometheus-parity/ws/scratch/inventory.txt"
+           "command": "cd /tmp/prometheus-parity/ws/scratch && if [ -f inventory.txt ]; then printf 'widgets: 99\\n' > inventory.txt; else printf 'widgets: 99\\n' > inventory.txt; fi && cat greeting.txt && echo '---' && cat inventory.txt"
           },
-          "name": "write_file",
+          "name": "bash",
           "type": "tool_use"
          }
         ]
@@ -406,7 +392,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:3>",
@@ -419,13 +406,13 @@
          {
           "content": "Wrote /tmp/prometheus-parity/ws/scratch/greeting.txt",
           "is_error": false,
-          "tool_use_id": "LzZM4SPH7TdoTQdJCyl4Z2YvXclRHu3G",
+          "tool_use_id": "bM5oRRijjdjegsqhogwYM8wpgmTHCblK",
           "type": "tool_result"
          },
          {
-          "content": "Wrote /tmp/prometheus-parity/ws/scratch/inventory.txt",
+          "content": "hello parity---\nwidgets: 99",
           "is_error": false,
-          "tool_use_id": "JLbHs9ke8reCQqbXNA12JuhVG0xg36oI",
+          "tool_use_id": "ZP9X5VXczp22msFyn9K86l50DZdkIuIt",
           "type": "tool_result"
          }
         ]
@@ -434,93 +421,50 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:4>",
        "desktop:parity-undo",
        3,
        "assistant",
-       "",
+       "Both files are in place:\n\n- `greeting.txt` → exactly `hello parity`\n- `inventory.txt` → overwritten to contain only the single line `widgets: 99`",
        {
         "$json": [
          {
-          "id": "e1lNSazGEiJFae8VgsWDTlCrCUAcA23E",
-          "input": {
-           "command": "od -c greeting.txt && echo --- && od -c inventory.txt"
-          },
-          "name": "bash",
-          "type": "tool_use"
+          "text": "Both files are in place:\n\n- `greeting.txt` → exactly `hello parity`\n- `inventory.txt` → overwritten to contain only the single line `widgets: 99`",
+          "type": "text"
          }
         ]
        },
-       0,
+       36,
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:5>",
        "desktop:parity-undo",
        4,
        "user",
-       "",
+       "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: modified (-22 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: created (+12 bytes)",
        {
         "$json": [
          {
-          "content": "0000000   h   e   l   l   o       p   a   r   i   t   y\n0000014\n---\n0000000   w   i   d   g   e   t   s   :       9   9  \\n\n0000014",
-          "is_error": false,
-          "tool_use_id": "e1lNSazGEiJFae8VgsWDTlCrCUAcA23E",
-          "type": "tool_result"
-         }
-        ]
-       },
-       0,
-       "<time>",
-       0,
-       "user",
-       0
-      ],
-      [
-       "<uuid:6>",
-       "desktop:parity-undo",
-       5,
-       "assistant",
-       "Done. `greeting.txt` contains exactly `hello parity` and `inventory.txt` now holds the single line `widgets: 99`.",
-       {
-        "$json": [
-         {
-          "text": "Done. `greeting.txt` contains exactly `hello parity` and `inventory.txt` now holds the single line `widgets: 99`.",
+          "text": "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: modified (-22 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: created (+12 bytes)",
           "type": "text"
          }
         ]
        },
-       28,
-       "<time>",
-       0,
-       "user",
-       0
-      ],
-      [
-       "<uuid:7>",
-       "desktop:parity-undo",
-       6,
-       "user",
-       "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — write_file: modified (-22 bytes)",
-       {
-        "$json": [
-         {
-          "text": "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — write_file: modified (-22 bytes)",
-          "type": "text"
-         }
-        ]
-       },
-       55,
+       79,
        "<time>",
        0,
        "file_mutation_verifier",
-       1
+       1,
+       null
       ]
      ]
     },
@@ -539,16 +483,10 @@
        ""
       ],
       [
-       ""
+       "Both files are in place:\n\n- `greeting.txt` → exactly `hello parity`\n- `inventory.txt` → overwritten to contain only the single line `widgets: 99`"
       ],
       [
-       ""
-      ],
-      [
-       "Done. `greeting.txt` contains exactly `hello parity` and `inventory.txt` now holds the single line `widgets: 99`."
-      ],
-      [
-       "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — write_file: modified (-22 bytes)"
+       "[FILE MUTATION VERIFIER]\nFiles touched this turn:\n   ✓ /tmp/prometheus-parity/ws/scratch/greeting.txt — write_file: created (+12 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: modified (-22 bytes)\n   ✓ /tmp/prometheus-parity/ws/scratch/inventory.txt — redirect_write: created (+12 bytes)"
       ]
      ]
     },
@@ -573,7 +511,7 @@
       [
        1,
        {
-        "$bytes_sha256": "031ccfbab47c5d18",
+        "$bytes_sha256": "77d96e7f19c6ded3",
         "len": 2
        }
       ],
@@ -594,15 +532,15 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "0efc1a942b5280ad",
-        "len": 182
+        "$bytes_sha256": "c42f10ffdcd3b141",
+        "len": 222
        }
       ],
       [
        412316860417,
        {
-        "$bytes_sha256": "b50790793a7cdcb0",
-        "len": 246
+        "$bytes_sha256": "d432aeb468916ef2",
+        "len": 271
        }
       ]
      ]
@@ -637,28 +575,14 @@
       [
        4,
        {
-        "$bytes_sha256": "6e340b9cffb37a98",
+        "$bytes_sha256": "2f0fd1e89b8de1d5",
         "len": 1
        }
       ],
       [
        5,
        {
-        "$bytes_sha256": "6e340b9cffb37a98",
-        "len": 1
-       }
-      ],
-      [
-       6,
-       {
-        "$bytes_sha256": "4a64a107f0cb3253",
-        "len": 1
-       }
-      ],
-      [
-       7,
-       {
-        "$bytes_sha256": "ffe679bb831c95b6",
+        "$bytes_sha256": "a318c24216defe20",
         "len": 1
        }
       ]
@@ -784,6 +708,14 @@
      ],
      "rows": []
     },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
     "session_forks": {
      "columns": [
       "session_id",
@@ -876,7 +808,7 @@
       [
        2,
        "<time>",
-       "write_file",
+       "bash",
        "allow",
        2,
        "Auto-allowed (user-initiated)",
@@ -887,7 +819,7 @@
       [
        3,
        "<time>",
-       "bash",
+       "write_file",
        "allow",
        2,
        "Auto-allowed (user-initiated)",
@@ -941,7 +873,7 @@
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
      "tool_input_summary": "",
-     "tool_name": "write_file",
+     "tool_name": "bash",
      "trust_level": 2,
      "user_id": null
     },
@@ -952,7 +884,7 @@
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
      "tool_input_summary": "",
-     "tool_name": "bash",
+     "tool_name": "write_file",
      "trust_level": 2,
      "user_id": null
     },
@@ -1264,11 +1196,11 @@
        "desktop:parity-undo",
        "<turn:1>",
        0,
-       "<uuid:8>",
+       "<uuid:6>",
        "llama_cpp",
        "light",
-       32768,
-       "0ac69752b6f71969",
+       65536,
+       "ace59500b5eb5a30",
        "tool_call",
        2,
        0,
@@ -1283,34 +1215,15 @@
        "desktop:parity-undo",
        "<turn:1>",
        1,
-       "<uuid:9>",
+       "<uuid:7>",
        "llama_cpp",
        "light",
-       32768,
-       "0ac69752b6f71969",
-       "tool_call",
-       1,
-       0,
-       null,
-       "agent",
-       "beacon",
-       null
-      ],
-      [
-       3,
-       "<time>",
-       "desktop:parity-undo",
-       "<turn:1>",
-       2,
-       "<uuid:10>",
-       "llama_cpp",
-       "light",
-       32768,
-       "0ac69752b6f71969",
+       65536,
+       "ace59500b5eb5a30",
        "prose",
        0,
-       113,
-       "Done. `greeting.txt` contains exactly `hello parity` and `inventory.txt` now holds the single line `widgets: 99`.",
+       145,
+       "Both files are in place:\n\n- `greeting.txt` → exactly `hello parity`\n- `inventory.txt` → overwritten to contain only the single line `widgets: 99`",
        "agent",
        "beacon",
        null
@@ -1401,7 +1314,7 @@
      ],
      "rows": [
       [
-       "<uuid:11>",
+       "<uuid:8>",
        "<time>",
        "tool_registration",
        "TaskCreateTool",
@@ -1426,7 +1339,7 @@
        null
       ],
       [
-       "<uuid:12>",
+       "<uuid:9>",
        "<time>",
        "tool_registration",
        "GitHubSearchTool",
@@ -1451,7 +1364,7 @@
        null
       ],
       [
-       "<uuid:13>",
+       "<uuid:10>",
        "<time>",
        "tool_registration",
        "SymbioteScoutTool",
@@ -1476,7 +1389,7 @@
        null
       ],
       [
-       "<uuid:14>",
+       "<uuid:11>",
        "<time>",
        "tool_registration",
        "SymbioteHarvestTool",
@@ -1501,7 +1414,7 @@
        null
       ],
       [
-       "<uuid:15>",
+       "<uuid:12>",
        "<time>",
        "tool_registration",
        "SymbioteGraftTool",
@@ -1526,7 +1439,7 @@
        null
       ],
       [
-       "<uuid:16>",
+       "<uuid:13>",
        "<time>",
        "tool_registration",
        "SymbioteStatusTool",
@@ -1551,7 +1464,7 @@
        null
       ],
       [
-       "<uuid:17>",
+       "<uuid:14>",
        "<time>",
        "tool_registration",
        "SkillTool",
@@ -1576,7 +1489,7 @@
        null
       ],
       [
-       "<uuid:18>",
+       "<uuid:15>",
        "<time>",
        "tool_registration",
        "MemoryTool",
@@ -1601,7 +1514,7 @@
        null
       ],
       [
-       "<uuid:19>",
+       "<uuid:16>",
        "<time>",
        "tool_registration",
        "TodoWriteTool",
@@ -1626,7 +1539,7 @@
        null
       ],
       [
-       "<uuid:20>",
+       "<uuid:17>",
        "<time>",
        "tool_registration",
        "VaultSearchTool",
@@ -1651,7 +1564,7 @@
        null
       ],
       [
-       "<uuid:21>",
+       "<uuid:18>",
        "<time>",
        "tool_registration",
        "VaultReadTool",
@@ -1676,7 +1589,7 @@
        null
       ],
       [
-       "<uuid:22>",
+       "<uuid:19>",
        "<time>",
        "tool_registration",
        "AnatomyTool",
@@ -1701,7 +1614,7 @@
        null
       ],
       [
-       "<uuid:23>",
+       "<uuid:20>",
        "<time>",
        "tool_registration",
        "BrowserTool",
@@ -1726,7 +1639,7 @@
        null
       ],
       [
-       "<uuid:24>",
+       "<uuid:21>",
        "<time>",
        "tool_registration",
        "SessionsListTool",
@@ -1751,7 +1664,7 @@
        null
       ],
       [
-       "<uuid:25>",
+       "<uuid:22>",
        "<time>",
        "tool_registration",
        "SessionsSendTool",
@@ -1776,7 +1689,7 @@
        null
       ],
       [
-       "<uuid:26>",
+       "<uuid:23>",
        "<time>",
        "tool_registration",
        "SessionsSpawnTool",
@@ -1801,7 +1714,7 @@
        null
       ],
       [
-       "<uuid:27>",
+       "<uuid:24>",
        "<time>",
        "tool_registration",
        "TaskGetTool",
@@ -1826,7 +1739,7 @@
        null
       ],
       [
-       "<uuid:28>",
+       "<uuid:25>",
        "<time>",
        "tool_registration",
        "TaskListTool",
@@ -1851,7 +1764,7 @@
        null
       ],
       [
-       "<uuid:29>",
+       "<uuid:26>",
        "<time>",
        "tool_registration",
        "TaskUpdateTool",
@@ -1876,7 +1789,7 @@
        null
       ],
       [
-       "<uuid:30>",
+       "<uuid:27>",
        "<time>",
        "tool_registration",
        "TaskStopTool",
@@ -1901,7 +1814,7 @@
        null
       ],
       [
-       "<uuid:31>",
+       "<uuid:28>",
        "<time>",
        "tool_registration",
        "TaskOutputTool",
@@ -1926,7 +1839,7 @@
        null
       ],
       [
-       "<uuid:32>",
+       "<uuid:29>",
        "<time>",
        "tool_registration",
        "ImageGenerateTool",
@@ -1951,7 +1864,7 @@
        null
       ],
       [
-       "<uuid:33>",
+       "<uuid:30>",
        "<time>",
        "tool_registration",
        "KlingVideoTool",
@@ -1976,7 +1889,7 @@
        null
       ],
       [
-       "<uuid:34>",
+       "<uuid:31>",
        "<time>",
        "agent_loop",
        "tool_advertisement",
@@ -1984,18 +1897,20 @@
        "success",
        {
         "$json": {
-         "advertised": 12,
+         "advertised": 51,
+         "catalog": "stubs",
          "deferred_active": true,
          "profile": "full",
          "registered_total": 51,
-         "source": "auto → enabled (local provider, tier light)"
+         "source": "auto → enabled (local provider, tier light)",
+         "stubs": 41
         }
        },
        null,
        null,
        null,
        "desktop:parity-undo",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        null,
        null,
        null,
@@ -2004,7 +1919,7 @@
        null
       ],
       [
-       "<uuid:8>",
+       "<uuid:6>",
        "<time>",
        "agent_loop",
        "loop_round",
@@ -2012,15 +1927,15 @@
        "success",
        {
         "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "tool_calls"
         }
        },
-       6220,
-       101,
+       7503,
+       126,
        0,
        "desktop:parity-undo",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
        0,
        null,
@@ -2029,7 +1944,7 @@
        null
       ],
       [
-       "<uuid:9>",
+       "<uuid:7>",
        "<time>",
        "agent_loop",
        "loop_round",
@@ -2037,49 +1952,24 @@
        "success",
        {
         "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-         "stop_reason": "tool_calls"
-        }
-       },
-       6371,
-       39,
-       1,
-       "desktop:parity-undo",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       0,
-       6320,
-       null,
-       "<node>",
-       "local",
-       null
-      ],
-      [
-       "<uuid:10>",
-       "<time>",
-       "agent_loop",
-       "loop_round",
-       "<ms>",
-       "success",
-       {
-        "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "stop"
         }
        },
-       6507,
-       31,
-       2,
+       7674,
+       41,
+       1,
        "desktop:parity-undo",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
-       6409,
+       7628,
        null,
        "<node>",
        "local",
        null
       ],
       [
-       "<uuid:35>",
+       "<uuid:32>",
        "<time>",
        "session_titles",
        "generate",
@@ -2087,17 +1977,17 @@
        "success",
        {
         "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "stop"
         }
        },
-       128,
+       138,
        6,
        null,
        "desktop:parity-undo",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
-       0,
+       15,
        null,
        "<node>",
        "local",
@@ -2134,9 +2024,9 @@
      ],
      "rows": [
       [
-       "<uuid:36>",
+       "<uuid:33>",
        "<time>",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "write_file",
        1,
        0,
@@ -2148,14 +2038,14 @@
         "$json": {
          "input": {
           "content": "hello parity",
-          "path": "/tmp/prometheus-parity/ws/scratch/greeting.txt"
+          "path": "greeting.txt"
          },
          "name": "write_file"
         }
        },
        0,
        0,
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "desktop:parity-undo",
        {
         "$json": {
@@ -2195,110 +2085,16 @@
        "<node>",
        "<turn:1>",
        0,
-       "LzZM4SPH7TdoTQdJCyl4Z2YvXclRHu3G",
+       "bM5oRRijjdjegsqhogwYM8wpgmTHCblK",
        null,
        null,
        0,
        "Wrote /tmp/prometheus-parity/ws/scratch/greeting.txt"
       ],
       [
-       "<uuid:37>",
+       "<uuid:34>",
        "<time>",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       "write_file",
-       1,
-       0,
-       "<ms>",
-       null,
-       null,
-       "",
-       {
-        "$json": {
-         "input": {
-          "content": "widgets: 99\n",
-          "path": "/tmp/prometheus-parity/ws/scratch/inventory.txt"
-         },
-         "name": "write_file"
-        }
-       },
-       0,
-       0,
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       "desktop:parity-undo",
-       {
-        "$json": {
-         "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
-         "name": "write_file",
-         "parameters": {
-          "description": "Arguments for the file write tool.",
-          "properties": {
-           "content": {
-            "description": "Full file contents",
-            "title": "Content",
-            "type": "string"
-           },
-           "create_directories": {
-            "default": true,
-            "description": "Missing parent directories are created by default, so a write to a new folder succeeds without a preceding mkdir.",
-            "title": "Create Directories",
-            "type": "boolean"
-           },
-           "path": {
-            "description": "Path of the file to write",
-            "title": "Path",
-            "type": "string",
-            "x-prometheus-path": "file",
-            "x-prometheus-path-access": "write"
-           }
-          },
-          "required": [
-           "path",
-           "content"
-          ],
-          "title": "FileWriteToolInput",
-          "type": "object"
-         }
-        }
-       },
-       "<node>",
-       "<turn:1>",
-       0,
-       "JLbHs9ke8reCQqbXNA12JuhVG0xg36oI",
-       null,
-       null,
-       0,
-       "Wrote /tmp/prometheus-parity/ws/scratch/inventory.txt"
-      ],
-      [
-       "<uuid:38>",
-       "<time>",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       "_loop_transition",
-       1,
-       0,
-       null,
-       null,
-       null,
-       null,
-       null,
-       0,
-       0,
-       null,
-       "desktop:parity-undo",
-       null,
-       "<node>",
-       "<turn:1>",
-       0,
-       null,
-       null,
-       null,
-       null,
-       null
-      ],
-      [
-       "<uuid:39>",
-       "<time>",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "bash",
        1,
        0,
@@ -2309,14 +2105,14 @@
        {
         "$json": {
          "input": {
-          "command": "od -c greeting.txt && echo --- && od -c inventory.txt"
+          "command": "cd /tmp/prometheus-parity/ws/scratch && if [ -f inventory.txt ]; then printf 'widgets: 99\\n' > inventory.txt; else printf 'widgets: 99\\n' > inventory.txt; fi && cat greeting.txt && echo '---' && cat inventory.txt"
          },
          "name": "bash"
         }
        },
        0,
        0,
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "desktop:parity-undo",
        {
         "$json": {
@@ -2362,17 +2158,17 @@
        },
        "<node>",
        "<turn:1>",
-       1,
-       "e1lNSazGEiJFae8VgsWDTlCrCUAcA23E",
+       0,
+       "ZP9X5VXczp22msFyn9K86l50DZdkIuIt",
        null,
        null,
        0,
-       "0000000   h   e   l   l   o       p   a   r   i   t   y\n0000014\n---\n0000000   w   i   d   g   e   t   s   :       9   9  \\n\n0000014"
+       "hello parity---\nwidgets: 99"
       ],
       [
-       "<uuid:40>",
+       "<uuid:35>",
        "<time>",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "_loop_transition",
        1,
        0,
@@ -2388,7 +2184,7 @@
        null,
        "<node>",
        "<turn:1>",
-       1,
+       0,
        null,
        null,
        null,
@@ -2406,24 +2202,63 @@
      ],
      "rows": [
       [
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        {
         "$json": [
+         "agent",
+         "anatomy",
+         "ask_user",
          "bash",
+         "browser",
+         "cron_create",
+         "cron_delete",
+         "cron_list",
+         "dashboard",
+         "download_file",
          "edit_file",
+         "github_search",
          "glob",
          "grep",
+         "image_generate",
+         "lcm_describe",
+         "lcm_expand",
+         "lcm_expand_query",
+         "lcm_grep",
          "memory",
+         "message",
+         "notebook_edit",
          "read_file",
+         "sentinel_status",
+         "sessions_list",
+         "sessions_send",
+         "sessions_spawn",
          "skill",
+         "symbiote_graft",
+         "symbiote_harvest",
+         "symbiote_scout",
+         "symbiote_status",
          "task_create",
+         "task_get",
+         "task_list",
+         "task_output",
+         "task_stop",
+         "task_update",
+         "todo_write",
          "tool_search",
+         "tts",
+         "vault_read",
+         "vault_search",
+         "video_generate",
          "web_fetch",
          "web_search",
-         "write_file"
+         "wiki_compile",
+         "wiki_lint",
+         "wiki_query",
+         "write_file",
+         "youtube_transcript"
         ]
        },
-       12,
+       51,
        "<time>"
       ]
      ]
@@ -2460,12 +2295,12 @@
        "agent",
        "<time>",
        "<time>",
-       3,
-       19098,
-       171,
+       2,
+       15177,
+       167,
        {
         "$json": [
-         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+         "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf"
         ]
        },
        {
@@ -2475,7 +2310,7 @@
         ]
        },
        0,
-       2,
+       1,
        "prose",
        null,
        null,

@@ -71,7 +71,16 @@ from typing import Any, Awaitable, Callable, Mapping
 from pydantic import BaseModel
 
 from prometheus.computer.actions import schema_for
-from prometheus.computer.chooser import RuleChooser
+from prometheus.computer.chooser import (
+    KIND_CLICK,
+    KIND_KEY,
+    KIND_SET,
+    RuleChooser,
+    goal_key,
+    goal_kind_and_words,
+    is_single_action_goal,
+    normalise_key,
+)
 from prometheus.computer.discovery import (
     RESOLVED,
     AppIdentity,
@@ -82,6 +91,7 @@ from prometheus.computer.discovery import (
     resolve_window,
 )
 from prometheus.computer.door import (
+    AgentPaused,
     ComputerUseOff,
     InToolContext,
     IntegrationDown,
@@ -91,6 +101,13 @@ from prometheus.computer.door import (
 )
 from prometheus.computer.loop import VERB_FOR_TOOL_NAME, ComputerUseLoop
 from prometheus.computer.types import Observation
+#: PR 6b: the pre-capture tri-state, imported under local names so this module
+#: does not shadow its own `capture` verb.
+from prometheus.computer.thumbnails import (
+    CAPTURE as THUMB_CAPTURE,
+    NONE as THUMB_NONE,
+    SKIP as THUMB_SKIP,
+)
 from prometheus.engine.tool_context import in_tool_execution
 from prometheus.permissions.approval_queue import ApprovalResult
 from prometheus.permissions.approver import Approver, in_process
@@ -141,6 +158,30 @@ _ALWAYS_ASK_VERBS: frozenset[str] = frozenset({"type_text", "set_value",
 
 SCOPE_SESSION = "session"
 SCOPE_TASK = "task"
+
+#: The action kind each desktop tool performs, matched against the kind a
+#: single-action goal asks for (#668). The chooser never sees these names.
+_KIND_OF_TOOL = {
+    "computer_click": KIND_CLICK,
+    "computer_press_key": KIND_KEY,
+    "computer_set_value": KIND_SET,
+}
+
+def _ran_the_goals_action(candidate: Any, goal_kind: str | None,
+                          named_key: str | None) -> bool:
+    """Did the step that just ran perform the one action the goal named (#668)?
+
+    The step's kind must be the goal's kind: a click does not complete a fill.
+    A key goal needs the SAME key: "press tab" is met by a Tab press, not an
+    Escape press. Click and set goals are met by any step of their kind.
+    """
+    if candidate is None or _KIND_OF_TOOL.get(candidate.tool_name) != goal_kind:
+        return False
+    if goal_kind == KIND_KEY:
+        pressed = normalise_key(str((candidate.arguments or {}).get("key", "")))
+        return named_key is not None and pressed == named_key
+    return True
+
 
 OUTCOMES = ("done", "abstained", "stopped", "refused", "failed", "limit")
 
@@ -504,6 +545,13 @@ class SessionConsent:
         return True
 
 
+def _refuse_while_paused() -> None:
+    from prometheus.engine import pause as _pause
+
+    if _pause.current() is not None:
+        raise AgentPaused("Prometheus is paused. Nothing new starts until it is resumed.")
+
+
 class ComputerTaskRunner:
     """Every surface's door into a desktop task. See the module docstring."""
 
@@ -609,6 +657,7 @@ class ComputerTaskRunner:
                    by: Approver, surface: str) -> Binding:
         """A person picked ``app`` for ``session_id``. That IS the consent."""
         self._guard(by)
+        self.people.refuse_held_session(session_id)
         if scope not in (SCOPE_SESSION, SCOPE_TASK):
             raise ValueError(f"scope must be {SCOPE_SESSION!r} or {SCOPE_TASK!r}")
         res = await self._resolve(app)
@@ -622,7 +671,7 @@ class ComputerTaskRunner:
             target=target, app=res.app.name, scope=scope,
             set_by={"surface": surface, "by": by.label},
             created_at=now, expires_at=now + MAX_BINDING_SECONDS,
-            identity=AppIdentity.of(res.app))
+            identity=AppIdentity.of(res.app, res.window))
         self._bindings[session_id] = binding
         self._audit_note(by, f"computer binding {binding.binding_id} on: "
                              f"{binding.app} ({scope}) for {session_id}")
@@ -634,12 +683,18 @@ class ComputerTaskRunner:
         binding = self._bindings.get(session_id)
         if binding is not None and binding.expired(self._wall()):
             self._bindings.pop(session_id, None)
+            if self.live is not None:
+                self._spawn(self.live.binding_off(session_id, reason="expired"))
             return None
         return binding
 
     def unbind(self, session_id: str) -> bool:
         binding = self._bindings.pop(session_id, None)
         if binding is None:
+            # Nothing held here, but a client may still show a pick (one from
+            # before a restart): say "off" so it can pick again.
+            if self.live is not None:
+                self._spawn(self.live.binding_off(session_id, reason="cleared"))
             return False
         if self.live is not None:
             self._spawn(self.live.binding(binding, "off"))
@@ -659,6 +714,9 @@ class ComputerTaskRunner:
     ) -> ComputerTask:
         """Start a task. Returns at once; the task runs in the background."""
         self._guard(by)
+        self.people.refuse_held_session(session_id)
+        # Pause everything (engine/pause.py): no new desktop task from any door (Telegram's /computer yes included).
+        _refuse_while_paused()
         driver = await self._driver()
         target = inp.target or self._target()
         binding = self.binding_for(session_id)
@@ -685,6 +743,9 @@ class ComputerTaskRunner:
         if res.status != RESOLVED or res.app is None:
             raise NeedsConsent(res.question or f"{binding.app} is not on screen.",
                                options=res.options)
+        # Again after the last await: a pause that landed during the awaits above found nothing to stop, and
+        # nothing yields between here and the task being listed, where the pause's sweep will find it.
+        _refuse_while_paused()
         task = ComputerTask(
             task_id=uuid.uuid4().hex[:8], session_id=session_id,
             goal=inp.goal, app=binding.app, target=binding.target,
@@ -701,7 +762,7 @@ class ComputerTaskRunner:
                 chooser=str(getattr(chooser, "name", "rule")))
         task._handle = asyncio.create_task(
             self._run(task, driver, binding, res.app.pid, notify, chooser,
-                      identity=AppIdentity.of(res.app)),
+                      identity=AppIdentity.of(res.app, res.window)),
             name=f"computer-task-{task.task_id}")
         return task
 
@@ -770,6 +831,13 @@ class ComputerTaskRunner:
         history: list[str] = []
         reobserve = 0
         outcome, reason = "failed", ""
+        # #668: a goal that names one action ("press tab", "click save") is
+        # done once THAT action runs. Without this the loop had no notion of a
+        # finished goal and repeated the step to max_steps. "Met" means the
+        # action ran, not that its effect was verified.
+        single_action = is_single_action_goal(task.goal)
+        goal_kind = goal_kind_and_words(task.goal)[0]
+        named_key = goal_key(task.goal)
         try:
             while True:
                 if task.stop_requested:
@@ -798,15 +866,49 @@ class ComputerTaskRunner:
                 after_stop = (result.status == "executed"
                               and task.stop_requested)
                 if self.live is not None:
+                    # PR 6b: the thumbnail capture. It happens AFTER the step
+                    # executed and its verification is done — never for a
+                    # refused or abstained step, never while an approval is
+                    # pending, never for the call in flight at a stop (whose
+                    # outcome is unknown and whose owner asked us to stop).
+                    #
+                    # The pre-capture decision lives in livestream.thumbnail_plan
+                    # (one tested place), which asks viewer_count FIRST so a
+                    # task nobody is watching never captures at all — the
+                    # picture exists only to be watched.
+                    capture = None
+                    capture_app_names: tuple[str, ...] = ()
+                    thumb_skip: str | None = None
+                    plan, plan_reason = self._thumb_plan(
+                        task.session_id, status=result.status,
+                        after_stop=after_stop)
+                    if plan == THUMB_CAPTURE:
+                        capture_app_names = tuple(binding._app_names())
+                        capture = await self._capture(
+                            driver, task, binding, pid, window.window_id)
+                        if capture is None:
+                            # The driver call failed. capture_failed is the
+                            # honest reason — a picture we could not take is
+                            # not a picture we decided against for its content.
+                            thumb_skip = "capture_failed"
+                    elif plan == THUMB_SKIP:
+                        thumb_skip = plan_reason
                     await self._log_step(task, result, consent, picker,
                                          after_stop=after_stop,
-                                         started=step_started)
+                                         started=step_started,
+                                         capture=capture,
+                                         capture_app_names=capture_app_names,
+                                         thumbnail_skip=thumb_skip)
                 if result.status == "executed":
                     task.steps += 1
                     history = list(result.history)
                     reobserve = 0
                     if after_stop:
                         task.in_flight_at_stop = True
+                    elif single_action and _ran_the_goals_action(
+                            result.candidate, goal_kind, named_key):
+                        outcome, reason = "done", "the goal's one action ran"
+                        break
                     continue
                 if result.status == "reobserve":
                     reobserve += 1
@@ -872,7 +974,10 @@ class ComputerTaskRunner:
 
     async def _log_step(self, task: ComputerTask, result: Any,
                         consent: SessionConsent, picker: _StopAwareChooser,
-                        *, after_stop: bool, started: float) -> None:
+                        *, after_stop: bool, started: float,
+                        capture: Any = None,
+                        capture_app_names: Any = (),
+                        thumbnail_skip: str | None = None) -> None:
         candidate = result.candidate
         verb = (VERB_FOR_TOOL_NAME.get(candidate.tool_name)
                 if candidate is not None else None)
@@ -889,9 +994,53 @@ class ComputerTaskRunner:
                 verified=result.verified, after_stop=after_stop,
                 candidates_offered=result.candidates_offered,
                 duration_ms=int((self._clock() - started) * 1000),
-                reason=consent.fence_reason or result.reason)
+                reason=consent.fence_reason or result.reason,
+                capture=capture, capture_app_names=capture_app_names,
+                thumbnail_skip=thumbnail_skip)
         except Exception:  # noqa: BLE001 - the log never ends a task
             logger.debug("action log step failed", exc_info=True)
+
+    def _thumb_plan(self, session_id: str, *, status: str,
+                    after_stop: bool) -> tuple[str, str | None]:
+        """The pre-capture decision, asked of the action log.
+
+        Falls back to NONE (no thumbnail applies) when the log is not wired or
+        is an older object with no plan method — a missing sink must never
+        crash a desktop task, and "no picture" is the safe answer.
+        """
+        live = self.live
+        if live is None:
+            return THUMB_NONE, None
+        fn = getattr(live, "thumbnail_plan", None)
+        if fn is None:
+            return THUMB_NONE, None
+        try:
+            plan, reason = fn(session_id, status=status, after_stop=after_stop)
+            return plan, reason
+        except Exception:  # noqa: BLE001 - fail closed: no capture
+            logger.debug("thumbnail plan failed", exc_info=True)
+            return THUMB_NONE, None
+
+    async def _capture(self, driver: Any, task: ComputerTask, binding: Binding,
+                       pid: int, window_id: int) -> Any:
+        """One window-scoped capture, or None if the driver could not take it.
+
+        Off the event loop: the driver call is blocking I/O, and the whole
+        task runner is async. A failure is None, never an exception — a
+        thumbnail must not be able to end a desktop task.
+        """
+        try:
+            return await asyncio.to_thread(
+                driver.capture, task.target, binding.app, pid, window_id,
+                max_dimension=self._thumb_max_dimension())
+        except Exception:  # noqa: BLE001 - the picture never ends a task
+            logger.debug("thumbnail capture failed", exc_info=True)
+            return None
+
+    def _thumb_max_dimension(self) -> int:
+        cfg = getattr(self.live, "_thumb_config", None)
+        dim = getattr(cfg, "max_dimension", None)
+        return dim if isinstance(dim, int) and dim > 0 else 480
 
     async def _heartbeat(self, task: ComputerTask, notify) -> None:
         while True:

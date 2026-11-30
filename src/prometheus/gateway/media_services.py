@@ -12,6 +12,7 @@ against the pre-refactor tree).
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +41,19 @@ async def describe_image(image_path: str, *, provider: Any = None) -> str | None
     ``silent_failures`` telemetry row, so a chronically-broken vision path
     is countable instead of anecdotal.
     """
+    from prometheus.gateway.media_cache import cached_image
     from prometheus.tools.base import ToolExecutionContext
     from prometheus.tools.builtin.vision import VisionInput, VisionTool
 
+    # Only a picture a surface received and stored in the media cache (GHSA-v65x-3634-7pcm), never another path.
+    resolved = cached_image(image_path)
+    if resolved is None:
+        logger.warning("Vision refused %s: it is not a stored upload in the media cache", image_path)
+        return None
     tool = VisionTool()
+    # The resolved path, the one just checked: not the name again, which a link swapped in could redirect.
     arguments = VisionInput(
-        image_path=image_path, question="Describe this image in detail."
+        image_path=str(resolved), question="Describe this image in detail."
     )
     context = ToolExecutionContext(cwd=Path.cwd(), metadata={"provider": provider})
 
@@ -87,13 +95,22 @@ def _record_media_failure(
         logger.debug("media_services: record_silent_failure failed", exc_info=True)
 
 
-async def transcribe_audio(audio_path: str) -> str | None:
-    """Run audio through WhisperSTT for transcription. Returns None on failure."""
+async def transcribe_audio(
+    audio_path: str, config: dict[str, Any] | None = None,
+    notices: list[str] | None = None,
+) -> str | None:
+    """Run audio through WhisperSTT for transcription. Returns None on failure.
+
+    *config* is the gateway's loaded prometheus.yaml (for ``stt.url``). A
+    sentence for the person ("your speech-to-text server isn't answering",
+    "... is answering again") is appended to *notices*, for the gateway to send
+    to the chat.
+    """
     try:
         from prometheus.tools.builtin.whisper_stt import WhisperSTTTool, WhisperSTTInput
         from prometheus.tools.base import ToolExecutionContext
 
-        tool = WhisperSTTTool()
+        tool = WhisperSTTTool(config=config, notices=notices)
         result = await tool.execute(
             WhisperSTTInput(audio_path=audio_path),
             ToolExecutionContext(cwd=Path.cwd()),
@@ -103,6 +120,27 @@ async def transcribe_audio(audio_path: str) -> str | None:
     except Exception as exc:
         logger.debug("Whisper STT unavailable: %s", exc)
     return None
+
+
+def voice_input_available(config: dict[str, Any] | None = None) -> bool:
+    """Whether :func:`transcribe_audio` can work on this computer: a client offers voice input only when it can.
+
+    True when a remote speech-to-text server is set (``stt.url`` / ``whisper.url``, or a voice box the owner
+    approved), or when a local Whisper engine and ffmpeg are both installed (an upload is rarely WAV, and the
+    local engines are fed WAV). It says what is installed and configured, not that a remote server answers right
+    now: one that is down is said in the chat when it is used, as it is on every other surface.
+    """
+    from prometheus.infra.voice_remote import remote_settings
+    from prometheus.tools.builtin import whisper_stt
+
+    try:
+        if remote_settings("stt", config or {}) is not None:
+            return True
+    except (ValueError, TypeError):
+        # A bad stt.timeout_seconds: transcription would fail the same way, so voice is not offered, and the
+        # subscribe ack that asks this never fails because of it.
+        return False
+    return whisper_stt.whisper_engine_installed() and shutil.which("ffmpeg") is not None
 
 
 def truncate_for_context(
@@ -126,10 +164,10 @@ def truncate_for_context(
     # config is lower than the detected window, this path deliberately stays
     # conservative about how much document text it admits.
     from prometheus.context.budget import (
-        DEFAULT_RESERVED_OUTPUT,
         LEGACY_FALLBACK_LIMIT,
         resolve_effective_limit,
     )
+    from prometheus.providers.output_caps import reply_room
 
     server_ctx = getattr(provider, "server_context_size", None)
     _model = (prometheus_config.get("model") or {}).get("model") or None
@@ -155,8 +193,11 @@ def truncate_for_context(
     schema_chars = len(json.dumps(tool_registry.list_schemas()))
     tool_tokens = schema_chars // 4  # rough char-to-token ratio
 
-    reserved_output = (prometheus_config.get("context") or {}).get(
-        "reserved_output", DEFAULT_RESERVED_OUTPUT
+    # The reply room is the request's max_tokens, the one rule /context and
+    # the compactor use too (providers/output_caps.reply_room).
+    reserved_output, _ = reply_room(
+        prometheus_config, _model or "", local=bool(server_ctx), provider=provider,
+        window=ctx_limit, window_measured=bool(server_ctx),
     )
     # overhead = system prompt + tools + output reserve + conversation buffer
     overhead = prompt_tokens + tool_tokens + reserved_output + 500

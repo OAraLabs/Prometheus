@@ -11,6 +11,7 @@ checks a fresh install actually trips over:
 - API token set (auth ENABLED vs OPEN)
 - ~/.prometheus data dirs writable
 - whisper available when voice is enabled
+- a configured remote voice server (``stt.url`` / ``tts.url``) reachable
 
 Output is human-readable ✓/✗ lines; the exit code is nonzero when any
 check errors — "run oara doctor" is the eternal support answer.
@@ -25,6 +26,7 @@ import os
 import re
 import socket
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +34,7 @@ import httpx
 import yaml
 
 from prometheus.api.turn_errors import redact_url
-from prometheus.config.api_token import resolve_api_token
+from prometheus.config.api_token import TOKEN_FILE_ENV_VAR, ApiTokenFileError, resolve_api_token
 from prometheus.config.defaults import config_search_paths
 from prometheus.config.env_file import get_env_file_path, parse_env_file
 from prometheus.config.paths import (
@@ -45,9 +47,18 @@ from prometheus.infra.doctor import (
     ADVERTISED_TOOLS_ROW,
     DiagnosticCheck,
     always_loaded_case,
+    check_pause,
     check_router,
     yaml_error_summary,
 )
+from prometheus.web.bind import (
+    BindError,
+    app_install_lan_guard,
+    format_host_port,
+    is_all_interfaces,
+    resolve_bind,
+)
+from prometheus.web.loopback import is_loopback_address
 
 import logging
 
@@ -282,11 +293,29 @@ def check_inference(config: dict[str, Any], timeout: float = 5.0) -> tuple[Diagn
     # base_url is used for the REQUEST as written — userinfo included, since
     # httpx turns ``user:pass@`` into a Basic auth header. Only what is
     # DISPLAYED goes through redact_url below.
-    base_url = (model_cfg.get("base_url") or "http://localhost:8080").rstrip("/")
+    from prometheus.providers.openai_compat import models_url
+    from prometheus.providers.registry import local_server_headers, resolve_model_base_url
+
+    base_url = resolve_model_base_url(model_cfg)
+    try:
+        # A server started with a key (llama.cpp's --api-key) answers only with it.
+        headers = local_server_headers(model_cfg)
+    except ValueError as exc:
+        reach = DiagnosticCheck(
+            name="Inference", category="connectivity", status="error",
+            message=f"{provider} at {redact_url(base_url)}: {exc}",
+            fix=f"Add the key to {get_env_file_path()}, or clear model.api_key_env if the server takes none.",
+        )
+        model = DiagnosticCheck(
+            name="Model", category="model", status="error",
+            message="no model detected (the server's key is not set)",
+            fix=None,
+        )
+        return reach, model
     detected: list[str] = []
     error: str | None = None
     try:
-        resp = httpx.get(f"{base_url}/v1/models", timeout=timeout)
+        resp = httpx.get(models_url(base_url), timeout=timeout, headers=headers)
         resp.raise_for_status()
         detected = [str(m.get("id", "")) for m in resp.json().get("data", [])]
     except Exception as exc:
@@ -369,9 +398,114 @@ def check_web_port(config: dict[str, Any], timeout: float = 3.0) -> DiagnosticCh
     )
 
 
+def _lan_at_next_boot(config: Mapping[str, Any], address: str) -> Any:
+    """What the daemon's next boot does with the home network on *address*: ``web/tls.decide_lan``, the call
+    the boot makes, with the certificate predicted the way the boot makes it. The boot makes the instance key if
+    there is none, then the certificate over it; only a key that is there and cannot be read leaves no
+    certificate. The Web bind and Home network rows both read this, so they cannot disagree about TLS.
+    """
+    from prometheus.config.instance_key import INSTANCE_KEY_FILENAME
+    from prometheus.config.paths import node_dir_path
+    from prometheus.web.tls import decide_lan, tls_ready
+
+    key = node_dir_path() / INSTANCE_KEY_FILENAME
+    return decide_lan(config, address, cert_ok=tls_ready() or not key.exists())
+
+
+def check_web_bind(
+    config: dict[str, Any], *, env: Mapping[str, str] | None = None,
+) -> DiagnosticCheck | None:
+    """Which interface will the web API listen on, and is that plain HTTP on all of them?
+
+    Resolves ``PROMETHEUS_WEB_BIND`` > ``web.bind`` > the default exactly as the
+    daemon does (:func:`prometheus.web.bind.resolve_bind`, then the Mac app's
+    :func:`~prometheus.web.bind.app_install_lan_guard`). It cannot see a
+    ``--bind`` flag given to a daemon that is already running, so the warning
+    says what the CONFIGURATION asks for and notes that a flag overrides it.
+    Returns ``None`` when the web API is off (the Web row already says so).
+    """
+    web_cfg = config.get("web", {}) or {}
+    if not web_cfg.get("enabled", False):
+        return None
+    try:
+        resolved = resolve_bind(config, env=env)
+    except BindError as exc:
+        return DiagnosticCheck(
+            name="Web bind", category="connectivity", status="error",
+            message=f"{exc} The daemon will refuse to start.",
+            fix="Set web.bind to an IPv4/IPv6 address or localhost, or remove it "
+                "(and check PROMETHEUS_WEB_BIND).",
+        )
+    guarded = app_install_lan_guard(resolved, config, env=env, quiet=True)
+    if guarded != resolved:
+        return DiagnosticCheck(
+            name="Web bind", category="connectivity", status="ok",
+            message=f"web API listens on {guarded.address} — this machine only: {resolved.describe()} asks for "
+                    "the network, and on the Mac app plain HTTP stays on this Mac unless network.home_network "
+                    "(TLS on the home network) or network.allow_plaintext_lan (plain HTTP, by choice) is on",
+        )
+    from prometheus.web.tls import LOOPBACK
+
+    lan = _lan_at_next_boot(config, resolved.address)
+    if lan.plan is not None:
+        return DiagnosticCheck(
+            name="Web bind", category="connectivity", status="ok",
+            message=f"home network over TLS: the web API listens on "
+                    f"{format_host_port(lan.plan.host, lan.plan.api_port)} (WebSocket port {lan.plan.ws_port}) "
+                    f"over TLS, {resolved.describe()}; plain HTTP stays on {LOOPBACK} (this machine only)",
+        )
+    if lan.loopback_only:
+        return DiagnosticCheck(
+            name="Web bind", category="connectivity", status="ok",
+            message=f"web API listens on {LOOPBACK} only — this machine only: network.home_network asks for "
+                    f"{resolved.describe()}, and with no TLS nothing is served there (see the Home network row)",
+        )
+    address = resolved.address
+    if is_all_interfaces(address):
+        if resolved.source == "default":
+            # Nobody chose this: web.bind is unset (a deployment that predates the
+            # loopback default for new installs) and --bind/the environment did not ask.
+            return DiagnosticCheck(
+                name="Web bind", category="connectivity", status="warning",
+                message=f"web.bind is not set, so the web API will listen on all interfaces "
+                        f"({address}) over plain HTTP (no TLS) — anyone who can reach this "
+                        "machine's network address can reach it; the bearer token is the only "
+                        "access control (a daemon started with --bind overrides this)",
+                fix="Set web.bind: 127.0.0.1 in prometheus.yaml to listen on this machine "
+                    "only, or a specific interface address (a tailnet address, say) to narrow "
+                    "it; set web.bind: 0.0.0.0 to keep every interface on purpose.",
+            )
+        # Somebody asked for every interface: that is a decision, not a finding. Still say
+        # what it is, so the row never reads as if the exposure were smaller than it is.
+        return DiagnosticCheck(
+            name="Web bind", category="connectivity", status="ok",
+            message=f"web API listens on all interfaces, {resolved.describe()}, over plain "
+                    "HTTP (no TLS) — anyone who can reach this machine's network address "
+                    "can reach it; the bearer token is the only access control",
+        )
+    if is_loopback_address(address):
+        return DiagnosticCheck(
+            name="Web bind", category="connectivity", status="ok",
+            message=f"web API listens on {address} — this machine only "
+                    f"(from {resolved.source})",
+        )
+    return DiagnosticCheck(
+        name="Web bind", category="connectivity", status="ok",
+        message=f"web API listens on {address} only, over plain HTTP (no TLS) "
+                f"(from {resolved.source})",
+    )
+
+
 def check_token(config: dict[str, Any]) -> DiagnosticCheck:
     """API token configured?"""
-    token, source = resolve_api_token(config)
+    try:
+        token, source = resolve_api_token(config)
+    except ApiTokenFileError as exc:
+        return DiagnosticCheck(
+            name="API token", category="connectivity", status="error",
+            message=str(exc),
+            fix=f"Put the token in the file {TOKEN_FILE_ENV_VAR} names, or unset it.",
+        )
     if token:
         return DiagnosticCheck(
             name="API token", category="connectivity", status="ok",
@@ -383,6 +517,36 @@ def check_token(config: dict[str, Any]) -> DiagnosticCheck:
         fix="Run `oara token rotate` (the daemon also mints one "
             "automatically on first start with web enabled).",
     )
+
+
+def check_token_location(config: dict[str, Any]) -> DiagnosticCheck:
+    """Is the API token somewhere a floored shell can still read it?
+
+    ``check_token`` says whether there is a token; this says where it sits. ``web.api_token`` in prometheus.yaml,
+    a ``PROMETHEUS_API_TOKEN_FILE`` outside ``~/.config/*/*env`` and a moved env file all leave it readable by
+    the agent's shell even with the read floor on — and the token reaches every authenticated route. Without
+    an active read floor every place is readable alike, so the row says that instead of judging.
+    """
+    from prometheus.config.api_token import read_floor_is_active, token_location_fix, token_location_warning
+
+    name = "API token location"
+    try:
+        active = read_floor_is_active(config)
+    except Exception as exc:  # noqa: BLE001 — a doctor row, never a doctor crash
+        return DiagnosticCheck(name=name, category="connectivity", status="info",
+                               message=f"not checked: the bash read floor could not be probed ({exc})")
+    if not active:
+        return DiagnosticCheck(
+            name=name, category="connectivity", status="info",
+            message="not judged: the bash read floor is not active, so the shell can read every place a token "
+                    "could be (see the Bash read floor row)",
+        )
+    message = token_location_warning(config, read_floor_active=True)
+    if message:
+        return DiagnosticCheck(name=name, category="connectivity", status="warning", message=message,
+                               fix=token_location_fix())
+    return DiagnosticCheck(name=name, category="connectivity", status="ok",
+                           message="the token is only where the bash read floor keeps the shell out")
 
 
 def check_dirs_writable() -> DiagnosticCheck:
@@ -602,6 +766,37 @@ def check_gateways(config: dict[str, Any]) -> list[DiagnosticCheck]:
     return [telegram, slack, discord]
 
 
+def check_approval_channel(config: dict[str, Any]) -> DiagnosticCheck:
+    """Can anything answer an approval prompt? The same answer as the daemon's startup warning
+    (permissions/approval_channel.py): ``approval_queue.enabled`` ships false, and without a queue every call that
+    needs an approval is refused in seconds."""
+    from prometheus.permissions.approval_channel import approval_channel_gap
+
+    name = "Approval prompts"
+    gap = approval_channel_gap(config)
+    if gap is None:
+        return DiagnosticCheck(name=name, category="connectivity", status="ok",
+                               message="an approval can be answered (or this mode asks nothing)")
+    return DiagnosticCheck(name=name, category="connectivity", status="warning", message=gap.message, fix=gap.fix)
+
+
+def check_gateway_owners(config: dict[str, Any]) -> list[DiagnosticCheck]:
+    """One row per enabled chat gateway with no owner named, saying what that means and which key to set.
+
+    The owner is the only person who may approve tool calls or teach Prometheus from a chat; everyone else in an
+    allowed chat may still chat. Same answer as the daemon's startup warning (gateway/owners.py).
+    """
+    from prometheus.gateway.owners import ownerless_gateways
+
+    return [
+        DiagnosticCheck(
+            name=f"{gap.gateway} owner", category="connectivity", status="warning",
+            message=gap.message, fix=gap.fix,
+        )
+        for gap in ownerless_gateways(config)
+    ]
+
+
 def check_advertised_tools(config: dict[str, Any]) -> DiagnosticCheck:
     """How many tools the model is actually OFFERED (FIRSTLIGHT FL-2u / A).
 
@@ -626,11 +821,15 @@ def check_advertised_tools(config: dict[str, Any]) -> DiagnosticCheck:
         # the process-wide shell floor (security/shell_floor.py), and a
         # registry built from an empty section would wire the shipped defaults
         # over the operator's in any process that later runs a model shell.
-        registry = create_tool_registry(config.get("security") or {})
+        from prometheus.memory.learning_switch import extraction_enabled
+
+        registry = create_tool_registry(
+            config.get("security") or {}, memory_extraction=extraction_enabled(config))
         loader = DynamicToolLoader(registry, deferred)
-        advertised = sorted(
-            s.get("name") for s in loader.schemas_for_run(True)
-        )
+        # What a local (deferred) run offers: under local_catalog "stubs"
+        # every tool, some as stubs; under "names" the always_loaded set.
+        full, stubs = loader.offered_for_run(True)
+        advertised = sorted(full + stubs)
         total = len(registry.list_tools())
     except Exception as exc:  # diagnostics must never crash the doctor
         return DiagnosticCheck(
@@ -649,9 +848,16 @@ def check_advertised_tools(config: dict[str, Any]) -> DiagnosticCheck:
                 "config to get the shipped set, or list the tools you want "
                 "advertised.",
         )
+    case_status, case_text, case_fix = always_loaded_case(config)
+    if stubs:
+        return DiagnosticCheck(
+            name=ADVERTISED_TOOLS_ROW, category="resources", status=case_status,
+            message=f"{len(advertised)} of {total} registered offered to a local model "
+                    f"({len(full)} with their full schema, {len(stubs)} as stubs) — {case_text}",
+            fix=case_fix,
+        )
     preview = ", ".join(advertised[:6])
     more = f" (+{len(advertised) - 6} more)" if len(advertised) > 6 else ""
-    case_status, case_text, case_fix = always_loaded_case(config)
     return DiagnosticCheck(
         name=ADVERTISED_TOOLS_ROW, category="resources", status=case_status,
         message=f"{len(advertised)} of {total} registered offered to the "
@@ -958,13 +1164,13 @@ def check_bash_floors(config: dict[str, Any]) -> list[DiagnosticCheck]:
                 message=f"mode 'off' — {off_message}",
             )
         if state == C.STATE_UNSUPPORTED:
-            # "auto" on a platform with no AppArmor (macOS). INFO, not a
+            # "auto" on a platform with neither AppArmor nor sandbox-exec. INFO, not a
             # warning, and no fix: there is nothing to load, and a row nobody
             # can clear is how a report gets ignored. Said, not alarmed.
             return DiagnosticCheck(
                 name=name, category="platform", status="info",
-                message=f"mode {mode!r} — unsupported on this platform (no "
-                        f"AppArmor). {off_message}",
+                message=f"mode {mode!r} — unsupported on this platform (neither "
+                        f"AppArmor nor sandbox-exec). {off_message}",
             )
         if state == C.STATE_NO_WORKSPACE:
             return DiagnosticCheck(
@@ -1163,6 +1369,27 @@ def check_trajectory_export(config: dict[str, Any]) -> DiagnosticCheck:
     )
 
 
+def check_memory_extraction(config: dict[str, Any]) -> DiagnosticCheck:
+    """Is memory learned from chats? (``memory.extraction.enabled``)
+
+    Either answer is a choice, so both are ``ok``; the row exists so the choice
+    is visible without reading the config.
+    """
+    from prometheus.memory.learning_switch import extraction_enabled
+
+    if extraction_enabled(config):
+        return DiagnosticCheck(
+            name="Memory extraction", category="resources", status="ok",
+            message="on — facts are learned from chats into memory.db and the wiki, "
+                    "and the model has the memory tool",
+        )
+    return DiagnosticCheck(
+        name="Memory extraction", category="resources", status="ok",
+        message="off (memory.extraction.enabled: false) — nothing is learned from "
+                "chats; recall, /note and the memory editor still work",
+    )
+
+
 def check_whisper(config: dict[str, Any]) -> DiagnosticCheck:
     """Whisper available when voice is enabled?"""
     whisper_cfg = config.get("whisper", {}) or {}
@@ -1188,6 +1415,154 @@ def check_whisper(config: dict[str, Any]) -> DiagnosticCheck:
     )
 
 
+def check_voice_remotes(
+    config: dict[str, Any], timeout: float = 5.0,
+) -> list[DiagnosticCheck]:
+    """One row per configured remote voice server: does it answer?
+
+    No row when ``stt.url`` / ``tts.url`` are unset — local voice is the
+    default, not a missing piece. An unreachable server is a warning because
+    voice still works on the local engines; a refused key is an error because
+    it will not fix itself, matching the ERROR the daemon logs for it.
+    """
+    from prometheus.infra.voice_remote import KINDS, probe, remote_settings
+
+    rows: list[DiagnosticCheck] = []
+    for kind in KINDS:
+        settings = remote_settings(kind, config)
+        if settings is None:
+            continue
+        name = f"Remote {kind.upper()}"
+        shown = settings.shown_url()
+        state, status = probe(settings, timeout=timeout)
+        if state == "ok":
+            rows.append(DiagnosticCheck(
+                name=name, category="connectivity", status="ok",
+                message=f"reachable at {shown}",
+            ))
+        elif state == "refused":
+            rows.append(DiagnosticCheck(
+                name=name, category="connectivity", status="error",
+                message=f"{shown} refused the key (HTTP {status}) — "
+                        f"{settings.label} falls back to the local engine",
+                fix=(f"Save a new key for speech backend {settings.backend_id} from the app (Voice settings)."
+                     if settings.backend_id else
+                     f"Check ${settings.api_key_env} in the environment or {get_env_file_path()}."),
+            ))
+        else:
+            why = f"HTTP {status}" if status else "no answer"
+            rows.append(DiagnosticCheck(
+                name=name, category="connectivity", status="warning",
+                message=f"not reachable at {shown} ({why}) — "
+                        f"{settings.label} falls back to the local engine",
+                fix=(f"Start the voice server, or change speech backend {settings.backend_id} from the app."
+                     if settings.backend_id else
+                     f"Start the voice server, or fix {kind}.url in prometheus.yaml (empty = local only)."),
+            ))
+    return rows
+
+
+def check_pairing_telegram(config: dict[str, Any]) -> DiagnosticCheck | None:
+    """Telegram prompts for pairing requests are opt-in; say so when they are on but nothing could get one.
+
+    ``None`` (no row) while ``pairing.telegram_prompts`` is off, which is the default: a feature that is
+    off needs no line. On, the daemon would send nothing when the Telegram gateway is off or no private chat
+    (a positive id; a group is never used) is in ``gateway.allowed_chat_ids``, and the owner who asked for
+    prompts needs to be told that rather than discover it when a device is waiting.
+    """
+    from prometheus.config.pair_requests import PairingSettings
+    from prometheus.config.shipped_defaults import resolve_allowed_chat_ids, resolve_telegram_enabled
+
+    if not PairingSettings.from_config(config).telegram_prompts:       # the one reader of the key
+        return None
+
+    gw = config.get("gateway", {}) or {}
+    name = "Pairing prompts (Telegram)"
+    if not resolve_telegram_enabled(gw):
+        return DiagnosticCheck(
+            name=name, category="connectivity", status="warning",
+            message="pairing.telegram_prompts is on, but the Telegram gateway is not enabled, so no pairing "
+                    "prompt will be sent",
+            fix="Set gateway.telegram_enabled: true (and a bot token), or set pairing.telegram_prompts: false.",
+        )
+    private = [chat for chat in resolve_allowed_chat_ids(gw) if chat > 0]
+    if not private:
+        return DiagnosticCheck(
+            name=name, category="connectivity", status="warning",
+            message="pairing.telegram_prompts is on, but gateway.allowed_chat_ids has no private chat (a "
+                    "positive id; a group is never used), so no pairing prompt will be sent",
+            fix="Add your own chat id to gateway.allowed_chat_ids (get it from @userinfobot).",
+        )
+    return DiagnosticCheck(
+        name=name, category="connectivity", status="ok",
+        message=f"a device asking to join is sent to {len(private)} private chat"
+                f"{'' if len(private) == 1 else 's'}, as plain text with Approve / Deny buttons",
+    )
+
+
+def check_network_discovery(
+    config: dict[str, Any], *, env: Mapping[str, str] | None = None,
+) -> DiagnosticCheck | None:
+    """Home network mode: can it work, is it safe, and will the daemon announce itself?
+
+    ``None`` (no row) unless the owner asked for it with ``network.home_network``: a machine that never did
+    has nothing to report beyond the Web bind row. Resolves the bind the way the daemon does, so it cannot
+    disagree with the Web bind row, and TLS the way the daemon's next boot will (pairing PR 5): a LAN bind with
+    an instance key it can read, or none yet (the daemon makes it, then the certificate over it), is TLS. Only a
+    key that is there and cannot be read leaves no TLS; plain HTTP on the LAN is then the owner's own say-so.
+    """
+    import importlib.util
+
+    from prometheus.config.instance_key import INSTANCE_KEY_FILENAME
+    from prometheus.config.paths import node_dir_path
+    from prometheus.web.network import HOME, THIS_MAC, NetworkSettings, describe
+
+    settings = NetworkSettings.from_config(config)             # the one reader of these keys
+    if not settings.home_network:
+        return None
+    try:
+        resolved = resolve_bind(config, env=env)
+    except BindError:
+        return None                                            # the Web bind row already says the daemon will not start
+    plan = _lan_at_next_boot(config, resolved.address).plan
+    key = node_dir_path() / INSTANCE_KEY_FILENAME
+    state = describe(resolved.address, resolved.source, settings, tls=plan is not None)
+    name = "Home network"
+    if state.mode == THIS_MAC:
+        return DiagnosticCheck(
+            name=name, category="connectivity", status="warning",
+            message=f"network.home_network is on, but the daemon listens on {resolved.address} (this machine "
+                    "only), so nothing on the home network can reach it",
+            fix="Choose home network in Beacon (it also widens web.bind), set web.bind: 0.0.0.0 or a LAN "
+                "address, or set network.home_network: false.",
+        )
+    if state.mode != HOME:
+        return DiagnosticCheck(
+            name=name, category="connectivity", status="warning",
+            message=f"network.home_network is on, but the instance key ({key}) cannot be read, so there is no "
+                    "TLS, and network.allow_plaintext_lan is off: nothing is served on the home network (plain "
+                    "HTTP stays on this machine only) and it will not announce itself",
+            fix="The daemon's log says why the key cannot be read. To accept plain HTTP on a network you trust, "
+                "set network.allow_plaintext_lan: true; or set network.home_network: false.",
+        )
+    if plan is not None and state.tls_enabled:
+        notes = [f"home network mode over TLS (REST on port {plan.api_port}, WebSocket on {plan.ws_port}); "
+                 "plain HTTP stays on this machine only"]
+    else:
+        notes = ["home network mode over plain HTTP (no TLS): a device's token and everything it sends cross the "
+                 "Wi-Fi unencrypted"]
+    fix: str | None = None
+    if not settings.mdns:
+        notes.append("discovery.mdns is off, so it will not announce itself")
+    elif importlib.util.find_spec("zeroconf") is None:
+        notes.append("the zeroconf library is not installed, so it will not announce itself")
+        fix = "pip install 'oara-prometheus[discovery]' (the [discovery] extra), then restart the daemon."
+    else:
+        notes.append("it announces itself as _prometheus._tcp on private addresses")
+    status = "ok" if state.tls_enabled and fix is None else "warning"
+    return DiagnosticCheck(name=name, category="connectivity", status=status, message="; ".join(notes), fix=fix)
+
+
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
@@ -1201,6 +1576,9 @@ def run_extended_checks(
     """The Phase 0 onboarding checks (config check computed by the caller)."""
     reach, model = check_inference(config, timeout=timeout)
     router = check_router(config)
+    bind_row = check_web_bind(config)
+    pairing_row = check_pairing_telegram(config)
+    network_row = check_network_discovery(config)
     return [
         config_check,
         *([router] if router is not None else []),
@@ -1208,15 +1586,24 @@ def run_extended_checks(
         reach,
         model,
         check_web_port(config),
+        *([bind_row] if bind_row is not None else []),
+        *([pairing_row] if pairing_row is not None else []),
+        *([network_row] if network_row is not None else []),
         check_token(config),
+        check_token_location(config),
         *check_gateways(config),
+        *check_gateway_owners(config),
+        check_approval_channel(config),
         check_advertised_tools(config),
         check_coding_sandbox(config),
         *check_bash_floors(config),
         *check_operator_hooks(config),
         check_config_pins(),
         check_trajectory_export(config),
+        check_memory_extraction(config),
         check_whisper(config),
+        *check_voice_remotes(config, timeout=timeout),
+        check_pause(),
     ]
 
 
@@ -1230,15 +1617,7 @@ def run_anatomy_checks(config: dict[str, Any]) -> list[DiagnosticCheck]:
         from prometheus.infra.anatomy import AnatomyScanner
         from prometheus.infra.doctor import Doctor
 
-        model_cfg = config.get("model", {}) or {}
-        anatomy_cfg = config.get("anatomy", {}) or {}
-        scanner = AnatomyScanner(
-            llama_cpp_url=model_cfg.get("base_url", "http://localhost:8080"),
-            ollama_url=model_cfg.get("fallback_url", "http://localhost:11434"),
-            inference_engine=model_cfg.get("provider", "llama_cpp"),
-            ssh_user=anatomy_cfg.get("ssh_user"),
-            ssh_key=anatomy_cfg.get("ssh_key"),
-        )
+        scanner = AnatomyScanner.from_config(config)
 
         async def _scan_and_diagnose():
             state = await scanner.scan()
@@ -1249,14 +1628,16 @@ def run_anatomy_checks(config: dict[str, Any]) -> list[DiagnosticCheck]:
         for check in report.checks:
             # The extended checks above already cover these with the
             # documented search order / live probe — don't double-report
-            # (the class's Config check is also repo-root-relative, which
-            # is wrong for pip installs). "Telegram" is superseded by the
+            # (check_config also catches a config that is not a mapping).
+            # "Telegram" is superseded by the
             # per-gateway checks (SPRINT G3). "Router" is the same
             # check_router row the extended checks already carry, and
             # "Advertised tools" is check_advertised_tools' row, which adds
-            # the count of tools actually offered to the same case.
+            # the count of tools actually offered to the same case. "Pause" is
+            # check_pause, which the extended checks carry so it shows without
+            # the scan.
             if check.name in ("Config", "Inference", "Model", "Whisper STT",
-                              "Telegram", "Router", ADVERTISED_TOOLS_ROW):
+                              "Telegram", "Router", "Pause", ADVERTISED_TOOLS_ROW):
                 continue
             # Missing SOUL.md/AGENTS.md doesn't break the loop — the fast
             # setup path deliberately skips identity. Warn, don't fail.

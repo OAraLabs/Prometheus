@@ -12,7 +12,7 @@
      "episodes": 1,
      "model_usage_note": "per-round tokens + thinking flag are in telemetry.subsystem_runs (subsystem='agent_loop', session_id=coding:<task_id>)",
      "reason": "acceptance command exited 0",
-     "rounds_used": 4,
+     "rounds_used": 5,
      "sandbox_root": "/tmp/prometheus-parity/home/.prometheus/coding/cparity01-<epoch>",
      "status": "success",
      "task_id": "cparity01",
@@ -26,12 +26,6 @@
  "stores": {
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
-  },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
   },
   "home/.prometheus/checkpoints/checkpoints.db": {
    "sqlite": {
@@ -200,6 +194,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -226,7 +246,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": []
     },
@@ -372,6 +393,14 @@
      ],
      "rows": []
     },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
     "session_forks": {
      "columns": [
       "session_id",
@@ -501,14 +530,17 @@
        "coding task cparity01: calc.add returns the wrong result. Fix add() in calc.py so that it returns the sum. Do not modify test_calc.py.",
        "/tmp/prometheus-parity/home",
        "/tmp/prometheus-parity/home/.prometheus/data/tasks/<task:1>.log",
-       "<python> -m prometheus code --repo /tmp/prometheus-parity/ws/calc --task 'calc.add returns the wrong result. Fix add() in calc.py so that it returns the sum. Do not modify test_calc.py.' --acceptance 'python test_calc.py' --task-id cparity01 --max-rounds 12 --max-wall-seconds 900 --control-dir /tmp/prometheus-parity/home/.prometheus/coding/control/cparity01",
+       "<python> -P -s -m prometheus --config /tmp/prometheus-parity/home/.prometheus/prometheus.yaml code --repo /tmp/prometheus-parity/ws/calc --task 'calc.add returns the wrong result. Fix add() in calc.py so that it returns the sum. Do not modify test_calc.py.' --acceptance 'python test_calc.py' --task-id cparity01 --max-rounds 12 --max-wall-seconds 900 --control-dir /tmp/prometheus-parity/home/.prometheus/coding/control/cparity01",
        null,
        "<time>",
        "<time>",
        "<time>",
        0,
        {
-        "$json": {}
+        "$json": {
+         "pid": "<pid>",
+         "pid_started": "<pid>"
+        }
        },
        "coding:cparity01",
        null,
@@ -785,7 +817,7 @@
        null,
        "9adc3c23ae3a7bbd",
        "tool_call",
-       2,
+       1,
        0,
        null,
        "agent",
@@ -804,7 +836,7 @@
        null,
        "9adc3c23ae3a7bbd",
        "tool_call",
-       1,
+       2,
        0,
        null,
        "agent",
@@ -822,9 +854,9 @@
        "light",
        null,
        "9adc3c23ae3a7bbd",
-       "tool_call",
+       "mixed",
        1,
-       0,
+       76,
        null,
        "agent",
        "coding_mode",
@@ -841,10 +873,29 @@
        "light",
        null,
        "9adc3c23ae3a7bbd",
+       "mixed",
+       1,
+       37,
+       null,
+       "agent",
+       "coding_mode",
+       null
+      ],
+      [
+       5,
+       "<time>",
+       "coding:cparity01",
+       "<turn:1>",
+       4,
+       "<uuid:5>",
+       "llama_cpp",
+       "light",
+       null,
+       "9adc3c23ae3a7bbd",
        "prose",
        0,
-       140,
-       "Fixed. `add()` in calc.py was returning `a - b`; changed it to `a + b`. The acceptance command `python test_calc.py` exits 0 with \"calc ok\".",
+       235,
+       "Fixed and verified.\n\n- **Bug:** `add()` in `calc.py` returned `a - b` instead of `a + b`.\n- **Fix:** Changed line 3 to `return a + b` (test file untouched).\n- **Acceptance:** `python test_calc.py` → prints `calc ok`, exit code **0**. ✅",
        "agent",
        "coding_mode",
        null
@@ -935,7 +986,7 @@
      ],
      "rows": [
       [
-       "<uuid:5>",
+       "<uuid:6>",
        "<time>",
        "tool_registration",
        "TaskCreateTool",
@@ -960,7 +1011,7 @@
        null
       ],
       [
-       "<uuid:6>",
+       "<uuid:7>",
        "<time>",
        "tool_registration",
        "GitHubSearchTool",
@@ -985,7 +1036,7 @@
        null
       ],
       [
-       "<uuid:7>",
+       "<uuid:8>",
        "<time>",
        "tool_registration",
        "SymbioteScoutTool",
@@ -1010,7 +1061,7 @@
        null
       ],
       [
-       "<uuid:8>",
+       "<uuid:9>",
        "<time>",
        "tool_registration",
        "SymbioteHarvestTool",
@@ -1035,7 +1086,7 @@
        null
       ],
       [
-       "<uuid:9>",
+       "<uuid:10>",
        "<time>",
        "tool_registration",
        "SymbioteGraftTool",
@@ -1060,7 +1111,7 @@
        null
       ],
       [
-       "<uuid:10>",
+       "<uuid:11>",
        "<time>",
        "tool_registration",
        "SymbioteStatusTool",
@@ -1085,7 +1136,7 @@
        null
       ],
       [
-       "<uuid:11>",
+       "<uuid:12>",
        "<time>",
        "tool_registration",
        "SkillTool",
@@ -1110,7 +1161,7 @@
        null
       ],
       [
-       "<uuid:12>",
+       "<uuid:13>",
        "<time>",
        "tool_registration",
        "MemoryTool",
@@ -1135,7 +1186,7 @@
        null
       ],
       [
-       "<uuid:13>",
+       "<uuid:14>",
        "<time>",
        "tool_registration",
        "TodoWriteTool",
@@ -1160,7 +1211,7 @@
        null
       ],
       [
-       "<uuid:14>",
+       "<uuid:15>",
        "<time>",
        "tool_registration",
        "VaultSearchTool",
@@ -1185,7 +1236,7 @@
        null
       ],
       [
-       "<uuid:15>",
+       "<uuid:16>",
        "<time>",
        "tool_registration",
        "VaultReadTool",
@@ -1210,7 +1261,7 @@
        null
       ],
       [
-       "<uuid:16>",
+       "<uuid:17>",
        "<time>",
        "tool_registration",
        "AnatomyTool",
@@ -1235,7 +1286,7 @@
        null
       ],
       [
-       "<uuid:17>",
+       "<uuid:18>",
        "<time>",
        "tool_registration",
        "BrowserTool",
@@ -1260,7 +1311,7 @@
        null
       ],
       [
-       "<uuid:18>",
+       "<uuid:19>",
        "<time>",
        "tool_registration",
        "SessionsListTool",
@@ -1285,7 +1336,7 @@
        null
       ],
       [
-       "<uuid:19>",
+       "<uuid:20>",
        "<time>",
        "tool_registration",
        "SessionsSendTool",
@@ -1310,7 +1361,7 @@
        null
       ],
       [
-       "<uuid:20>",
+       "<uuid:21>",
        "<time>",
        "tool_registration",
        "SessionsSpawnTool",
@@ -1335,7 +1386,7 @@
        null
       ],
       [
-       "<uuid:21>",
+       "<uuid:22>",
        "<time>",
        "tool_registration",
        "TaskGetTool",
@@ -1360,7 +1411,7 @@
        null
       ],
       [
-       "<uuid:22>",
+       "<uuid:23>",
        "<time>",
        "tool_registration",
        "TaskListTool",
@@ -1385,7 +1436,7 @@
        null
       ],
       [
-       "<uuid:23>",
+       "<uuid:24>",
        "<time>",
        "tool_registration",
        "TaskUpdateTool",
@@ -1410,7 +1461,7 @@
        null
       ],
       [
-       "<uuid:24>",
+       "<uuid:25>",
        "<time>",
        "tool_registration",
        "TaskStopTool",
@@ -1435,7 +1486,7 @@
        null
       ],
       [
-       "<uuid:25>",
+       "<uuid:26>",
        "<time>",
        "tool_registration",
        "TaskOutputTool",
@@ -1460,7 +1511,7 @@
        null
       ],
       [
-       "<uuid:26>",
+       "<uuid:27>",
        "<time>",
        "tool_registration",
        "ImageGenerateTool",
@@ -1485,7 +1536,7 @@
        null
       ],
       [
-       "<uuid:27>",
+       "<uuid:28>",
        "<time>",
        "tool_registration",
        "KlingVideoTool",
@@ -1510,7 +1561,7 @@
        null
       ],
       [
-       "<uuid:28>",
+       "<uuid:29>",
        "<time>",
        "agent_loop",
        "tool_advertisement",
@@ -1519,10 +1570,12 @@
        {
         "$json": {
          "advertised": 6,
+         "catalog": "full",
          "deferred_active": false,
          "profile": null,
          "registered_total": 6,
-         "source": "no tool loader (registry direct)"
+         "source": "no tool loader (registry direct)",
+         "stubs": 0
         }
        },
        null,
@@ -1550,8 +1603,8 @@
          "stop_reason": "tool_calls"
         }
        },
-       1808,
-       67,
+       1470,
+       77,
        0,
        "coding:cparity01",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -1575,13 +1628,13 @@
          "stop_reason": "tool_calls"
         }
        },
-       1979,
-       88,
+       1576,
+       120,
        1,
        "coding:cparity01",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        1,
-       1804,
+       1466,
        null,
        "<node>",
        "local",
@@ -1600,13 +1653,13 @@
          "stop_reason": "tool_calls"
         }
        },
-       2106,
-       42,
+       1800,
+       145,
        2,
        "coding:cparity01",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        1,
-       1975,
+       1572,
        null,
        "<node>",
        "local",
@@ -1622,23 +1675,48 @@
        {
         "$json": {
          "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-         "stop_reason": "stop"
+         "stop_reason": "tool_calls"
         }
        },
-       2169,
-       56,
+       2009,
+       153,
        3,
        "coding:cparity01",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        1,
-       2102,
+       1796,
        null,
        "<node>",
        "local",
        null
       ],
       [
-       "<uuid:29>",
+       "<uuid:5>",
+       "<time>",
+       "agent_loop",
+       "loop_round",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       2120,
+       97,
+       4,
+       "coding:cparity01",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       1,
+       2005,
+       null,
+       "<node>",
+       "local",
+       null
+      ],
+      [
+       "<uuid:30>",
        "<time>",
        "coding_mode",
        "acceptance",
@@ -1664,7 +1742,7 @@
        null
       ],
       [
-       "<uuid:30>",
+       "<uuid:31>",
        "<time>",
        "coding_mode",
        "run",
@@ -1676,7 +1754,7 @@
          "branch": "coding/cparity01",
          "episodes": 1,
          "reason": "acceptance command exited 0",
-         "rounds": 4,
+         "rounds": 5,
          "status": "success",
          "task_id": "cparity01",
          "wall_seconds": "<ms>"
@@ -1725,74 +1803,6 @@
      ],
      "rows": [
       [
-       "<uuid:31>",
-       "<time>",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       "code_view",
-       1,
-       0,
-       "<ms>",
-       null,
-       null,
-       "",
-       {
-        "$json": {
-         "input": {
-          "path": "calc.py"
-         },
-         "name": "code_view"
-        }
-       },
-       0,
-       0,
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       "coding:cparity01",
-       {
-        "$json": {
-         "description": "View a file with line numbers, or list a directory. Always view a file before editing it — code_str_replace requires the exact current text. Optional view_range narrows to [start, end] lines.",
-         "name": "code_view",
-         "parameters": {
-          "properties": {
-           "path": {
-            "description": "File or directory path, relative to the repo root.",
-            "title": "Path",
-            "type": "string"
-           },
-           "view_range": {
-            "anyOf": [
-             {
-              "items": {
-               "type": "integer"
-              },
-              "type": "array"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "default": null,
-            "description": "Optional [start_line, end_line] (1-based, inclusive) for files.",
-            "title": "View Range"
-           }
-          },
-          "required": [
-           "path"
-          ],
-          "title": "CodeViewArgs",
-          "type": "object"
-         }
-        }
-       },
-       "<node>",
-       "<turn:1>",
-       0,
-       "yPh3Bd4KsblWlpzPibynafbfaguiBUG0",
-       null,
-       null,
-       0,
-       "     1\tdef add(a, b):\n     2\t    \"\"\"Return the sum of a and b.\"\"\"\n     3\t    return a - b"
-      ],
-      [
        "<uuid:32>",
        "<time>",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -1806,7 +1816,7 @@
        {
         "$json": {
          "input": {
-          "path": "test_calc.py"
+          "path": "/tmp/prometheus-parity/home/.prometheus/coding/cparity01-<epoch>"
          },
          "name": "code_view"
         }
@@ -1854,11 +1864,11 @@
        "<node>",
        "<turn:1>",
        0,
-       "GyyOlq7CBa7jf8vEd4duhYjC6weX4pUO",
+       "HOEEFpKs6ye9kvMjPMfKX9mF32KqRf2y",
        null,
        null,
        0,
-       "     1\tfrom calc import add\n     2\t\n     3\tassert add(2, 3) == 5, add(2, 3)\n     4\tassert add(-1, 1) == 0, add(-1, 1)\n     5\tprint(\"calc ok\")"
+       "/tmp/prometheus-parity/home/.prometheus/coding/cparity01-<epoch>/ (2 entries)\ncalc.py\ntest_calc.py"
       ],
       [
        "<uuid:33>",
@@ -1890,7 +1900,7 @@
        "<uuid:34>",
        "<time>",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       "code_str_replace",
+       "code_view",
        1,
        0,
        "<ms>",
@@ -1900,9 +1910,171 @@
        {
         "$json": {
          "input": {
+          "path": "/tmp/prometheus-parity/home/.prometheus/coding/cparity01-<epoch>/calc.py"
+         },
+         "name": "code_view"
+        }
+       },
+       0,
+       0,
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "coding:cparity01",
+       {
+        "$json": {
+         "description": "View a file with line numbers, or list a directory. Always view a file before editing it — code_str_replace requires the exact current text. Optional view_range narrows to [start, end] lines.",
+         "name": "code_view",
+         "parameters": {
+          "properties": {
+           "path": {
+            "description": "File or directory path, relative to the repo root.",
+            "title": "Path",
+            "type": "string"
+           },
+           "view_range": {
+            "anyOf": [
+             {
+              "items": {
+               "type": "integer"
+              },
+              "type": "array"
+             },
+             {
+              "type": "null"
+             }
+            ],
+            "default": null,
+            "description": "Optional [start_line, end_line] (1-based, inclusive) for files.",
+            "title": "View Range"
+           }
+          },
+          "required": [
+           "path"
+          ],
+          "title": "CodeViewArgs",
+          "type": "object"
+         }
+        }
+       },
+       "<node>",
+       "<turn:1>",
+       1,
+       "aYi6H3KeZbaovSXlHEyypkZrBcE0E7VF",
+       null,
+       null,
+       0,
+       "     1\tdef add(a, b):\n     2\t    \"\"\"Return the sum of a and b.\"\"\"\n     3\t    return a - b"
+      ],
+      [
+       "<uuid:35>",
+       "<time>",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "code_view",
+       1,
+       0,
+       "<ms>",
+       null,
+       null,
+       "",
+       {
+        "$json": {
+         "input": {
+          "path": "/tmp/prometheus-parity/home/.prometheus/coding/cparity01-<epoch>/test_calc.py"
+         },
+         "name": "code_view"
+        }
+       },
+       0,
+       0,
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "coding:cparity01",
+       {
+        "$json": {
+         "description": "View a file with line numbers, or list a directory. Always view a file before editing it — code_str_replace requires the exact current text. Optional view_range narrows to [start, end] lines.",
+         "name": "code_view",
+         "parameters": {
+          "properties": {
+           "path": {
+            "description": "File or directory path, relative to the repo root.",
+            "title": "Path",
+            "type": "string"
+           },
+           "view_range": {
+            "anyOf": [
+             {
+              "items": {
+               "type": "integer"
+              },
+              "type": "array"
+             },
+             {
+              "type": "null"
+             }
+            ],
+            "default": null,
+            "description": "Optional [start_line, end_line] (1-based, inclusive) for files.",
+            "title": "View Range"
+           }
+          },
+          "required": [
+           "path"
+          ],
+          "title": "CodeViewArgs",
+          "type": "object"
+         }
+        }
+       },
+       "<node>",
+       "<turn:1>",
+       1,
+       "eSyhB2xMuk1MEKiOqKtvgLdyc6KMuHzt",
+       null,
+       null,
+       0,
+       "     1\tfrom calc import add\n     2\t\n     3\tassert add(2, 3) == 5, add(2, 3)\n     4\tassert add(-1, 1) == 0, add(-1, 1)\n     5\tprint(\"calc ok\")"
+      ],
+      [
+       "<uuid:36>",
+       "<time>",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "_loop_transition",
+       1,
+       0,
+       null,
+       null,
+       null,
+       null,
+       null,
+       0,
+       0,
+       null,
+       "coding:cparity01",
+       null,
+       "<node>",
+       "<turn:1>",
+       1,
+       null,
+       null,
+       null,
+       null,
+       null
+      ],
+      [
+       "<uuid:37>",
+       "<time>",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "code_str_replace",
+       1,
+       0,
+       "<ms>",
+       null,
+       null,
+       "The bug is clear: `add` returns `a - b` instead of `a + b`. Fixing it now.\n\n",
+       {
+        "$json": {
+         "input": {
           "new_str": "    return a + b",
           "old_str": "    return a - b",
-          "path": "calc.py"
+          "path": "/tmp/prometheus-parity/home/.prometheus/coding/cparity01-<epoch>/calc.py"
          },
          "name": "code_str_replace"
         }
@@ -1945,15 +2117,15 @@
        },
        "<node>",
        "<turn:1>",
-       1,
-       "XdNNifBZHhRaQk5n1CUS92OlSA1XO0QP",
+       2,
+       "l3LsfRZi5nljhAGQqmNQb2KXkGALoy6p",
        null,
        null,
        0,
-       "OK — replaced 1 occurrence in calc.py (now at line 3):\n     1\tdef add(a, b):\n     2\t    \"\"\"Return the sum of a and b.\"\"\"\n     3\t    return a + b"
+       "OK — replaced 1 occurrence in /tmp/prometheus-parity/home/.prometheus/coding/cparity01-<epoch>/calc.py (now at line 3):\n     1\tdef add(a, b):\n     2\t    \"\"\"Return the sum of a and b.\"\"\"\n     3\t    return a + b"
       ],
       [
-       "<uuid:35>",
+       "<uuid:38>",
        "<time>",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "_loop_transition",
@@ -1971,7 +2143,7 @@
        null,
        "<node>",
        "<turn:1>",
-       1,
+       2,
        null,
        null,
        null,
@@ -1979,7 +2151,7 @@
        null
       ],
       [
-       "<uuid:36>",
+       "<uuid:39>",
        "<time>",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "code_run",
@@ -1988,11 +2160,11 @@
        "<ms>",
        null,
        null,
-       "",
+       "Now running the acceptance command.\n\n",
        {
         "$json": {
          "input": {
-          "command": "python test_calc.py"
+          "command": "cd /tmp/prometheus-parity/home/.prometheus/coding/cparity01-<epoch> && python test_calc.py; echo \"exit: $?\""
          },
          "name": "code_run"
         }
@@ -2036,15 +2208,15 @@
        },
        "<node>",
        "<turn:1>",
-       2,
-       "vo8LfAIbWBJgJGGAXjZWOllhrHPpTEGa",
+       3,
+       "rTGVOrQdT3IhIcq3Z4NNOuzPxXyMgHw1",
        null,
        null,
        0,
-       "exit code: 0 (in 0.0s)\ncalc ok\n"
+       "exit code: 0 (in 0.0s)\ncalc ok\nexit: 0\n"
       ],
       [
-       "<uuid:37>",
+       "<uuid:40>",
        "<time>",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "_loop_transition",
@@ -2062,7 +2234,7 @@
        null,
        "<node>",
        "<turn:1>",
-       2,
+       3,
        null,
        null,
        null,
@@ -2128,9 +2300,9 @@
        "agent",
        "<time>",
        "<time>",
-       4,
-       8062,
-       253,
+       5,
+       8975,
+       592,
        {
         "$json": [
          "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
@@ -2144,7 +2316,7 @@
         ]
        },
        0,
-       3,
+       4,
        "prose",
        null,
        null,

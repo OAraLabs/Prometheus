@@ -12,7 +12,8 @@ rebuilds from `memory.db` the page of every entity those facts are about,
 under `people/`, `clients/`, `projects/`, `topics/`, and rewrites `index.md`.
 Anything you type into one of those pages in Obsidian is **gone as soon as a
 compile touches that entity.** (`WikiCompiler.regenerate_all()` wipes and
-rewrites every page at once, but nothing in the daemon calls it.)
+rewrites every entity page at once. The daemon runs it after a session is
+forgotten or purged, so hand edits can also disappear then.)
 
 So:
 
@@ -41,8 +42,8 @@ deliberately-pinned knowledge stands out from the ambient, auto-extracted mass.
   graph **color group** with the search query `["manual":true]`.
 - This is config-as-code: the repo is the source of truth; the installer copies
   it into the live vault. Because neither `compile()` nor `regenerate_all()`
-  touches `.obsidian/` (it is not in `_SUBDIRS`), the config survives every
-  recompile — install once.
+  (run after a session is forgotten or purged) touches `.obsidian/` (it is not
+  in `_SUBDIRS`), the config survives every recompile — install once.
 
 ## Install (mini side)
 

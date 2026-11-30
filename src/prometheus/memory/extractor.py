@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Callable
 
 from prometheus.memory.entity_validation import classify_entity, quarantine
 from prometheus.memory.store import EXTRACTOR_GLOBAL_SCOPE, MemoryStore
+from prometheus.utils.file_extract import owner_words
 
 if TYPE_CHECKING:
     from prometheus.providers.base import ModelProvider
@@ -143,6 +144,43 @@ def _near_dup_similarity(a: frozenset[str], b: frozenset[str]) -> float:
     return max(overlap / len(a | b), overlap / min(len(a), len(b)))
 
 
+def _blocks(part: object) -> list[dict] | None:
+    """A row's structured blocks from ``content_json``, or None for a row written before it existed."""
+    raw = getattr(part, "content_json", None)
+    if not raw:
+        return None
+    try:
+        blocks = json.loads(raw)
+    except ValueError:
+        return None
+    return [b for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else None
+
+
+def _owner_words(part: object) -> str:
+    """The words the owner typed in user row *part*, or "" when it is not the owner's own message.
+
+    The owner's own: role user, provenance "user", trusted, and not written by an author who isn't the owner
+    (``engine.messages.NOT_THE_OWNER``: a scoped device, the Paperclip gateway).
+    Of that message, only the owner's text blocks: not a composer reference (a block of its own) and not the upload,
+    picture and sticker text or attachment notes a gateway writes inline (``file_extract.owner_words``). A tool
+    result's row has no text block, so it yields "".
+    """
+    from prometheus.engine.messages import NOT_THE_OWNER
+    from prometheus.web.references import is_reference_block
+
+    if getattr(part, "role", "") != "user" or (getattr(part, "provenance", "user") or "user") != "user":
+        return ""
+    if not getattr(part, "is_trusted", True) or getattr(part, "author", None) in NOT_THE_OWNER:
+        return ""
+    blocks = _blocks(part)
+    if blocks is None:
+        text = getattr(part, "content", "") or ""
+    else:
+        text = "".join(str(b.get("text", "")) for b in blocks
+                       if b.get("type") == "text" and not is_reference_block(str(b.get("text", ""))))
+    return owner_words(text)[0]
+
+
 class MemoryExtractor:
     """Extract structured entity facts from conversation history.
 
@@ -188,9 +226,9 @@ class MemoryExtractor:
         # ``LCMEngine.conversation_store`` if a wired engine is later
         # set on the daemon. The injection point keeps unit tests simple.
         self._lcm_conv_store = lcm_conversation_store
-        # Sprint S4 A1: shared LLMCallEnvelope. on_failure="return_none" so
-        # _process_batch preserves its "returns (0, []) on failure" contract
-        # without the redundant try/except. Failures still land in
+        # Sprint S4 A1: shared LLMCallEnvelope. on_failure="return_none", and
+        # _process_batch passes that None up so run_once can hold the cursor
+        # (no redundant try/except). Failures still land in
         # telemetry.silent_failures with full traceback.
         self._telemetry = telemetry
         self._envelope = LLMCallEnvelope(
@@ -262,6 +300,7 @@ class MemoryExtractor:
             since_row_id, limit=500, session_id=session_id,
             include_compacted=False,
         )
+        rows_read = parts  # the unfiltered read, for a held advance below
 
         # The cursor advances over EVERY row READ this pass — including rows
         # dropped just below as already-consumed, and the non-user /
@@ -275,20 +314,16 @@ class MemoryExtractor:
         # cursor; this applies it per row. See _drop_already_consumed.
         parts = self._drop_already_consumed(parts, session_id)
 
-        # TRUST-CONTEXT: only mine genuine conversation. Injected non-"user"
-        # provenance turns (task_supervisor job output now; cron / orchestrator
-        # later) are UNTRUSTED data, not statements by the user — they must
-        # never be extracted as user facts. Filter on the PERSISTED provenance
-        # column (durable as of the trust-tag plumbing); never re-derive trust
-        # from message text.
-        user_parts = [
-            part for part in parts
-            if (getattr(part, "provenance", "user") or "user") == "user"
-        ]
-        skipped = len(parts) - len(user_parts)
+        # TRUST-CONTEXT: only the owner teaches, and only in their own words (GHSA-f68r-xfv4-83fr). Not an assistant
+        # reply: it can repeat a tool's result, an upload or a page the model read turns earlier. Not a tool result,
+        # an injected turn (task_supervisor job output, cron, orchestrator), a group member or a scoped device. Read
+        # from the PERSISTED provenance, trust and author columns; never re-derived from message text.
+        owner_parts = [(part, _owner_words(part)) for part in parts]
+        owner_parts = [(part, words) for part, words in owner_parts if words]
+        skipped = len(parts) - len(owner_parts)
         if skipped:
             log.debug(
-                "MemoryExtractor: skipped %d non-user-provenance message(s) — "
+                "MemoryExtractor: skipped %d message(s) that are not the owner's own words — "
                 "not mined into memory", skipped,
             )
 
@@ -296,10 +331,10 @@ class MemoryExtractor:
         # gym, smoke, "system"). Their fixture chatter is not knowledge about
         # the user — see _MACHINE_SESSION_PREFIXES.
         conversational_parts = [
-            part for part in user_parts
+            (part, words) for part, words in owner_parts
             if not _is_machine_session(part.session_id)
         ]
-        machine_skipped = len(user_parts) - len(conversational_parts)
+        machine_skipped = len(owner_parts) - len(conversational_parts)
         if machine_skipped:
             log.debug(
                 "MemoryExtractor: skipped %d machine-session message(s) — "
@@ -311,10 +346,11 @@ class MemoryExtractor:
                 "id": part.message_id,
                 "session_id": part.session_id,
                 "role": part.role,
-                "content": part.content,
+                "content": words,
                 "timestamp": part.timestamp,
+                "row_id": int(getattr(part, "row_id", 0) or 0),
             }
-            for part in conversational_parts
+            for part, words in conversational_parts
         ]
 
         if not messages:
@@ -327,12 +363,31 @@ class MemoryExtractor:
         all_facts: list[dict] = []
         for i in range(0, len(messages), self._batch_size):
             batch = messages[i : i + self._batch_size]
-            persisted, facts = await self._process_batch(batch)
+            result = await self._process_batch(batch)
+            if result is None:
+                # The model call failed (outage, rate limit, timeout). Advancing
+                # past this batch would mark rows that were never mined as
+                # consumed, a permanent loss. So the cursor stops just below it,
+                # and the pass stops too: a later batch mined now could not be
+                # advanced past this one, and would be mined again on the retry.
+                # No retry limit: a long outage must not end in skipped rows.
+                held_at = min(m["row_id"] for m in batch)
+                max_row_by_scope = self._max_row_by_scope(
+                    rows_read, session_id, below=held_at,
+                )
+                log.warning(
+                    "MemoryExtractor: model call failed for a batch of %d "
+                    "message(s); holding the cursor below rowid %d so they "
+                    "are retried next pass", len(batch), held_at,
+                )
+                break
+            persisted, facts = result
             total_persisted += persisted
             all_facts.extend(facts)
 
         # Advance over all rows seen this pass (mined + skipped), so a trailing
-        # run of skipped task turns isn't re-read on the next pass.
+        # run of skipped task turns isn't re-read on the next pass, but never
+        # past a failed batch.
         self._advance_cursors(max_row_by_scope)
         self._last_run = time.time()
         log.info("MemoryExtractor: persisted %d memories from %d messages", total_persisted, len(messages))
@@ -436,7 +491,9 @@ class MemoryExtractor:
         return kept
 
     @staticmethod
-    def _max_row_by_scope(parts: list, session_id: str | None) -> dict[str, int]:
+    def _max_row_by_scope(
+        parts: list, session_id: str | None, below: int | None = None,
+    ) -> dict[str, int]:
         """``{scope: max rowid seen}`` for the rows this pass read.
 
         A sweep touches many sessions, so it advances each session's own cursor
@@ -444,11 +501,14 @@ class MemoryExtractor:
         — deliberately NOT the global floor, which is the whole fix: a
         pre-compaction flush must not move the value every other session is
         read against.
+
+        ``below`` excludes rows at or above that rowid: the first row of a batch
+        whose model call failed, so nothing from it onward counts as consumed.
         """
         out: dict[str, int] = {}
         for part in parts:
             row_id = int(getattr(part, "row_id", 0) or 0)
-            if not row_id:
+            if not row_id or (below is not None and row_id >= below):
                 continue
             sid = part.session_id
             if sid:
@@ -523,10 +583,14 @@ class MemoryExtractor:
     # Internal
     # ------------------------------------------------------------------
 
-    async def _process_batch(self, messages: list[dict]) -> tuple[int, list[dict]]:
+    async def _process_batch(
+        self, messages: list[dict],
+    ) -> tuple[int, list[dict]] | None:
         """Send one batch to the LLM and persist extracted facts.
 
-        Returns ``(count_persisted, list_of_persisted_fact_dicts)``.
+        Returns ``(count_persisted, list_of_persisted_fact_dicts)``, or ``None``
+        when the model call failed. ``None`` is not ``(0, [])``: "the model
+        found nothing" consumes the batch, a failed call must not.
         """
         formatted = self._format_messages(messages)
         prompt = _EXTRACTION_PROMPT.format(messages=formatted)
@@ -535,7 +599,7 @@ class MemoryExtractor:
         # Drops the redundant outer try/except per Sprint 4 audit.
         raw = await self._call_model(prompt)
         if raw is None:
-            return 0, []
+            return None
 
         facts = self._parse_facts(raw)
         source_ids = [m["id"] for m in messages]
@@ -663,17 +727,78 @@ class MemoryExtractor:
 
     @staticmethod
     def _parse_facts(raw: str) -> list[dict]:
-        """Parse newline-delimited JSON objects from model output."""
-        facts: list[dict] = []
+        """Parse facts from JSON, fenced JSON, or newline-delimited JSON.
+
+        Models commonly pretty-print JSON across multiple lines or wrap it in
+        Markdown fences. Parsing one line at a time silently discarded those
+        valid responses, leaving memory extraction with zero facts.
+        """
         required = {"entity_name", "fact"}
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line or not line.startswith("{"):
-                continue
+        text = raw.strip()
+        if not text:
+            return []
+
+        # Markdown fences are presentation, not part of the JSON payload.
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].lstrip().startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+
+        def valid_facts(value: object) -> list[dict]:
+            if isinstance(value, dict):
+                # Accept either one fact or a common {"facts": [...]} envelope.
+                nested = value.get("facts")
+                candidates = nested if isinstance(nested, list) else [value]
+            elif isinstance(value, list):
+                candidates = value
+            else:
+                return []
+            return [
+                item for item in candidates
+                if isinstance(item, dict) and required.issubset(item)
+            ]
+
+        # Preferred path: one complete JSON document (object or array).
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        else:
+            parsed = valid_facts(document)
+            if parsed:
+                return parsed
+            if document == [] or (
+                isinstance(document, dict) and document.get("facts") == []
+            ):
+                # The model's way of saying "nothing here", not a format failure.
+                return []
+
+        # Fallback: decode consecutive JSON values from prose/NDJSON. Unlike
+        # splitlines(), raw_decode supports pretty-printed, multi-line objects.
+        decoder = json.JSONDecoder()
+        facts: list[dict] = []
+        pos = 0
+        while pos < len(text):
+            start = text.find("{", pos)
+            if start < 0:
+                break
             try:
-                obj = json.loads(line)
-                if required.issubset(obj.keys()):
-                    facts.append(obj)
+                obj, end = decoder.raw_decode(text, start)
             except json.JSONDecodeError:
+                pos = start + 1
                 continue
+            facts.extend(valid_facts(obj))
+            pos = end
+        if not facts and "{" in text:
+            # JSON-shaped output that yields nothing is a format failure, and
+            # without this it reads exactly like "nothing worth remembering"
+            # (#798). A prose reply carries no brace and does not trip it.
+            log.warning(
+                "MemoryExtractor: no facts parsed from %d chars of JSON-shaped "
+                "model output; head: %r",
+                len(raw), raw[:120],
+            )
         return facts

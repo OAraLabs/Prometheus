@@ -32,6 +32,7 @@ from prometheus.providers.stub import (
     RETRYABLE_STATUS_CODES,
     _build_openai_messages,
     _parse_assistant_message,
+    _unreadable_call_ids,
 )
 
 log = logging.getLogger(__name__)
@@ -165,8 +166,13 @@ class LlamaCppProvider(ModelProvider):
         timeout: float = 120.0,
         grammar: str | None = None,
         suppress_thinking: bool = True,
+        api_key: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        # A server started with --api-key: the key goes out as a bearer token on every request this provider
+        # makes (completions and every /props and /v1/models probe). None for an open server, which then gets no
+        # Authorization header at all. Held only in this header map, never logged.
+        self._auth: dict[str, str] = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._timeout = timeout
         self._grammar = grammar
         # When True (the default), every completion sends BOTH
@@ -195,6 +201,11 @@ class LlamaCppProvider(ModelProvider):
         self._grammar_enforcer: Any | None = None
         self._grammar_tool_schemas: list[dict[str, Any]] | None = None
         self._derived_grammars: dict[str, str] = {}  # "required" | "tool:<name>"
+
+    @property
+    def has_grammar(self) -> bool:
+        """True when a GBNF grammar is wired onto this provider instance."""
+        return bool(self._grammar)
 
     async def verify_thinking_suppression(self) -> tuple[str, str]:
         """Measure whether ``suppress_thinking`` ACTUALLY suppresses thinking.
@@ -256,7 +267,7 @@ class LlamaCppProvider(ModelProvider):
             payload["stream"] = False
             payload.pop("stream_options", None)
             payload.pop("grammar", None)
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=30.0, headers=self._auth) as client:
                 resp = await client.post(
                     f"{self._base_url}/v1/chat/completions", json=payload
                 )
@@ -296,7 +307,7 @@ class LlamaCppProvider(ModelProvider):
         """
         url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=self._auth) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 props = resp.json()
@@ -355,7 +366,7 @@ class LlamaCppProvider(ModelProvider):
         """
         url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=self._auth) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 props = resp.json()
@@ -427,7 +438,7 @@ class LlamaCppProvider(ModelProvider):
         """
         url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=self._auth) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 props = resp.json()
@@ -475,7 +486,7 @@ class LlamaCppProvider(ModelProvider):
 
         url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=self._auth) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 props = resp.json()
@@ -509,7 +520,7 @@ class LlamaCppProvider(ModelProvider):
         """
         url = f"{self._base_url}/v1/models"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=self._auth) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 body = resp.json()
@@ -852,7 +863,7 @@ class LlamaCppProvider(ModelProvider):
         cache_write: int | None = None
         served_model: str | None = None
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with httpx.AsyncClient(timeout=self._timeout, headers=self._auth) as client:
             async with client.stream("POST", url, json=payload) as response:
                 if response.status_code >= 400:
                     await response.aread()
@@ -982,5 +993,6 @@ class LlamaCppProvider(ModelProvider):
             ),
             stop_reason=finish_reason,
             dropped_malformed=dropped_malformed,
+            unreadable_tool_calls=_unreadable_call_ids(final_choice, finish_reason),
             served_model=served_model,
         )

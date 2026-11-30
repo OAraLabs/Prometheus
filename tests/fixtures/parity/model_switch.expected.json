@@ -28,7 +28,7 @@
        }
       ]
      },
-     "is_trusted": false,
+     "is_trusted": true,
      "provenance": "user",
      "role": "assistant"
     }
@@ -91,7 +91,7 @@
        }
       ]
      },
-     "is_trusted": false,
+     "is_trusted": true,
      "provenance": "user",
      "role": "assistant"
     }
@@ -106,6 +106,7 @@
     "auth": null,
     "available": true,
     "backend": "local",
+    "detail": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
     "health": {
      "changed_at": null,
      "error": null,
@@ -118,7 +119,7 @@
     },
     "is_default": true,
     "key": "local",
-    "label": "Local",
+    "label": "llama.cpp · Qwen3.8-27B-UD-Q4_K_XL",
     "model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
     "provider": "llama_cpp",
     "vision": true
@@ -153,7 +154,7 @@
        }
       ]
      },
-     "is_trusted": false,
+     "is_trusted": true,
      "provenance": "user",
      "role": "assistant"
     }
@@ -166,12 +167,6 @@
  "stores": {
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
-  },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
   },
   "home/.prometheus/checkpoints/checkpoints.db": {
    "sqlite": {
@@ -262,6 +257,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -288,7 +309,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": [
       [
@@ -309,7 +331,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:2>",
@@ -329,7 +352,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:3>",
@@ -349,7 +373,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:4>",
@@ -369,7 +394,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:5>",
@@ -389,7 +415,8 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:6>",
@@ -409,7 +436,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ]
      ]
     },
@@ -708,6 +736,14 @@
      ],
      "rows": []
     },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
     "session_forks": {
      "columns": [
       "session_id",
@@ -741,7 +777,7 @@
      "rows": [
       [
        "desktop:parity-switch",
-       "Explain The Number One",
+       "Exactly One",
        "<time>"
       ]
      ]
@@ -1070,7 +1106,7 @@
        "llama_cpp",
        "light",
        32768,
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        "prose",
        0,
        3,
@@ -1089,7 +1125,7 @@
        "ollama",
        "full",
        32768,
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        "prose",
        0,
        3,
@@ -1108,7 +1144,7 @@
        "llama_cpp",
        "light",
        32768,
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        "prose",
        0,
        5,
@@ -1786,11 +1822,13 @@
        "success",
        {
         "$json": {
-         "advertised": 12,
+         "advertised": 51,
+         "catalog": "stubs",
          "deferred_active": true,
          "profile": "full",
          "registered_total": 51,
-         "source": "auto → enabled (local provider, tier light)"
+         "source": "auto → enabled (local provider, tier light)",
+         "stubs": 41
         }
        },
        null,
@@ -1818,13 +1856,13 @@
          "stop_reason": "stop"
         }
        },
-       6170,
+       7449,
        2,
        0,
        "desktop:parity-switch",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       4172,
+       5451,
        null,
        "<node>",
        "local",
@@ -1844,7 +1882,7 @@
         }
        },
        69,
-       6,
+       3,
        null,
        "desktop:parity-switch",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -1864,11 +1902,13 @@
        "success",
        {
         "$json": {
-         "advertised": 12,
+         "advertised": 51,
+         "catalog": "stubs",
          "deferred_active": true,
          "profile": "full",
          "registered_total": 51,
-         "source": "auto → enabled (local provider, tier full)"
+         "source": "auto → enabled (local provider, tier full)",
+         "stubs": 41
         }
        },
        null,
@@ -1896,7 +1936,7 @@
          "stop_reason": "stop"
         }
        },
-       2679,
+       3193,
        2,
        0,
        "desktop:parity-switch",
@@ -1917,11 +1957,13 @@
        "success",
        {
         "$json": {
-         "advertised": 12,
+         "advertised": 51,
+         "catalog": "stubs",
          "deferred_active": true,
          "profile": "full",
          "registered_total": 51,
-         "source": "auto → enabled (local provider, tier light)"
+         "source": "auto → enabled (local provider, tier light)",
+         "stubs": 41
         }
        },
        null,
@@ -1949,13 +1991,13 @@
          "stop_reason": "stop"
         }
        },
-       6214,
+       7493,
        2,
        0,
        "desktop:parity-switch",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       6171,
+       7450,
        null,
        "<node>",
        "local",
@@ -2001,24 +2043,63 @@
      ],
      "rows": [
       [
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        {
         "$json": [
+         "agent",
+         "anatomy",
+         "ask_user",
          "bash",
+         "browser",
+         "cron_create",
+         "cron_delete",
+         "cron_list",
+         "dashboard",
+         "download_file",
          "edit_file",
+         "github_search",
          "glob",
          "grep",
+         "image_generate",
+         "lcm_describe",
+         "lcm_expand",
+         "lcm_expand_query",
+         "lcm_grep",
          "memory",
+         "message",
+         "notebook_edit",
          "read_file",
+         "sentinel_status",
+         "sessions_list",
+         "sessions_send",
+         "sessions_spawn",
          "skill",
+         "symbiote_graft",
+         "symbiote_harvest",
+         "symbiote_scout",
+         "symbiote_status",
          "task_create",
+         "task_get",
+         "task_list",
+         "task_output",
+         "task_stop",
+         "task_update",
+         "todo_write",
          "tool_search",
+         "tts",
+         "vault_read",
+         "vault_search",
+         "video_generate",
          "web_fetch",
          "web_search",
-         "write_file"
+         "wiki_compile",
+         "wiki_lint",
+         "wiki_query",
+         "write_file",
+         "youtube_transcript"
         ]
        },
-       12,
+       51,
        "<time>"
       ]
      ]
@@ -2056,7 +2137,7 @@
        "<time>",
        "<time>",
        1,
-       6170,
+       7449,
        2,
        {
         "$json": [
@@ -2084,7 +2165,7 @@
        "<time>",
        "<time>",
        1,
-       2679,
+       3193,
        2,
        {
         "$json": [
@@ -2112,7 +2193,7 @@
        "<time>",
        "<time>",
        1,
-       6214,
+       7493,
        2,
        {
         "$json": [

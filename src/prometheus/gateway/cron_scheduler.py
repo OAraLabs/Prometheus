@@ -514,6 +514,28 @@ async def execute_job(job: dict[str, Any]) -> dict[str, Any]:
     cwd = Path(resolved_cwd)
     started_at = datetime.now(timezone.utc)
 
+    # PAUSE EVERYTHING (engine/pause.py): a job due while paused is skipped and recorded, never saved up. Its next
+    # run moves on to the next time on its schedule; nothing failed, so nothing is notified.
+    from prometheus.engine import pause as _pause
+
+    if (_paused := _pause.current()) is not None:
+        logger.info("Cron job %r skipped: Prometheus is paused", name)
+        entry = {
+            "name": name, "command": command, "cwd": resolved_cwd,
+            "started_at": started_at.isoformat(), "ended_at": datetime.now(timezone.utc).isoformat(),
+            "returncode": None, "status": "skipped", "stdout": "",
+            "stderr": f"Skipped: Prometheus is paused (since {_paused.since:.0f}); not run, and not saved up.",
+        }
+        try:
+            mark_job_run(name, success=False, status="skipped")
+        except Exception:
+            logger.exception("Job %r: could not record the skip", name)
+        try:
+            append_history(entry)
+        except Exception:
+            logger.exception("Job %r: could not append the history row", name)
+        return entry
+
     # SECURITY: vet the command at system (restricted) trust BEFORE spawning a
     # shell. Cron is unattended, so a non-ALLOW decision refuses execution — cron
     # is not a SecurityGate bypass. Covers the scheduler loop, run-now, and any
@@ -549,8 +571,9 @@ async def execute_job(job: dict[str, Any]) -> dict[str, Any]:
     # with its scrubbed environment (security/shell_floor.py); a required
     # floor that is unavailable refuses the run like the gate does. Every
     # other job — the operator's, and every job stored before origin existed —
-    # runs exactly as before: the operator's jobs need the environment and
-    # the writes the floor removes.
+    # runs as before: the operator's jobs need the environment and the
+    # writes the floor removes. But not in a login shell: a login file a
+    # floored shell could write would run here unconfined.
     #
     # `python3` in an OPERATOR's job is the daemon's own interpreter
     # (utils/job_python.py): bare python3 under the daemon's inherited
@@ -565,15 +588,18 @@ async def execute_job(job: dict[str, Any]) -> dict[str, Any]:
         floored_argv,
         model_shell_env,
     )
+    from prometheus.security.unconfined_shell import UNCONFINED_SHELL, unconfined_shell_env
     from prometheus.utils.job_python import job_shell_command
 
-    env: dict[str, str] | None = None
     try:
         if is_model_job(job):
             argv, _floors = floored_argv(command, cwd=resolved_cwd)
             env = model_shell_env()
         else:
-            argv = ["/bin/bash", "-lc", job_shell_command(command)]
+            # Outside the floor, so no login file runs first (security/unconfined_shell.py): the daemon's own
+            # environment, minus BASH_ENV and ENV.
+            argv = [*UNCONFINED_SHELL, job_shell_command(command)]
+            env = unconfined_shell_env()
     except ShellFloorRefused as exc:
         logger.warning("Cron job %r REFUSED by the shell floor: %s", name, exc)
         entry = {

@@ -31,7 +31,10 @@ Phase 2 flow (the paired client completes the ENTIRE setup remotely):
    generates identity (SOUL.md/AGENTS.md) via the SetupWizard's
    generator when ``agent_name`` is given, and persists an optional
    Telegram token to the env file. Idempotent.
-6. ``POST /api/setup/complete`` (authed) — verifies the config exists
+6. ``POST /api/setup/check-key`` (authed) — ``{"provider", "api_key"}`` →
+   ``{"result": "ok" | "bad_key" | "no_credit" | "unreachable"}``: does this
+   cloud key work, asked BEFORE ``configure`` (see ``providers/key_check.py``).
+7. ``POST /api/setup/complete`` (authed) — verifies the config exists
    and parses, replies, then exits the serve loop with a "restart"
    sentinel. ``daemon.main()`` re-checks for config and falls through
    into the REAL daemon boot IN THE SAME PROCESS — no systemd needed
@@ -62,6 +65,20 @@ the config/identity files that call exists to write. Port:
 ``web.api_port``'s default (8005), overridable via
 ``PROMETHEUS_WEB_API_PORT`` (there is no config to read a port from —
 that's the point).
+
+Listen address: ``--bind`` > ``PROMETHEUS_WEB_BIND`` (process environment, then
+the env file) > ``127.0.0.1`` — :func:`resolve_setup_choice`, one resolver with the
+real daemon (web/bind.py), minus the config tier that does not exist yet, and with
+this machine only as the unchosen answer on every install kind (the pairing route
+is unauthenticated: on every interface, anyone who guesses the code becomes the
+owner, and five wrong guesses lock the owner out). On a
+loopback address the Host-header check (web/loopback.py) also runs in front of
+every route, the unauthenticated pairing endpoint included. ``configure`` writes
+``web.bind`` into the new config: the address somebody CHOSE (``--bind`` or the
+variable, ``0.0.0.0`` included) so the real daemon (same process or after a
+restart) listens where setup mode did, and ``127.0.0.1`` when nobody chose one,
+because a fresh install listens on this machine only. A box set up from another
+machine therefore ends up loopback-only until its owner sets ``web.bind``.
 """
 
 from __future__ import annotations
@@ -77,7 +94,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from prometheus.config import local_pairing
 from prometheus.config.defaults import config_search_paths
+from prometheus.web.bind import (
+    app_install_lan_guard,
+    BIND_ENV_VAR,
+    FRESH_INSTALL_BIND,
+    BindError,
+    ResolvedBind,
+    all_interfaces_warning,
+    format_host_port,
+    parse_bind,
+    resolve_bind,
+)
+from prometheus.web.loopback import (
+    is_loopback_address,
+    is_loopback_host_header,
+    is_same_machine,
+)
+from prometheus.web.setup_errors import refuse
 
 logger = logging.getLogger("prometheus.setup_mode")
 
@@ -140,6 +175,62 @@ def resolve_setup_ws_port() -> int:
         return int(raw) if raw else DEFAULT_WS_PORT
     except ValueError:
         return DEFAULT_WS_PORT
+
+
+def resolve_setup_choice(flag: str | None = None) -> ResolvedBind:
+    """The address setup mode listens on, and what decided it: ``--bind`` > ``PROMETHEUS_WEB_BIND`` > 127.0.0.1.
+
+    There is no config yet, so no ``web.bind`` tier. The variable is read from
+    the process environment first and then from the env file, the same two
+    places the real daemon reads it from (it loads that file before resolving).
+    ``source`` is ``"default"`` only when nobody chose an address; ``configure``
+    needs that to tell a chosen ``0.0.0.0`` from an unspecified one.
+    Raises :class:`~prometheus.web.bind.BindError` on an invalid value — and also
+    when the env file exists but cannot be read, because then we cannot tell
+    whether the operator pinned an address, and guessing wide is the one wrong
+    answer.
+    """
+    env = dict(os.environ)
+    if flag is None and BIND_ENV_VAR not in env:
+        from prometheus.config.env_file import get_env_file_path, parse_env_file
+
+        path = get_env_file_path()
+        try:
+            from_file = parse_env_file(path)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise BindError(
+                f"cannot read the env file {path} to look for {BIND_ENV_VAR} "
+                f"({type(exc).__name__}). Refusing to start rather than guess a "
+                "wider address."
+            ) from exc
+        if BIND_ENV_VAR in from_file:
+            env[BIND_ENV_VAR] = from_file[BIND_ENV_VAR]
+    resolved = resolve_bind(None, flag=flag, env=env)
+    if resolved.source == "default":
+        # Nobody chose: this machine only, on every install kind. Setting a box up from another computer is
+        # `oara daemon --bind 0.0.0.0` (the banner says so), and configure then keeps that address.
+        return ResolvedBind(FRESH_INSTALL_BIND, "default")
+    # The Mac app: plain HTTP on the LAN only if the owner opted in; setup mode has no config, so never.
+    return app_install_lan_guard(resolved, None, env=env)
+
+
+def resolve_setup_bind(flag: str | None = None) -> str:
+    """The address alone, for callers that do not need to know what chose it."""
+    return resolve_setup_choice(flag).address
+
+
+def _as_resolved(bind: "str | ResolvedBind | None") -> ResolvedBind:
+    """One resolved choice from whatever a caller holds.
+
+    ``None`` resolves from the environment; a :class:`ResolvedBind` is used as it is
+    (the daemon resolved it already and knows what chose it); a plain string is an
+    address the caller named, so it counts as chosen, validated like any other.
+    """
+    if bind is None:
+        return resolve_setup_choice()
+    if isinstance(bind, ResolvedBind):
+        return bind
+    return ResolvedBind(parse_bind(bind, "bind"), "flag")
 
 
 # ---------------------------------------------------------------------------
@@ -269,19 +360,17 @@ def _setup_auth_error(request: "Request") -> "JSONResponse | None":
 
     expected, _source = resolve_api_token(None)
     if not expected:
-        return JSONResponse(status_code=401, content={
-            "error": "not_paired",
-            "detail": "no client is paired yet — POST /api/setup/pair with "
-                      "the pairing code first, then send the returned token "
-                      "as Authorization: Bearer <token>",
-        })
+        return refuse(
+            "not_paired",
+            "no client is paired yet — POST /api/setup/pair with "
+            "the pairing code first, then send the returned token "
+            "as Authorization: Bearer <token>")
     supplied = _extract_bearer(request)
     if not supplied or not hmac.compare_digest(supplied, expected):
-        return JSONResponse(status_code=401, content={
-            "error": "unauthorized",
-            "detail": "setup mutations require Authorization: Bearer with "
-                      "the token returned by /api/setup/pair",
-        })
+        return refuse(
+            "unauthorized",
+            "setup mutations require Authorization: Bearer with "
+            "the token returned by /api/setup/pair")
     return None
 
 
@@ -327,11 +416,44 @@ def _int_list(value: Any) -> list[int]:
     return out
 
 
+#: The configure fields that are text. A value of another type used to be turned into text (``str({"a": 1})`` was
+#: saved as an API key), so it is refused instead.
+_TEXT_FIELDS = (
+    "provider", "base_url", "model", "api_key", "agent_name", "persona", "telegram_token",
+    "slack_bot_token", "slack_app_token", "discord_token",
+)
+
+#: Longest key or token accepted; real ones are far shorter (the same sanity cap ``PUT /api/providers/keys`` uses).
+_SECRET_MAX_CHARS = 4096
+_MODEL_MAX_CHARS = 200
+
+
+def _has_control_characters(value: str) -> bool:
+    # Every control and line-breaking character, not only ASCII ones: the env file's check is the one rule.
+    from prometheus.config.env_file import env_value_problem
+
+    return env_value_problem(value) is not None
+
+
+def _unsafe_secret(value: str) -> str | None:
+    """Why *value* cannot be saved as a key or token, or ``None``. The env file is line-based: a line break in a
+    value starts a second assignment."""
+    if len(value) > _SECRET_MAX_CHARS:
+        return "that is too long to be a key or token"
+    from prometheus.config.env_file import env_value_problem
+
+    if problem := env_value_problem(value):
+        return f"that key or token {problem}"
+    return None
+
+
 def _apply_configure(
     body: dict[str, Any],
     *,
     api_port: int,
     ws_port: int,
+    bind: str = FRESH_INSTALL_BIND,
+    bind_source: str = "default",
     state: SetupModeState,
 ) -> "JSONResponse":
     """The blocking core of ``POST /api/setup/configure``.
@@ -348,18 +470,30 @@ def _apply_configure(
     """
     from prometheus.cli.init import (
         _CLOUD_FAST_PROVIDERS,
+        KNOWN_LOCAL_SERVERS,
         _cloud_default_config,
         _default_config,
-        probe_backend,
+        apply_permission_mode_policy,
         write_config,
     )
     from prometheus.config.paths import get_config_dir
+
+    # Every input is checked before anything is written: a refused token must not leave the good key behind.
+    wrong_type = [name for name in _TEXT_FIELDS if body.get(name) is not None and not isinstance(body[name], str)]
+    if wrong_type:
+        return refuse("bad_request", f"{', '.join(wrong_type)} must be text", fields=wrong_type)
 
     provider = str(body.get("provider") or "").strip()
     base_url = str(body.get("base_url") or "").strip().rstrip("/")
     model = str(body.get("model") or "").strip()
     api_key = str(body.get("api_key") or "").strip()
     is_cloud = provider in _CLOUD_FAST_PROVIDERS
+    local_providers = sorted({spec["provider"] for spec in KNOWN_LOCAL_SERVERS} | {"openai_compatible"})
+    if provider and not is_cloud and provider not in local_providers:
+        return refuse(
+            "unsupported_provider",
+            f"setup offers {', '.join(local_providers + list(_CLOUD_FAST_PROVIDERS))}; got {provider[:40]!r}",
+            fields=["provider"])
     agent_name = str(body.get("agent_name") or "").strip()
     persona = str(body.get("persona") or "").strip()
     telegram_token = str(body.get("telegram_token") or "").strip()
@@ -375,6 +509,11 @@ def _apply_configure(
     slack_app_token = str(body.get("slack_app_token") or "").strip()
     slack_channels = _string_list(body.get("slack_channels"))
     discord_token = str(body.get("discord_token") or "").strip()
+    # The owner per gateway (gateway trust): the only person there who approves tool calls or teaches. Optional:
+    # Telegram falls back to the private chats above, Discord to the bot application's owner, Slack to nobody.
+    telegram_owner_ids = _int_list(body.get("telegram_owner_ids"))
+    slack_owner_user_ids = _string_list(body.get("slack_owner_user_ids"))
+    discord_owner_user_ids = _int_list(body.get("discord_owner_user_ids"))
 
     # A cloud provider has no base_url to probe and a key instead. The
     # key goes to the env file (the daemon's secret store, mode 0600),
@@ -389,12 +528,12 @@ def _apply_configure(
         from prometheus.config.env_file import get_env_file_path, parse_env_file
 
         if base_url:
-            return JSONResponse(status_code=400, content={
-                "error": "unexpected_base_url",
-                "detail": f"{provider} is a cloud provider and takes no base_url; "
-                          "send provider + model (+ api_key), or use a local "
-                          "provider with a base_url",
-            })
+            return refuse(
+                "unexpected_base_url",
+                f"{provider} is a cloud provider and takes no base_url; "
+                "send provider + model (+ api_key), or use a local "
+                "provider with a base_url",
+                fields=["base_url"])
         cloud_key_env, default_model, _limit = _CLOUD_FAST_PROVIDERS[provider]
         model = model or default_model
         if not api_key:
@@ -409,27 +548,30 @@ def _apply_configure(
                 except Exception:
                     present = False
             if not present:
-                return JSONResponse(status_code=400, content={
-                    "error": "cloud_key_missing",
-                    "detail": f"{provider} needs an API key: send api_key, or "
-                              f"set ${cloud_key_env} in the daemon's env file "
-                              "first — configure refused (a config written now "
-                              "would be known-broken)",
-                })
+                return refuse(
+                    "cloud_key_missing",
+                    f"{provider} needs an API key: send api_key, or "
+                    f"set ${cloud_key_env} in the daemon's env file "
+                    "first — configure refused (a config written now "
+                    "would be known-broken)",
+                    fields=["api_key"])
     else:
         missing = [k for k, v in
                    (("provider", provider), ("base_url", base_url), ("model", model))
                    if not v]
         if missing:
-            return JSONResponse(status_code=400, content={
-                "error": "bad_request",
-                "detail": f"missing required field(s): {', '.join(missing)}",
-            })
+            return refuse("bad_request", f"missing required field(s): {', '.join(missing)}", fields=missing)
         if not base_url.startswith(("http://", "https://")):
-            return JSONResponse(status_code=400, content={
-                "error": "bad_base_url",
-                "detail": "base_url must start with http:// or https://",
-            })
+            return refuse("bad_base_url", "base_url must start with http:// or https://", fields=["base_url"])
+
+    if api_key and (why := _unsafe_secret(api_key)):
+        return refuse("invalid_key", why, fields=["api_key"])
+    for name, token in (("telegram_token", telegram_token), ("slack_bot_token", slack_bot_token),
+                        ("slack_app_token", slack_app_token), ("discord_token", discord_token)):
+        if token and (why := _unsafe_secret(token)):
+            return refuse("invalid_token", f"{name}: {why}", fields=[name])
+    if len(model) > _MODEL_MAX_CHARS or _has_control_characters(model):
+        return refuse("bad_model", "model must be a short name with no control characters", fields=["model"])
 
     # Slack is a token PAIR — half a pair can only produce a gateway that
     # is enabled but can never start. Refuse it loudly (dead-end rule).
@@ -439,11 +581,10 @@ def _apply_configure(
             if slack_bot_token else
             ("slack_app_token", "slack_bot_token (xoxb-...)")
         )
-        return JSONResponse(status_code=400, content={
-            "error": "slack_token_pair_incomplete",
-            "detail": f"Slack needs BOTH tokens — got {got} but no {need}. "
-                      "Send both, or neither.",
-        })
+        return refuse(
+            "slack_token_pair_incomplete",
+            f"Slack needs BOTH tokens — got {got} but no {need}. Send both, or neither.",
+            fields=["slack_bot_token", "slack_app_token"])
 
     # Discord guild IDs: accept a JSON array (or comma string) of integer
     # IDs; anything non-numeric is a 400, not a silently-broken whitelist.
@@ -453,11 +594,10 @@ def _apply_configure(
         try:
             discord_guild_ids.append(int(g))
         except ValueError:
-            return JSONResponse(status_code=400, content={
-                "error": "bad_discord_guild_ids",
-                "detail": f"discord_guild_ids must be integer guild IDs "
-                          f"(got {g!r})",
-            })
+            return refuse(
+                "bad_discord_guild_ids",
+                f"discord_guild_ids must be integer guild IDs (got {g[:40]!r})",
+                fields=["discord_guild_ids"])
 
     if is_cloud:
         assert cloud_key_env is not None
@@ -469,22 +609,60 @@ def _apply_configure(
         config = _cloud_default_config(provider, cloud_key_env, model)
     else:
         # Dead-end rule (Phase 0): never write a config pointing at a backend
-        # that is not there. Re-probe the exact provider+URL the client chose.
-        server = probe_backend(provider, base_url)
-        if server is None:
-            return JSONResponse(status_code=400, content={
-                "error": "backend_unreachable",
-                "detail": f"{base_url} did not answer like a {provider} "
-                          "inference server — configure refused (a config "
-                          "written now would be known-broken)",
-            })
+        # that is not there. Re-probe the exact provider+URL the client chose,
+        # and the model on it: present, able to chat, loaded where the app
+        # needs loading, and with a window Prometheus fits in.
+        from prometheus.cli.init import DetectedServer
+        from prometheus.providers import local_probe
 
+        ok, reason, found = local_probe.probe_choice(provider, base_url, model)
+        if not ok and reason is None:
+            served = ", ".join(m.id for m in found.models[:10]) if found else ""
+            return refuse(
+                "model_not_served",
+                f"{base_url} does not serve {model[:80]!r} (it serves: {served or 'nothing'}) "
+                "— configure refused (a config written now would be known-broken)",
+                fields=["model"])
+        if not ok:
+            return refuse(
+                "backend_unreachable",
+                f"{base_url} did not answer like a usable {provider} "
+                f"inference server ({reason}) — configure refused (a config "
+                "written now would be known-broken)",
+                fields=["base_url"], reason=reason)
+        assert found is not None
+        server = DetectedServer(
+            name=local_probe.APP_NAMES.get(found.app, provider), url=base_url,
+            provider=provider, models=[m.id for m in found.models],
+            response_ms=found.latency_ms,
+        )
         config = _default_config(server, model)
+        # LM Studio and vLLM report no window at boot: budget the one the probe
+        # measured when it is smaller than the default.
+        window = next((m.window for m in found.models if m.id == model), None)
+        if window and window < int(config["context"]["effective_limit"]):
+            config["context"]["effective_limit"] = window
     # The paired client reached setup mode on THESE ports — the real
     # daemon must come up on the same ones so the client's address keeps
     # working after the flip. Defaults (8005/8010) are unchanged.
     config["web"]["api_port"] = api_port
     config["web"]["ws_port"] = ws_port
+    # Same for the interface: an address somebody CHOSE (--bind or the variable, 0.0.0.0
+    # included) is written as chosen, so the real daemon listens where setup mode did. When
+    # nobody chose one, setup mode is merely listening on the default, and a fresh install
+    # listens on this machine only: the file says so, exactly as `oara setup --fast` writes it.
+    if bind_source == "default":
+        written_bind = FRESH_INSTALL_BIND
+        if not is_loopback_address(bind):
+            logger.warning(
+                "Setup mode was reached on %s, but a fresh install listens on this machine "
+                "only: web.bind: %s is written. Once setup completes this box stops "
+                "answering the network; its owner sets web.bind (or starts the daemon with "
+                "--bind) to listen anywhere else.", bind, written_bind,
+            )
+    else:
+        written_bind = bind
+    config["web"]["bind"] = written_bind
     if agent_name:
         config["system"]["name"] = agent_name
 
@@ -505,21 +683,29 @@ def _apply_configure(
             # is a config the operator can see and fix; a key that is absent is
             # the thing that made absence mean permission in the first place.
             config["gateway"]["allowed_chat_ids"] = telegram_chat_ids
+            if telegram_owner_ids:
+                config["gateway"]["owner_user_ids"] = telegram_owner_ids
             gateways_enabled.append("telegram")
         if slack_bot_token and slack_app_token:
             set_env_value("PROMETHEUS_SLACK_BOT_TOKEN", slack_bot_token)
             set_env_value("PROMETHEUS_SLACK_APP_TOKEN", slack_app_token)
             config["gateway"]["slack"]["enabled"] = True
             config["gateway"]["slack"]["allowed_channels"] = slack_channels
+            if slack_owner_user_ids:
+                config["gateway"]["slack"]["owner_user_ids"] = slack_owner_user_ids
             gateways_enabled.append("slack")
         if discord_token:
             set_env_value("PROMETHEUS_DISCORD_TOKEN", discord_token)
             config["gateway"]["discord"]["enabled"] = True
             config["gateway"]["discord"]["guild_ids"] = discord_guild_ids
+            if discord_owner_user_ids:
+                config["gateway"]["discord"]["owner_user_ids"] = discord_owner_user_ids
             gateways_enabled.append("discord")
     telegram_token_saved = "telegram" in gateways_enabled
 
     cfg_path = get_config_dir() / "prometheus.yaml"
+    # A new app install asks before every shell command and file write; a re-POST keeps what the first wrote.
+    apply_permission_mode_policy(config, cfg_path)
     # backup_existing=False: setup mode only runs when no config existed
     # at boot, so the only thing a re-POST can overwrite is this same
     # call's earlier output — idempotent, no backup litter.
@@ -570,7 +756,40 @@ def _apply_configure(
             "enabled": True,
             "api_port": api_port,
             "ws_port": ws_port,
+            "bind": written_bind,
         },
+    })
+
+
+def _pair_with_local_secret(
+    request: Request, code: str, pairing: PairingState, api_port: int, ws_port: int,
+) -> JSONResponse:
+    """Same-Mac pairing: the one-time secret from ``config/local_pairing.py``.
+
+    Order matters. A browser, then a non-loopback peer or Host, is refused BEFORE the secret is compared
+    or consumed, so a refused request leaves the secret for the real client. The peer must be loopback
+    and so must the Host header: the first stops another machine, the second stops DNS rebinding.
+    """
+    from prometheus.config import api_token as api_token_module
+
+    if request.headers.get("origin"):
+        return refuse("browser_not_allowed", "this route is for the app on this Mac, not for a web page")
+    if not (is_same_machine(request) and is_loopback_host_header(request.headers.get("host"))):
+        logger.warning("Same-Mac pairing refused: the request did not come from this Mac")
+        return refuse("not_loopback", "this pairing secret is only accepted from this Mac, over localhost")
+    if not local_pairing.consume_if_matches(code):
+        logger.warning("Same-Mac pairing attempt failed (wrong or already-used secret)")
+        return refuse("invalid_code", "wrong or already-used pairing secret",
+                      attempts_remaining=pairing.attempts_remaining)
+    # Setup mode has no device registry (setup creates no ~/.prometheus state) and its mutations
+    # authenticate with the global token, so the credential here IS the global token, by name. The
+    # client trades it for an owner device token once the daemon is configured.
+    token = api_token_module.issue_setup_credential(None).token
+    logger.info("Same-Mac pairing successful (secret consumed; credential value never logged)")
+    return JSONResponse(status_code=200, content={
+        "token": token,
+        "api_base_port": api_port,
+        "ws_port": ws_port,
     })
 
 
@@ -579,6 +798,7 @@ def create_setup_app(
     *,
     api_port: int | None = None,
     ws_port: int | None = None,
+    bind: str | None = None,
     state: SetupModeState | None = None,
     on_complete: Any = None,
 ):
@@ -588,6 +808,7 @@ def create_setup_app(
     flag: the real route surface must be unreachable in setup mode, so
     it simply is not mounted. Routes:
 
+    - ``GET  /api/hello``           → (public) the six-field "is there a Prometheus here"
     - ``GET  /api/setup/status``    → mode + pairing availability + configured
     - ``POST /api/setup/pair``      → code → real API token
     - ``GET  /api/setup/detect``    → (authed) probe inference backends
@@ -596,12 +817,18 @@ def create_setup_app(
     - anything else                 → 403 with an honest JSON body
 
     ``on_complete`` is called (after the /complete response is sent) to
-    stop the serve loop; tests leave it None.
+    stop the serve loop; tests leave it None. ``bind`` is the address the
+    server is (or will be) listening on — ``configure`` pins it into the config;
+    it defaults to :func:`resolve_setup_choice`, and an invalid one raises
+    :class:`~prometheus.web.bind.BindError`.
     """
     from prometheus import __version__
+    from prometheus.web import hello as hello_mod
 
     api_port = api_port if api_port is not None else resolve_setup_port()
     ws_port = ws_port if ws_port is not None else resolve_setup_ws_port()
+    resolved_bind = _as_resolved(bind)
+    bind = resolved_bind.address
     state = state if state is not None else SetupModeState()
 
     app = FastAPI(
@@ -612,6 +839,35 @@ def create_setup_app(
     # right-looking answer. Set before any route is registered. See web/strict_query.py.
     app.router.route_class = StrictQueryRoute
 
+    # Whatever else goes wrong is still a coded answer, not a plain-text 500 a client has no word for. The
+    # exception's MESSAGE is not logged or sent: a library's can carry a URL or a header, and a header carries a key.
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        import traceback
+
+        frames = traceback.extract_tb(exc.__traceback__)
+        where = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "unknown"
+        logger.error("setup: unexpected %s on %s %s (at %s)", type(exc).__name__, request.method,
+                     request.url.path, where)
+        return refuse("internal_error", "something went wrong inside the daemon; see its log")
+
+    # Public like the pairing routes below, and there is no bearer gate here to refuse a browser or
+    # limit a peer, so the shared route does both itself (web/hello.py).
+    _hello_limiter = hello_mod.new_limiter()
+
+    @app.get("/api/hello")
+    async def hello(request: Request) -> JSONResponse:
+        return hello_mod.hello_response(
+            request, _hello_limiter, lambda: hello_mod.build_hello(None, setup_mode=True))
+
+    # A request to join needs an operator who could approve it, and a fresh install has none: the first
+    # device pairs with the six-digit code or the same-Mac secret below. Said in the contract's words, so
+    # a client sees the same refusal here as on a daemon that has turned requests off.
+    @app.post("/api/pair/requests")
+    async def pair_requests_unavailable() -> JSONResponse:
+        return refuse("pairing_unavailable",
+                      "this daemon is in setup mode: pair with the six-digit code, or finish setup first")
+
     @app.get("/api/setup/status")
     async def setup_status() -> dict[str, Any]:
         return {
@@ -619,6 +875,9 @@ def create_setup_app(
             "configured": state.configured,
             "pairing": pairing.status(),
             "version": __version__,
+            # What this setup can do that an older one cannot, so a client offers it only here (Beacon's local
+            # choice, docs/contracts/setup-probe.md).
+            "features": ["local_probe"],
         }
 
     @app.post("/api/setup/pair")
@@ -628,11 +887,14 @@ def create_setup_app(
         except Exception:
             body = None
         if not isinstance(body, dict) or not str(body.get("code") or "").strip():
-            return JSONResponse(status_code=400, content={
-                "error": "bad_request",
-                "detail": 'expected a JSON body: {"code": "<6 digits>"}',
-            })
-        ok, reason = pairing.attempt(str(body["code"]).strip())
+            return refuse("bad_request", 'expected a JSON body: {"code": "<6 digits>"}', fields=["code"])
+        code = str(body["code"]).strip()
+        # A same-Mac client (Beacon, on the app install) sends the one-time FILE secret here instead of the
+        # six-digit code. It never goes through ``pairing.attempt``: a wrong secret must not burn the
+        # six-digit code's attempts, and the six-digit lockout or expiry must not block the secret.
+        if local_pairing.enabled() and local_pairing.is_secret_shaped(code):
+            return _pair_with_local_secret(request, code, pairing, api_port, ws_port)
+        ok, reason = pairing.attempt(code)
         if ok:
             from prometheus.config.api_token import ensure_api_token
             from prometheus.config.env_file import get_env_file_path
@@ -654,12 +916,9 @@ def create_setup_app(
                 "Pairing attempt failed (wrong code) — %d attempt(s) remaining",
                 pairing.attempts_remaining,
             )
-            return JSONResponse(status_code=401, content={
-                "error": "invalid_code",
-                "attempts_remaining": pairing.attempts_remaining,
-                "detail": f"wrong pairing code — "
-                          f"{pairing.attempts_remaining} attempt(s) remaining",
-            })
+            return refuse("invalid_code",
+                          f"wrong pairing code — {pairing.attempts_remaining} attempt(s) remaining",
+                          attempts_remaining=pairing.attempts_remaining)
         detail = {
             "pairing_used": "this pairing code was already used — restart the "
                             "daemon to mint a new one",
@@ -669,9 +928,7 @@ def create_setup_app(
                               "restart the daemon to re-enable it",
         }[reason]
         logger.warning("Pairing attempt rejected: %s", reason)
-        return JSONResponse(status_code=403, content={
-            "error": reason, "detail": detail,
-        })
+        return refuse(reason, detail)
 
     # ── Phase 2: remotely drivable setup (authed) ───────────────────────
 
@@ -687,18 +944,27 @@ def create_setup_app(
             remote_server_candidates,
         )
 
-        if base_url is not None:
-            url = base_url.strip().rstrip("/")
-            if not url.startswith(("http://", "https://")):
-                return JSONResponse(status_code=400, content={
-                    "error": "bad_base_url",
-                    "detail": "base_url must start with http:// or https://",
-                })
-            servers = detect_local_servers(
-                timeout=3.0, candidates=remote_server_candidates(url),
-            )
-        else:
-            servers = detect_local_servers(timeout=1.0)
+        from concurrent.futures import ThreadPoolExecutor
+
+        from prometheus.providers import local_probe
+
+        # `backends` is the old detector's answer, unchanged for clients that read it; `local` is the look (or the
+        # probe of the one address) that says what each app is and why nothing is usable (docs/contracts/
+        # setup-probe.md). Both run at once.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            if base_url is not None:
+                url = base_url.strip().rstrip("/")
+                if not url.startswith(("http://", "https://")):
+                    return refuse("bad_base_url", "base_url must start with http:// or https://",
+                                  fields=["base_url"])
+                look = pool.submit(local_probe.probe_target, url)
+                servers = detect_local_servers(
+                    timeout=3.0, candidates=remote_server_candidates(url),
+                )
+            else:
+                look = pool.submit(local_probe.look_here)
+                servers = detect_local_servers(timeout=1.0, candidates=local_probe.legacy_candidates())
+            local = look.result().as_dict()
         # The cloud presets ride along so a client can offer "no GPU? use a
         # cloud provider" without a second round-trip. Names only:
         # key_present says whether the daemon already holds the key, the
@@ -725,7 +991,72 @@ def create_setup_app(
         return JSONResponse(status_code=200, content={
             "backends": [_backend_payload(s) for s in servers],
             "cloud_providers": cloud,
+            "local": local,
         })
+
+    @app.post("/api/setup/probe")
+    async def setup_probe(request: Request) -> JSONResponse:
+        """What AI app runs on the one computer someone typed, and whether it is usable (docs/contracts/setup-probe.md).
+
+        Probing is blocking socket work, so it runs in a thread. GETs to fixed paths only, no redirects, a size cap,
+        and only parsed fields come back: the route cannot be used to read pages it was not built for.
+        """
+        denied = _setup_auth_error(request)
+        if denied is not None:
+            return denied
+        try:
+            body = await request.json()
+        except Exception:
+            return refuse("bad_request", "send JSON: {\"target\": \"<a computer's name or address>\"}")
+        target = body.get("target") if isinstance(body, dict) else None
+        if not isinstance(target, str) or not target.strip():
+            return refuse("bad_request", "target is required, as text", fields=["target"])
+        import asyncio
+
+        from prometheus.providers import local_probe
+
+        if local_probe.parse_target(target) is None:
+            return refuse("bad_target", "a target names one computer: a name or an address, with an optional port, "
+                          "or an http(s) address with no path", fields=["target"])
+        answer = await asyncio.to_thread(local_probe.probe_target, target)
+        return JSONResponse(status_code=200, content=answer.as_dict())
+
+    @app.post("/api/setup/check-key")
+    async def setup_check_key(request: Request) -> JSONResponse:
+        """Does this cloud key work? Asked BEFORE ``configure`` (Beacon's O9 contract).
+
+        ``{"provider": "openrouter" | "anthropic" | "openai" | "gemini" | "xai", "api_key": "<key>"}`` →
+        ``200 {"result": "ok" | "bad_key" | "no_credit" | "unreachable", "status"?, "detail"?}``.
+        Master token required. Fixed destinations only (``providers/key_check.py``): there is no ``base_url`` on
+        this route and one is refused, so it cannot be turned into an authenticated proxy. Writes nothing, and the
+        key appears nowhere but the provider's auth header — not here, not in the answer, not in a log line.
+        """
+        denied = _setup_auth_error(request)
+        if denied is not None:
+            return denied
+        from prometheus.providers import key_check
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict):
+            return refuse("bad_request", 'expected a JSON body: {"provider", "api_key"}')
+        if "base_url" in body:
+            return refuse("unexpected_base_url",
+                          "the key check calls each provider's own address; it takes no base_url",
+                          fields=["base_url"])
+        provider, api_key = body.get("provider"), body.get("api_key")
+        if not isinstance(provider, str) or not provider.strip():
+            return refuse("bad_request", "provider is required (a string)", fields=["provider"])
+        if provider.strip() not in key_check.CHECKABLE_PROVIDERS:
+            return refuse("unsupported_provider",
+                          f"the key check knows {', '.join(key_check.CHECKABLE_PROVIDERS)}", fields=["provider"])
+        if not isinstance(api_key, str) or not api_key.strip():
+            return refuse("bad_request", "api_key is required (a non-empty string)", fields=["api_key"])
+        # Blocking HTTP to the provider, off the event loop.
+        verdict = await asyncio.to_thread(key_check.check_provider_key, provider.strip(), api_key.strip())
+        return JSONResponse(status_code=200, content=verdict.as_dict())
 
     @app.post("/api/setup/configure")
     async def setup_configure(request: Request) -> JSONResponse:
@@ -737,20 +1068,29 @@ def create_setup_app(
         except Exception:
             body = None
         if not isinstance(body, dict):
-            return JSONResponse(status_code=400, content={
-                "error": "bad_request",
-                "detail": 'expected a JSON body: {"provider", "base_url" '
-                          '(local providers) | "api_key"? (cloud providers), '
-                          '"model", "agent_name"?, "persona"?, '
-                          '"telegram_token"?, "slack_bot_token"?, '
-                          '"slack_app_token"?, "slack_channels"?, '
-                          '"discord_token"?, "discord_guild_ids"?}',
-            })
+            return refuse(
+                "bad_request",
+                'expected a JSON body: {"provider", "base_url" '
+                '(local providers) | "api_key"? (cloud providers), '
+                '"model", "agent_name"?, "persona"?, '
+                '"telegram_token"?, "slack_bot_token"?, '
+                '"slack_app_token"?, "slack_channels"?, '
+                '"discord_token"?, "discord_guild_ids"?, '
+                '"telegram_owner_ids"?, "slack_owner_user_ids"?, '
+                '"discord_owner_user_ids"?}')
         # Blocking work (backend re-probe, file writes) off the event loop.
-        return await asyncio.to_thread(
-            _apply_configure, body, api_port=api_port, ws_port=ws_port,
-            state=state,
-        )
+        try:
+            return await asyncio.to_thread(
+                _apply_configure, body, api_port=api_port, ws_port=ws_port,
+                bind=bind, bind_source=resolved_bind.source, state=state,
+            )
+        except OSError as exc:
+            # The disk, not the request: a read-only folder, a full disk, a permission. The reason is the OS's own
+            # words; the request body (keys and tokens) is never in it.
+            logger.error("setup: configure could not write: %s", type(exc).__name__)
+            where = f" ({exc.filename})" if getattr(exc, "filename", None) else ""
+            return refuse("config_write_failed",
+                          f"could not write the settings{where}: {exc.strerror or type(exc).__name__}")
 
     @app.post("/api/setup/complete")
     async def setup_complete(request: Request) -> JSONResponse:
@@ -775,11 +1115,7 @@ def create_setup_app(
                 )
                 parsed = None
         if not isinstance(parsed, dict) or not parsed.get("model"):
-            return JSONResponse(status_code=409, content={
-                "error": "not_configured",
-                "detail": "no valid prometheus.yaml found — POST "
-                          "/api/setup/configure first",
-            })
+            return refuse("not_configured", "no valid prometheus.yaml found — POST /api/setup/configure first")
 
         state.restart_requested = True
         logger.info(
@@ -813,12 +1149,10 @@ def create_setup_app(
         methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
     )
     async def setup_mode_catch_all(path: str) -> JSONResponse:
-        return JSONResponse(status_code=403, content={
-            "error": "setup_mode",
-            "detail": "the daemon is in setup mode — only /api/setup/* is "
+        return refuse("setup_mode",
+                      "the daemon is in setup mode — only /api/setup/* is "
                       "available. Finish `oara setup` on the host, "
-                      "then restart `oara daemon`.",
-        })
+                      "then restart `oara daemon`.")
 
     return app
 
@@ -828,22 +1162,38 @@ def create_setup_app(
 # ---------------------------------------------------------------------------
 
 
-def format_pairing_banner(code: str, api_port: int) -> str:
-    """The print-ONCE pairing banner (style: format_minted_banner)."""
+def format_pairing_banner(code: str, api_port: int, bind: str | None = None) -> str:
+    """The print-ONCE pairing banner (style: format_minted_banner).
+
+    *bind* is the address setup mode listens on. Left out (or any non-loopback
+    address) the text is unchanged; on a loopback address it must not send the
+    reader to a Tailscale or LAN address that is not listening.
+    """
     import socket
 
     from prometheus.config.api_token import BEACON_DOWNLOAD_URL
 
     host = socket.gethostname()
     bar = "=" * 68
+    if bind is not None and is_loopback_address(bind):
+        where = (
+            f"  Pair from Beacon on THIS machine: address {format_host_port(bind, api_port)}\n"
+            "  (setup is listening on this machine only) + the code above.\n"
+            "  Setting it up from another computer? Restart with\n"
+            "  `oara daemon --bind 0.0.0.0` (it keeps listening there afterwards).\n"
+        )
+    else:
+        where = (
+            f"  Pair from Beacon: address {host}:{api_port} (or this machine's\n"
+            "  Tailscale / LAN address) + the code above.\n"
+        )
     return (
         f"\n{bar}\n"
         "  PROMETHEUS IS IN SETUP MODE — no configuration found\n"
         "\n"
         "  Pairing code (printed once — valid 15 min, one client, 5 tries):\n"
         f"\n    {code}\n\n"
-        f"  Pair from Beacon: address {host}:{api_port} (or this machine's\n"
-        "  Tailscale / LAN address) + the code above.\n"
+        f"{where}"
         f"  Don't have Beacon yet?  {BEACON_DOWNLOAD_URL}\n"
         "  Or set up here instead:  oara setup\n"
         "  Expired or locked? Restart `oara daemon` for a new code.\n"
@@ -853,10 +1203,18 @@ def format_pairing_banner(code: str, api_port: int) -> str:
 
 async def _serve_setup_mode(
     pairing: PairingState, state: SetupModeState, api_port: int,
+    bind: "str | ResolvedBind | None" = None,
 ) -> None:
-    """Run uvicorn until SIGTERM/SIGINT or setup-complete; exits cleanly."""
+    """Run uvicorn until SIGTERM/SIGINT or setup-complete; exits cleanly.
+
+    *bind* is the listen address (default: :func:`resolve_setup_choice`), as an
+    address or the :class:`ResolvedBind` that says what chose it. On a
+    loopback address the Host-header check sits in front of the whole app.
+    """
     import uvicorn
 
+    resolved = _as_resolved(bind)
+    address = resolved.address
     server_box: dict[str, Any] = {}
 
     def stop_server() -> None:
@@ -865,15 +1223,13 @@ async def _serve_setup_mode(
             srv.should_exit = True
 
     app = create_setup_app(
-        pairing, api_port=api_port, state=state, on_complete=stop_server,
+        pairing, api_port=api_port, bind=resolved, state=state, on_complete=stop_server,
     )
-    config = uvicorn.Config(app, host="0.0.0.0", port=api_port, log_level="info",
-                            # log_config=None: uvicorn must NOT install its own handlers.
-                            # Its default config gives uvicorn.access/uvicorn.error handlers
-                            # with propagate=False — a path around the root handlers, i.e.
-                            # around log redaction (security/log_redaction.py) and rotation.
-                            log_config=None)
-    server = uvicorn.Server(config)
+    # Built where the daemon builds its own, so setup mode gets the same answer about whose forwarded
+    # headers to believe (nobody's: there is no config yet to name a proxy). web/serving.py says why.
+    from prometheus.web.serving import serve_config
+
+    server = uvicorn.Server(serve_config(app, address, api_port))
     server_box["server"] = server
 
     loop = asyncio.get_running_loop()
@@ -898,8 +1254,12 @@ def missing_web_stack() -> list[str]:
     return missing
 
 
-def run_setup_mode() -> int | str:
+def run_setup_mode(bind: "str | ResolvedBind | None" = None) -> int | str:
     """Entry point: `oara daemon` found no config.
+
+    *bind* is the listen address the caller already resolved (``--bind`` >
+    ``PROMETHEUS_WEB_BIND`` > 0.0.0.0, see :func:`resolve_setup_choice`, which
+    also says what chose it); when omitted it is resolved here from the environment.
 
     Boots the pairing-only server, prints the pairing code banner ONCE,
     serves until SIGTERM/SIGINT — or until a paired client finishes
@@ -923,20 +1283,39 @@ def run_setup_mode() -> int | str:
         return 1
 
     api_port = resolve_setup_port()
+    resolved = _as_resolved(bind)
+    address = resolved.address
     pairing = PairingState()
     state = SetupModeState()
 
+    # The app install starts under launchd, so nobody sees the banner below. A one-time secret in a file
+    # only this user can read is how Beacon on the same Mac pairs. Minted idempotently: a restart before
+    # Beacon has paired keeps the same secret. A failure here costs only the automatic path.
+    if local_pairing.enabled():
+        try:
+            local_pairing.mint_secret()
+        except (local_pairing.PairingFileError, OSError) as exc:
+            logger.error("could not prepare the same-Mac pairing secret (%s); "
+                         "pair with the six-digit code instead", exc)
+        # pair.fp says what this hello says: the fingerprint of a key that ALREADY exists, or nothing. Setup mode
+        # makes no key (a key is ~/.prometheus state), so a fresh install has none and an earlier pair.fp goes.
+        from prometheus.config.instance_key import instance_fingerprint
+        local_pairing.publish_fingerprint(instance_fingerprint())
+
     logger.warning(
         "No prometheus.yaml found — starting in SETUP MODE (pairing-only "
-        "API on :%d; the full daemon surface is NOT running). Run "
+        "API on %s; the full daemon surface is NOT running). Run "
         "`oara setup` to configure, then restart the daemon — or "
         "drive the whole setup from a paired client (Beacon).",
-        api_port,
+        format_host_port(address, api_port),
     )
-    print(format_pairing_banner(pairing.code, api_port), flush=True)
+    wide = all_interfaces_warning(address)
+    if wide:
+        logger.warning(wide)
+    print(format_pairing_banner(pairing.code, api_port, address), flush=True)
 
     try:
-        asyncio.run(_serve_setup_mode(pairing, state, api_port))
+        asyncio.run(_serve_setup_mode(pairing, state, api_port, resolved))
     except KeyboardInterrupt:  # pragma: no cover — belt and braces
         pass
     if state.restart_requested:

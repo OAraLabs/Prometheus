@@ -346,19 +346,21 @@ def _req_switch(ev: Evidence) -> list[str]:
     replies = [(s.get("reply") or "").lower() for s in ev.steps if s.get("op") == "chat"]
     answered = (len(replies) == 3
                 and all(w in r for w, r in zip(("one", "two", "three"), replies)))
-    # Two identical completion requests are the session-title race: a second
-    # title task scheduled by turn 2's chat_done while turn 1's was still in
-    # flight (engine/session_titles.py checks for an existing title BEFORE
-    # asking the model, and nothing marks one as in flight). A replay
-    # reproduces the second request only when the timing recurs, so such a
-    # sample is refused; record the alt turn live, not from a stand-in.
-    distinct = len({json.dumps(r, sort_keys=True, ensure_ascii=False) for r in ev.requests})
+    # Two identical TURN requests mean the turn repeated itself, which a replay
+    # reproduces only by luck, so such a sample is refused. A repeated SIDE
+    # call is the session-title race (parity/sidecalls.py): a second title task
+    # scheduled by turn 2's chat_done while turn 1's was still in flight. The
+    # replay answers a repeat of a side call by content, so it is kept.
+    from parity.sidecalls import MAIN, request_kind
+
+    turn = [r for r in ev.requests if request_kind(r) == MAIN]
+    distinct = len({json.dumps(r, sort_keys=True, ensure_ascii=False) for r in turn})
     return (_need({"primary", "alt"} <= set(ev.upstream_labels),
                   f"turns were served by {sorted(set(ev.upstream_labels))}, not both models")
             + _need(answered, "the three turns did not answer one, two, three")
-            + _need(distinct == len(ev.requests),
-                    f"{len(ev.requests) - distinct} identical completion request(s) — the "
-                    f"session-title race; a replay reproduces it only by luck"))
+            + _need(distinct == len(turn),
+                    f"{len(turn) - distinct} identical turn request(s); a replay "
+                    f"reproduces them only by luck"))
 
 
 def _req_hosted(ev: Evidence) -> list[str]:
@@ -376,9 +378,17 @@ def _req_hosted(ev: Evidence) -> list[str]:
 
 
 def _req_memory(ev: Evidence) -> list[str]:
+    # Since 0.9.21 every memory change asks the owner, in every permission mode, and the queue that could ask is
+    # built only with the Telegram gateway. The harness runs none, so the change is refused at once and nothing is
+    # written: the trace records that refusal and the model's answer to it.
+    calls = [r for r in ev.tool_rows() if r.get("tool_name") == "memory"]
+    refused = [r for r in calls if r.get("error_type") == "permission_denied"]
     wrote = any(p.endswith("MEMORY.md") and "teal" in str(d) for p, d in ev.stores.items())
-    return (_need(wrote, "MEMORY.md does not hold the fact")
-            + _need(bool(_final_reply(ev).strip()), "no final reply"))
+    reply = _final_reply(ev).strip()
+    return (_need(bool(calls), "the model made no memory call")
+            + _need(len(refused) == len(calls), "a memory call was not refused for want of the owner's approval")
+            + _need(not wrote, "MEMORY.md holds the fact although no one approved it")
+            + _need(bool(reply), "no final reply"))
 
 
 def ws(name: str) -> str:
@@ -539,7 +549,8 @@ SCENARIOS: list[Scenario] = [
     ),
     Scenario(
         name="memory_write",
-        covers="the memory tool writing MEMORY.md (a memory write the diff can see)",
+        covers="a memory change asks the owner; with nothing that can answer (no Telegram gateway, so no "
+               "approval queue) it is refused and MEMORY.md stays untouched, and the model answers the refusal",
         steps=[{"op": "chat", "session": "desktop:parity-memory",
                 "message": "Please save this to your long-term memory with the memory "
                            "tool: the parity canary colour is teal. Confirm when done."}],
@@ -557,7 +568,7 @@ SCENARIOS: list[Scenario] = [
                "withheld from every request, the 27B's Qwen XML calls read out of its reply "
                "text and executed across rounds, the task's file written",
         files={ws("depot"): {"index.txt": DEPOT_INDEX, "bin-7.txt": DEPOT_BIN}},
-        config={"adapter": {"model_tiers": {"qwen3.8-27b": "full"}}},
+        config={"adapter": {"model_tiers": {"27b": "full"}}},
         steps=[
             {"op": "workspace", "session": "desktop:parity-tierfull", "ws": "depot"},
             {"op": "chat", "session": "desktop:parity-tierfull",

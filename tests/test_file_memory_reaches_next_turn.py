@@ -17,8 +17,8 @@ by exact substring (the item W project-section pattern). The contract here:
 - memory that was empty at boot appears without a restart;
 - nothing changes within a run, and unchanged files give a byte-identical
   prompt, so a provider's cached prefix survives every run that wrote nothing;
-- a caller's own prompt (POST /api/chat sends ``gateway.system_prompt``) is
-  left alone, and a read error keeps the prompt it had;
+- a caller's own prompt (the gateways' ``/benchmark`` sends a fixed one-liner)
+  is left alone, and a read error keeps the prompt it had;
 - the daemon and the CLI actually wire it (AST), from ONE read of the files.
 """
 
@@ -87,11 +87,27 @@ def _daemon_boot(cwd: Path) -> tuple[str, str | None]:
     return prompt, memory_section(content)
 
 
+class _OwnerSaysYes:
+    """A gate whose approval channel is an owner who approves: every memory change asks (GHSA-f68r-xfv4-83fr)."""
+
+    def __init__(self, cwd: Path) -> None:
+        from prometheus.permissions.checker import SecurityGate
+
+        self._gate = SecurityGate(workspace_root=str(cwd))
+
+    def __getattr__(self, name):
+        return getattr(self._gate, name)
+
+    async def request_approval(self, tool_name, reason, arguments=None) -> bool:
+        return True
+
+
 def _gateway_loop(provider, cwd: Path, boot_section: str | None) -> AgentLoop:
-    """Shaped like daemon.py's AgentLoop (Telegram/Slack/Discord/REST)."""
+    """Shaped like daemon.py's AgentLoop (Telegram/Slack/Discord/REST), with an owner who approves."""
     return AgentLoop(
         provider=provider, model="stub", tool_registry=_registry(), cwd=cwd,
         boot_memory_prompt=boot_section, memory_prompt_builder=memory_section,
+        permission_checker=_OwnerSaysYes(cwd),
     )
 
 
@@ -240,16 +256,19 @@ def test_cleared_files_drop_the_section(home, tmp_path) -> None:
 
 
 def test_a_callers_own_prompt_is_left_alone(home, tmp_path) -> None:
-    """POST /api/chat passes gateway.system_prompt, which never carried memory.
-    Whether memory was empty at boot or not, that prompt is not edited."""
+    """``/benchmark`` on Telegram, Slack and Discord runs the daemon's loop with
+    its own one-liner, which never carried memory. Whether memory was empty at
+    boot or not, that prompt is not edited. (POST /api/chat sends the runtime
+    prompt, so it gets the refresh: tests/test_api_chat_runtime_prompt.py.)"""
+    own_prompt = "You are a helpful assistant. Be concise."
     for boot_memory in ("", "BOOT-FACT\n"):
         (home / "MEMORY.md").write_text(boot_memory, encoding="utf-8")
         _, boot_section = _daemon_boot(tmp_path)
         (home / "MEMORY.md").write_text("LATER-FACT\n", encoding="utf-8")
         provider = _Scripted()
         loop = _gateway_loop(provider, tmp_path, boot_section)
-        asyncio.run(loop.run_async(system_prompt="You are Prometheus.", user_message="hi"))
-        assert provider.requests[-1].system_prompt == "You are Prometheus."
+        asyncio.run(loop.run_async(system_prompt=own_prompt, user_message="hi"))
+        assert provider.requests[-1].system_prompt == own_prompt
 
 
 def test_a_read_error_keeps_the_prompt(home, tmp_path) -> None:

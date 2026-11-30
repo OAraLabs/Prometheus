@@ -7,19 +7,32 @@ client→server commands (send_message, switch_session).
 Usage:
     from prometheus.web.ws_server import WebSocketBridge
     bridge = WebSocketBridge(signal_bus, session_mgr, loop_context)
-    await bridge.start(host="0.0.0.0", port=8010)
+    await bridge.start(host="127.0.0.1", port=8010)
+
+``host`` is whatever the daemon resolved from ``--bind`` / ``PROMETHEUS_WEB_BIND``
+/ ``web.bind`` (web/bind.py). This server binds it itself, separately from the
+REST server: forcing uvicorn to loopback leaves this one on every interface.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import functools
+import http
 import json
 import logging
+import re
 import time
 from typing import Any
 
 from prometheus.engine import loop_watchdog as _loop_watchdog
 from prometheus.version import package_version
+from prometheus.web.bind import DEFAULT_BIND
+from prometheus.web.loopback import is_loopback_address, is_loopback_host_header
+from prometheus.web.tailscale_serve import serve_settings
+from prometheus.web.session_scope import Scope, SessionAccess, event_session_id, scope_for, session_exists
+from prometheus.utils.file_extract import attachment_note, image_block, upload_block
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +70,64 @@ WS_CLOSE_UNAUTHORIZED = 4401
 # open; long enough for a real client's first round-trip.
 AUTH_FRAME_TIMEOUT_SECONDS = 5.0
 
+#: A rejection for the same peer host and reason within this window is counted
+#: instead of logged; the next one after it logs with the count (#760). A stale
+#: client retrying every minute is one line plus a count, not hundreds.
+REJECT_SUMMARY_SECONDS = 300.0
+
+
+class _RedactAuthFrames(logging.Filter):
+    """Redact token values from the websockets library's own log records (#760).
+
+    At DEBUG, ``websockets.server`` logs every frame it receives verbatim —
+    including the first-frame ``{"type": "auth", "token": ...}``. Nothing logs
+    at DEBUG by default, but an operator who turns it on to chase a connection
+    problem would write every client's token into the log. The record is
+    rewritten before any handler sees it; nothing else about it changes.
+    """
+
+    _TOKEN = re.compile(r'("token"\s*:\s*")[^"]*(")')
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        if '"token"' in message:
+            record.msg = self._TOKEN.sub(r"\1<redacted>\2", message)
+            record.args = None
+        return True
+
+
+_AUTH_FRAME_FILTER = _RedactAuthFrames()
+
+
+def _install_auth_frame_filter() -> None:
+    """Attach the redaction filter to the websockets loggers, once."""
+    for name in ("websockets", "websockets.server", "websockets.protocol"):
+        lg = logging.getLogger(name)
+        if _AUTH_FRAME_FILTER not in lg.filters:
+            lg.addFilter(_AUTH_FRAME_FILTER)
+
+
+def _reject_clock() -> float:
+    """The rejection-log clock (patchable in tests)."""
+    return time.time()
+
+
+def _handshake_header(ws: Any, name: str, limit: int = 80) -> str | None:
+    """One handshake request header, truncated, or None. Never raises."""
+    try:
+        request = getattr(ws, "request", None)
+        headers = getattr(request, "headers", None) or getattr(ws, "request_headers", None)
+        value = headers.get(name) if headers is not None else None
+    except Exception:
+        return None
+    if not value:
+        return None
+    value = str(value).replace("\n", " ").replace("\r", " ")
+    return value if len(value) <= limit else value[:limit] + "…"
+
 # Cadence of the ``agent_progress`` liveness pulse emitted while a turn runs.
 # A turn can legitimately produce NO frames for minutes (a slow local model
 # thinking before its first token, or one long tool call), which is
@@ -92,8 +163,78 @@ def _client_label(ws: Any) -> str:
     return f"id={id(ws):x}"
 
 
+def _loopback_process_request(connection: Any, request: Any, *, serve: Any = None) -> Any:
+    """Refuse a WebSocket handshake whose Host header is not a loopback name.
+
+    With *serve* (``web.tailscale``, web/tailscale_serve.py) the node's tailnet name on the bridge's Serve port is
+    admitted too, on a handshake relayed exactly the way ``tailscale serve`` relays it (the same rule as the REST
+    guard). The peer is read from the connection; the legacy hook has none, so there it is never admitted.
+
+    Installed only when the bridge is bound to a loopback address (DNS-rebinding
+    defence, see web/loopback.py). Runs before the upgrade, so a refused client
+    gets an HTTP 403 and never reaches ``_handler``.
+
+    Two library generations call a ``process_request`` hook differently. The
+    asyncio implementation (``websockets.serve`` from 14, and
+    ``websockets.asyncio.server``) passes ``(connection, request)`` and wants a
+    response built with ``connection.respond``; the legacy one (12, 13) passes
+    ``(path, request_headers)`` and wants a ``(status, headers, body)`` tuple.
+    Both are handled so the guard does not depend on which one is installed.
+    """
+    headers = getattr(request, "headers", request)
+    try:
+        hosts = list(headers.get_all("Host"))
+    except Exception:  # unreadable headers: refuse, never guess
+        hosts = []
+    if len(hosts) == 1 and is_loopback_host_header(hosts[0]):
+        return None
+    if serve is not None and _relayed_by_serve(connection, headers, serve):
+        return None
+    shown = hosts[0] if len(hosts) == 1 else f"{len(hosts)} Host headers"
+    logger.warning(
+        "refused a WebSocket handshake: its Host header %r is not a loopback "
+        "name, and the bridge is bound to a loopback address (see web.bind)",
+        shown if len(str(shown)) <= 100 else str(shown)[:100] + "...",
+    )
+    message = "Forbidden: this server only answers requests addressed to localhost\n"
+    if hasattr(connection, "respond"):
+        return connection.respond(http.HTTPStatus.FORBIDDEN, message)
+    return http.HTTPStatus.FORBIDDEN, [("Content-Type", "text/plain")], message.encode()
+
+
+def _relayed_by_serve(connection: Any, headers: Any, serve: Any) -> bool:
+    from prometheus.web.tailscale_serve import relayed_by_serve
+
+    try:
+        peer = getattr(connection, "remote_address", None)
+        peer_host = peer[0] if isinstance(peer, (tuple, list)) and peer else None
+        return relayed_by_serve(
+            list(headers.get_all("Host")), list(headers.get_all("X-Forwarded-Host")),
+            list(headers.get_all("X-Forwarded-For")),
+            peer_is_loopback=isinstance(peer_host, str) and is_loopback_address(peer_host),
+            settings=serve, port=serve.ws_port,
+            funnel=bool(list(headers.get_all("Tailscale-Funnel-Request")))) is not None
+    except Exception:  # unreadable: refuse, never guess
+        return False
+
+
+#: The frames that carry a tool call awaiting approval (``serialize_pending`` / its resolution).
+_APPROVAL_FRAMES = frozenset({"approval_pending", "approval_resolved"})
+
+
+def _final_text(event: Any) -> str:
+    """The text of an AssistantTurnComplete's message ("" when it has none)."""
+    message = getattr(event, "message", None)
+    text = getattr(message, "text", "") if message is not None else ""
+    return text if isinstance(text, str) else ""
+
+
 class WebSocketBridge:
     """Bridges SignalBus events to WebSocket clients."""
+
+    # The pairing runtime, set by attach_pairing. A class-level default so a bridge built without __init__
+    # (some tests do) is simply "not attached" rather than missing the attribute.
+    _pairing: Any = None
 
     def __init__(
         self,
@@ -147,14 +288,38 @@ class WebSocketBridge:
         # can only ask "is ANY client connected", and a desktop being open
         # would silently suppress the phone's push.
         self._ws_identity: dict[Any, Any] = {}
+        # Device scoping: the SAME ownership rule the REST layer applies
+        # (web/session_scope.py). A device socket sees and drives only the
+        # sessions its device owns; the global token's socket is the firehose,
+        # exactly as before. See docs/contracts/device-scoping.md.
+        self._access = SessionAccess(lambda: self._device_store, self._session_exists)
+        # Pairing requests (web/pairing_routes.py): set by attach_pairing. Their frames go to OPERATOR
+        # sockets only, through send_to_operators and never broadcast (see there for why).
+        self._pairing: Any = None
+        # A token's sockets die with the token. Authentication happens once, at connect, so without
+        # this a revoked device kept its open socket — and, for an owner device, every session's frames.
+        add_listener = getattr(device_store, "add_revoke_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_devices_revoked)
         # GRAFT Piece 2: set by the launcher when push.enabled. The bridge
         # feeds it agent_progress pulses and chat_done (Live Activity source);
         # bus signals reach it via its own subscription.
         self.push_dispatcher: Any | None = None
+        # Each is handed every frame broadcast() is given, first thing (the speech route's reply holder; the launcher
+        # registers it). An observer is synchronous and must not block.
+        self.frame_observers: list[Any] = []
         # GRAFT Piece 4: per-socket session filter. Absent / empty set = the
         # firehose (today's behaviour); a set = turn frames for those sessions
         # only. Replaced whole on every subscribe, cleaned up with the socket.
         self._ws_filters: dict[Any, set[str]] = {}
+        # computer-use v1.1 PR 6b: per-socket declared capabilities, from the
+        # same `subscribe` frame. Absent = declares nothing, and a socket that
+        # declares nothing NEVER receives a `computer_step_thumbnail`. That is
+        # the protection the capability exists for: an old client renders an
+        # unknown frame kind's whole payload into its exportable Activity feed
+        # (gateway-events.ts), so a picture of someone's desktop would land in
+        # a file a person can copy off the machine.
+        self._ws_caps: dict[Any, set[str]] = {}
         self._clients: set[Any] = set()
         # Monotonic since boot — see delivery_stats(). A frame that fails to
         # send is gone; these are the only record that it existed.
@@ -167,6 +332,9 @@ class WebSocketBridge:
         # stoppable. _interrupted marks a cancel as a DELIBERATE user stop —
         # any unflagged CancelledError (daemon shutdown) keeps propagating.
         self._turn_tasks: dict[str, asyncio.Task] = {}
+        # The running turn per session as the job watcher reads it (push/job_activity.py, Piece 18): when it
+        # started and its live progress dict. Registered and dropped beside _turn_tasks.
+        self._turn_progress: dict[str, tuple[float, dict[str, Any]]] = {}
         self._interrupted: set[str] = set()
         # Per-session turn serialization (fix: duplicate LCM rows, 2026-08-11
         # survey). The REAL lock lives on the shared SessionManager
@@ -196,48 +364,262 @@ class WebSocketBridge:
         None, so its next connect closes 4401. Any parse error, wrong type, or
         missing/incorrect token is a clean None.
         """
+        return self._auth_decision(raw)[0]
+
+    def _auth_decision(self, raw: str) -> tuple[Any, str, Any]:
+        """``(identity, reason, revoked_device)`` for a first frame (#760).
+
+        ``identity`` is None on rejection, and ``reason`` then says which kind:
+        a malformed frame, a frame that is not an auth frame, a missing token,
+        a revoked device's token (``revoked_device`` names it), or an unknown
+        one. The reason is for the server log; the client is told nothing more
+        than "unauthorized".
+        """
         try:
             msg = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
-            return None
+            return None, "malformed auth frame", None
         if not isinstance(msg, dict) or msg.get("type") != "auth":
-            return None
+            return None, "not an auth frame", None
         token = msg.get("token")
-        if not isinstance(token, str):
-            return None
+        if not isinstance(token, str) or not token:
+            return None, "missing token", None
         from prometheus.config.api_token import verify_token
 
-        return verify_token(token, self._api_token, self._device_store)
+        identity = verify_token(token, self._api_token, self._device_store)
+        if identity is not None:
+            return identity, "", None
+        revoked = None
+        lookup_revoked = getattr(self._device_store, "lookup_revoked", None)
+        if callable(lookup_revoked):
+            try:
+                from prometheus.config.device_store import token_digest
+
+                revoked = lookup_revoked(token_digest(token))
+            except Exception:
+                revoked = None
+        return None, ("revoked device" if revoked is not None else "unknown token"), revoked
+
+    def _session_exists(self, session_id: str) -> bool:
+        """Is there already a session by this id — live, or with durable rows?"""
+        mgr = self.session_mgr
+        if mgr is None or not hasattr(mgr, "get"):
+            return False
+        engine = getattr(mgr, "lcm_engine", None)
+        return session_exists(mgr, getattr(engine, "conversation_store", None), session_id)
+
+    def _scope(self, websocket: Any) -> Scope:
+        """Whose sessions this socket may touch. Fails CLOSED: with auth on, a socket
+        whose identity was never recorded owns nothing."""
+        return scope_for(self._ws_identity.get(websocket), auth_required=self.auth_required)
+
+    async def _refuse_session(self, websocket: Any, session_id: str) -> None:
+        """The one answer a device gets for a session that is not its own — the same whether
+        the session exists or not, so the frame is no oracle for session ids."""
+        await self._send_one(websocket, {
+            "type": "error",
+            "timestamp": time.time(),
+            "payload": {
+                "session_id": session_id,
+                "message": "unknown session",
+                "kind": "not_found",
+            },
+        })
+
+    # -- pairing requests ----------------------------------------------------
+
+    def attach_pairing(self, runtime: Any) -> None:
+        """Connect the pairing runtime: its events become frames for the owner's sockets.
+
+        ``pairing_pending`` when a new device asks to join, ``pairing_resolved`` when it is decided,
+        withdrawn or runs out (docs/PAIRING-APPROVAL-API.md, 5.1). A connection that arrives later is
+        told what is still waiting (:meth:`_backfill_pairing`).
+        """
+        self._pairing = runtime
+        runtime.notifier.subscribe(self._on_pairing_event, audience=lambda: bool(self.operator_sockets()))
+
+    def operator_sockets(self) -> list[Any]:
+        """Sockets whose identity is an operator: the global token or an OWNER device (``is_operator``).
+
+        A socket with no recorded identity is not one, even on a daemon with auth on: it fails closed.
+        """
+        return [ws for ws in tuple(self._clients) if getattr(self._ws_identity.get(ws), "is_operator", False)]
+
+    async def send_to_operators(self, event: dict[str, Any]) -> int:
+        """Send *event* to operator sockets only. Returns how many took it.
+
+        NOT ``broadcast``: ``_wants`` only holds back a frame that names a session a device does not
+        own, and a pairing frame names none, so a broadcast would put a source address and a match code in
+        front of every scoped device on the daemon. And not the SignalBus, whose tail is durable and is
+        replayed to any authenticated client. A send that fails drops that socket, as ``broadcast`` does.
+        """
+        raw = json.dumps(event)
+        sent = 0
+        for ws in self.operator_sockets():
+            try:
+                await ws.send(raw)
+                sent += 1
+            except Exception as exc:
+                self._frames_dropped += 1
+                self._clients.discard(ws)
+                self._clients_discarded += 1
+                logger.warning("WS frame DROPPED for client %s (type=%s): %s: %s",
+                               _client_label(ws), event.get("type", "?"), type(exc).__name__, exc)
+        return sent
+
+    def operator_sockets_watching(self, session_id: str) -> list[Any]:
+        """Operator sockets that would be sent a frame about *session_id*: no subscribe filter (the firehose, the
+        default) or a filter that names it."""
+        out = []
+        for ws in self.operator_sockets():
+            sessions = self._ws_filters.get(ws)
+            if not sessions or session_id in sessions:
+                out.append(ws)
+        return out
+
+    def operator_watched_sessions(self) -> set[str]:
+        """Sessions an operator socket names in its subscribe filter (a socket with no filter watches everything and
+        names none)."""
+        names: set[str] = set()
+        for ws in self.operator_sockets():
+            names |= set(self._ws_filters.get(ws) or ())
+        return names
+
+    async def send_to_operators_watching(self, event: dict[str, Any], session_id: str) -> int:
+        """Send *event* to the operator sockets watching *session_id* and no one else. Not the SignalBus: nothing
+        about it is durable or replayed. Returns how many took it; a send that fails drops that socket."""
+        raw = json.dumps(event)
+        sent = 0
+        for ws in self.operator_sockets_watching(session_id):
+            try:
+                await ws.send(raw)
+                sent += 1
+            except Exception as exc:
+                self._frames_dropped += 1
+                self._clients.discard(ws)
+                self._clients_discarded += 1
+                logger.warning("WS frame DROPPED for client %s (type=%s): %s: %s",
+                               _client_label(ws), event.get("type", "?"), type(exc).__name__, exc)
+        return sent
+
+    async def _on_pairing_event(self, kind: str, payload: dict[str, Any]) -> bool:
+        frame_type = {"pending": "pairing_pending", "resolved": "pairing_resolved"}.get(kind)
+        if frame_type is None:
+            return False
+        sent = await self.send_to_operators({"type": frame_type, "timestamp": time.time(), "payload": payload})
+        return sent > 0
+
+    async def _backfill_pairing(self, websocket: Any) -> None:
+        """Tell a newly connected operator what is still waiting, oldest first, so opening Beacon after the
+        request arrived still shows it. A frame can arrive twice if a request lands mid-connect: clients
+        key on ``request_id``."""
+        identity = self._ws_identity.get(websocket)
+        if self._pairing is None or not getattr(identity, "is_operator", False):
+            return
+        try:
+            await self._pairing.sweep()
+            for payload in self._pairing.pending_payloads():
+                if await self._send_one(websocket, {"type": "pairing_pending", "timestamp": time.time(),
+                                                    "payload": payload}):
+                    # Shown to an operator, so the requester's `notified` is true for good, even if they are
+                    # gone before its next poll.
+                    self._pairing.mark_notified(payload["request_id"])
+        except Exception:
+            logger.warning("could not backfill pairing requests to %s", _client_label(websocket), exc_info=True)
+
+    def _on_devices_revoked(self, device_ids: list[str]) -> None:
+        """The registry's word that these devices were just revoked (after the commit is durable).
+
+        Detaches their sockets AT ONCE, synchronously — nothing is sent to one after this returns, and
+        its identity is gone so any command it still manages to send resolves to nobody — then closes
+        them 4401 on the running loop. The close is best effort: the sockets are already inert, and a
+        failure here must not touch the revocation or the mint that caused it."""
+        wanted = set(device_ids)
+        for ws, identity in list(self._ws_identity.items()):
+            if getattr(identity, "id", None) not in wanted:
+                continue
+            self._clients.discard(ws)
+            self._ws_identity.pop(ws, None)
+            self._ws_filters.pop(ws, None)
+            close = getattr(ws, "close", None)
+            if close is None:
+                continue
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                continue  # revoked from a plain thread (a CLI): detached above, the peer will notice
+            task = loop.create_task(self._close_revoked(close))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+    @staticmethod
+    async def _close_revoked(close: Any) -> None:
+        try:
+            await close(code=WS_CLOSE_UNAUTHORIZED, reason="unauthorized")
+        except Exception:
+            logger.debug("closing a revoked device's socket failed", exc_info=True)
 
     def _token_ok(self, raw: str) -> bool:
         """Boolean form of :meth:`_auth_identity` (kept for callers and tests
         that only need pass/fail)."""
         return self._auth_identity(raw) is not None
 
-    async def start(self, host: str = "0.0.0.0", port: int = 8010) -> None:
-        """Start the WebSocket server."""
+    async def start(self, host: str = DEFAULT_BIND, port: int = 8010, *, ssl: Any = None) -> None:
+        """Start the WebSocket server on *host*.
+
+        A loopback *host* also turns on the Host-header check (DNS rebinding);
+        any other host is left unrestricted, as before. *ssl* (an
+        ``ssl.SSLContext``) starts the home-network WSS listener instead, beside
+        the plain one (pairing PR 5): same handler, same clients.
+        """
         try:
             import websockets
         except ImportError:
             logger.error("websockets package not installed — pip install websockets")
             return
 
-        # Subscribe to all SignalBus events
-        if self.signal_bus:
+        # Subscribe to all SignalBus events, once: a second listener (TLS) must
+        # not deliver every event twice.
+        if self.signal_bus and not getattr(self, "_subscribed", False):
             self.signal_bus.subscribe("*", self._on_signal)
+            self._subscribed = True
 
-        self._server = await websockets.serve(  # type: ignore[attr-defined]
+        _install_auth_frame_filter()
+        server = await websockets.serve(  # type: ignore[attr-defined]
             self._handler,
             host,
             port,
             max_size=WS_MAX_FRAME_BYTES,
+            process_request=(functools.partial(_loopback_process_request, serve=serve_settings(self.config))
+                             if is_loopback_address(host) else None),
+            ssl=ssl,
         )
-        logger.info("WebSocket bridge listening on ws://%s:%d", host, port)
+        if ssl is None:
+            self._server = server
+        else:
+            self._tls_server = server
+        logger.info("WebSocket bridge listening on %s://%s:%d", "wss" if ssl else "ws", host, port)
+
+    @property
+    def bound_port(self) -> int | None:
+        """The port this bridge is listening on, read from its socket; ``None`` before ``start()`` or after
+        ``stop()``."""
+        from prometheus.web.serving import bound_port
+
+        return bound_port(getattr(self, "_server", None))
+
+    @property
+    def tls_bound_port(self) -> int | None:
+        """The home-network WSS listener's port, or ``None`` when there is none."""
+        from prometheus.web.serving import bound_port
+
+        return bound_port(getattr(self, "_tls_server", None))
 
     async def stop(self) -> None:
-        if self._server:
-            self._server.close()
-            await self._server.wait_closed()
+        for server in (self._server, getattr(self, "_tls_server", None)):
+            if server:
+                server.close()
+                await server.wait_closed()
 
     async def _handler(self, websocket: Any) -> None:
         """Handle a single WebSocket client connection.
@@ -261,6 +643,7 @@ class WebSocketBridge:
             "timestamp": time.time(),
             "payload": {"version": package_version()},
         })
+        await self._backfill_pairing(websocket)
 
         try:
             async for raw in websocket:
@@ -318,6 +701,7 @@ class WebSocketBridge:
             self._clients.discard(websocket)
             self._ws_identity.pop(websocket, None)
             self._ws_filters.pop(websocket, None)
+            self._ws_caps.pop(websocket, None)
             logger.info("Client disconnected (%d remain)", len(self._clients))
 
     async def _authenticate(self, websocket: Any) -> bool:
@@ -339,23 +723,62 @@ class WebSocketBridge:
             # Connection dropped/closed before sending anything.
             return False
 
-        identity = self._auth_identity(raw)
+        identity, reason, revoked = self._auth_decision(raw)
         if identity is not None:
             # Recorded for per-device liveness (Piece 2 reads this); cleaned
             # up in _handler's finally alongside _clients.
             self._ws_identity[websocket] = identity
             return True
-        await self._close_unauthorized(websocket, "invalid or missing auth token")
+        await self._close_unauthorized(websocket, reason, revoked=revoked)
         return False
 
-    async def _close_unauthorized(self, websocket: Any, reason: str) -> None:
+    async def _close_unauthorized(
+        self, websocket: Any, reason: str, *, revoked: Any = None,
+    ) -> None:
         # Generic client-facing reason (no token echo, ever); the specific
         # cause stays in the server log only.
-        logger.info("WS auth rejected: %s", reason)
+        self._log_rejection(websocket, reason, revoked)
         try:
             await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="unauthorized")
         except Exception:
             pass
+
+    def _log_rejection(self, websocket: Any, reason: str, revoked: Any) -> None:
+        """One line saying who was rejected and why (#760) — never token material.
+
+        Peer address, the specific reason, the revoked device's id and name
+        when the token was one, and the handshake's Origin / User-Agent. The
+        same peer host and reason within :data:`REJECT_SUMMARY_SECONDS` are
+        counted, not logged; the next one after the window logs the count.
+        """
+        peer = _client_label(websocket)
+        host = peer.rsplit(":", 1)[0]
+        now = _reject_clock()
+        seen = getattr(self, "_rejections_seen", None)
+        if seen is None:
+            seen = self._rejections_seen = {}
+        key = (host, reason)
+        entry = seen.get(key)
+        if entry is not None and now - entry[0] < REJECT_SUMMARY_SECONDS:
+            entry[1] += 1
+            return
+        suppressed = entry[1] if entry is not None else 0
+        seen[key] = [now, 0]
+        parts = [f"WS auth rejected ({reason}) from {peer}"]
+        if revoked is not None:
+            parts.append(
+                f"device {getattr(revoked, 'id', '?')} "
+                f"\"{getattr(revoked, 'name', '?')}\" (revoked)"
+            )
+        origin = _handshake_header(websocket, "Origin")
+        agent = _handshake_header(websocket, "User-Agent")
+        if origin:
+            parts.append(f"origin={origin}")
+        if agent:
+            parts.append(f"user-agent={agent}")
+        if suppressed:
+            parts.append(f"and {suppressed} more from {host} since the last line")
+        logger.info("; ".join(parts))
 
     async def _handle_client_message(self, websocket: Any, raw: str) -> None:
         """Process a command from the browser client."""
@@ -381,11 +804,27 @@ class WebSocketBridge:
                 self._ws_filters[websocket] = sessions
             else:
                 self._ws_filters.pop(websocket, None)
+            # PR 6b: capabilities arrive on the same frame. Like the session
+            # filter, a list REPLACES any previous set — re-subscribing is a
+            # restatement of what this client can handle, not an accumulation.
+            # A client that drops `computer-thumbnails` from a later subscribe
+            # stops receiving pictures; that is the point of replacing.
+            raw_caps = payload.get("capabilities")
+            caps = {c for c in raw_caps if isinstance(c, str) and c} \
+                if isinstance(raw_caps, list) else set()
+            if caps:
+                self._ws_caps[websocket] = caps
+            else:
+                self._ws_caps.pop(websocket, None)
             await self._send_one(websocket, {
                 "type": "subscribed",
                 "timestamp": time.time(),
                 "payload": {
                     "sessions": sorted(sessions),
+                    "capabilities": sorted(caps),
+                    # What THIS daemon can do for the client, so it offers only what works. `voice_input`: an
+                    # audio chat_upload is transcribed (a speech-to-text server, or Whisper and ffmpeg here).
+                    "server_capabilities": self._server_capabilities(),
                     # Legacy echo — the old ack-only shape some clients read.
                     "channels": payload.get("channels", []),
                 },
@@ -394,6 +833,13 @@ class WebSocketBridge:
         elif cmd_type == "send_message":
             session_id = payload.get("session_id", "")
             content = payload.get("content", "")
+            # Device scoping, before anything resolves against the session (references
+            # read its workspace; the message is written into it). A brand-new id is
+            # claimed by the sender; one that is not the device's is refused.
+            if session_id and content and not self._access.admit(
+                    self._scope(websocket), session_id):
+                await self._refuse_session(websocket, session_id)
+                return
             # GRAFT-MOBILE-BRIDGE 8: the correlation handle for the sender's
             # optimistic row. _handle_send_message has echoed it on the user
             # chat_message frame all along (the REST path passes it through);
@@ -403,6 +849,18 @@ class WebSocketBridge:
             client_msg_id = payload.get("client_msg_id")
             if not isinstance(client_msg_id, str):
                 client_msg_id = None
+            from prometheus.memory.lcm_conversation_store import CLIENT_MSG_ID_MAX
+            if client_msg_id is not None and len(client_msg_id.strip()) > CLIENT_MSG_ID_MAX:
+                await self._send_one(websocket, {
+                    "type": "error",
+                    "timestamp": time.time(),
+                    "payload": {
+                        "session_id": session_id,
+                        "message": f"client_msg_id is longer than {CLIENT_MSG_ID_MAX} characters",
+                        "kind": "bad_request",
+                    },
+                })
+                return
             mode = payload.get("mode") or "agent"  # absent → agent default (never an error)
             if mode not in ("agent", "chat"):
                 await self._send_one(websocket, {
@@ -464,7 +922,8 @@ class WebSocketBridge:
                     return
             if session_id and content:
                 await self._handle_send_message(session_id, content, client_msg_id=client_msg_id,
-                                                mode=mode, tool_choice=tool_choice, blocks=blocks)
+                                                mode=mode, tool_choice=tool_choice, blocks=blocks,
+                                                **({} if self._scope(websocket).unrestricted else {"operator": False}))
 
         elif cmd_type == "chat_upload":
             # File upload from Beacon: { type: "chat_upload", payload: {
@@ -474,14 +933,24 @@ class WebSocketBridge:
             content_b64 = payload.get("content_base64", "")
             mime_type = payload.get("mime_type", "")
             caption = payload.get("caption", "")
+            if session_id and content_b64 and not self._access.admit(
+                    self._scope(websocket), session_id):
+                await self._refuse_session(websocket, session_id)
+                return
             if session_id and content_b64:
                 await self._handle_file_upload(
-                    session_id, filename, content_b64, mime_type, caption
+                    session_id, filename, content_b64, mime_type, caption,
+                    **({} if self._scope(websocket).unrestricted else {"operator": False}),
                 )
 
         elif cmd_type == "switch_session":
             session_id = payload.get("session_id", "")
             if session_id and self.session_mgr:
+                # Replays the session's whole history to this socket — so it is the
+                # owner's (or the operator's), or a brand-new id the device now owns.
+                if not self._access.admit(self._scope(websocket), session_id):
+                    await self._refuse_session(websocket, session_id)
+                    return
                 session = self.session_mgr.get_or_create(session_id)
                 # Send existing messages for the session
                 messages = session.get_messages()
@@ -503,7 +972,9 @@ class WebSocketBridge:
             # Ack goes to the REQUESTING socket only; every client learns the
             # outcome from the broadcast chat_done{interrupted:true} frame.
             session_id = payload.get("session_id", "")
-            stopped = self.interrupt_turn(session_id) if session_id else False
+            # Not the caller's session → the answer a quiet session gives, and nothing stops.
+            mine = bool(session_id) and self._access.owns(self._scope(websocket), session_id)
+            stopped = self.interrupt_turn(session_id) if mine else False
             await self._send_one(websocket, {
                 "type": "interrupt_ack",
                 "timestamp": time.time(),
@@ -531,11 +1002,17 @@ class WebSocketBridge:
         content_base64: str,
         mime_type: str,
         caption: str,
+        *,
+        operator: bool = True,
     ) -> None:
         """Handle a file upload from Beacon dashboard.
 
+        *operator* is False when a SCOPED device sent it: the message it becomes is then a scoped device's, for the
+        slash-command rule and for the turn's trust (see :meth:`_handle_send_message`).
+
         Routes by type:
           - Images → cache + vision analysis (same as Telegram photos)
+          - Audio → media checks + cache + speech-to-text (same as Telegram voice memos)
           - Documents → cache + text extraction (same as Telegram documents)
         """
         import base64
@@ -560,6 +1037,10 @@ class WebSocketBridge:
             })
             return
 
+        if mime_type.startswith("audio/"):
+            await self._handle_audio_upload(session_id, filename, data, mime_type, caption, operator=operator)
+            return
+
         from pathlib import Path as _Path
         ext = _Path(filename).suffix.lower()
 
@@ -577,13 +1058,10 @@ class WebSocketBridge:
                     "upload: %s was not cached — carrying it as a note only",
                     filename,
                 )
-                note = (
-                    f"[The user uploaded an image, {filename}; it could not be "
-                    f"stored for analysis]"
-                )
+                note = attachment_note(f"The user uploaded an image, {filename}; it could not be stored for analysis")
                 if caption:
                     note = f"{note}\n{caption}"
-                await self._handle_send_message(session_id, note)
+                await self._handle_send_message(session_id, note, **({} if operator else {"operator": False}))
                 return
 
             # THE GATE. Ask the provider this turn will actually use — see
@@ -605,14 +1083,15 @@ class WebSocketBridge:
                     # screenshot?" with nothing naming a screenshot. The image is
                     # on the turn either way — this is about the row a human (or a
                     # later turn, or search) reads back.
-                    user_text = f"[Image: {filename}]"
+                    user_text = image_block(filename)
                     if caption:
                         user_text = f"{user_text}\n{caption}"
                     logger.info(
                         "upload: %s carried as an image block (session=%s)",
                         filename, session_id,
                     )
-                    await self._handle_send_message(session_id, user_text, blocks=[block])
+                    await self._handle_send_message(session_id, user_text, blocks=[block],
+                                                   **({} if operator else {"operator": False}))
                     return
                 # prepare_image_block said no (unreadable / not an image) — fall
                 # through to the description path rather than dropping it.
@@ -623,9 +1102,9 @@ class WebSocketBridge:
 
             desc = await self._describe_image(cached_path)
             if desc:
-                user_text = f"[Image: {desc}]"
+                user_text = image_block(desc)
             else:
-                user_text = f"[The user sent an image: {filename}]"
+                user_text = attachment_note(f"The user sent an image: {filename}")
             if caption:
                 user_text = f"{user_text}\n{caption}"
         else:
@@ -652,24 +1131,117 @@ class WebSocketBridge:
                     "upload: %s was not cached — carrying it as a note only",
                     filename,
                 )
-                note = (
-                    f"[The user uploaded {filename}; it could not be stored, so "
-                    f"its content was not extracted]"
+                note = attachment_note(
+                    f"The user uploaded {filename}; it could not be stored, so its content was not extracted"
                 )
                 if caption:
                     note = f"{caption}\n\n{note}"
-                await self._handle_send_message(session_id, note)
+                await self._handle_send_message(session_id, note, **({} if operator else {"operator": False}))
                 return
             extracted = extract_text(cached_path)
             if extracted:
-                user_text = f"[Content of {filename}]:\n{extracted}"
+                user_text = upload_block(filename, extracted)
                 if caption:
                     user_text = f"{caption}\n\n{user_text}"
             else:
-                user_text = caption or f"[The user sent a document: {filename}]"
+                user_text = caption or attachment_note(f"The user sent a document: {filename}")
 
         # Dispatch as a user message (same as _handle_send_message)
-        await self._handle_send_message(session_id, user_text)
+        await self._handle_send_message(session_id, user_text, **({} if operator else {"operator": False}))
+
+    def _server_capabilities(self) -> list[str]:
+        """What the ``subscribed`` ack tells a client this daemon can do (see the ack)."""
+        from prometheus.gateway import media_services
+        from prometheus.speech.voice import speech_configured
+
+        caps = ["voice_input"] if media_services.voice_input_available(self.config) else []
+        caps += ["speech"] if speech_configured(self.config) else []
+        # Pushes carry this node's public key (push/dispatcher.py), so a client paired with several Prometheus
+        # instances knows which sent one. Listed only when true: push is on and the node has a key. A daemon
+        # without it does not send the field, and a client must not wait for it.
+        dispatcher = getattr(self, "push_dispatcher", None)
+        if dispatcher is not None and dispatcher.node_pub():
+            caps.append("push_node_pub")
+        # GET /api/approvals/{request_id} exists (server.py): a client may fetch one request instead of the list.
+        caps.append("approval_by_id")
+        # Push is on, so the job watcher runs (launcher.py): the daemon takes a push-to-start token and starts
+        # JobActivityAttributes Live Activities for long jobs (push/job_activity.py).
+        if dispatcher is not None:
+            caps.append("job_activities")
+        caps.append("pause")          # PUT/DELETE /api/pause, `paused` on /api/status (engine/pause.py)
+        caps.append("plans")          # subscription plans on /api/providers/keys (providers/plans.py)
+        from prometheus.security.git_read import capability_ready
+
+        if capability_ready():        # GET /api/sessions/{id}/git: only where the startup self-test proved the floor
+            caps.append("git/1")
+        # Every serialized approval request says whether it must be answered in the app (permissions/critical.py),
+        # so a client can tell a missing ``critical`` (an older daemon) from ``false``.
+        caps.append("approval_critical")
+        return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
+
+    async def _system_note(self, session_id: str, content: str) -> None:
+        await self.broadcast({
+            "type": "chat_message",
+            "timestamp": time.time(),
+            "payload": {
+                "session_id": session_id,
+                "role": "system",
+                "content": content,
+                "message_id": f"sys-{int(time.time() * 1000)}",
+            },
+        })
+
+    async def _handle_audio_upload(
+        self, session_id: str, filename: str, data: bytes, mime_type: str, caption: str, *, operator: bool,
+    ) -> None:
+        """A voice message: checked like any inbound media, transcribed, and sent as the user's message.
+
+        The checks are Telegram's (``gateway/media_guard``) under ``gateway.media``: the declared type against the
+        audio allowlist, the size against ``max_file_size_mb``, and the bytes' own signature against the declared
+        type. A refusal is said in the chat and nothing else happens. The text leads with a marker, so neither the
+        transcript nor the caption is ever read as a slash command.
+        """
+        from prometheus.gateway import media_services
+        from prometheus.gateway.media_cache import cache_audio_from_bytes
+        from prometheus.gateway.media_guard import (
+            MediaRejected,
+            check_declared_mime,
+            policy_from_config,
+            validate_inbound,
+        )
+
+        if not media_services.voice_input_available(self.config):
+            await self._system_note(session_id, "Voice input isn't available on this computer: no speech-to-text "
+                                                "server is set and no local Whisper engine is installed.")
+            return
+        policy = policy_from_config(self.config)
+        try:
+            check_declared_mime(mime_type, "audio", policy)
+            sniffed = validate_inbound(data=data, declared_mime=mime_type, kind="audio", policy=policy)
+        except MediaRejected as exc:
+            logger.info("upload: %s refused (%s)", filename, exc)
+            await self._system_note(session_id, exc.message)
+            return
+
+        ext = {"audio/ogg": ".ogg", "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/mp4": ".m4a",
+               "audio/webm": ".webm"}.get(sniffed, ".ogg")
+        cached_path = cache_audio_from_bytes(data, ext=ext)
+        if cached_path is None:
+            logger.warning("upload: %s was not cached — carrying it as a note only", filename)
+            text = attachment_note(f"The user sent a voice message, {filename}; it could not be stored, so it was not transcribed")
+        else:
+            notices: list[str] = []
+            transcript = await media_services.transcribe_audio(cached_path, config=self.config, notices=notices)
+            # The remote speech-to-text server went down or came back: said once, in this chat.
+            for notice in notices:
+                await self._system_note(session_id, notice)
+            if transcript:
+                text = f"[Voice message, transcribed]\n{transcript}"
+            else:
+                text = attachment_note(f"The user sent a voice message, {filename}; it could not be transcribed")
+        if caption:
+            text = f"{text}\n{caption}"
+        await self._handle_send_message(session_id, text, **({} if operator else {"operator": False}))
 
     async def _describe_image(self, image_path: str) -> str | None:
         """Run vision analysis on a cached image file.
@@ -705,9 +1277,16 @@ class WebSocketBridge:
         No try/except here on purpose: ``describe_image`` owns the failure
         policy for all three surfaces, so a bug fixed there is fixed once.
         """
+        from prometheus.gateway.media_cache import cached_image
         from prometheus.gateway.media_services import describe_image
 
-        return await describe_image(image_path, provider=self._get_provider())
+        # Only a picture the bridge stored itself (GHSA-v65x-3634-7pcm): never a path from anywhere else on the
+        # machine. The same root GET /api/media serves from.
+        resolved = cached_image(image_path)
+        if resolved is None:
+            logger.warning("upload: refused to describe %r, which is outside the media cache", image_path)
+            return None
+        return await describe_image(str(resolved), provider=self._get_provider())
 
     def _get_provider(self):
         """The model provider for vision analysis, off the loop context.
@@ -722,7 +1301,8 @@ class WebSocketBridge:
 
     async def dispatch_user_message(
         self, session_id: str, content: str, client_msg_id: str | None = None, mode: str = "agent",
-        tool_choice: object | None = None, blocks: list[Any] | None = None
+        tool_choice: object | None = None, blocks: list[Any] | None = None, operator: bool = True,
+        origin: str | None = None,
     ) -> None:
         """Public dispatch entry point — kicks off the same flow as a WS-borne
         ``send_message`` command.
@@ -744,9 +1324,13 @@ class WebSocketBridge:
         a bad reference is a 4xx to the caller, not a turn that runs short.
         """
         # ``blocks`` rides only when present — duck-typed handler fakes predate it.
+        # ``origin`` likewise: the credential-derived voice origin (permissions/origins.py),
+        # set by the route from the authenticated identity, never by the caller's body.
         await self._handle_send_message(
             session_id, content, client_msg_id=client_msg_id, mode=mode,
             tool_choice=tool_choice, **({"blocks": blocks} if blocks else {}),
+            **({} if operator else {"operator": False}),
+            **({"origin": origin} if origin else {}),
         )
 
     async def resolve_references(self, session_id: str, refs: list[Any]) -> list[Any]:
@@ -766,7 +1350,7 @@ class WebSocketBridge:
             )
         return await self.reference_resolver.resolve(session_id, refs)
 
-    async def run_turn_awaited(self, session_id: str, content: str) -> tuple[str, Any]:
+    async def run_turn_awaited(self, session_id: str, content: str, *, author: str | None = None) -> tuple[str, Any]:
         """Run ONE agent turn in ``session_id`` and await its completion.
 
         Machine-caller counterpart to ``dispatch_user_message`` (which is
@@ -796,7 +1380,9 @@ class WebSocketBridge:
         if hasattr(self.session_mgr, "rehydrate_if_cold"):
             self.session_mgr.rehydrate_if_cold(session_id)
         session = self.session_mgr.get_or_create(session_id)
-        turn_index = session.add_user_message(content)
+        # *author* names a caller that is not the owner (the Paperclip gateway: engine.messages.NOT_THE_OWNER), so
+        # its prompt teaches nothing.
+        turn_index = session.add_user_message(content, **({"author": author} if author else {}))
         row_id = session.last_persisted_row_id()
         ts = time.time()
         await self.broadcast({
@@ -814,6 +1400,58 @@ class WebSocketBridge:
             },
         })
         return await self._run_agent(session_id, session, raise_on_error=True)
+
+    async def inject_turn(
+        self, session_id: str, content: str, *,
+        provenance: str = "task_supervisor", is_trusted: bool = False,
+    ) -> str:
+        """Run a NON-USER turn in ``session_id`` and show it live (#704).
+
+        The web half of task re-engagement (tasks/reengage.py): a worker's
+        result reaches the Beacon conversation that spawned it, recorded with
+        its own provenance — untrusted by default, so the model reads it as
+        data, never as the user's instruction — and broadcast like any turn so
+        an open conversation renders it. Telegram's ``inject_turn`` is the same
+        primitive for ``telegram:*`` chats. Returns the reply text.
+        """
+        if not self.session_mgr or not self.loop_context:
+            raise RuntimeError(
+                "bridge not fully wired (session_mgr/loop_context missing) — "
+                "cannot inject a turn"
+            )
+        if hasattr(self.session_mgr, "rehydrate_if_cold"):
+            self.session_mgr.rehydrate_if_cold(session_id)
+        session = self.session_mgr.get_or_create(session_id)
+        turn_index = session.add_user_message(
+            content, provenance=provenance, is_trusted=is_trusted)
+        row_id = session.last_persisted_row_id()
+        ts = time.time()
+        await self.broadcast({
+            "type": "chat_message",
+            "timestamp": ts,
+            "payload": {
+                "session_id": session_id,
+                "role": "user",
+                "content": content,
+                "content_json": json.dumps([{"type": "text", "text": content}]),
+                "message_id": row_id,
+                "ordinal": turn_index,
+                "client_msg_id": None,
+                "created_at": ts,
+                # Not the user's words: a client can render it as such.
+                "provenance": provenance,
+                "is_trusted": is_trusted,
+            },
+        })
+        text, _usage = await self._run_agent(session_id, session, raise_on_error=True)
+        return text
+
+    def running_turns(self) -> list[tuple[str, float, dict[str, Any]]]:
+        """``(session_id, started_at, progress)`` for every turn running now: what the job watcher reads
+        (push/job_activity.py). ``progress`` is a copy of the turn's live shape (phase, tool name, round, chars,
+        tool calls); the tool's inputs are never in it."""
+        return [(session_id, started_at, dict(progress))
+                for session_id, (started_at, progress) in list(self._turn_progress.items())]
 
     def interrupt_turn(self, session_id: str) -> bool:
         """Stop the running agent turn in ``session_id`` (the chat Stop button).
@@ -887,18 +1525,32 @@ class WebSocketBridge:
 
     async def _handle_send_message(
         self, session_id: str, content: str, client_msg_id: str | None = None, mode: str = "agent",
-        tool_choice: object | None = None, blocks: list[Any] | None = None
+        tool_choice: object | None = None, blocks: list[Any] | None = None, operator: bool = True,
+        origin: str | None = None,
     ) -> None:
         """Process a user message — add to session and run agent loop if context available.
+
+        *operator* is False when a SCOPED device typed it: a slash command then runs only if it is one a scoped
+        device may use (``web/route_access.SCOPED_SLASH_COMMANDS``). It defaults to True so every internal
+        caller (notes, uploads, Paperclip) is unchanged.
 
         A leading-slash message is a command (web parity for Telegram's
         CommandHandler): it's handled here and broadcast back, NOT added to the
         session or run through the agent. See prometheus.web.slash_router.
 
-        If the content contains [Image: /path/to/file] references (from Beacon
-        dashboard uploads), run vision analysis to describe the image before
-        passing to the agent — matching the Telegram gateway's flow.
+        Text is never read as a reference to a file: an image reaches the turn only as an attachment the bridge
+        received and stored (``chat_upload``), never because a message names a path.
         """
+        # Paused (engine/pause.py): a message starts no turn and is not kept to run on resume, and no slash command
+        # runs either (some start model work, such as /compact). Reads go through REST.
+        from prometheus.engine import pause as _pause
+
+        if (_paused := _pause.current()) is not None:
+            await self.broadcast({"type": "error", "timestamp": time.time(), "payload": {
+                "session_id": session_id, "client_msg_id": client_msg_id, "kind": "paused",
+                "message": "Prometheus is paused; nothing new runs until a person resumes it.",
+                "since": _paused.since}})
+            return
         # Slash commands first — they never become conversation turns. Resolve
         # the active session (non-creating) for /steer & friends, and pass a
         # get_or_create factory for /queue (which fires on a quiet chat).
@@ -934,6 +1586,8 @@ class WebSocketBridge:
                     session_manager=self.session_mgr,
                     computer_runner=self.computer_runner,
                 ),
+                # Only when False, so a router double that predates the keyword still works.
+                **({} if operator else {"operator": False}),
             )
         if outcome is not None and outcome.handled:
             await self._broadcast_command_reply(
@@ -945,27 +1599,10 @@ class WebSocketBridge:
         if not self.session_mgr:
             return
 
-        import re
-        # Detect image references from Beacon: [Image: /path/to/file.ext]
-        image_pattern = re.compile(r'\[Image:\s*(/[^\]]+)\]')
-        matches = image_pattern.findall(content)
-        if matches:
-            import os
-            described_parts = []
-            for img_path in matches:
-                if os.path.isfile(img_path):
-                    desc = await self._describe_image(img_path)
-                    if desc:
-                        described_parts.append(f"[Image: {desc}]")
-                    else:
-                        described_parts.append(f"[The user sent an image: {img_path}]")
-                else:
-                    described_parts.append(f"[Image reference: {img_path}]")
-            # Replace raw paths with descriptions
-            processed = content
-            for match, replacement in zip(matches, described_parts):
-                processed = processed.replace(f"[Image: {match}]", replacement, 1)
-            content = processed
+        # No text becomes a file read (GHSA-v65x-3634-7pcm). This used to search the whole message for
+        # "[Image: /path]" and describe whatever file it named: from a scoped device, from an uploaded document's
+        # text, from a vision description that began with "/". A picture is analysed only where the bridge received
+        # it as an attachment and stored it itself (_handle_file_upload).
 
         # feat/session-rehydrate — same cold-start restore as run_turn_awaited.
         if hasattr(self.session_mgr, "rehydrate_if_cold"):
@@ -988,10 +1625,13 @@ class WebSocketBridge:
         # its next tick, so AutoDream pauses. Never raises.
         activity.note_user_activity()
         outcomes.note_user_message(session_id, content)
+        # A scoped device is not the owner: its message is marked as its own, so it teaches nothing.
+        from prometheus.engine.messages import SCOPED_DEVICE_AUTHOR
+        _author = {} if operator else {"author": SCOPED_DEVICE_AUTHOR}
         if blocks:
-            turn_index = session.add_user_message(content, blocks=blocks)
+            turn_index = session.add_user_message(content, blocks=blocks, **_author)
         else:
-            turn_index = session.add_user_message(content)
+            turn_index = session.add_user_message(content, **_author)
         row_id = session.last_persisted_row_id()
 
         # Record the correlation id against the durable rowid (audit P9.6 / Beacon#144). Both halves
@@ -1052,7 +1692,9 @@ class WebSocketBridge:
 
         # If we have a loop context, run the agent
         if self.loop_context:
-            asyncio.create_task(self._run_agent(session_id, session, mode=mode, tool_choice=tool_choice))
+            asyncio.create_task(self._run_agent(session_id, session, mode=mode, tool_choice=tool_choice,
+                                                **({} if operator else {"operator": False}),
+                                                **({"origin": origin} if origin else {})))
 
     async def _broadcast_command_reply(
         self,
@@ -1169,7 +1811,7 @@ class WebSocketBridge:
 
     async def _run_agent(
         self, session_id: str, session: Any, mode: str = "agent", tool_choice: object | None = None,
-        raise_on_error: bool = False,
+        raise_on_error: bool = False, operator: bool = True, origin: str | None = None,
     ) -> tuple[str, Any]:
         """Run the agent loop and stream results over WebSocket. `mode` ('agent'|'chat')
         is threaded as a per-call run_loop arg — NEVER stored on the shared loop_context —
@@ -1207,7 +1849,7 @@ class WebSocketBridge:
         # heartbeat task. A plain dict (not locals) so the heartbeat sees
         # updates without threading state through every branch.
         progress = {
-            "phase": "thinking",   # thinking → generating → tool → …
+            "phase": "thinking",   # thinking → compacting → generating → tool → …
             "tool_name": None,
             "round": 1,            # model calls so far, 1-based (round N in flight)
             "chars": 0,            # assistant characters streamed this turn
@@ -1218,8 +1860,9 @@ class WebSocketBridge:
         # finally below so an idle stall reports "idle" rather than the last
         # turn's phase, which would be a stale annotation on a fresh spike.
         _loop_watchdog.publish_progress(progress)
+        turn_started_at = time.time()
         heartbeat = asyncio.create_task(
-            self._emit_progress(session_id, msg_id, progress, time.time())
+            self._emit_progress(session_id, msg_id, progress, turn_started_at)
         )
 
         _task = asyncio.current_task()
@@ -1241,11 +1884,21 @@ class WebSocketBridge:
                 # is not stoppable until it starts (stop it again then).
                 if _task is not None:
                     self._turn_tasks[session_id] = _task
-                return await self._run_agent_locked(
-                    session_id, session, mode=mode, tool_choice=tool_choice,
-                    raise_on_error=raise_on_error, msg_id=msg_id,
-                    progress=progress,
-                )
+                self._turn_progress[session_id] = (turn_started_at, progress)
+                # Beacon #283: a compaction pass inside THIS turn reports here,
+                # and only here (a ContextVar: it follows this turn and no other).
+                from prometheus.context.compactor import COMPACTION_REPORTER
+
+                reporter = COMPACTION_REPORTER.set(
+                    self._compaction_reporter(session_id, msg_id, progress))
+                try:
+                    return await self._run_agent_locked(
+                        session_id, session, mode=mode, tool_choice=tool_choice,
+                        raise_on_error=raise_on_error, msg_id=msg_id,
+                        progress=progress, operator=operator, origin=origin,
+                    )
+                finally:
+                    COMPACTION_REPORTER.reset(reporter)
         finally:
             # Stop the liveness pulse FIRST — a heartbeat outliving its turn
             # would tell clients a finished turn is still running. Cancel
@@ -1263,6 +1916,8 @@ class WebSocketBridge:
             # with normal completion.
             if self._turn_tasks.get(session_id) is asyncio.current_task():
                 self._turn_tasks.pop(session_id, None)
+            if (self._turn_progress.get(session_id) or (None, None))[1] is progress:
+                self._turn_progress.pop(session_id, None)
             self._interrupted.discard(session_id)
             if self.agent_state_ref:
                 self.agent_state_ref["state"] = "idle"
@@ -1272,19 +1927,59 @@ class WebSocketBridge:
                 "payload": {"state": "idle", "session_id": session_id},
             })
 
+    def _turn_context(self, session_id: str, operator: bool, origin: str | None = None) -> Any:
+        """The loop context a turn runs on.
+
+        The shared context's session id is the literal ``"web"``, which the permission gate reads as the owner at
+        the keyboard (origin ``user``): the exfiltration check and the network/install approval patterns are
+        relaxed for it. A SCOPED device's turn is not the owner's, so it runs on a copy whose session id is the
+        turn's own session. The gate then classes it ``system`` (untrusted), and the tools that read the session
+        (the message tool's destination check) see the device's conversation, not ``"web"``. A device cannot
+        claim an id the gate would read as a person present (web/session_scope.py), so the copy's id is never
+        that. Per turn and never stored: concurrent turns cannot cross.
+
+        A credential-derived VOICE origin (permissions/origins.py) additionally holds the run to its capability
+        profile: the resolver the loop already reads returns the origin's held profile for this session, so the
+        advertised schema AND the call path are cut to it, with no fallback that widens it. The origin rides the
+        per-run copy only — never the shared context, never a request body.
+        """
+        if self.loop_context is None:
+            return self.loop_context
+        if origin:
+            from prometheus.permissions.origins import capability_profile
+
+            profile = capability_profile(origin)
+            if profile is not None:
+                return dataclasses.replace(
+                    self.loop_context, session_id=session_id,
+                    profile_resolver=lambda *a, _p=profile: _p,
+                )
+        if operator:
+            return self.loop_context
+        return dataclasses.replace(self.loop_context, session_id=session_id)
+
     async def _run_agent_locked(
         self, session_id: str, session: Any, *, mode: str,
         tool_choice: object | None, raise_on_error: bool,
-        msg_id: str, progress: dict,
+        msg_id: str, progress: dict, operator: bool = True, origin: str | None = None,
     ) -> tuple[str, Any]:
         """Serialized core of :meth:`_run_agent` (holds the session's turn
         lock — same split as the telegram gateway's ``_run_agent_turn`` /
         ``_run_agent_turn_locked``). ``original_len`` capture, the in-place
         ``run_loop`` appends, and the LCM tail persist all happen under the
         lock, on BOTH the normal and the interrupted exit paths."""
-        from prometheus.engine.agent_loop import run_loop
+        from prometheus.engine.agent_loop import MaxTurnsExhausted, run_loop
 
         accumulated = ""
+        # Where the current round's streamed text starts in ``accumulated`` —
+        # what a RoundDiscarded (#772) cuts back to.
+        round_start = 0
+        # Why the LOOP ended the turn (AssistantTurnComplete.stop_reason), or
+        # None when the model chose to stop. Sent on chat_done.
+        stop_reason: str | None = None
+        # The model that answered the turn's last answered round
+        # (AssistantTurnComplete.served_model). Sent on chat_done as served_by.
+        served_by: str | None = None
         last_usage: Any = None
         original_len: int | None = None
         messages: list | None = None
@@ -1292,16 +1987,64 @@ class WebSocketBridge:
             messages = session.get_messages()
             original_len = len(messages)
             async for event, _usage in run_loop(
-                self.loop_context, messages, mode=mode, session_id=session_id, tool_choice=tool_choice,
-                surface="beacon",
+                self._turn_context(session_id, operator, origin), messages, mode=mode, session_id=session_id,
+                tool_choice=tool_choice, surface="beacon",
             ):
                 if _usage is not None:
                     last_usage = _usage
                 event_type = type(event).__name__
 
                 if event_type == "AssistantTurnComplete":
+                    # An ending the LOOP writes (the repeat guard, the iteration
+                    # cap, an empty reply twice, the context pre-flight, ...) is
+                    # appended to history and yielded here without a single text
+                    # delta. Only deltas reach the client, so those endings were
+                    # saved but never seen live (audit 2026-10-16, gate item d).
+                    # Send whatever of the final text this round did not stream:
+                    # the whole text when nothing streamed, the rest when the
+                    # streamed text is its start, nothing when the final text was
+                    # rewritten (a tool-markup strip) and the stream already
+                    # showed the words. openai_api.py does the same.
+                    final_text = _final_text(event)
+                    streamed = accumulated[round_start:]
+                    rest = ""
+                    if final_text and not streamed:
+                        rest = final_text
+                    elif final_text and final_text.startswith(streamed) and len(final_text) > len(streamed):
+                        rest = final_text[len(streamed):]
+                    if rest:
+                        accumulated += rest
+                        progress["chars"] = len(accumulated)
+                        await self.broadcast({
+                            "type": "chat_delta",
+                            "timestamp": time.time(),
+                            "payload": {"session_id": session_id, "content": rest, "message_id": msg_id},
+                        })
+                    stop_reason = getattr(event, "stop_reason", None) or None
+                    served_by = getattr(event, "served_model", None) or served_by
                     # One model call finished; anything further is a new round.
                     progress["round"] = int(progress["round"]) + 1
+                    round_start = len(accumulated)
+
+                if event_type == "RoundDiscarded":
+                    # #772: the degenerate-output guard dropped the round whose
+                    # text was just streamed. Cut it from what this turn keeps
+                    # (the push summary, inject_turn's return, the interrupt
+                    # fallback that SAVES ``accumulated``), and tell clients so
+                    # a bubble can drop it too. ``keep_chars`` is how much of
+                    # this message's streamed text is still the turn's.
+                    accumulated = accumulated[:round_start]
+                    progress["chars"] = len(accumulated)
+                    await self.broadcast({
+                        "type": "chat_discard",
+                        "timestamp": time.time(),
+                        "payload": {
+                            "session_id": session_id,
+                            "message_id": msg_id,
+                            "keep_chars": round_start,
+                            "reason": getattr(event, "reason", None),
+                        },
+                    })
 
                 if event_type == "AssistantTextDelta":
                     accumulated += event.text
@@ -1386,6 +2129,13 @@ class WebSocketBridge:
             done_payload = {"session_id": session_id, "message_id": msg_id}
             if row_id is not None:
                 done_payload["row_id"] = row_id
+            if stop_reason:
+                # Additive, like the round cap's: why the loop ended the turn.
+                done_payload["stop_reason"] = stop_reason
+            if served_by:
+                # Additive too: the model that answered, which a fallback makes
+                # differ from the configured one.
+                done_payload["served_by"] = served_by
             await self.broadcast({
                 "type": "chat_done",
                 "timestamp": time.time(),
@@ -1427,6 +2177,8 @@ class WebSocketBridge:
             # the same row the stream left it on.
             if interrupted_row_id is not None:
                 done_payload["row_id"] = interrupted_row_id
+            if served_by:
+                done_payload["served_by"] = served_by
             await self.broadcast({
                 "type": "chat_done",
                 "timestamp": time.time(),
@@ -1438,6 +2190,51 @@ class WebSocketBridge:
             # and whoever pressed stop is by definition at a live client. The asymmetry is the
             # point — emitting here would push a completion notice for something that did not
             # complete.
+            return accumulated, last_usage
+
+        except MaxTurnsExhausted as cap:
+            # #774: the ROUND CAP is a budget stop, not a failure — keep and save
+            # the turn, like the user-stop path above. Before this handler the
+            # generic except below rolled it back, and because this path saves a
+            # turn's rows only at its END, none of them ever reached LCM: on
+            # 2026-10-13 a 200-round / 223-call turn vanished (discarded=400) and
+            # the next turn did not know it had done any of it. The loop has
+            # already answered every tool call and ended the list on cap.notice.
+            logger.warning(
+                "turn reached the round cap (session=%s, max_turns=%d) — keeping "
+                "and saving its work", session_id, cap.max_turns,
+            )
+            notice = ("\n\n" if accumulated else "") + cap.notice
+            accumulated += notice
+            await self.broadcast({
+                "type": "chat_delta",
+                "timestamp": time.time(),
+                "payload": {"session_id": session_id, "content": notice, "message_id": msg_id},
+            })
+            capped_row_id: int | None = None
+            if original_len is not None:
+                capped_row_id = session.persist_loop_result(original_len)
+            done_payload = {
+                "session_id": session_id,
+                "message_id": msg_id,
+                # Additive: older clients ignore it, newer ones can say why.
+                "stop_reason": "max_turns_exhausted",
+                "max_turns": cap.max_turns,
+            }
+            if capped_row_id is not None:
+                done_payload["row_id"] = capped_row_id
+            if served_by:
+                done_payload["served_by"] = served_by
+            await self.broadcast({
+                "type": "chat_done",
+                "timestamp": time.time(),
+                "payload": done_payload,
+            })
+            await self._end_live_activity(session_id, done_payload)
+            # Unlike a user stop, nobody is necessarily watching a turn that ran
+            # into its limit, so it is announced like any finished turn.
+            await self._emit_turn_completed(session_id, accumulated)
+            self._schedule_session_title(session_id, session)
             return accumulated, last_usage
 
         except Exception as e:
@@ -1512,9 +2309,53 @@ class WebSocketBridge:
                     "hint": detail["hint"],
                 },
             })
+            # A failed turn ends its Live Activity too (Piece 18: the final state says how it ended). It used to be
+            # left showing its last update until it went stale.
+            await self._end_live_activity(session_id, {"session_id": session_id, "message_id": msg_id,
+                                                       "failed": True})
             if raise_on_error:
                 raise
             return accumulated, last_usage
+
+    def _compaction_reporter(
+        self, session_id: str, message_id: str, progress: dict[str, Any],
+    ) -> Any:
+        """Beacon #283: the turn's ear for its compaction pass.
+
+        Each report becomes a session-scoped ``context_compaction`` frame
+        (``stage``: start / progress / done / failed / noop), tied to the turn's
+        assistant bubble by ``message_id`` and named by THIS turn's session (a
+        nested run's pass, a subagent's, is shown in the chat waiting on it).
+        While a pass runs the pulse says ``compacting``, not ``thinking``: a long
+        chunked pass is many summarizer calls before the model call, and
+        "thinking" for minutes reads as a stall.
+        The SignalBus ``context_compaction*`` events are unchanged; they are the
+        telemetry, this is the live view.
+        """
+        # The phase the pass interrupted, put back when it ends. Usually
+        # "thinking" (the loop compacts just before a model call), but a nested
+        # run (a subagent inside a tool call) compacts while the turn says "tool".
+        before: dict[str, Any] = {"phase": None}
+
+        async def report(stage: str, payload: dict[str, Any]) -> None:
+            if stage == "start":
+                before["phase"] = progress["phase"]
+                progress["phase"] = "compacting"
+            elif stage in ("done", "failed") and progress["phase"] == "compacting":
+                progress["phase"] = before["phase"] or "thinking"
+            await self.broadcast({
+                "type": "context_compaction",
+                "timestamp": time.time(),
+                "payload": {
+                    **payload,
+                    # The turn's own ids: these are what the frame is scoped by.
+                    "session_id": session_id,
+                    "message_id": message_id,
+                    "stage": stage,
+                },
+            })
+
+        return report
 
     async def _emit_progress(
         self,
@@ -1576,7 +2417,11 @@ class WebSocketBridge:
         if dispatcher is None:
             return
         try:
-            await dispatcher.on_chat_done(session_id, done_payload)
+            # Which turn ended: its start, so the job watcher remembers THIS turn (push/job_activity.py). A copy:
+            # the broadcast frame is unchanged.
+            started = (self._turn_progress.get(session_id) or (None, None))[0]
+            payload = {**done_payload, "turn_started_at": started} if started is not None else done_payload
+            await dispatcher.on_chat_done(session_id, payload)
         except Exception:
             logger.debug("live activity end push failed", exc_info=True)
 
@@ -1743,10 +2588,31 @@ class WebSocketBridge:
     # (approval_pending, sentinel_signal, dream_*) are NEVER filtered: they
     # are not session-scoped and the phone wants them all.
     _SESSION_SCOPED_TYPES = frozenset({
-        "chat_message", "chat_delta", "chat_done", "command_done",
+        "chat_message", "chat_delta", "chat_discard", "chat_done", "command_done",
         "agent_progress", "tool_call_start", "tool_call_end",
-        "provider_degraded", "error",
+        "provider_degraded", "error", "context_compaction",
     })
+
+    def _approval_frame_visible(self, ws: Any, event: dict[str, Any]) -> bool:
+        """May this socket be told about this approval request?
+
+        An ordinary approval frame names no session (its shape is Beacon's and does not change), so
+        ``frame_visible`` calls it daemon-level. It is not: it carries a tool call's name, description, extents and
+        arguments. The operator's socket gets every one; a scoped device's socket gets the ones raised in a
+        session it owns. A request the queue does not know, or no queue at all, is withheld from a scoped socket:
+        unknown is not daemon-level. (A desktop prompt does name its session, so ``frame_visible`` has always
+        sent it to that session's owner alone; a mark changes who may ANSWER one, not who is told.)
+        """
+        scope = self._scope(ws)
+        if scope.unrestricted:
+            return True
+        queue = self.approval_queue
+        request_id = (event.get("payload") or {}).get("request_id")
+        origin = queue.origin_of(request_id) if queue is not None and isinstance(request_id, str) else None
+        if origin is None:
+            return False
+        session_id = origin[0]
+        return bool(session_id and self._access.owns(scope, session_id))
 
     def _wants(self, ws: Any, event: dict[str, Any]) -> bool:
         """Does this socket's subscribe filter admit this event?
@@ -1754,6 +2620,22 @@ class WebSocketBridge:
         No filter (the default, and `sessions: []`) → everything, today's
         firehose. A frame outside _SESSION_SCOPED_TYPES, or one carrying no
         session_id, is always delivered."""
+        # Ownership comes first and is not the client's to widen: a device socket
+        # receives a frame that names a session only if its device owns that session
+        # (any frame type, flat or nested — see event_session_id), whatever it
+        # subscribed to. The operator's socket passes unchanged.
+        try:
+            if not self._access.frame_visible(self._scope(ws), event):
+                return False
+            if (event.get("type") in _APPROVAL_FRAMES and event_session_id(event) is None
+                    and not self._approval_frame_visible(ws, event)):
+                return False
+        except Exception:
+            # Fail CLOSED, and never raise: this runs inside broadcast(), and an exception
+            # here would unwind into the agent turn that emitted the frame.
+            logger.warning("device scoping could not decide a frame for %s — withheld",
+                           _client_label(ws), exc_info=True)
+            return False
         sessions = self._ws_filters.get(ws)
         if not sessions:
             return True
@@ -1789,6 +2671,11 @@ class WebSocketBridge:
         undetected frames at the 3s progress cadence — not unbounded, but not
         zero either. See the PR body for what detecting it sooner would cost.
         """
+        for observe in getattr(self, "frame_observers", ()):
+            try:
+                observe(event)
+            except Exception:  # a raise here would roll the turn back
+                logger.warning("frame observer failed on %s", event.get("type", "?"), exc_info=True)
         if not self._clients:
             return
         raw = json.dumps(event)
@@ -1842,8 +2729,98 @@ class WebSocketBridge:
             "clients_discarded": self._clients_discarded,
         }
 
-    async def _send_one(self, websocket: Any, event: dict[str, Any]) -> None:
+    async def _send_one(self, websocket: Any, event: dict[str, Any]) -> bool:
+        """Send one event to one socket. True when it went; a socket that cannot take it is dropped."""
         try:
             await websocket.send(json.dumps(event))
         except Exception:
             self._clients.discard(websocket)
+            return False
+        return True
+
+    # ── computer-use v1.1 PR 6b: the ThumbnailSink ────────────────────────
+    # The runner (computer/thumbnails.ThumbnailSink) calls these. They are the
+    # ONLY path a desktop screenshot takes, and that path is deliberately not
+    # broadcast(): every socket is not every ELIGIBLE socket.
+    #
+    # Four conditions, all required, all failing closed:
+    #   1. authenticated with a DEVICE token — never the global token. The
+    #      global secret sits in a plain file the always-loaded bash tool can
+    #      read (D15), so a model holding it must not be able to watch the
+    #      screen through a socket it opened.
+    #   2. that device is marked for computer use — the door's own W3 ruling,
+    #      already in force for starting tasks; watching is the same grant.
+    #   3. it declared `computer-thumbnails` on its subscribe frame. A client
+    #      that did not would render an unknown kind's whole payload into its
+    #      exportable Activity feed — a picture of a desktop in a file a
+    #      person can copy off the machine.
+    #   4. the device OWNS this task's session (web/session_scope.py: an owner
+    #      device is the operator and owns every one), and the socket is
+    #      attached to it or on the firehose. No filter is the device's own
+    #      sessions, not every session; a filter is the client's list, and
+    #      naming a session is not owning it.
+
+    def _thumbnail_eligible(self, ws: Any, session_id: str) -> bool:
+        identity = self._ws_identity.get(ws)
+        if identity is None or getattr(identity, "is_global", True):
+            return False
+        if "computer-thumbnails" not in (self._ws_caps.get(ws) or ()):
+            return False
+        store = self._device_store
+        if store is None:
+            # No device registry means no device was ever marked for computer
+            # use, so there is no eligible viewer. Not an error — an answer.
+            return False
+        try:
+            if not store.computer_allowed(identity.id):
+                return False
+        except Exception:  # noqa: BLE001 - fail closed on any doubt
+            logger.debug("computer thumbnail eligibility check failed",
+                         exc_info=True)
+            return False
+        # Condition 4, done here rather than through _wants: that method
+        # admits any frame whose type is not in _SESSION_SCOPED_TYPES, and
+        # this kind deliberately is not there (it is not a turn frame, and it
+        # never goes through broadcast). Reusing it would have looked like a
+        # session check while always answering True.
+        try:
+            if not self._access.owns(self._scope(ws), session_id):
+                return False
+        except Exception:  # noqa: BLE001 - fail closed on any doubt
+            logger.debug("computer thumbnail ownership check failed", exc_info=True)
+            return False
+        sessions = self._ws_filters.get(ws)
+        return not sessions or session_id in sessions
+
+    def viewer_count(self, session_id: str) -> int:
+        """How many sockets may receive this session's thumbnails.
+
+        Asked BEFORE the runner captures, so a task nobody is watching never
+        calls the driver at all — the picture exists only to be watched.
+        """
+        return sum(1 for ws in list(self._clients)
+                   if self._thumbnail_eligible(ws, session_id))
+
+    async def send_thumbnail(self, session_id: str,
+                             frame: dict[str, Any]) -> None:
+        """Send one `computer_step_thumbnail` frame to eligible sockets only.
+
+        Direct-only by construction: this kind is outside COMPUTER_FRAME_KINDS,
+        so it never reaches SignalBus, signal_events, /api/events/recent or a
+        backfill. A failed send is a dropped picture, and that is the right
+        cost — never a retry, never a queue, never a reason to end a task.
+        """
+        event = {"type": "computer_step_thumbnail", "timestamp": time.time(),
+                 "payload": frame}
+        # Snapshot: _clients mutates as connections come and go, and awaiting
+        # a send yields to the loop (the RuntimeError broadcast() documents).
+        for ws in list(self._clients):
+            if not self._thumbnail_eligible(ws, session_id):
+                continue
+            try:
+                await ws.send(json.dumps(event))
+            except Exception:
+                self._clients.discard(ws)
+                self._ws_identity.pop(ws, None)
+                self._ws_caps.pop(ws, None)
+                self._frames_dropped += 1

@@ -38,6 +38,10 @@ WHAT IS NOT FLOORED, AND WHY
   model only fires the hook and its payload travels as data, never as code.
   Their environment is allowlisted (``hooks/executor.py``).
 
+Both, and an operator's cron jobs, run without a login shell
+(``security/unconfined_shell.py``): a login file is the user's, a floored
+shell can write it, and these shells run outside the floor.
+
 The composition itself — read floor inside, write floor outside, and the
 refusal policy — is ``confinement.apply_floors``. Nothing here re-implements
 it.
@@ -81,6 +85,8 @@ class ShellFloor:
     workspaces: tuple[Path, ...] = ()
     write_allow: tuple[str, ...] = field(default=())
     profile: str = _CONFINE.PROFILE
+    #: ``security.bash_allow_ssh``: the read floor lets ~/.ssh through (Seatbelt; AppArmor's profile decides).
+    allow_ssh: bool = False
 
     @classmethod
     def from_security_config(cls, security_cfg: dict[str, Any] | None) -> "ShellFloor":
@@ -98,6 +104,7 @@ class ShellFloor:
             workspaces=tuple(
                 Path(r).expanduser().resolve() for r in roots if r),
             write_allow=tuple(str(p) for p in (sec.get("bash_write_allow") or ())),
+            allow_ssh=_CONFINE.normalise_allow_ssh(sec.get("bash_allow_ssh", False)),
         )
 
 
@@ -174,6 +181,7 @@ def floored_argv(
         writable=writable,
         cwd=cwd,
         profile=floor.profile,
+        allow_ssh=floor.allow_ssh,
     )
     if result.refusal is not None:
         raise ShellFloorRefused(result.refusal, result.write_floor)
@@ -183,12 +191,15 @@ def floored_argv(
 def model_shell_env(overlay: dict[str, str] | None = None) -> dict[str, str]:
     """The environment a model-written shell gets: the bash tool's scrub.
 
-    An *overlay* is applied on top — a caller's explicit, in-memory grant
-    (none of the floored doors passes one today).
+    It is told the pause file (engine/pause.py), as every daemon-built child
+    is: a path, no secret. An *overlay* is applied on top — a caller's
+    explicit, in-memory grant (none of the floored doors passes one today).
     """
+    from prometheus.engine import pause as _pause
     from prometheus.security.env_scrub import scrubbed_env
 
     env = scrubbed_env()
+    env.update(_pause.child_env_entry())
     if overlay:
         env.update(overlay)
     return env
@@ -200,29 +211,55 @@ def announce(floor: ShellFloor | None = None) -> dict[str, object]:
     The loud half of "auto": a host where the profile did not verify runs
     every model shell without the read floor, and an operator must not have to
     infer that from a missing line. ERROR with the one-line fix when it is not
-    in force on Linux; one WARNING on a platform with no AppArmor; INFO when it
-    is active or deliberately off. Returns the report it logged from.
+    in force (AppArmor on Linux, Seatbelt on macOS); one WARNING on a platform
+    with neither; INFO when it is active or deliberately off. Returns the report
+    it logged from.
     """
     floor = floor or current_shell_floor()
     rep = _CONFINE.floor_report(
         read_mode=floor.read_mode,
         write_mode=floor.write_mode,
         has_workspace=bool(floor.workspaces),
+        allow_ssh=floor.allow_ssh,
     )
+    if floor.allow_ssh:
+        if _CONFINE.read_floor_mechanism() == _CONFINE.MECHANISM_APPARMOR:
+            log.warning(
+                "security.bash_allow_ssh is on, but the read floor here is AppArmor: the loaded profile "
+                "(deploy/apparmor/prometheus-bash) still denies ~/.ssh, and this key cannot change it")
+        else:
+            log.info("security.bash_allow_ssh: model-written shells may read ~/.ssh; ~/.gnupg and "
+                     "~/.config/*/*env stay denied")
+    reachable, where = _CONFINE.docker_socket_reachable()
+    if reachable:
+        log.warning(
+            "a model-written shell can reach the Docker control socket (%s): the Prometheus user is in the "
+            "docker group (or can otherwise write the socket), which is passwordless ROOT on the host and "
+            "OUTSIDE the bash floor — `docker run -v /:/host` reads and writes every path the floor denies "
+            "(the env file, the MCP store, the node keys). The floor confines the shell it starts; it cannot "
+            "confine a separate root daemon. Fix: keep the Prometheus user out of the docker group, or run "
+            "dockerd rootless. See docs/guide/docker.md (Security inside the container).",
+            where,
+        )
     read = rep["bash_read_floor"]
     assert isinstance(read, dict)
     state, detail = read["state"], read["detail"]
-    fix = (f"sudo apparmor_parser -r -W /etc/apparmor.d/{_CONFINE.PROFILE} "
-           f"— or set security.bash_confinement: off to run without it "
-           f"knowingly")
+    seatbelt = _CONFINE.read_floor_mechanism() == _CONFINE.MECHANISM_SEATBELT
+    mechanism = "the Seatbelt profile (sandbox-exec)" if seatbelt else "the AppArmor profile"
+    fix = (("sandbox-exec ships with macOS and needs nothing loaded; if it is gone or no longer holds, "
+            "set security.bash_confinement: off to run without the floor knowingly") if seatbelt else
+           (f"sudo apparmor_parser -r -W /etc/apparmor.d/{_CONFINE.PROFILE} "
+            f"— or set security.bash_confinement: off to run without it "
+            f"knowingly"))
     exposed = ("every model-written shell (bash, background tasks, poll "
                "predicates, model-created cron jobs, coding runs) can read "
-               "~/.ssh, ~/.gnupg and ~/.config/*/*env")
+               + ("~/.ssh, ~/.gnupg, ~/.config/*/*env and the same-Mac pairing secret" if seatbelt
+                  else "~/.ssh, ~/.gnupg and ~/.config/*/*env"))
     if state == _CONFINE.STATE_DARK:
         log.error(
-            "the READ floor is NOT in force: security.bash_confinement is %r and the "
-            "AppArmor profile did not verify (%s), so %s. Fix: %s.",
-            floor.read_mode, detail, exposed, fix,
+            "the READ floor is NOT in force: security.bash_confinement is %r and "
+            "%s did not verify (%s), so %s. Fix: %s.",
+            floor.read_mode, mechanism, detail, exposed, fix,
         )
     elif state == _CONFINE.STATE_REFUSING:
         log.error(
@@ -231,8 +268,9 @@ def announce(floor: ShellFloor | None = None) -> dict[str, object]:
         )
     elif state == _CONFINE.STATE_UNSUPPORTED:
         log.warning(
-            "read floor unsupported on this platform (no AppArmor): %s. The "
-            "denied_paths list protects the path-declaring tools only.",
+            "read floor unsupported on this platform (neither AppArmor nor "
+            "sandbox-exec): %s. The denied_paths list protects the path-declaring "
+            "tools only.",
             exposed,
         )
     elif state == _CONFINE.STATE_ACTIVE:
