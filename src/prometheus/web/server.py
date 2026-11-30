@@ -2924,6 +2924,17 @@ def create_app(
         renders, and it would do it on the day a plan lapses — the worst day to hand a client a
         shape it has never seen. ``billing_breakdown`` is additive: a client that ignores it is
         exactly as correct as it was before, and a client that reads it gets the whole truth.
+
+        PROVIDER AND PLAN, ALSO STAMPED AT CALL TIME. Each ``billing_breakdown`` segment is one
+        (billing mode, provider, plan) group and carries ``provider`` (the ``services[].id`` of
+        ``/api/providers/keys``, or the registry name of a provider no preset builds, such as
+        ``llama_cpp``) and ``plan`` (a ``providers/plans.py`` plan id, ``custom`` or
+        ``workspace``). Both are ``null`` on rows written before they were recorded, and ``plan``
+        is ``null`` on a provider without plans. Never a host. The model row keeps ONE ROW PER
+        MODEL and carries the same two fields: the value when every segment agrees, ``null`` when
+        every segment is ``null``, and ``"mixed"`` otherwise, as ``billing`` does.
+        Nothing is re-derived from today's configuration: a plan changed later does not move a
+        row that was spent under the old one.
         """
         from datetime import datetime, timezone
 
@@ -2997,6 +3008,14 @@ def create_app(
                 return None
             return (inp * price[0] + out * price[1]) / 1_000_000
 
+        def _one_or_mixed(values) -> str | None:
+            # A model row's provider / plan: the value when every segment agrees (None included,
+            # which is "not recorded" or "no plan"), else "mixed" — the split is in the breakdown.
+            # An unstamped segment beside a stamped one is "mixed" too: its value is unknown, so
+            # naming the stamped one for the whole model would overstate what was recorded.
+            distinct = set(values)
+            return distinct.pop() if len(distinct) == 1 else "mixed"
+
         models: list[dict] = []
         coverage: dict[str, dict] = {}
         total_cost = 0.0
@@ -3011,6 +3030,7 @@ def create_app(
                 "billing_mode": None,
                 "runs": m["runs"], "input_tokens": m["input_tokens"],
                 "output_tokens": m["output_tokens"], "first_seen": m["first_seen"],
+                "provider": None, "plan": None,
             }]
 
             breakdown: list[dict] = []
@@ -3044,6 +3064,9 @@ def create_app(
                     "input_tokens": row["input_tokens"],
                     "output_tokens": row["output_tokens"],
                     "cost_usd": None if seg_cost is None else round(seg_cost, 4),
+                    # Stamped at call time; null = not recorded. Ids, never a host.
+                    "provider": row.get("provider"),
+                    "plan": row.get("plan"),
                 })
                 bucket = coverage.setdefault(
                     mode, {"models": 0, "input_tokens": 0, "output_tokens": 0}
@@ -3075,6 +3098,8 @@ def create_app(
                 "billing_reason": reason,
                 # null, NOT 0.0 — see the docstring. A client rendering this as $0.00 is a bug.
                 "cost_usd": None if model_cost is None else round(model_cost, 4),
+                "provider": _one_or_mixed(b["provider"] for b in breakdown),
+                "plan": _one_or_mixed(b["plan"] for b in breakdown),
                 "billing_breakdown": breakdown,
                 "first_seen": iso(m["first_seen"]),
                 "last_seen": iso(m["last_seen"]),

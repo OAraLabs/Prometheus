@@ -99,6 +99,10 @@ _n = {
     ("telemetry.db", "subsystem_runs", "node_id"): "the node's PUBLIC key",
     ("telemetry.db", "subsystem_runs", "billing_mode"): ENUM,
     ("telemetry.db", "subsystem_runs", "billing_marker"): "a host-marker constant from telemetry/cost.py",
+    ("telemetry.db", "subsystem_runs", "provider"): (
+        "a provider id from the registry: a catalog preset key or a provider's registry name, never a host"),
+    ("telemetry.db", "subsystem_runs", "plan"): (
+        "a plan id from providers/plans.py, or its fixed 'custom' / 'workspace', never a host"),
     ("telemetry.db", "signal_events", "timestamp"): TIME,
     ("telemetry.db", "signal_events", "signal_type"): ENUM,
     ("telemetry.db", "signal_events", "source_subsystem"): NAME,
