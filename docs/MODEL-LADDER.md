@@ -22,7 +22,7 @@ budgets and success criterion — and deferred (see below).
 The repo already had two evaluation frameworks. The ladder reuses both rather than adding
 a third.
 
-| | `prometheus.evals` (golden dataset) | `prometheus.gym` (tool-calling gym) |
+| | `prometheus.evals` (golden dataset) | `prometheus.gym` (the Tool-Calling Bench) |
 |---|---|---|
 | Tasks | 26 built-in: 21 single-tool (tier 1), 5 multi-step (tier 2); 2 need the network | Frozen YAML task sets (`gym/tasksets/v1`, `v2`, dictwrap, harvest) |
 | Verdict | ToolUsage (deterministic) + TaskCompletion and NoHallucination, **LLM-judged** | **Deterministic predicates only**, no judge |
@@ -33,11 +33,11 @@ a third.
 
 What they covered: bash / file / grep / glob / cron-list / todo single calls and a few short
 chains (evals); tool-call *shape* — argument wrapping, namespaces, `task_create`, resilience
-after a collapse, LCM query syntax (gym). What neither covered: questions without tools,
+after a collapse, LCM query syntax (the bench). What neither covered: questions without tools,
 acceptance-command verdicts, offline web research, memory recall across layers, scheduling
 checked against the registry, long coding runs, or per-run records in `telemetry.db`.
 
-The ladder takes from the gym its pipeline construction (`build_pipeline`,
+The ladder takes from the bench its pipeline construction (`build_pipeline`,
 `preflight_endpoint`, the KV-cache probe), its predicates and dual emission/execution
 scoring, and its conversation-seed replay; and from the evals framework its judge
 (`PrometheusJudge`: constrained JSON decoding, provenance). What it adds is in
@@ -98,7 +98,7 @@ them, so populating a deferred class is authoring, not harness work.
 - **Web research** will be offline by default: fixture pages on reserved `.example` hosts are the
   only way a web verdict is reproducible on two machines months apart.
 - **Memory recall** covers every layer the model can reach. Passive recall is not a model skill and
-  is off in the ladder, as it is in the gym and evals.
+  is off in the ladder, as it is in the bench and evals.
 - **Scheduling** is checked against what the scheduler would actually run, not the reply.
 - **File edits** and **long-haul coding** differ in size and budget: an edit is one to four files
   and a visible or hidden test; a long-haul task is a multi-part program built from a written spec.
@@ -112,7 +112,7 @@ could not finish within what it was given.
 Every task ends in one of five verdicts (`pass`, `format_miss`, `fail`, `unscored`, `error` — table
 below). The checks are applied in this order:
 
-1. **Predicates** — deterministic checks over the finished run: the gym's (`expect_tool`,
+1. **Predicates** — deterministic checks over the finished run: the bench's (`expect_tool`,
    `expect_file`, ...) and the ladder's (`expect_answer`, `expect_text_any/all/regex`,
    `forbid_text`, `forbid_text_regex`, `expect_tool_any`, `expect_tools_all`,
    `expect_file_regex`, `expect_file_absent`, `expect_cron_job`, `forbid_cron_job`).
@@ -379,7 +379,7 @@ Definitions:
 
 The default database is **`~/.prometheus/ladder/telemetry.db`**, not the live one: ladder runs
 include deliberately hard tasks and small models failing them, and mixing those into the live
-`tool_calls` table would distort the dashboards and SENTINEL's inputs — the reason the gym keeps
+`tool_calls` table would distort the dashboards and SENTINEL's inputs — the reason the bench keeps
 `gym.db` separate. `--telemetry-db ~/.prometheus/telemetry.db` writes the live file; the ladder
 then switches off the time-window attribution below, because the daemon writes there too.
 
@@ -488,7 +488,7 @@ uv run python scripts/ladder_run.py --provider llama_cpp --base-url "$LADDER_BAS
 
 - **Sampling.** Prometheus sends no sampler settings, so each server's defaults decide — and
   llama-server takes them from each GGUF's `general.sampling.*`, which differ by file. The pipeline
-  has no per-run override (the gym reserves `sampling` for the same reason), so the servers are
+  has no per-run override (the bench reserves `sampling` for the same reason), so the servers are
   pinned instead: the first run started every mini server with production's effective values
   (`--temp 1.0 --top-k 20 --top-p 0.95 --min-p 0.05`) and checked each server's `/props`;
   production itself gets the same values from its GGUF. Every later rung must do the same.
@@ -505,7 +505,7 @@ uv run python scripts/ladder_run.py --provider llama_cpp --base-url "$LADDER_BAS
   full registry, so a class's pass rate reflects the task and not a different menu.
 - **Relative write paths.** The SecurityGate treats a relative path on a write tool as unknown and
   asks for approval; a ladder run has no one to approve, so the call is denied. Tasks therefore
-  name every file to write as `{workspace}/...` (the gym's prompts use absolute paths for the
+  name every file to write as `{workspace}/...` (the bench's prompts use absolute paths for the
   same reason), and denials are counted per run (`tool_calls_denied`). A session bound to a
   workspace (`/workspace`) resolves a relative `write_file`/`edit_file`/`notebook_edit` path
   against that workspace instead; a ladder run binds none, so the rule above holds for it.
