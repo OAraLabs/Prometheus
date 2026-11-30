@@ -1567,6 +1567,13 @@ def check_network_discovery(
 # Orchestration
 # ---------------------------------------------------------------------------
 
+def tailscale_doctor_rows(config: dict[str, Any], timeout: float = 5.0) -> list[DiagnosticCheck]:
+    """The "Tailscale HTTPS" rows (cli/tailscale.py): none without ``web.tailscale``."""
+    from prometheus.cli.tailscale import doctor_rows
+
+    return doctor_rows(config, timeout=timeout)
+
+
 def run_extended_checks(
     config: dict[str, Any],
     *,
@@ -1604,6 +1611,7 @@ def run_extended_checks(
         check_whisper(config),
         *check_voice_remotes(config, timeout=timeout),
         check_pause(),
+        *tailscale_doctor_rows(config, timeout=timeout),
     ]
 
 
