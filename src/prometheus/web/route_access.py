@@ -86,6 +86,7 @@ SCOPED_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("PUT", "/api/sessions/{session_id}/pin"),
     ("GET", "/api/sessions/{session_id}/fork"),
     ("POST", "/api/sessions/{session_id}/fork"),
+    ("GET", "/api/sessions/{session_id}/toolsets"),      # which tool groups its next run is offered (read-only)
     ("GET", "/api/events/recent"),
     ("GET", "/api/activity/recent"),                      # session-filtered for a scoped caller, like events
     ("POST", "/api/search"),

@@ -87,6 +87,18 @@ class BaseTool(ABC):
         }
 
 
+def declared_read_only(tool: BaseTool) -> bool:
+    """Whether *tool* declares itself read-only for a call it knows nothing about: ``is_read_only(None)``.
+
+    Fail closed: a tool whose answer depends on its arguments reads them off ``None`` and raises, and that is
+    "not read-only". One rule for the loop's repeat detector and ``GET /api/sessions/{id}/toolsets``.
+    """
+    try:
+        return bool(tool.is_read_only(None))  # type: ignore[arg-type]
+    except Exception:
+        return False
+
+
 class ToolRegistry:
     """Map tool names to implementations."""
 

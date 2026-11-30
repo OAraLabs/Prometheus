@@ -1177,6 +1177,8 @@ class WebSocketBridge:
         # Every serialized approval request says whether it must be answered in the app (permissions/critical.py),
         # so a client can tell a missing ``critical`` (an older daemon) from ``false``.
         caps.append("approval_critical")
+        # GET /api/sessions/{id}/toolsets (web/toolsets_routes.py): which tool groups a chat's next run is offered.
+        caps.append("toolsets")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
     async def _system_note(self, session_id: str, content: str) -> None:
