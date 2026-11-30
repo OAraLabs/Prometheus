@@ -49,6 +49,10 @@ SAVED_FILES = 41
 # ~2.35k server tokens each: a fresh window of three results plus the live
 # overhead crosses the 26,214 line, while the largest recent result stays
 # under the 2,458 at which the projected rule binds with a 4096 reply room.
+# Twenty-six modules (scripted_llama.LEDGER_MODULES). With round 0 cut by fix 6
+# the overhead no longer carries a fresh window over the line: once results are
+# trimmed, the session grows ~200 tokens a round, and nine modules ended under
+# the line without a pass. Twenty-six cross it with ~1.7k tokens of slack.
 LEDGER_MODULE_CHARS = 8800
 
 MCP_TOOLS = [{
@@ -281,10 +285,10 @@ def build_and_boot(tmp: Path, model_url: str, *, cloud_url: str | None = None,
         "infrastructure.archive_enabled": False,
         "security.workspace_root": [str(work)], "security.bash_write_allow": [str(work)],
         # Local services on this box are reachable over loopback, which the
-        # dead proxy below does not cover: the shipped fallback (ollama on
-        # :11434) and image backend (ComfyUI on :8188) point at real servers,
-        # so they are pointed at a dead port instead.
-        "model.fallback.enabled": False, "model.fallback_url": "http://127.0.0.1:9",
+        # dead proxy below does not cover: the model fallback is turned off and
+        # the shipped image backend (ComfyUI on :8188), which points at a real
+        # server, is pointed at a dead port instead.
+        "model.fallback.enabled": False,
         "image_generation.default_backend": "comfyui", "image_generation.comfyui.base_url": "http://127.0.0.1:9",
         "evals.judge_base_url": "http://127.0.0.1:9",
         # The MCP tool is the deferred one gate (b) reaches for.

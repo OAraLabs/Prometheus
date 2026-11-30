@@ -96,7 +96,7 @@ def test_pair_local_does_not_hand_back_the_master_key(world, secret):
 
 def test_pair_local_response_keeps_the_three_keys_beacon_parses_and_adds_a_count(world, secret):
     body = pair_local(world, secret)
-    assert set(body) == {"token", "api_base_port", "ws_port", "revoked_previous"}
+    assert set(body) == {"token", "api_base_port", "ws_port", "revoked_previous", "instance_id", "node_pub"}
     assert body["revoked_previous"] == 0 and isinstance(body["revoked_previous"], int)
 
 
@@ -126,8 +126,8 @@ def test_the_issued_token_is_a_registered_owner_device_of_its_own(world, secret)
 
 
 def test_the_device_name_may_be_chosen_by_the_client_and_is_bounded(world, secret, pairing_dir):
-    token = pair_local(world, secret, name="Will's MacBook Pro")["token"]
-    assert [d["name"] for d in call(world, token, "GET", "/api/devices").json() if d["is_self"]] == ["Will's MacBook Pro"]
+    token = pair_local(world, secret, name="Alex's MacBook Pro")["token"]
+    assert [d["name"] for d in call(world, token, "GET", "/api/devices").json() if d["is_self"]] == ["Alex's MacBook Pro"]
 
     fresh = lp.replace_secret(pairing_dir)
     token2 = pair_local(world, fresh, name="x" * 500)["token"]
@@ -314,11 +314,11 @@ def test_owner_devices_come_only_from_this_mac(world):
     """Will, 2026-10-08: owner tokens come only from same-Mac pairing. Another computer is enrolled as an
     ordinary, scoped device — even by the global token."""
     before = len(world.devices.list_devices())
-    refused = mint_owner_via_api(world, peer="192.168.1.20", name="Jennifer's Mac")
+    refused = mint_owner_via_api(world, peer="192.168.1.20", name="Alex's Mac")
     assert refused.status_code == 403 and "this Mac" in refused.json()["error"]
     assert len(world.devices.list_devices()) == before, "a refused owner mint created a device"
     # the ordinary route from the same address is fine, and is scoped
-    plain = call(world, GLOBAL, "POST", "/api/devices", json={"name": "Jennifer's Mac", "platform": "macos"})
+    plain = call(world, GLOBAL, "POST", "/api/devices", json={"name": "Alex's Mac", "platform": "macos"})
     assert plain.status_code == 201
     assert verify_token(plain.json()["token"], GLOBAL, world.devices).is_operator is False
 

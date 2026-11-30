@@ -1,7 +1,7 @@
-# Pairing and discovery API, v0.1 (draft for review)
+# Pairing and discovery API, v0.2
 
 **Status:** APPROVED by Will on 2026-10-08 with the rulings recorded in 0.1 (D5, D10, D11 and the 403). Implementation is in progress as a stack of draft PRs; this document is PR 1's first commits.
-**Contract id:** `pairing/0.1`
+**Contract id:** `pairing/0.2`. 0.2 (2026-10-27) adds match code version 2, which also covers the node key (4.4), and hands every pairing device `instance_id` and `node_pub` to pin for the identity challenge. All of it is additive: a 0.1 requester sends no `match_code_version` and gets exactly the 0.1 code.
 **Scope:** how a new device finds a Prometheus on the home network and joins it without typing an address or a token: discovery (mDNS and `GET /api/hello`), approval requests, the operator prompt in Beacon (and in Telegram, only if the owner turns it on), token delivery, and the network setting that decides who can reach the daemon at all.
 **Not in scope:** the first device (setup-mode pairing and `POST /api/pair/local`, #694), 6-digit codes (Beacon's P4), per-device conversation scoping (#692), owner device credentials (#696), `web.bind` itself (#693), the Mac app (#695). Section 11 says what this contract takes from each.
 **References:** names, not line numbers (they drift). Reconciled on 2026-10-08 against the heads of the draft PRs this builds on: #692 `f2bf233` (device scoping), #693 `6b80bca` (`web.bind`), #694 `364c0bf` (same-Mac pairing, `public_routes.py`), #696 `7ca285c` (owner credentials, `identity.is_operator`), #695 `4cfe78c` (Prometheus.app); and `origin/main` at `411c63b`. Those are the stack: #693, then #694, then #696 (and #695 beside it); this work sits on #696. Beacon's side is its onboarding spec (tasks P3, P4, P5, P6, P13); the installer's is `docs/design/macos-app-installer.md` on #695.
@@ -11,7 +11,7 @@
 ## 0. In brief
 
 1. A new device asks to join with `POST /api/pair/requests` (no credentials). It gets a request id, a poll secret and a 4-digit code, and shows the code on its own screen.
-2. The operator sees "Jennifer's MacBook wants to connect. Code 4821" with Approve and Deny in every connected Beacon whose token is an operator's (`identity.is_operator`: the global token or an owner device). Telegram buttons exist too but are **opt-in and off by default** (`pairing.telegram_prompts`). They compare the code with the one on the new device and tap.
+2. The operator sees "Alex's MacBook wants to connect. Code 4821" with Approve and Deny in every connected Beacon whose token is an operator's (`identity.is_operator`: the global token or an owner device). Telegram buttons exist too but are **opt-in and off by default** (`pairing.telegram_prompts`). They compare the code with the one on the new device and tap.
 3. On approval the daemon mints an ordinary, **always scoped** device token through `DeviceStore.mint` (never an owner device: that tier comes only from the person at the machine, by same-Mac pairing or an owner code from `oara pair --owner`). The new device owns no conversations and sees only what it creates. The token is **sealed to a public key the new device sent** and handed over on its next poll. It is never in plaintext on the wire and never stored in plaintext on the daemon.
 4. A request lives 5 minutes. Approve, deny, cancel and expiry are one-way and atomic; the first decision wins.
 5. Only four routes are reachable without a bearer token: `GET /api/hello` and the three requester routes under `/api/pair/requests`. They are an exact allowlist, tested.
@@ -71,7 +71,7 @@ What the unauthenticated surface can be used to do, and what stops it:
 |---|---|
 | Flood the operator with prompts | Limits (4.5): 1 pending per source, 3 pending overall, 10 per source per hour. Optional pairing window (D4). |
 | Occupy all three pending slots so the real device cannot ask | Same limits. Known trade-off, written down in 4.5. The window (D4) removes it. |
-| Pretend to be "Jennifer's MacBook" | The name is typed on the requester and is not verified. The prompt says so, shows the source address, and the operator compares the code against the screen in front of them. |
+| Pretend to be "Alex's MacBook" | The name is typed on the requester and is not verified. The prompt says so, shows the source address, and the operator compares the code against the screen in front of them. |
 | Read the token off the Wi-Fi at pairing | Token sealed to the requester's key (4.3). |
 | Read the bearer token off the Wi-Fi afterwards | TLS with a pinned certificate (section 7). **Sealing alone does not help here.** |
 | Browser page posts to `localhost` or a LAN address | No CORS headers on these routes, any request carrying `Origin` is refused, and the loopback Host guard from #693. |
@@ -195,6 +195,7 @@ TXT records. No secrets, no paths, no usernames, no addresses:
 | `fp` | `3fa9c1e07b2d4a68` | first 16 hex chars of SHA-256 of the instance public key (SPKI DER). A display and change-detection hint, never a trust anchor. Empty if the instance has no key yet. |
 | `pair` | `approve` | `approve` when approval requests are enabled and the daemon is configured; `code` when a 6-digit code works (setup mode only, until Beacon's on-demand codes exist); `token` when neither works (no approval route is offered and no 6-digit-code route exists yet: the API token has to be entered); `none` when the daemon runs with auth deliberately off (an explicit empty token): there is nothing to pair into, and `POST /api/pair/requests` answers `403 pairing_unavailable` |
 | `tls` | `1` | `1` when the advertised port speaks TLS, else `0` |
+| `ic` | `2` | the highest identity-challenge version this daemon speaks (`POST /api/identity/challenge`, section 7.3); `0` in setup mode, which has no challenge route. A hint a relay can edit: a client that needs v2 asks for it and checks the version of the ANSWER. |
 
 Config opt-out: `discovery.mdns: false`. `zeroconf` (LGPL-2.1-or-later; one dependency of its own, `ifaddr`, MIT) is the optional `discovery` extra, not a base dependency and not in `full`. If advertising is wanted (home network, `discovery.mdns` on, an eligible address) and the library is missing, the daemon starts, serves and pairs exactly as before, logs one WARNING, `GET /api/network` reports `advertising: false` with the reason, and `oara doctor` says so and names the extra. A silent no-op would be the config-dark failure this repo already has rules against.
 
@@ -205,10 +206,10 @@ Crash behaviour: a SIGKILLed daemon cannot send a goodbye packet, so its record 
 Unauthenticated. No CORS headers (the request is refused if it carries `Origin`). `Cache-Control: no-store`. Served by the normal app **and** by the setup-mode server, from one shared function, so a client never needs to know which one it hit. The two refuse an `Origin` request in different places: the normal app in `_check_bearer_token` (through `PUBLIC_ROUTES`, section 8), the setup server in the route itself, as `/api/setup/pair` does today, because it does not use that gate. Both are tested.
 
 ```json
-{"v": "0.9.7", "name": "Will's Mac mini", "agent": "Prometheus", "fp": "3fa9c1e07b2d4a68", "pair": "approve", "tls": false}
+{"v": "0.9.7", "name": "Will's Mac mini", "agent": "Prometheus", "fp": "3fa9c1e07b2d4a68", "pair": "approve", "tls": false, "ic": 2}
 ```
 
-Exactly these six fields: the same six as the TXT record, `tls` as a boolean here and `"1"`/`"0"` there. An allowlist test pins the JSON key set and checks the TXT dictionary agrees with it, so a new field fails both. Not in it, ever: addresses, OS version, user names, model, uptime, session counts, device counts, whether anyone is paired.
+Exactly these seven fields (`ic` is the seventh, an integer, absent from daemons before 0.9.21): the same seven as the TXT record, `tls` as a boolean here and `"1"`/`"0"` there, `ic` as a number here and a string there. An allowlist test pins the JSON key set and checks the TXT dictionary agrees with it, so a new field fails both. Not in it, ever: addresses, OS version, user names, model, uptime, session counts, device counts, whether anyone is paired.
 
 It replaces the 401-body fingerprint that Beacon and the Mac app's launcher use today to answer "is there a Prometheus here" (the installer's contract says so: hello is "planned by the pairing-approval work and is not built"). They keep the old probe working (its wording is unchanged) and prefer hello when it answers.
 
@@ -233,7 +234,7 @@ A pairing request is not a device and touches no conversation: until it is appro
      |  GET /api/hello  ----------------> |   (discovery confirms it is a Prometheus)
      |  POST /api/pair/requests --------> |   store request (pending, 5 min)
      | <-- {request_id, poll_secret,      |   -- pairing_pending frame / Telegram message ------->
-     |      match_code, ...}              |      "Jennifer's MacBook wants to connect. Code 4821"
+     |      match_code, ...}              |      "Alex's MacBook wants to connect. Code 4821"
      |  shows "Code 4821, waiting..."     |
      |  GET .../{id}  (every 2 s) ------> |  <-- Approve tapped
      | <-- {status: approved, sealed}     |      mint device, seal token to the device key
@@ -247,14 +248,16 @@ A pairing request is not a device and touches no conversation: until it is appro
 
 ```json
 {
-  "device_name": "Jennifer's MacBook",
+  "device_name": "Alex's MacBook",
   "platform": "macos",
-  "public_key": "<base64url, 32 raw bytes, X25519>"
+  "public_key": "<base64url, 32 raw bytes, X25519>",
+  "match_code_version": 2
 }
 ```
 
 * `device_name`: 1 to 64 characters after trimming; control characters and newlines are rejected, not stripped, so what the operator sees is what was sent.
 * `platform`: one of `ios`, `macos`, `windows`, `linux`, `android`, `other`. Anything else is stored as `other`. The device registry keeps only `ios`, `macos` and `other`, and that narrowing happens in the `POST /api/devices` route, not in `DeviceStore.mint`, so `mint_paired_device` (4.6) applies the same narrowing (one shared helper, not a second copy); the request row keeps the real value for the prompt.
+* `match_code_version` (0.2): `1` or `2`; absent or `null` means `1`, the 0.1 code. `2` asks for the code that also covers the node key (4.4). Anything else is a 400 naming the field. Version 2 on a daemon with no node key yet is `503 identity_unavailable`, and the request never makes the key.
 * Unknown keys are ignored (forward compatibility). Body at most 4 KiB, `Content-Type: application/json`.
 
 `201`:
@@ -264,7 +267,10 @@ A pairing request is not a device and touches no conversation: until it is appro
   "request_id": "c3f1a9e07b2d4a6831ff09aa5e2b7c44",
   "poll_secret": "<43 chars, base64url, 256 bits>",
   "match_code": "4821",
+  "match_code_version": 2,
   "instance_public_key": "<base64url SPKI DER of the instance key>",
+  "instance_id": "<uuid, or null when no vault is adopted this boot>",
+  "node_pub": "<base64 of the node key's 32 raw Ed25519 bytes>",
   "expires_at": 1760000300,
   "ttl_seconds": 300,
   "poll_interval_seconds": 2,
@@ -292,7 +298,9 @@ A pairing request is not a device and touches no conversation: until it is appro
   },
   "endpoints": {"rest": "https://192.168.1.20:8006", "ws": "wss://192.168.1.20:8011"},
   "tls": {"spki_sha256": "<hex, 64 chars>"},       // null on a plain-HTTP instance
-  "approved_at": 1760000042
+  "approved_at": 1760000042,
+  "instance_id": "<uuid or null>",
+  "node_pub": "<base64>"
 }
 ```
 
@@ -314,7 +322,7 @@ GET /api/pair/requests
                    "created_at", "expires_at", "ttl_seconds"}]}      // pending only, newest first; never a poll secret
 
 POST /api/pair/requests/{request_id}/approve
-body (optional)  {"name": "Jennifer's MacBook (kitchen)", "match_code": "4821"}
+body (optional)  {"name": "Alex's MacBook (kitchen)", "match_code": "4821"}
 200 {"request_id", "status": "approved", "device_id", "name", "platform"}      // never the token
 
 POST /api/pair/requests/{request_id}/deny        body: none or {}
@@ -348,13 +356,24 @@ digest = SHA-256( "prometheus-pair-v1" || 0x00 || device_public_key (32 bytes)
 match_code = (big-endian uint32 of digest[0:4]) mod 10000, zero-padded to 4 digits
 ```
 
+**Version 2 (0.2)** adds the node key, so the owner comparing four digits confirms the key the device then pins for the identity challenge (`POST /api/identity/challenge`), and that pin is not trust-on-first-use:
+
+```
+digest = SHA-256( "prometheus-pair-v2" || 0x00 || device_public_key (32 bytes)
+                  || instance_public_key (SPKI DER) || node_pub (32 raw bytes) || request_id (ASCII hex) )
+```
+
+The same reduction to four digits. The daemon uses the version the request asked for and says which in `match_code_version`. **A requester that asked for version 2 refuses an answer that says version 1, or none**: a relay that strips the field from the request cannot quietly fall back to the code that does not cover the node key. A version-2 requester computes its own code from the `node_pub` in the 201 and displays it, as for version 1.
+
+Every route a device joins through hands over `instance_id` and `node_pub`, equal to `GET /api/status`'s: the 201 and the approved poll here, `POST /api/pair/owner`, and `POST /api/pair/local`. A client pins `node_pub` beside its TLS pin and checks it on every later connect.
+
 The server returns it in the `201` and shows it to the operator. The requester **also computes it locally** from its own key and the values it received, and displays its own result. That makes the code catch a naive relay that swapped the key. Read 7.5 before relying on it for more than that.
 
 `instance_public_key` is the instance identity key (7.3), generated on first need on any install, TLS or not.
 
 ### 4.5 Limits
 
-Keyed on the TCP peer address. `X-Forwarded-For` is never believed (an unauthenticated caller controls it) unless the TCP peer is a proxy named in `web.trusted_proxies`, which is empty by default: the daemon builds its uvicorn configuration in `web/serving.py` with forwarded headers off, because uvicorn's default believes them from anything on 127.0.0.1 and let a local client pick its own source and rotate it past every limit here (found by the Beacon session against the real daemon; a test client cannot see it, so the tests serve the app through `start_web` on a real socket).
+Keyed on the TCP peer address. `X-Forwarded-For` is never believed (an unauthenticated caller controls it) unless the TCP peer is a proxy named in `web.trusted_proxies`, which is empty by default: the daemon builds its uvicorn configuration in `web/serving.py` with forwarded headers off, because uvicorn's default believes them from anything on 127.0.0.1 and let a local client pick its own source and rotate it past every limit here (found by the Beacon session against the real daemon; a test client cannot see it, so the tests serve the app through `start_web` on a real socket). The one other exception is `web.tailscale` (HTTPS over Tailscale with `tailscale serve`, `web/tailscale_serve.py`): a request relayed exactly the way Serve relays it is keyed on its tailnet caller, and its source is recorded and shown as `via-tailscale-serve:<address>` (so `source_ip` is display text, not always an IP literal). Because a process on the daemon's machine can name any tailnet address that way, relayed sources together also hold at most `pairing.max_pending` − 1 pending requests and `pairing.max_requests_per_source_per_hour` an hour (the same `pending_full` and `hourly` reasons).
 
 | Limit | Default | Config key | On breach |
 |---|---|---|---|
@@ -375,7 +394,7 @@ Approval calls **one function**, `mint_paired_device(name, platform)`, which nar
 
 What the new device therefore is, by #692 and #696, with nothing special-cased here:
 
-* **It owns no conversations.** It sees only the sessions it creates (`device_sessions`, #692). Conversations that predate #692 are operator-only. The first thing Jennifer's Mac shows is an empty list, which is correct, and clients should say so rather than show an error.
+* **It owns no conversations.** It sees only the sessions it creates (`device_sessions`, #692). Conversations that predate #692 are operator-only. The first thing Alex's Mac shows is an empty list, which is correct, and clients should say so rather than show an error.
 * **It is not an operator.** `is_operator` is false, so it cannot approve or deny, cannot list or revoke other devices, and receives no `pairing_*` frame. It can revoke itself (`DELETE /api/devices/{its own id}`).
 * **Still the global token's alone:** `POST /api/devices` and defining an MCP server. An owner device cannot do those either (#696).
 * It appears in an operator's `GET /api/devices` (not `owner`), and an operator revokes it with the existing `DELETE /api/devices/{id}`; the socket closes at once (4401). **It lists only itself**: `GET /api/devices` from a scoped device returns its own row (`is_self: true`) and nothing about who else is enrolled, which an approved device used to be handed (found by the Beacon session).
@@ -413,7 +432,7 @@ Two frame types, sent **only to sockets whose identity has `is_operator`** (the 
 
 ```json
 {"type": "pairing_pending", "timestamp": 1760000000.0,
- "payload": {"request_id": "...", "device_name": "Jennifer's MacBook", "platform": "macos",
+ "payload": {"request_id": "...", "device_name": "Alex's MacBook", "platform": "macos",
              "source_ip": "192.168.1.42", "match_code": "4821",
              "created_at": 1760000000, "expires_at": 1760000300, "ttl_seconds": 300}}
 
@@ -427,7 +446,7 @@ Two frame types, sent **only to sockets whose identity has `is_operator`** (the 
 * The frames go straight to those sockets through a **new targeted send on the bridge** (`send_to_operators(frame)`: iterate `_ws_identity`, keep `identity.is_operator`), **not through the SignalBus and not through `broadcast`.** The SignalBus tail is durable and replayed to any authenticated client by the activity feed. And #692's `_wants` filter drops a frame for a device socket only when the frame *names a session it does not own*; a pairing frame names none, so `broadcast` would deliver it, source address and code included, to every scoped device. A test connects a scoped device and an owner device and requires the first to receive nothing.
 * A socket that is revoked mid-request is already detached by #696's listener, so a frame is never sent to a token that no longer exists.
 * The send is awaited inside the request that caused it (`PairingNotifier.emit` runs its listeners side by side, each cut off after 3 s), so a frame has been sent, or has failed, before the requester's 201 returns, and `notified` is the truth: true only if an operator socket (or Telegram) actually took it. A socket whose send fails is dropped, as `broadcast` does.
-* Beacon renders `device_name` as text, never markup. Suggested copy: "**Jennifer's MacBook** wants to connect. Code **4821**" with platform and source address underneath, "Approve" and "Deny".
+* Beacon renders `device_name` as text, never markup. Suggested copy: "**Alex's MacBook** wants to connect. Code **4821**" with platform and source address underneath, "Approve" and "Deny".
 * Optionally the operator may type the code instead of just tapping: `approve` accepts `{"match_code": "4821"}` and answers `422 code_mismatch` when it differs. Clients may offer that stronger UX; the API does not require it.
 * Phone push: if APNs push is configured, `pairing_pending` also goes through the existing push dispatcher (alert text only, no code). Today the dispatcher sends to every registered device (#692 lists this under what scoping does not cover), so a scoped device would get the alert; the follow-up must restrict it to operator devices, and **until that exists this contract sends no pairing push** rather than leak the existence of a request. No OAra relay (Will's ruling Q3).
 
@@ -438,7 +457,7 @@ Two frame types, sent **only to sockets whose identity has `is_operator`** (the 
 Today the adapter has **no callback-query handler** (its only inline buttons are URL buttons): approvals are `/approve` text commands. This adds one, registered only when the setting is on.
 
 ```
-Jennifer's MacBook wants to connect.
+Alex's MacBook wants to connect.
 Code 4821
 
 macOS · 192.168.1.42 · expires in 5 min
@@ -605,7 +624,7 @@ All JSON bodies are `{"error": "<code>", ...}`.
 | 500 | `persist_failed` | `PUT /api/network`: the edit did not verify or the write failed; the file is untouched |
 | 410 | `expired` | decision arrived after the TTL |
 | 413 | `too_large` | body over 4 KiB |
-| 503 | `identity_unavailable` | `POST /api/pair/requests` and the daemon has no readable instance key (it is made at boot, never on a request); nothing is created |
+| 503 | `identity_unavailable` | `POST /api/pair/requests` and the daemon has no readable instance key, or (match code version 2) no node key; both are made at boot, never on a request; nothing is created |
 | 422 | `code_mismatch` | optional `match_code` on approve differs |
 | 429 | `rate_limited` | see 4.5 (`reason`, `retry_after_seconds`, `Retry-After`) |
 

@@ -38,6 +38,10 @@ WHAT IS NOT FLOORED, AND WHY
   model only fires the hook and its payload travels as data, never as code.
   Their environment is allowlisted (``hooks/executor.py``).
 
+Both, and an operator's cron jobs, run without a login shell
+(``security/unconfined_shell.py``): a login file is the user's, a floored
+shell can write it, and these shells run outside the floor.
+
 The composition itself — read floor inside, write floor outside, and the
 refusal policy — is ``confinement.apply_floors``. Nothing here re-implements
 it.
@@ -187,12 +191,15 @@ def floored_argv(
 def model_shell_env(overlay: dict[str, str] | None = None) -> dict[str, str]:
     """The environment a model-written shell gets: the bash tool's scrub.
 
-    An *overlay* is applied on top — a caller's explicit, in-memory grant
-    (none of the floored doors passes one today).
+    It is told the pause file (engine/pause.py), as every daemon-built child
+    is: a path, no secret. An *overlay* is applied on top — a caller's
+    explicit, in-memory grant (none of the floored doors passes one today).
     """
+    from prometheus.engine import pause as _pause
     from prometheus.security.env_scrub import scrubbed_env
 
     env = scrubbed_env()
+    env.update(_pause.child_env_entry())
     if overlay:
         env.update(overlay)
     return env
@@ -223,6 +230,17 @@ def announce(floor: ShellFloor | None = None) -> dict[str, object]:
         else:
             log.info("security.bash_allow_ssh: model-written shells may read ~/.ssh; ~/.gnupg and "
                      "~/.config/*/*env stay denied")
+    reachable, where = _CONFINE.docker_socket_reachable()
+    if reachable:
+        log.warning(
+            "a model-written shell can reach the Docker control socket (%s): the Prometheus user is in the "
+            "docker group (or can otherwise write the socket), which is passwordless ROOT on the host and "
+            "OUTSIDE the bash floor — `docker run -v /:/host` reads and writes every path the floor denies "
+            "(the env file, the MCP store, the node keys). The floor confines the shell it starts; it cannot "
+            "confine a separate root daemon. Fix: keep the Prometheus user out of the docker group, or run "
+            "dockerd rootless. See docs/guide/docker.md (Security inside the container).",
+            where,
+        )
     read = rep["bash_read_floor"]
     assert isinstance(read, dict)
     state, detail = read["state"], read["detail"]

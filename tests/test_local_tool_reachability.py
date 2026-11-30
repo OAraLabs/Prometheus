@@ -191,6 +191,9 @@ def round_zero(reach):
 #: Results the LOOP writes instead of running the tool (agent_loop.py's own
 #: ToolResultBlocks and the adapter's retry prompt). A tool that ran and failed
 #: ("Tool X raised an exception", its own error text) did run.
+# Tools whose every write needs the owner's own approval, whatever the permission mode (BaseTool.requires_owner_approval).
+_OWNER_APPROVED_TOOLS = frozenset({"memory"})
+
 _REFUSED = ("Unknown tool:", "Invalid input for ", "Permission denied for ", "pre_tool_use hook blocked",
             "No tool registry configured", "chat-template markup", "NOT EXECUTED",
             "Your tool call for ", "Giving up on ")
@@ -209,9 +212,10 @@ def _deferred_summary(system: str) -> str:
 # ---------------------------------------------------------------- 1. awareness
 
 
-@pytest.mark.xfail(strict=True, reason="awareness on 0.9.12: the local prompt says nothing about the deferred tools")
 def test_awareness_the_prompt_states_how_many_tools_are_deferred(round_zero):
     deferred = [t for t in TOOLS if t not in round_zero.offered]
+    if not deferred:
+        return  # every tool is in the request (fix 3's stubs): nothing to state
     found = re.search(r"(\d+)\s+(?:more|other|additional|deferred|unloaded)\s+tools", round_zero.system)
     assert found and int(found.group(1)) == len(deferred), (
         f"{len(deferred)} tools are deferred; the prompt states {found.group(0) if found else 'no count'}")
@@ -263,6 +267,10 @@ def test_access_tool_is_found_called_run_and_its_result_reaches_the_client(reach
     mine = [p for p in ends if p.get("tool_name") == tool]
     assert mine, f"{tool}: called, but the client received no result"
     result = mine[-1].get("result") or ""
+    if tool in _OWNER_APPROVED_TOOLS:
+        # Reached and ruled on: it waits for the owner, and this daemon has no one to ask (GHSA-f68r-xfv4-83fr).
+        assert result.startswith(f"Permission denied for {tool}"), f"{tool}: ran without the owner: {result[:200]!r}"
+        return
     assert not any(r in result[:300] for r in _REFUSED), f"{tool}: dispatched but not run: {result[:200]!r}"
     assert turn.selects() <= 1, f"{tool}: {turn.selects()} tool_search selects in one turn"
 
@@ -271,14 +279,12 @@ def test_access_tool_is_found_called_run_and_its_result_reaches_the_client(reach
 
 
 @pytest.mark.parametrize("tool", [t for t in TOOLS if not t.startswith("mcp__")])
-@pytest.mark.xfail(strict=True, reason="choice on 0.9.12: no tool declares find_me queries")
 def test_choice_tool_declares_one_or_two_find_me_queries(tool):
     queries = INVENTORY[tool]["find_me"]
     assert 1 <= len(queries) <= 2, f"tool {tool} declares {len(queries)} find_me queries next to its definition"
 
 
 @pytest.mark.parametrize("tool", [t for t in TOOLS if not t.startswith("mcp__")])
-@pytest.mark.xfail(strict=True, reason="choice on 0.9.12: no tool declares find_me queries to rank")
 def test_choice_tool_is_findable_by_its_own_description(tool):
     ranks = INVENTORY[tool]["ranks"]
     assert ranks, f"tool {tool} not findable by its own description: it declares no find_me queries"
@@ -287,7 +293,6 @@ def test_choice_tool_is_findable_by_its_own_description(tool):
 
 
 @pytest.mark.parametrize("tool", [t for t in TOOLS if not t.startswith("mcp__")])
-@pytest.mark.xfail(strict=True, reason="choice on 0.9.12: select is exact-name only")
 def test_choice_near_miss_names_resolve_to_the_tool(tool):
     near = INVENTORY[tool]["near"]
     unresolved = sorted(m for m, ok in near.items() if not ok)

@@ -27,7 +27,7 @@ def client(tmp_path, monkeypatch):
 
 def test_replace_memory_and_read_back(client):
     c, home = client
-    r = c.put("/api/memory/current", json={"memory": "Will runs Capstone Recruiting.\nBeacon is the desktop client."})
+    r = c.put("/api/memory/current", json={"memory": "Will runs Acme Staffing.\nBeacon is the desktop client."})
     assert r.status_code == 200
     assert r.json()["written"]["memory"] == 2
     body = c.get("/api/memory/current").json()

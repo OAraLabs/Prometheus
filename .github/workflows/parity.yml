@@ -65,7 +65,12 @@ concurrency:
 
 jobs:
   replay:
-    runs-on: ubuntu-latest
+    # PINNED, not ubuntu-latest. The recorded traces carry the recording host's OS line; the replay normalizes it
+    # out of the request diff, but its LENGTH still enters the compactor's 4-characters-per-token estimate, so a
+    # runner image with a longer kernel string moves `tokens_before` by one and fails the compaction scenario with
+    # every model request matching. ubuntu-latest moved to 26.04 between 2026-11-08 and 2026-11-12 and did exactly
+    # that. Move this line on purpose, together with a rebaseline of the expected files.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       # Same stance as ci.yml: never let uv download an interpreter.
@@ -73,7 +78,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python 3.12
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv (from PyPI — see ci.yml for why not astral-sh/setup-uv)

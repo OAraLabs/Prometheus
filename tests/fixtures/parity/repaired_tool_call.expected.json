@@ -45,25 +45,11 @@
      "role": "user"
     },
     {
-     "content": {
-      "$json": {
-       "arguments": {
-        "path": 42
-       },
-       "name": "read_file"
-      }
-     },
+     "content": "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": 42}}\n```",
      "content_json": {
       "$json": [
        {
-        "text": {
-         "$json": {
-          "arguments": {
-           "path": 42
-          },
-          "name": "read_file"
-         }
-        },
+        "text": "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": 42}}\n```",
         "type": "text"
        },
        {
@@ -97,11 +83,11 @@
      "role": "user"
     },
     {
-     "content": "The file `42` contains the text `the answer file says: forty-two`.",
+     "content": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
      "content_json": {
       "$json": [
        {
-        "text": "The file `42` contains the text `the answer file says: forty-two`.",
+        "text": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
         "type": "text"
        }
       ]
@@ -112,7 +98,7 @@
     }
    ],
    "op": "chat",
-   "reply": "The file `42` contains the text `the answer file says: forty-two`.",
+   "reply": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
    "session": "desktop:parity-repair"
   }
  ],
@@ -122,12 +108,6 @@
   },
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
-  },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
   },
   "home/.prometheus/checkpoints/checkpoints.db": {
    "sqlite": {
@@ -218,6 +198,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -244,7 +250,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": [
       [
@@ -265,32 +272,19 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:2>",
        "desktop:parity-repair",
        1,
        "assistant",
-       {
-        "$json": {
-         "arguments": {
-          "path": 42
-         },
-         "name": "read_file"
-        }
-       },
+       "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": 42}}\n```",
        {
         "$json": [
          {
-          "text": {
-           "$json": {
-            "arguments": {
-             "path": 42
-            },
-            "name": "read_file"
-           }
-          },
+          "text": "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": 42}}\n```",
           "type": "text"
          },
          {
@@ -303,11 +297,12 @@
          }
         ]
        },
-       12,
+       15,
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:3>",
@@ -329,27 +324,29 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ],
       [
        "<uuid:4>",
        "desktop:parity-repair",
        3,
        "assistant",
-       "The file `42` contains the text `the answer file says: forty-two`.",
+       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
        {
         "$json": [
          {
-          "text": "The file `42` contains the text `the answer file says: forty-two`.",
+          "text": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
           "type": "text"
          }
         ]
        },
-       16,
+       20,
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ]
      ]
     },
@@ -362,20 +359,13 @@
        "This is a sandboxed test of tool-call repair. Emit exactly the following tool call, byte for byte. The number is deliberate: the file is literally named 42, and the path must stay an unquoted number.\n\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": 42}}\n</tool_call>\n\nAfter the result comes back, tell me what the file says."
       ],
       [
-       {
-        "$json": {
-         "arguments": {
-          "path": 42
-         },
-         "name": "read_file"
-        }
-       }
+       "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": 42}}\n```"
       ],
       [
        ""
       ],
       [
-       "The file `42` contains the text `the answer file says: forty-two`."
+       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```"
       ]
      ]
     },
@@ -400,7 +390,7 @@
       [
        1,
        {
-        "$bytes_sha256": "75906df1d8a5c529",
+        "$bytes_sha256": "0f2e64419cf137a2",
         "len": 2
        }
       ],
@@ -421,15 +411,15 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "45a92984c566f7f7",
-        "len": 67
+        "$bytes_sha256": "95a61d581121bd88",
+        "len": 77
        }
       ],
       [
        412316860417,
        {
-        "$bytes_sha256": "c9b665afd501c8ef",
-        "len": 97
+        "$bytes_sha256": "594ebb3529b48594",
+        "len": 110
        }
       ]
      ]
@@ -450,7 +440,7 @@
       [
        2,
        {
-        "$bytes_sha256": "67586e98fad27da0",
+        "$bytes_sha256": "ca358758f6d27e6c",
         "len": 1
        }
       ],
@@ -464,7 +454,7 @@
       [
        4,
        {
-        "$bytes_sha256": "ef6cbd2161eaea79",
+        "$bytes_sha256": "9d1e0e2d9459d065",
         "len": 1
        }
       ]
@@ -597,6 +587,14 @@
       ]
      ]
     },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
     "session_forks": {
      "columns": [
       "session_id",
@@ -630,7 +628,7 @@
      "rows": [
       [
        "desktop:parity-repair",
-       "Sandboxed Tool-Call Repair Test",
+       "Sandboxed tool-call repair test",
        "<time>"
       ]
      ]
@@ -1041,10 +1039,10 @@
        "ollama",
        "full",
        32768,
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        "mixed",
        1,
-       48,
+       60,
        null,
        "agent",
        "beacon",
@@ -1060,11 +1058,11 @@
        "ollama",
        "full",
        32768,
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        "prose",
        0,
-       66,
-       "The file `42` contains the text `the answer file says: forty-two`.",
+       82,
+       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
        "agent",
        "beacon",
        null
@@ -1738,11 +1736,13 @@
        "success",
        {
         "$json": {
-         "advertised": 12,
+         "advertised": 51,
+         "catalog": "stubs",
          "deferred_active": true,
          "profile": "full",
          "registered_total": 51,
-         "source": "auto → enabled (local provider, tier full)"
+         "source": "auto → enabled (local provider, tier full)",
+         "stubs": 41
         }
        },
        null,
@@ -1770,8 +1770,8 @@
          "stop_reason": "stop"
         }
        },
-       2783,
-       18,
+       3248,
+       22,
        0,
        "desktop:parity-repair",
        "qwen2.5:7b-instruct",
@@ -1795,8 +1795,8 @@
          "stop_reason": "stop"
         }
        },
-       2829,
-       19,
+       3298,
+       23,
        1,
        "desktop:parity-repair",
        "qwen2.5:7b-instruct",
@@ -1820,13 +1820,13 @@
          "stop_reason": "stop"
         }
        },
-       160,
-       9,
+       165,
+       8,
        null,
        "desktop:parity-repair",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       15,
+       161,
        null,
        "<node>",
        "local",
@@ -1872,14 +1872,7 @@
        "<ms>",
        null,
        null,
-       {
-        "$json": {
-         "arguments": {
-          "path": 42
-         },
-         "name": "read_file"
-        }
-       },
+       "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": 42}}\n```",
        {
         "$json": {
          "input": {
@@ -1983,24 +1976,63 @@
      ],
      "rows": [
       [
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        {
         "$json": [
+         "agent",
+         "anatomy",
+         "ask_user",
          "bash",
+         "browser",
+         "cron_create",
+         "cron_delete",
+         "cron_list",
+         "dashboard",
+         "download_file",
          "edit_file",
+         "github_search",
          "glob",
          "grep",
+         "image_generate",
+         "lcm_describe",
+         "lcm_expand",
+         "lcm_expand_query",
+         "lcm_grep",
          "memory",
+         "message",
+         "notebook_edit",
          "read_file",
+         "sentinel_status",
+         "sessions_list",
+         "sessions_send",
+         "sessions_spawn",
          "skill",
+         "symbiote_graft",
+         "symbiote_harvest",
+         "symbiote_scout",
+         "symbiote_status",
          "task_create",
+         "task_get",
+         "task_list",
+         "task_output",
+         "task_stop",
+         "task_update",
+         "todo_write",
          "tool_search",
+         "tts",
+         "vault_read",
+         "vault_search",
+         "video_generate",
          "web_fetch",
          "web_search",
-         "write_file"
+         "wiki_compile",
+         "wiki_lint",
+         "wiki_query",
+         "write_file",
+         "youtube_transcript"
         ]
        },
-       12,
+       51,
        "<time>"
       ]
      ]
@@ -2038,8 +2070,8 @@
        "<time>",
        "<time>",
        2,
-       5612,
-       37,
+       6546,
+       45,
        {
         "$json": [
          "qwen2.5:7b-instruct"

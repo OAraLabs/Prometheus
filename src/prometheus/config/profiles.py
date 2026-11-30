@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+import contextvars
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -34,6 +35,15 @@ class AgentProfile:
     exclude_tools: list[str] = field(default_factory=list)
     subsystems: dict[str, bool] = field(default_factory=dict)
     max_tool_schemas: int | None = None
+    # Set on the copy ActiveProfileState.get returns for a run the operator HOLDS to this profile (a held
+    # device's session). A hold has no fallback that widens it: the loop's "matches no tool, so ignore it"
+    # rule, meant for a mistyped profile, does not apply, and a run that cannot resolve its hold gets none.
+    held: bool = False
+    # True only for a CUSTOM profile whose YAML has the ``bootstrap_files`` key. A run the operator HOLDS to a profile
+    # loads only files its profile named: the default list above is the OWNER's three files, and the builtins
+    # list the owner's persona and instructions (``assistant`` its AGENTS.md); a profile that merely did not say,
+    # or a builtin, must not hand them to a restricted caller.
+    bootstrap_declared: bool = False
 
 
 # ------------------------------------------------------------------
@@ -123,6 +133,17 @@ _BUILTINS: dict[str, AgentProfile] = {
 # ------------------------------------------------------------------
 
 
+def profiles_dir() -> Path:
+    """Where custom profiles live: ``~/.prometheus/profiles/``. Creates nothing.
+
+    A profile's YAML and the bootstrap files a run HELD to it reads are both here, one folder that every write
+    floor (Seatbelt, AppArmor, the gate) already keeps a model-written shell out of.
+    """
+    from prometheus.config.paths import config_dir_path
+
+    return config_dir_path() / _PROFILES_DIR
+
+
 class ProfileStore:
     """Load builtin and custom profiles."""
 
@@ -155,6 +176,7 @@ class ProfileStore:
                     exclude_tools=data.get("exclude_tools", []),
                     subsystems=data.get("subsystems", {}),
                     max_tool_schemas=data.get("max_tool_schemas"),
+                    bootstrap_declared="bootstrap_files" in data,
                 )
                 self._profiles[profile.name] = profile
             except Exception:
@@ -196,6 +218,9 @@ class ActiveProfileState:
         # lookup is attached late — the same shape as session_manager.lcm_engine.
         # Without it every session follows the global name: exactly the old behaviour.
         self.session_lookup = session_lookup
+        # The profile a session's runs are HELD to (its owner device's hold, web/launcher.py wires
+        # DeviceStore.session_hold), or None. Attached late for the same reason as session_lookup.
+        self.session_hold: Callable[[str], str | None] | None = None
         self._name = default_name if store.get(default_name) else "full"
         # Names already warned about, so a bound-but-deleted profile logs once, not per turn.
         self._warned_missing: set[str] = set()
@@ -231,6 +256,9 @@ class ActiveProfileState:
         would break the session silently; trusting the dangling name would filter
         the catalog against a profile that no longer exists.
         """
+        held = self.held(session_id)
+        if held is not None:
+            return held
         if session_id and self.session_lookup is not None:
             try:
                 bound = self.session_lookup(session_id)
@@ -248,6 +276,87 @@ class ActiveProfileState:
                         session_id, bound, self._name,
                     )
         return self._store.get(self._name)
+
+    def held(self, session_id: str | None) -> AgentProfile | None:
+        """The profile a run under *session_id* is held to, marked ``held``; None when it is not held.
+
+        A hold wins over the session's own binding and the daemon-wide name, and it never falls back to
+        either: a held profile that no longer exists, or a hold that cannot be read, gives the run NO tools.
+        Falling back would hand a device that must stay read-only the instance's full profile.
+        """
+        if not session_id or self.session_hold is None:
+            return None
+        try:
+            name = self.session_hold(session_id)
+        except Exception:
+            log.error("could not read whether session %s is held to a profile — no tools for this run",
+                      session_id, exc_info=True)
+            return AgentProfile(name="(unreadable hold)", tools=[], held=True)
+        if not name:
+            return None
+        profile = self._store.get(name)
+        if profile is None:
+            if name not in self._warned_missing:
+                self._warned_missing.add(name)
+                log.error("session %s is held to unknown profile %r — no tools until it exists", session_id, name)
+            return AgentProfile(name=name, tools=[], held=True)
+        return replace(profile, held=True)
+
+
+# The profile THIS run is held to, or None for no limit. A profile used to filter only what a run
+# advertised: the call path looked tools up in the full registry, so a model that named a tool the profile
+# left out ran it. The loop sets this once it has resolved the run's profile (agent_loop.run_loop), and
+# everything that runs or hands out tools during the run reads it: the call path, the subagent spawner, and
+# the tools that start shells or worker processes. It lives here, not in the loop, so those readers do not
+# import the engine.
+RUN_PROFILE: contextvars.ContextVar["AgentProfile | None"] = contextvars.ContextVar(
+    "prometheus_run_profile", default=None,
+)
+
+
+def current_run_profile() -> AgentProfile | None:
+    """The profile the current run is held to, or None (no run, or a run with no limit)."""
+    return RUN_PROFILE.get()
+
+
+def profile_permits(profile: AgentProfile | None, tool_name: str) -> bool:
+    """Whether *profile* lets a run call *tool_name*.
+
+    ``tools`` and ``exclude_tools`` are permissions. ``max_tool_schemas`` is not: it caps how many schemas
+    a run is SENT (a context budget, like deferral), so a tool it cut off is still callable.
+    """
+    if profile is None:
+        return True
+    if profile.tools is not None and tool_name not in profile.tools:
+        return False
+    return tool_name not in (profile.exclude_tools or [])
+
+
+def profile_restricts(profile: AgentProfile | None) -> bool:
+    """Whether *profile* leaves any tool out. A worker process cannot be held to a profile (it builds its
+    own registry), so a run whose profile restricts tools does not start one."""
+    return profile is not None and (profile.tools is not None or bool(profile.exclude_tools))
+
+
+def spawn_refusal(tool_name: str, *, starts: str) -> str | None:
+    """Why the current run's profile stops *tool_name* starting a shell or a worker process, or None.
+
+    *starts* is ``"shell"`` (a shell command: task_create's local_bash and poll), which needs the profile to
+    allow ``bash``, or ``"worker"`` (a separate Prometheus process with a registry of its own: task_create's
+    local_agent, sessions_spawn), which no restricting profile can follow, so only an unrestricted run starts
+    one. Either way the tool is only a second door to what the profile left out.
+    """
+    profile = current_run_profile()
+    if profile is None:
+        return None
+    if starts == "shell" and not profile_permits(profile, "bash"):
+        return (f"{tool_name} refused: this conversation's profile {profile.name!r} does not include bash, "
+                f"so it cannot run a shell command this way either.")
+    if starts == "worker" and profile_restricts(profile):
+        return (f"{tool_name} refused: this conversation's profile {profile.name!r} limits its tools, and a "
+                f"worker process would have all of them. Use the agent tool instead: its subagent keeps the "
+                f"profile's limits.")
+    return None
 
 
 def filter_tools_by_profile(

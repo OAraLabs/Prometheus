@@ -19,11 +19,11 @@
      "role": "user"
     },
     {
-     "content": "All systems check out — you're like a lighthouse guiding me right on course!",
+     "content": "Parity check complete — everything looks like a lighthouse in clear weather!",
      "content_json": {
       "$json": [
        {
-        "text": "All systems check out — you're like a lighthouse guiding me right on course!",
+        "text": "Parity check complete — everything looks like a lighthouse in clear weather!",
         "type": "text"
        }
       ]
@@ -34,19 +34,13 @@
     }
    ],
    "op": "chat",
-   "reply": "All systems check out — you're like a lighthouse guiding me right on course!",
+   "reply": "Parity check complete — everything looks like a lighthouse in clear weather!",
    "session": "desktop:parity-plain"
   }
  ],
  "stores": {
   "home/.prometheus/.daemon_started": {
    "replaced": "<boot-specific>"
-  },
-  "home/.prometheus/MEMORY.md": {
-   "text": ""
-  },
-  "home/.prometheus/USER.md": {
-   "text": ""
   },
   "home/.prometheus/checkpoints/checkpoints.db": {
    "sqlite": {
@@ -137,6 +131,32 @@
   },
   "home/.prometheus/data/lcm.db": {
    "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
     "checkpoints": {
      "columns": [
       "id",
@@ -163,7 +183,8 @@
       "timestamp",
       "compacted",
       "provenance",
-      "is_trusted"
+      "is_trusted",
+      "author"
      ],
      "rows": [
       [
@@ -184,18 +205,19 @@
        "<time>",
        0,
        "user",
-       1
+       1,
+       null
       ],
       [
        "<uuid:2>",
        "desktop:parity-plain",
        1,
        "assistant",
-       "All systems check out — you're like a lighthouse guiding me right on course!",
+       "Parity check complete — everything looks like a lighthouse in clear weather!",
        {
         "$json": [
          {
-          "text": "All systems check out — you're like a lighthouse guiding me right on course!",
+          "text": "Parity check complete — everything looks like a lighthouse in clear weather!",
           "type": "text"
          }
         ]
@@ -204,7 +226,8 @@
        "<time>",
        0,
        "user",
-       0
+       0,
+       null
       ]
      ]
     },
@@ -217,7 +240,7 @@
        "Parity check. Reply with one short friendly sentence that contains the word 'lighthouse'. Do not use any tools."
       ],
       [
-       "All systems check out — you're like a lighthouse guiding me right on course!"
+       "Parity check complete — everything looks like a lighthouse in clear weather!"
       ]
      ]
     },
@@ -242,7 +265,7 @@
       [
        1,
        {
-        "$bytes_sha256": "901ee131100fc0db",
+        "$bytes_sha256": "e9d820f42392d4d5",
         "len": 2
        }
       ],
@@ -263,8 +286,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "a87996896f567a90",
-        "len": 142
+        "$bytes_sha256": "5680f9cfa8c200d9",
+        "len": 128
        }
       ]
      ]
@@ -285,7 +308,7 @@
       [
        2,
        {
-        "$bytes_sha256": "4d7b3ef7300acf70",
+        "$bytes_sha256": "e7cf46a078fed4fa",
         "len": 1
        }
       ]
@@ -403,6 +426,14 @@
      ],
      "rows": []
     },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
     "session_forks": {
      "columns": [
       "session_id",
@@ -436,7 +467,7 @@
      "rows": [
       [
        "desktop:parity-plain",
-       "Parity check with lighthouse",
+       "Lighthouse parity check complete",
        "<time>"
       ]
      ]
@@ -765,11 +796,11 @@
        "llama_cpp",
        "light",
        32768,
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        "prose",
        0,
        76,
-       "All systems check out — you're like a lighthouse guiding me right on course!",
+       "Parity check complete — everything looks like a lighthouse in clear weather!",
        "agent",
        "beacon",
        null
@@ -1443,11 +1474,13 @@
        "success",
        {
         "$json": {
-         "advertised": 12,
+         "advertised": 51,
+         "catalog": "stubs",
          "deferred_active": true,
          "profile": "full",
          "registered_total": 51,
-         "source": "auto → enabled (local provider, tier light)"
+         "source": "auto → enabled (local provider, tier light)",
+         "stubs": 41
         }
        },
        null,
@@ -1475,13 +1508,13 @@
          "stop_reason": "stop"
         }
        },
-       6237,
-       18,
+       7466,
+       16,
        0,
        "desktop:parity-plain",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       4222,
+       5451,
        null,
        "<node>",
        "local",
@@ -1500,8 +1533,8 @@
          "stop_reason": "stop"
         }
        },
-       102,
-       7,
+       100,
+       6,
        null,
        "desktop:parity-plain",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -1552,24 +1585,63 @@
      ],
      "rows": [
       [
-       "0ac69752b6f71969",
+       "ace59500b5eb5a30",
        {
         "$json": [
+         "agent",
+         "anatomy",
+         "ask_user",
          "bash",
+         "browser",
+         "cron_create",
+         "cron_delete",
+         "cron_list",
+         "dashboard",
+         "download_file",
          "edit_file",
+         "github_search",
          "glob",
          "grep",
+         "image_generate",
+         "lcm_describe",
+         "lcm_expand",
+         "lcm_expand_query",
+         "lcm_grep",
          "memory",
+         "message",
+         "notebook_edit",
          "read_file",
+         "sentinel_status",
+         "sessions_list",
+         "sessions_send",
+         "sessions_spawn",
          "skill",
+         "symbiote_graft",
+         "symbiote_harvest",
+         "symbiote_scout",
+         "symbiote_status",
          "task_create",
+         "task_get",
+         "task_list",
+         "task_output",
+         "task_stop",
+         "task_update",
+         "todo_write",
          "tool_search",
+         "tts",
+         "vault_read",
+         "vault_search",
+         "video_generate",
          "web_fetch",
          "web_search",
-         "write_file"
+         "wiki_compile",
+         "wiki_lint",
+         "wiki_query",
+         "write_file",
+         "youtube_transcript"
         ]
        },
-       12,
+       51,
        "<time>"
       ]
      ]
@@ -1607,8 +1679,8 @@
        "<time>",
        "<time>",
        1,
-       6237,
-       18,
+       7466,
+       16,
        {
         "$json": [
          "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"

@@ -18,6 +18,7 @@ import contextvars
 import hashlib
 import logging
 import time
+import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import AsyncIterator, Awaitable, Callable, ClassVar
@@ -50,10 +51,16 @@ from prometheus.providers.base import (
     ApiTextDeltaEvent,
     ModelProvider,
 )
+from prometheus.context.prompt_assembler import (
+    is_hosted_provider,
+    prompt_for_route,
+)
 from prometheus.context.system_prompt import (
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
     rewrite_model_identity,
+    rewrite_working_directory,
 )
+from prometheus.engine import pause as _pause  # pause everything (engine/pause.py)
 from prometheus.engine.fallback import stream_round_with_fallback
 from prometheus.engine.stages.routing import route_turn
 
@@ -64,6 +71,19 @@ if TYPE_CHECKING:
     # Lazy-imported at runtime to avoid circular import
     # (coordinator.__init__ → subagent → engine.agent_loop)
     pass
+
+#: The task AgentLoop.run_async runs its turn in (engine/pause.py run_as_turn). That task, not a flag: every task
+#: the turn spawns copies this value, and a turn run from one of those (a worker's re-engage) must get a turn task
+#: of its own, or a pause cannot cancel it. A weak reference, so a long-lived spawned task does not keep a finished
+#: turn (and its result) alive.
+_IN_TURN_TASK: contextvars.ContextVar[weakref.ref[asyncio.Task[object]] | None] = contextvars.ContextVar(
+    "prometheus_in_turn_task", default=None)
+
+
+def _in_own_turn_task() -> bool:
+    ref = _IN_TURN_TASK.get()
+    task = asyncio.current_task()
+    return ref is not None and task is not None and ref() is task
 
 log = logging.getLogger(__name__)
 
@@ -89,6 +109,8 @@ class RunResult:
     messages: list[ConversationMessage]
     usage: UsageSnapshot = field(default_factory=UsageSnapshot)
     turns: int = 0
+    # The model that answered the turn's last answered round (AssistantTurnComplete.served_model).
+    served_model: str | None = None
 
 
 class _IterationReason:
@@ -729,6 +751,11 @@ class LoopContext:
     # one (see _microcompact_old_results), so cloud tiers skip it by default.
     # Set True to force the old behavior everywhere.
     microcompact_on_cloud: bool = False
+    # anatomy.include_in_hosted_prompt. Off: a request to a hosted model gets
+    # the machine-and-network section replaced by a pointer to the anatomy
+    # tool (prompt_assembler.infrastructure_for_route). Local routes always
+    # carry it.
+    infrastructure_in_hosted_prompt: bool = False
     microcompact_keep_chars: int = 200    # chars to keep per compacted result
     microcompact_keep_chars_no_lcm: int = 500  # chars if LCM hasn't ingested
     lcm_engine: object | None = None      # LCMEngine for microcompaction checks
@@ -737,6 +764,9 @@ class LoopContext:
     # profile so /profile and Beacon switches reach the NEXT run through this
     # long-lived context — per-session values must be per-call parameters.
     profile_resolver: object | None = None
+    # What the connecting client itself sent as instructions on the OpenAI-compatible route (web/openai_api.py),
+    # kept apart from system_prompt so a run held to a profile, which is not sent the owner's prompt, still gets it.
+    client_instructions: str = ""
     # Item W (2026-09-01): per-session working directory. A RESOLVER, like
     # profile_resolver — this context is shared by every session, so the
     # workspace is looked up per run, never stored here. Returns a Path (or
@@ -941,6 +971,12 @@ _ROUND_SERVING: contextvars.ContextVar = contextvars.ContextVar("prometheus_roun
 # engine/tool_context.py so the approval queue can read it too (it stamps each
 # pending request with the session that raised it); this is that same object.
 from prometheus.engine.tool_context import RUN_SESSION as _RUN_SESSION  # noqa: E402
+from prometheus.engine.tool_context import TURN_TRUST as _TURN_TRUST_VAR  # noqa: E402
+
+
+def _turn_trust() -> tuple[bool, str | None]:
+    return _TURN_TRUST_VAR.get()
+
 
 # The turn the run is recording into telemetry v2 (WP-X.54 T-3): a _TurnRecord,
 # or None when the run has no telemetry. Beside _RUN_SESSION for the same
@@ -949,6 +985,110 @@ from prometheus.engine.tool_context import RUN_SESSION as _RUN_SESSION  # noqa: 
 # tasks that COPY the context, which is why the record is one mutable object
 # rather than values rebound per round.
 _RUN_TURN: contextvars.ContextVar = contextvars.ContextVar("prometheus_run_turn", default=None)
+
+# The tool names the round in progress OFFERED the model (its payload, or the
+# prompt-listed tools at tier full), a frozenset; None outside a run. Set per
+# round, before the round's calls are dispatched, so a call's lucky-guess
+# check reads what was sent instead of recomputing it (audit 2026-10-16: 25 of
+# 28 recorded lucky guesses were tools the round HAD offered). A ContextVar
+# for _ROUND_SERVING's reason.
+_ROUND_OFFERED: contextvars.ContextVar = contextvars.ContextVar("prometheus_round_offered", default=None)
+
+
+def _offered_names(active_tools: list[dict], payload_tools: list[dict], tools_enabled: bool) -> frozenset[str]:
+    """The tool names one round offers: its payload's, else (tier full: the
+    tools ride the system prompt) the run's formatted list; none on a
+    no-tools round."""
+    if not tools_enabled:
+        return frozenset()
+    source = payload_tools or active_tools or []
+    return frozenset(
+        str(s.get("name") or (s.get("function") or {}).get("name") or "") for s in source
+    ) - {""}
+
+
+class _CatalogState:
+    """A local run's catalog (context/tool_stubs.py): the tools it offered as
+    skeletons, and the schema refusals each has had this turn."""
+
+    __slots__ = ("undescribed", "refusals")
+
+    def __init__(self, undescribed: frozenset[str]) -> None:
+        self.undescribed = undescribed
+        self.refusals: dict[str, int] = {}
+
+
+class _ServingTier:
+    """What resolve_deferred() reads off an adapter: its tier ("off" = a cloud API)."""
+
+    __slots__ = ("tier",)
+
+    def __init__(self, tier: str | None) -> None:
+        self.tier = tier
+
+
+def _profiled_or_all(schemas: list[dict], profile: object) -> list[dict]:
+    """*schemas* cut to *profile*. A profile that matches none of them is a mistyped one and is ignored
+    (every schema), except a HELD profile (a held device's run), which has no fallback that widens it."""
+    from prometheus.config.profiles import filter_tools_by_profile
+
+    filtered = filter_tools_by_profile(schemas, profile)  # type: ignore[arg-type]
+    return filtered if filtered or getattr(profile, "held", False) else schemas
+
+
+def _run_hold(resolver: Callable[..., object], *session_ids: str | None) -> object | None:
+    """The profile the operator HOLDS this run to (``AgentProfile.held``), or None.
+
+    Asked under the run's own session and under the id it is recorded as: ``POST /api/chat`` passes its
+    conversation as ``record_session_id`` only, and a held device's turn there must be held as surely as one
+    on the WebSocket. The recorded id is RECORD-ONLY everywhere else; here it can only take tools away, never
+    add any or change the permission origin. A resolver that takes no session (written before per-session
+    binding) has no holds.
+    """
+    seen: set[str] = set()
+    for sid in session_ids:
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        try:
+            profile = resolver(sid)
+        except TypeError:
+            return None
+        except Exception:
+            log.warning("profile resolver failed while checking %s for a hold", sid, exc_info=True)
+            continue
+        if getattr(profile, "held", False):
+            return profile
+    return None
+
+
+def _catalog_for(context: "LoopContext", tier: str | None, active_profile: object
+                 ) -> tuple[list[dict], frozenset[str]] | None:
+    """The tools a run offers a model of *tier*, by the run-start rules (the
+    deferral tri-state, local_catalog, the profile), and the names sent as
+    stubs. None without a tri-state loader. For a mid-turn switch of the
+    serving model (a fallback): the catalog describes the model actually
+    called, as routing does at run start (#462)."""
+    loader = context.tool_loader
+    if loader is None or not hasattr(loader, "resolve_deferred"):
+        return None
+    deferred, _ = loader.resolve_deferred(_ServingTier(tier))
+
+    def _profiled(schemas: list[dict]) -> list[dict]:
+        if active_profile is None:
+            return schemas
+        return _profiled_or_all(schemas, active_profile)
+
+    if deferred and getattr(loader, "catalog_mode", "names") == "stubs":
+        from prometheus.context.tool_stubs import catalog
+
+        return catalog(_profiled(loader.schemas_for_run(False)))
+    return _profiled(loader.schemas_for_run(deferred)), frozenset()
+
+
+# The run's _CatalogState, or None when every offered tool was described in
+# full. One mutable object per run, for _RUN_TURN's reason.
+_RUN_CATALOG: contextvars.ContextVar = contextvars.ContextVar("prometheus_run_catalog", default=None)
 
 
 class _StopReason:
@@ -1058,6 +1198,7 @@ class _TurnRecord:
         self._prose_kept = False
         self._held: dict | None = None
         self._ended = False
+        self._sets_written: set[str] = set()
 
     # -- writes ----------------------------------------------------------
 
@@ -1084,8 +1225,15 @@ class _TurnRecord:
     def start(self, tool_set: dict | None) -> None:
         """The ``turn_start`` seam: the tools offered, then the turn's first half."""
         if tool_set is not None:
-            self._write("insert", "tool_sets", tool_set, stamp="created_at", or_ignore=True)
+            self.tool_set(tool_set)
         self._write("upsert", "turns", self._identity(), key="turn_id")
+
+    def tool_set(self, tool_set: dict) -> None:
+        """A ``tool_sets`` row, once per distinct set this turn offers."""
+        if tool_set["tool_set_hash"] in self._sets_written:
+            return
+        self._sets_written.add(tool_set["tool_set_hash"])
+        self._write("insert", "tool_sets", tool_set, stamp="created_at", or_ignore=True)
 
     def response(
         self,
@@ -1398,6 +1546,10 @@ async def run_loop(
     # after it must read the copy, or a later refactor that moves a read
     # above this line silently reintroduces the shared read.
     context = context.for_run()
+    # PAUSE EVERYTHING (engine/pause.py): no turn starts while the agent is paused, whatever front door it came
+    # through (the doors refuse first, with a reason; this is the backstop, and in a child process the only
+    # check). Raised at the first ``__anext__``, right after the copy and before anything is recorded.
+    _pause.check()
     # A duck-typed verifier without ``new_turn_key`` predates turn scoping;
     # it keeps its single accumulator and we never pass it a key it can't
     # accept. Capability is resolved ONCE here so the call sites below don't
@@ -1471,7 +1623,16 @@ async def run_loop(
     # cross-talk this must never allow).
     _paths_token = _RUN_PATHS.set(None)
     _serving_token = _ROUND_SERVING.set(None)
+    _offered_token = _ROUND_OFFERED.set(None)
+    _catalog_token = _RUN_CATALOG.set(None)
+    # The profile this run is held to; _run_loop sets it once the profile is resolved (None until then,
+    # and for a nested subagent run, whose registry the spawner already cut to its parent's profile).
+    from prometheus.config.profiles import RUN_PROFILE as _RUN_PROFILE
+    _profile_token = _RUN_PROFILE.set(None)
     _session_token = _RUN_SESSION.set(None if ephemeral else recorded_session_id)
+    # Gateway trust: a turn a group member asked for teaches nothing (training pairs read it; tools get it below).
+    from prometheus.engine.tool_context import TURN_TRUST as _TURN_TRUST, turn_trust_of as _turn_trust_of
+    _turn_trust_token = _TURN_TRUST.set(_turn_trust_of(messages))
     # Telemetry v2 (WP-X.54 T-3). No telemetry, no record and no writer: with
     # telemetry off nothing reaches the v2 tables.
     turn_record: _TurnRecord | None = None
@@ -1493,6 +1654,9 @@ async def run_loop(
             writer=_v2_writer,
         )
     _turn_token = _RUN_TURN.set(turn_record)
+    # the gate reads the run's messages to warn when an upload it asks about came from content the agent read
+    from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MESSAGES_VAR
+    _messages_token = _RUN_MESSAGES_VAR.set(messages)
     _turn_exit: BaseException | None = None
     try:
         async for item in _run_loop(
@@ -1506,6 +1670,7 @@ async def run_loop(
             div_task_id=div_task_id,
             effective_session_id=effective_session_id,
             recorded_session_id=recorded_session_id,
+            record_session_id=record_session_id,
             record_summary=record_summary,
             turn_record=turn_record,
         ):
@@ -1523,9 +1688,14 @@ async def run_loop(
             except Exception:
                 log.warning("telemetry v2: turn end not recorded", exc_info=True)
         _RUN_TURN.reset(_turn_token)
+        _RUN_MESSAGES_VAR.reset(_messages_token)
         _RUN_PATHS.reset(_paths_token)
         _ROUND_SERVING.reset(_serving_token)
+        _ROUND_OFFERED.reset(_offered_token)
+        _RUN_CATALOG.reset(_catalog_token)
+        _RUN_PROFILE.reset(_profile_token)
         _RUN_SESSION.reset(_session_token)
+        _TURN_TRUST.reset(_turn_trust_token)
         if turn_key is not None:
             try:
                 fmv.discard_turn(turn_key=turn_key)
@@ -1594,6 +1764,8 @@ async def _on_stream_error(
     try:
         async for event in stream:
             yield event
+    except _pause.Paused:
+        raise  # a pause is not the provider's failure
     except Exception:
         try:
             on_error()
@@ -1655,6 +1827,7 @@ async def _run_loop(
     div_task_id: str | None = None,
     effective_session_id: str | None = None,
     recorded_session_id: str | None = None,
+    record_session_id: str | None = None,
     record_summary: dict | None = None,
     turn_record: "_TurnRecord | None" = None,
 ) -> AsyncIterator[tuple[StreamEvent, UsageSnapshot | None]]:
@@ -1670,7 +1843,8 @@ async def _run_loop(
     ``recorded_session_id`` is the id the TELEMETRY rows are filed under: the
     turn's own session, or the record-only one :func:`run_loop` resolved for
     a run with none. Behaviour — resolvers, checkpoints, the compactor — keeps
-    reading ``effective_session_id``. ``record_summary`` adds keys to this
+    reading ``effective_session_id``. ``record_session_id`` is the caller's record-only id as passed (an
+    ephemeral one included), read for one thing: whether the run is HELD to a profile. ``record_summary`` adds keys to this
     run's tool_advertisement row (a subagent names its parent there).
 
     ``turn_record`` is the turn's telemetry v2 record (None without
@@ -1758,7 +1932,18 @@ async def _run_loop(
     # so "advertised" states what the model actually saw. Resolved per run:
     # a /profile or Beacon switch affects the next run, not a restart.
     active_profile = None
-    if tools_enabled and tool_schema and context.profile_resolver is not None:
+    # A HELD run first (a device the operator holds to a profile): its profile limits what the run is offered
+    # AND what it may call, with no fallback that widens it, whether or not tools are advertised this run.
+    _hold = (_run_hold(context.profile_resolver, effective_session_id, record_session_id)
+             if context.profile_resolver is not None else None)
+    if _hold is not None:
+        from prometheus.config.profiles import RUN_PROFILE
+
+        active_profile = _hold
+        if tool_schema:
+            tool_schema = _profiled_or_all(tool_schema, _hold)
+        RUN_PROFILE.set(_hold)  # type: ignore[arg-type]
+    elif tools_enabled and tool_schema and context.profile_resolver is not None:
         try:
             # Pass the run's session so a session-bound profile wins over the global
             # one. BOTH ARITIES are supported deliberately: a resolver written before
@@ -1798,6 +1983,28 @@ async def _run_loop(
                     "names", active_profile.name, len(tool_schema),
                 )
                 active_profile = None
+        if active_profile is not None:
+            # What the run advertises and what it may CALL now follow the same profile: before this, the
+            # call path read the full registry, so a tool the profile left out ran when the model named
+            # it. Set after the empty-filter fallback above, so a profile that matches no tool limits
+            # neither.
+            from prometheus.config.profiles import RUN_PROFILE
+
+            RUN_PROFILE.set(active_profile)
+
+    # A deferred local run offers EVERY tool (audit 2026-10-16, fix 3): the
+    # most-used in full, the rest as skeletons, sorted, frozen for the run
+    # (context/tool_stubs.py). tools.deferred_loading.local_catalog "names"
+    # keeps the old catalog.
+    _catalog_mode = getattr(context.tool_loader, "catalog_mode", "names")
+    if tools_enabled and deferred_tools_active and _catalog_mode == "stubs":
+        from prometheus.context.tool_stubs import catalog as _catalog
+
+        _every = context.tool_loader.schemas_for_run(False)
+        if active_profile is not None:
+            _every = _profiled_or_all(_every, active_profile)
+        tool_schema, _undescribed = _catalog(_every)
+        _RUN_CATALOG.set(_CatalogState(_undescribed))
 
     # A/B measurability: one row per run stating what was advertised and why,
     # so deferred-vs-full comparisons come straight out of the DB instead of
@@ -1833,6 +2040,9 @@ async def _run_loop(
                     "deferred_active": deferred_tools_active,
                     "source": deferred_source,
                     "advertised": len(tool_schema),
+                    # How many of those went as stubs (local_catalog "stubs"); 0 = all full.
+                    "stubs": len(_RUN_CATALOG.get().undescribed) if _RUN_CATALOG.get() is not None else 0,
+                    "catalog": _catalog_mode if deferred_tools_active else "full",
                     "registered_total": _registered_total,
                     "profile": getattr(active_profile, "name", None),
                 },
@@ -1843,6 +2053,17 @@ async def _run_loop(
 
     # Sprint 3: format tools + system prompt for the target model
     active_system_prompt = context.system_prompt
+    if _hold is not None:
+        # A run the operator HOLDS to a profile is not the owner's: it gets the profile's own bootstrap files (and the
+        # connecting client's instructions, on the OpenAI-compatible route), never the owner's prompt. That prompt is built once
+        # at boot for the owner: persona, instructions, the machine and network summary, memory, project files.
+        from prometheus.context.prompt_assembler import held_system_prompt
+        from prometheus.context.system_prompt import CLIENT_SYSTEM_HEADER
+
+        active_system_prompt = held_system_prompt(
+            _hold,  # type: ignore[arg-type]
+            f"{CLIENT_SYSTEM_HEADER}\n{context.client_instructions.strip()}" if context.client_instructions.strip() else "",
+        )
 
     # Item W: resolve this session's workspace once per run (frozen for the
     # run like the tool catalog; a /workspace change lands on the NEXT run).
@@ -1858,7 +2079,14 @@ async def _run_loop(
     run_cwd: Path = session_workspace or context.cwd
     run_workspace_roots: tuple[Path, ...] | None = (session_workspace,) if session_workspace else None
     _RUN_PATHS.set((run_cwd, run_workspace_roots))
-    if session_workspace is not None and context.project_prompt_builder is not None:
+    if session_workspace is not None and _hold is None:
+        # The Environment section's "- Working directory:" line was written at
+        # boot with the DAEMON's cwd (under launchd: "/"). Item W moves the
+        # run's cwd to the session workspace; the line must follow, or the
+        # prompt states a working directory the tools do not run in — the same
+        # stale-statement defect the "- Model:" rewrite exists to close.
+        active_system_prompt = rewrite_working_directory(active_system_prompt, session_workspace)
+    if session_workspace is not None and context.project_prompt_builder is not None and _hold is None:
         # Swap the boot-time project section for the workspace's own. Exact
         # substring: both texts come from the same builder, so no parsing.
         try:
@@ -1881,10 +2109,19 @@ async def _run_loop(
             "loaded" if session_section else "none found",
             len(session_section or ""), "replacing" if swapped else "appended after",
         )
-    if context.memory_prompt_builder is not None:
+    if context.memory_prompt_builder is not None and _hold is None:
         active_system_prompt = _refresh_memory_section(
             active_system_prompt, context.boot_memory_prompt, context.memory_prompt_builder,
         )
+    # A hosted model gets this machine's layout only on demand (the anatomy
+    # tool) unless the owner asked otherwise, and paths without the account
+    # name (~/…). A local route is sent the prompt unchanged.
+    active_system_prompt = prompt_for_route(
+        active_system_prompt,
+        hosted=is_hosted_provider(
+            context.route_provider or _provider_name_for_telemetry(context.provider)),
+        include_infrastructure=context.infrastructure_in_hosted_prompt,
+    )
     # The base prompt for THIS run — workspace-swapped when the session has
     # one. The adapter's format_request (below, and again on model fallback
     # and malformed-call retries) must start from this, not from
@@ -1921,7 +2158,7 @@ async def _run_loop(
     # nudge — recalled facts committed to durable history would be
     # re-extracted on the next memory cycle (a feedback loop). Fail-open:
     # a recall error must never block the turn.
-    if context.memory_recall is not None:
+    if context.memory_recall is not None and _hold is None:
         _latest_user_text = next(
             (m.text for m in reversed(messages) if m.role == "user" and m.text),
             None,
@@ -2010,6 +2247,9 @@ async def _run_loop(
         )
     if turn_record is not None:
         turn_record.start(_v2_tool_set)
+    # The set the round in progress offered (telemetry v2): the turn's, unless
+    # a round sent something else (a no-tools or forced round, a fallback).
+    _v2_round_set: list[dict | None] = [_v2_tool_set]
 
     def _v2_response(kind: str, message: ConversationMessage | None) -> None:
         """One ``responses`` row for the round in progress (telemetry v2).
@@ -2037,7 +2277,7 @@ async def _run_loop(
             ),
             adapter_tier=getattr(context.adapter, "tier", None) if context.adapter is not None else None,
             ctx_window=_window_now or None,
-            tool_set_hash=_v2_tool_set["tool_set_hash"] if _v2_tool_set else None,
+            tool_set_hash=_v2_round_set[0]["tool_set_hash"] if _v2_round_set[0] else None,
             forced_tool_choice=(
                 str(_choice.get("tool")) if isinstance(_choice, dict)
                 else (_choice if _choice == "required" else None)
@@ -2122,6 +2362,12 @@ async def _run_loop(
             log.debug("degenerate-output telemetry write failed", exc_info=True)
 
     for turn in range(context.max_turns):
+        if turn > 0:
+            # A pause between rounds ends the turn here (in this process the pause also cancels it; a child
+            # process, a worker or a coding run, has only this and the file).
+            from prometheus.engine import pause as _pause_mod
+
+            _pause_mod.check()
         if turn_record is not None:
             turn_record.round_index = turn
         # MicroCompaction: compact old tool results (free, no LLM calls)
@@ -2218,12 +2464,19 @@ async def _run_loop(
         # the provider constrains output to valid tool-call JSON (or prose).
         # Sending tools in the payload would make llama.cpp drop the grammar
         # (see LlamaCppProvider._build_request_payload), so we withhold them at
-        # tier full only. tier light (native + --jinja) and tier off (cloud)
-        # are unchanged — they send tools and use no grammar.
+        # tier full ONLY when the provider actually has a grammar wired (or is a
+        # non-LlamaCpp mock without a `has_grammar` attribute). For a session
+        # override to a local LlamaCppProvider whose grammar was never wired,
+        # keep native `tools` so the request never goes out with neither tools
+        # nor grammar (Bug B1).
         _payload_tools = active_tools
         if (
             context.adapter is not None
             and getattr(context.adapter, "tier", None) == "full"
+            and (
+                not hasattr(context.provider, "has_grammar")
+                or bool(context.provider.has_grammar)
+            )
         ):
             _payload_tools = []
 
@@ -2250,6 +2503,20 @@ async def _run_loop(
             and context.provider.can_force_via_grammar(round_tool_choice)
         ):
             _payload_tools = []
+
+        # What this round offers, recorded from what it sends: the round's
+        # calls are checked against it (the lucky-guess marker), and its
+        # responses row names its set (a new tool_sets row only when it is not
+        # the turn's).
+        _offered = _offered_names(active_tools, _payload_tools, tools_enabled)
+        _ROUND_OFFERED.set(_offered)
+        if turn_record is not None:
+            from prometheus.telemetry.writer import tool_set_row
+            _round_set = tool_set_row(_offered) if _offered else None
+            if _round_set is not None and (_v2_tool_set is None
+                                           or _round_set["tool_set_hash"] != _v2_tool_set["tool_set_hash"]):
+                turn_record.tool_set(_round_set)
+            _v2_round_set[0] = _round_set
 
         # Visible-stream hygiene: local tiers emit tool calls as inline
         # <tool_call> markup, and the raw token stream goes to every gateway —
@@ -2405,6 +2672,36 @@ async def _run_loop(
                 ),
             )
             active_system_prompt = rewritten
+            # A hosted fallback must not receive what a local primary carried
+            # (the same rule as the run's own route, above).
+            _fallback_hosted = is_hosted_provider(_decision.provider_name)
+            active_system_prompt = prompt_for_route(
+                active_system_prompt, hosted=_fallback_hosted,
+                include_infrastructure=context.infrastructure_in_hosted_prompt)
+            per_call_system_prompt = prompt_for_route(
+                per_call_system_prompt, hosted=_fallback_hosted,
+                include_infrastructure=context.infrastructure_in_hosted_prompt)
+            # The fallback round's tools follow the model that serves it (fix 3):
+            # a local fallback gets the local catalog (stubs), a cloud one every
+            # full schema. Only this round: the next round asks the primary again.
+            nonlocal _payload_tools
+            _target_local = bool(getattr(context.fallback, "is_local_backend", False))
+            _swap = _catalog_for(context, "light" if _target_local else "off", active_profile) \
+                if tools_enabled and _payload_tools else None
+            if _swap is not None and _swap[0] != _payload_tools:
+                _payload_tools = _swap[0]
+                _cat_now = _RUN_CATALOG.get()
+                if _swap[1]:
+                    _RUN_CATALOG.set(_CatalogState(_swap[1] | (_cat_now.undescribed if _cat_now else frozenset())))
+                _sent = _offered_names(_payload_tools, _payload_tools, tools_enabled)
+                _ROUND_OFFERED.set(_sent)
+                if turn_record is not None and _sent:
+                    from prometheus.telemetry.writer import tool_set_row as _tsr
+                    _fb_set = _tsr(_sent)
+                    turn_record.tool_set(_fb_set)
+                    _v2_round_set[0] = _fb_set
+                log.info("provider fallback: round tools rebuilt for %s (%d tools, %d as stubs)",
+                         "a local model" if _target_local else "a cloud model", len(_payload_tools), len(_swap[1]))
 
         _degrade_announced = False
 
@@ -2973,7 +3270,13 @@ async def _run_loop(
                     }
                 )
             messages.append(final_message)
-            yield AssistantTurnComplete(message=final_message, usage=usage), usage
+            # What the server said it ran, else the fallback that took the round, else the
+            # model the round asked for. A degrade with no name is unknown, never the primary.
+            _deg = degrade_notice_this_turn[0] if degrade_notice_this_turn else None
+            answered_by = served_model_this_turn or (
+                _deg.model if _deg is not None else context.model) or None
+            yield AssistantTurnComplete(
+                message=final_message, usage=usage, served_model=answered_by), usage
             # SUNRISE PeriodicNudge: one completed assistant round. Ask the
             # nudge whether this round is a multiple of its interval and, if
             # so, owe the text to the NEXT model call (below). A run that
@@ -3293,6 +3596,13 @@ async def _run_loop(
                         context.route_provider = fallback.provider_name or None
                         if fallback.adapter is not None:
                             context.adapter = fallback.adapter
+                            # The catalog follows the model now serving (fix 3):
+                            # rebuilt once, frozen again for the rest of the run.
+                            _swap = _catalog_for(context, getattr(context.adapter, "tier", None), active_profile) \
+                                if tools_enabled else None
+                            if _swap is not None and _swap[0] != tool_schema:
+                                tool_schema = _swap[0]
+                                _RUN_CATALOG.set(_CatalogState(_swap[1]) if _swap[1] else None)
                         circuit_breaker.record_success()
                         # Re-format for the new model's adapter if needed
                         if context.adapter is not None and hasattr(context.adapter, "format_request"):
@@ -4108,6 +4418,8 @@ def _capture_success_pairs(
     """On a successful execution: complete any pending pairs + cloud goldens.
 
     Fail-loud-but-non-blocking (pair_capture handles the loudness)."""
+    if not _turn_trust()[0]:
+        return  # gateway trust: a turn a group member wrote is never training data
     try:
         from prometheus.learning.pair_capture import (
             capture_pair,
@@ -5230,6 +5542,42 @@ async def _execute_tool_call(
     # written on a row whose call the adapter changed (non-empty repair_log).
     _raw_call = {"name": _original_tool_name, "input": _original_tool_input}
     _adapter_tier = getattr(context.adapter, "tier", None) if context.adapter else None
+    # A run limited to a profile hears the same refusal for a tool its profile leaves out whether or not that tool
+    # exists, BEFORE the adapter looks the name up: the adapter's unknown-tool message lists every registered tool
+    # and its near-miss repair would name a hidden one. Only the tools the profile permits are ever named.
+    from prometheus.config.profiles import current_run_profile as _current_run_profile
+    from prometheus.config.profiles import profile_permits as _profile_permits
+
+    _early_profile = _current_run_profile()
+    # A held run also hears it for a name that is not registered at all: a profile written as ``exclude_tools`` only
+    # permits any name it does not exclude, a made-up one included.
+    if _early_profile is not None and (
+        not _profile_permits(_early_profile, tool_name)
+        or (getattr(_early_profile, "held", False) and context.tool_registry.get(tool_name) is None)
+    ):
+        _usable = sorted(t.name for t in context.tool_registry.list_tools() if _profile_permits(_early_profile, t.name))
+        log.info("Refused %s: not in profile %r", tool_name, _early_profile.name)
+        if context.telemetry is not None:
+            context.telemetry.record(
+                model=_serving_model(context),
+                tool_name=tool_name,
+                success=False,
+                error_type="permission_denied",
+                error_detail=f"not in profile {_early_profile.name!r}",
+                repairs=0,
+                served_model=served_model,
+                parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                session_id=_row_session,
+                **_v2_call(tool_name, tool_use_id, success=False, repair_log=repair_log, raw_call=_raw_call),
+            )
+        return ToolResultBlock(
+            tool_use_id=tool_use_id,
+            content=(f"{tool_name} is not available in this conversation: its profile {_early_profile.name!r} "
+                     f"does not include it. Use one of the tools you were given"
+                     + (f" ({', '.join(_usable)})" if _usable else "")
+                     + ", or ask the owner to switch profiles (/profile)."),
+            is_error=True,
+        )
     if context.adapter is not None and _adapter_tier != "off":
         try:
             tool_name, tool_input, repair_log = context.adapter.validate_and_repair(
@@ -5365,46 +5713,69 @@ async def _execute_tool_call(
             is_error=True,
         )
 
-    # Lucky guess: tool is registered but wasn't in the active prompt schema.
-    # Recomputes the run-start resolution rather than reading stored state:
-    # resolve_deferred(config, adapter) is deterministic within a run, and the
-    # shared LoopContext must not carry per-run mutable state (concurrent
-    # turns cross-talk — see the per-message `mode` precedent). A config flip
-    # mid-run can at worst mislabel THIS telemetry row; it can never change
-    # the advertised catalog, which was frozen at run start.
-    if context.tool_loader is not None and hasattr(context.tool_loader, "resolve_deferred"):
-        _lg_deferred, _ = context.tool_loader.resolve_deferred(context.adapter)
-        if _lg_deferred:
-            loaded_names = {
-                s["name"] for s in context.tool_loader.schemas_for_run(True)
-            }
-            if tool_name not in loaded_names:
-                log.info("Lucky guess: model called deferred tool %s", tool_name)
-                # A MARKER, NOT A CALL, so not a tool_calls row. It used to be
-                # one — success=1, no session — written just before the call's
-                # own row, so every per-call reader counted one call twice and
-                # a failed call half-succeeded (tracker.LUCKY_GUESS_ERROR_TYPE).
-                # The call's own row is written below as usual; this records
-                # only that its tool was not advertised.
-                if context.telemetry is not None and hasattr(context.telemetry, "record_run"):
-                    from prometheus.telemetry.tracker import LUCKY_GUESS_OPERATION
+    # The run's profile is a permission, not just a view. A tool it leaves out is refused here, before the
+    # lucky-guess note below: that path exists for DEFERRED tools (allowed, just not sent), and it used to run
+    # every registered tool, so a profile that dropped bash or write_file only hid them. A policy refusal like
+    # the gate's, so it is recorded as permission_denied and never counts against the model.
+    from prometheus.config.profiles import current_run_profile, profile_permits
 
-                    context.telemetry.record_run(
-                        subsystem="agent_loop",
-                        operation=LUCKY_GUESS_OPERATION,
-                        outcome="success",
-                        # The call row's own rule: the turn's conversation,
-                        # and none at all on an ephemeral turn. DESCRIPTIVE
-                        # only — never an origin input.
-                        session_id=None if ephemeral else (
-                            effective_session_id if effective_session_id is not None
-                            else context.session_id
-                        ),
-                        # The round's serving model, like the call's own row:
-                        # the fallback's, when it served (T14).
-                        model=_serving_model(context),
-                        summary={"tool": tool_name},
-                    )
+    _run_profile = current_run_profile()
+    if _run_profile is not None and not profile_permits(_run_profile, tool_name):
+        _refusal = (
+            f"{tool_name} is not available in this conversation: its profile {_run_profile.name!r} does not "
+            f"include it. Use one of the tools you were given, or ask the owner to switch profiles (/profile)."
+        )
+        log.info("Refused %s: not in profile %r", tool_name, _run_profile.name)
+        if context.telemetry is not None:
+            context.telemetry.record(
+                model=_serving_model(context),
+                tool_name=tool_name,
+                success=False,
+                error_type="permission_denied",
+                error_detail=f"not in profile {_run_profile.name!r}",
+                repairs=len(repair_log),
+                served_model=served_model,
+                parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                session_id=_row_session,
+                **_v2_call(tool_name, tool_use_id, success=False,
+                           repair_log=repair_log, raw_call=_raw_call),
+            )
+        return ToolResultBlock(tool_use_id=tool_use_id, content=_refusal, is_error=True)
+
+    # Lucky guess: tool is registered but the round did not offer it. Read
+    # from what the round sent (_ROUND_OFFERED), never recomputed: the old
+    # recomputation used the local deferral while a run routed to a cloud
+    # model had been sent every tool, and 25 of 28 recorded guesses were
+    # mislabels (audit 2026-10-16). Outside a run (a direct call) there is
+    # no round and no marker.
+    _offered_now = _ROUND_OFFERED.get()
+    if _offered_now and tool_name not in _offered_now:
+        log.info("Lucky guess: model called deferred tool %s", tool_name)
+        # A MARKER, NOT A CALL, so not a tool_calls row. It used to be
+        # one — success=1, no session — written just before the call's
+        # own row, so every per-call reader counted one call twice and
+        # a failed call half-succeeded (tracker.LUCKY_GUESS_ERROR_TYPE).
+        # The call's own row is written below as usual; this records
+        # only that its tool was not advertised.
+        if context.telemetry is not None and hasattr(context.telemetry, "record_run"):
+            from prometheus.telemetry.tracker import LUCKY_GUESS_OPERATION
+
+            context.telemetry.record_run(
+                subsystem="agent_loop",
+                operation=LUCKY_GUESS_OPERATION,
+                outcome="success",
+                # The call row's own rule: the turn's conversation,
+                # and none at all on an ephemeral turn. DESCRIPTIVE
+                # only — never an origin input.
+                session_id=None if ephemeral else (
+                    effective_session_id if effective_session_id is not None
+                    else context.session_id
+                ),
+                # The round's serving model, like the call's own row:
+                # the fallback's, when it served (T14).
+                model=_serving_model(context),
+                summary={"tool": tool_name},
+            )
 
     # Content gate. GBNF validated structure, json.loads validated syntax and
     # pydantic is about to validate type — none of the three asks what a string
@@ -5531,6 +5902,18 @@ async def _execute_tool_call(
                     **_v2_call(tool_name, tool_use_id, success=False,
                                repair_log=repair_log, raw_call=_raw_call),
                 )
+            _cat = _RUN_CATALOG.get()
+            if _cat is not None and tool_name in _cat.undescribed:
+                from prometheus.context.tool_stubs import error_summary as _error_summary
+                from prometheus.context.tool_stubs import refusal as _refusal
+
+                _cat.refusals[tool_name] = _cat.refusals.get(tool_name, 0) + 1
+                return ToolResultBlock(
+                    tool_use_id=tool_use_id,
+                    content=_refusal(tool_name, tool.input_model.model_json_schema(), _error_summary(exc),
+                                     _cat.refusals[tool_name]),
+                    is_error=True,
+                )
             return ToolResultBlock(
                 tool_use_id=tool_use_id,
                 content=f"Invalid input for {tool_name}: {exc}",
@@ -5551,6 +5934,13 @@ async def _execute_tool_call(
         except Exception:
             log.debug("tool_call_observer raised (ignored)", exc_info=True)
 
+    # The path the gate rules on, resolved: the file tool opens exactly this one, through no link
+    # (security/safe_fs.py, GHSA-wgcv-xw9m-9q9q). None when there is no gate or no path.
+    _decided_path: str | None = None
+    # The owner approved this call because the tool asked for it (BaseTool.requires_owner_approval): set below only
+    # after a yes from the approval channel, and read by the tool through tool_context.OWNER_APPROVED.
+    _owner_approved = False
+    _owner_reason: str | None = None
     # Permission check (Sprint 4 + TRUST-CONTEXT)
     if context.permission_checker is not None:
         # THE DEFECT THIS REPLACES: `tool_input.get("file_path")` — a key NO
@@ -5593,6 +5983,9 @@ async def _execute_tool_call(
             tool_name, tool_input, schema=_gate_schema, base=_run_cwd,
             write_base=_run_cwd if _run_roots else None,
         )
+        # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
+        # land somewhere else, and that would be what the tool opened.
+        _decided_path = _file_path or None
         # Whether that path gets WRITTEN to, from the parameter's own
         # declaration. This is what the workspace boundary keys on; it used to
         # key on a list of two tool names, and four writing tools were not in
@@ -5704,6 +6097,23 @@ async def _execute_tool_call(
             # defect this whole change closes.
             from prometheus.permissions.checker import PermissionDecision
             decision = PermissionDecision.approve(_path_unknown)
+        _turn_teaches, _turn_author = _turn_trust()
+        if decision.allowed and not _turn_teaches:
+            # GATEWAY TRUST: a turn a group member wrote (not the gateway's owner) never runs a tool on its own: not a
+            # read-only one (reading the owner's files and replying in the group is the leak), not under a remembered
+            # grant, not with the gate off. Every call waits for the owner, and only the owner can answer (the
+            # approval queue refuses anyone else from a chat). A denial stays a denial.
+            from prometheus.permissions.checker import PermissionDecision
+            decision = PermissionDecision.approve(
+                f"{_turn_author or 'a member of this chat'} asked for this, not the owner: "
+                f"{tool_name} runs only if the owner approves"
+            )
+        _owner_reason = tool.requires_owner_approval(parsed_input) if hasattr(tool, "requires_owner_approval") else None
+        if _owner_reason and decision.action != "DENY":
+            # The owner's own approval, whatever the mode or a remembered grant allowed: each call on its own, with
+            # its arguments shown (GHSA-f68r-xfv4-83fr: the memory tool's changes to MEMORY.md and USER.md).
+            from prometheus.permissions.checker import PermissionDecision
+            decision = PermissionDecision.approve(_owner_reason)
         if not decision.allowed:
             # The gate's own queue is the fallback prompt. Resolved HERE, in
             # the one function every surface goes through, rather than wired
@@ -5738,6 +6148,7 @@ async def _execute_tool_call(
                         )
                         _LEGACY_PERMISSION_PROMPT_WARNED = True
                     confirmed = await _prompt(tool_name, decision.reason)
+                _owner_approved = bool(confirmed) and bool(_owner_reason)
                 if not confirmed:
                     if context.telemetry is not None:
                         context.telemetry.record(
@@ -5779,6 +6190,19 @@ async def _execute_tool_call(
                     is_error=True,
                 )
 
+    if _decided_path is None and context.permission_checker is None:
+        # No gate (a bare loop, a test harness): the same resolution the gate would have been handed, so the tool
+        # still opens one path through no link and the post-result hooks still know which file it was.
+        try:
+            from prometheus.permissions.tool_paths import gate_path_for as _gate_path_for
+
+            _schema = tool.input_model.model_json_schema() if getattr(tool, "input_model", None) else None
+            _cwd, _roots = _run_paths(context)
+            _decided_path = _gate_path_for(tool_name, tool_input, schema=_schema, base=_cwd,
+                                           write_base=_cwd if _roots else None)[0] or None
+        except Exception:  # noqa: BLE001 — without it the tool resolves its own argument, as it always did
+            _decided_path = None
+
     from prometheus.tools.base import ToolExecutionContext
     # M5: bound tool execution so a hung tool can't freeze the turn/session.
     # The timeout wraps ONLY tool.execute() — not the permission prompt above,
@@ -5790,8 +6214,14 @@ async def _execute_tool_call(
     # Marks the span as a tool call for the one reader that must know: the
     # desktop door refuses to start from inside one (W3; engine/tool_context).
     # Set BEFORE wait_for so the task it creates inherits it.
-    from prometheus.engine.tool_context import TOOL_EXECUTION as _TOOL_EXECUTION
+    from prometheus.engine.tool_context import (
+        APPROVED_CARD as _APPROVED_CARD,
+        OWNER_APPROVED as _OWNER_APPROVED,
+        TOOL_EXECUTION as _TOOL_EXECUTION,
+    )
     _tool_ctx_token = _TOOL_EXECUTION.set(tool_name or "?")
+    _owner_approved_token = _OWNER_APPROVED.set(_owner_approved)
+    _approved_card_token = _APPROVED_CARD.set(_owner_reason if _owner_approved else None)
     try:
         result = await asyncio.wait_for(
             tool.execute(
@@ -5801,6 +6231,8 @@ async def _execute_tool_call(
                     metadata={
                         # Item W: the session's write boundary, when it has one.
                         "workspace_roots": _run_paths(context)[1],
+                        # The path the gate ruled on, resolved (security/safe_fs.py).
+                        **({"decided_path": _decided_path} if _decided_path else {}),
                         "tool_registry": context.tool_registry,
                         "ask_user_prompt": context.ask_user_prompt,
                         # Managed tasks: the creating session id, so task_create
@@ -5824,6 +6256,10 @@ async def _execute_tool_call(
                         # Public facts only: never a URL or a credential.
                         "serving_route": _serving_route(context),
                         "context_window_for": _context_window_for(context),
+                        # Gateway trust: whether the turn's request was the owner's (a group member's teaches
+                        # nothing: the memory tool refuses), and who wrote it.
+                        "turn_trusted": _turn_trust()[0],
+                        "turn_author": _turn_trust()[1],
                         **(context.tool_metadata or {}),
                     },
                 ),
@@ -5862,6 +6298,8 @@ async def _execute_tool_call(
         )
     finally:
         _TOOL_EXECUTION.reset(_tool_ctx_token)
+        _OWNER_APPROVED.reset(_owner_approved_token)
+        _APPROVED_CARD.reset(_approved_card_token)
     _latency_ms = (time.monotonic() - _t0) * 1000.0
 
     # WEAVE-PRESS: when a user-initiated bash command fails with
@@ -6030,11 +6468,16 @@ async def _execute_tool_call(
 
     # Sprint 20: Post-result hooks (e.g., LSP diagnostics — can modify result)
     if context.post_result_hooks:
-        for hook in context.post_result_hooks:
-            try:
-                tool_result = await hook(tool_name, tool_input, tool_result)
-            except Exception:
-                log.debug("Post-result hook failed", exc_info=True)
+        from prometheus.engine.tool_context import DECIDED_PATH as _DECIDED_PATH
+        _decided_token = _DECIDED_PATH.set(_decided_path)
+        try:
+            for hook in context.post_result_hooks:
+                try:
+                    tool_result = await hook(tool_name, tool_input, tool_result)
+                except Exception:
+                    log.debug("Post-result hook failed", exc_info=True)
+        finally:
+            _DECIDED_PATH.reset(_decided_token)
 
     return tool_result
 
@@ -6079,6 +6522,7 @@ class AgentLoop:
         tool_results_turn_budget: int = 8000,
         microcompact_after_turns: int = 3,
         microcompact_on_cloud: bool = False,
+        infrastructure_in_hosted_prompt: bool = False,
         microcompact_keep_chars: int = 200,
         microcompact_keep_chars_no_lcm: int = 500,
         lcm_engine: object | None = None,
@@ -6108,6 +6552,7 @@ class AgentLoop:
         self._tool_results_turn_budget = tool_results_turn_budget
         self._microcompact_after_turns = microcompact_after_turns
         self._microcompact_on_cloud = microcompact_on_cloud
+        self._infrastructure_in_hosted_prompt = infrastructure_in_hosted_prompt
         self._microcompact_keep_chars = microcompact_keep_chars
         self._microcompact_keep_chars_no_lcm = microcompact_keep_chars_no_lcm
         self._profile_resolver = profile_resolver
@@ -6227,6 +6672,22 @@ class AgentLoop:
         ``surface`` (telemetry v2) names the caller's front door for the
         turn's ``turns``/``responses`` rows; record-only, like the two above.
         """
+        # PAUSE EVERYTHING (engine/pause.py): the turn runs as a task of its own, so a pause cancels THIS turn and
+        # nothing else. Telegram, Slack, Discord and the benchmark commands call here, some inline in a long-lived
+        # poller task a pause must never cancel. Re-entered once inside the new task (marked as the turn's own task);
+        # called through the class, so the body below stays this method's own. A pause reaches the caller as Paused.
+        if not _in_own_turn_task():
+            async def _as_turn() -> RunResult:
+                own = asyncio.current_task()
+                if own is None:  # never: run_as_turn runs this coroutine as a task
+                    raise RuntimeError("a turn with no task of its own")
+                _IN_TURN_TASK.set(weakref.ref(own))
+                return await AgentLoop.run_async(
+                    self, system_prompt, user_message, messages=messages, session_id=session_id,
+                    session_state=session_state, tool_choice=tool_choice, record_session_id=record_session_id,
+                    record_summary=record_summary, surface=surface)
+
+            return await _pause.run_as_turn(_as_turn())
         if messages is not None:
             messages = list(messages)  # shallow copy — run_loop mutates in place
             if not user_message:
@@ -6265,6 +6726,7 @@ class AgentLoop:
             tool_results_turn_budget=self._tool_results_turn_budget,
             microcompact_after_turns=self._microcompact_after_turns,
             microcompact_on_cloud=self._microcompact_on_cloud,
+            infrastructure_in_hosted_prompt=self._infrastructure_in_hosted_prompt,
             microcompact_keep_chars=self._microcompact_keep_chars,
             microcompact_keep_chars_no_lcm=self._microcompact_keep_chars_no_lcm,
             compactor=self._compactor,
@@ -6287,6 +6749,7 @@ class AgentLoop:
 
         last_text = ""
         last_usage = UsageSnapshot()
+        served_model: str | None = None
         turns = 0
         self._tool_trace = []
         # Each call's input, by tool_use id, so a trace entry can say WHAT was
@@ -6305,6 +6768,7 @@ class AgentLoop:
             if isinstance(event, AssistantTurnComplete):
                 last_text = event.message.text
                 last_usage = event.usage
+                served_model = event.served_model or served_model
                 turns += 1
             elif isinstance(event, ToolExecutionStarted):
                 started_inputs[event.tool_use_id] = dict(event.tool_input or {})
@@ -6323,6 +6787,7 @@ class AgentLoop:
             messages=messages,
             usage=last_usage,
             turns=turns,
+            served_model=served_model,
         )
 
         # Post-task learning hooks — fire each in registration order;
@@ -6338,10 +6803,19 @@ class AgentLoop:
         # ``skill_created`` signal whose payload carries ``trigger_task`` (the
         # message's first 200 chars) into ``telemetry.signal_events``. The
         # trace is still drained below so it cannot leak into the next turn.
+        from prometheus.engine.tool_context import turn_trust_of as _turn_trust_of
+
         if self._post_task_hooks and self._tool_trace:
             if is_session_ephemeral(session_id):
                 log.debug(
                     "Ephemeral session %s — skipping %d post-task hook(s)",
+                    session_id, len(self._post_task_hooks),
+                )
+            elif not _turn_trust_of(messages or [])[0]:
+                # Gateway trust: SkillCreator / SkillRefiner learn only from the owner's own requests, never from a
+                # turn a group member wrote.
+                log.debug(
+                    "Turn in %s was a group member's — skipping %d post-task hook(s)",
                     session_id, len(self._post_task_hooks),
                 )
             else:

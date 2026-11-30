@@ -25,6 +25,7 @@ from prometheus import __version__
 from prometheus.banner import show_banner, write_version
 from prometheus.config.paths import get_config_dir, get_data_dir, get_wiki_root
 from prometheus.engine.agent_loop import LoopContext, MaxTurnsExhausted, run_loop
+from prometheus.memory.learning_switch import extraction_enabled
 from prometheus.config.shipped_defaults import (
     resolve_max_tool_iterations,
     resolve_max_tool_iterations_cloud,
@@ -96,12 +97,25 @@ def _worker_permission_prompt(args: Any) -> Any:
     return approval_prompt_from_env(os.environ)
 
 
-def _detect_served_model(base_url: str) -> str | None:
-    """The model a llama.cpp server reports at /v1/models, or None."""
+def _llama_headers(model_cfg: dict[str, Any]) -> dict[str, str]:
+    """The key a llama.cpp server started with --api-key needs, as a header; none when it is set nowhere (the
+    provider's own build then says which variable is missing)."""
+    from prometheus.providers.registry import local_server_headers
+
+    try:
+        return local_server_headers(model_cfg)
+    except ValueError as exc:
+        log.warning("%s; asking the server without a key", exc)
+        return {}
+
+
+def _detect_served_model(model_cfg: dict[str, Any]) -> str | None:
+    """The model the configured llama.cpp server reports at /v1/models, or None."""
     import httpx as _httpx
+    base_url = str(model_cfg.get("base_url", "http://localhost:8080"))
     url = f"{base_url.rstrip('/')}/v1/models"
     try:
-        resp = _httpx.get(url, timeout=10.0)
+        resp = _httpx.get(url, timeout=10.0, headers=_llama_headers(model_cfg))
         resp.raise_for_status()
         models = resp.json().get("data", [])
         if models:
@@ -114,9 +128,9 @@ def _detect_served_model(base_url: str) -> str | None:
     return None
 
 
-def _detect_model_or_fallback(base_url: str, config_model: str) -> str:
+def _detect_model_or_fallback(model_cfg: dict[str, Any], config_model: str) -> str:
     """Query /v1/models to discover the loaded model; fall back to config value."""
-    detected = _detect_served_model(base_url)
+    detected = _detect_served_model(model_cfg)
     if detected:
         return detected
     log.info("Using model name from config: %s", config_model)
@@ -157,8 +171,14 @@ def create_provider(model_cfg: dict[str, Any]) -> tuple[ModelProvider, str]:
 # Tool registry factory
 # ---------------------------------------------------------------------------
 
-def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> Any:
-    """Build the default tool registry with all builtin tools."""
+def create_tool_registry(
+    security_cfg: dict[str, Any], security_gate=None, *, memory_extraction: bool = True,
+) -> Any:
+    """Build the default tool registry with all builtin tools.
+
+    ``memory_extraction`` is ``memory.extraction.enabled``: False leaves out the
+    ``memory`` tool and stops ``wiki_query`` filing questions into the wiki.
+    """
     from prometheus.tools.base import ToolRegistry
     from prometheus.tools.builtin import (
         AgentTool,
@@ -299,7 +319,7 @@ def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> An
         AskUserTool(),
         # Wiki + SENTINEL
         WikiCompileTool(),
-        WikiQueryTool(),
+        WikiQueryTool(files_back=memory_extraction),
         WikiLintTool(),
         SentinelStatusTool(),
     ]:
@@ -368,8 +388,9 @@ def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> An
     # weeks per Phase 1 baseline. format_memory_for_prompt() reads these
     # files into every system prompt; without a tool, the agent had no way
     # to write them. See docs/audits/SILENT-FAILURE-AUDIT.md.
-    try_register(registry, "MemoryTool",
-                 "prometheus.memory.hermes_memory_tool", "MemoryTool")
+    if memory_extraction:
+        try_register(registry, "MemoryTool",
+                     "prometheus.memory.hermes_memory_tool", "MemoryTool")
     try_register(registry, "TodoWriteTool",
                  "prometheus.tools.builtin.todo_write", "TodoWriteTool")
 
@@ -777,7 +798,8 @@ def _detect_tool_template_or_none(model_cfg: dict[str, Any]) -> Any:
     base_url = (model_cfg.get("base_url") or "").rstrip("/")
     try:
         if provider == "llama_cpp":
-            resp = _httpx.get(f"{base_url or 'http://localhost:8080'}/props", timeout=10.0)
+            resp = _httpx.get(f"{base_url or 'http://localhost:8080'}/props", timeout=10.0,
+                              headers=_llama_headers(model_cfg))
             resp.raise_for_status()
             props = resp.json()
             props = props if isinstance(props, dict) else {}
@@ -871,7 +893,7 @@ def create_divergence_detector(config: dict[str, Any]):
 def create_security_gate(security_cfg: dict[str, Any], config_path: str | None = None):
     """Create the permission checker (Sprint 4 + Sprint 11 audit/exfil)."""
     from prometheus.permissions.audit import AuditLogger
-    from prometheus.permissions.checker import SecurityGate
+    from prometheus.permissions.checker import SecurityGate, load_configured_grants
     from prometheus.permissions.exfiltration import ExfiltrationDetector
 
     # Sprint 11: audit logger
@@ -898,6 +920,9 @@ def create_security_gate(security_cfg: dict[str, Any], config_path: str | None =
         audit_logger=audit_logger,
         exfiltration_detector=exfil_detector,
         config_path=config_path,
+        # Remembered approvals and hand-written rows. Left out, they were written to the file and ignored at every
+        # boot (tests/test_configured_grants_survive_a_restart.py).
+        grants=load_configured_grants(security_cfg),
     )
 
 
@@ -975,6 +1000,7 @@ async def run_interactive(
     *,
     voice_mode: bool = False,
     voice_config: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> None:
     """Run an interactive conversation loop with streaming output.
 
@@ -982,7 +1008,8 @@ async def run_interactive(
     every turn captures mic audio, transcribes via Whisper, and speaks
     the agent reply via piper. ``:voice`` / ``:v`` does a single voice
     turn from text mode without flipping the sticky flag. ``:text`` or
-    ``:voice off`` leaves voice mode.
+    ``:voice off`` leaves voice mode. *config* (the loaded prometheus.yaml)
+    carries the optional ``stt.url`` / ``tts.url`` remote servers.
     """
     messages: list[ConversationMessage] = []
     voice_config = voice_config or {}
@@ -1022,7 +1049,7 @@ async def run_interactive(
                     continue
                 # Anything else (including empty): start the capture
                 from prometheus.cli.voice import cli_voice_capture
-                user_input = await cli_voice_capture()
+                user_input = await cli_voice_capture(config=config)
                 if not user_input:
                     continue
             else:
@@ -1035,7 +1062,7 @@ async def run_interactive(
                     break
                 if lower in (":voice", ":v"):
                     from prometheus.cli.voice import cli_voice_capture
-                    user_input = await cli_voice_capture()
+                    user_input = await cli_voice_capture(config=config)
                     voice_this_turn = True
                     if not user_input:
                         continue
@@ -1120,7 +1147,7 @@ async def run_interactive(
         if voice_this_turn and response_text:
             try:
                 from prometheus.cli.voice import cli_voice_speak
-                await cli_voice_speak(response_text, voice_config)
+                await cli_voice_speak(response_text, voice_config, config)
             except Exception as exc:
                 log.debug("Voice playback failed: %s", exc)
 
@@ -1182,9 +1209,7 @@ def run_coding_task(args) -> int:
     # telemetry row of the run. An unreachable server keeps the hint, as the
     # CLI does; Ollama serves the name it is asked for, so nothing to detect.
     if model_cfg.get("provider", "llama_cpp") == "llama_cpp":
-        model_name = _detect_model_or_fallback(
-            model_cfg.get("base_url", "http://localhost:8080"), model_name,
-        )
+        model_name = _detect_model_or_fallback(model_cfg, model_name)
         model_cfg["model"] = model_name
     # And the served template's verdict, read the way the interactive CLI reads
     # it, so a model the registry does not list (Bonsai, Ornith) resolves its
@@ -2137,7 +2162,7 @@ def main() -> None:
     # REFUSED, never run under the asked-for name (it used to be overwritten
     # silently, so `--model qwen3.8-max` ran the local GGUF).
     if model_cfg.get("provider", "llama_cpp") in ("llama_cpp",):
-        served = _detect_served_model(model_cfg.get("base_url", "http://localhost:8080"))
+        served = _detect_served_model(model_cfg)
         if explicit_model and served and served != explicit_model:
             print(
                 f"error: model {explicit_model!r} is not what the llama_cpp server serves "
@@ -2155,7 +2180,10 @@ def main() -> None:
         model_cfg["model"] = model_name
 
     security_gate = create_security_gate(security_cfg, getattr(args, "config", None))
-    registry = create_tool_registry(security_cfg, security_gate=security_gate)
+    registry = create_tool_registry(
+        security_cfg, security_gate=security_gate,
+        memory_extraction=extraction_enabled(config),
+    )
     # The served chat template decides the tier for a model the registry does
     # not list (WP-X.28); read the same way the daemon reads it at boot.
     adapter = create_adapter(
@@ -2164,7 +2192,11 @@ def main() -> None:
     lcm_engine = create_lcm_engine(provider)
     # File memory is re-read every turn (LoopContext.memory_prompt_builder);
     # one read here so the boot section run_loop looks for is the one built in.
-    from prometheus.context.prompt_assembler import _load_memory_and_user, memory_section
+    from prometheus.context.prompt_assembler import (
+        _load_memory_and_user,
+        include_infrastructure_in_hosted_prompt,
+        memory_section,
+    )
     boot_memory_content = _load_memory_and_user()
     system_prompt = build_system_prompt(config, memory_content=boot_memory_content)
 
@@ -2296,6 +2328,7 @@ def main() -> None:
         tool_results_turn_budget=ctx_cfg.get("tool_results_turn_budget", 8000),
         microcompact_after_turns=ctx_cfg.get("microcompact_after_turns", 3),
         microcompact_on_cloud=ctx_cfg.get("microcompact_on_cloud", False),
+        infrastructure_in_hosted_prompt=include_infrastructure_in_hosted_prompt(config),
         microcompact_keep_chars=ctx_cfg.get("microcompact_keep_chars", 200),
         microcompact_keep_chars_no_lcm=ctx_cfg.get("microcompact_keep_chars_no_lcm", 500),
         tool_loader=tool_loader,
@@ -2372,6 +2405,7 @@ def main() -> None:
                     context, lcm_engine, session_id,
                     voice_mode=bool(getattr(args, "voice", False)),
                     voice_config=voice_cfg,
+                    config=config,
                 )
         finally:
             if mcp_runtime:
