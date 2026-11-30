@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socketserver
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -179,10 +180,32 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class _StubServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer without the reverse DNS lookup.
+
+    HTTPServer.server_bind() calls socket.getfqdn(host) AFTER bind() and
+    BEFORE listen(). On the macOS CI runner that lookup outlasted the 10 s the
+    tests wait: the port was bound but refused connections, and the stub had
+    printed nothing, so three tests failed at setup on every run while it came
+    up in 0.1 s everywhere else. The name is only used in the Server header,
+    which nothing here reads.
+    """
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main() -> None:
     global MODE, SCRIPT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument(
+        "--host", default="127.0.0.1",
+        help="address to listen on (default 127.0.0.1). The container smoke test "
+             "(packaging/docker/smoke_image.py) runs the stub in its own container "
+             "and passes 0.0.0.0 so the daemon's container can reach it by name.",
+    )
     parser.add_argument("--mode", choices=["normal", "models-500", "no-final"],
                         default="normal")
     parser.add_argument(
@@ -201,8 +224,9 @@ def main() -> None:
             for s in script
         ), "--script must be a JSON list of {name, arguments} objects"
         SCRIPT = script
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"firstlight stub model listening on 127.0.0.1:{args.port} mode={MODE}",
+    print(f"firstlight stub model starting on {args.host}:{args.port}", flush=True)
+    server = _StubServer((args.host, args.port), Handler)
+    print(f"firstlight stub model listening on {args.host}:{args.port} mode={MODE}",
           flush=True)
     server.serve_forever()
 

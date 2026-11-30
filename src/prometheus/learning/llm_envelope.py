@@ -23,6 +23,15 @@ needs:
    ``subsystem_runs`` row with duration, output size, and a summary so
    ``/health`` can answer "is this subsystem actually running?"
 
+4. **Prompt redaction (X.37).** ``call()`` redacts token shapes in the prompt
+   before it leaves the process. Its callers are the learning loop and other
+   background subsystems, which build prompts from conversation text and
+   tool traces and never need a credential to do their job. A caller that
+   summarises the LIVE conversation — the context compactor, whose summary
+   replaces turns the model is still working from — passes
+   ``redact_prompts=False``. ``stream()`` is the agent's own turn and is never
+   redacted: a token the user pasted for the agent to use must reach it.
+
 Usage::
 
     envelope = LLMCallEnvelope(
@@ -44,7 +53,7 @@ helpers maps cleanly:
 - ``"raise"`` (default) — for future code. Lets the caller decide how to
   recover, instead of silently degrading.
 - ``"return_none"`` — preserves the legacy ``maybe_create`` /
-  ``maybe_refine_recent`` contract that returns ``None`` / ``False`` on
+  ``maybe_refine_loaded`` contract that returns ``None`` / ``False`` on
   failure. The telemetry row still lands; the caller just doesn't see
   the exception.
 - ``"log_only"`` — for emit-on-success paths where the caller intends to
@@ -52,10 +61,14 @@ helpers maps cleanly:
 
 The point is that *failure is always observable* in telemetry.db. The
 caller-visible behaviour stays compatible with the legacy contract.
+
+The policy covers a failed call, never a cancelled one: a Stop
+(``CancelledError``, ``KeyboardInterrupt``) re-raises under every mode.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -103,6 +116,16 @@ class LLMCallResult:
     text: str
     error: BaseException | None
     duration_ms: float
+
+
+#: A Stop, not a failure: the task was cancelled (a user's Stop, a shutdown)
+#: or the process was interrupted. Live, 13 of the 849 ``silent_failures`` rows
+#: were exactly this. The round still gets its run row, as ``partial``.
+_CANCELLATION = (asyncio.CancelledError, KeyboardInterrupt)
+
+
+def _cancel_summary(exc: BaseException) -> dict[str, Any]:
+    return {"reason": "cancelled", "exception_type": type(exc).__name__}
 
 
 def _failure_summary(exc: BaseException) -> dict[str, Any]:
@@ -160,6 +183,7 @@ class LLMCallEnvelope:
         telemetry: "ToolCallTelemetry | None" = None,
         *,
         on_failure: OnFailure = "raise",
+        redact_prompts: bool = True,
     ) -> None:
         if on_failure not in ("raise", "log_only", "return_none"):
             raise ValueError(
@@ -169,6 +193,14 @@ class LLMCallEnvelope:
         self._subsystem = subsystem
         self._telemetry = telemetry
         self._on_failure = on_failure
+        self._redact_prompts = redact_prompts
+        # The subsystem_runs id of the usage row the most recent ``stream()``
+        # wrote (telemetry v2, WP-X.54 T-3): a ``responses`` row links to its
+        # round's ``loop_round`` row by it (ruling 1). None until a stream has
+        # written one, and reset when the next stream starts. Read it from the
+        # task that drove the stream, after the stream ended; the agent loop
+        # makes one envelope per run, so concurrent turns never share it.
+        self.last_run_id: str | None = None
 
     # ------------------------------------------------------------------
     # Primary entry point
@@ -183,6 +215,7 @@ class LLMCallEnvelope:
         max_tokens: int = 2048,
         operation: str = "_call_model",
         context: dict[str, Any] | None = None,
+        session_id: str | None = None,
     ) -> Any:
         """Invoke the model and return concatenated text on success.
 
@@ -191,15 +224,28 @@ class LLMCallEnvelope:
           - ``"return_none"`` — returns ``str | None`` (None on failure).
           - ``"log_only"``    — returns :class:`LLMCallResult` always.
 
+        A Stop (``CancelledError``, ``KeyboardInterrupt``) is not a failure and
+        always propagates, under every mode, after its ``partial`` run row.
+
         ``operation`` is recorded on both success and failure telemetry
         so a subsystem can distinguish "generate_skill" from "refine_skill"
         when multiple call paths share an envelope.
+
+        ``session_id`` is the conversation the call serves, for the row's
+        column (WP-X.21 T10); None for a call that serves none. Descriptive
+        only, like every telemetry session id.
         """
         from prometheus.engine.messages import ConversationMessage, TextBlock
         from prometheus.providers.base import (
+            ApiMessageCompleteEvent,
             ApiMessageRequest,
             ApiTextDeltaEvent,
         )
+
+        if self._redact_prompts:
+            from prometheus.security.log_redaction import redact_secrets
+
+            prompt = redact_secrets(prompt)
 
         # Build the request with the canonically correct content shape.
         # This is the structural barrier against ed8f1a6 — there is no
@@ -215,19 +261,48 @@ class LLMCallEnvelope:
             max_tokens=max_tokens,
         )
 
+        # PAUSE EVERYTHING (engine/pause.py): no side model call while paused (titles, compaction, extraction, the
+        # curator, synthesis). Not a failure of the call, so no silent_failures row; the caller's own policy decides
+        # what it gets back.
+        from prometheus.engine import pause as _pause
+
+        if (_paused := _pause.current()) is not None:
+            log.info("%s.%s: not called, Prometheus is paused", self._subsystem, operation)
+            if self._on_failure == "raise":
+                raise _pause.Paused(_paused)
+            if self._on_failure == "return_none":
+                return None
+            return LLMCallResult(text="", error=_pause.Paused(_paused), duration_ms=0.0)
+
         started = time.time()
         text_parts: list[str] = []
+        usage = None
         try:
             async for event in provider.stream_message(request):
                 if isinstance(event, ApiTextDeltaEvent):
                     text_parts.append(event.text)
+                elif isinstance(event, ApiMessageCompleteEvent):
+                    usage = event.usage
         except BaseException as exc:  # noqa: BLE001 — we re-raise per policy
             duration_ms = (time.time() - started) * 1000.0
-            self._record_failure(operation, exc, context, duration_ms, model, provider)
-            log.exception(
-                "%s.%s: LLM call failed (on_failure=%s)",
-                self._subsystem, operation, self._on_failure,
-            )
+            if isinstance(exc, _CANCELLATION):
+                # A Stop is not a failure: no silent_failures row, no traceback.
+                # Nor is it this call's to absorb, whatever ``on_failure`` says:
+                # a coroutine that catches CancelledError and returns is never
+                # cancelled again (3.11+), so returning None here swallowed a
+                # user's Stop — the compactor's summarizer, then the turn's own
+                # model call, ran on.
+                self._record_cancelled(operation, exc, duration_ms, model, provider,
+                                       session_id=session_id)
+                log.info("%s.%s: LLM call cancelled", self._subsystem, operation)
+                raise
+            else:
+                self._record_failure(operation, exc, context, duration_ms, model, provider,
+                                     session_id=session_id)
+                log.exception(
+                    "%s.%s: LLM call failed (on_failure=%s)",
+                    self._subsystem, operation, self._on_failure,
+                )
             if self._on_failure == "raise":
                 raise
             if self._on_failure == "return_none":
@@ -237,7 +312,8 @@ class LLMCallEnvelope:
 
         text = "".join(text_parts)
         duration_ms = (time.time() - started) * 1000.0
-        self._record_success(operation, text, duration_ms, context, model, provider)
+        self._record_success(operation, text, duration_ms, context, model, provider,
+                             usage=usage, session_id=session_id)
         if self._on_failure == "log_only":
             return LLMCallResult(text=text, error=None, duration_ms=duration_ms)
         return text
@@ -272,9 +348,11 @@ class LLMCallEnvelope:
           constructor's ``on_failure`` policy deliberately does not apply
           here. Before re-raising, the failure lands in
           ``telemetry.silent_failures`` + a failed ``subsystem_runs`` row.
-          ``GeneratorExit`` is the one exception NOT recorded as a failure:
-          it is the generator-protocol close signal (consumer stopped
-          iterating), not a model failure.
+          ``GeneratorExit`` is NOT recorded as a failure: it is the
+          generator-protocol close signal (consumer stopped iterating), not a
+          model failure. Neither is a Stop (``CancelledError``,
+          ``KeyboardInterrupt``): no ``silent_failures`` row, and the round's
+          run row is ``partial`` with ``{"reason": "cancelled"}``.
         - A stream that ends without an ``ApiMessageCompleteEvent`` records
           a failed row (``empty_stream``) and returns normally — the loop's
           own "stream finished without a final message" error stays the
@@ -284,8 +362,16 @@ class LLMCallEnvelope:
           model id, and the EFFECTIVE thinking flag for the call
           (``request.suppress_thinking`` when set, else the provider's
           configured default; NULL when the provider has no such knob).
+        - While paused (engine/pause.py) the provider is never asked: ``Paused`` is raised before anything is
+          recorded. Session titles and conversation summaries stream through here from background tasks a pause
+          does not cancel; a turn's own rounds are also stopped at run_loop's round check.
         """
+        from prometheus.engine import pause as _pause
         from prometheus.providers.base import ApiMessageCompleteEvent
+
+        if (_paused := _pause.current()) is not None:
+            log.info("%s.%s: not called, Prometheus is paused", self._subsystem, operation)
+            raise _pause.Paused(_paused)
 
         # Effective thinking flag — record what was actually sent.
         # ApiMessageRequest.suppress_thinking (None = provider default)
@@ -297,6 +383,7 @@ class LLMCallEnvelope:
             suppress = getattr(provider, "_suppress_thinking", None)
         thinking: bool | None = None if suppress is None else not suppress
 
+        self.last_run_id = None
         started = time.time()
         usage_in: int | None = None
         usage_out: int | None = None
@@ -306,6 +393,7 @@ class LLMCallEnvelope:
         dropped_malformed = 0
         complete_seen = False
         empty_content = False
+        served_model: str | None = None
 
         try:
             async for event in provider.stream_message(request):
@@ -320,6 +408,7 @@ class LLMCallEnvelope:
                         usage_cache_write = getattr(event.usage, "cache_write_tokens", None)
                     stop_reason = event.stop_reason
                     dropped_malformed = getattr(event, "dropped_malformed", 0)
+                    served_model = getattr(event, "served_model", None)
                     msg = event.message
                     empty_content = not (
                         (msg.text or "").strip() or msg.tool_uses
@@ -327,6 +416,26 @@ class LLMCallEnvelope:
                 yield event
         except GeneratorExit:
             # Consumer closed the stream — protocol signal, not a failure.
+            raise
+        except _CANCELLATION as exc:
+            # A Stop: the user stopped the turn (the WS interrupt cancels its
+            # task) or the daemon is shutting down. Not a failure, so no
+            # silent_failures row; the round's run row says "partial".
+            self.last_run_id = self._record_usage_row(
+                operation=operation,
+                outcome="partial",
+                duration_ms=(time.time() - started) * 1000.0,
+                summary=_cancel_summary(exc),
+                input_tokens=usage_in,
+                output_tokens=usage_out,
+                cached_input_tokens=usage_cached,
+                cache_write_tokens=usage_cache_write,
+                round_index=round_index,
+                session_id=session_id,
+                model=request.model,
+                thinking=thinking,
+                provider=provider,
+            )
             raise
         except BaseException as exc:  # noqa: BLE001 — observed, then re-raised
             duration_ms = (time.time() - started) * 1000.0
@@ -347,7 +456,7 @@ class LLMCallEnvelope:
                         "LLMCallEnvelope.stream: silent-failure write failed",
                         exc_info=True,
                     )
-            self._record_usage_row(
+            self.last_run_id = self._record_usage_row(
                 operation=operation,
                 outcome="failed",
                 duration_ms=duration_ms,
@@ -366,7 +475,7 @@ class LLMCallEnvelope:
 
         duration_ms = (time.time() - started) * 1000.0
         if not complete_seen:
-            self._record_usage_row(
+            self.last_run_id = self._record_usage_row(
                 operation=operation,
                 outcome="failed",
                 duration_ms=duration_ms,
@@ -390,13 +499,22 @@ class LLMCallEnvelope:
             # The collapse-arc shape: a complete event whose message has
             # neither prose nor tool calls. Recorded so it is queryable.
             summary["empty_content"] = True
-        self._record_usage_row(
+        if served_model:
+            # What the provider says served the round (WP-X.21 T13), beside the
+            # row's model, which stays the requested name: a blank config name
+            # otherwise leaves the round with no model at all.
+            summary["served_model"] = served_model
+        self.last_run_id = self._record_usage_row(
             operation=operation,
             outcome="success",
             duration_ms=duration_ms,
             summary=summary or None,
             input_tokens=usage_in,
             output_tokens=usage_out,
+            # The success row never passed these (#119 added them to the
+            # failure row only), so no row ever held a cache count (WP-X.21 T6).
+            cached_input_tokens=usage_cached,
+            cache_write_tokens=usage_cache_write,
             round_index=round_index,
             session_id=session_id,
             model=request.model,
@@ -420,8 +538,10 @@ class LLMCallEnvelope:
         cached_input_tokens: int | None = None,
         cache_write_tokens: int | None = None,
         provider: object | None = None,
-    ) -> None:
+    ) -> str | None:
         """Best-effort ``subsystem_runs`` write with the F1 usage columns.
+
+        Returns the row's id, or None when nothing was written.
 
         ``provider`` is the LIVE provider that served (or failed to serve) this
         call, and it is here for one reason: it is the only thing that knows
@@ -433,10 +553,10 @@ class LLMCallEnvelope:
         the row is the MODE. See ``telemetry/cost.billing_host_of``.
         """
         if self._telemetry is None:
-            return
+            return None
         billing_mode, billing_marker = self._billing_of(model, provider)
         try:
-            self._telemetry.record_run(
+            return self._telemetry.record_run(
                 subsystem=self._subsystem,
                 operation=operation,
                 outcome=outcome,
@@ -459,6 +579,7 @@ class LLMCallEnvelope:
                 self._subsystem, operation,
                 exc_info=True,
             )
+            return None
 
     # ------------------------------------------------------------------
     # Explicit message-shape validator (used by tests + future callers)
@@ -547,6 +668,8 @@ class LLMCallEnvelope:
         duration_ms: float,
         model: str | None = None,
         provider: object | None = None,
+        *,
+        session_id: str | None = None,
     ) -> None:
         # THE ASYMMETRY, and why the fix is here and not at the call sites.
         #
@@ -563,10 +686,10 @@ class LLMCallEnvelope:
         # fix, and it belongs at this layer because this is the layer that
         # dropped it.
         #
-        # NOT fixed here, deliberately, and worth its own change: these two
-        # also omit input/output tokens, round_index, session_id and thinking,
-        # which stream() records. Widening that silently would make this PR
-        # about something other than the label it claims to fix.
+        # Its own change came (WP-X.21 T10): the success row now carries the
+        # completion's input/output tokens and cache counts, and both rows the
+        # caller's session_id. round_index and thinking stay stream()'s: a
+        # call() has no rounds, and no caller sets the thinking knob.
 
         if self._telemetry is None:
             return
@@ -591,12 +714,46 @@ class LLMCallEnvelope:
                 model=model,
                 billing_mode=billing_mode,
                 billing_marker=billing_marker,
+                session_id=session_id,
             )
         except Exception:
             log.debug(
                 "LLMCallEnvelope: telemetry write failed for "
                 "%s.%s — failure was still surfaced via on_failure=%s",
                 self._subsystem, operation, self._on_failure,
+                exc_info=True,
+            )
+
+    def _record_cancelled(
+        self,
+        operation: str,
+        exc: BaseException,
+        duration_ms: float,
+        model: str | None = None,
+        provider: object | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        """call()'s row for a Stop: a ``partial`` run, no ``silent_failures`` row."""
+        if self._telemetry is None:
+            return
+        billing_mode, billing_marker = self._billing_of(model, provider)
+        try:
+            self._telemetry.record_run(
+                subsystem=self._subsystem,
+                operation=operation,
+                outcome="partial",
+                duration_ms=duration_ms,
+                summary=_cancel_summary(exc),
+                model=model,
+                billing_mode=billing_mode,
+                billing_marker=billing_marker,
+                session_id=session_id,
+            )
+        except Exception:
+            log.debug(
+                "LLMCallEnvelope: cancel telemetry write failed for %s.%s",
+                self._subsystem, operation,
                 exc_info=True,
             )
 
@@ -608,6 +765,9 @@ class LLMCallEnvelope:
         context: dict[str, Any] | None,
         model: str | None = None,
         provider: object | None = None,
+        *,
+        usage: Any = None,
+        session_id: str | None = None,
     ) -> None:
         if self._telemetry is None:
             return
@@ -626,6 +786,11 @@ class LLMCallEnvelope:
                 model=model,
                 billing_mode=billing_mode,
                 billing_marker=billing_marker,
+                input_tokens=getattr(usage, "input_tokens", None),
+                output_tokens=getattr(usage, "output_tokens", None),
+                cached_input_tokens=getattr(usage, "cached_input_tokens", None),
+                cache_write_tokens=getattr(usage, "cache_write_tokens", None),
+                session_id=session_id,
             )
         except Exception:
             log.debug(

@@ -72,6 +72,8 @@ class LCMCompactor:
         Returns:
             A :class:`CompactionResult` with statistics about the pass.
         """
+        from prometheus.engine.pause import Paused
+
         result = CompactionResult()
 
         # 1. Get compactable messages (everything except the fresh tail).
@@ -116,6 +118,10 @@ class LCMCompactor:
                     session_id,
                 )
                 break
+            except Paused:
+                # Pause everything (engine/pause.py): stop here; the batches stay uncompacted for the next pass.
+                logger.info("Prometheus is paused -- stopping compaction for session %s", session_id)
+                return result
             except Exception:
                 logger.exception(
                     "Failed to summarize batch of %d messages in session %s",
@@ -133,6 +139,8 @@ class LCMCompactor:
                 result.summaries_created += cascade_count
         except LCMCircuitBreakerOpen:
             logger.warning("Circuit breaker open during cascade -- skipping")
+        except Paused:
+            logger.info("Prometheus is paused -- skipping the cascade for session %s", session_id)
 
         # Compute tokens saved.
         tokens_after = sum(
@@ -159,7 +167,7 @@ class LCMCompactor:
         self, messages: list[MessagePart], session_id: str
     ) -> SummaryNode:
         """Create a depth-0 summary node from raw messages."""
-        summary_text = await self._summarizer.summarize_messages(messages)
+        summary_text = await self._summarizer.summarize_messages(messages, session_id=session_id)
 
         node = SummaryNode(
             source_message_ids=[m.message_id for m in messages],
@@ -204,7 +212,7 @@ class LCMCompactor:
         self, nodes: list[SummaryNode], new_depth: int, session_id: str
     ) -> SummaryNode:
         """Create a higher-depth summary node from child nodes."""
-        summary_text = await self._summarizer.summarize_summaries(nodes)
+        summary_text = await self._summarizer.summarize_summaries(nodes, session_id=session_id)
 
         node = SummaryNode(
             parent_ids=[n.id for n in nodes],

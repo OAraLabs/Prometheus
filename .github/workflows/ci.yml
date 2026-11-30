@@ -8,13 +8,14 @@ name: CI
 # Provenance: authored in the 2026-06 repo audit (untracked at the repo root
 # because the gh token lacked `workflow` scope), folded into the branch and
 # modernized for Onboarding Phase 3: uv-based install/test invocation matching
-# the project's canonical dev loop (`uv sync --extra web --extra anthropic
-# --extra mcp --group dev` + `PYTHONPATH=$PWD/src uv run pytest`).
+# the project's canonical dev loop (`uv sync --extra web --extra mcp
+# --group dev` + `PYTHONPATH=$PWD/src uv run pytest`).
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -48,7 +49,7 @@ jobs:
       # Third-party actions are pinned to a full commit SHA (supply-chain
       # hygiene: a moved tag cannot silently change what executes here). Note
       # this is NOT what fixes the 429 described below — see that note.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # ── WHY uv IS INSTALLED FROM PyPI AND NOT VIA astral-sh/setup-uv ─────────
       #
@@ -77,7 +78,7 @@ jobs:
       # that is the exact change this comment exists to prevent. It reinstates a
       # third-party codeload fetch on every job in the matrix.
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install uv (from PyPI — deliberately not astral-sh/setup-uv)
@@ -89,7 +90,7 @@ jobs:
         # and the bootstrap silently skipped on every run while the daemon
         # gained MCP as its sanctioned third-party tool path (#315). A
         # subsystem's tests skipping is not the same as passing.
-        run: uv sync --python ${{ matrix.python-version }} --extra web --extra anthropic --extra mcp --group dev
+        run: uv sync --python ${{ matrix.python-version }} --extra web --extra mcp --group dev
       - name: Assert the environment is the interpreter this matrix leg asked for
         # setup-uv took `python-version` directly, so the leg was self-evidently
         # right. Now that selection is uv's, a wrong-but-working interpreter would
@@ -114,6 +115,50 @@ jobs:
           PYTHONPATH=$PWD/src uv run pytest -m "not network" -q
           --cov --cov-report=term:skip-covered --cov-fail-under=75
 
+  # WHAT HOMEBREW INSTALLS: Python 3.14 on macOS. The `test` matrix above is
+  # Linux on 3.11-3.13, so the interpreter and OS every `brew install oara`
+  # user runs were never tested here, and 22 tests failed on a Mac while this
+  # file was green. The triage of those 22 is in the PR that added this job.
+  #
+  # A SEPARATE JOB, NOT A MATRIX LEG. Branch protection requires "test (3.11)"
+  # and "test (3.12)" by name, and adding an `os` axis to `test` would rename
+  # them to "test (3.11, ubuntu-latest)", so the required checks would never
+  # report again.
+  #
+  # NOT A REQUIRED CHECK. Whether it becomes one is the repo owner's setting,
+  # not this file's. Until then a red run here is a report about macOS; it is
+  # never a pass, so no continue-on-error.
+  #
+  # macos-15 is pinned, not macos-latest, for the same reason the actions are
+  # pinned: a label that moves changes what ran without a diff saying so.
+  test-macos:
+    name: test-macos (3.14)
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install uv (from PyPI — see the test job for why not setup-uv)
+        run: python -m pip install --upgrade uv
+      - name: Sync dependencies (the same extras and group as the test job)
+        run: uv sync --python 3.14 --extra web --extra mcp --group dev
+      - name: Assert this is Python 3.14 on macOS
+        run: >
+          uv run python -c "import sys, platform;
+          got='%d.%d' % sys.version_info[:2];
+          print('interpreter:', got, platform.system(), platform.machine());
+          sys.exit(0 if (got, platform.system()) == ('3.14', 'Darwin')
+          else f'WRONG LEG: wanted 3.14 on Darwin, got {got} on {platform.system()}')"
+      - name: Run the full suite (excluding network-dependent tests, as the test job does)
+        # No coverage floor: that gate lives on the Linux legs. -rfE lists
+        # every failure and error by id at the end of the log.
+        run: PYTHONPATH=$PWD/src uv run pytest -m "not network" -q -rfE
+
   # Lint, types and dependency advisories. A separate job so it reports its own
   # red X: folded into `test` these would be invisible behind a suite failure,
   # and they answer different questions.
@@ -131,9 +176,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv (from PyPI — matching the test job)
@@ -141,7 +186,12 @@ jobs:
       - name: Sync dependencies (same extras as the test job, plus the lint group)
         # The SAME extras the suite uses. A narrower env would type-check a
         # different import graph than the one that ships.
-        run: uv sync --extra web --extra anthropic --extra mcp --group dev --group lint
+        run: uv sync --extra web --extra mcp --group dev --group lint
+
+      - name: Tracked files (nothing under .claude/, no private machine name)
+        # Fails when a tracked file is under a .claude/ folder (an agent's private notes and settings) or holds a private
+        # machine name or home path. The names are known to the script only by digest (scripts/check_tracked_files.py).
+        run: python3 scripts/check_tracked_files.py
 
       - name: Lint (ruff, src/)
         # Config lives in pyproject [tool.ruff]; scope and next-widening plan
@@ -153,13 +203,39 @@ jobs:
         # has become clean, so the list can only shrink.
         run: uv run python scripts/mypy_gate.py
 
-      - name: Dependency advisories (pip-audit)
+      - name: Dependency advisories (pip-audit, every extra)
         # Audits the RESOLVED lock, not the loose ranges in pyproject: the lock
         # is what installs, and a range that permits a fixed version proves
         # nothing about what CI and the deploy clone actually get.
+        #
+        # EVERY EXTRA, not just the base (0.9.3). The base-only export never
+        # saw mcp, pydantic-settings, setuptools, aiohttp, strawberry-graphql
+        # or the other evals packages — 28 advisories in 8 packages sat in the
+        # lock unaudited, and the first place they surfaced was the deploy
+        # gate on the live host. The export is fully pinned (every transitive
+        # is listed), so --no-deps --disable-pip checks those exact versions
+        # without resolving or installing ~200 packages; markers are evaluated
+        # for this runner (Linux, the deploy platform).
         run: |
-          uv export --format requirements-txt --no-hashes --no-emit-project > /tmp/requirements-audit.txt
-          uv run pip-audit -r /tmp/requirements-audit.txt --progress-spinner off
+          uv export --format requirements-txt --no-hashes --no-emit-project --all-extras > /tmp/requirements-audit.txt
+          uv run pip-audit -r /tmp/requirements-audit.txt --no-deps --disable-pip --progress-spinner off
+
+      - name: A stock Mac installs from wheels (no compiler)
+        # `pip install oara-prometheus` on a Mac with no Apple command line tools must not compile anything, on the
+        # newest Python an installer may pick (uv picks 3.14 for a new user). Resolved for the Mac with wheels only,
+        # from pyproject (what a pip or uv install resolves), not the lock: a dependency that loses its macOS wheel for a
+        # new Python fails here before a user meets a compiler error. (watchdog 6.0.0 had no macOS cp314 wheel, so
+        # 0.9.18 marked it off there; 7.0 has them, and the floor is 7.0.)
+        # - The base install: Apple Silicon and Intel, macOS 13 (the oldest the app supports).
+        # - `[full]`: Apple Silicon, macOS 14 (onnxruntime, through piper-tts, ships macOS wheels for 14 and up only).
+        run: |
+          set -euo pipefail
+          for platform in aarch64-apple-darwin x86_64-apple-darwin; do
+            MACOSX_DEPLOYMENT_TARGET=13.0 uv pip compile pyproject.toml --python-platform "$platform" \
+              --python-version 3.14 --only-binary :all: --no-header -o "/tmp/wheels-$platform-base.txt"
+          done
+          MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile pyproject.toml --extra full --python-platform aarch64-apple-darwin \
+            --python-version 3.14 --only-binary :all: --no-header -o /tmp/wheels-aarch64-apple-darwin-full.txt
 
   # The security floors, actually executed. Until now they SKIPPED on every CI
   # run and had been proven only on the operator's own machine — and the files
@@ -185,15 +261,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
       - name: Install uv
         run: python -m pip install --upgrade uv
       - name: Sync dependencies
-        run: uv sync --extra web --extra anthropic --extra mcp --group dev
+        run: uv sync --extra web --extra mcp --group dev
 
       - name: Install bubblewrap and permit unprivileged namespaces
         run: |
@@ -241,6 +317,15 @@ jobs:
           printf '# placeholder for CI. No credentials. Exists so the confinement\n# floor test has a real file to be refused on.\n' > "$HOME/.config/prometheus/env"
           chmod 600 "$HOME/.config/prometheus/env"
           git clone --depth 1 "${{ github.server_url }}/${{ github.repository }}" "$HOME/prometheus-deploy"
+          # Matches the profile's `deny @{HOME}/.prometheus/data/devices.db* wl` rule: a real, EMPTY SQLite
+          # database (no devices, no tokens), so the tests can show writes refused and reads kept.
+          mkdir -p "$HOME/.prometheus/data" "$HOME/.prometheus/skills"
+          # Matches the trusted-state rules: an inert placeholder identity file the tests must be refused on.
+          printf '# placeholder for CI. Exists so the trusted-state floor test has a real file to be refused on.\n' > "$HOME/.prometheus/AGENTS.md"
+          python3 -c "import sqlite3; c = sqlite3.connect('$HOME/.prometheus/data/devices.db'); c.execute('create table ci_placeholder (x)'); c.commit()"
+          # Matches the profile's `deny @{HOME}/.prometheus/data/cron_{jobs.json,history.jsonl,undelivered.jsonl,scheduler.pid}* wl`
+          # rule: an inert, empty schedule (no jobs), so the tests can show writes, links and side files refused and reads kept.
+          printf '{"jobs": []}\n' > "$HOME/.prometheus/data/cron_jobs.json"
 
       - name: Refuse to continue if the floors are not actually active
         # THE POINT OF THE JOB. Without this, a future runner image that blocks
@@ -276,6 +361,8 @@ jobs:
             tests/test_bash_write_floor.py \
             tests/test_bash_confinement.py \
             tests/test_bash_floor_reporting.py \
+            tests/test_model_shell_floor.py \
+            tests/test_bash_confinement_auto.py \
             tests/test_bwrap_sandbox.py \
             -q -rs --no-header | tee /tmp/floors.txt
           if grep -qE "[0-9]+ skipped" /tmp/floors.txt; then
@@ -310,16 +397,29 @@ jobs:
         include:
           - leg: local
             install: wheel
+          # The plain install: a wheel with NO extras, no config, and
+          # `oara daemon` must boot into setup mode with a pairing banner.
+          # Every other row installs [full], which is why none of them saw a
+          # plain install fail to start the daemon at all (fixed in 0.9.2).
+          - leg: setup-mode
+            install: base
+          # ...and the whole first-run flow on that same plain install:
+          # setup, doctor, a CLI tool turn, the configured daemon and a REST
+          # turn. It caught what the setup-mode row cannot: the configured
+          # boot also needed an extra (the mcp SDK, via prometheus.mcp's
+          # eager __init__) until 0.9.2.
+          - leg: local
+            install: base
     env:
       UV_PYTHON_DOWNLOADS: never
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # S1 clones the source at its current SHA; a shallow checkout
           # has one, which is all it needs.
           fetch-depth: 1
       - name: Set up Python 3.12
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: FIRSTLIGHT ${{ matrix.leg }} leg (${{ matrix.install }} install)
@@ -329,3 +429,38 @@ jobs:
         run: >-
           python scripts/firstlight_harness.py --source .
           --leg ${{ matrix.leg }} --install-mode ${{ matrix.install }}
+
+  # The container image, built from the Dockerfile and RUN, on both architectures it ships for: a native
+  # amd64 runner and a native arm64 runner, so neither leg is emulated. packaging/docker/smoke_image.py
+  # does what docs/guide/docker.md tells a user to do: it pairs a fresh container in setup mode, runs
+  # `oara setup` against the FIRSTLIGHT stub model in a second container, takes one REST agent turn
+  # through the configured daemon, and checks every way the API token can arrive (minted, env, secret,
+  # and a broken secret that must stop the container). The release builds the same Dockerfile again and
+  # runs the same script before anything is published (release.yml, `image`).
+  container:
+    name: container (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image (this runner's architecture)
+        run: docker build -t prometheus:ci .
+      - name: Container smoke test
+        run: |
+          version=$(python3 -c "import re, pathlib; print(re.search(r'^__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('src/prometheus/__init__.py').read_text(), re.M).group(1))")
+          python3 packaging/docker/smoke_image.py prometheus:ci --expect-version "$version"
+      # The OpenShell sandbox image (packaging/openshell/Dockerfile) is a thin layer on the one just tested.
+      # Here it runs under plain Docker: the sandbox shape, and the daemon with all its state under /sandbox.
+      # The run inside a real OpenShell sandbox is recorded in docs/guide/openshell.md.
+      - name: Build the OpenShell sandbox image on top
+        run: docker build -f packaging/openshell/Dockerfile --build-arg BASE_IMAGE=prometheus:ci -t prometheus-sandbox:ci .
+      - name: Sandbox image smoke test (plain Docker)
+        run: python3 packaging/openshell/smoke_openshell.py --docker prometheus-sandbox:ci

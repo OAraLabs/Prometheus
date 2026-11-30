@@ -17,6 +17,11 @@ Config→Skills tab pick new skills up with no extra wiring, and the live
 
 ## The Live DOM path (phase 1)
 
+> **Not distributed yet:** this repository ships the daemon side of this
+> path — the pipeline below and its upload endpoint. The browser recorder
+> extension that captures the DOM trace is not published, so step 1 is
+> not something you can do from a public install today.
+
 1. Install the recorder extension (SkillForge Live, `chrome://extensions`
    → Load unpacked). Its upload endpoint defaults to the local daemon:
    `http://127.0.0.1:8005/api/learning/live-upload`. If your daemon has a
@@ -38,6 +43,13 @@ Config→Skills tab pick new skills up with no extra wiring, and the live
 
 Nothing leaves the machine: the trace goes browser → your daemon, and the
 DOM path needs no model at all.
+
+Everything a recording contributes to the skill — typed values, labels, page
+titles, URLs, selectors, parameter names — is written as JSON inside inline
+code (`` `"Ada Lovelace"` ``). A value can hold anything a page or a user put
+in it, including line breaks and backticks; rendered this way it stays on one
+line and can never open a code block, a heading or a list in the skill. The
+skill then passes the same code scanner every machine-written skill does.
 
 Every upload is archived under `~/.prometheus/data/recordings/<id>/`
 (events, screenshots, extracted actions, gate + verification results)
@@ -73,15 +85,29 @@ vision-derived skills **never** auto-persist. They land in
 - `GET  /api/learning/skill-drafts` — list pending drafts
 - `GET  /api/learning/skill-drafts/{id}` — content + provenance
 - `POST /api/learning/skill-drafts/{id}/accept` — persist through the
-  standard auto-skill path (optionally with edited content)
+  standard auto-skill path (optionally with edited content). If a skill
+  with the draft's name is already served, the answer is **409** naming it
+  and the draft stays pending; accept again with `{"replace": true}` to
+  serve the draft under that name instead, or rename the draft. A replace
+  archives auto skills only: every auto skill file serving that name goes
+  to `skills/auto/archive/`, and the draft is written in its place. A
+  builtin skill, or one of your own in `~/.prometheus/skills/`, is never
+  archived or changed; the draft is served instead
 - `POST /api/learning/skill-drafts/{id}/reject` — archived to
   `drafts/.rejected/`, never deleted
+
+A browser recording (and a teacher-escalation skill) whose name is already
+served is not written either: it becomes a draft here too — the upload
+answers `"status": "draft"` with its `draft_id` — so a person decides
+between replacing and renaming. Nothing machine-written replaces a live
+skill on its own.
 
 ## The new-VLM ritual: bakeoff before enablement
 
 Before pointing video ingestion at a new vision model, score it against
-the annotated session corpus (videos + hand-written golden SKILL.md
-files; the SkillForge corpus lives at `oara-4090:~/projects/skillforge`):
+an annotated session corpus (videos + hand-written golden SKILL.md
+files; the SkillForge corpus is not published, so point `--corpus` at
+your own):
 
 ```bash
 oara bakeoff-vlm \

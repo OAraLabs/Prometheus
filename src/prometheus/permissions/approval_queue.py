@@ -8,19 +8,43 @@ for the response (with timeout).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 from uuid import uuid4
 
+from prometheus.engine.tool_context import RUN_SESSION
+from prometheus.permissions import approver as _approver
+from prometheus.permissions.approver import Approver
 from prometheus.permissions.argument_view import (
+    MAX_ARGUMENTS,
     format_arguments,
-    redact_arguments,
+    render_arguments,
+    view_was_cut,
 )
+from prometheus.permissions.critical import is_critical
 
 logger = logging.getLogger(__name__)
+
+
+#: The one shape of a request id, minted by :func:`new_request_id` for every queue (the approval queue, the
+#: computer-use channel, hold lifts). The REST approve and deny routes take nothing else (web/server.py).
+_REQUEST_ID = re.compile(r"[0-9a-f]{8}")
+
+
+def new_request_id() -> str:
+    """A fresh request id: 8 lowercase hex characters."""
+    return uuid4().hex[:8]
+
+
+def is_request_id(value: Any) -> bool:
+    """Is *value* a request id as :func:`new_request_id` makes them? Not ``all``, not a scope word, nothing else."""
+    return isinstance(value, str) and _REQUEST_ID.fullmatch(value) is not None
 
 
 #: SPRINT-CONSENT Phase 4. Was 300 (5 minutes), and the field incident is the
@@ -75,6 +99,45 @@ class PendingAction:
     #: mapping rather than pre-rendered text so each surface (Telegram prose,
     #: Beacon's card) formats it for its own width.
     arguments: "dict[str, Any] | None" = None
+    #: A desktop task's prompt (computer-use v1.1, the door): which task and
+    #: which chat session asked. None for a request raised outside any task.
+    task_id: str | None = None
+    #: The conversation that raised this request: a desktop prompt names it, and
+    #: every other request is stamped at creation with the run in progress
+    #: (``engine.tool_context.RUN_SESSION``), None outside a run. It is NOT on the
+    #: wire (``serialize_pending`` still adds it only for a desktop prompt): it is
+    #: how a scoped device is shown, and may answer, only its own sessions' calls.
+    session_id: str | None = None
+    #: APPROVE-ONCE ONLY. A door prompt never offers a lasting scope: one
+    #: "always" on "Click the push button 'Send'" would mint a grant for every
+    #: session, surface and origin, and outlive the binding (W2). The binding
+    #: is the lasting consent; ``prospective_extents`` offers nothing and the
+    #: channel refuses any scope but once.
+    once_only: bool = False
+    #: The length of the text a desktop action would type, counted from the
+    #: RAW text. What a stored or backfilled copy carries instead of the text
+    #: itself (computer-use v1.1 §5.2.2).
+    text_chars: int | None = None
+    #: A spawned WORKER's request (PR-6, #704): which worker asked. It is filed
+    #: under the worker's parent conversation (``session_id``) and is
+    #: approve-once only — the worker's gate is not this one, so a lasting
+    #: grant here would grant nothing. Not ``task_id``: that means a DESKTOP
+    #: prompt, with the desktop's own approval rules.
+    worker_task_id: str | None = None
+    #: A request to LIFT A DEVICE'S HOLD (permissions/hold_lifts.py): which device. Approve-once, answered only
+    #: by a person, never by "approve all"; the hold stands until then.
+    hold_device_id: str | None = None
+    #: The arguments were cut or masked when captured (``argument_view.view_was_cut``): what a surface shows
+    #: is not the whole call, so it is answered in the app (``permissions/critical.py``).
+    arguments_cut: bool = False
+    #: Something a person would want to see was NOT sent (``argument_view.RenderedArguments.left_out``: an argument named
+    #: ``_x`` left out, a value cut, an overflow, a worker's unsent arguments; a mask alone is not). This is the wire's
+    #: ``arguments_cut`` (``serialize_pending``); the field above is the broader "answer it in the app" reason.
+    arguments_left_out: bool = False
+    #: What the owner's critical lists matched at capture, from the RAW arguments (``CriticalRules.matches``).
+    critical_matches: tuple[str, ...] = ()
+    #: The chat the prompt went to (Telegram), so a withdrawal is told where the request was asked. None: no chat.
+    notify_chat: Any = None
     _event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _result: ApprovalResult = ApprovalResult.TIMEOUT
 
@@ -152,6 +215,7 @@ def stored_scope_for(verb: str) -> str:
 def derive_grant(
     action: PendingAction, root: str | None = None, *,
     verb: str = SCOPE_ONCE,
+    granted_by: dict[str, str] | None = None,
 ):
     """Build the Grant a scoped approval would remember, or None.
 
@@ -172,7 +236,7 @@ def derive_grant(
     """
     from pathlib import Path as _Path
 
-    from prometheus.permissions.checker import Grant
+    from prometheus.permissions.checker import Grant, is_single_invocation
     from prometheus.permissions.computer_extent import COMPUTER_ACTION_KIND
 
     extent = action.grant_computer_action
@@ -202,6 +266,7 @@ def derive_grant(
             value=extent.value,
             tool_name=action.tool_name,
             request_id=action.request_id,
+            granted_by=granted_by,
             # An app:verb:delivery extent covers exactly itself. There is no
             # wider version of it to opt into, so `… here` cannot widen it.
             widened=False,
@@ -214,6 +279,7 @@ def derive_grant(
             value=str(_Path(root).expanduser().resolve()),
             tool_name=action.tool_name,
             request_id=action.request_id,
+            granted_by=granted_by,
             # A root IS a subtree by construction — that is what a root means.
             widened=True,
             scope=stored_scope_for(verb),
@@ -245,6 +311,7 @@ def derive_grant(
             value=value,
             tool_name=action.tool_name,
             request_id=action.request_id,
+            granted_by=granted_by,
             # The one place that KNOWS. describe() used to rediscover this
             # with a stat and got it wrong whenever the directory did not
             # exist yet — which, for a widening approval, is the usual case,
@@ -253,12 +320,16 @@ def derive_grant(
             widened=bool(widen),
             scope=stored_scope_for(verb),
         )
-    if action.grant_command:
+    if action.grant_command and is_single_invocation(action.grant_command):
+        # A chained or substituting command is not offered: Grant.matches refuses it, so "always" would promise a
+        # remembered approval that never applies and write a dead row to the config. It falls through to rule 4:
+        # approve once, remember nothing, and say so.
         return Grant(
             kind="command_prefix",
             value=action.grant_command,
             tool_name="bash",
             request_id=action.request_id,
+            granted_by=granted_by,
             scope=stored_scope_for(verb),
         )
     # SPRINT-CONSENT Phase 1 — RULE 4 PRODUCES NO GRANT.
@@ -314,6 +385,8 @@ def prospective_extents(action: PendingAction) -> dict[str, str]:
     Keys are the scope verbs; a verb is ABSENT when it would create no grant.
     """
     out: dict[str, str] = {}
+    if getattr(action, "once_only", False):
+        return out  # a door prompt offers no lasting scope (W2)
     if derive_grant(action) is None:
         return out
     # Derived from GRANT_SCOPES, never hand-listed — a verb added there is
@@ -367,6 +440,10 @@ class ApprovalQueue:
     constructor argument now, so that queue can no longer be built.
     """
 
+    #: True on a channel that exists for prompts of its OWN kind (desktop tasks, hold lifts) and answers them only
+    #: through a person check. ``worker_queue`` prefers a queue where this is False.
+    own_prompts_only = False
+
     def __init__(
         self,
         *,
@@ -404,10 +481,58 @@ class ApprovalQueue:
         self._timeout = timeout_seconds
         self._default_chat_id = default_chat_id
         self.pending: dict[str, PendingAction] = {}
+        # Where each request came from, kept after the request leaves ``pending`` so a resolution frame is
+        # routed exactly like the request's: request id -> (session id or None, is a desktop prompt).
+        self._origins: OrderedDict[str, tuple[str | None, bool]] = OrderedDict()
+        # How each request ENDED, kept after it leaves ``pending`` (as ``_origins``), so a late answer is told why it
+        # acts on nothing: request id -> (resolution, detail): approved / denied / expired / withdrawn (+ the reason).
+        self._finished: OrderedDict[str, tuple[str, str]] = OrderedDict()
         # Late-wired SignalBus (daemon.py sets it after the bus exists, same
         # pattern as extractor/skill_creator). While None, emission silently
         # skips — behavior identical to pre-push-approval builds.
         self.signal_bus = None
+
+    #: How many requests' origins are remembered. A request lives minutes; this is a ring, not an archive.
+    ORIGINS_REMEMBERED = 512
+
+    def _register(self, action: PendingAction) -> None:
+        """Make *action* pending, and remember where it came from.
+
+        The one place a request becomes pending (the desktop channel, a subclass, uses it too), so the origin
+        log cannot miss one. Who may SEE a request (a scoped device sees its own sessions', over REST and over
+        the WebSocket) is decided from this: ``origin_of``.
+        """
+        self.pending[action.request_id] = action
+        self._origins[action.request_id] = (action.session_id, action.task_id is not None)
+        self._origins.move_to_end(action.request_id)
+        while len(self._origins) > self.ORIGINS_REMEMBERED:
+            self._origins.popitem(last=False)
+
+    def _remember_end(self, request_id: str, resolution: str, detail: str = "") -> None:
+        self._finished[request_id] = (resolution, detail)
+        self._finished.move_to_end(request_id)
+        while len(self._finished) > self.ORIGINS_REMEMBERED:
+            self._finished.popitem(last=False)
+
+    def _critical_rules(self) -> Any:
+        """The owner's critical lists (``push.critical_*``); the launcher sets them, the defaults otherwise."""
+        rules = getattr(self, "critical_rules", None)
+        if rules is None:
+            from prometheus.permissions.critical import CriticalRules
+
+            rules = CriticalRules()
+        return rules
+
+    def finished(self, request_id: str) -> tuple[str, str] | None:
+        """``(resolution, detail)`` for a request this queue raised and that has ended (``approved``, ``denied``,
+        ``expired`` or ``withdrawn`` with its reason), or None if it is still pending, never existed here, or is
+        older than the log. A restart forgets everything: the queue lives in memory."""
+        return self._finished.get(request_id)
+
+    def origin_of(self, request_id: str) -> tuple[str | None, bool] | None:
+        """``(session id, is a desktop prompt)`` for a request this queue raised, or None if it never did
+        (or it is older than the log). Outlives the pending entry."""
+        return self._origins.get(request_id)
 
     def serialize_pending(self, action: PendingAction) -> dict:
         """The canonical wire shape of one pending request.
@@ -457,10 +582,32 @@ class ApprovalQueue:
             "created_at": action.created_at,
             "expires_at": self.expires_at(action),
             "extents": prospective_extents(action),
+            # Answer in the app, never from a notification (permissions/critical.py). Computed HERE, once, so the
+            # REST list, the approval_pending frame and the push cannot disagree.
+            "critical": is_critical(action),
             # Already redacted and truncated (see PendingAction.arguments).
             # None means "this call had no arguments worth showing", which is
             # different from {} and Beacon may render the difference.
             "arguments": action.arguments,
+            # ONLY when something a person would want to see was not sent (a key left out, a value cut, an overflow, a
+            # worker's unsent arguments), and absent otherwise, never false: a client that does not know the field
+            # reads nothing, and a call with nothing left out is as before. A mask alone is not one (the value is
+            # there, and says ``***``).
+            **({"arguments_cut": True} if action.arguments_left_out else {}),
+            # A desktop task's prompt says which task and session asked, and
+            # that it is approve-once. ABSENT for every other request, so no
+            # existing payload changes shape.
+            **({"task_id": action.task_id, "session_id": action.session_id,
+                "once_only": True, "text_chars": action.text_chars,
+                "extent": (action.grant_computer_action.value
+                           if action.grant_computer_action is not None
+                           else None)}
+               if action.task_id is not None else {}),
+            # A spawned worker's request: which worker, which conversation,
+            # approve once. ABSENT for every other request.
+            **({"worker_task_id": action.worker_task_id, "session_id": action.session_id,
+                "once_only": True}
+               if action.worker_task_id is not None else {}),
         }
 
     async def _emit(self, kind: str, payload: dict) -> None:
@@ -506,6 +653,16 @@ class ApprovalQueue:
         """
         return action.created_at + self._timeout
 
+    #: A worker's time-limit clock: ``task_id -> async context manager`` that stops the clock while it is open (the task
+    #: manager's ``waiting_for_approval``, bound by the worker approval route). While a WORKER's request waits for a
+    #: person, its clock is stopped, so the wait never counts against its limit. None: nothing to stop.
+    worker_clock: Any = None
+
+    def _worker_clock_for(self, action: PendingAction) -> Any:
+        if self.worker_clock is None or action.worker_task_id is None:
+            return contextlib.nullcontext()
+        return self.worker_clock(action.worker_task_id)
+
     async def request_approval(
         self,
         tool_name: str,
@@ -515,8 +672,17 @@ class ApprovalQueue:
         grant_command: str | None = None,
         grant_computer_action: Any | None = None,
         arguments: dict[str, Any] | None = None,
+        *,
+        once_only: bool = False,
+        worker_task_id: str | None = None,
+        session_id: str | None = None,
     ) -> ApprovalResult:
         """Queue an action for user approval.
+
+        *worker_task_id* / *session_id* / *once_only* file a spawned worker's
+        request under the conversation that spawned it, approve-once (see
+        ``PendingAction.worker_task_id``). *session_id* defaults to the run in
+        progress.
 
         Sends a Telegram message and waits for /approve or /deny response.
         Returns APPROVED, DENIED, or TIMEOUT.
@@ -547,7 +713,16 @@ class ApprovalQueue:
         is identical to ``/approve`` and is pure noise carrying a multi-request
         verb, so it is omitted rather than described.
         """
-        request_id = uuid4().hex[:8]
+        if arguments and len(arguments) > MAX_ARGUMENTS:
+            # A call with this many arguments cannot be shown to a person, and an agent chooses their names: it is refused,
+            # not approved on a view that leaves some out.
+            logger.warning("approval for %s refused: %d arguments cannot be shown", tool_name, len(arguments))
+            return ApprovalResult.DENIED
+        request_id = new_request_id()
+        # A desktop action (the gate passes its extent) carries three validated handles on every call: left out of its view.
+        rendered = render_arguments(arguments, wire=worker_task_id is not None,
+                                    desktop=grant_computer_action is not None)
+        view = rendered.view
         action = PendingAction(
             request_id=request_id,
             tool_name=tool_name,
@@ -560,82 +735,121 @@ class ApprovalQueue:
             # row) renders the same already-safe mapping and none of them can
             # forget to scrub. Storing the raw dict and scrubbing per surface
             # is how one surface ends up echoing a secret.
-            arguments=redact_arguments(arguments),
+            arguments=view,
+            # What the view itself says it masked, cut or left out: the ⚠ line or the overflow row (argument_view).
+            arguments_cut=view_was_cut(view),
+            arguments_left_out=rendered.left_out,
+            critical_matches=self._critical_rules().matches(tool_name, arguments, grant_file_path),
+            session_id=session_id or RUN_SESSION.get(),
+            once_only=once_only,
+            worker_task_id=worker_task_id,
+            notify_chat=chat_id or self._default_chat_id,
         )
-        self.pending[request_id] = action
-        await self._emit("approval_pending", self.serialize_pending(action))
+        self._register(action)
+        # From here the request is listed, so EVERY way out of this call must end it: the signal and the chat notice
+        # below are awaits too, and a cancelled asker (a worker whose call dropped or whose process ended) used to
+        # leave the entry pending in the window before the wait began: listed, unanswerable, nothing to pop it.
+        try:
+            await self._emit("approval_pending", self.serialize_pending(action))
 
-        # Send notification via Telegram
-        target_chat = chat_id or self._default_chat_id
-        if self._telegram and target_chat:
-            # The bare forms lead: when this is the only pending request the
-            # id is optional, and copying an 8-hex id back is precisely the
-            # friction that made operators type `/approve` alone and get
-            # usage text instead of an approval.
-            # Each scope verb is offered WITH the extent it would grant.
-            # "session" is gone: there is one gate per process and _grants is
-            # never cleared, so it never meant a session — "until restart" is
-            # the true boundary and states it at consent time.
-            # PRESENTATION ONLY — ``prospective_extents`` is unchanged and is
-            # still the single source of the extents. What moved is WHERE they
-            # are rendered.
-            #
-            # The prompt carried all four verb+extent lines on EVERY request:
-            # eleven non-blank lines, four of them repeating the same two
-            # paths twice each. Grants are rare and approve-once is common, so
-            # the common case was paying the rare case's cost every time.
-            #
-            # The four lines now live behind ``/remember``, which reproduces
-            # them verbatim. ⚠ THE VERB AND ITS EXTENT STAY ON ONE LINE, there
-            # and here — that is the property this sprint exists to hold
-            # (consent obtained under a false description), and a menu that
-            # named the verbs while deferring their extents to a second round
-            # trip would reintroduce exactly the defect. The round trip costs
-            # a message only when a lasting grant is actually wanted.
-            extents = prospective_extents(action)
-            lines = [
-                "Permission requested:",
-                f"Tool: {tool_name}",
-                f"Action: {description}",
-            ]
-            # THE ARGUMENTS BEING APPROVED. Above the verbs, not below them:
-            # for `type_text` the arguments ARE the decision, and a prompt
-            # that puts the answer options before the thing being decided
-            # invites the reflex answer. Already redacted and truncated at
-            # construction — `action.arguments` is never raw.
-            arg_lines = format_arguments(action.arguments)
-            if arg_lines:
-                lines.append("With:")
-                lines.extend(arg_lines)
-            lines += [
-                "",
-                "/approve — approve this ONCE (or /deny)",
-            ]
-            if extents:
-                lines.append(
-                    "/remember — options that create a lasting grant"
-                )
-            # ``/approve all`` is offered ONLY when it differs from
-            # ``/approve``, and never without its extent. See the module note
-            # on why it is not hidden behind /remember: it creates no grant.
-            n_pending = len(self.pending)
-            if n_pending > 1:
-                lines.append(
-                    f"/approve all — approve the {n_pending} pending requests, "
-                    f"once each; creates no lasting grant"
-                )
-            lines += [
-                "",
-                f"Expires in {_humanise_window(self._timeout)} if unanswered.",
-                f"id: {request_id} (only needed if several are pending)",
-            ]
-            msg = "\n".join(lines)
-            try:
-                await self._telegram.send(target_chat, msg, parse_mode=None)
-            except Exception as exc:
-                logger.warning("Failed to send approval request: %s", exc)
+            # Send notification via Telegram
+            target_chat = chat_id or self._default_chat_id
+            if self._telegram and target_chat:
+                # The bare forms lead: when this is the only pending request the
+                # id is optional, and copying an 8-hex id back is precisely the
+                # friction that made operators type `/approve` alone and get
+                # usage text instead of an approval.
+                # Each scope verb is offered WITH the extent it would grant.
+                # "session" is gone: there is one gate per process and _grants is
+                # never cleared, so it never meant a session — "until restart" is
+                # the true boundary and states it at consent time.
+                # PRESENTATION ONLY — ``prospective_extents`` is unchanged and is
+                # still the single source of the extents. What moved is WHERE they
+                # are rendered.
+                #
+                # The prompt carried all four verb+extent lines on EVERY request:
+                # eleven non-blank lines, four of them repeating the same two
+                # paths twice each. Grants are rare and approve-once is common, so
+                # the common case was paying the rare case's cost every time.
+                #
+                # The four lines now live behind ``/remember``, which reproduces
+                # them verbatim. ⚠ THE VERB AND ITS EXTENT STAY ON ONE LINE, there
+                # and here — that is the property this sprint exists to hold
+                # (consent obtained under a false description), and a menu that
+                # named the verbs while deferring their extents to a second round
+                # trip would reintroduce exactly the defect. The round trip costs
+                # a message only when a lasting grant is actually wanted.
+                extents = prospective_extents(action)
+                lines = [
+                    "Permission requested:",
+                    f"Tool: {tool_name}",
+                    f"Action: {description}",
+                ]
+                # THE ARGUMENTS BEING APPROVED. Above the verbs, not below them:
+                # for `type_text` the arguments ARE the decision, and a prompt
+                # that puts the answer options before the thing being decided
+                # invites the reflex answer. Already redacted and truncated at
+                # construction — `action.arguments` is never raw.
+                arg_lines = format_arguments(action.arguments)
+                if arg_lines:
+                    lines.append("With:")
+                    lines.extend(arg_lines)
+                lines += [
+                    "",
+                    "/approve — approve this ONCE (or /deny)",
+                ]
+                if extents:
+                    lines.append(
+                        "/remember — options that create a lasting grant"
+                    )
+                # ``/approve all`` is offered ONLY when it differs from
+                # ``/approve``, and never without its extent. See the module note
+                # on why it is not hidden behind /remember: it creates no grant.
+                n_pending = len(self.pending)
+                if n_pending > 1:
+                    lines.append(
+                        f"/approve all — approve the {n_pending} pending requests, "
+                        f"once each; creates no lasting grant"
+                    )
+                lines += [
+                    "",
+                    f"Expires in {_humanise_window(self._timeout)} if unanswered.",
+                    f"id: {request_id} (only needed if several are pending)",
+                ]
+                msg = "\n".join(lines)
+                try:
+                    await self._telegram.send(target_chat, msg, parse_mode=None)
+                except Exception as exc:
+                    logger.warning("Failed to send approval request: %s", exc)
 
-        # Wait for response or timeout
+            # Wait for response or timeout. The pop is in a FINALLY (D14): a
+            # caller cancelled while it waited — a stopped desktop task, a
+            # shut-down turn — used to leave its request pending forever, still
+            # answerable, with nothing waiting on the answer.
+            async with self._worker_clock_for(action):
+                await self._wait_for_answer(action, request_id, target_chat)
+        except BaseException:
+            # The asker was cancelled (a CancelledError is not an Exception), or failed, before or while it waited:
+            # the turn that raised this request ended (a stopped turn, a parent whose subagent was waiting, a
+            # shut-down loop, a worker whose call dropped). Nothing is left to act on an answer, so say so the way a
+            # worker's end does (``withdraw``): every client drops the card, the chat that was asked is told, and a
+            # resolution row is written. A request that already has an answer keeps it (``withdraw`` leaves it).
+            await self._withdraw_asker_gone(request_id)
+            raise
+        finally:
+            self.pending.pop(request_id, None)
+        return action._result
+
+    async def _withdraw_asker_gone(self, request_id: str) -> None:
+        """Withdraw a request whose asker was cancelled. Shielded, and never raises: this runs on the way out of a
+        cancelled task, and failing to tell the clients must not mask the cancellation."""
+        try:
+            await asyncio.shield(self.withdraw(request_id, why=ASKER_ENDED_REASON))
+        except Exception:  # noqa: BLE001 - best effort on the way out
+            logger.warning("could not withdraw approval %s after its asker ended", request_id, exc_info=True)
+
+    async def _wait_for_answer(self, action: PendingAction, request_id: str,
+                               target_chat) -> None:
         try:
             await asyncio.wait_for(action._event.wait(), timeout=self._timeout)
         except asyncio.TimeoutError:
@@ -650,14 +864,11 @@ class ApprovalQueue:
             from prometheus.permissions.audit import AuditDecision
 
             self._audit_resolution(action, AuditDecision.CONFIRM_TIMEOUT)
+            self._remember_end(request_id, "expired")
             await self._notify_expiry(action, target_chat)
             await self._emit("approval_resolved", {
                 "request_id": request_id, "resolution": "expired",
             })
-
-        # Clean up
-        self.pending.pop(request_id, None)
-        return action._result
 
     async def _notify_expiry(self, action: PendingAction, chat_id) -> None:
         """Tell the operator the window closed, and what it was for."""
@@ -685,6 +896,7 @@ class ApprovalQueue:
         *,
         scope: str | None = None,
         grant=None,
+        by=None,
     ) -> None:
         """Write the resolution row. SPRINT-CONSENT Phase 3.
 
@@ -723,15 +935,31 @@ class ApprovalQueue:
                 trust_level=getattr(gate, "_mode_trust_level", lambda: 0)(),
                 reason=f"{decision.value}: " + ", ".join(bits),
                 tool_input=target or None,
+                # WHO answered (W4, record step). The column existed all
+                # along and this row never filled it. None only on expiry,
+                # where nobody answered.
+                user_id=by.label if by is not None else None,
             )
         except Exception:  # pragma: no cover - audit must not mask a decision
             logger.debug("approval audit write failed", exc_info=True)
 
     async def approve(
-        self, request_id: str, *, scope: str | None = None, grant=None
+        self, request_id: str, *, by: Approver,
+        scope: str | None = None, grant=None,
     ) -> bool:
-        """Approve a pending action. Returns True if found and approved."""
+        """Approve a pending action. Returns True if found and approved.
+
+        ``by`` is REQUIRED: every answer records who gave it (W4). A chat
+        gateway's answer counts only when it is the owner's
+        (:attr:`Approver.not_the_owner`): the backstop for any path that
+        reaches the queue without the /approve core's own check. REST answers
+        are not refused here.
+        """
         from prometheus.permissions.audit import AuditDecision
+
+        if by.not_the_owner:
+            logger.warning("approval %s: refused an answer from %s, who is not the owner", request_id, by.label)
+            return False
 
         # BEFORE any mutation, so a raise leaves the request PENDING and it
         # times out into a denial rather than half-resolving. Unreachable
@@ -749,33 +977,307 @@ class ApprovalQueue:
                     f"returning True -- which is what made this silent."
                 )
         action = self.pending.get(request_id)
-        if action is None:
+        if action is None or request_id in self._finished:
+            # Gone, or already answered and waiting for its waiter to pop it: a second answer resolves nothing.
+            return False
+        # ACP IS A LOWER-TRUST CHANNEL (the approval rule, decided 2026-11-25).
+        # A paired ACP client may approve ordinary actions; anything CRITICAL
+        # (permissions/critical.py — desktop, hold lifts, cut arguments, long
+        # descriptions, the owner's critical lists) is answered only from a
+        # paired Beacon device or the owner's chat, never over ACP. Refused
+        # HERE, in the one queue every surface reaches, so no route can forget
+        # it; the request stays PENDING for a person to answer.
+        if by.kind == _approver.ACP and is_critical(action):
+            logger.warning("approval %s: refused a CRITICAL approval over ACP from %s", request_id, by.label)
+            return False
+        # ACP APPROVALS ARE ONCE ONLY (D13 amended 2026-11-26). An ACP answer
+        # never carries a lasting scope and never creates a remembered grant:
+        # lasting grants come only from Beacon or the owner's chat. Refused
+        # here, before any mutation, so no surface can mint or persist a grant
+        # from an ACP answer — the request stays PENDING for a person.
+        if by.kind == _approver.ACP and ((scope is not None and scope != SCOPE_ONCE) or grant is not None):
+            logger.warning("approval %s: refused a lasting scope/grant over ACP from %s", request_id, by.label)
             return False
         action._result = ApprovalResult.APPROVED
         action._event.set()
+        self._remember_end(request_id, "approved")
         self._audit_resolution(
-            action, AuditDecision.CONFIRM_APPROVED, scope=scope, grant=grant
+            action, AuditDecision.CONFIRM_APPROVED, scope=scope, grant=grant,
+            by=by,
         )
         await self._emit("approval_resolved", {
             "request_id": request_id, "resolution": "approved", "scope": scope,
+            "approved_by": by.to_record(),
         })
         return True
 
-    async def deny(self, request_id: str) -> bool:
-        """Deny a pending action. Returns True if found and denied."""
+    async def deny(self, request_id: str, *, by: Approver) -> bool:
+        """Deny a pending action. Returns True if found and denied.
+
+        ``by`` is REQUIRED, as for :meth:`approve`, and a chat gateway's
+        answer counts only when it is the owner's.
+        """
         from prometheus.permissions.audit import AuditDecision
 
+        if by.not_the_owner:
+            logger.warning("approval %s: refused a denial from %s, who is not the owner", request_id, by.label)
+            return False
         action = self.pending.get(request_id)
-        if action is None:
+        if action is None or request_id in self._finished:
             return False
         action._result = ApprovalResult.DENIED
         action._event.set()
-        self._audit_resolution(action, AuditDecision.CONFIRM_REJECTED)
+        self._remember_end(request_id, "denied")
+        self._audit_resolution(action, AuditDecision.CONFIRM_REJECTED, by=by)
         await self._emit("approval_resolved", {
             "request_id": request_id, "resolution": "denied",
+            "denied_by": by.to_record(),
         })
         return True
 
     def list_pending(self) -> list[PendingAction]:
-        """Return all pending approval requests."""
-        return list(self.pending.values())
+        """Return all pending approval requests: those with no answer yet.
+
+        A request that has an answer is not pending, whether or not its waiter has popped it from ``pending`` yet
+        (``_finished`` holds it from the moment it is answered, expired or withdrawn), so a client is never shown a
+        card that cannot be answered."""
+        return [a for rid, a in self.pending.items() if rid not in self._finished]
+
+    # -- withdrawal: the asker is gone ------------------------------------------------------------------------------
+
+    async def withdraw(self, request_id: str, *, why: str) -> bool:
+        """End a pending request because whatever asked can no longer act on an answer (a worker that ended, a daemon
+        going down). True if it was pending.
+
+        It resolves as a DENIAL for anything still waiting on it: there is deliberately no new ``ApprovalResult``,
+        because callers check DENIED and TIMEOUT and read anything else as approved. Everyone is told it is gone:
+        ``approval_resolved`` with ``resolution: "withdrawn"`` and *why* (every client drops the card), a notice to the
+        chat that was asked, and a resolution row. A later approve or deny finds nothing (``finished`` says why).
+        """
+        from prometheus.permissions.approver import in_process
+        from prometheus.permissions.audit import AuditDecision
+
+        action = self.pending.pop(request_id, None)
+        if action is None:
+            return False
+        if request_id in self._finished:
+            # Already answered (or expired) and only waiting for its waiter to pop it: that answer stands. A
+            # withdrawal must not turn an approval into a denial after the fact, or tell clients a second story.
+            return False
+        action._result = ApprovalResult.DENIED
+        action._event.set()
+        self._remember_end(request_id, "withdrawn", why)
+        self._audit_resolution(action, AuditDecision.CONFIRM_REJECTED, by=in_process(f"withdrawn: {why}"))
+        logger.info("approval %s withdrawn (%s)", request_id, why)
+        await self._notify_withdrawn(action, why)
+        await self._emit("approval_resolved", {"request_id": request_id, "resolution": "withdrawn", "reason": why})
+        return True
+
+    async def withdraw_worker(self, worker_task_id: str, *, why: str) -> list[str]:
+        """Withdraw every pending request a worker raised (its process ended). Returns their ids."""
+        ids = [a.request_id for a in list(self.pending.values()) if a.worker_task_id == worker_task_id]
+        return [rid for rid in ids if await self.withdraw(rid, why=why)]
+
+    async def withdraw_all(self, *, why: str) -> list[str]:
+        """Withdraw everything pending (the daemon is going down). Returns the ids."""
+        return [rid for rid in list(self.pending) if await self.withdraw(rid, why=why)]
+
+    async def _notify_withdrawn(self, action: PendingAction, why: str) -> None:
+        chat_id = action.notify_chat
+        if not (self._telegram and chat_id):
+            return
+        msg = (f"Approval WITHDRAWN — {why}.\n"
+               f"Tool: {action.tool_name}\n"
+               f"Request {action.request_id} is no longer active, and the action did NOT run. "
+               f"There is nothing left to approve.")
+        try:
+            await self._telegram.send(chat_id, msg, parse_mode=None)
+        except Exception as exc:  # pragma: no cover - notify is best-effort
+            logger.warning("Failed to send approval-withdrawn notice: %s", exc)
+
+
+#: Why everything still pending is withdrawn when the daemon stops (a restart re-execs it: the queue is memory only).
+SHUTDOWN_REASON = "the daemon is shutting down"
+
+#: Why a request is withdrawn when whatever was waiting on it is cancelled (a turn that ended, a parent of a subagent).
+ASKER_ENDED_REASON = "the turn that asked ended"
+
+
+async def withdraw_pending_for_shutdown(queues: Any, why: str = SHUTDOWN_REASON) -> None:
+    """The graceful shutdown's step: every queue withdraws what is pending, while Telegram and the sockets can still
+    say so. Never raises (a shutdown must finish), and each queue is tried whatever another did."""
+    for queue in queues or ():
+        withdraw_all = getattr(queue, "withdraw_all", None)
+        if withdraw_all is None:
+            continue
+        try:
+            await asyncio.wait_for(withdraw_all(why=why), timeout=5)
+        except Exception:  # noqa: BLE001 - best effort on the way down
+            logger.warning("could not withdraw pending approvals at shutdown", exc_info=True)
+
+
+class ApprovalQueues:
+    """Two queues, one answer surface (computer-use v1.1, the door).
+
+    Desktop prompts live in their own queue — the computer approval channel
+    (``computer/approvals.py``) — so the operator's
+    ``security.approval_queue.enabled`` keeps its meaning for every other
+    tool. But a person answers both from the same ``/approve``, ``/deny``,
+    ``/pending`` and ``POST /api/approvals/{id}/...``, so the surfaces are
+    handed this instead of either queue: it shows both queues' pending
+    requests and sends each answer to the queue that holds it.
+
+    Built ONLY when computer use is on. Off, every surface gets exactly the
+    queue it had before.
+
+    ``pending`` is a merged SNAPSHOT (a plain dict, as readers expect); write
+    to the owning queue, never to it.
+    """
+
+    def __init__(self, *queues: Any) -> None:
+        self._queues = [q for q in queues if q is not None]
+        if not self._queues:
+            raise ValueError("ApprovalQueues needs at least one queue")
+
+    @property
+    def queues(self) -> list[Any]:
+        return list(self._queues)
+
+    @property
+    def pending(self) -> dict[str, PendingAction]:
+        merged: dict[str, PendingAction] = {}
+        for q in self._queues:
+            merged.update(getattr(q, "pending", {}) or {})
+        return merged
+
+    def owner_of(self, request_id: str) -> Any | None:
+        for q in self._queues:
+            if request_id in (getattr(q, "pending", {}) or {}):
+                return q
+        return None
+
+    def origin_of(self, request_id: str) -> tuple[str | None, bool] | None:
+        """The first queue that knows where this request came from (see ``ApprovalQueue.origin_of``)."""
+        for q in self._queues:
+            found = getattr(q, "origin_of", lambda _rid: None)(request_id)
+            if found is not None:
+                return found
+        return None
+
+    def list_pending(self) -> list[PendingAction]:
+        """Each queue's own pending requests (its ``list_pending`` leaves out any that already has an answer)."""
+        merged: dict[str, PendingAction] = {}
+        for q in self._queues:
+            lister = getattr(q, "list_pending", None)
+            if lister is not None:
+                merged.update({a.request_id: a for a in lister()})
+        return list(merged.values())
+
+    @property
+    def _security_gate(self) -> Any:
+        return getattr(self._queues[0], "_security_gate", None)
+
+    @property
+    def signal_bus(self) -> Any:
+        return getattr(self._queues[0], "signal_bus", None)
+
+    @property
+    def timeout_seconds(self) -> float:
+        return self._queues[0].timeout_seconds
+
+    def _for(self, action: PendingAction) -> Any:
+        return self.owner_of(action.request_id) or self._queues[0]
+
+    def serialize_pending(self, action: PendingAction) -> dict:
+        return self._for(action).serialize_pending(action)
+
+    def expires_at(self, action: PendingAction) -> float:
+        return self._for(action).expires_at(action)
+
+    async def approve(self, request_id: str, *, by: Approver,
+                      scope: str | None = None, grant=None) -> bool:
+        owner = self.owner_of(request_id)
+        if owner is None or by.not_the_owner:  # the desktop channel included: a chat answer is the owner's or nothing
+            return False
+        return await owner.approve(request_id, by=by, scope=scope, grant=grant)
+
+    async def deny(self, request_id: str, *, by: Approver) -> bool:
+        owner = self.owner_of(request_id)
+        if owner is None or by.not_the_owner:
+            return False
+        return await owner.deny(request_id, by=by)
+
+    def finished(self, request_id: str) -> tuple[str, str] | None:
+        for q in self._queues:
+            found = getattr(q, "finished", lambda _rid: None)(request_id)
+            if found is not None:
+                return found
+        return None
+
+    async def withdraw_worker(self, worker_task_id: str, *, why: str) -> list[str]:
+        withdrawn: list[str] = []
+        for q in self._queues:
+            withdrawn += await q.withdraw_worker(worker_task_id, why=why)
+        return withdrawn
+
+    async def withdraw_all(self, *, why: str) -> list[str]:
+        withdrawn: list[str] = []
+        for q in self._queues:
+            withdrawn += await q.withdraw_all(why=why)
+        return withdrawn
+
+
+def worker_queue(surface: Any) -> Any | None:
+    """The queue a spawned worker's request is filed in: the gate-wide queue when there is one.
+
+    A worker's request is an ordinary tool-approval request, answered under the rules of the gate-wide queue (a
+    device token, never the API token: ``approve_action``). The desktop channel and the hold-lift channel are
+    queues of their OWN prompts, answered only by a person marked for them; a worker's request filed there (what
+    ``queues[0]`` gave when ``security.approval_queue.enabled`` is false, which is how Prometheus ships: the
+    hold-lift channel is always built) met their person check, and an owner device with no computer-use mark was
+    refused. So the gate-wide queue is looked for first, through any nesting. With none, a channel still hosts the
+    request (a worker can still ask), and the channel does not person-check what is not its own prompt.
+    """
+    flat: list[Any] = []
+
+    def walk(q: Any) -> None:
+        if q is None:
+            return
+        inner = getattr(q, "queues", None)
+        if inner is not None and not hasattr(q, "request_approval"):
+            for sub in inner:
+                walk(sub)
+        else:
+            flat.append(q)
+
+    walk(surface)
+    askable = [q for q in flat if hasattr(q, "request_approval")]
+    for q in askable:
+        if not getattr(q, "own_prompts_only", False):
+            return q
+    return askable[0] if askable else None
+
+
+def is_desktop_request(action: Any) -> bool:
+    """A desktop task's prompt — skipped by every "approve all" (W2)."""
+    return getattr(action, "task_id", None) is not None
+
+
+def is_worker_request(action: Any) -> bool:
+    """A spawned worker's request — answered on its own, like a desktop prompt."""
+    return getattr(action, "worker_task_id", None) is not None
+
+
+#: Tools whose approval text IS the owner's private content (a memory entry): pushed with no content, and never
+#: part of "approve all" (GHSA-f68r-xfv4-83fr).
+PRIVATE_APPROVAL_TOOLS = frozenset({"memory"})
+
+
+def is_private_request(action: Any) -> bool:
+    """A request whose text is the owner's own content, read on its own and never pushed."""
+    return getattr(action, "tool_name", None) in PRIVATE_APPROVAL_TOOLS
+
+
+def is_hold_request(action: Any) -> bool:
+    """A request to lift a device's hold — answered on its own, by a person, like a desktop prompt."""
+    return getattr(action, "hold_device_id", None) is not None

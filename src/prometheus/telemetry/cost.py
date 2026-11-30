@@ -35,7 +35,7 @@ from typing import Any
 # guesswork. See PR #19's "Drive-by findings" for follow-up.
 PRICING: dict[str, tuple[float, float]] = {
     # ── OpenAI — verified 2026-09-21 from developers.openai.com/api/docs/pricing
-    "gpt-6-astra": (10.00, 50.00),                  # current flagship
+    "gpt-6-astra": (10.00, 50.00),                  # current flagship; no tool calls over Chat Completions
     "gpt-5.6-sol": (4.00, 20.00),
     "gpt-5.6-terra": (2.00, 12.00),
     "gpt-5.6-luna": (0.20, 1.20),                   # /gpt default — cheap + fast, current generation
@@ -57,6 +57,12 @@ PRICING: dict[str, tuple[float, float]] = {
     # prefix match from one: the launch "introductory" $2/$10 became the
     # standard price (the scheduled 2026-09-01 rise to $3/$15 did not happen).
     "claude-sonnet-5": (2.00, 10.00),               # #533: was MISSING while PRESET_MODEL_CHOICES offered it → billed $0
+    # OpenRouter bills per token at the rate its own catalog lists, under ITS ids (vendor/model). This is the setup
+    # default (providers/registry.CLOUD_DEFAULTS["openrouter"]); $2 / $10 per Mtok is the recorded catalog entry
+    # (tests/fixtures/provider_key_checks/openrouter_default_model.json, GET /api/v1/models, 2026-10-11). Credit
+    # purchases carry a separate card fee that is not per-token and is not modelled here. Any OTHER OpenRouter model
+    # is unpriced until it is listed, which the tracker says out loud (billing mode `unknown`).
+    "anthropic/claude-sonnet-5": (2.00, 10.00),
     "claude-sonnet-4-6": (3.00, 15.00),
     "claude-sonnet-4-5": (3.00, 15.00),             # alias — added PR #19 (was missing despite being the user's /claude target)
     "claude-sonnet-4-5-20250929": (3.00, 15.00),    # dated snapshot of Sonnet 4.5 — added PR #19
@@ -68,6 +74,9 @@ PRICING: dict[str, tuple[float, float]] = {
     # prompt length): these are the standard tier, text input.
     "gemini-2.5-flash": (0.30, 2.50),
     "gemini-2.5-pro": (1.25, 10.00),                # ≤200k prompt
+    # Their replacements — verified 2026-11-23 from aistudio.google.com/docs/pricing, standard tier.
+    "gemini-3.5-flash-lite": (0.30, 2.50),
+    "gemini-3.8-flash": (0.75, 3.75),               # through 2026-12-31; $1.50 / $7.50 from 2027-01-01
     # xAI (not re-verified — docs.x.ai no longer lists grok-3)
     "grok-3": (3.00, 15.00),
     "grok-3-mini": (0.30, 0.50),
@@ -97,7 +106,9 @@ PRICING: dict[str, tuple[float, float]] = {
     "glm-5.3-flashx": (0.37, 1.25),
     "glm-5.2": (1.40, 4.40),                        # superseded, still listed and still priced — kept for history
     # ── Xiaomi MiMo — 2026-07 research, not re-verified in #533
-    "mimo-v2.5-pro": (0.435, 0.87),
+    "mimo-v2.6-pro": (0.435, 0.87),                 # same row as the v2.5-pro it replaces
+    "mimo-v2.6-flash": (0.14, 0.28),
+    "mimo-v2.5-pro": (0.435, 0.87),                 # retired 2026-10-21 (no replacement upstream); kept for history
     # ── Alibaba Qwen — the international (Singapore) pay-as-you-go endpoint,
     #    which is what CLOUD_DEFAULTS["qwen"] points at.
     #
@@ -113,6 +124,7 @@ PRICING: dict[str, tuple[float, float]] = {
     # still overrides it to `subscription` when the box is pointed at a plan.
     "qwen3.8-max": (2.00, 6.00),
     "qwen3.8-flash": (0.15, 0.48),
+    "qwen4-max": (1.50, 4.50),                      # help/en/model-studio/qwen4-max, international, read 2026-11-23
     "qwen3.7-max": (2.50, 7.50),                    # superseded by 3.8-max, which is cheaper
 }
 
@@ -145,8 +157,16 @@ BillingMode = str  # 'local' | 'subscription' | 'metered' | 'unknown'
 
 # Hosts that bill by subscription rather than per token. Matched against the provider's RESOLVED
 # base_url, so this reflects how the box is actually configured rather than a guess from a name.
-# (Alibaba's Token Plan and Coding Plan; both documented in providers/registry.py.)
-SUBSCRIPTION_HOST_MARKERS: tuple[str, ...] = ("token-plan.", "coding-intl.")
+# (Alibaba's Token Plan and Coding Plan, the GLM Coding Plan and Kimi Code: every subscription plan in
+# providers/plans.py, which tests/test_provider_plans.py holds this list to.)
+SUBSCRIPTION_HOST_MARKERS: tuple[str, ...] = (
+    "token-plan.", "coding-intl.", "api.z.ai/api/coding/", "api.kimi.ai/coding/",
+)
+
+# Hosts that resell other vendors' models per token under `vendor/model` ids. For a call served from one, a slash in
+# the name is the vendor prefix, NOT a path: without this the usual `anthropic/claude-...` id read as "served from a
+# local model file" and real spend was reported as free local traffic.
+METERED_GATEWAY_MARKERS: tuple[str, ...] = ("openrouter.ai",)
 
 
 def price_for(model: str) -> tuple[float, float] | None:
@@ -184,7 +204,10 @@ def billing_for(model: str, base_url: str | None = None) -> tuple[BillingMode, s
     name = (model or "").strip()
     if not name:
         return "unknown", "no model recorded on the row"
-    if name.endswith(".gguf") or name.startswith("/") or "/" in name:
+    gateway = bool(base_url) and any(marker in str(base_url) for marker in METERED_GATEWAY_MARKERS)
+    # A real path or a .gguf is local wherever it is served from. A bare slash is only a path when the host is not a
+    # gateway that names its models vendor/model.
+    if name.endswith(".gguf") or name.startswith("/") or ("/" in name and not gateway):
         return "local", "served from a local model file"
     if base_url and any(marker in base_url for marker in SUBSCRIPTION_HOST_MARKERS):
         # #474 / #468: name the MATCHED MARKER, not the host. The reason string
@@ -263,8 +286,26 @@ def billing_stamp_full(
     unlabelled rather than lost.
     """
     try:
+        # Structural before nominal, as billing_for says, one level up: a
+        # provider that serves from a box you own is local whatever the model
+        # is called. A blank config name or an Ollama name:tag is neither a
+        # path nor a priced name, and came out `unknown` (WP-X.21 T9).
+        from prometheus.providers.registry import _LOCAL_PROVIDERS
+
+        if getattr(provider, "provider_name", None) in _LOCAL_PROVIDERS:
+            return "local", None
         host = billing_host_of(provider)
         url = f"//{host}" if host else None
+        # Host and path, transient like the host: a plan that shares its host with pay as you go (the GLM Coding
+        # Plan on api.z.ai) is told apart only by its path. Never the query (Gemini's ``?key=``); only the matched
+        # marker is persisted.
+        raw = getattr(provider, "base_url", None) or getattr(provider, "_base_url", None)
+        if url and isinstance(raw, str):
+            from urllib.parse import urlsplit
+
+            path = urlsplit(raw.strip()).path
+            if path and any(m in f"{url}{path}/" for m in SUBSCRIPTION_HOST_MARKERS):
+                url = f"{url}{path}/"
         mode, _reason_withheld = billing_for(model or "", url)
         marker = matched_subscription_marker(url) if mode == "subscription" else None
         return mode, marker
@@ -318,7 +359,11 @@ class UsageRecord:
 class CostTracker:
     """Track token usage and costs across a session."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, unavailable_reason: str | None = None) -> None:
+        # Set when nothing can feed this tracker (telemetry off: its usage seam
+        # is the only feed). report() then says so instead of a $0.00 that
+        # would read as "no cloud usage".
+        self._unavailable_reason = unavailable_reason
         self._records: list[UsageRecord] = []
         self._total_cost: float = 0.0
         self._total_input: int = 0
@@ -335,8 +380,14 @@ class CostTracker:
         """The recorded rows, each carrying its own ``billing_mode``."""
         return tuple(self._records)
 
-    def record(self, model: str, input_tokens: int, output_tokens: int) -> float:
+    def record(
+        self, model: str, input_tokens: int, output_tokens: int, *, billing_mode: str | None = None,
+    ) -> float:
         """Record a usage event. Returns the cost in USD.
+
+        ``billing_mode`` is the stamp the telemetry seam already computed from the LIVE provider
+        (:func:`billing_stamp_full`). When given it is used as is; the name-only derivation below is the fallback for
+        a caller with no provider in hand, and it cannot tell a vendor-prefixed gateway id from a file path.
 
         The return value stays a float, and stays 0.0 for anything not metered,
         because callers and stored history read it as one. The fact that a 0.0
@@ -352,7 +403,7 @@ class CostTracker:
         # drift: billing_for() already knows that a .gguf path bills nothing and
         # an unrecognised name bills unknown, and it is the same function
         # /api/usage classifies unstamped history with.
-        mode, _reason = billing_for(model)
+        mode = billing_mode or billing_for(model)[0]
 
         if pricing is None:
             # LOUD, once per model. Returning 0.0 quietly is its own defect, separate from the
@@ -432,6 +483,8 @@ class CostTracker:
         /api/usage was fixed to stop telling, so the unpriced share is stated
         inline rather than left for a log line nobody is tailing.
         """
+        if self._unavailable_reason:
+            return f"Cost: unavailable ({self._unavailable_reason})"
         if not self._records:
             return "Cost: $0.00 (no cloud API usage)"
 

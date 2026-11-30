@@ -23,10 +23,12 @@ CommandContext, so it tests in isolation.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any
 
+from prometheus.web.route_access import SCOPED_SLASH_COMMANDS
 from prometheus.gateway.commands import (
     CommandContext,
     is_formatter_command,
@@ -34,6 +36,8 @@ from prometheus.gateway.commands import (
     run_formatter_command,
     run_session_command,
 )
+
+log = logging.getLogger(__name__)
 
 # Registered in the Telegram gateway but NOT reachable yet: they mutate live
 # daemon state (model routing, the approval queue, benchmark/press/gepa/symbiote/
@@ -63,6 +67,12 @@ WEB_NATIVE_ONLY: frozenset[str] = frozenset({
     # alone would have split one class across two behaviours.
     "qwen",
     "escalations",
+    # /person marks which devices may resume a pause. The OWNER's Telegram only, by design and not a deferral:
+    # a web chat is a device, and a device must never mark one (gateway/commands.py cmd_person).
+    "person",
+    # /pause and /resume are the owner's in Telegram; a device pauses with PUT /api/pause and resumes only with the
+    # person mark (DELETE /api/pause).
+    "pause", "resume",
 })
 
 _NAME_RE = re.compile(r"[a-z0-9_-]+")
@@ -101,12 +111,26 @@ def parse_slash(content: str) -> tuple[str, str] | None:
     return name, rest.strip()
 
 
-async def route_slash(content: str, ctx: CommandContext) -> SlashOutcome:
-    """Route a chat message; see the module docstring for the three outcomes."""
+async def route_slash(content: str, ctx: CommandContext, *, operator: bool = True) -> SlashOutcome:
+    """Route a chat message; see the module docstring for the three outcomes.
+
+    *operator* is False for a message typed by a SCOPED device (``identity.is_operator`` is false). Such a caller
+    may run only ``web/route_access.SCOPED_SLASH_COMMANDS``; any other known command is refused in the reply and
+    never runs, because commands run with the operator's authority and some change daemon-wide state
+    (``/gate off``, ``/revoke``). An unknown ``/word`` still falls through to the agent, as text.
+    """
     parsed = parse_slash(content)
     if parsed is None:
         return SlashOutcome(handled=False)
     name, args = parsed
+
+    if not operator and name not in SCOPED_SLASH_COMMANDS and (
+            is_formatter_command(name) or is_session_command(name)):
+        return SlashOutcome(
+            handled=True,
+            reply=f"/{name} is for the owner of this Prometheus, not for a device that was approved to join it. "
+                  "Ask from the owner's own device (Beacon on their Mac) or from Telegram.",
+        )
 
     if is_formatter_command(name):
         reply = await run_formatter_command(name, args, ctx)
@@ -132,6 +156,16 @@ async def route_slash(content: str, ctx: CommandContext) -> SlashOutcome:
     return SlashOutcome(handled=False)
 
 
+def _reply_room(loop_context: Any) -> int | None:
+    from prometheus.engine.agent_loop import output_cap_for
+
+    try:
+        return int(output_cap_for(loop_context))
+    except Exception:  # noqa: BLE001 — /context then resolves it from config
+        log.debug("reply room unavailable from the loop context", exc_info=True)
+        return None
+
+
 def build_command_context(
     loop_context: Any,
     config: dict | None = None,
@@ -142,6 +176,7 @@ def build_command_context(
     local_model: str | None = None,
     detected_limit: int | None = None,
     session_manager: Any = None,
+    computer_runner: Any = None,
 ) -> CommandContext:
     """Build a CommandContext from the web bridge's loop_context + config.
 
@@ -160,11 +195,14 @@ def build_command_context(
             config=config, session=session, ensure_session=ensure_session,
             session_id=session_id, approval_queue=approval_queue,
             local_model=local_model, detected_limit=detected_limit,
-            session_manager=session_manager,
+            session_manager=session_manager, computer_runner=computer_runner,
         )
     provider = getattr(loop_context, "provider", "")
     provider_str = getattr(provider, "value", None) or str(provider or "")
     return CommandContext(
+        # The loop's own reply room for its model: what /context reports and
+        # the request asks for are one number.
+        reply_room=_reply_room(loop_context),
         model_name=getattr(loop_context, "model", "") or "",
         model_provider=provider_str,
         system_prompt=getattr(loop_context, "system_prompt", "") or "",
@@ -179,4 +217,5 @@ def build_command_context(
         local_model=local_model,
         detected_limit=detected_limit,
         session_manager=session_manager,
+        computer_runner=computer_runner,
     )

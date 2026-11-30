@@ -16,6 +16,19 @@ the only condition):
   that catches turns whose calls all succeeded mechanically but whose
   ANSWER was negative (the failed-lookup class).
 
+The write path then gates what gets saved (skill-usage audit, option C1):
+
+- a description that is literally ``name: …`` — a frontmatter line the
+  loader's tolerant scan keeps verbatim — is rejected, for every writer;
+- on the auto path (``on_collision="skip"``), a skill whose
+  ``name + description`` is within cosine ``dedupe_threshold`` (default
+  ``similarity.DEFAULT_THRESHOLD`` = 0.80) of an existing served skill is
+  rejected as a near-duplicate. Deliberate writers keep their content.
+
+Before any of that, every writer's content passes ``DangerousCodeScanner`` —
+the same ``scan_markdown_content`` call SkillRefiner and GEPA make before they
+write (WP-X.40). A DANGEROUS verdict writes nothing.
+
 Usage:
     creator = SkillCreator(provider)
     skill_path = await creator.maybe_create(task_record, tool_trace, final_text)
@@ -26,10 +39,15 @@ from __future__ import annotations
 import logging
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from prometheus.config.paths import get_config_dir
+from prometheus.learning.skill_files import archive_copy, atomic_write, create_exclusive
+from prometheus.learning.trace_format import format_trace
+from prometheus.skills.loader import _parse_skill_markdown, load_skill_registry
+from prometheus.skills.similarity import DEFAULT_THRESHOLD, resolve_dedupe_threshold, skill_text
 
 if TYPE_CHECKING:
     from prometheus.providers.base import ModelProvider
@@ -84,7 +102,8 @@ Task description: {task_description}
 Final response to the user (how the task actually ended):
 {final_text}
 
-Tool call trace (failed calls are marked [ERROR]):
+Tool call trace, one call per line as tool(input) → result, both cut short
+(failed calls are marked [ERROR]):
 {trace}
 
 Existing skills (do NOT re-create these):
@@ -92,6 +111,17 @@ Existing skills (do NOT re-create these):
 
 Output ONLY the SKILL.md content or the SKIP line. No commentary.
 """
+
+
+# A description that is literally the frontmatter's ``name:`` line: two of the
+# 57 auto skills the mini wrote (docs/audits/SKILL-USAGE.md §5).
+_MALFORMED_DESCRIPTION = re.compile(r"^\s*name\s*:", re.IGNORECASE)
+
+
+def served_skill_catalog() -> list[tuple[str, str]]:
+    """``[(name, skill_text), …]`` for every skill the registry serves now."""
+    return [(s.name, skill_text(s.name, s.description))
+            for s in load_skill_registry().list_skills()]
 
 
 def _get_auto_skills_dir() -> Path:
@@ -113,6 +143,56 @@ def _slugify(text: str) -> str:
     """
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower().strip())
     return slug.strip("-")[:64].rstrip("-")
+
+
+_COLLISION_MODES = frozenset({"suffix", "skip", "refuse", "replace"})
+
+
+class SkillNameTaken(Exception):
+    """``on_collision="refuse"``: a skill with this name is already served.
+
+    ``files`` are the auto skill files holding it; ``served`` the skills the
+    registry serves under it from elsewhere (``(source, path)`` — a package
+    builtin, the user's own ``skills/``), which an auto skill of that name
+    would silently take over from. A surface names them all (a skill-draft
+    ACCEPT answers 409 with them).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        files: list[Path],
+        served: list[tuple[str, Path]] | None = None,
+    ) -> None:
+        self.name = name
+        self.files = list(files)
+        self.served = list(served or [])
+        super().__init__(
+            f"a skill named {name!r} is already served: " + ", ".join(self.where()))
+
+    def where(self) -> list[str]:
+        """``auto:<file>`` for each auto file, ``<source>:<file>`` for the rest."""
+        return _served_by(self.files, self.served)
+
+
+def _served_by(files: list[Path], served: list[tuple[str, Path]]) -> list[str]:
+    return ([f"auto:{f.name}" for f in files]
+            + [f"{source}:{path.name}" for source, path in served])
+
+
+@dataclass(frozen=True)
+class DivertedToDraft:
+    """A machine-written skill whose name was already served, staged for a person.
+
+    What :meth:`SkillCreator.persist_or_divert` returns instead of a path: the
+    skill sits in ``skills/drafts/`` and the accept flow (409, replace or
+    rename) decides what happens to it. Nothing machine-written changes a
+    live skill without a person — the same rule as GEPA.
+    """
+
+    draft_id: str
+    skill_name: str
+    served_by: list[str]
 
 
 class SkillNameExtractionError(ValueError):
@@ -145,9 +225,26 @@ class SkillCreator:
         auto_dir: Path | None = None,
         signal_bus: object | None = None,
         telemetry: object | None = None,
+        similarity: object | None = None,
+        dedupe_threshold: float | None = None,
+        catalog: Any = None,
+        drafts: object | None = None,
     ) -> None:
         from prometheus.learning.llm_envelope import LLMCallEnvelope
 
+        # Where persist_or_divert stages a skill whose name is already served
+        # (default: the configured skills/drafts/, built on first use).
+        self._drafts = drafts
+        # The near-duplicate gate: a checker with ``available``,
+        # ``unavailable_reason`` and ``nearest(text, catalog)`` (default: the
+        # process-wide encoder, built on first use), the cosine at or above
+        # which a skill is rejected, and what it is compared against.
+        self._similarity = similarity
+        self._dedupe_threshold = (
+            DEFAULT_THRESHOLD if dedupe_threshold is None else float(dedupe_threshold)
+        )
+        self._catalog = catalog or served_skill_catalog
+        self._warned_unavailable = False
         self._provider = provider
         self._model = model
         self._min_tool_calls = min_tool_calls
@@ -201,6 +298,7 @@ class SkillCreator:
                 data = yaml.safe_load(fh) or {}
             learning = data.get("learning", {}) or {}
             min_calls = learning.get("skill_min_tool_calls", _MIN_TOOL_CALLS)
+            threshold = resolve_dedupe_threshold(learning)
         except (OSError, yaml.YAMLError) as exc:
             log.warning(
                 "SkillCreator.from_config: failed to load %s (%s: %s); "
@@ -208,8 +306,10 @@ class SkillCreator:
                 config_path, type(exc).__name__, exc, _MIN_TOOL_CALLS,
             )
             min_calls = _MIN_TOOL_CALLS
+            threshold = DEFAULT_THRESHOLD
 
-        return cls(provider, min_tool_calls=min_calls, telemetry=telemetry)
+        return cls(provider, min_tool_calls=min_calls, telemetry=telemetry,
+                   dedupe_threshold=threshold)
 
     async def maybe_create(
         self,
@@ -281,9 +381,9 @@ class SkillCreator:
         skip_reason = self._parse_skip(content)
         if skip_reason is not None:
             log.info(
-                "SkillCreator: model declined (%s) — task: %.80s",
+                "SkillCreator: model declined (%s) — task of %d chars",
                 skip_reason or "no reason given",
-                task_description,
+                len(task_description),
             )
             return None
 
@@ -297,30 +397,58 @@ class SkillCreator:
         *,
         trigger: str,
         on_collision: str = "suffix",
+        replaced: list[tuple[Path, Path]] | None = None,
     ) -> Path | None:
         """Validate and write skill markdown through the standard auto-skill path.
 
         This is THE write path for machine-generated skills — used by
-        :meth:`maybe_create` and by teacher escalation
-        (``escalation/teacher.py``), so every writer gets the same
-        validation: frontmatter-``name:`` extraction with no fallback,
-        slug confinement to ``[a-z0-9-]`` inside the auto dir (a hostile
-        ``name:`` cannot traverse out), the no-overwrite policy, and the
-        ``skill_created`` signal. Returns the written path, or ``None``
-        when validation rejected the content (failure recorded in
-        ``telemetry.silent_failures``).
+        :meth:`maybe_create`, teacher escalation (``escalation/teacher.py``),
+        record-a-skill and an ACCEPTed skill draft (both through
+        ``LiveRecorderService.persist_content``), so every writer gets the
+        same validation: the DangerousCodeScanner gate, frontmatter-``name:``
+        extraction with no fallback, slug confinement to ``[a-z0-9-]``
+        inside the auto dir (a hostile ``name:`` cannot traverse out), the
+        no-overwrite policy, and the ``skill_created`` signal. Returns the
+        written path, or ``None`` when validation rejected the content (the
+        refusal recorded in telemetry).
 
         ``trigger`` is the originating task/request description — used for
         telemetry context and the emitted signal, never for the filename.
 
         ``on_collision`` decides what an existing ``<slug>.md`` means:
-        ``"suffix"`` (default) writes ``<slug>-<unixtime>.md`` — right for
-        deliberate writers (teacher escalation, record-a-skill, an ACCEPTed
-        draft) that must not lose content. ``"skip"`` treats the collision
-        as near-duplicate evidence and writes nothing — the auto path uses
-        this; the timestamp-suffix behaviour there is how three
-        ``debug-cron-job-failure*`` copies accumulated.
+
+        - ``"suffix"`` (default) writes ``<slug>-<unixtime>.md``, and
+          ``-<unixtime>-2``, ``-3``… when that is taken too — right for
+          deliberate writers (teacher escalation, record-a-skill) that must
+          not lose content;
+        - ``"skip"`` treats a name that is already served — by an auto file,
+          a builtin or the user's ``skills/`` — as near-duplicate evidence and
+          writes nothing, recorded like the quality gate's other refusals —
+          the auto path uses this; the timestamp-suffix behaviour there is how
+          three ``debug-cron-job-failure*`` copies accumulated;
+        - ``"refuse"`` raises :class:`SkillNameTaken` when a skill with this
+          name is already served — an auto file (its own, or another serving
+          the same name) or a skill served from elsewhere (a builtin, the
+          user's ``skills/``) it would take over from. An accepted draft uses
+          this, and :meth:`persist_or_divert` turns it into a draft;
+        - ``"replace"`` archives every such file into ``auto/archive/`` (the
+          way a GEPA promotion does), then writes ``<slug>.md``. The
+          ``(live file, archive copy)`` pairs are appended to *replaced*.
+
+        Every write is exclusive (``O_CREAT | O_EXCL``) or, for a replace, an
+        atomic rename: no write ever lands over a file it did not mean to
+        replace — two suffixed writes in one second used to share a name, and
+        the second erased the first.
         """
+        if on_collision not in _COLLISION_MODES:
+            raise ValueError(f"on_collision must be one of {sorted(_COLLISION_MODES)}, "
+                             f"not {on_collision!r}")
+        # WP-X.40: the scanner gate, first, so nothing it refuses reaches any
+        # later step. SkillRefiner and GEPA scan what they write; until this
+        # the four writers that come through here did not.
+        if not self._passes_code_scan(content, trigger=trigger):
+            return None
+
         # PR #20: derive the slug from the LLM's frontmatter ``name:``, not
         # from the raw user message. The pre-PR-#20 path slugified
         # ``task_description``, which produced filenames like
@@ -353,20 +481,47 @@ class SkillCreator:
             )
             return None
 
-        path = self._auto_dir / f"{slug}.md"
+        base = self._auto_dir / f"{slug}.md"
 
-        # Don't overwrite existing skills
-        if path.exists():
-            if on_collision == "skip":
-                log.info(
-                    "SkillCreator: %r already exists — skipping duplicate "
-                    "(near-duplicate gate)",
-                    path.name,
-                )
+        # The auto path writes nothing under a name that is already served —
+        # by an auto file, a builtin or the user's own skills/ (an auto skill
+        # registered after those would take their place) — and records it like
+        # its other refusals. The exclusive write below still decides a race.
+        if on_collision == "skip":
+            # An auto file of that name is what the registry serves (auto skills
+            # register last), so builtins and user skills are looked up only
+            # when there is none — and the registry is not loaded for nothing.
+            clash = self._clashes(slug, base)
+            served_by = _served_by(clash, [] if clash else self._served_elsewhere(slug))
+            if served_by:
+                self._record_gate({"reason": "name_already_served", "served_by": served_by})
                 return None
-            path = self._auto_dir / f"{slug}-{int(time.time())}.md"
 
-        path.write_text(content.strip() + "\n", encoding="utf-8")
+        # The quality gate reads the skill the way the registry will serve it.
+        _, description = _parse_skill_markdown(slug, content.strip())
+        if _MALFORMED_DESCRIPTION.match(description):
+            self._record_gate({"reason": "malformed_description"})
+            return None
+        if on_collision == "skip" and self._near_duplicate(name, description):
+            return None
+
+        text = content.strip() + "\n"
+        if on_collision == "replace":
+            path = self._replace(slug, base, text, replaced)
+        else:
+            if on_collision == "refuse":
+                clash = self._clashes(slug, base)
+                served = self._served_elsewhere(slug)
+                if clash or served:
+                    raise SkillNameTaken(name, clash, served)
+            path = self._write_new(slug, base, text, suffix=on_collision == "suffix")
+            if path is None:
+                # Taken between the check and the write: another writer won.
+                if on_collision == "refuse":
+                    raise SkillNameTaken(name, [base])
+                log.info("SkillCreator: %r appeared before it was written — skipping",
+                         base.name)
+                return None
         log.info("SkillCreator: created skill at %s", path)
 
         # Sprint S1 Stream 2: emit skill_created so the Telegram gateway,
@@ -377,6 +532,258 @@ class SkillCreator:
             content=content,
         )
         return path
+
+    def _near_duplicate(self, name: str, description: str) -> bool:
+        """True (and recorded) when an existing served skill is this close."""
+        checker = self._similarity
+        if checker is None:
+            from prometheus.skills.similarity import default_checker
+
+            checker = self._similarity = default_checker()
+        try:
+            if not checker.available:  # type: ignore[attr-defined]
+                if not self._warned_unavailable:
+                    self._warned_unavailable = True
+                    log.warning(
+                        "SkillCreator: near-duplicate check skipped — %s",
+                        checker.unavailable_reason,  # type: ignore[attr-defined]
+                    )
+                return False
+            hit = checker.nearest(  # type: ignore[attr-defined]
+                skill_text(name, description), self._catalog())
+        except Exception:
+            log.warning("SkillCreator: near-duplicate check failed — skill kept",
+                        exc_info=True)
+            return False
+        if hit is None or hit[0] < self._dedupe_threshold:
+            return False
+        score, nearest = hit
+        self._record_gate({"reason": "near_duplicate", "nearest": nearest,
+                           "score": round(float(score), 4),
+                           "threshold": self._dedupe_threshold})
+        return True
+
+    def _write_new(self, slug: str, base: Path, text: str, *, suffix: bool) -> Path | None:
+        """Create *base*, or (``suffix``) the first free ``<slug>-<unixtime>[-N].md``.
+
+        Exclusive at every name: returns None only when *base* is taken and no
+        suffix was asked for.
+        """
+        try:
+            create_exclusive(base, text)
+            return base
+        except FileExistsError:
+            if not suffix:
+                return None
+        stamp = int(time.time())
+        for n in range(1, 1000):
+            path = self._auto_dir / f"{slug}-{stamp}{'' if n == 1 else f'-{n}'}.md"
+            try:
+                create_exclusive(path, text)
+                return path
+            except FileExistsError:
+                continue
+        raise FileExistsError(f"no free name for {slug} in {self._auto_dir}")
+
+    def _clashes(self, slug: str, base: Path) -> list[Path]:
+        """The live auto skill files a skill with this slug would sit beside.
+
+        The file at its own path, and any other auto skill whose served name
+        slugifies the same: the registry serves one of them and hides the
+        rest, so a second file under the same name is either dead on arrival
+        or shadows the first. SkillRefiner's ``.bak-`` backups are history,
+        not live skills.
+        """
+        out = [base] if base.exists() else []
+        for path in sorted(self._auto_dir.glob("*.md")):
+            if path == base or ".bak-" in path.name:
+                continue
+            try:
+                served, _ = _parse_skill_markdown(path.stem, path.read_text(encoding="utf-8"))
+            except OSError:
+                continue
+            if _slugify(served) == slug:
+                out.append(path)
+        return out
+
+    def _served_elsewhere(self, slug: str) -> list[tuple[str, Path]]:
+        """Skills the registry serves from outside this auto dir under the same name.
+
+        A package builtin or one of the user's own ``skills/``: the registry
+        registers auto skills after them, so an auto skill of that name would
+        silently take its place.
+        """
+        try:
+            registry = load_skill_registry()
+        except Exception:
+            log.warning("SkillCreator: skill registry unreadable — served names unchecked",
+                        exc_info=True)
+            return []
+        auto = self._auto_dir.resolve()
+        out: list[tuple[str, Path]] = []
+        for served in registry.list_skills():
+            if not served.path or _slugify(served.name) != slug:
+                continue
+            path = Path(served.path)
+            if path.resolve().parent == auto:
+                continue  # this auto dir's own files are _clashes' business
+            out.append((served.source or "unknown", path))
+        return out
+
+    async def persist_or_divert(
+        self,
+        content: str,
+        *,
+        trigger: str,
+        source: str,
+    ) -> Path | DivertedToDraft | None:
+        """Write the skill, or stage it for a person when its name is already served.
+
+        For the deliberate writers that used to add a suffixed copy — teacher
+        escalation, record-a-skill. A copy under a taken name was hidden (the
+        registry serves one file per name), or took over from a builtin or a
+        user's skill; neither is a machine's call. It is never a replace: the
+        skill goes to ``skills/drafts/`` and the accept flow (409, replace or
+        rename) applies. Validation refusals (the scanner, a bad ``name:``)
+        still return None and stage nothing.
+        """
+        try:
+            return await self.persist_skill_content(content, trigger=trigger, on_collision="refuse")
+        except SkillNameTaken as taken:
+            return self._divert(content, trigger=trigger, source=source, taken=taken)
+
+    def _divert(
+        self,
+        content: str,
+        *,
+        trigger: str,
+        source: str,
+        taken: SkillNameTaken,
+    ) -> DivertedToDraft | None:
+        served_by = taken.where()
+        what = (trigger or "")[:200]
+        try:
+            store = self._drafts
+            if store is None:
+                from prometheus.learning.skill_drafts import SkillDraftStore
+
+                store = self._drafts = SkillDraftStore()
+            sidecar = store.create(  # type: ignore[attr-defined]
+                content, source=source,
+                provenance={"reason": "name_already_served", "served_by": served_by,
+                            "trigger": what},
+            )
+        except Exception as exc:
+            log.exception("SkillCreator: could not stage %r as a draft — nothing was written",
+                          taken.name)
+            self._record_diversion("failed", {
+                "skill": taken.name, "source": source, "served_by": served_by,
+                "trigger": what, "error": f"{type(exc).__name__}: {exc}"[:300],
+            })
+            return None
+        draft_id = str(sidecar["draft_id"])
+        log.info("SkillCreator: a skill named %r is already served (%s) — staged as draft %s "
+                 "for review instead of written", taken.name, ", ".join(served_by), draft_id)
+        self._record_diversion("success", {
+            "skill": taken.name, "draft_id": draft_id, "source": source,
+            "served_by": served_by, "trigger": what,
+        })
+        return DivertedToDraft(draft_id=draft_id, skill_name=taken.name, served_by=served_by)
+
+    def _record_diversion(self, outcome: str, summary: dict[str, Any]) -> None:
+        if self._telemetry is None:
+            return
+        try:
+            self._telemetry.record_run(  # type: ignore[attr-defined]
+                "skill_creator", "divert_to_draft", outcome, summary=summary)
+        except Exception:
+            log.debug("SkillCreator: diversion telemetry failed", exc_info=True)
+
+    def _replace(
+        self,
+        slug: str,
+        base: Path,
+        text: str,
+        replaced: list[tuple[Path, Path]] | None,
+    ) -> Path:
+        """Archive every clashing live file, then write *base* — a promotion's order.
+
+        Each file is copied into ``auto/archive/`` first (exclusive names), so
+        nothing is lost if a later step fails; *base* is then replaced in one
+        rename, and the other clashing files leave ``auto/`` (their copies
+        stay in the archive), so exactly one file serves the name.
+        """
+        archive_dir = self._auto_dir / "archive"
+        pairs = [(live, archive_copy(live, archive_dir)) for live in self._clashes(slug, base)]
+        atomic_write(base, text)
+        for live, _ in pairs:
+            if live != base:
+                live.unlink(missing_ok=True)
+        for live, copy in pairs:
+            log.info("SkillCreator: replaced %s (the previous version is archive/%s)",
+                     live.name, copy.name)
+        if replaced is not None:
+            replaced.extend(pairs)
+        return base
+
+    def _passes_code_scan(self, content: str, *, trigger: str) -> bool:
+        """True when ``DangerousCodeScanner`` lets *content* through.
+
+        The same call SkillRefiner and GEPA make: ``scan_markdown_content``,
+        which reads the Python code blocks. SUSPICIOUS findings pass, as they
+        do there. A DANGEROUS verdict is refused with a WARNING giving the
+        trigger's length (never its text, which can be the user's message) and
+        the scanner's reasons, and a ``subsystem_runs`` row
+        (``skill_creator``/``code_scan``) that keeps the trigger. A scanner that fails refuses too
+        (fail safe, as in SkillRefiner and GEPA): unscanned content is never
+        written.
+        """
+        what = (trigger or "")[:200]
+        try:
+            from prometheus.security.code_scanner import DangerousCodeScanner
+
+            scan = DangerousCodeScanner().scan_markdown_content(content)
+        except Exception as exc:
+            log.exception(
+                "SkillCreator: DangerousCodeScanner failed — refusing to write "
+                "the skill for a trigger of %d chars", len(trigger or ""),
+            )
+            self._record_scan_refusal("failed", {
+                "reason": "scanner_failed", "trigger": what,
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+            })
+            return False
+        if not scan.is_dangerous:
+            return True
+        findings = [f"{f.rule} (line {f.line}): {f.detail}"
+                    for f in scan.findings if f.severity == "dangerous"][:10]
+        log.warning(
+            "SkillCreator: refusing to write the skill for a trigger of %d chars "
+            "— it contains dangerous code: %s", len(trigger or ""), "; ".join(findings),
+        )
+        self._record_scan_refusal("skipped", {
+            "reason": "dangerous_code", "trigger": what, "findings": findings,
+        })
+        return False
+
+    def _record_scan_refusal(self, outcome: str, summary: dict[str, Any]) -> None:
+        if self._telemetry is None:
+            return
+        try:
+            self._telemetry.record_run(  # type: ignore[attr-defined]
+                "skill_creator", "code_scan", outcome, summary=summary)
+        except Exception:
+            log.debug("SkillCreator: code-scan telemetry failed", exc_info=True)
+
+    def _record_gate(self, summary: dict[str, Any]) -> None:
+        log.info("SkillCreator: skill rejected by the quality gate — %s", summary)
+        if self._telemetry is None:
+            return
+        try:
+            self._telemetry.record_run(  # type: ignore[attr-defined]
+                "skill_creator", "quality_gate", "skipped", summary=summary)
+        except Exception:
+            log.debug("SkillCreator: quality-gate telemetry failed", exc_info=True)
 
     async def _emit_created_signal(
         self,
@@ -541,15 +948,10 @@ class SkillCreator:
     def _format_trace(trace: list[dict[str, Any]]) -> str:
         """Format a tool trace into readable text, marking failed calls.
 
-        Stage 0 skips any-error traces outright, so ``[ERROR]`` only
-        reaches a prompt if that check is ever relaxed — the marker keeps
-        Stage 1 honest independently of Stage 0's configuration.
+        Each call shows what it was given (``learning/trace_format``):
+        redacted, then cut. Stage 0 skips any-error traces outright, so
+        ``[ERROR]`` only reaches a prompt if that check is ever relaxed —
+        the marker keeps Stage 1 honest independently of Stage 0's
+        configuration.
         """
-        lines: list[str] = []
-        for i, call in enumerate(trace, 1):
-            tool = call.get("tool_name", "unknown")
-            args = call.get("arguments", {})
-            result = str(call.get("result", ""))[:200]
-            flag = " [ERROR]" if call.get("is_error") else ""
-            lines.append(f"{i}. {tool}({args}) → {result}{flag}")
-        return "\n".join(lines)
+        return format_trace(trace, mark_errors=True)

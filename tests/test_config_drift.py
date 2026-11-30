@@ -178,11 +178,6 @@ KNOWN_UNREAD: dict[str, str] = {
     # shrinks.)
     "gateway.heartbeat_interval": "DECIDE — heartbeat uses its own interval",
     "infrastructure.archive_enabled": "DECIDE — the archive lives in the voice stack, not here",
-    # ── DOCUMENTED-ONLY: recorded so the topology is not lost. Values live
-    # only in the local config; the template carries empty placeholders.
-    "infrastructure.gpu_host": "DOCUMENTED-ONLY — local topology, empty in template",
-    "infrastructure.mini_host": "DOCUMENTED-ONLY — local topology, empty in template",
-    "infrastructure.mini_port": "DOCUMENTED-ONLY — local topology",
 }
 
 
@@ -290,6 +285,8 @@ def test_every_registered_key_carries_a_disposition():
 # dotted key path -> where its deprecation is enforced.
 DEPRECATED_KEYS: dict[str, str] = {
     "model_router": "renamed to `router:` — warned by __main__.create_model_router",
+    "router.auxiliary": "never routed anything (route_auxiliary had no caller) — "
+                        "warned by router.model_router.load_router_config",
 }
 
 

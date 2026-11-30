@@ -52,9 +52,25 @@ def resolve_denied(denied_paths: Iterable[str] | None) -> tuple[str, ...]:
     A relative entry is skipped with a warning rather than resolved: resolving it
     against the daemon's cwd is the exact defect ``_normalise_denied_path``
     raises on at boot, and this layer must not quietly reinstate it.
+
+    The gate's credential floor (``checker._ALWAYS_DENIED_PATHS``) and this
+    process's pairing directory come first, whatever was configured. They were
+    the gate's alone, so ``denied_paths: []``, or a config written before an
+    entry was added to the floor, left ``grep --root ~`` free to print a
+    floored file: the root is not denied, and the prune saw only the config.
     """
+    from prometheus.config.local_pairing import pairing_dir
+    from prometheus.config.paths import data_dir_path
+    from prometheus.permissions.checker import _ALWAYS_DENIED_PATHS, _this_process_state
+    from prometheus.permissions.confinement import DATA_TRUSTED_FILES
+
+    # The device registry and the scheduled-jobs files of THIS process's data directory, wherever
+    # PROMETHEUS_DATA_DIR or PROMETHEUS_CONFIG_DIR moved it, as the gate denies them.
+    data = data_dir_path().expanduser().resolve()
+    moved = [str(data / "devices.db") + "*", *(str(data / name) + "*" for name in DATA_TRUSTED_FILES)]
     out: list[str] = []
-    for raw in denied_paths or ():
+    for raw in (*_ALWAYS_DENIED_PATHS, str(pairing_dir().resolve()), *_this_process_state(writes=False), *moved,
+                *(denied_paths or ())):
         text = str(raw).strip()
         if not text:
             continue
@@ -78,10 +94,11 @@ def is_denied(path: Path | str, denied: Sequence[str]) -> bool:
     ⚠ SHARES THE PREDICATE, NOT THE RESOLVER, and the difference is
     load-bearing. This said "the SAME matcher the gate uses", which is false
     and was read by two people as meaning the gate inherited this function's
-    behaviour. What is actually shared is ``denied_entry_matches`` — the
-    comparison. The gate (``checker.py``) and workspace binding
-    (``context/workspace.py``) each resolve the path THEMSELVES and call that
-    predicate directly; neither goes through ``matches_any_denied``. So when
+    behaviour. What is actually shared is ``path_guard.denying_entry`` — the
+    decision (since WP-X.27 it also compares each entry's resolved spelling
+    and, failing that, file identity). The gate (``checker.py``) and workspace
+    binding (``context/workspace.py``) each resolve the path THEMSELVES and
+    call it directly; neither goes through ``matches_any_denied``. So when
     the resolver here failed open, it did not follow that the write gate did
     — and it did not. Say which part is shared, because "same matcher" made
     a read/disclosure bug look like a write-gate bug.

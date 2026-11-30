@@ -44,6 +44,11 @@ KIND_UNREACHABLE = "unreachable"
 KIND_PROVIDER_ERROR = "provider_error"
 KIND_BAD_REQUEST = "bad_request"
 KIND_UNKNOWN = "unknown"
+# The request is over the model's context window (#704). Its own kind, not a
+# bad_request: the fix is shrinking the conversation, never retrying it, and
+# the server usually says both numbers — the dict carries them as
+# ``tokens_needed`` and ``window``.
+KIND_CONTEXT_OVERFLOW = "context_overflow"
 
 # Longest provider message echoed onto the wire.
 _MAX_MESSAGE_CHARS = 400
@@ -76,7 +81,50 @@ _BILLING_MARKERS = (
 # httpx puts the FULL request URL into ``str(exc)`` — so the fallback message
 # path leaks the key unless the query is stripped. Verified by
 # test_never_echoes_a_url_or_query_string.
-_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]*")
+#
+# IGNORECASE, because RFC 3986 makes the scheme case-insensitive and so does
+# httpx: without the flag ``HTTP://h/x?key=…`` matched nothing and printed the
+# key. This pattern is shared with _redact, so the wire-text path gains the same
+# widening — deliberately, and it can only ever redact more.
+_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"?]+)\?[^\s'\"]*", re.IGNORECASE)
+
+# The OTHER place a credential rides in a URL: the userinfo of the authority,
+# ``scheme://user:password@host``. That is a real configuration — it is how a
+# ``model.base_url`` reaches a llama.cpp or ollama server behind an
+# authenticating proxy, and httpx turns it into a Basic auth header — and both
+# doctors printed the URL exactly as written.
+#
+# Anchored so it can only match inside the AUTHORITY: the userinfo run is
+# forbidden to contain ``/``, ``?`` or ``#``, so an ``@`` in a path
+# (``/models@v1``) is left alone rather than being mistaken for a credential
+# boundary. Everything after the ``@`` — host and port — is kept, because that
+# is the actionable half of a "server not responding" row. IPv6 literals survive
+# for the same reason: the ``@`` is consumed, not the bracket.
+#
+# The run is GREEDY and deliberately does not exclude ``@``, so it backtracks to
+# the LAST ``@`` in the authority. That is what httpx itself does, and the
+# difference is not cosmetic: a password may contain ``@``, and matching the
+# FIRST one left the tail of the password in the output while also reporting a
+# host that does not exist (``ss@host`` for ``user:pa@ss@host``). An operator
+# sent to look for the wrong server is worse off than one shown the credential.
+#
+# IGNORECASE for the same reason as the query pattern above.
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/?#\s'\"]*@", re.IGNORECASE)
+
+# The schemeless form: ``user:pass@host``. httpx accepts a bare ``host:port`` as
+# a ``base_url``, so this reaches the "not responding" row too, and neither
+# pattern above can match it — both are anchored to ``https?://``.
+#
+# There is no scheme to key off, so the authority is recognised by what it is
+# NOT: the negative lookahead rejects any string that already opens with a
+# scheme (``[a-z][a-z0-9+.-]*://`` — the RFC's scheme grammar, so a URL that the
+# pattern above already handled is not touched twice), and the run stops at the
+# first ``/``, ``?`` or ``#``, which is what keeps it out of a path. ``@`` is
+# still allowed inside it, for the same last-``@`` reason as above.
+#
+# A bare ``127.0.0.1:8080`` has no ``@`` at all and is unchanged, which is the
+# overwhelmingly common form of a schemeless ``base_url``.
+_BARE_USERINFO_RE = re.compile(r"^(?![a-z][a-z0-9+.-]*://)[^/?#\s'\"]*@", re.IGNORECASE)
 
 # Belt-and-braces: redact credential-shaped tokens anywhere in the text, since
 # provider bodies can echo request material back at us and this string is
@@ -142,6 +190,62 @@ def _provider_message(body: str, exc: BaseException) -> str:
     return _redact(str(exc))[:_MAX_MESSAGE_CHARS]
 
 
+# ── Context overflow (#704) ──────────────────────────────────────────────────
+# Each server says "over the window" its own way; these are the shapes seen:
+#   llama.cpp   {"error": {"type": "exceed_context_size_error",
+#                          "n_prompt_tokens": 33094, "n_ctx": 32768, ...}}
+#   OpenAI-compatible  {"error": {"code": "context_length_exceeded",
+#               "message": "...maximum context length is 128000 tokens. However,
+#                           your messages resulted in 131072 tokens."}}
+#   Anthropic   {"error": {"type": "invalid_request_error",
+#               "message": "prompt is too long: 210012 tokens > 200000 maximum"}}
+_OVERFLOW_TYPES = frozenset({"exceed_context_size_error"})
+_OVERFLOW_CODES = frozenset({"context_length_exceeded"})
+_LLAMA_OVERFLOW_RE = re.compile(
+    r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)", re.I)
+_OPENAI_OVERFLOW_RE = re.compile(
+    r"maximum context length is (\d+) tokens.*?(?:resulted in|requested) (\d+) tokens",
+    re.I | re.S)
+_ANTHROPIC_OVERFLOW_RE = re.compile(
+    r"prompt is too long:\s*(\d+)\s*tokens\s*>\s*(\d+)", re.I)
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _context_overflow(body: str) -> dict[str, int | None] | None:
+    """``{tokens_needed, window}`` when *body* rejects a prompt over the window."""
+    try:
+        data = json.loads(body) if body else None
+    except ValueError:
+        data = None
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):
+        message = str(err.get("message") or "")
+        if str(err.get("type") or "") in _OVERFLOW_TYPES:
+            m = _LLAMA_OVERFLOW_RE.search(message)
+            return {
+                "tokens_needed": _int_or_none(err.get("n_prompt_tokens"))
+                or (int(m.group(1)) if m else None),
+                "window": _int_or_none(err.get("n_ctx")) or (int(m.group(2)) if m else None),
+            }
+        if str(err.get("code") or "") in _OVERFLOW_CODES:
+            m = _OPENAI_OVERFLOW_RE.search(message)
+            return {"tokens_needed": int(m.group(2)) if m else None,
+                    "window": int(m.group(1)) if m else None}
+        m = _ANTHROPIC_OVERFLOW_RE.search(message)
+        if m:
+            return {"tokens_needed": int(m.group(1)), "window": int(m.group(2))}
+    m = _LLAMA_OVERFLOW_RE.search(body or "")
+    if m:
+        return {"tokens_needed": int(m.group(1)), "window": int(m.group(2))}
+    return None
+
+
 def _hint(kind: str, provider: str, status: int | None) -> str:
     """One actionable sentence. Every path ends with a way forward."""
     switch = "or switch this session's model (composer dropdown)"
@@ -167,6 +271,12 @@ def _hint(kind: str, provider: str, status: int | None) -> str:
         )
     if kind == KIND_PROVIDER_ERROR:
         return f"{provider} returned a server error ({status}) — usually transient, so retry."
+    if kind == KIND_CONTEXT_OVERFLOW:
+        return (
+            f"The conversation is too long for {provider}'s context window — /reset clears "
+            f"this session's context, or continue in a new session. Retrying unchanged "
+            f"will fail the same way."
+        )
     if kind == KIND_BAD_REQUEST:
         return f"{provider} rejected the request ({status})."
     return "Check the daemon log for the full traceback."
@@ -227,13 +337,37 @@ def quota_headers(response: Any) -> dict[str, str]:
 
 
 def redact_url(url: str) -> str:
-    """Strip a URL's query string. Gemini puts its API key in ``?key=``.
+    """Strip a URL's query string AND its userinfo, keeping host and port.
+
+    Gemini puts its API key in ``?key=``; a reverse-proxy setup puts a password
+    in ``user:pass@``. Either way the host and port are what an operator needs
+    from a "server not responding" row, so those survive and the credentials do
+    not.
 
     The same ``_URL_QUERY_RE`` the message path uses, applied where a URL is
-    about to be written to a log rather than returned to a client.
+    about to be written to a log rather than returned to a client. This is the
+    ONE display helper for inference URLs — ``cli.doctor`` and ``infra.doctor``
+    both call it, deliberately: two copies of a redaction function is the shape
+    where one gets fixed and the other keeps leaking.
+
+    Display only. The REQUEST must still use the real URL — a caller that
+    redacted before ``httpx.get`` would connect somewhere else entirely.
     """
     try:
-        return _URL_QUERY_RE.sub(r"\1?<redacted>", str(url))
+        # ORDER MATTERS, and it is the order the patterns are declared in.
+        #
+        # Query first: it consumes everything after the ``?``, so the authority
+        # that the next two steps match against can no longer contain a ``?`` to
+        # trip over. (``?`` is excluded from the userinfo run anyway; doing the
+        # query first keeps the two concerns from interacting at all.)
+        #
+        # Then the schemed userinfo, then the schemeless one. The bare pattern is
+        # anchored at ``^`` with a lookahead that rejects anything already opening
+        # with a scheme, so a URL the previous step handled is left alone rather
+        # than being matched a second time at its new start.
+        text = _URL_QUERY_RE.sub(r"\1?<redacted>", str(url))
+        text = _URL_USERINFO_RE.sub(r"\1", text)
+        return _BARE_USERINFO_RE.sub("", text)
     except Exception:  # noqa: BLE001
         return "<unprintable url>"
 
@@ -283,15 +417,20 @@ def classify_turn_error(exc: BaseException) -> dict[str, Any]:
                 kind = KIND_RATE_LIMIT
             elif status >= 500:
                 kind = KIND_PROVIDER_ERROR
+            elif status in (400, 413) and (overflow := _context_overflow(body)) is not None:
+                kind = KIND_CONTEXT_OVERFLOW
             else:
                 kind = KIND_BAD_REQUEST
-            return {
+            out: dict[str, Any] = {
                 "kind": kind,
                 "provider": provider,
                 "status": status,
                 "message": _provider_message(body, exc),
                 "hint": _hint(kind, provider, status),
             }
+            if kind == KIND_CONTEXT_OVERFLOW and overflow is not None:
+                out.update(overflow)
+            return out
 
         if names & {"TimeoutException", "ReadTimeout", "ConnectTimeout",
                     "WriteTimeout", "PoolTimeout", "TimeoutError"}:

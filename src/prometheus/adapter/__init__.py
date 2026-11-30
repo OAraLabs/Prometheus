@@ -75,6 +75,13 @@ class ModelAdapter:
     TIER_LIGHT = "light"
     TIER_FULL = "full"
 
+    # Why ``tier`` is what it is: the ``adapter.tier.TierDecision`` that
+    # ``__main__.create_adapter`` records (source: override, provider class,
+    # registry, chat template, fallback, or forced), read by the boot line,
+    # the CLI header and, later, /doctor and /api/status. None on an adapter
+    # built directly, which decides nothing and has nothing to explain.
+    tier_decision: Any = None
+
     def __init__(
         self,
         formatter: ModelPromptFormatter | None = None,
@@ -136,6 +143,13 @@ class ModelAdapter:
             formatted_tools = self.formatter.format_tools(tools)
         else:
             formatted_tools = tools
+        if self.tier == self.TIER_LIGHT and isinstance(self.formatter, QwenFormatter):
+            # The tools ride the request natively and the served template
+            # renders them (Qwen's XML format). The formatter's prose list
+            # repeated every tool (~1,400 tokens with all of them offered) and
+            # its JSON example contradicted the XML the template asks for
+            # (audit 2026-10-16, fix 6).
+            return system_prompt, formatted_tools
         formatted_system = self.formatter.format_system_prompt(
             system_prompt, tools  # pass original tools for description extraction
         )
@@ -178,6 +192,13 @@ class ModelAdapter:
         tool_registry: Any,
     ) -> tuple[str, dict[str, Any], list[str]]:
         """Internal validate + repair logic."""
+        # A null for an optional param means "not given" at EVERY strictness,
+        # so it is dropped before validation. Validating first would miss it at
+        # NONE (tier light), where validate never reads the schema and so never
+        # sends a schema fault to repair. It is recorded as a repair either way.
+        tool_input, null_notes = self.validator.drop_optional_nulls(
+            tool_name, tool_input, tool_registry
+        )
         result = self.validator.validate(tool_name, tool_input, tool_registry)
         if result.valid:
             self.record_tool_call(tool_name, success=True)
@@ -186,13 +207,13 @@ class ModelAdapter:
             # attempted name (== the RetryEngine key), so a repaired misname
             # resets its own counter on the repair-success path below.
             self.retry.reset(tool_name)
-            return tool_name, tool_input, []
+            return tool_name, tool_input, null_notes
 
         repair = self.validator.repair(tool_name, tool_input, result.error, tool_registry)
         if repair.repaired:
             self.record_tool_call(tool_name, success=True)
             self.retry.reset(tool_name)  # H5: clear the failure streak on success
-            return repair.tool_name, repair.tool_input, repair.repairs_made
+            return repair.tool_name, repair.tool_input, null_notes + repair.repairs_made
 
         self.record_tool_call(tool_name, success=False)
         raise ValueError(

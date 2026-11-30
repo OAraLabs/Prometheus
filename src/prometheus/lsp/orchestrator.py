@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from prometheus.lsp.client import (
+    as_given,
     Diagnostic,
     DocumentSymbol,
     HoverInfo,
@@ -103,7 +104,7 @@ class LSPOrchestrator:
 
         Raises :class:`LSPUnavailable` when there is none, with the reason.
         """
-        filepath = Path(filepath).resolve()
+        filepath = as_given(filepath)   # never re-resolved: see lsp/client.as_given
         server_def = get_server_for_file(filepath, self._custom_servers)
         if server_def is None:
             raise LSPUnavailable(self._describe_unsupported(filepath))

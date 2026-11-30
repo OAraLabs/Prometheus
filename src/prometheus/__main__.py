@@ -22,9 +22,15 @@ from pathlib import Path
 from typing import Any
 
 from prometheus import __version__
+from prometheus.banner import show_banner, write_version
 from prometheus.config.paths import get_config_dir, get_data_dir, get_wiki_root
-from prometheus.engine.agent_loop import run_loop, LoopContext
-from prometheus.config.shipped_defaults import resolve_max_tool_iterations, resolve_max_tool_iterations_cloud
+from prometheus.engine.agent_loop import LoopContext, MaxTurnsExhausted, run_loop
+from prometheus.memory.learning_switch import extraction_enabled
+from prometheus.config.shipped_defaults import (
+    resolve_max_tool_iterations,
+    resolve_max_tool_iterations_cloud,
+    resolve_max_turns,
+)
 from prometheus.engine.messages import ConversationMessage
 from prometheus.engine.stream_events import (
     AssistantTextDelta,
@@ -34,6 +40,7 @@ from prometheus.engine.stream_events import (
 )
 from prometheus.providers.base import ModelProvider
 from prometheus.engine.fallback import build_fallback_target
+from prometheus.providers.output_caps import OutputCaps
 
 log = logging.getLogger("prometheus")
 
@@ -81,21 +88,51 @@ def load_config(config_path: str | None = None) -> dict[str, Any]:
 # Provider factory
 # ---------------------------------------------------------------------------
 
-def _detect_model_or_fallback(base_url: str, config_model: str) -> str:
-    """Query /v1/models to discover the loaded model; fall back to config value."""
+def _worker_permission_prompt(args: Any) -> Any:
+    """A spawned worker's approval channel to its parent conversation, or None."""
+    if not getattr(args, "worker", False):
+        return None
+    from prometheus.cli.worker_approval import approval_prompt_from_env
+
+    return approval_prompt_from_env(os.environ)
+
+
+def _llama_headers(model_cfg: dict[str, Any]) -> dict[str, str]:
+    """The key a llama.cpp server started with --api-key needs, as a header; none when it is set nowhere (the
+    provider's own build then says which variable is missing)."""
+    from prometheus.providers.registry import local_server_headers
+
+    try:
+        return local_server_headers(model_cfg)
+    except ValueError as exc:
+        log.warning("%s; asking the server without a key", exc)
+        return {}
+
+
+def _detect_served_model(model_cfg: dict[str, Any]) -> str | None:
+    """The model the configured llama.cpp server reports at /v1/models, or None."""
     import httpx as _httpx
+    base_url = str(model_cfg.get("base_url", "http://localhost:8080"))
     url = f"{base_url.rstrip('/')}/v1/models"
     try:
-        resp = _httpx.get(url, timeout=10.0)
+        resp = _httpx.get(url, timeout=10.0, headers=_llama_headers(model_cfg))
         resp.raise_for_status()
         models = resp.json().get("data", [])
         if models:
             detected = models[0].get("id")
             if detected:
                 log.info("Detected loaded model: %s", detected)
-                return detected
+                return str(detected)
     except Exception as exc:
         log.warning("Could not detect model from %s: %s", url, exc)
+    return None
+
+
+def _detect_model_or_fallback(model_cfg: dict[str, Any], config_model: str) -> str:
+    """Query /v1/models to discover the loaded model; fall back to config value."""
+    detected = _detect_served_model(model_cfg)
+    if detected:
+        return detected
     log.info("Using model name from config: %s", config_model)
     return config_model
 
@@ -134,8 +171,14 @@ def create_provider(model_cfg: dict[str, Any]) -> tuple[ModelProvider, str]:
 # Tool registry factory
 # ---------------------------------------------------------------------------
 
-def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> Any:
-    """Build the default tool registry with all builtin tools."""
+def create_tool_registry(
+    security_cfg: dict[str, Any], security_gate=None, *, memory_extraction: bool = True,
+) -> Any:
+    """Build the default tool registry with all builtin tools.
+
+    ``memory_extraction`` is ``memory.extraction.enabled``: False leaves out the
+    ``memory`` tool and stops ``wiki_query`` filing questions into the wiki.
+    """
     from prometheus.tools.base import ToolRegistry
     from prometheus.tools.builtin import (
         AgentTool,
@@ -191,12 +234,13 @@ def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> An
     # the task manager) so a missing optional dep degrades gracefully rather than
     # breaking the whole registry build.
     from prometheus.tools.registration import try_register
-    # security.bash_confinement gates the kernel floor for bash. Default
-    # "off": Prometheus runs on hosts without AppArmor, and defaulting to
-    # "required" would refuse every bash call on them. That means the floor
-    # is NOT in force until an operator turns it on — stated plainly here
-    # because a security control that looks default-on and isn't is the
-    # false assurance this whole line of work exists to remove.
+    # security.bash_confinement gates the kernel READ floor for bash. Default
+    # "auto": where the AppArmor profile verifies it is "required"; where it
+    # does not, bash runs without it and that is said at boot (ERROR, with
+    # the fix — shell_floor.announce), in /api/status ("dark"), in doctor and
+    # in every call's metadata. Never "required" by default: Prometheus runs
+    # on hosts without AppArmor, where that would refuse every bash call. An
+    # explicit "off" stays off.
     # security.bash_write_confinement gates the kernel WRITE floor. Default
     # "auto" — unlike the read floor above, this one is attempted by default,
     # because bubblewrap needs no root and the hole it closes is live: the
@@ -204,11 +248,20 @@ def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> An
     # "auto" cannot brick a host that has no bubblewrap (macOS has none); it
     # degrades to the previous behaviour and says so, at ERROR, once per
     # process and in each call's result metadata. "required" refuses instead.
+    #
+    # The SAME floors go to every other door that runs a model-written shell
+    # (task_create's shell and poll tasks, cron jobs): they read what is wired
+    # here, so the bash tool and those doors cannot be configured apart.
+    # PROCESS-WIDE: pass the process's real security section, never a
+    # placeholder — the last registry built is the floor every door uses.
+    from prometheus.security.shell_floor import ShellFloor, set_shell_floor
+    set_shell_floor(ShellFloor.from_security_config(security_cfg))
     registry.register(BashTool(
         workspace=workspace,
-        confinement=security_cfg.get("bash_confinement", "off"),
+        confinement=security_cfg.get("bash_confinement", "auto"),
         write_confinement=security_cfg.get("bash_write_confinement", "auto"),
         write_allow=security_cfg.get("bash_write_allow") or (),
+        allow_ssh=security_cfg.get("bash_allow_ssh", False),
         # Resource ceilings, set in the parent before exec. Defaults chosen
         # ABOVE measured real usage, not below it: the largest file the daemon
         # legitimately writes today is a 1.07 GB install image, with runtime
@@ -266,7 +319,7 @@ def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> An
         AskUserTool(),
         # Wiki + SENTINEL
         WikiCompileTool(),
-        WikiQueryTool(),
+        WikiQueryTool(files_back=memory_extraction),
         WikiLintTool(),
         SentinelStatusTool(),
     ]:
@@ -335,8 +388,9 @@ def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> An
     # weeks per Phase 1 baseline. format_memory_for_prompt() reads these
     # files into every system prompt; without a tool, the agent had no way
     # to write them. See docs/audits/SILENT-FAILURE-AUDIT.md.
-    try_register(registry, "MemoryTool",
-                 "prometheus.memory.hermes_memory_tool", "MemoryTool")
+    if memory_extraction:
+        try_register(registry, "MemoryTool",
+                     "prometheus.memory.hermes_memory_tool", "MemoryTool")
     try_register(registry, "TodoWriteTool",
                  "prometheus.tools.builtin.todo_write", "TodoWriteTool")
 
@@ -400,55 +454,227 @@ def create_tool_registry(security_cfg: dict[str, Any], security_gate=None) -> An
 # Adapter + Security
 # ---------------------------------------------------------------------------
 
-def _has_native_tool_calling(model_name: str) -> bool:
-    """Check model_registry.yaml for native function_calling capability."""
-    import yaml
-    from pathlib import Path
+def _registry_lookup(
+    model_name: str, *, warn: bool = True,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """The ``config/model_registry.yaml`` family matching ``model_name``, and a note.
 
-    registry_path = Path(__file__).resolve().parents[2] / "config" / "model_registry.yaml"
-    if not registry_path.exists():
-        return False
+    Returns ``(entry, note)``. ``entry`` is the first family (in file order)
+    whose ``match_patterns`` holds a case-insensitive substring of the name,
+    with its key under ``"key"``; None when nothing matches. ``note`` says why
+    the registry itself could not answer — missing or unreadable — so the
+    tier's fallback sentence can name it, and is None otherwise.
+
+    This used to look only at <repo>/config/, three parents up from this
+    file, and return False when nothing was there. An installed package has
+    no <repo>, so every pip and Homebrew install got "no native tool
+    calling" for every model, meaning adapter tier "full", and nothing said
+    so. The resolver finds the copy the wheel ships, and a missing registry
+    is a WARNING, because it changes the tier. ``warn=False`` is for the
+    second read ``create_adapter`` makes for its record: one warning per
+    adapter, not two.
+    """
+    import yaml
+
+    from prometheus.config.model_registry import (
+        ModelRegistryNotFound,
+        get_model_registry_path,
+    )
+
+    try:
+        registry_path = get_model_registry_path()
+    except ModelRegistryNotFound as exc:
+        if warn:
+            log.warning(
+                "model registry: NOT FOUND (%s). Reporting NO native tool calling "
+                "for %r from the registry; unless the served chat template says "
+                "otherwise, a local model then gets adapter tier 'full', which may "
+                "be wrong", exc, model_name,
+            )
+        return None, f"the registry file is missing ({exc})"
     try:
         data = yaml.safe_load(registry_path.read_text()) or {}
-        models = data.get("models", {}) if isinstance(data, dict) else {}
-        name_lower = model_name.lower()
-        for _key, meta in models.items():
-            patterns = meta.get("match_patterns", [])
-            if any(p.lower() in name_lower for p in patterns):
-                fc = meta.get("capabilities", {}).get("function_calling", {})
-                return fc.get("supported", False) and fc.get("requires") is None
     except (OSError, yaml.YAMLError) as exc:
-        # Returning False here means "this model has no known function-calling
+        # Returning nothing here means "this model has no known function-calling
         # support", which is also what an unreadable registry produced — so a
-        # broken registry looked exactly like an unlisted model.
-        log.warning(
-            "model registry: UNREADABLE — cannot read %s (%s: %s); reporting "
-            "NO function-calling support for %r, which may be wrong",
-            registry_path, type(exc).__name__, exc, model_name,
-        )
-    return False
+        # broken registry looked exactly like an unlisted model. The note tells
+        # them apart on the boot line.
+        if warn:
+            log.warning(
+                "model registry: UNREADABLE — cannot read %s (%s: %s); reporting "
+                "NO function-calling support for %r from the registry, which may be "
+                "wrong", registry_path, type(exc).__name__, exc, model_name,
+            )
+        return None, f"the registry file is unreadable ({type(exc).__name__})"
+    models = data.get("models", {}) if isinstance(data, dict) else {}
+    name_lower = (model_name or "").lower()
+    for key, meta in (models or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        patterns = meta.get("match_patterns", []) or []
+        if any(str(p).lower() in name_lower for p in patterns):
+            return {"key": key, **meta}, None
+    return None, None
 
 
-def _get_adapter_tier(provider_name: str, model_name: str) -> str:
-    """Determine the adapter tier from provider + model capabilities.
+def _has_native_tool_calling(model_name: str) -> bool:
+    """Does model_registry.yaml list ``model_name`` with native function calling?"""
+    entry, _note = _registry_lookup(model_name)
+    if entry is None:
+        return False
+    fc = (entry.get("capabilities") or {}).get("function_calling") or {}
+    return bool(fc.get("supported", False)) and fc.get("requires") is None
 
-    Returns "off", "light", or "full".
+
+def _resolve_adapter_tier(
+    provider_name: str, model_name: str, template: Any = None, override: str | None = None,
+    *, warn: bool = True,
+) -> Any:
+    """The tier decision (``adapter.tier.TierDecision``) for a provider + model.
+
+    ``template`` is the served chat template's verdict (``ToolTemplate``) when a
+    probe read one — ``detect_tool_template`` on the provider at daemon boot,
+    ``_detect_tool_template_or_none`` on the CLI — else None. ``override`` is
+    the tier ``adapter.model_tiers`` names for this model, when an entry
+    matches (:func:`_model_tier_override`); it wins over every other source.
     """
-    from prometheus.providers.registry import ProviderRegistry
+    from prometheus.adapter.tier import resolve_tier
 
-    # Tier 1: API enforces structure (Anthropic, OpenAI, cloud providers)
-    if provider_name == "anthropic" or ProviderRegistry.is_cloud(provider_name):
-        return "off"
-
-    # Tier 2: Model has native tool calling, but server doesn't guarantee structure
-    if _has_native_tool_calling(model_name):
-        return "light"
-
-    # Tier 3: Full adapter pipeline
-    return "full"
+    entry, note = _registry_lookup(model_name, warn=warn)
+    return resolve_tier(
+        provider_name=provider_name, model_name=model_name, template=template,
+        registry_entry=entry, registry_note=note, override=override,
+    )
 
 
-def create_adapter(model_cfg: dict[str, Any], adapter_cfg: dict[str, Any] | None = None):
+def _get_adapter_tier(
+    provider_name: str, model_name: str, template: Any = None, override: str | None = None,
+) -> str:
+    """The adapter tier for a provider + model: "off", "light", or "full".
+
+    Override > provider class > registry > chat template > fallback; the
+    decision with its reason is ``_resolve_adapter_tier``. THIS function is the
+    seam the ladder's tier sweep replaces to force a tier
+    (``gym/ladder/tiers.py::forced_adapter_factory``), which is why
+    ``create_adapter`` asks it with the two positional arguments that
+    replacement takes and passes ``template`` and ``override`` only when
+    there is one.
+    """
+    return _resolve_adapter_tier(provider_name, model_name, template, override).tier
+
+
+#: What adapter.model_tiers may say for a model. ``auto`` is the same as no entry.
+_MODEL_TIER_VALUES = ("auto", "off", "light", "full")
+
+
+def _yaml_reading(value: Any) -> str:
+    """What YAML made of a model_tiers value that is not text, for the refusal."""
+    if value is True:
+        return "true (a bare on, yes or true)"
+    if value is None:
+        return "an empty value"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if isinstance(value, dict):
+        return "a map"
+    return f"a {type(value).__name__}"
+
+
+def _model_tier_override(
+    model_name: str, adapter_cfg: dict[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """The tier ``adapter.model_tiers`` names for ``model_name``, and the key that named it.
+
+    Keys match the served model's name the way ``config/model_registry.yaml``
+    does — a case-insensitive substring — and the longest matching key wins,
+    so ``qwen3.8-27b`` beats ``qwen`` for the 27B. ``auto`` means the entry
+    decides nothing. A value that is not one of ``auto``/``off``/``light``/
+    ``full`` is refused with its key named and treated as absent: one bad
+    entry must not stop the boot, and must not be silently honoured as
+    something else. YAML reads a bare ``off`` as false, and false is taken
+    as ``off``, the one tier it can mean. Any other value that is not text
+    (true from a bare ``on``/``yes``/``true``, a number, an empty value) is
+    refused, never guessed at. A non-empty map that matches nothing is said
+    once, so a typo in a key is not silent.
+
+    Returns ``(tier, key)``; ``(None, None)`` when nothing decides.
+    """
+    tiers = (adapter_cfg or {}).get("model_tiers") or {}
+    if not isinstance(tiers, dict):
+        log.error(
+            "adapter.model_tiers must be a map of model-name substring → tier "
+            "(auto | off | light | full), not %r; ignoring it", type(tiers).__name__,
+        )
+        return None, None
+    name_lower = (model_name or "").lower()
+    best_key: str | None = None
+    best_value: str | None = None
+    best_len = 0
+    for key, value in tiers.items():
+        pattern = str(key).lower()
+        if not pattern or pattern not in name_lower:
+            continue
+        if value is False:
+            # `qwen: off` unquoted. `is`, not `==`: a 0 is a number, not off.
+            tier = "off"
+        elif isinstance(value, str):
+            tier = value.strip().lower()
+        else:
+            log.error(
+                "adapter.model_tiers[%r] = %r is not a tier name: YAML read it as %s. "
+                "Write one of %s; the entry is refused and %r resolves as if it were "
+                "absent",
+                key, value, _yaml_reading(value), ", ".join(_MODEL_TIER_VALUES), model_name,
+            )
+            continue
+        if tier not in _MODEL_TIER_VALUES:
+            log.error(
+                "adapter.model_tiers[%r] = %r is not one of %s; the entry is refused "
+                "and %r resolves as if it were absent",
+                key, value, ", ".join(_MODEL_TIER_VALUES), model_name,
+            )
+            continue
+        if best_key is None or len(pattern) > best_len:
+            best_key, best_value, best_len = str(key), tier, len(pattern)
+    if best_key is None:
+        if tiers:
+            log.info(
+                "adapter.model_tiers: none of %s matches %r; the tier resolves as usual",
+                sorted(str(k) for k in tiers), model_name or "(no model name)",
+            )
+        return None, None
+    if best_value == "auto":
+        return None, best_key
+    return best_value, best_key
+
+
+def _log_tier_decision(decision: Any) -> None:
+    """One line per adapter built, every tier, saying which source decided."""
+    from prometheus.adapter.tier import TIER_SOURCE_TEXT
+
+    where = TIER_SOURCE_TEXT.get(decision.source, decision.source)
+    if decision.source == "fallback":
+        log.warning(
+            "Adapter tier: %s — %s (%s) for %s. Name this model in adapter.model_tiers "
+            "(prometheus.yaml), add a config/model_registry.yaml entry for it, or check "
+            "that the server renders its chat template's tool calls (llama-server: --jinja).",
+            decision.tier, decision.detail, where, decision.decided_for or "(no model name)",
+        )
+    else:
+        log.info(
+            "Adapter tier: %s — %s (%s) for %s",
+            decision.tier, decision.detail, where, decision.decided_for or "(no model name)",
+        )
+    if decision.disagreement:
+        log.warning("Adapter tier: %s", decision.disagreement)
+
+
+def create_adapter(
+    model_cfg: dict[str, Any],
+    adapter_cfg: dict[str, Any] | None = None,
+    *,
+    template: Any = None,
+):
     """Create the model adapter layer with three tiers.
 
     Tier "off"   — API enforces structure. Passthrough, no validation.
@@ -456,6 +682,12 @@ def create_adapter(model_cfg: dict[str, Any], adapter_cfg: dict[str, Any] | None
                    Keep model-specific formatter, GBNF on, validator NONE,
                    max_retries=1, adaptive strictness on.
     Tier "full"  — No native tool calling. Full validation + repair.
+
+    ``template`` is what the served chat template says about tool calling
+    (``adapter.tier.ToolTemplate``, from a probe), which decides the tier for a
+    model the registry does not list. The decision and its reason are kept on
+    the adapter as ``tier_decision`` and logged, every tier, by
+    :func:`_log_tier_decision`.
     """
     from prometheus.adapter import ModelAdapter
     from prometheus.adapter.formatter import (
@@ -464,6 +696,7 @@ def create_adapter(model_cfg: dict[str, Any], adapter_cfg: dict[str, Any] | None
         AnthropicFormatter,
         PassthroughFormatter,
     )
+    from prometheus.adapter.tier import TierDecision
 
     provider_name = model_cfg.get("provider", "llama_cpp")
     model_name = model_cfg.get("model", "")
@@ -476,29 +709,126 @@ def create_adapter(model_cfg: dict[str, Any], adapter_cfg: dict[str, Any] | None
         "unwrap_tools": acfg.get("unwrap_dict_args") or (),
     }
 
-    tier = _get_adapter_tier(provider_name, model_name)
+    # adapter.model_tiers: an operator's word for this model wins over every
+    # other source (the registry, the served template, the fallback).
+    override, override_key = _model_tier_override(model_name, acfg)
+
+    # The seam decides the tier (see _get_adapter_tier); the resolver explains
+    # it. When the two disagree the seam was replaced — a tier sweep forcing a
+    # tier — and the record says so rather than claiming a source it was not.
+    if template is None and override is None:
+        tier = _get_adapter_tier(provider_name, model_name)
+    elif override is None:
+        tier = _get_adapter_tier(provider_name, model_name, template)
+    else:
+        tier = _get_adapter_tier(provider_name, model_name, template, override)
+    decision = _resolve_adapter_tier(provider_name, model_name, template, override, warn=False)
+    if decision.tier != tier:
+        decision = TierDecision(
+            tier=tier, source="forced",
+            detail=(
+                f"_get_adapter_tier was replaced and answers {tier}; the resolver "
+                f"says {decision.tier} by {decision.source}"
+            ),
+            call_format=decision.call_format, decided_for=model_name,
+        )
+    _log_tier_decision(decision)
+    if decision.source == "override":
+        from prometheus.providers.registry import ProviderRegistry
+
+        cloud = ProviderRegistry.is_cloud(provider_name)
+        if tier == "off" and not cloud:
+            log.warning(
+                "adapter.model_tiers[%r] = off for %s on a LOCAL backend (%s): text "
+                "extraction and validation are off, so a tool call the server does not "
+                "parse itself is lost. Allowed; make sure this is what you want.",
+                override_key, model_name or "(no model name)", provider_name,
+            )
+        elif tier != "off" and cloud:
+            # The loop reads tier "off" as "cloud": the microcompaction of old
+            # tool results and deferred tool advertising skip on off and run on
+            # every other tier (engine/agent_loop.py, context/dynamic_tools.py).
+            # Lifted off "off", a cloud model gets that local-only trimming, and
+            # each trim mutates the prefix its prompt cache was built on.
+            log.warning(
+                "adapter.model_tiers[%r] = %s lifts %s on a CLOUD provider (%s) off tier "
+                "off: local-only context trimming then runs on a cloud model and throws "
+                "away its prompt cache (tracked as X.41). Allowed; make sure this is what "
+                "you want.",
+                override_key, tier, model_name or "(no model name)", provider_name,
+            )
 
     if tier == "off":
         formatter = AnthropicFormatter() if provider_name == "anthropic" else PassthroughFormatter()
-        return ModelAdapter(formatter=formatter, tier="off", **adaptive_kwargs)
-
-    if tier == "light":
-        # Keep model-specific formatter — the model was trained for a format
+        adapter = ModelAdapter(formatter=formatter, tier="off", **adaptive_kwargs)
+    elif tier == "light":
+        # Keep model-specific formatter — the model was trained for a format.
+        # A template-decided tier follows the format the template renders;
+        # a registry-decided one keeps the name rule it always had.
         if "gemma" in model_name.lower():
             formatter = GemmaFormatter()
-        elif "qwen" in model_name.lower():
-            formatter = QwenFormatter()
         else:
-            formatter = QwenFormatter()  # safe default for tool-calling models
-        log.info("Adapter tier=light for %s (native tool calling, GBNF + light validation)", model_name)
-        return ModelAdapter(formatter=formatter, tier="light", **adaptive_kwargs)
-
-    # tier == "full"
-    if "gemma" in model_name.lower():
-        formatter = GemmaFormatter()
+            formatter = QwenFormatter()  # qwen-xml, qwen-json, and the safe default
+        adapter = ModelAdapter(formatter=formatter, tier="light", **adaptive_kwargs)
     else:
-        formatter = QwenFormatter()
-    return ModelAdapter(formatter=formatter, strictness="MEDIUM", tier="full", **adaptive_kwargs)
+        # tier == "full"
+        if "gemma" in model_name.lower():
+            formatter = GemmaFormatter()
+        else:
+            formatter = QwenFormatter()
+        adapter = ModelAdapter(formatter=formatter, strictness="MEDIUM", tier="full", **adaptive_kwargs)
+    adapter.tier_decision = decision
+    return adapter
+
+
+def _detect_tool_template_or_none(model_cfg: dict[str, Any]) -> Any:
+    """The served chat template's verdict for a local provider, or None.
+
+    Synchronous, like ``_detect_model_or_fallback`` beside it: the CLI builds
+    its components before any event loop runs. llama.cpp answers from
+    ``/props``, Ollama from ``/api/show`` for the configured model; a cloud
+    provider has no template to read. A server that cannot be asked is a
+    recorded fact (``native=None``), never a boot failure.
+    """
+    import httpx as _httpx
+
+    from prometheus.adapter.tier import ToolTemplate, classify_template
+
+    provider = model_cfg.get("provider", "llama_cpp")
+    base_url = (model_cfg.get("base_url") or "").rstrip("/")
+    try:
+        if provider == "llama_cpp":
+            resp = _httpx.get(f"{base_url or 'http://localhost:8080'}/props", timeout=10.0,
+                              headers=_llama_headers(model_cfg))
+            resp.raise_for_status()
+            props = resp.json()
+            props = props if isinstance(props, dict) else {}
+            return classify_template(
+                chat_template=props.get("chat_template"), caps=props.get("chat_template_caps"),
+            )
+        if provider == "ollama":
+            model = model_cfg.get("model") or ""
+            if not model:
+                return ToolTemplate(
+                    native=None, call_format=None,
+                    evidence="no model name to ask ollama /api/show about",
+                )
+            resp = _httpx.post(
+                f"{base_url or 'http://localhost:11434'}/api/show", json={"model": model}, timeout=10.0,
+            )
+            resp.raise_for_status()
+            show = resp.json()
+            show = show if isinstance(show, dict) else {}
+            return classify_template(
+                ollama_capabilities=show.get("capabilities"), ollama_template=show.get("template"),
+            )
+    except Exception as exc:  # noqa: BLE001 — an unreachable server is recorded, not fatal
+        log.warning("Could not read the chat template from %s: %s", base_url or provider, exc)
+        return ToolTemplate(
+            native=None, call_format=None,
+            evidence=f"the server could not be asked ({type(exc).__name__})",
+        )
+    return None
 
 
 async def create_mcp_runtime(
@@ -563,7 +893,7 @@ def create_divergence_detector(config: dict[str, Any]):
 def create_security_gate(security_cfg: dict[str, Any], config_path: str | None = None):
     """Create the permission checker (Sprint 4 + Sprint 11 audit/exfil)."""
     from prometheus.permissions.audit import AuditLogger
-    from prometheus.permissions.checker import SecurityGate
+    from prometheus.permissions.checker import SecurityGate, load_configured_grants
     from prometheus.permissions.exfiltration import ExfiltrationDetector
 
     # Sprint 11: audit logger
@@ -590,6 +920,9 @@ def create_security_gate(security_cfg: dict[str, Any], config_path: str | None =
         audit_logger=audit_logger,
         exfiltration_detector=exfil_detector,
         config_path=config_path,
+        # Remembered approvals and hand-written rows. Left out, they were written to the file and ignored at every
+        # boot (tests/test_configured_grants_survive_a_restart.py).
+        grants=load_configured_grants(security_cfg),
     )
 
 
@@ -614,8 +947,13 @@ def create_lcm_engine(provider: ModelProvider):
 # System prompt
 # ---------------------------------------------------------------------------
 
-def build_system_prompt(config: dict[str, Any]) -> str:
-    """Assemble the full system prompt."""
+def build_system_prompt(config: dict[str, Any], memory_content: str | None = None) -> str:
+    """Assemble the full system prompt.
+
+    *memory_content* is the file memory to render (None reads it now); the
+    REPL passes what it read so run_loop can find that section and refresh it
+    every turn.
+    """
     try:
         from prometheus.context.prompt_assembler import build_runtime_system_prompt
         skills_list = None
@@ -626,7 +964,9 @@ def build_system_prompt(config: dict[str, Any]) -> str:
                 skills_list = [{"name": s.name, "description": s.description} for s in sr.list_skills()]
         except Exception:
             pass
-        return build_runtime_system_prompt(cwd=str(Path.cwd()), config=config, skills=skills_list)
+        return build_runtime_system_prompt(
+            cwd=str(Path.cwd()), config=config, skills=skills_list, memory_content=memory_content,
+        )
     except Exception:
         return config.get("gateway", {}).get(
             "system_prompt",
@@ -638,6 +978,21 @@ def build_system_prompt(config: dict[str, Any]) -> str:
 # Interactive REPL
 # ---------------------------------------------------------------------------
 
+def _interactive_header_lines(context: LoopContext) -> list[str]:
+    """The model, provider and adapter tier lines the interactive mode prints.
+
+    The provider line used to print the literal text ``type(provider)`` (an
+    f-string without its braces); the tier line is the same decision the
+    daemon logs at boot, so a CLI user sees what tier — and why — before the
+    first turn.
+    """
+    lines = [f"Model: {context.model} | Provider: {type(context.provider).__name__}"]
+    decision = getattr(context.adapter, "tier_decision", None)
+    if decision is not None:
+        lines.append(f"Adapter tier: {decision.tier} — {decision.detail}")
+    return lines
+
+
 async def run_interactive(
     context: LoopContext,
     lcm_engine: Any | None,
@@ -645,6 +1000,7 @@ async def run_interactive(
     *,
     voice_mode: bool = False,
     voice_config: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> None:
     """Run an interactive conversation loop with streaming output.
 
@@ -652,14 +1008,15 @@ async def run_interactive(
     every turn captures mic audio, transcribes via Whisper, and speaks
     the agent reply via piper. ``:voice`` / ``:v`` does a single voice
     turn from text mode without flipping the sticky flag. ``:text`` or
-    ``:voice off`` leaves voice mode.
+    ``:voice off`` leaves voice mode. *config* (the loaded prometheus.yaml)
+    carries the optional ``stt.url`` / ``tts.url`` remote servers.
     """
     messages: list[ConversationMessage] = []
-    turn_index = 0
     voice_config = voice_config or {}
 
     print(f"Prometheus {__version__} — interactive mode")
-    print(f"Model: {context.model} | Provider: type(provider)")
+    for line in _interactive_header_lines(context):
+        print(line)
     if voice_mode:
         print("Voice mode ON. Press Enter to record, ':text' to type instead.")
     else:
@@ -692,7 +1049,7 @@ async def run_interactive(
                     continue
                 # Anything else (including empty): start the capture
                 from prometheus.cli.voice import cli_voice_capture
-                user_input = await cli_voice_capture()
+                user_input = await cli_voice_capture(config=config)
                 if not user_input:
                     continue
             else:
@@ -705,7 +1062,7 @@ async def run_interactive(
                     break
                 if lower in (":voice", ":v"):
                     from prometheus.cli.voice import cli_voice_capture
-                    user_input = await cli_voice_capture()
+                    user_input = await cli_voice_capture(config=config)
                     voice_this_turn = True
                     if not user_input:
                         continue
@@ -732,16 +1089,20 @@ async def run_interactive(
             print("Goodbye.")
             break
 
-        # Ingest to LCM
+        # Ingest to LCM. No turn_index: the store appends each row after every
+        # row the session already has. A per-turn counter here gave the user and
+        # the assistant row the SAME index (a duplicate under the UNIQUE
+        # (session_id, turn_index) index), restarted at 0 for every run, and
+        # re-used an index when a failed turn's user row was retried.
         if lcm_engine:
-            await lcm_engine.ingest(session_id, "user", user_input, turn_index=turn_index)
+            await lcm_engine.ingest(session_id, "user", user_input)
 
         messages.append(ConversationMessage.from_user_text(user_input))
 
         # Stream the response
         response_text = ""
         try:
-            async for event, usage in run_loop(context, messages):
+            async for event, usage in run_loop(context, messages, surface="cli"):
                 if isinstance(event, AssistantTextDelta):
                     print(event.text, end="", flush=True)
                     response_text += event.text
@@ -757,6 +1118,15 @@ async def run_interactive(
                     if event.message.text and not response_text:
                         print(event.message.text, end="", flush=True)
                         response_text = event.message.text
+        except MaxTurnsExhausted as cap:
+            # #774: a budget stop, not a failure. The turn's rounds are already
+            # on ``messages`` (run_loop appends in place) and stay there, so the
+            # next prompt continues from them; only the note is new.
+            print(f"\n{cap.notice}\n")
+            if lcm_engine:
+                await lcm_engine.ingest(session_id, "assistant", cap.notice)
+                await lcm_engine.maybe_compact(session_id)
+            continue
         except Exception as exc:
             print(f"\n[error] {exc}")
             # Remove the last user message so we can retry
@@ -768,9 +1138,7 @@ async def run_interactive(
 
         # Ingest assistant response to LCM
         if lcm_engine and response_text:
-            await lcm_engine.ingest(
-                session_id, "assistant", response_text, turn_index=turn_index
-            )
+            await lcm_engine.ingest(session_id, "assistant", response_text)
             await lcm_engine.maybe_compact(session_id)
 
         # Voice output — speak the reply if this turn was voice-flagged
@@ -779,11 +1147,9 @@ async def run_interactive(
         if voice_this_turn and response_text:
             try:
                 from prometheus.cli.voice import cli_voice_speak
-                await cli_voice_speak(response_text, voice_config)
+                await cli_voice_speak(response_text, voice_config, config)
             except Exception as exc:
                 log.debug("Voice playback failed: %s", exc)
-
-        turn_index += 1
 
 
 # ---------------------------------------------------------------------------
@@ -832,10 +1198,30 @@ def run_coding_task(args) -> int:
 
     model_cfg = dict(config.get("model", {}))
     provider, model_name = create_provider(model_cfg)
-    adapter = create_adapter(model_cfg, config.get("adapter"))
+    # The served model's real name, asked for the way the daemon and the
+    # interactive CLI already ask for it. Until now this path built its
+    # adapter from the config's HINT alone — blank on the shipped template
+    # and on the deployed daemon — so every coding run matched no registry
+    # family and ran at adapter tier full, with its tools written into the
+    # prompt, while a chat turn on the same server ran at light with them
+    # native (WP-X.28; the coding_run golden recorded it, every request with
+    # model ""). The name reaches the adapter, the session and every
+    # telemetry row of the run. An unreachable server keeps the hint, as the
+    # CLI does; Ollama serves the name it is asked for, so nothing to detect.
+    if model_cfg.get("provider", "llama_cpp") == "llama_cpp":
+        model_name = _detect_model_or_fallback(model_cfg, model_name)
+        model_cfg["model"] = model_name
+    # And the served template's verdict, read the way the interactive CLI reads
+    # it, so a model the registry does not list (Bonsai, Ornith) resolves its
+    # tier here exactly as it does for a chat turn.
+    adapter = create_adapter(
+        model_cfg, config.get("adapter"), template=_detect_tool_template_or_none(model_cfg),
+    )
+
+    from prometheus.telemetry.tracker import telemetry_enabled
 
     telemetry = None
-    if config.get("infrastructure", {}).get("telemetry_enabled", True):
+    if telemetry_enabled(config):
         try:
             from prometheus.telemetry.tracker import ToolCallTelemetry
             telemetry = ToolCallTelemetry()
@@ -863,6 +1249,11 @@ def run_coding_task(args) -> int:
     # threaded to this call is a setting that silently does nothing.
     coding_cfg = config.get("coding", {}) or {}
     sandbox_backend = str(coding_cfg.get("sandbox_type", "process"))
+    # The model's commands in this run (code_run, and the acceptance command
+    # that runs its code) go behind the bash tool's floors — the security
+    # section of THIS config, not whatever a default path search finds.
+    from prometheus.security.shell_floor import ShellFloor, set_shell_floor
+    set_shell_floor(ShellFloor.from_security_config(config.get("security")))
     try:
         sandbox = clone_repo_for_sandbox(
             args.repo,
@@ -886,6 +1277,8 @@ def run_coding_task(args) -> int:
     session = CodingSession(
         provider=provider,
         model=model_name,
+        # A coding run writes whole files: it needs its model's output cap most of all.
+        output_caps=OutputCaps.from_config(config),
         sandbox=sandbox,
         task=CodingTask(
             task_id=task_id,
@@ -915,6 +1308,10 @@ def run_coding_task(args) -> int:
         ),
         suppress_thinking=True if args.suppress_thinking else False,
         control_dir=args.control_dir,
+        training_config=config.get("training") or {},
+        # Telemetry v2: the run every episode's turn belongs to. The instance
+        # id, not the task id, which a caller may reuse (audit Q2).
+        coding_run_id=sandbox_instance_id,
     )
     # A coding run must ALWAYS emit a JSON report and a verdict exit code —
     # an uncaught exception mid-run (a model-output edge case, a provider
@@ -974,7 +1371,7 @@ async def run_once(context: LoopContext, query: str) -> None:
     messages = [ConversationMessage.from_user_text(query)]
     response_text = ""
 
-    async for event, usage in run_loop(context, messages):
+    async for event, usage in run_loop(context, messages, surface="cli"):
         if isinstance(event, AssistantTextDelta):
             print(event.text, end="", flush=True)
             response_text += event.text
@@ -1101,6 +1498,23 @@ def invoked_command_name() -> str:
     return base if base in (COMMAND_NAME, LEGACY_COMMAND_NAME) else COMMAND_NAME
 
 
+class _VersionAction(argparse.Action):
+    """``--version``: one plain line (banner.version_line), then exit.
+
+    Not argparse's own "version" action, which writes through the help formatter
+    and raises on a stdout whose encoding cannot carry the line's ◉.
+    """
+
+    def __init__(self, option_strings: Any, dest: str = argparse.SUPPRESS,
+                 default: str = argparse.SUPPRESS, help: str | None = None) -> None:
+        super().__init__(option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: Any,
+                 values: Any, option_string: str | None = None) -> None:
+        write_version()
+        parser.exit()
+
+
 def main() -> None:
     """Prometheus CLI entry point (installed as `oara`, alias `prometheus`)."""
     invoked = invoked_command_name()
@@ -1109,7 +1523,13 @@ def main() -> None:
         description="Prometheus — sovereign AI agent harness",
     )
     parser.add_argument(
-        "--version", action="version", version=f"Prometheus {__version__}"
+        "--version", action=_VersionAction,
+        help="Print the version and exit",
+    )
+    parser.add_argument(
+        "-q", "--quiet", action="store_true",
+        help="Do not print the startup banner (also off: OARA_NO_BANNER=1, "
+             "and it is never printed when stdout is not a terminal)",
     )
     parser.add_argument(
         "--config", type=str, default=None,
@@ -1126,6 +1546,19 @@ def main() -> None:
     parser.add_argument(
         "--provider", type=str, default=None,
         help="Override provider (llama_cpp, ollama, anthropic)",
+    )
+    parser.add_argument(
+        "--worker", action="store_true",
+        help="Run as a spawned worker: read the whole brief from stdin to EOF, "
+             "run it as ONE turn, print a result line and exit (0 = finished). "
+             "How sessions_spawn / task_create local_agent workers run.",
+    )
+    parser.add_argument(
+        "--route", type=str, default=None, metavar="KEY",
+        help="Run on one whole route: a picker key from GET /api/models (qwen, "
+             "qwen:qwen3.8-flash, 4090, local), resolved against this config. "
+             "Refused with the reason when it cannot be served. How a spawned "
+             "worker is told which route to run on.",
     )
     parser.add_argument(
         "--debug", action="store_true",
@@ -1162,20 +1595,39 @@ def main() -> None:
 
     # Onboarding Phase 0: the canonical setup/diagnostics surface.
     from prometheus.cli.doctor import add_doctor_subparser
+    from prometheus.cli.gepa import add_gepa_subparser
+    from prometheus.cli.pair import add_pair_subparser
     from prometheus.cli.retention import add_retention_subparser
+    from prometheus.cli.scrub import add_scrub_subparser
     from prometheus.cli.service import add_install_service_subparser
     from prometheus.cli.setup import add_setup_subparser
     from prometheus.cli.token import add_token_subparser
     add_setup_subparser(subparsers)
     add_token_subparser(subparsers)
+    add_pair_subparser(subparsers)
     add_doctor_subparser(subparsers)
     add_retention_subparser(subparsers)
     add_install_service_subparser(subparsers)
+    add_gepa_subparser(subparsers)
+    add_scrub_subparser(subparsers)
 
     daemon_parser = subparsers.add_parser("daemon", help="Start always-on daemon")
     daemon_parser.add_argument(
         "--telegram-only", action="store_true",
         help="Only start Telegram adapter",
+    )
+    # SUPPRESS: a subparser's own default would overwrite `oara --quiet daemon`.
+    daemon_parser.add_argument(
+        "-q", "--quiet", action="store_true", default=argparse.SUPPRESS,
+        help="Do not print the startup banner",
+    )
+    daemon_parser.add_argument(
+        "--bind", metavar="ADDRESS", default=None,
+        help="Address the web API and WebSocket bridge listen on (also in "
+             "setup mode): 127.0.0.1 for this machine only, or an IPv4/IPv6 "
+             "address, or 0.0.0.0 for every interface (the default). Overrides "
+             "PROMETHEUS_WEB_BIND and web.bind in prometheus.yaml. An invalid "
+             "value refuses to start.",
     )
 
     identity_parser = subparsers.add_parser(
@@ -1473,6 +1925,12 @@ def main() -> None:
         from prometheus.cli.token import run_token_command
         sys.exit(run_token_command(args, load_config(args.config)))
 
+    # `oara pair list|approve|deny` — decide the devices asking to join (the terminal route); `oara pair --owner`
+    # prints a one-time code that makes a Beacon on another computer an owner device.
+    if args.command == "pair":
+        from prometheus.cli.pair import run_pair_command
+        sys.exit(run_pair_command(args, load_config(args.config)))
+
     # `oara doctor` — install diagnostics (exit nonzero on errors).
     if args.command == "doctor":
         from prometheus.cli.doctor import run_doctor_command
@@ -1561,6 +2019,18 @@ def main() -> None:
             print(f"  instance_id  {marker.instance_id}")
             sys.exit(0)
 
+    # `oara gepa` — review GEPA's staged skill proposals; the one place a
+    # proposal becomes a live skill (WP-X.33). No model, no daemon needed.
+    if args.command == "gepa":
+        from prometheus.cli.gepa import run_gepa_command
+        sys.exit(run_gepa_command(args))
+
+    # `oara scrub` — redact secrets kept before capture-time redaction existed.
+    # Dry run unless --apply. No model, no config; stop the daemon to apply.
+    if args.command == "scrub":
+        from prometheus.cli.scrub import run_scrub
+        sys.exit(run_scrub(args))
+
     # Migration subcommand — runs pre-agent, no model needed
     if args.command == "retention":
         from prometheus.cli.retention import run_retention
@@ -1628,6 +2098,10 @@ def main() -> None:
             sys.argv.append("--telegram-only")
         if args.debug:
             sys.argv.append("--debug")
+        if args.quiet:
+            sys.argv.append("--quiet")
+        if args.bind is not None:  # "" is a value (and an invalid one), not absence
+            sys.argv.extend(["--bind", args.bind])
         daemon_main()
         return
 
@@ -1643,36 +2117,122 @@ def main() -> None:
     model_cfg = config.get("model", {})
     security_cfg = config.get("security", {})
 
+    # A model named on the command line is a CHOICE: it is served, or refused.
+    explicit_model: str | None = args.model or None
+    # --route pins this process to one route: no router, no provider fallback,
+    # so nothing moves it to another model mid-run (tasks/worker_route.py).
+    pinned_route = bool(args.route)
+    if args.route:
+        if args.model or args.provider:
+            print("error: --route names a whole route; it cannot be combined with "
+                  "--model or --provider", file=sys.stderr)
+            sys.exit(2)
+        from prometheus.router.model_router import split_model_key
+        from prometheus.tasks.worker_route import WorkerRouteRefused, resolve_route
+
+        try:
+            model_cfg = resolve_route(args.route, config)
+        except WorkerRouteRefused as exc:
+            print(f"error: route {args.route!r}: {exc}", file=sys.stderr)
+            sys.exit(2)
+        # A worker runs on its route or fails, plainly: no provider fallback
+        # to another model, the way an operator turns it off.
+        model_cfg["fallback"] = {"enabled": False}
+        config["model"] = model_cfg
+        # `4090:qwen2.5:7b` names its model; `4090` and `local` serve whatever
+        # their box serves, which detection reads below.
+        explicit_model = split_model_key(args.route)[1]
+
     # Apply CLI overrides
     if args.model:
         model_cfg["model"] = args.model
-    if args.provider:
+    if args.provider and args.provider != model_cfg.get("provider", "llama_cpp"):
+        # Another provider is another endpoint and another credential. The
+        # config's base_url and key belong to the CONFIGURED provider: kept,
+        # they sent `--provider qwen` (and its key) to the local box.
+        for k in ("base_url", "base_url_env", "api_key", "api_key_env"):
+            model_cfg.pop(k, None)
         model_cfg["provider"] = args.provider
 
     # Build components
     provider, model_name = create_provider(model_cfg)
 
-    # Detect actual loaded model from the server (falls back to config)
+    # The model a llama.cpp server serves is the one it was started with —
+    # one per process. Read it; a different name asked for explicitly is
+    # REFUSED, never run under the asked-for name (it used to be overwritten
+    # silently, so `--model qwen3.8-max` ran the local GGUF).
     if model_cfg.get("provider", "llama_cpp") in ("llama_cpp",):
-        model_name = _detect_model_or_fallback(
-            model_cfg.get("base_url", "http://localhost:8080"), model_name,
-        )
+        served = _detect_served_model(model_cfg)
+        if explicit_model and served and served != explicit_model:
+            print(
+                f"error: model {explicit_model!r} is not what the llama_cpp server serves "
+                f"({served!r}); llama.cpp serves one model per process, so the request "
+                f"would run {served!r} under another name. Leave --model off to use the "
+                f"served model, or pass --route with a route that serves "
+                f"{explicit_model!r} (see GET /api/models).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if served:
+            model_name = served
+        else:
+            log.info("Using model name from config: %s", model_name)
         model_cfg["model"] = model_name
 
     security_gate = create_security_gate(security_cfg, getattr(args, "config", None))
-    registry = create_tool_registry(security_cfg, security_gate=security_gate)
-    adapter = create_adapter(model_cfg, config.get("adapter"))
+    registry = create_tool_registry(
+        security_cfg, security_gate=security_gate,
+        memory_extraction=extraction_enabled(config),
+    )
+    # The served chat template decides the tier for a model the registry does
+    # not list (WP-X.28); read the same way the daemon reads it at boot.
+    adapter = create_adapter(
+        model_cfg, config.get("adapter"), template=_detect_tool_template_or_none(model_cfg),
+    )
     lcm_engine = create_lcm_engine(provider)
-    system_prompt = build_system_prompt(config)
+    # File memory is re-read every turn (LoopContext.memory_prompt_builder);
+    # one read here so the boot section run_loop looks for is the one built in.
+    from prometheus.context.prompt_assembler import (
+        _load_memory_and_user,
+        include_infrastructure_in_hosted_prompt,
+        memory_section,
+    )
+    boot_memory_content = _load_memory_and_user()
+    system_prompt = build_system_prompt(config, memory_content=boot_memory_content)
 
     # Telemetry (optional)
+    from prometheus.telemetry.tracker import telemetry_enabled
+
     telemetry = None
-    if config.get("infrastructure", {}).get("telemetry_enabled", True):
+    if telemetry_enabled(config):
         try:
             from prometheus.telemetry.tracker import ToolCallTelemetry
             telemetry = ToolCallTelemetry()
         except Exception:
             pass
+
+    # Context compaction, as the daemon builds it (daemon.py, "Context size
+    # detection" and SPRINT-CONTEXT-COMPACTOR): the same `compaction:` switch,
+    # and the window MEASURED from the server (llama.cpp's /props n_ctx), never
+    # a configured effective_limit that outlived a model swap. Without it a
+    # spawned worker — this same CLI — had no tier-2 compaction and no #356
+    # pre-flight, and sent a prompt over its 32k window (#704).
+    detected_ctx_size: int | None = None
+    if hasattr(provider, "detect_context_size"):
+        try:
+            detected_ctx_size = asyncio.run(provider.detect_context_size())
+        except Exception:
+            log.warning("could not read the server's context size", exc_info=True)
+    compactor = None
+    try:
+        from prometheus.context.compactor import ContextCompactor
+
+        compactor = ContextCompactor.from_config(
+            config, provider=provider, model=model_name, telemetry=telemetry,
+            detected_limit=detected_ctx_size,
+        )
+    except Exception as exc:
+        log.warning("Context compactor not available: %s", exc)
 
     # DynamicToolLoader — deferred loading support
     from prometheus.context.dynamic_tools import DynamicToolLoader
@@ -1680,7 +2240,9 @@ def main() -> None:
 
     # Sprint 10 / Phase 2: Model Router + Divergence Detector
     # Router now requires primary provider + adapter + model built beforehand.
-    model_router = create_model_router(config, provider, adapter, model_name)
+    model_router = (
+        None if pinned_route else create_model_router(config, provider, adapter, model_name)
+    )
     # Phase 3: wire router back into adapter.retry so RetryEngine can escalate
     if adapter is not None and hasattr(adapter, "retry"):
         adapter.retry.router = model_router
@@ -1740,13 +2302,19 @@ def main() -> None:
         log.warning("profile store unavailable — advertisement unfiltered", exc_info=True)
 
     context = LoopContext(
+        # None on a pinned route (its model_cfg disables it, above).
         fallback=build_fallback_target(model_cfg, detected_model=model_name),
         provider=provider,
         model=model_name,
         system_prompt=system_prompt,
         max_tokens=4096,
+        # Each request asks for its model's output cap; 4096 is the default for a model the caps do not know.
+        output_caps=OutputCaps.from_config(config),
         tool_registry=registry,
         permission_checker=security_gate,
+        # A worker asks its parent conversation (cli/worker_approval.py);
+        # with nobody to ask, the gate's refusal stands.
+        permission_prompt=_worker_permission_prompt(args),
         hook_executor=hook_executor,
         adapter=adapter,
         telemetry=telemetry,
@@ -1754,10 +2322,13 @@ def main() -> None:
         divergence_detector=divergence_detector,
         max_tool_iterations=resolve_max_tool_iterations(config.get("model", {})),
         max_tool_iterations_cloud=resolve_max_tool_iterations_cloud(config.get("model", {})),
+        # #774: the ROUND cap, separate from the tool-call caps above.
+        max_turns=resolve_max_turns(config.get("model", {})),
         tool_result_max=ctx_cfg.get("tool_result_max", 4000),
         tool_results_turn_budget=ctx_cfg.get("tool_results_turn_budget", 8000),
         microcompact_after_turns=ctx_cfg.get("microcompact_after_turns", 3),
         microcompact_on_cloud=ctx_cfg.get("microcompact_on_cloud", False),
+        infrastructure_in_hosted_prompt=include_infrastructure_in_hosted_prompt(config),
         microcompact_keep_chars=ctx_cfg.get("microcompact_keep_chars", 200),
         microcompact_keep_chars_no_lcm=ctx_cfg.get("microcompact_keep_chars_no_lcm", 500),
         tool_loader=tool_loader,
@@ -1766,10 +2337,21 @@ def main() -> None:
         # The engine built above (create_lcm_engine) — the CLI ingests its
         # turns into it, and the microcompactor checks it; None if unavailable.
         lcm_engine=lcm_engine,
+        compactor=compactor,
         profile_resolver=profile_resolver,
+        boot_memory_prompt=memory_section(boot_memory_content),
+        memory_prompt_builder=memory_section,
     )
 
+    if args.worker and args.once:
+        print("error: --worker reads its brief from stdin; it cannot be combined "
+              "with --once", file=sys.stderr)
+        sys.exit(2)
+
+    worker_exit = 0
+
     async def _async_main() -> None:
+        nonlocal worker_exit
         # FOUNDATION Part 3: node identity is minted at first run — the CLI
         # is a first run as much as the daemon is. Idempotent afterwards.
         # This runs BEFORE telemetry writes so a first CLI session's traces
@@ -1801,7 +2383,11 @@ def main() -> None:
                 log.info("GBNF grammar enforcement enabled for tool calls")
 
         try:
-            if args.once:
+            if args.worker:
+                from prometheus.cli.worker import run_worker
+
+                worker_exit = await run_worker(context, route=args.route)
+            elif args.once:
                 await run_once(context, args.once)
             else:
                 # Voice-mode plumbing: pull gateway.voice block from the
@@ -1809,10 +2395,17 @@ def main() -> None:
                 # settings, and respect --voice for sticky-on at start.
                 from prometheus.cli.voice import get_voice_config
                 voice_cfg = get_voice_config(config)
+                if show_banner(
+                    model=model_name,
+                    backend=model_cfg.get("provider", "llama_cpp"),
+                    quiet=args.quiet,
+                ):
+                    print()
                 await run_interactive(
                     context, lcm_engine, session_id,
                     voice_mode=bool(getattr(args, "voice", False)),
                     voice_config=voice_cfg,
+                    config=config,
                 )
         finally:
             if mcp_runtime:
@@ -1823,6 +2416,8 @@ def main() -> None:
     # Cleanup
     if lcm_engine:
         lcm_engine.close()
+    if args.worker:
+        sys.exit(worker_exit)
 
 
 if __name__ == "__main__":

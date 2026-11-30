@@ -13,7 +13,10 @@ from urllib.parse import unquote, urlparse
 import httpx
 from pydantic import BaseModel, Field
 
+from prometheus.security import safe_fs
 from prometheus.permissions.path_schema import PATH_FIELD_WRITE
+# #574's identity helpers, shared since WP-X.27 with every other path guard.
+from prometheus.security.path_guard import inside_by_identity
 # Both fetching tools use the ONE hook, from the security module — not one
 # importing a private helper from its sibling, which is how two callers drift.
 from prometheus.security.url_guard import (
@@ -60,6 +63,7 @@ class DownloadFileTool(BaseTool):
         "Saves to ~/.prometheus/downloads/ by default. Streams with a size limit."
     )
     input_model = DownloadFileInput
+    find_me = ("download a file from a URL", "save a URL to disk")
     example_call = {
         "url": "https://example.com/file.pdf",
         "destination": "~/.prometheus/downloads/file.pdf",
@@ -84,11 +88,22 @@ class DownloadFileTool(BaseTool):
             )
 
         try:
-            dest = _resolve_destination(arguments.url, arguments.destination)
+            dest = _resolve_destination(
+                arguments.url, arguments.destination, base=context.cwd,
+            )
         except ValueError as exc:
             return ToolResult(output=f"Error: {exc}", is_error=True)
+        # The path the gate checked, written through no link (security/safe_fs.py, GHSA-wgcv-xw9m-9q9q). A
+        # destination derived from the URL was never a gate path, so there is nothing to compare it with.
+        decided = context.metadata.get("decided_path")
+        if decided is not None and arguments.destination is not None and Path(decided) != dest:
+            return ToolResult(
+                output=(f"Error: {arguments.destination} now resolves to {dest}, not {decided}, which is the path "
+                        f"that was checked: a link along it changed after the check, so nothing was written"),
+                is_error=True,
+            )
 
-        if dest.exists() and not arguments.overwrite:
+        if safe_fs.exists(dest) and not arguments.overwrite:
             return ToolResult(
                 output=(
                     f"Error: Destination already exists at {dest} — "
@@ -97,7 +112,6 @@ class DownloadFileTool(BaseTool):
                 is_error=True,
             )
 
-        dest.parent.mkdir(parents=True, exist_ok=True)
         bytes_written = 0
         content_type = ""
         try:
@@ -137,31 +151,30 @@ class DownloadFileTool(BaseTool):
                                 )
                         except ValueError:
                             pass
-                    with dest.open("wb") as fh:
+                    # Into a temporary file beside the destination, replaced in only when the whole body
+                    # arrived: an aborted download leaves the destination as it was, never half-written.
+                    with safe_fs.atomic_writer(dest) as fh:
                         async for chunk in response.aiter_bytes(chunk_size=65536):
                             bytes_written += len(chunk)
                             if bytes_written > self._max_bytes:
-                                fh.close()
-                                dest.unlink(missing_ok=True)
-                                return ToolResult(
-                                    output=(
-                                        f"Error: Download exceeded "
-                                        f"{self._max_mb}MB limit — aborted."
-                                    ),
-                                    is_error=True,
-                                )
+                                raise _TooLarge
                             fh.write(chunk)
+        except _TooLarge:
+            return ToolResult(
+                output=f"Error: Download exceeded {self._max_mb}MB limit — aborted.",
+                is_error=True,
+            )
+        except safe_fs.PathChanged as exc:
+            return ToolResult(output=f"Error: {exc}", is_error=True)
         except SsrfBlocked as exc:
-            # A redirect hop resolved to a non-public address. Remove the partial
-            # file so nothing half-written survives, and say we refused rather
-            # than reporting a transport failure the model would retry.
-            dest.unlink(missing_ok=True)
+            # A redirect hop resolved to a non-public address. Nothing half-written
+            # survives (the body goes to a temporary file first). Say we refused
+            # rather than reporting a transport failure the model would retry.
             return ToolResult(
                 output=f"Blocked: a redirect went to a non-public address ({exc}).",
                 is_error=True,
             )
         except httpx.HTTPError as exc:
-            dest.unlink(missing_ok=True)
             return ToolResult(output=f"Error: download failed: {exc}", is_error=True)
         except OSError as exc:
             return ToolResult(
@@ -186,9 +199,46 @@ class DownloadFileTool(BaseTool):
 # Path resolution + traversal guard
 # ---------------------------------------------------------------------------
 
-def _resolve_destination(url: str, requested: str | None) -> Path:
+# Where a download may never land. The destination is checked after it is
+# RESOLVED, so these must be compared in the same form: see _protected_prefixes.
+_PROTECTED_ROOTS = ("/etc", "/sys", "/boot", "/proc", "/dev")
+
+
+def _protected_prefixes() -> list[Path]:
+    """Every protected prefix, as written AND resolved.
+
+    The destination is resolved before it is checked, and the prefixes were
+    not. On macOS ``/etc`` is a symlink to ``/private/etc``, so
+    ``/etc/passwd`` resolved to ``/private/etc/passwd``, which is not under
+    ``Path("/etc")``, and the guard never fired there (WP-X.23). The same
+    happens to ``~/.ssh`` on any host where ``$HOME`` is reached through a
+    symlink. So each prefix is checked in both spellings. The resolved form
+    is the one that matters; the written form costs nothing.
+
+    Computed per call, not at import: ``Path.home()`` follows ``$HOME``.
+    """
+    prefixes: list[Path] = []
+    for raw in (*(Path(r) for r in _PROTECTED_ROOTS), Path.home() / ".ssh"):
+        for form in (raw, raw.resolve()):
+            if form not in prefixes:
+                prefixes.append(form)
+    return prefixes
+
+
+class _TooLarge(Exception):
+    """The body went past the size limit; raised inside the writer so the temporary file is dropped."""
+
+
+def _resolve_destination(url: str, requested: str | None, *, base: Path) -> Path:
     """Resolve the destination path. Apply path-traversal guard and reject
     common system paths (``/etc``, ``/sys``, ``/boot``).
+
+    A relative ``requested`` resolves against *base* — the tool context's
+    ``cwd``, which is the session workspace in a workspace session — like
+    write_file/edit_file. It used to resolve against ``Path.cwd()``, the
+    daemon PROCESS's directory, so an approved ``destination="x.bin"`` in a
+    session bound to ``/workspace`` landed beside the daemon instead.
+    ``base`` is required so no caller can fall back to the process cwd.
     """
     derived = requested is None
     if derived:
@@ -196,23 +246,18 @@ def _resolve_destination(url: str, requested: str | None) -> Path:
     else:
         candidate = Path(requested).expanduser()
     candidate = candidate.resolve() if candidate.is_absolute() else (
-        Path.cwd() / candidate
+        Path(base) / candidate
     ).resolve()
 
-    forbidden_prefixes = (
-        Path("/etc"),
-        Path("/sys"),
-        Path("/boot"),
-        Path("/proc"),
-        Path("/dev"),
-        Path.home() / ".ssh",
-    )
-    for forbidden in forbidden_prefixes:
-        try:
-            candidate.relative_to(forbidden)
-        except ValueError:
-            continue
-        raise ValueError(f"Destination {candidate} is in a protected path")
+    prefixes = _protected_prefixes()
+    for forbidden in prefixes:
+        if candidate.is_relative_to(forbidden):
+            raise ValueError(
+                f"Destination {candidate} is in a protected path ({forbidden})")
+    inside = inside_by_identity(candidate, prefixes)
+    if inside is not None:
+        raise ValueError(
+            f"Destination {candidate} is in a protected path ({inside})")
 
     if derived:
         # THE INVARIANT THE FORBIDDEN LIST CANNOT EXPRESS: when the URL chose the

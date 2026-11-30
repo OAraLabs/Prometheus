@@ -1,0 +1,98 @@
+name: Parity
+
+# WP-1.2 — the golden-trace parity harness, run beside the full suite (ci.yml)
+# on every PR that touches the daemon seams (engine/, hooks/, router/,
+# adapter/) OR any code that shapes the requests the daemon sends to the model
+# (see the path list). It boots a REAL daemon from this checkout, replays the recorded
+# turns in tests/fixtures/parity/ through it against a model server that
+# answers from the recording, and fails on any difference in tool calls, gate
+# decisions, checkpoints, memory writes, telemetry rows, final replies — or in
+# a single request the daemon sends to the model. See scripts/parity/.
+#
+# The harness's own files trigger it too: a change to the instrument has to
+# run the instrument.
+#
+# Deliberately a separate workflow rather than a job in ci.yml: a paths filter
+# only exists at the workflow level, and this job is ~1 minute of daemon boots
+# that PRs outside these directories do not need.
+
+on:
+  pull_request:
+    paths:
+      # The daemon seams.
+      - "src/prometheus/engine/**"
+      - "src/prometheus/hooks/**"
+      - "src/prometheus/router/**"
+      - "src/prometheus/adapter/**"
+      # Everything else that shapes a request the replay fingerprints. The
+      # replay diffs every request body byte for byte, so a change to ANY of
+      # these can stale the golden traces — and until 2026-09-25 none of them
+      # ran this job: an ollama.py payload field (stream_options) staled
+      # model_switch and repaired_tool_call without anything noticing. Each
+      # entry was traced to the request on the recorded scenarios' path.
+      - "src/prometheus/providers/**"   # the payload itself; boot probes; model name
+      - "src/prometheus/context/**"     # system prompt, identity line, compaction request
+      - "src/prometheus/daemon.py"      # boot wiring: provider, prompt build, max_tokens
+      - "src/prometheus/__main__.py"    # tool set and order, adapter tier, coding bootstrap
+      - "src/prometheus/config/**"      # config defaults, paths written into prompts, profiles
+      - "config/model_registry.yaml"    # decides the adapter tier: tools vs grammar
+      - "src/prometheus/tools/**"       # tool schemas, grammar source, tool-result text
+      - "src/prometheus/skills/**"      # "# Available Skills" in every system prompt
+      - "src/prometheus/memory/**"      # memory tool schema/results, recall, LCM history
+      - "src/prometheus/permissions/**" # schema path annotations, refusal text as tool results
+      - "src/prometheus/security/**"    # deny predicate, bash environment
+      - "src/prometheus/web/**"         # user message, history, title request, backend switch
+      - "src/prometheus/api/**"         # per-call tool_choice
+      - "src/prometheus/learning/**"    # compaction request, loop envelope, nudge hook
+      - "src/prometheus/coding/**"      # coding_run's whole request stream
+      - "src/prometheus/tasks/**"       # launches the coding_run process (cwd, env)
+      - "src/prometheus/symbiote/**"    # github_search input model is in the grammar
+      - "src/prometheus/utils/**"       # concatenated into the boot system prompt
+      - "uv.lock"                       # pydantic renders schemas and error text in requests
+      - "pyproject.toml"                # `uv sync` below re-resolves from it
+      # The instrument itself.
+      - "scripts/parity/**"
+      - "scripts/parity_harness.py"
+      - "tests/fixtures/parity/**"
+      - "tests/test_parity_harness.py"
+      - ".github/workflows/parity.yml"
+  merge_group:
+  workflow_dispatch:
+
+concurrency:
+  group: parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  replay:
+    # PINNED, not ubuntu-latest. The recorded traces carry the recording host's OS line; the replay normalizes it
+    # out of the request diff, but its LENGTH still enters the compactor's 4-characters-per-token estimate, so a
+    # runner image with a longer kernel string moves `tokens_before` by one and fails the compaction scenario with
+    # every model request matching. ubuntu-latest moved to 26.04 between 2026-11-08 and 2026-11-12 and did exactly
+    # that. Move this line on purpose, together with a rebaseline of the expected files.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Same stance as ci.yml: never let uv download an interpreter.
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install uv (from PyPI — see ci.yml for why not astral-sh/setup-uv)
+        run: python -m pip install --upgrade uv
+      - name: Sync dependencies (the same extras the suite uses)
+        run: uv sync --python 3.12 --extra web --extra mcp --group dev
+      - name: Replay every parity trace against this checkout's daemon
+        # Exit 0 = parity; 1 = a diff (the report above names the category and
+        # the rows); 2 = the harness itself could not run — never a pass.
+        run: uv run python scripts/parity_harness.py replay
+      - name: Keep the daemon logs when it fails
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: parity-daemon-logs
+          path: /tmp/prometheus-parity.daemon.log
+          if-no-files-found: ignore

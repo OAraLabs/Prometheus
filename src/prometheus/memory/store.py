@@ -7,17 +7,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
-import shutil
 import sqlite3
 import string
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from uuid import uuid4
 
 from prometheus.config.paths import get_config_dir
+from prometheus.security.log_redaction import redact_capture, redact_json_text, redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +35,10 @@ _DB_NAME = "memory.db"
 # brand-new session, or a fresh install, would resolve to rowid 0 and read the
 # entire store.
 EXTRACTOR_GLOBAL_SCOPE = "*"
+
+# The one ``source_event_ids`` entry a ``/note`` records. It names no chat, so a note cannot be
+# traced to the conversation it was typed in, only to the fact it was merged into.
+MANUAL_SOURCE = "manual"
 
 _DEDUP_TRAILING = string.punctuation + " "
 
@@ -207,6 +213,18 @@ class MemoryStore:
                 updated_at  REAL NOT NULL
             );
 
+            -- Named marks a maintenance pass keeps about THIS store. First
+            -- user: the MemoryConsolidator's ``decay_charged_through``, the
+            -- wall-clock time up to which confidence decay has been charged,
+            -- so decay goes by elapsed time and a restart never charges the
+            -- same window twice. It lives with the facts it describes: a
+            -- restored or replaced memory.db carries its own mark.
+            CREATE TABLE IF NOT EXISTS store_marks (
+                name        TEXT PRIMARY KEY,
+                value       REAL NOT NULL,
+                updated_at  REAL NOT NULL
+            );
+
             -- FTS sync triggers (passive-recall sprint). Both FTS tables are
             -- external-content (content=); FTS5 requires index maintenance to
             -- go through the special 'delete' command keyed by the CONTENT
@@ -309,13 +327,58 @@ class MemoryStore:
             log.info("MemoryStore: FTS indexes rebuilt (one-time integrity migration)")
 
     def _snapshot_db(self, *, reason: str = "manual migration") -> None:
-        """Copy the DB file out-of-tree, timestamped, before a migration."""
+        """Back the database up out-of-tree, timestamped, before a migration.
+
+        The copy is made with SQLite's backup API, never by copying the file:
+        the store runs in WAL mode, and a committed write lives in
+        ``memory.db-wal`` until a checkpoint folds it into ``memory.db``, so a
+        copy of the file alone can miss committed rows. The copy is checked
+        before it counts as a snapshot.
+
+        A snapshot never overwrites a snapshot. The stamp is one-second
+        granular and one open can snapshot twice (a pre-manual DB with rows
+        runs the manual-column migration, then the FTS rebuild), so the file
+        is created exclusively, and a taken name moves to the next free
+        ``-N`` suffix. Fail loud: a failed or corrupt copy is removed and the
+        error propagates, so no migration runs unprotected and nothing
+        half-written is left looking like a backup.
+        """
         src = self._db_path
         if not src.exists():
             return  # nothing to back up (in-memory / brand-new DB)
         ts = time.strftime("%Y%m%dT%H%M%S", time.localtime())
         dst = src.with_name(f"{src.name}.backup-{ts}")
-        shutil.copy2(src, dst)
+        n = 0
+        while True:
+            try:
+                # Owner-only from its first byte; an existing file is never reused.
+                os.close(os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                break
+            except FileExistsError:
+                n += 1
+                dst = src.with_name(f"{src.name}.backup-{ts}-{n}")
+
+        def _refuse_to_spin(status: int, remaining: int, total: int) -> None:
+            # Python's backup retries BUSY/LOCKED forever; a migration must not
+            # hang the daemon's start.
+            if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise sqlite3.OperationalError(f"{src} was locked during the snapshot")
+
+        try:
+            copy = sqlite3.connect(str(dst))
+            try:
+                self._read(lambda conn: conn.backup(copy, progress=_refuse_to_spin))
+                integrity = copy.execute("PRAGMA integrity_check").fetchone()[0]
+            finally:
+                copy.close()
+            if integrity != "ok":
+                raise sqlite3.DatabaseError(
+                    f"snapshot {dst} failed integrity_check: {integrity}"
+                )
+        except BaseException:
+            # A partial or corrupt copy is not a backup: never leave one looking like one.
+            dst.unlink(missing_ok=True)
+            raise
         log.info("MemoryStore: snapshotted %s -> %s before %s", src, dst, reason)
 
     # ------------------------------------------------------------------
@@ -416,8 +479,14 @@ class MemoryStore:
                 "provenance is mandatory (no silent 'unknown' writes)"
             )
 
+        # Token shapes are redacted before a fact is kept (X.37): recall reads
+        # facts back into the system prompt, and the wiki compiles them into
+        # pages. Dedup then compares redacted text with redacted text.
+        entity_name = redact_secrets(entity_name)
+        fact = redact_secrets(fact)
+        tags = redact_capture(tags) if tags else tags
         now = time.time()
-        rel = relationship or "fact"
+        rel = redact_secrets(relationship) if relationship else "fact"
         norm_fact = _normalize_for_dedup(fact)
 
         def _op(conn):
@@ -515,6 +584,25 @@ class MemoryStore:
                 "   last_row_id = MAX(last_row_id, excluded.last_row_id),"
                 "   updated_at = excluded.updated_at",
                 (scope, int(row_id), time.time()),
+            )
+
+        self._write(_op)
+
+    def get_mark(self, name: str) -> float | None:
+        """The value of mark *name* (see ``store_marks``), or None if unset."""
+        row = self._read(lambda conn: conn.execute(
+            "SELECT value FROM store_marks WHERE name = ?", (name,)
+        ).fetchone())
+        return float(row["value"]) if row else None
+
+    def set_mark(self, name: str, value: float) -> None:
+        """Set mark *name* to *value*."""
+        def _op(conn):
+            conn.execute(
+                "INSERT INTO store_marks (name, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT(name) DO UPDATE SET"
+                "   value = excluded.value, updated_at = excluded.updated_at",
+                (name, float(value), time.time()),
             )
 
         self._write(_op)
@@ -731,6 +819,14 @@ class MemoryStore:
         if not updates:
             return
 
+        # Redacted as persist_memory does: an update is a write of a fact too.
+        for key in ("entity_type", "entity_name", "relationship", "fact"):
+            if isinstance(updates.get(key), str):
+                updates[key] = redact_secrets(updates[key])
+        if "tags" in updates:
+            tags = updates["tags"]
+            updates["tags"] = redact_json_text(tags) if isinstance(tags, str) else redact_capture(tags)
+
         # Serialize JSON fields
         for key in ("source_event_ids", "tags"):
             if key in updates and isinstance(updates[key], list):
@@ -753,6 +849,146 @@ class MemoryStore:
             conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
 
         self._write(_op)
+
+    # ------------------------------------------------------------------
+    # Retraction (an owner's explicit purge of a chat)
+    # ------------------------------------------------------------------
+
+    def legacy_rows_for_session(
+        self, session_id: str, purged_message_ids: Iterable[str]
+    ) -> dict[str, list[str]]:
+        """What the deprecated ``messages`` / ``summaries`` tables hold for a chat.
+
+        Both tables are superseded by LCM and nothing writes them any more, but an install that
+        ran before the supersession still has rows, and "this must not be on the disk" has no
+        exception for old tables. A summary is the chat's when every message it was drawn from is
+        the chat's: the legacy messages in this table, or the LCM ids being purged.
+        """
+        def _op(conn):
+            message_ids = [
+                r["id"] for r in conn.execute(
+                    "SELECT id FROM messages WHERE session_id = ?", (session_id,))
+            ]
+            gone = set(message_ids) | set(purged_message_ids)
+            summary_ids = []
+            for r in conn.execute("SELECT id, source_message_ids FROM summaries"):
+                sources = json.loads(r["source_message_ids"] or "[]")
+                if sources and all(s in gone for s in sources):
+                    summary_ids.append(r["id"])
+            return message_ids, summary_ids
+
+        message_ids, summary_ids = self._read(_op)
+        return {"message_ids": message_ids, "summary_ids": summary_ids}
+
+    def retract(
+        self,
+        *,
+        delete_ids: Iterable[str] = (),
+        strip_fact_ids: Iterable[str] = (),
+        strip_message_ids: Iterable[str] = (),
+        legacy_session_id: str | None = None,
+        legacy_summary_ids: Iterable[str] = (),
+        cursor_scope: str | None = None,
+        marks: Mapping[str, float] | None = None,
+    ) -> dict[str, int]:
+        """Undo what was learned from a purged chat, in ONE transaction, then scrub the file.
+
+        ``delete_ids`` are facts to remove. For each fact in ``strip_fact_ids`` the fact stays and
+        ``strip_message_ids`` (the purged chat's messages) stop being among its sources; its
+        ``mention_count`` is scaled by the share of sources that survive, floor 1. The strip is done
+        against the row AS IT IS INSIDE THE TRANSACTION, not against a list computed earlier: the
+        extractor may have merged a new source into the fact since the plan was made, and writing
+        the planned list back would erase it. A fact left with no source at all is deleted, since
+        provenance is mandatory and nothing supports it; except a ``manual`` one (a ``/note`` the
+        owner asserted), which keeps :data:`MANUAL_SOURCE` as its source because a human, not a
+        chat, is what supports it.
+        ``legacy_*`` clear the deprecated tables, ``cursor_scope`` drops the chat's extractor
+        cursor, and ``marks`` are named marks written in the same transaction (the purge uses one
+        to remember that the wiki still has to be rebuilt).
+
+        Raises on any failure and rolls the whole thing back: a half-retracted store would tell the
+        owner a fact was gone while it was not. The scrub is not optional. A plain DELETE leaves the
+        row's bytes in freed pages, and FTS5 keeps the TERM in the index after its document is
+        unlinked (``optimize`` merges it away), and in WAL mode the rows live in the ``-wal``
+        sidecar until it is checkpointed. Same three steps as ``LCMConversationStore.purge_session``,
+        for the same reasons.
+        """
+        delete_list = list(dict.fromkeys(delete_ids))
+        strip_list = list(dict.fromkeys(strip_fact_ids))
+        strip_set = set(strip_message_ids)
+        summary_list = list(dict.fromkeys(legacy_summary_ids))
+
+        def _op(conn):
+            counts = {"deleted": 0, "rewritten": 0, "legacy_messages": 0,
+                      "legacy_summaries": 0, "cursors": 0}
+            for start in range(0, len(delete_list), 500):
+                chunk = delete_list[start : start + 500]
+                counts["deleted"] += conn.execute(
+                    f"DELETE FROM memories WHERE id IN ({','.join('?' * len(chunk))})",  # noqa: S608
+                    chunk,
+                ).rowcount
+            for memory_id in strip_list:
+                row = conn.execute(
+                    "SELECT source_event_ids, mention_count, manual FROM memories WHERE id = ?",
+                    (memory_id,),
+                ).fetchone()
+                if row is None:
+                    continue  # already gone: a retry, or a concurrent delete
+                sources = json.loads(row["source_event_ids"] or "[]")
+                remaining = [s for s in sources if s not in strip_set]
+                scale_from = len(remaining)
+                if not remaining and row["manual"]:
+                    remaining = [MANUAL_SOURCE]
+                if not remaining:
+                    counts["deleted"] += conn.execute(
+                        "DELETE FROM memories WHERE id = ?", (memory_id,)).rowcount
+                    continue
+                scaled = max(1, round(int(row["mention_count"] or 1) * scale_from / len(sources)))
+                counts["rewritten"] += conn.execute(
+                    "UPDATE memories SET source_event_ids = ?, mention_count = ? WHERE id = ?",
+                    (json.dumps(sorted(remaining)), scaled, memory_id),
+                ).rowcount
+            if legacy_session_id is not None:
+                counts["legacy_messages"] = conn.execute(
+                    "DELETE FROM messages WHERE session_id = ?", (legacy_session_id,)
+                ).rowcount
+            for start in range(0, len(summary_list), 500):
+                chunk = summary_list[start : start + 500]
+                counts["legacy_summaries"] += conn.execute(
+                    f"DELETE FROM summaries WHERE id IN ({','.join('?' * len(chunk))})",  # noqa: S608
+                    chunk,
+                ).rowcount
+            if cursor_scope is not None:
+                counts["cursors"] = conn.execute(
+                    "DELETE FROM extractor_cursors WHERE scope = ?", (cursor_scope,)
+                ).rowcount
+            now = time.time()
+            for name, value in (marks or {}).items():
+                conn.execute(
+                    "INSERT INTO store_marks (name, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT(name) DO UPDATE SET"
+                    "   value = excluded.value, updated_at = excluded.updated_at",
+                    (name, float(value), now),
+                )
+            # fts5's 'delete' (the triggers' doing) unlinks a document but leaves its TERM in the
+            # index b-tree; 'optimize' merges the segments and drops it for real.
+            conn.execute("INSERT INTO memories_fts (memories_fts) VALUES ('optimize')")
+            conn.execute("INSERT INTO messages_fts (messages_fts) VALUES ('optimize')")
+            return counts
+
+        with self._lock:
+            prior = self._conn.execute("PRAGMA secure_delete").fetchone()[0]
+            self._conn.execute("PRAGMA secure_delete = ON")
+            try:
+                counts = self._write(_op)
+            finally:
+                self._conn.execute(f"PRAGMA secure_delete = {'ON' if prior else 'OFF'}")
+            # Reclaim the freed pages and empty the WAL sidecar, or the purged text is still in a
+            # file next to the database.
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._conn.execute("VACUUM")
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return counts
 
     def get_memory(self, memory_id: str) -> dict | None:
         """Return a single memory by ID."""

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -256,22 +255,102 @@ class TestDoctorChecks:
 
     # -- config valid --
 
-    def test_check_config_valid(self, tmp_path: Path) -> None:
+    # The Config row searches where load_config searches
+    # (config_search_paths): --config, then the repo-local file, then
+    # $PROMETHEUS_CONFIG_DIR (default ~/.prometheus). It used to look only at
+    # <repo>/config/prometheus.yaml, so a daemon that loaded
+    # ~/.prometheus/prometheus.yaml logged "config/prometheus.yaml not found"
+    # at every start. conftest already points REPO_CONFIG_PATH and
+    # PROMETHEUS_CONFIG_DIR at tmp; each case below sets only what it needs.
+
+    @staticmethod
+    def _write_config(path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("model:\n  provider: llama_cpp\n", encoding="utf-8")
+        return path
+
+    def test_config_check_uses_an_explicit_config(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        explicit = self._write_config(tmp_path / "elsewhere" / "custom.yaml")
+        # A repo-local file exists too: --config still wins, as in load_config.
+        repo_local = self._write_config(tmp_path / "repo" / "config" / "prometheus.yaml")
+        monkeypatch.setattr("prometheus.config.defaults.REPO_CONFIG_PATH", repo_local)
+        check = Doctor({}, config_path=str(explicit))._check_config_valid()
+        assert check.status == "ok"
+        assert str(explicit) in check.message
+        assert str(repo_local) not in check.message
+
+    def test_config_check_finds_the_repo_local_config(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        repo_local = self._write_config(tmp_path / "repo" / "config" / "prometheus.yaml")
+        monkeypatch.setattr("prometheus.config.defaults.REPO_CONFIG_PATH", repo_local)
+        check = Doctor({})._check_config_valid()
+        assert check.status == "ok"
+        assert str(repo_local) in check.message
+
+    def test_config_check_finds_the_config_dir_config(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        config_dir = tmp_path / "custom-config-dir"
+        loaded = self._write_config(config_dir / "prometheus.yaml")
+        monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(config_dir))
+        check = Doctor({})._check_config_valid()
+        assert check.status == "ok"
+        assert str(loaded) in check.message
+
+    def test_config_check_finds_the_home_default(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        home = tmp_path / "home"
+        loaded = self._write_config(home / ".prometheus" / "prometheus.yaml")
+        monkeypatch.delenv("PROMETHEUS_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        check = Doctor({})._check_config_valid()
+        assert check.status == "ok"
+        assert str(loaded) in check.message
+
+    def test_config_check_with_no_config_says_not_found(
+            self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # conftest leaves both searched places empty under tmp_path.
+        repo_local = tmp_path / "no-repo-config" / "prometheus.yaml"
+        config_dir_file = tmp_path / "prom-config" / "prometheus.yaml"
+        assert not repo_local.exists() and not config_dir_file.exists()
+        check = Doctor({})._check_config_valid()
+        assert check.status == "error"
+        assert "not found" in check.message
+        assert str(repo_local) in check.message
+        assert str(config_dir_file) in check.message
+
+    @pytest.mark.parametrize("broken", [
+        'gateway:\n  telegram_token: "{token}\n',   # the snippet quotes it
+        'gateway:\n  telegram_token: !{token}\n',   # the tag error quotes it
+    ])
+    def test_check_config_valid_parse_error_leaks_no_secret(
+            self, tmp_path: Path, broken: str) -> None:
+        """The infra doctor's own Config row, with its own lock.
+
+        ``_check_config_valid`` feeds the chat ``/doctor`` command and the
+        daemon's startup check. It rendered ``str(exc)`` until it switched to
+        ``yaml_error_summary``, and nothing held that in place: reverting it
+        left every test green. ``config_path`` points the check at a fixture
+        instead of the real checkout.
+        """
+        # Built by concatenation so the pre-commit secret scanner does not
+        # mistake this FAKE for a real token (it matches the same shape).
+        fake = "123456789" + ":" + "AAHfakeFakeFakeFakeFakeFakeFakeFake00"
         config_file = tmp_path / "config" / "prometheus.yaml"
         config_file.parent.mkdir(parents=True)
-        config_file.write_text("model:\n  provider: llama_cpp\n", encoding="utf-8")
-        with patch.object(Path, "resolve", return_value=tmp_path / "src" / "prometheus" / "infra" / "doctor.py"):
-            # Patch the path calculation — easier to just patch the file existence check
-            with patch("prometheus.infra.doctor.Path.__truediv__", side_effect=lambda self, other: tmp_path / other if "config" in str(other) else Path.__truediv__(self, other)):
-                pass  # Complex path mocking — test via integration instead
-
-    def test_check_config_valid_ok(self) -> None:
-        """Config check should pass when prometheus.yaml exists and parses."""
+        config_file.write_text(broken.format(token=fake), encoding="utf-8")
+        self.doctor.config_path = config_file
         check = self.doctor._check_config_valid()
-        # In the test env, config/prometheus.yaml exists in the project
-        assert check.category == "platform"
-        # Status depends on whether the file is found relative to the module
-        assert check.status in ("ok", "error")
+        assert check.status == "error"
+        assert "YAML parse error" in check.message
+        assert "line 2" in check.message       # still says where
+        rendered = f"{check.message} {check.fix or ''}"
+        for start in range(len(fake) - 3):
+            for end in range(start + 4, len(fake) + 1):
+                assert fake[start:end] not in rendered, (
+                    f"doctor leaked {fake[start:end]!r} of the bot token in "
+                    f"{rendered!r}"
+                )
 
     # -- dependencies --
 
@@ -310,12 +389,55 @@ class TestDoctorChecks:
     # -- telegram token --
 
     def test_check_telegram_token_set(self) -> None:
-        with patch.dict("os.environ", {"PROMETHEUS_TELEGRAM_TOKEN": "1234:ABCDefgh1234"}):
+        # FAKE token, obviously not real. Doctor reports set/not set ONLY —
+        # no part of the value, not even masked, matching _check_cloud_keys.
+        # Built by concatenation so the pre-commit secret scanner does not
+        # mistake this FAKE for a real token (it matches the same shape).
+        fake = "123456789" + ":" + "AAHfakeFakeFakeFakeFakeFakeFakeFake00"
+        with patch.dict("os.environ", {"PROMETHEUS_TELEGRAM_TOKEN": fake}):
             check = self.doctor._check_telegram_token()
         assert check.category == "connectivity"
         assert check.status == "ok"
-        assert "1234" in check.message  # masked prefix
-        assert "1234:ABCDefgh1234" not in check.message  # not full token
+        assert "set" in check.message
+        assert fake not in check.message
+
+    def test_check_telegram_token_set_leaks_no_part_of_the_value(self) -> None:
+        """THE REGRESSION THIS LOCKS.
+
+        Doctor used to print ``token[:4] + "..." + token[-4:]``. That is not a
+        mask: for a Telegram token the first 4 characters ARE the bot id and
+        the last 4 are real entropy off the secret half, and /doctor output
+        goes to a terminal, a Telegram chat and CI logs. Every substring of
+        the configured value must be absent from the message AND the fix —
+        checked exhaustively, because a partial-mask bug survives any single
+        hand-picked probe.
+        """
+        # Built by concatenation so the pre-commit secret scanner does not
+        # mistake this FAKE for a real token (it matches the same shape).
+        fake = "123456789" + ":" + "AAHfakeFakeFakeFakeFakeFakeFakeFake00"
+        with patch.dict("os.environ", {"PROMETHEUS_TELEGRAM_TOKEN": fake}):
+            check = self.doctor._check_telegram_token()
+        rendered = f"{check.message} {check.fix or ''}"
+        # Every contiguous slice of 4+ chars from the secret must be absent.
+        for start in range(len(fake) - 3):
+            for end in range(start + 4, len(fake) + 1):
+                fragment = fake[start:end]
+                assert fragment not in rendered, (
+                    f"doctor leaked {fragment!r} of the bot token in "
+                    f"{rendered!r}"
+                )
+
+    def test_check_telegram_token_from_config_leaks_no_part(self) -> None:
+        """Same guarantee on the config-file branch (env var unset)."""
+        fake = "987654321" + ":" + "ZzConfigFakeConfigFakeConfigFake99"
+        with patch.dict("os.environ", {}, clear=True):
+            self.doctor.config = {"gateway": {"telegram_token": fake}}
+            check = self.doctor._check_telegram_token()
+        rendered = f"{check.message} {check.fix or ''}"
+        assert check.status == "ok"
+        for start in range(len(fake) - 3):
+            for end in range(start + 4, len(fake) + 1):
+                assert fake[start:end] not in rendered
 
     def test_check_telegram_token_missing(self) -> None:
         with patch.dict("os.environ", {}, clear=True):
@@ -570,7 +692,8 @@ class TestDoctorDiagnose:
         # linked git worktree, which made this test fail outside the daemon checkout.
         doctor.repo_root = tmp_path
         (tmp_path / "config").mkdir()
-        (tmp_path / "config" / "prometheus.yaml").write_text(
+        doctor.config_path = tmp_path / "config" / "prometheus.yaml"
+        doctor.config_path.write_text(
             "model:\n  provider: llama_cpp\n", encoding="utf-8"
         )
 
@@ -815,3 +938,236 @@ class TestHelpIncludesDoctor:
         text = cmd_help()
         assert "/doctor" in text
         assert "health check" in text.lower() or "diagnostic" in text.lower()
+
+
+# ===========================================================================
+# Router entries skipped at boot (WP-X.17)
+# ===========================================================================
+
+BAD_ROUTER_CONFIG = {"router": {
+    "fallback": [
+        {"provider": "ollama", "base_url": "http://ollama-box:11434", "model": "qwen3.5:9b"},
+        {"base_url": "http://other-box:8080", "model": "qwen3.8-27b"},
+    ],
+    "rules": [
+        {"task_type": "reasoning", "provider": "openai", "model": "gpt-5.6-luna",
+         "api_key_evn": "MY_KEY"},
+    ],
+}}
+
+
+class TestRouterRow:
+    """A refused router entry is skipped and the daemon boots on, so the
+    place it has to show is /doctor."""
+
+    def test_skipped_entries_are_a_warning_naming_each_entry_and_key(self) -> None:
+        from prometheus.infra.doctor import check_router
+
+        row = check_router(BAD_ROUTER_CONFIG)
+
+        assert row is not None and row.status == "warning"
+        assert "2 skipped at boot" in row.message
+        assert "router.fallback[1] ?/qwen3.8-27b refused: missing provider" in row.message
+        assert "router.rules[0] openai/gpt-5.6-luna refused: api_key_evn is not read" in row.message
+        assert row.fix
+
+    def test_a_deprecated_auxiliary_block_shows_too(self) -> None:
+        from prometheus.infra.doctor import check_router
+
+        row = check_router({"router": {"auxiliary": {"vision": None}}})
+
+        assert row is not None and row.status == "warning"
+        assert "router.auxiliary: config key is deprecated" in row.message
+
+    def test_a_clean_router_is_ok_and_no_router_is_no_row(self) -> None:
+        from prometheus.infra.doctor import check_router
+
+        clean = check_router({"router": {"fallback": BAD_ROUTER_CONFIG["router"]["fallback"][:1]}})
+
+        assert clean is not None and clean.status == "ok"
+        assert clean.message == "0 rule(s), 1 fallback entry"
+        assert check_router({}) is None
+        assert check_router({"router": {"fallback": [], "rules": []}}) is None
+
+    @pytest.mark.asyncio
+    async def test_slash_doctor_shows_the_skipped_entries(self, tmp_path: Path) -> None:
+        import prometheus.tools.builtin.anatomy as mod
+        from prometheus.gateway.commands import cmd_doctor
+
+        old_s, old_w, old_p = mod._scanner, mod._writer, mod._project_store
+        mock_scanner = MagicMock()
+        mock_scanner.scan = AsyncMock(return_value=_sample_state())
+        mod._scanner, mod._writer, mod._project_store = mock_scanner, MagicMock(), None
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=MagicMock())
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        try:
+            with patch("prometheus.infra.doctor.httpx.AsyncClient", return_value=mock_client), \
+                 patch("prometheus.infra.doctor.get_config_dir", return_value=tmp_path):
+                text = await cmd_doctor(BAD_ROUTER_CONFIG)
+        finally:
+            mod._scanner, mod._writer, mod._project_store = old_s, old_w, old_p
+
+        [line] = [ln for ln in text.splitlines() if "Router:" in ln]
+        assert line.startswith("⚠️ Router: 2 skipped at boot")
+        assert "api_key_evn" in line and "missing provider" in line
+
+    def test_oara_doctor_shows_them_without_a_scan(self) -> None:
+        from prometheus.cli.doctor import run_extended_checks
+
+        with patch("prometheus.cli.doctor.check_inference",
+                   return_value=(DiagnosticCheck("Inference", "connectivity", "ok", "up"),
+                                 DiagnosticCheck("Model", "model", "ok", "m"))):
+            checks = run_extended_checks(
+                BAD_ROUTER_CONFIG,
+                config_check=DiagnosticCheck("Config", "platform", "ok", "found"))
+
+        [row] = [c for c in checks if c.name == "Router"]
+        assert row.status == "warning" and "2 skipped at boot" in row.message
+
+
+# ── WP-X.50 leak 1: the same URL, in the chat /doctor's inference row ───────
+
+#: Obviously fake; distinct letters, no repeated runs, sharing no 4-char
+#: substring with the row's boilerplate ("llama.cpp", "reachable at", "not
+#: responding at"). Concatenated so no single literal matches the secret
+#: scanner's real-token shape.
+_FAKE_USER = "QzXw"
+_FAKE_PASS = "KtMp" + "LsNv" + "HgJb"
+_FAKE_QKEY = "WdRc" + "TnBx" + "VsQp"
+
+
+def _assert_no_fragment(rendered: str, secret: str, tmp_path) -> None:
+    """No 4+ character piece of *secret* survives, tmp dir stripped first."""
+    import os
+    for spelling in sorted({str(tmp_path), os.path.realpath(tmp_path)},
+                           key=len, reverse=True):
+        rendered = rendered.replace(spelling, "<TMP>")
+    for start in range(len(secret) - 3):
+        for end in range(start + 4, len(secret) + 1):
+            assert secret[start:end] not in rendered, (
+                f"doctor leaked {secret[start:end]!r} of a secret"
+            )
+
+
+def _mock_client(get_side_effect=None, get_return=None):
+    client = AsyncMock()
+    if get_side_effect is not None:
+        client.get = AsyncMock(side_effect=get_side_effect)
+    else:
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        client.get = AsyncMock(return_value=get_return or resp)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    return client
+
+
+class TestInferenceUrlLeaksNoCredential:
+    """``_check_inference`` printed ``state.inference_url`` as configured.
+
+    The chat ``/doctor`` path, so the destination is a Telegram message — not
+    stdout, and not covered by ``install_log_redaction``. Both the "reachable"
+    and the "not responding" branches rendered the raw URL, so a
+    ``user:pass@host`` backend published its password to the chat and
+    ``?api_key=`` published a key.
+
+    The fix routes through the SAME ``api.turn_errors.redact_url`` the message
+    path already used: one helper, because two display functions is the shape
+    where one gets fixed and the other does not.
+
+    The request must still use the real URL — redaction is display-only — so
+    these assert what was handed to httpx as well as what was shown.
+    """
+
+    def setup_method(self) -> None:
+        self.doctor = Doctor.__new__(Doctor)
+        self.doctor.config = {}
+        self.doctor.registry = SAMPLE_REGISTRY
+
+    @pytest.mark.asyncio
+    async def test_reachable_row_hides_userinfo_but_keeps_host_and_port(self, tmp_path):
+        url = f"http://{_FAKE_USER}:{_FAKE_PASS}@127.0.0.1:8080"
+        client = _mock_client()
+        state = _sample_state(inference_url=url)
+        with patch("prometheus.infra.doctor.httpx.AsyncClient", return_value=client):
+            check = await self.doctor._check_inference(state)
+        assert check.status == "ok"
+        _assert_no_fragment(check.message, _FAKE_PASS, tmp_path)
+        _assert_no_fragment(check.message, _FAKE_USER, tmp_path)
+        assert "@" not in check.message
+        assert "127.0.0.1" in check.message      # still actionable
+        assert "8080" in check.message
+        # The REQUEST used the real URL, credentials intact.
+        assert client.get.await_args[0][0] == f"{url}/v1/models"
+
+    @pytest.mark.asyncio
+    async def test_unreachable_row_hides_userinfo(self, tmp_path):
+        url = f"http://{_FAKE_USER}:{_FAKE_PASS}@127.0.0.1:8080"
+        client = _mock_client(get_side_effect=ConnectionError("refused"))
+        state = _sample_state(inference_url=url)
+        with patch("prometheus.infra.doctor.httpx.AsyncClient", return_value=client):
+            check = await self.doctor._check_inference(state)
+        assert check.status == "error"
+        _assert_no_fragment(check.message, _FAKE_PASS, tmp_path)
+        assert "127.0.0.1" in check.message
+        assert client.get.await_args[0][0] == f"{url}/v1/models"
+
+    @pytest.mark.asyncio
+    async def test_query_credential_is_hidden(self, tmp_path):
+        url = f"http://127.0.0.1:8080/v1?api_key={_FAKE_QKEY}"
+        client = _mock_client(get_side_effect=ConnectionError("refused"))
+        state = _sample_state(inference_url=url)
+        with patch("prometheus.infra.doctor.httpx.AsyncClient", return_value=client):
+            check = await self.doctor._check_inference(state)
+        _assert_no_fragment(check.message, _FAKE_QKEY, tmp_path)
+        assert "?<redacted>" in check.message
+
+    @pytest.mark.asyncio
+    async def test_a_clean_url_is_unchanged(self):
+        """The common case must not become noise.
+
+        Most deployments configure a plain ``http://gpu:8080``; if the row
+        rewrote that, every operator would see a changed message for no gain.
+        """
+        client = _mock_client()
+        state = _sample_state(inference_url="http://192.0.2.1:8080")
+        with patch("prometheus.infra.doctor.httpx.AsyncClient", return_value=client):
+            check = await self.doctor._check_inference(state)
+        assert "http://192.0.2.1:8080" in check.message
+
+    @pytest.mark.asyncio
+    async def test_the_other_endpoint_branch_also_redacts(self, tmp_path):
+        """The engine picks the endpoint path; BOTH must go through the helper.
+
+        A fix applied to one branch would leave the other printing the
+        credential — they share one URL variable but two message lines.
+
+        The dispatch is by the exact engine (it used to be ``"llama" in engine``, which sent Ollama to llama.cpp's
+        path and everything else to Ollama's): "ollama" reaches the ``/api/tags`` branch, every other local engine the
+        OpenAI-shaped ``/v1/models`` one, which the test below pins.
+        """
+        url = f"http://{_FAKE_USER}:{_FAKE_PASS}@127.0.0.1:11434"
+        client = _mock_client()
+        state = _sample_state(inference_url=url, inference_engine="ollama")
+        with patch("prometheus.infra.doctor.httpx.AsyncClient", return_value=client):
+            check = await self.doctor._check_inference(state)
+        _assert_no_fragment(check.message, _FAKE_PASS, tmp_path)
+        assert "127.0.0.1" in check.message
+        assert client.get.await_args[0][0] == f"{url}/api/tags"
+
+    @pytest.mark.asyncio
+    async def test_each_engine_takes_its_own_endpoint(self):
+        """By the exact engine: Ollama its own list, the OpenAI-shaped ones /v1/models, once even for a /v1 base."""
+        for engine, url, want in (
+            ("ollama", "http://127.0.0.1:11434", "http://127.0.0.1:11434/api/tags"),
+            ("llama_cpp", "http://127.0.0.1:8080", "http://127.0.0.1:8080/v1/models"),
+            ("vllm", "http://127.0.0.1:8000/v1", "http://127.0.0.1:8000/v1/models"),
+            ("lm_studio", "http://127.0.0.1:1234", "http://127.0.0.1:1234/v1/models"),
+        ):
+            client = _mock_client()
+            state = _sample_state(inference_url=url, inference_engine=engine)
+            with patch("prometheus.infra.doctor.httpx.AsyncClient", return_value=client):
+                await self.doctor._check_inference(state)
+            assert client.get.await_args[0][0] == want, engine

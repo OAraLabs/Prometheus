@@ -29,13 +29,46 @@ that must remember to run). See ``tests/test_absence_hostile_keys.py``.
 
 from __future__ import annotations
 
-# tools.deferred_loading.always_loaded — the tool set a fresh install
-# advertises. Absent from an upgraded config, and the old fallback of []
-# meant the model was handed nothing it could call.
-SHIPPED_ALWAYS_LOADED: tuple[str, ...] = (
-    "bash", "task_create", "read_file", "write_file", "edit_file",
-    "grep", "glob", "tool_search", "web_search", "web_fetch", "memory",
+import logging
+
+_log = logging.getLogger(__name__)
+
+# tools.deferred_loading.always_loaded — EVERY tool set Prometheus has shipped
+# as the default, oldest first, read from git history (2026-09-28): the
+# template's list since the initial commit, and this module's constant since
+# FL-2. Each was the same list, in the same order, wherever it appeared. The
+# NEWEST is the default.
+#
+# To change the default, APPEND a set and leave the old ones: a config that
+# holds one of them exactly did not choose it. Setup wrote the default into
+# every config it made from 2026-08-12 (FL-2) until 0.9.5, and a copied
+# template carries it too, so pinning those configs to the set of their day is
+# what hid `skill` from them (option C2). ``resolve_always_loaded`` gives such a
+# config the newest set instead; any other list is the operator's.
+ALWAYS_LOADED_DEFAULTS_SHIPPED: tuple[tuple[str, ...], ...] = (
+    # The initial commit's template (before v0.1.0).
+    ("bash", "read_file", "write_file", "edit_file", "grep", "glob", "tool_search"),
+    # + task_create (#27, 2026-06-09): v0.1.0.
+    ("bash", "task_create", "read_file", "write_file", "edit_file", "grep", "glob",
+     "tool_search"),
+    # + web_search, web_fetch, memory (#159, 2026-08-11): v0.9.0 to v0.9.4.
+    ("bash", "task_create", "read_file", "write_file", "edit_file", "grep", "glob",
+     "tool_search", "web_search", "web_fetch", "memory"),
+    # + skill (#593, option C2, 2026-09-26).
+    ("bash", "task_create", "read_file", "write_file", "edit_file", "grep", "glob",
+     "tool_search", "skill", "web_search", "web_fetch", "memory"),
 )
+
+# The tool set a fresh install advertises: the newest shipped default. Absent
+# from an upgraded config, and the old fallback of [] meant the model was handed
+# nothing it could call.
+SHIPPED_ALWAYS_LOADED: tuple[str, ...] = ALWAYS_LOADED_DEFAULTS_SHIPPED[-1]
+
+#: Where ``tools.deferred_loading.always_loaded`` came from
+#: (:func:`always_loaded_origin`).
+ALWAYS_LOADED_ABSENT = "absent"      # no key: the shipped default
+ALWAYS_LOADED_SHIPPED = "shipped"    # a set Prometheus shipped: the newest one
+ALWAYS_LOADED_PINNED = "pinned"      # the operator's own list, used as written
 
 # security.workspace_root — where write_file/edit_file may write without
 # asking. NOT confinement: bash is gated on its command string, not on the
@@ -91,6 +124,23 @@ SHIPPED_MAX_TOOL_ITERATIONS: int = 500
 #: number. THIS NUMBER IS NOT THE SAFETY MECHANISM; progress is.
 SHIPPED_MAX_TOOL_ITERATIONS_CLOUD: int = 500
 
+#: Model-round ceiling for ONE turn (``LoopContext.max_turns``), local and cloud.
+#:
+#: A different budget from the two above: those count TOOL CALLS, this counts
+#: MODEL ROUNDS, and a round can carry several calls. It was a hard-coded
+#: dataclass default with no config key until #774, so the configured
+#: ``max_tool_iterations_cloud: 500`` never bound a long turn — on 2026-10-13 a
+#: 223-call turn stopped here, at 200 rounds, first.
+#:
+#: Reaching it is a BUDGET stop, not a failure: the turn's work is kept and
+#: saved, and the next message continues from it (#774). It was 200, the value
+#: the dataclass always had, which meant a long turn ended on the round cap
+#: before the 500-call tool budget it was meant to match; it is 500 now.
+#: Like those tool budgets, THIS NUMBER IS NOT THE SAFETY MECHANISM: the loop's
+#: repetition self-halt (identical calls that return nothing new) is, and it is
+#: unchanged.
+SHIPPED_MAX_TURNS: int = 500
+
 # gateway.media.allowed_*_types — inbound MIME allowlists on the Telegram
 # surface, the one exposed to the public internet by design. Absent from a
 # config predating PR #141, and the readers' fallback of [] means
@@ -103,9 +153,18 @@ SHIPPED_MAX_TOOL_ITERATIONS_CLOUD: int = 500
 SHIPPED_ALLOWED_IMAGE_TYPES: tuple[str, ...] = (
     "image/jpeg", "image/png", "image/gif", "image/webp",
 )
-SHIPPED_ALLOWED_AUDIO_TYPES: tuple[str, ...] = (
-    "audio/ogg", "audio/mpeg", "audio/wav",
+# EVERY audio list Prometheus has shipped as the default, oldest first; the NEWEST is
+# the default. As with DENIED_PATHS_DEFAULTS_SHIPPED: to change it, APPEND a list
+# and leave the old ones. Setup copies the template, so an install holds the list
+# of its day written out, and ``resolve_media_allowlist`` gives a config holding an
+# earlier one exactly the newest. The image and document lists have never changed.
+ALLOWED_AUDIO_TYPES_DEFAULTS_SHIPPED: tuple[tuple[str, ...], ...] = (
+    # v0.9.0 to 0.9.20 (0584fa7, #141).
+    ("audio/ogg", "audio/mpeg", "audio/wav"),
+    # + m4a and WebM, the two formats phones and browsers record in (#902).
+    ("audio/ogg", "audio/mpeg", "audio/wav", "audio/mp4", "audio/webm"),
 )
+SHIPPED_ALLOWED_AUDIO_TYPES: tuple[str, ...] = ALLOWED_AUDIO_TYPES_DEFAULTS_SHIPPED[-1]
 SHIPPED_ALLOWED_DOCUMENT_TYPES: tuple[str, ...] = (
     "application/pdf", "text/plain", "text/markdown", "text/csv",
     "text/html", "text/javascript", "text/x-python", "text/x-shellscript",
@@ -117,6 +176,11 @@ _SHIPPED_MEDIA_ALLOWLISTS: dict[str, tuple[str, ...]] = {
     "allowed_image_types": SHIPPED_ALLOWED_IMAGE_TYPES,
     "allowed_audio_types": SHIPPED_ALLOWED_AUDIO_TYPES,
     "allowed_document_types": SHIPPED_ALLOWED_DOCUMENT_TYPES,
+}
+
+#: Each allowlist's earlier shipped defaults (not the newest, which is simply in force).
+_EARLIER_MEDIA_ALLOWLISTS: dict[str, tuple[tuple[str, ...], ...]] = {
+    "allowed_audio_types": ALLOWED_AUDIO_TYPES_DEFAULTS_SHIPPED[:-1],
 }
 
 # gateway.telegram_enabled — whether the Telegram gateway starts at all.
@@ -162,16 +226,145 @@ SHIPPED_TELEGRAM_ENABLED: bool = False
 # beneath any config. `.config/*/*env` stays policy-only — env files are
 # credential-bearing but an operator may have a legitimate reason to read one,
 # and the floor should stay small enough to deserve being unoverridable.
-SHIPPED_DENIED_PATHS: tuple[str, ...] = (
-    "/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+#
+# EVERY list Prometheus has shipped as the default, oldest first, read from the
+# template's git history (2026-10-13). The NEWEST is the default. As with
+# ALWAYS_LOADED_DEFAULTS_SHIPPED: to change the default, APPEND a list and leave
+# the old ones. Setup copies the template, so every install holds the list of
+# its day written out, and a config that holds one of them exactly did not
+# choose it. ``resolve_denied_paths`` gives such a config the newest list; any
+# other list, ``[]`` included, is the operator's and is used exactly as written.
+DENIED_PATHS_DEFAULTS_SHIPPED: tuple[tuple[str, ...], ...] = (
+    # The initial commit's template (cfebf6c, 2026-04-20).
+    ("/etc", "/sys", "/boot", "~/.ssh"),
+    # + the config file, relative (647f824, 2026-04-21). The gate now refuses a
+    # relative entry at boot and denies its own config file by itself.
+    ("/etc", "/sys", "/boot", "~/.ssh", "config/prometheus.yaml"),
+    # Absolute-only, + .gnupg and credential env files (b741494, 2026-08-12).
+    ("/etc", "/sys", "/boot", "~/.ssh", "~/.gnupg", "~/.config/*/*env"),
+    # Any home, not just the daemon's (bef0729, 2026-08-15): v0.9.0 to v0.9.8.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env"),
+    # + the same-Mac pairing directories, whose pair.secret mints an OWNER
+    # device token (config/local_pairing.py); they sit in the floor too.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+     "/*/Library/Application Support/Prometheus/pairing",
+     "/*/.local/share/prometheus/pairing"),
+    # + the device registry (devices.db and its -wal/-shm/-journal), which says
+    # who may call the API, who is an owner and which device may run desktop
+    # tasks; it sits in the floor too.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+     "/*/Library/Application Support/Prometheus/pairing",
+     "/*/.local/share/prometheus/pairing",
+     "/*/.prometheus/data/devices.db*"),
+    # + the scheduled-jobs schedule, its logs and the scheduler's PID file, read live by the cron scheduler; a
+    # planted job runs as the owner. By prefix, so the schedule's .tmp and .corrupt side files are covered.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+     "/*/Library/Application Support/Prometheus/pairing",
+     "/*/.local/share/prometheus/pairing",
+     "/*/.prometheus/data/devices.db*",
+     "/*/.prometheus/data/cron_jobs.json*",
+     "/*/.prometheus/data/cron_history.jsonl*",
+     "/*/.prometheus/data/cron_undelivered.jsonl*",
+     "/*/.prometheus/data/cron_scheduler.pid*"),
+    # + the machine's private keys (node/: node.key and instance.key, which paired apps pin), the MCP store,
+    # whose servers the daemon starts at boot with their own credentials, and the xAI OAuth tokens; all three
+    # sit in the floor too.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+     "/*/Library/Application Support/Prometheus/pairing",
+     "/*/.local/share/prometheus/pairing",
+     "/*/.prometheus/data/devices.db*",
+     "/*/.prometheus/data/cron_jobs.json*",
+     "/*/.prometheus/data/cron_history.jsonl*",
+     "/*/.prometheus/data/cron_undelivered.jsonl*",
+     "/*/.prometheus/data/cron_scheduler.pid*",
+     "/*/.prometheus/node",
+     "/*/.prometheus/data/mcp_servers.json*",
+     "/*/.prometheus/xai_oauth.json*"),
+    # + the pause-everything state, read at boot: a shell that removed it would undo an emergency stop at the next
+    # restart. By prefix, so the daemon's pause.json.<hex>.tmp is covered.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+     "/*/Library/Application Support/Prometheus/pairing",
+     "/*/.local/share/prometheus/pairing",
+     "/*/.prometheus/data/devices.db*",
+     "/*/.prometheus/data/cron_jobs.json*",
+     "/*/.prometheus/data/cron_history.jsonl*",
+     "/*/.prometheus/data/cron_undelivered.jsonl*",
+     "/*/.prometheus/data/cron_scheduler.pid*",
+     "/*/.prometheus/node",
+     "/*/.prometheus/data/mcp_servers.json*",
+     "/*/.prometheus/xai_oauth.json*",
+     "/*/.prometheus/data/pause.json*"),
+    # + the credentials folder, whole (~/.config/prometheus: the env file, its backups, the APNs signing key and any
+    # token beside them); it sits in the floor too.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+     "/*/Library/Application Support/Prometheus/pairing",
+     "/*/.local/share/prometheus/pairing",
+     "/*/.prometheus/data/devices.db*",
+     "/*/.prometheus/data/cron_jobs.json*",
+     "/*/.prometheus/data/cron_history.jsonl*",
+     "/*/.prometheus/data/cron_undelivered.jsonl*",
+     "/*/.prometheus/data/cron_scheduler.pid*",
+     "/*/.prometheus/node",
+     "/*/.prometheus/data/mcp_servers.json*",
+     "/*/.prometheus/xai_oauth.json*",
+     "/*/.prometheus/data/pause.json*",
+     "/*/.config/prometheus"),
 )
+
+SHIPPED_DENIED_PATHS: tuple[str, ...] = DENIED_PATHS_DEFAULTS_SHIPPED[-1]
+
+
+def always_loaded_origin(deferred_cfg: dict | None) -> str:
+    """Where a ``tools.deferred_loading`` section's ``always_loaded`` comes from.
+
+    * key ABSENT (or null) -> :data:`ALWAYS_LOADED_ABSENT`.
+    * a list EQUAL, item for item and in order, to any set in
+      :data:`ALWAYS_LOADED_DEFAULTS_SHIPPED` -> :data:`ALWAYS_LOADED_SHIPPED`.
+      Exact on purpose: a list that differs in any way, order included, may be
+      a choice, and a choice is never replaced.
+    * anything else -> :data:`ALWAYS_LOADED_PINNED`, ``[]`` included.
+    """
+    configured = (deferred_cfg or {}).get("always_loaded")
+    if configured is None:
+        return ALWAYS_LOADED_ABSENT
+    if (isinstance(configured, (list, tuple))
+            and tuple(configured) in ALWAYS_LOADED_DEFAULTS_SHIPPED):
+        return ALWAYS_LOADED_SHIPPED
+    return ALWAYS_LOADED_PINNED
+
+
+def resolve_always_loaded(deferred_cfg: dict | None) -> list[str]:
+    """The tool names advertised under deferred loading, for a
+    ``tools.deferred_loading`` section.
+
+    Absent, or a set Prometheus itself shipped as the default ->
+    :data:`SHIPPED_ALWAYS_LOADED`, the newest. So an install whose config setup
+    wrote, or copied from the template, follows the shipped default across
+    upgrades. Any other value is the operator's and is used exactly as written:
+    ``[]`` advertises nothing, on purpose (FL-2u).
+    """
+    if always_loaded_origin(deferred_cfg) == ALWAYS_LOADED_PINNED:
+        return list((deferred_cfg or {})["always_loaded"])
+    return list(SHIPPED_ALWAYS_LOADED)
+
+
+def denied_paths_is_earlier_default(security_cfg: dict | None) -> bool:
+    """The section holds, exactly and in order, a ``denied_paths`` list an EARLIER
+    version shipped as the default (not the newest one, which is simply in force)."""
+    value = (security_cfg or {}).get("denied_paths")
+    return (isinstance(value, list)
+            and tuple(str(v) for v in value) in DENIED_PATHS_DEFAULTS_SHIPPED[:-1])
 
 
 def resolve_denied_paths(security_cfg: dict | None) -> list[str]:
     """The denied-path list for a security config section.
 
     * key ABSENT (or null) -> :data:`SHIPPED_DENIED_PATHS`.
-    * key present as a LIST -> that list verbatim, **including ``[]``**.
+    * a list EQUAL, item for item and in order, to any list in
+      :data:`DENIED_PATHS_DEFAULTS_SHIPPED` -> :data:`SHIPPED_DENIED_PATHS`, the
+      newest. Setup wrote the default of its day into the config; that was not
+      a choice, and pinning it would keep every upgraded install on an old list.
+    * any other LIST -> that list verbatim, **including ``[]``**.
 
     The empty-list case is honoured deliberately, and it is safe here in a way
     it would not have been before: `checker._ALWAYS_DENIED_PATHS` still denies
@@ -185,7 +378,10 @@ def resolve_denied_paths(security_cfg: dict | None) -> list[str]:
     """
     value = (security_cfg or {}).get("denied_paths")
     if isinstance(value, list):
-        return [str(v) for v in value]
+        listed = [str(v) for v in value]
+        if tuple(listed) in DENIED_PATHS_DEFAULTS_SHIPPED:
+            return list(SHIPPED_DENIED_PATHS)
+        return listed
     return list(SHIPPED_DENIED_PATHS)
 
 
@@ -242,6 +438,80 @@ def resolve_allowed_chat_ids(gateway_cfg: dict | None) -> list[int]:
     return out
 
 
+def resolve_owner_user_ids(section: dict | None) -> list[str]:
+    """``owner_user_ids`` from a gateway config section, as platform user ids (text). Empty when absent.
+
+    The owner is the only person on a chat gateway who may approve tool calls, change what the agent may do, or
+    teach it (gateway trust). What empty means differs per gateway, and is decided in ``PlatformConfig.owner_ids``:
+    Telegram falls back to the private chats in ``allowed_chat_ids``, Discord to the bot application's owner,
+    Slack to nobody.
+    """
+    value = (section or {}).get("owner_user_ids")
+    if not isinstance(value, list):
+        return []
+    return [str(v).strip() for v in value if str(v).strip()]
+
+
+def resolve_telegram_owner_ids(gateway_cfg: dict | None) -> list[int]:
+    """The Telegram owner's user ids: ``gateway.owner_user_ids``, else the positive ``allowed_chat_ids`` (a private
+    chat's id IS its user's id). One answer for approvals, desktop tasks and pairing prompts."""
+    explicit: list[int] = []
+    for v in resolve_owner_user_ids(gateway_cfg):
+        try:
+            explicit.append(int(v))
+        except ValueError:
+            continue  # not a Telegram id: it names nobody, which shrinks the owner set (fail closed)
+    if explicit:
+        return explicit
+    return [chat for chat in resolve_allowed_chat_ids(gateway_cfg) if chat > 0]
+
+
+def resolve_owner_chat_id(gateway_cfg: dict | None) -> int | None:
+    """The Telegram chat for what is the owner's alone and has no chat of its own, or ``None`` to send none:
+    tool-approval prompts for a request raised elsewhere (a worker's, a non-Telegram session's), cron-failure
+    notices with the resend queue, and the heartbeat's background-task notices.
+
+    Always a PRIVATE chat. A Telegram private chat's id is positive and equals the user's own id; a group,
+    supergroup or channel id is negative, and everything sent there is read by its members. In order:
+
+    1. ``gateway.briefing_chat_id``, when it is private. A group there is refused for these, with a WARNING.
+    2. the owner's private chat: the first of :func:`resolve_telegram_owner_ids` (``gateway.owner_user_ids``,
+       else the private chats in ``allowed_chat_ids``).
+    3. nothing — with a WARNING when Telegram has allowed chats but none of them is private and no owner is set.
+       An approval prompt then still waits in Beacon and the API; it is just not posted.
+
+    This replaces ``allowed_chat_ids[0]`` (the approvals chat) and ``briefing_chat_id or allowed_chat_ids[0]``
+    (the notices chat), which took a group whenever one was listed first. A quoted number is accepted
+    (``"456"`` -> 456), matching :func:`_positive_int`; a bool is not a chat id.
+    """
+    cfg = gateway_cfg or {}
+    raw = cfg.get("briefing_chat_id")
+    briefing = 0
+    if not isinstance(raw, bool):
+        try:
+            briefing = int(raw)  # type: ignore[call-overload]
+        except (TypeError, ValueError):
+            briefing = 0
+    if briefing > 0:
+        return briefing
+    if briefing < 0:
+        _log.warning(
+            "gateway.briefing_chat_id is a group or channel (%d): approval prompts and the daemon's own notices "
+            "go only to a private chat, so it is not used for them. Set briefing_chat_id to your private chat's id.",
+            briefing,
+        )
+    owners = [o for o in resolve_telegram_owner_ids(cfg) if o > 0]
+    if owners:
+        return owners[0]
+    if resolve_allowed_chat_ids(cfg):
+        _log.warning(
+            "No private Telegram chat for approval prompts and the daemon's own notices: gateway.allowed_chat_ids "
+            "lists only groups and gateway.owner_user_ids is empty, so none will be sent. Set "
+            "gateway.briefing_chat_id (or gateway.owner_user_ids) to your private chat's id.",
+        )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Resolvers — THE single reader for each absence-hostile key.
 #
@@ -275,6 +545,14 @@ def resolve_max_tool_iterations_cloud(model_cfg: dict | None) -> int:
         (model_cfg or {}).get("max_tool_iterations_cloud"),
         SHIPPED_MAX_TOOL_ITERATIONS_CLOUD,
     )
+
+
+def resolve_max_turns(model_cfg: dict | None) -> int:
+    """The model-round ceiling for one turn. See :data:`SHIPPED_MAX_TURNS`.
+
+    Absent, blank, non-integer, zero or negative -> :data:`SHIPPED_MAX_TURNS`.
+    """
+    return _positive_int((model_cfg or {}).get("max_turns"), SHIPPED_MAX_TURNS)
 
 
 def _positive_int(value: object, fallback: int) -> int:
@@ -326,7 +604,11 @@ def resolve_media_allowlist(media_cfg: dict | None, key: str) -> list[str]:
     """One inbound MIME allowlist for the gateway media section.
 
     * key ABSENT (or null/blank) -> the shipped allowlist.
-    * key present as a LIST -> that list verbatim, **including ``[]``**.
+    * a list EQUAL, item for item and in order, to an earlier shipped default
+      (:data:`ALLOWED_AUDIO_TYPES_DEFAULTS_SHIPPED`) -> the shipped allowlist.
+      Setup wrote the list of its day; pinning it kept every pre-#902 install
+      refusing m4a and WebM.
+    * any other LIST -> that list verbatim, **including ``[]``**.
 
     The empty-list case is load-bearing and deliberate: the template documents
     ``[]`` as "no restriction for that kind", and an operator who wrote it
@@ -341,6 +623,14 @@ def resolve_media_allowlist(media_cfg: dict | None, key: str) -> list[str]:
     """
     shipped = _SHIPPED_MEDIA_ALLOWLISTS[key]
     value = (media_cfg or {}).get(key)
-    if isinstance(value, list):
+    if isinstance(value, list) and not media_allowlist_is_earlier_default(media_cfg, key):
         return list(value)
     return list(shipped)
+
+
+def media_allowlist_is_earlier_default(media_cfg: dict | None, key: str) -> bool:
+    """The media section holds, exactly and in order, an allowlist an EARLIER
+    version shipped as the default for ``key`` (not the newest one)."""
+    value = (media_cfg or {}).get(key)
+    return (isinstance(value, list)
+            and tuple(str(v) for v in value) in _EARLIER_MEDIA_ALLOWLISTS.get(key, ()))

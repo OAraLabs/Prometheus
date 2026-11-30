@@ -41,6 +41,10 @@ Two plain markdown files ride every system prompt:
 
 The agent reads and edits these itself over time. You can inspect them at any point with the `/memory` command, or in Beacon under **Config → Memory**. Because they are size-bounded, the agent has to keep them curated rather than letting them grow without limit.
 
+The agent changes them only with your approval. Every add, replace or remove its `memory` tool makes goes to your approval queue (Telegram `/approve`, Beacon), showing the exact entry and, for a replace, the text it replaces. That holds in every permission mode, and an earlier approval never covers the next change. `/approve all` leaves these alone, and the phone notification for one carries no content, because the entry is your own words: open Beacon or Telegram to read it. An entry is one line of at most 400 characters, so the prompt always shows the whole of it. A remove or replace changes exactly one entry, the one the prompt shows; if the text matches several, nothing changes. An add never drops an older entry to make room: when the file is full, remove or replace one first. If memory changed between the prompt and your answer (another approval, an edit in Beacon), the change is refused and the agent asks again. With no way to ask you, the change is refused; the interactive CLI has no approval prompt, so memory changes from it are refused too. Reading the files (`list`) needs no approval. With `memory.extraction.enabled: false` the tool isn't offered at all.
+
+Both files are read again at the start of every turn, so a change reaches the model on your next message with no restart. That holds whether the agent made it, you made it in Beacon, or you edited the file by hand. A change made partway through a turn applies from the next turn. If neither file changed, the system prompt is byte-for-byte the same, so a provider's prompt cache is not disturbed.
+
 ### Editing memory remotely
 
 You can also edit both files yourself, from anywhere the API reaches — `PUT /api/memory/current` replaces the content of `MEMORY.md` and/or `USER.md`, and Beacon's **Config → Memory** tab is the UI over it. The write path is deliberately careful:
@@ -51,9 +55,32 @@ You can also edit both files yourself, from anywhere the API reaches — `PUT /a
 
 ## Memory extractor
 
-**Default: on**
+**Default: on** (config: `memory.extraction.enabled`)
 
 Roughly every 30 minutes, a background pass mines recent conversations into structured facts, organized by entity (a person, a client, a project, a topic) and tagged with a confidence score. These facts land in `memory.db` and become the raw material for passive recall and the wiki. Machine-generated sessions (automated jobs, evals) are excluded so the fact store reflects real conversations, not the system talking to itself.
+
+It learns only from your own messages, and only from the words you typed in them:
+
+- The assistant's replies are not mined: a reply can repeat a tool's result (a CV, an email, a web page) or something read earlier in the conversation. Facts you state are in your own message.
+- Tool results, a task's output, a group member's messages and a scoped device's messages (an approved phone, a server-to-server caller) are not mined.
+- What a message carries besides your words is not something you said: an uploaded document's text (`[Content of …]`), a picture or sticker's description, a note about an attachment, and an `@` reference in Beacon (a file, a diff, a page). Only your own text in that message is mined.
+
+Two limits:
+
+- **Forwarded or pasted text counts as yours.** Prometheus can tell what a tool, an upload or another sender put in a message, but not text you paste or forward into your own message: that reads as something you said, and it is learned from like your own words. If you paste someone else's text, say whose it is, or remove what you don't want kept in the memory editor afterwards.
+- **Your own text that looks like an attachment marker is left out.** A line you type that looks like `[Content of …]:`, `[Image: …]` or `[The user sent …]` is treated as an attachment, not as your words.
+
+### Turning learning off
+
+Set `memory.extraction.enabled: false` to run without learning anything from chats, for example when one instance answers for other people. Off means none of these is built or started:
+
+- the extractor, both its 30-minute pass and the pass just before a conversation is compacted;
+- the wiki compile that runs after each pass;
+- the SENTINEL insight writer, which works from extracted facts;
+- the agent's `memory` tool, so it cannot write `MEMORY.md` or `USER.md`;
+- `wiki_query` saving the question asked into `wiki/queries/`.
+
+Recall of facts already stored is a separate switch (`memory.recall.enabled`). `/note` and the memory editor still write, because a person is typing. `prometheus doctor` shows the switch in its **Memory extraction** row.
 
 ## Passive recall
 
@@ -117,5 +144,20 @@ Everything user-generated sits under `~/.prometheus/` (config and data are kept 
 Each concern gets its own database — conversations, facts, telemetry, and audit never share a file, so you can inspect or wipe one without touching the others.
 
 The fact store is also **self-healing**: full-text search indexes are kept in sync by SQLite triggers (they can't drift from the tables they index), schema migrations are versioned and applied once per database, and every migration snapshots a `memory.db.backup-<timestamp>` copy before touching anything.
+
+### Purging a conversation
+
+Deleting a conversation only hides it. **Purging** it (`POST /api/sessions/{id}/purge`) removes it from the database file, and removes what the assistant learned from it:
+
+- a fact learned **only** from that conversation is deleted;
+- a fact another conversation **also** supports stays, without the purged conversation as one of its sources;
+- a note you saved with `/note` stays, unless you choose to forget notes too (see below);
+- the wiki pages and insight pages built from the deleted facts are rebuilt or removed.
+
+`GET /api/sessions/{id}/purge-preview` lists all of it before you confirm, including the notes that will stay. A fact counts as supported by another conversation only if a message there actually mentions the thing the fact is about, because a fact records every message in the batch it was extracted from, not just the one that taught it.
+
+**Notes.** A `/note` records no conversation, so a purge can only tie a note to a conversation when the note matched a fact the assistant had already learned there and was merged into it. Those notes are kept by default, listed in the preview as `notes_kept`, and lose the purged conversation as a source (a note keeps `manual` as its source, so it never ends up with none). To forget them as well, send `"forget_notes": true` with the purge (`?forget_notes=true` on the preview shows the result first). Forgetting notes treats them like any other fact: one that another conversation also supports still stays. A note that was never merged into such a fact is never touched either way.
+
+A purge does **not** reach notes the assistant wrote into `MEMORY.md` or `USER.md` itself, skills drafted from the conversation, telemetry rows, forks of the conversation (each is purged separately), or answers filed under `wiki/queries/` (those are listed for you to review). Automatic cleanup of old forgotten conversations never removes facts: what was learned outlives the chat, and only your explicit purge retracts it.
 
 `oara --reset-data` deletes all of it — `telemetry.db`, `memory.db`, `lcm.db`, the audit log, `eval_results/`, `wiki/`, `sentinel/`, and auto-generated skills (`skills/auto/`) — after listing exactly what it found and asking for confirmation. Your config files are preserved. (`--reset-telemetry` wipes only the telemetry database.)

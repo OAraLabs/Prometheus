@@ -35,6 +35,8 @@ from prometheus.providers.base import (
     ApiStreamEvent,
     ApiTextDeltaEvent,
     ModelProvider,
+    OUTPUT_LIMIT_STOPS,
+    reads_as_object,
 )
 
 log = logging.getLogger(__name__)
@@ -180,6 +182,8 @@ class AnthropicProvider(ModelProvider):
 
     api_enforced_structure: bool = True
 
+    provider_name = "anthropic"
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -274,6 +278,7 @@ class AnthropicProvider(ModelProvider):
         input_tokens = 0
         output_tokens = 0
         stop_reason: str | None = None
+        served_model: str | None = None
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             async with client.stream("POST", url, json=payload, headers=headers) as response:
@@ -298,6 +303,10 @@ class AnthropicProvider(ModelProvider):
                     etype = event.get("type", "")
 
                     if etype == "message_start":
+                        # What served this call (WP-X.21 T12a): an alias such as
+                        # claude-haiku-4-5 is answered by a dated model id. The
+                        # requested name stays in `model`.
+                        served_model = event.get("message", {}).get("model") or served_model
                         usage = event.get("message", {}).get("usage", {})
                         input_tokens = usage.get("input_tokens", 0)
                         # Anthropic reports prompt caching as separate counters
@@ -306,6 +315,11 @@ class AnthropicProvider(ModelProvider):
                         from prometheus.providers.openai_compat import _parse_cache_usage
 
                         cached_input, cache_write = _parse_cache_usage(usage)
+                        # The usage contract: input_tokens is the WHOLE prompt,
+                        # cached part included (ToolCallTelemetry.last_request_tokens).
+                        # Anthropic's excludes both counters, so add them back
+                        # (WP-X.21 T8): 348 of a 15,083-token prompt, as recorded.
+                        input_tokens += (cached_input or 0) + (cache_write or 0)
 
                     elif etype == "content_block_start":
                         current_block = event.get("content_block", {})
@@ -368,7 +382,10 @@ class AnthropicProvider(ModelProvider):
 
         # Build final ConversationMessage from collected blocks
         msg_content: list[Any] = []
-        for block in content_blocks:
+        unreadable: list[str] = []
+        last_tool_use = max(
+            (i for i, b in enumerate(content_blocks) if b.get("type") == "tool_use"), default=-1)
+        for position, block in enumerate(content_blocks):
             btype = block.get("type", "")
             if btype == "thinking":
                 # #333: persist the span (content_json carries it to every
@@ -415,9 +432,19 @@ class AnthropicProvider(ModelProvider):
                     raw_input = block.get("input") or {}
                     if not isinstance(raw_input, dict):
                         raw_input = {}
+                tool_use_id = block.get("id", f"toolu_{uuid4().hex}")
+                # The {} above stands in for arguments that could not be read:
+                # named so the loop answers the call instead of running it. So
+                # is the last call when max_tokens stopped the reply before any
+                # of its arguments arrived (ApiMessageCompleteEvent.unreadable_tool_calls).
+                if (partial and not reads_as_object(partial)) or (
+                    not partial and position == last_tool_use
+                    and stop_reason in OUTPUT_LIMIT_STOPS and not block.get("input")
+                ):
+                    unreadable.append(tool_use_id)
                 msg_content.append(
                     ToolUseBlock(
-                        id=block.get("id", f"toolu_{uuid4().hex}"),
+                        id=tool_use_id,
                         name=block.get("name", ""),
                         input=raw_input,
                     )
@@ -433,6 +460,8 @@ class AnthropicProvider(ModelProvider):
                 cache_write_tokens=cache_write,
             ),
             stop_reason=stop_reason,
+            served_model=served_model,
+            unreadable_tool_calls=tuple(unreadable),
         )
 
 

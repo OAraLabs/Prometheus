@@ -180,7 +180,6 @@ class RouteReason(str, Enum):
     ESCALATION = "escalation"
     FALLBACK = "fallback"
     QUEUE = "queue"
-    AUXILIARY = "auxiliary"
 
 
 @dataclass
@@ -198,6 +197,11 @@ class RouteDecision:
     # None for the primary and for cloud overrides. Downstream reads it for the
     # context window (that backend's REPORTED n_ctx) and the identity line.
     backend: str | None = None
+    # The picker key this decision serves (`qwen`, `qwen:qwen3.8-flash`,
+    # `4090`, `local` for the primary), when there is one: what a worker this
+    # turn spawns inherits (tasks/worker_route.py). None for a route the
+    # catalog does not name (a task rule, smart routing, escalation).
+    key: str | None = None
 
 
 @dataclass
@@ -212,6 +216,10 @@ class RoutingRule:
     model: str
     base_url: Optional[str] = None
     min_confidence: float = 0.0
+    # The rest of the rule's provider config (api_key_env, timeout, ...),
+    # passed to ProviderRegistry.create with provider, model and base_url.
+    # load_router_config admits only keys the provider reads.
+    provider_options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -235,17 +243,17 @@ class RouterConfig:
     escalation_as_subagent: bool = True
     escalation_budget_usd: float = 1.00
 
-    # Auxiliary
-    auxiliary_vision: dict | None = None
-    auxiliary_compression: dict | None = None
-    auxiliary_summarization: dict | None = None
-
     # Per-session user overrides (Phase 4: /claude, /gpt, /gemini, /xai, /grok, /local, /route)
     # overrides_enabled=False → direct-mode commands are no-ops (reply with warning, don't crash)
     # overrides_sticky=True  → overrides persist until /local
     # overrides_sticky=False → overrides auto-clear after one route() call (one-shot mode)
     overrides_enabled: bool = True
     overrides_sticky: bool = True
+
+    # What read_router_config refused, one line per entry, naming the entry
+    # and the key. load_router_config logs each as a WARNING at boot, and
+    # /doctor shows them. A refused entry is skipped; the daemon still starts.
+    problems: list[str] = field(default_factory=list)
 
 
 # ── Per-session override (Phase 3.5) ──────────────────────────────
@@ -269,6 +277,13 @@ class ProviderOverride:
     provider_config: dict           # source config (for diagnostics + lazy rebuild)
     provider: Any | None = None     # ModelProvider instance (lazy)
     adapter: Any | None = None      # ModelAdapter instance (lazy)
+    # The picker key the surface was given (`claude`, `qwen:qwen3.8-flash`,
+    # `4090`) — what is stored, and what a boot resolves again. None when the
+    # caller set a raw config without one.
+    key: str | None = None
+    # True when this choice has a row in the durable store, so dropping it
+    # must delete that row.
+    persisted: bool = False
 
 
 # -- Provider override presets for /claude, /gpt, etc. --
@@ -300,7 +315,8 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
     "gemini": {
         "provider": "gemini",
         "api_key_env": "GEMINI_API_KEY",
-        "model": "gemini-2.5-flash",
+        # Google's named replacement for gemini-2.5-flash (routed there from 2026-12-01); see CLOUD_DEFAULTS.
+        "model": "gemini-3.5-flash-lite",
     },
     "xai": {
         "provider": "xai",
@@ -338,7 +354,9 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
     "mimo": {
         "provider": "mimo",
         "api_key_env": "MIMO_API_KEY",
-        "model": "mimo-v2.5-pro",
+        # mimo-v2.5-pro is retired 2026-10-21 with no automatic replacement;
+        # v2.6-pro is Xiaomi's recommended model at the same price.
+        "model": "mimo-v2.6-pro",
     },
     "qwen": {
         "provider": "qwen",
@@ -390,10 +408,14 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         "gpt-5.6-luna",
         "gpt-5.6-terra",
         "gpt-5.6-sol",
+        # Answers only: OpenAI allows no tool calls for GPT-6 Astra over Chat
+        # Completions ("tool calling requires Responses"), which is the API
+        # every OpenAI route here speaks. A turn that calls a tool fails.
         "gpt-6-astra",
         "gpt-5-nano",
     ),
-    "gemini": ("gemini-2.5-flash", "gemini-2.5-pro"),
+    # The replacements Google names for gemini-2.5-flash and gemini-2.5-pro (deprecations page, read 2026-11-23).
+    "gemini": ("gemini-3.5-flash-lite", "gemini-3.8-flash"),
     "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
     "glm": ("glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"),
     "kimi": (
@@ -402,13 +424,16 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         "kimi-k2.7-code",
         "kimi-k2.7-code-highspeed",
     ),
-    "mimo": ("mimo-v2.5-pro", "mimo-v2.5"),
+    "mimo": ("mimo-v2.6-pro", "mimo-v2.6-flash"),
     "qwen": (
         # The current commercial text family per Alibaba's own model list
         # (2026-09-21). qwen3.7-max is NOT on it any more — its PRICING row
         # stays for anyone still pinning it, since the model string is
         # free-form, but it is no longer offered as a choice.
         "qwen3.8-max",
+        # Alibaba's newest flagship (model page, 2026-11-23): offered, not the default, so a box on qwen3.8-max
+        # stays there until its owner picks it. Also on the Token Plan's model list.
+        "qwen4-max",
         "qwen3.8-flash",
         "qwen3.7-plus",
     ),
@@ -453,7 +478,16 @@ def resolve_slash_command_target(
     slash_section = cfg.get("slash_commands") or {}
     user_entry = slash_section.get(command_name) or {}
 
+    # A subscription plan with its own models (providers/plans.py) supplies the default model when the user's config
+    # names none: Kimi Code serves `kimi-for-coding`, not the pay-as-you-go default. The plan is read from the
+    # endpoint variable at call time, so a plan saved over REST applies to the next resolution with no restart.
+    from prometheus.providers.plans import active_plan_models
+
+    plan_models = active_plan_models(command_name, cfg)
+
     if not user_entry:
+        if plan_models:
+            return {**default_preset, "model": plan_models[0]}
         if command_name not in _FALLBACK_WARNED:
             _FALLBACK_WARNED.add(command_name)
             log.warning(
@@ -471,6 +505,8 @@ def resolve_slash_command_target(
         resolved["provider"] = user_entry["provider"]
     if user_entry.get("model"):
         resolved["model"] = user_entry["model"]
+    elif plan_models:
+        resolved["model"] = plan_models[0]
     if user_entry.get("api_key_env"):
         resolved["api_key_env"] = user_entry["api_key_env"]
     # base_url is absent from every built-in preset (each provider's default
@@ -492,6 +528,31 @@ def _backend_of(override_fields: Mapping[str, Any] | None) -> str | None:
         return None
     value = override_fields.get("backend")
     return str(value) if value else None
+
+
+def _model_of(override_fields: Mapping[str, Any] | None) -> str | None:
+    """The model an override names, or None — read through a helper for the
+    same reason as :func:`_backend_of`."""
+    if not isinstance(override_fields, Mapping):
+        return None
+    value = override_fields.get("model")
+    return str(value) if value else None
+
+
+def _backend_key(provider_config: Mapping[str, Any] | None) -> str | None:
+    """The picker key a backend config is stored under when its caller named
+    none: bare for the backend's default model, composite (`mini:<model>`)
+    when a specific vetted model was chosen — the key REST accepts. None for
+    a cloud config (it has no backend name to fall back on)."""
+    name = _backend_of(provider_config)
+    if not name:
+        return None
+    model = _model_of(provider_config)
+    spec = _backend_table(None).get(name)
+    models = tuple(getattr(spec, "models", ()) or ())
+    if model and models and model != models[0] and model in models:
+        return f"{name}{MODEL_KEY_SEPARATOR}{model}"
+    return name
 
 
 def _backend_table(prometheus_config: dict[str, Any] | None) -> Any:
@@ -563,22 +624,160 @@ def restore_backend_overrides(
     longer configured, or whose box is down, is SKIPPED with the reason and the
     session starts on the primary — a dead pointer is never restored. Applied
     directly to the override table (not via set_override) so restoring does
-    not re-persist what is already persisted. Returns (restored, skipped)."""
+    not re-persist what is already persisted. Cloud keys in the same table are
+    not this function's: :func:`restore_cloud_overrides` settles them earlier,
+    before the gateways start. Nothing is restored while
+    ``router.overrides.enabled`` is false. Returns (restored, skipped)."""
     restored = 0
     skipped: list[tuple[str, str, str]] = []
+    if not router.config.overrides_enabled:
+        return restored, skipped
     for session_id, key in bindings.items():
+        if not is_backend_key(key, prometheus_config):
+            continue  # a cloud choice: restore_cloud_overrides already settled it
+        if session_id in router._overrides:
+            continue  # chosen this boot, and stored when it was; never overwrite it
         target = resolve_model_target(key, prometheus_config)
         name = (target or {}).get("backend")
         status = registry.status(name) if name else None
         if target is None:
-            skipped.append((session_id, key, "not configured"))
+            skipped.append((session_id, key, RESTORE_NOT_CONFIGURED))
             continue
         if status is None or not status.ok:
             skipped.append((session_id, key, (status.error if status is not None else "never probed") or "down"))
             continue
-        router._overrides[session_id] = ProviderOverride(provider_config=dict(target))
+        router._overrides[session_id] = ProviderOverride(
+            provider_config=dict(target), key=key, persisted=True,
+        )
         restored += 1
     return restored, skipped
+
+
+# Why a stored choice was not restored. `settle_restore` acts on these two:
+# a retired key's row is deleted; a keyless one is kept for the next boot.
+RESTORE_NOT_CONFIGURED = "not configured"
+RESTORE_NO_CREDENTIAL = "no credential"
+
+
+def is_backend_key(key: str, prometheus_config: dict[str, Any] | None = None) -> bool:
+    """True when a stored picker key names a local backend (`4090`,
+    `mini:qwen2.5:7b-instruct`) rather than a cloud preset. Decided by the
+    preset part, so a key whose model was retired is still sorted to the
+    restore that owns it. A name that is neither is not a backend: the cloud
+    restore reports it as retired."""
+    preset, _model = split_model_key(key)
+    return _backend_spec(preset, prometheus_config) is not None
+
+
+def restore_cloud_overrides(
+    router: "ModelRouter",
+    bindings: Mapping[str, str],
+    prometheus_config: dict[str, Any] | None = None,
+) -> tuple[int, list[tuple[str, str, str]]]:
+    """Re-apply stored CLOUD choices at boot (WP-X.7), before any gateway starts.
+
+    ``bindings`` is session_id → picker key, as the conversation store holds
+    them. Backend keys are skipped here and restored later, after the boot
+    probe, by :func:`restore_backend_overrides`. Each cloud key is resolved
+    against the CURRENT vetted list (config + built-ins) — a key the config no
+    longer offers is reported ``not configured``, never restored as a raw
+    model name — and its credential is checked the way ``/claude`` checks it,
+    so a choice whose key is missing is reported ``no credential`` instead of
+    failing on the session's first turn. With ``router.overrides.enabled:
+    false`` nothing is restored and nothing is reported: the rows stay for the
+    day the switch comes back on. Returns (restored, skipped)."""
+    from prometheus.providers.credentials import credential_status
+
+    restored = 0
+    skipped: list[tuple[str, str, str]] = []
+    if not router.config.overrides_enabled:
+        return restored, skipped
+    for session_id, key in bindings.items():
+        if is_backend_key(key, prometheus_config):
+            continue
+        if session_id in router._overrides:
+            continue
+        target = resolve_model_target(key, prometheus_config)
+        if target is None:
+            skipped.append((session_id, key, RESTORE_NOT_CONFIGURED))
+            continue
+        api_key_env = target.get("api_key_env", "")
+        if api_key_env and credential_status(target.get("provider", ""), api_key_env)["mode"] is None:
+            skipped.append((session_id, key, RESTORE_NO_CREDENTIAL))
+            continue
+        router._overrides[session_id] = ProviderOverride(
+            provider_config=dict(target), key=key, persisted=True,
+        )
+        restored += 1
+    return restored, skipped
+
+
+def store_backed_persister(store: Any) -> Callable[[str, str | None], None]:
+    """The router's ``persist_override``, writing to the conversation store's
+    per-session model table (``session_backends``; the name predates cloud
+    choices being stored there). A key is written; None deletes the row.
+
+    An EPHEMERAL session's choice is never written — "Prometheus won't
+    remember this" covers which model the chat used. A choice made while
+    ephemeral DELETES any row written before the session went ephemeral:
+    skipping the write would leave that older choice to come back at the next
+    boot."""
+    from prometheus.config.ephemeral import is_session_ephemeral
+
+    def persist(session_id: str, key: str | None) -> None:
+        if key is not None and is_session_ephemeral(session_id):
+            key = None
+        store.set_session_backend(session_id, key)
+
+    return persist
+
+
+def settle_restore(
+    skipped: list[tuple[str, str, str]],
+    store: Any,
+    telemetry: Any | None,
+) -> None:
+    """Act on what a boot restore could not restore, so nothing fails silently.
+
+    * ``not configured`` — the model or provider is gone from the config: the
+      session is on the default model, a WARNING names the session and the key,
+      a ``silent_failures`` row records it (the key survives there), and the
+      stored row is DELETED so what is stored matches what is served.
+    * ``no credential`` — the same WARNING and row, but the stored row is KEPT:
+      fix the key, restart, and the choice comes back.
+    * anything else (a backend box that is down) — logged at INFO and kept, as
+      the backend restore always has.
+    """
+    down: list[str] = []
+    for session_id, key, why in skipped:
+        if why not in (RESTORE_NOT_CONFIGURED, RESTORE_NO_CREDENTIAL):
+            down.append(f"{session_id} → {key} ({why})")
+            continue
+        deleted = why == RESTORE_NOT_CONFIGURED
+        if deleted:
+            try:
+                store.set_session_backend(session_id, None)
+            except Exception:  # noqa: BLE001 — the warning below still says what happened
+                log.exception("stored model choice for %s could not be deleted", session_id)
+                deleted = False
+        log.warning(
+            "Model choice for session %s NOT restored: %r is %s — the session is on "
+            "the default model. %s",
+            session_id, key, why,
+            "The stored choice was deleted; pick a model again."
+            if why == RESTORE_NOT_CONFIGURED else
+            "The stored choice is kept; set the provider's key and restart to get it back.",
+        )
+        if telemetry is not None and hasattr(telemetry, "record_silent_failure"):
+            telemetry.record_silent_failure(
+                subsystem="model_choice",
+                operation="restore",
+                exc=LookupError(f"{key!r}: {why}"),
+                context={"session_id": session_id, "key": key, "reason": why,
+                         "row_deleted": deleted},
+            )
+    if down:
+        log.info("Model choices left on the default model: %s", "; ".join(down))
 
 
 def split_model_key(key: str) -> tuple[str, str | None]:
@@ -625,7 +824,11 @@ def resolve_model_choices(
     elif isinstance(user_models, (list, tuple)) and user_models:
         candidates = [str(m).strip() for m in user_models if str(m).strip()]
     else:
-        candidates = list(PRESET_MODEL_CHOICES.get(command_name, ()))
+        from prometheus.providers.plans import active_plan_models
+
+        # A plan that serves its own models offers those, not the pay-as-you-go list it cannot serve.
+        candidates = list(active_plan_models(command_name, prometheus_config)
+                          or PRESET_MODEL_CHOICES.get(command_name, ()))
 
     ordered = [default_model] if default_model else []
     for model in candidates:
@@ -672,7 +875,7 @@ def log_slash_command_wiring(
 
         INFO  slash_commands.claude  → anthropic / claude-sonnet-4-5
         INFO  slash_commands.gpt     → openai / gpt-4o
-        INFO  slash_commands.gemini  → gemini / gemini-2.5-flash
+        INFO  slash_commands.gemini  → gemini / gemini-3.5-flash-lite
         INFO  slash_commands.xai     → xai / grok-4.5
 
     This is the diagnostic that makes "why is /claude returning Haiku?"
@@ -708,17 +911,19 @@ class ModelRouter:
         primary_provider: Any,
         primary_adapter: Any,
         primary_model: str = "local",
-        persist_override: Callable[[str, dict | None], None] | None = None,
+        persist_override: Callable[[str, str | None], None] | None = None,
     ) -> None:
         self.config = config
         self.primary_provider = primary_provider
         self.primary_adapter = primary_adapter
         self.primary_model = primary_model
-        # Durable home for a BACKEND override (`/4090`), so a chat pointed at a
-        # box comes back on it after a restart. Called with the provider config
-        # on set and None on clear; only overrides carrying a `backend` key are
-        # persisted — cloud presets stay RAM-only, as they always were. Wired by
-        # the daemon to the conversation store; None in tests and the CLI.
+        # Durable home for every STICKY choice, cloud and backend alike, so a
+        # session comes back on its model after any restart, crash or stop
+        # (WP-X.7; until then only `/4090`-style backend choices were stored and
+        # cloud ones were RAM-only — a plain restart dropped them silently).
+        # Called with the picker key on set and None on clear. Wired by the
+        # daemon to the conversation store (`store_backed_persister`); None in
+        # tests and the CLI.
         self.persist_override = persist_override
 
         # Lazy-built providers
@@ -727,10 +932,13 @@ class ModelRouter:
         ]
         self._escalation_provider: Any | None = None
         self._simple_provider: Any | None = None
-        self._auxiliary_cache: dict[str, Any] = {}
 
-        # Task-type rule provider cache (Phase 1.5); keyed by "provider:model"
-        self._task_rule_providers: dict[str, Any] = {}
+        # Task-type rule provider cache (Phase 1.5); keyed by the provider
+        # config each rule builds — see _route_by_task_type.
+        self._task_rule_providers: dict[tuple[tuple[str, str], ...], Any] = {}
+        # Rules whose provider could not be built, by index, so each one is
+        # reported once rather than on every turn it matches.
+        self._unbuildable_rules: set[int] = set()
 
         # Task classifier (Phase 1.5); used by _route_by_task_type
         self.classifier = TaskClassifier()
@@ -791,40 +999,29 @@ class ModelRouter:
         # 5. Primary (with fallback if needed)
         return self._route_primary()
 
-    def route_auxiliary(self, task: str) -> RouteDecision:
-        """Route an auxiliary task (vision, compression, summarization)."""
-        aux_map = {
-            "vision": self.config.auxiliary_vision,
-            "compression": self.config.auxiliary_compression,
-            "summarization": self.config.auxiliary_summarization,
-        }
-        aux_cfg = aux_map.get(task)
-        if not aux_cfg:
-            return RouteDecision(
-                provider=self.primary_provider,
-                adapter=self.primary_adapter,
-                reason=RouteReason.AUXILIARY,
-                model_name=self.primary_model,
-            )
-
-        provider = self._get_or_create_auxiliary(task, aux_cfg)
-        adapter = _build_adapter_for(aux_cfg.get("provider", ""))
-        return RouteDecision(
-            provider=provider,
-            adapter=adapter,
-            reason=RouteReason.AUXILIARY,
-            model_name=aux_cfg.get("model", "unknown"),
-            provider_name=aux_cfg.get("provider", "unknown"),
-        )
-
     # ── Per-session user override (Phase 3.5) ─────────────────────
 
-    def set_override(self, session_id: str, provider_config: dict) -> None:
+    def set_override(
+        self,
+        session_id: str,
+        provider_config: dict,
+        *,
+        key: str | None = None,
+        persist: bool = True,
+    ) -> None:
         """Set a per-session user override (called by /claude, /gpt, etc.).
 
         Reserved session_ids (None and "system") cannot hold an override —
         they're the escape hatch for system-invocation flows. Passing one
         raises ValueError to catch callsite bugs early.
+
+        ``key`` is the picker key the surface was given (`claude`,
+        `qwen:qwen3.8-flash`, `4090`); it is what gets stored, and a boot
+        resolves it again against the config of that day. A backend config
+        set without one is stored by its backend name, as before; a cloud
+        config without one cannot be resolved again and is not stored.
+        ``persist=False`` is for a choice that lives for one request (the
+        OpenAI-compatible surface): a row would outlive it.
         """
         if session_id in _RESERVED_NO_OVERRIDE_SESSION_IDS:
             raise ValueError(
@@ -832,32 +1029,94 @@ class ModelRouter:
                 f"Reserved IDs {tuple(_RESERVED_NO_OVERRIDE_SESSION_IDS)} always "
                 f"resolve to the primary provider."
             )
-        self._overrides[session_id] = ProviderOverride(
-            provider_config=provider_config,
-        )
+        stored_key = key or _backend_key(provider_config)
+        entry = ProviderOverride(provider_config=provider_config, key=stored_key)
+        self._overrides[session_id] = entry
         if (
-            self.persist_override is not None
-            and _backend_of(provider_config)
+            persist
+            and self.persist_override is not None
+            and stored_key
             and self.config.overrides_sticky
         ):
             try:
-                self.persist_override(session_id, dict(provider_config))
-            except Exception:  # noqa: BLE001 — persistence is a convenience; the override is set
-                log.exception("backend override for %s could not be persisted", session_id)
+                self.persist_override(session_id, stored_key)
+                entry.persisted = True
+            except Exception:  # noqa: BLE001 — the choice is set; the log says it will not survive a restart
+                log.exception(
+                    "model choice %r for %s could not be stored — it will not survive a restart",
+                    stored_key, session_id,
+                )
 
-    def clear_override(self, session_id: str) -> None:
+    def refresh_preset(self, preset: str, prometheus_config: dict[str, Any] | None) -> int:
+        """Rebuild what uses *preset*'s provider on its next turn, against the key and plan saved now.
+
+        A built provider holds the key and endpoint it was built with. After ``PUT /api/providers/keys`` changes
+        either, each session choice whose picker key is this preset (bare or ``preset:model``) is resolved again
+        and its provider dropped; a model the new plan does not serve falls back to the plan's default, and the
+        stored choice says so. The router's own lazily built providers of the same provider (fallback entries,
+        task rules, smart routing, escalation) are dropped too, so they rebuild from their config. The daemon's
+        primary provider is built once at boot and still applies on restart. Returns how many session choices
+        were refreshed.
+        """
+        provider_name = str(OVERRIDE_PRESETS.get(preset, {}).get("provider", ""))
+        refreshed = 0
+        for session_id, entry in self._overrides.items():
+            if not entry.key or split_model_key(entry.key)[0] != preset:
+                continue
+            target = resolve_model_target(entry.key, prometheus_config)
+            if target is None:
+                target = resolve_slash_command_target(preset, prometheus_config)
+                if target is None:
+                    continue
+                # The chosen model is not served on the new plan: the choice is now the preset's default.
+                entry.key = preset
+                if entry.persisted and self.persist_override is not None:
+                    try:
+                        self.persist_override(session_id, preset)
+                    except Exception:  # noqa: BLE001 — the choice is set; the log says it will not survive a restart
+                        log.exception("model choice for %s could not be stored after a plan change", session_id)
+            entry.provider_config = dict(target)
+            entry.provider = None
+            entry.adapter = None
+            refreshed += 1
+        if provider_name:
+            self._fallback_cache = [
+                (cfg, None if _entry_provider(cfg) == provider_name else cached)
+                for cfg, cached in self._fallback_cache
+            ]
+            if (self.config.simple_provider or {}).get("provider") == provider_name:
+                self._simple_provider = None
+            if (self.config.escalation_provider or {}).get("provider") == provider_name:
+                self._escalation_provider = None
+            marker = ("provider", repr(provider_name))
+            self._task_rule_providers = {
+                k: v for k, v in self._task_rule_providers.items() if marker not in k
+            }
+        return refreshed
+
+    def clear_override(self, session_id: str, *, persist: bool = True) -> None:
         """Clear the override for one session (called by /local).
 
-        Clearing a session that never had an override is a silent no-op.
+        Clearing a session that never had an override is a no-op in memory.
         Clearing a reserved session_id is also a silent no-op (nothing to
         clear — reserved IDs never hold overrides).
+
+        The stored choice is deleted whether or not one is in memory: a row a
+        boot could not restore (a box that was down, a key that was missing) is
+        still the session's choice until the user picks another, and `/local`
+        must stick across the next boot too. ``persist=False`` pairs with the
+        same flag on :meth:`set_override`.
         """
-        had = self._overrides.pop(session_id, None)
-        if self.persist_override is not None and had is not None and _backend_of(had.provider_config):
+        self._overrides.pop(session_id, None)
+        if (
+            persist
+            and self.persist_override is not None
+            and session_id not in _RESERVED_NO_OVERRIDE_SESSION_IDS
+        ):
             try:
                 self.persist_override(session_id, None)
             except Exception:  # noqa: BLE001
-                log.exception("backend override for %s could not be un-persisted", session_id)
+                log.exception("stored model choice for %s could not be deleted", session_id)
 
     def get_override_for_session(self, session_id: str | None) -> ProviderOverride | None:
         """Look up an override for this session.
@@ -926,20 +1185,20 @@ class ModelRouter:
                     provider_name, model_name, session_id,
                     type(exc).__name__, exc,
                 )
-                # Drop it exactly the way clear_override does, including the
-                # backend-only persistence rule — a dropped override and a
-                # user-cleared one must leave the same state behind.
+                # Drop it the way clear_override does — a dropped override and
+                # a user-cleared one must leave the same state behind, stored
+                # row included. Only a stored choice has a row to delete.
                 had = self._overrides.pop(session_id, None)
                 if (
                     self.persist_override is not None
                     and had is not None
-                    and _backend_of(had.provider_config)
+                    and had.persisted
                 ):
                     try:
                         self.persist_override(session_id, None)
                     except Exception:  # noqa: BLE001
                         log.exception(
-                            "backend override for %s could not be un-persisted",
+                            "stored model choice for %s could not be deleted",
                             session_id,
                         )
                 return None
@@ -952,6 +1211,7 @@ class ModelRouter:
             model_name=entry.provider_config.get("model", "unknown"),
             provider_name=entry.provider_config.get("provider", "unknown"),
             backend=entry.provider_config.get("backend"),
+            key=entry.key,
         )
         if not self.config.overrides_sticky:
             # One-shot mode — drop the override so the next message falls
@@ -1045,32 +1305,51 @@ class ModelRouter:
             return None
 
         classification = self.classifier.classify(message)
-        for rule in self.config.task_rules:
+        for index, rule in enumerate(self.config.task_rules):
             if rule.task_type != classification.task_type:
                 continue
             if classification.confidence < rule.min_confidence:
                 continue
 
-            cache_key = f"{rule.provider}:{rule.model}"
-            if cache_key not in self._task_rule_providers:
-                from prometheus.providers.registry import ProviderRegistry
-                provider_cfg: dict[str, Any] = {
-                    "provider": rule.provider,
-                    "model": rule.model,
-                }
-                if rule.base_url:
-                    provider_cfg["base_url"] = rule.base_url
-                try:
+            provider_cfg: dict[str, Any] = {
+                "provider": rule.provider,
+                "model": rule.model,
+            }
+            if rule.base_url:
+                provider_cfg["base_url"] = rule.base_url
+            provider_cfg.update(rule.provider_options)
+            # Keyed on the WHOLE config the provider is built from. The key was
+            # "provider:model", so two rules naming one model on two hosts (two
+            # llama.cpp boxes, say) shared whichever provider was built first,
+            # and the second rule's requests went to the first rule's host.
+            # Deriving the key from provider_cfg means a field added to it
+            # later is in the key without anyone having to remember.
+            #
+            # repr(), not the raw values: YAML can put a list or a map in any
+            # of these fields, and hashing one raises. repr() can raise too (an
+            # int past the 4300-digit limit, which a YAML hex literal builds),
+            # so the key is made inside the try: a rule that cannot be keyed
+            # falls through exactly like one whose provider cannot be built.
+            from prometheus.providers.registry import ProviderRegistry
+            try:
+                cache_key = tuple((k, repr(v)) for k, v in provider_cfg.items())
+                if cache_key not in self._task_rule_providers:
                     self._task_rule_providers[cache_key] = ProviderRegistry.create(
                         provider_cfg
                     )
-                except Exception:
-                    log.debug(
-                        "Failed to create task-rule provider %s",
-                        provider_cfg,
-                        exc_info=True,
+            except Exception as exc:
+                # Named by index and task type, never by its config: the
+                # config can hold an api_key, and printing its values is
+                # what raised on HUGE_INT above. Once per rule, not per turn.
+                if index not in self._unbuildable_rules:
+                    self._unbuildable_rules.add(index)
+                    log.warning(
+                        "router.rules[%d] (%s) cannot be built (%s: %s) — turns it "
+                        "matches go to the next routing branch instead",
+                        index, rule.task_type.value, type(exc).__name__, exc,
                     )
-                    return None
+                log.debug("task-rule provider build failed", exc_info=True)
+                return None
 
             return RouteDecision(
                 provider=self._task_rule_providers[cache_key],
@@ -1083,26 +1362,64 @@ class ModelRouter:
 
     # ── Primary + fallback (OpenClaw pattern) ─────────────────────
 
+    @property
+    def primary_provider_name(self) -> str:
+        """The primary's provider name, from the SAME source telemetry uses.
+
+        Every other branch names its provider from the config it was built
+        from; the primary is handed in as an instance, and the one thing
+        that already names an instance is the telemetry helper (an explicit
+        ``provider_name`` attribute, else the class). Sharing it is what
+        keeps the identity line and the telemetry rows agreeing about the
+        primary. Read per route, not cached: a getattr and a class-name
+        check, and a provider swapped under the router is named by what it
+        is. Imported lazily — the router sits below the loop, and the
+        helper lives in engine/agent_loop.py until a later change moves it.
+        """
+        from prometheus.engine.agent_loop import _provider_name_for_telemetry
+        return _provider_name_for_telemetry(self.primary_provider)
+
     def _route_primary(self) -> RouteDecision:
         return RouteDecision(
             provider=self.primary_provider,
             adapter=self.primary_adapter,
             reason=RouteReason.PRIMARY,
             model_name=self.primary_model,
+            # Without this the routing step rewrote the boot line's
+            # "(provider: llama_cpp)" to "(provider: unknown)" on every
+            # primary turn — the one route that never had a name to give.
+            provider_name=self.primary_provider_name,
+            key="local",
         )
 
     def get_fallback(self, failed_provider_name: str = "") -> RouteDecision | None:
-        """Get next available fallback after a provider failure."""
+        """The first entry in router.fallback that is not the provider that failed.
+
+        The caller names the failed provider by its registry key: the loop
+        reads ``provider_name`` off the instance that just failed. A key is
+        all the router is told, and it cannot tell one Ollama box from
+        another by it, so every entry with that key is passed over. An empty
+        name passes nothing over. When no entry is left, one WARNING names
+        the failed provider and why each entry was passed over.
+        """
         from prometheus.providers.registry import ProviderRegistry
 
+        passed_over: list[str] = []
         for i, (cfg, cached) in enumerate(self._fallback_cache):
+            label = _entry_label(cfg)
+            if failed_provider_name and _entry_provider(cfg) == failed_provider_name:
+                passed_over.append(f"{label}: skipped, {failed_provider_name} is what failed")
+                continue
             if cached is None:
                 try:
                     cached = ProviderRegistry.create(cfg)
-                    self._fallback_cache[i] = (cfg, cached)
-                except Exception:
-                    log.debug("Failed to create fallback provider %s", cfg, exc_info=True)
+                except Exception as exc:
+                    # By label, never the entry itself: it can hold an api_key.
+                    reason = f"{label}: could not be built ({type(exc).__name__}: {exc})"
+                    log.warning("router.fallback %s", reason)
+                    passed_over.append(reason)
                     continue
+                self._fallback_cache[i] = (cfg, cached)
             pname = cfg.get("provider", "unknown")
             return RouteDecision(
                 provider=cached,
@@ -1112,15 +1429,13 @@ class ModelRouter:
                 provider_name=pname,
                 cost_warning=f"Primary unavailable — using fallback: {cfg.get('model', 'unknown')}",
             )
+        if passed_over:
+            log.warning(
+                "ModelRouter: no fallback left after %s failed — router.fallback %s",
+                failed_provider_name or "the current provider",
+                "; ".join(passed_over),
+            )
         return None
-
-    # ── Auxiliary ──────────────────────────────────────────────────
-
-    def _get_or_create_auxiliary(self, task: str, cfg: dict) -> Any:
-        if task not in self._auxiliary_cache:
-            from prometheus.providers.registry import ProviderRegistry
-            self._auxiliary_cache[task] = ProviderRegistry.create(cfg)
-        return self._auxiliary_cache[task]
 
     # ── Status ────────────────────────────────────────────────────
 
@@ -1192,6 +1507,8 @@ def _build_adapter_for(provider_name: str) -> Any:
         # structure the same way — it must NOT fall through to the local
         # QwenFormatter default below just because it is named "qwen".
         "qwen",
+        # OpenRouter is a cloud API in front of other vendors' models, OpenAI-compatible tool calls included.
+        "openrouter",
     ):
         return ModelAdapter(
             formatter=PassthroughFormatter(),
@@ -1201,40 +1518,143 @@ def _build_adapter_for(provider_name: str) -> Any:
     return ModelAdapter(formatter=QwenFormatter(), strictness="MEDIUM")
 
 
-def _parse_task_rules(rules_config: list) -> list[RoutingRule]:
+# Keys a router entry may carry besides its provider's own
+# (PROVIDER_CONFIG_KEYS): the model the turn asks for, which the router reads
+# even where the provider does not (llama.cpp serves whatever it loaded), and,
+# for a rule, what it matches.
+_FALLBACK_ENTRY_KEYS = frozenset({"model"})
+_RULE_KEYS = _FALLBACK_ENTRY_KEYS | {"task_type", "min_confidence"}
+_RULE_REQUIRED = ("task_type", "provider", "model")
+
+
+def _entry_provider(entry: Mapping[str, Any]) -> Any:
+    """The provider an entry builds — ProviderRegistry.create's own default."""
+    return entry.get("provider", "llama_cpp")
+
+
+def _printable(value: Any) -> str:
+    """A config value for a log line, or its type. YAML can put a list, a map
+    or an int str() refuses (a 4300-digit hex literal) where a name belongs,
+    and a label that raises would take boot down with it."""
+    if value is None:
+        return "?"
+    return value if isinstance(value, str) else f"<{type(value).__name__}>"
+
+
+def _entry_label(entry: Any) -> str:
+    """provider/model — never the whole entry, which can hold an api_key."""
+    if not isinstance(entry, Mapping):
+        return f"<{type(entry).__name__}>"
+    return f"{_printable(entry.get('provider'))}/{_printable(entry.get('model') or None)}"
+
+
+def _entry_refusal(entry: Any, own_keys: frozenset[str]) -> str | None:
+    """Why a rule or fallback entry cannot be loaded as written, or None.
+
+    Names keys and the provider, never a value: an entry can hold an api_key.
+    """
+    from prometheus.providers.registry import PROVIDER_CONFIG_KEYS
+
+    if not isinstance(entry, Mapping):
+        return f"expected a mapping, got {type(entry).__name__}"
+    if "provider" not in entry:
+        return "missing provider"
+    provider = entry["provider"]
+    if not isinstance(provider, str):
+        return f"provider must be a name, got {type(provider).__name__}"
+    if provider not in PROVIDER_CONFIG_KEYS:
+        return f"unknown provider {provider!r}"
+    accepted = PROVIDER_CONFIG_KEYS[provider] | own_keys
+    unread = sorted(str(k) for k in entry if k not in accepted)
+    if unread:
+        return (
+            f"{', '.join(unread)} {'is' if len(unread) == 1 else 'are'} not read "
+            f"for provider {provider} (it reads {', '.join(sorted(accepted))})"
+        )
+    return None
+
+
+def _parse_task_rules(rules_config: list | None, problems: list[str]) -> list[RoutingRule]:
     """Parse task-type routing rules from config (Phase 1.5).
 
-    Invalid rule entries are logged and skipped rather than raising, so a
-    typo in one rule doesn't break the whole daemon.
+    A rule that cannot be loaded as written is refused into ``problems`` and
+    skipped rather than raising, so a typo in one rule doesn't break the
+    whole daemon — and never loaded with a key dropped, which would build its
+    provider from defaults (a rule's api_key_env quietly became the
+    provider's default key).
     """
     rules: list[RoutingRule] = []
-    for r in rules_config:
-        try:
-            rules.append(
-                RoutingRule(
-                    task_type=TaskType(r["task_type"]),
-                    provider=r["provider"],
-                    model=r["model"],
-                    base_url=r.get("base_url"),
-                    min_confidence=r.get("min_confidence", 0.0),
-                )
+    for i, r in enumerate(rules_config or []):
+        missing = [k for k in _RULE_REQUIRED if isinstance(r, Mapping) and k not in r]
+        refusal = f"missing {', '.join(missing)}" if missing else _entry_refusal(r, _RULE_KEYS)
+        if refusal is None:
+            try:
+                task_type = TaskType(r["task_type"])
+            except ValueError as e:
+                refusal = str(e)
+        if refusal is not None:
+            problems.append(f"router.rules[{i}] {_entry_label(r)} refused: {refusal}")
+            continue
+        rules.append(
+            RoutingRule(
+                task_type=task_type,
+                provider=r["provider"],
+                model=r["model"],
+                base_url=r.get("base_url"),
+                min_confidence=r.get("min_confidence", 0.0),
+                provider_options={
+                    k: v for k, v in r.items()
+                    if k not in _RULE_KEYS | {"provider", "base_url"}
+                },
             )
-        except (KeyError, ValueError) as e:
-            log.warning("Invalid routing rule %r: %s", r, e)
+        )
     return rules
 
 
-def load_router_config(config: dict) -> RouterConfig:
-    """Parse the router: section from prometheus.yaml."""
-    rc = config.get("router", {})
-    smart = rc.get("smart_routing", {})
-    esc = rc.get("escalation", {})
-    aux = rc.get("auxiliary", {})
-    overrides = rc.get("overrides", {})
+def _parse_fallback_chain(chain_config: list | None, problems: list[str]) -> list[dict]:
+    """The router.fallback entries that can be loaded as written.
+
+    An entry carrying a key its provider never reads is refused into
+    ``problems``, the same as a rule: kept, it would build a provider that
+    silently ignores that key.
+    """
+    chain: list[dict] = []
+    for i, entry in enumerate(chain_config or []):
+        refusal = _entry_refusal(entry, _FALLBACK_ENTRY_KEYS)
+        if refusal is None:
+            chain.append(entry)
+        else:
+            problems.append(f"router.fallback[{i}] {_entry_label(entry)} refused: {refusal}")
+    return chain
+
+
+def read_router_config(config: dict) -> RouterConfig:
+    """Parse the router: section from prometheus.yaml, logging nothing.
+
+    Never raises on a bad entry: what cannot be loaded as written is skipped
+    and named in ``.problems``, so an upgrade that starts refusing an entry
+    still boots with everything else. /doctor reads ``.problems`` from here;
+    the daemon goes through :func:`load_router_config`, which logs them.
+    """
+    # `or {}`: a section left empty in YAML is null, and .get on it crashed boot.
+    rc = config.get("router", {}) or {}
+    smart = rc.get("smart_routing", {}) or {}
+    esc = rc.get("escalation", {}) or {}
+    overrides = rc.get("overrides", {}) or {}
+
+    problems: list[str] = []
+    # A membership test, not a read: nothing reads this block, so the config
+    # reference must not list it (tests/test_config_drift.py DEPRECATED_KEYS).
+    if "auxiliary" in rc:
+        problems.append(
+            "router.auxiliary: config key is deprecated — nothing ever routed a "
+            "task through it, so no provider configured there has been used. "
+            "Delete the block."
+        )
 
     return RouterConfig(
-        fallback_chain=rc.get("fallback", []),
-        task_rules=_parse_task_rules(rc.get("rules", [])),
+        fallback_chain=_parse_fallback_chain(rc.get("fallback", []), problems),
+        task_rules=_parse_task_rules(rc.get("rules", []), problems),
         smart_routing_enabled=smart.get("enabled", False),
         max_simple_chars=smart.get("max_simple_chars", 160),
         max_simple_words=smart.get("max_simple_words", 28),
@@ -1243,10 +1663,28 @@ def load_router_config(config: dict) -> RouterConfig:
         escalation_provider=esc.get("provider"),
         escalation_as_subagent=esc.get("as_subagent", True),
         escalation_budget_usd=esc.get("budget_usd", 1.00),
-        auxiliary_vision=aux.get("vision"),
-        auxiliary_compression=aux.get("compression"),
-        auxiliary_summarization=aux.get("summarization"),
         # Phase 4: direct-mode provider overrides
         overrides_enabled=overrides.get("enabled", True),
         overrides_sticky=overrides.get("sticky", True),
+        problems=problems,
     )
+
+
+def load_router_config(config: dict) -> RouterConfig:
+    """Parse the router: section for the daemon: one WARNING per refused
+    entry, then one INFO line naming what did load."""
+    cfg = read_router_config(config)
+    for problem in cfg.problems:
+        log.warning("%s", problem)
+    if cfg.task_rules or cfg.fallback_chain or cfg.problems:
+        log.info(
+            "router: loaded rules [%s], fallback [%s]%s",
+            ", ".join(
+                f"{r.task_type.value} → {_printable(r.provider)}/{_printable(r.model)}"
+                for r in cfg.task_rules
+            ),
+            ", ".join(_entry_label(e) for e in cfg.fallback_chain),
+            f"; {len(cfg.problems)} refused (see the WARNINGs above, or oara doctor)"
+            if cfg.problems else "",
+        )
+    return cfg

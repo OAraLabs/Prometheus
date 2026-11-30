@@ -7,12 +7,14 @@ be available (from model registry) and produces actionable diagnostics.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 import yaml
 
+from prometheus.api.turn_errors import redact_url
 from prometheus.config.paths import get_config_dir
 from prometheus.infra.anatomy import AnatomyState
 
@@ -86,27 +88,210 @@ def match_model(model_name: str, registry: dict) -> dict | None:
     return None
 
 
+def _mark_position(mark: yaml.Mark) -> str:
+    """A PyYAML mark as ``name, line L, column C`` (1-based, like editors)."""
+    return f"{mark.name}, line {mark.line + 1}, column {mark.column + 1}"
+
+
+def yaml_error_summary(exc: BaseException) -> str:
+    """WHAT KIND of YAML error, and WHERE — never any text from the document.
+
+    Returns the exception's class name and its mark positions, nothing else.
+    ``str(yaml.YAMLError)`` is unsafe to print because it quotes the document
+    in two places:
+
+    * the SNIPPET. ``MarkedYAMLError.__str__`` calls ``mark.get_snippet()``,
+      which renders the offending line out of ``mark.buffer`` — the whole file,
+      when it was loaded from a string — truncated at a fixed width rather than
+      at a token boundary. prometheus.yaml holds credentials inline
+      (``gateway.telegram_token``, ``model.api_key``), so an unterminated
+      quote, a tab indent or an unclosed ``[`` on a token line printed part of
+      the token.
+    * the ``problem`` / ``context`` TEXT. These are not fixed messages: PyYAML
+      interpolates what it read into them. An unquoted value that begins with a
+      YAML indicator is read as a tag or an alias and quoted back — in full for
+      ``!SECRET`` and ``!!SECRET`` ("could not determine a constructor for the
+      tag ..."), up to the first ``:`` for ``*SECRET`` ("found undefined alias
+      ..."), and the part between the bangs for ``!SECRET!x`` ("found undefined
+      tag handle ..."). An earlier version of this helper kept both fields on
+      the belief that PyYAML only ever quotes the single character it choked
+      on. These shapes are the counterexample.
+
+    Both doctors show this to a person — ``oara doctor`` prints it to stdout
+    via ``render_report``, and the chat ``/doctor`` command sends it as a
+    message — and stdout does not pass through ``install_log_redaction``.
+    Redaction would not have caught it anyway: it matches whole tokens, and
+    neither a truncated snippet nor a value quoted back as a tag is one.
+
+    What survives is what the operator needs to find the line: the class name,
+    which says what kind of failure it was, and both marks — where parsing
+    failed (``problem_mark``) and where the construct it was inside started
+    (``context_mark``). An unmarked ``YAMLError``, or any other exception, gets
+    its class name only: we cannot know what an arbitrary ``__str__`` renders,
+    and the default has to be the safe one.
+    """
+    summary = type(exc).__name__
+    if not isinstance(exc, yaml.MarkedYAMLError):
+        return summary
+    if exc.problem_mark is not None:
+        summary += f" at {_mark_position(exc.problem_mark)}"
+    if exc.context_mark is not None:
+        summary += (" (inside the construct that starts at "
+                    f"{_mark_position(exc.context_mark)})")
+    return summary
+
+
+def check_router(config: dict) -> DiagnosticCheck | None:
+    """The router: entries boot skipped, and why — or None when there is no
+    router to speak of (no rules, no fallback, nothing refused).
+
+    Reads the same parse the daemon boots with, so this row and the boot
+    WARNINGs cannot disagree. A refused entry does not stop the daemon; it
+    is skipped, which is exactly why it has to be visible somewhere other
+    than a journal line.
+    """
+    from prometheus.router.model_router import read_router_config
+
+    try:
+        rc = read_router_config(config)
+    except Exception as exc:  # noqa: BLE001 — a doctor row, never a crash
+        return DiagnosticCheck(
+            name="Router", category="platform", status="warning",
+            message=f"could not read the router: section ({type(exc).__name__}: {exc})",
+        )
+    if rc.problems:
+        return DiagnosticCheck(
+            name="Router", category="platform", status="warning",
+            message=f"{len(rc.problems)} skipped at boot: " + "; ".join(rc.problems),
+            fix="Correct or remove each entry named above in the router: section "
+                "of prometheus.yaml. Until then it is skipped and everything "
+                "else runs.",
+        )
+    if not (rc.task_rules or rc.fallback_chain):
+        return None
+    return DiagnosticCheck(
+        name="Router", category="platform", status="ok",
+        message=f"{len(rc.task_rules)} rule(s), {len(rc.fallback_chain)} fallback entr"
+                f"{'y' if len(rc.fallback_chain) == 1 else 'ies'}",
+    )
+
+
+#: The row both doctors show for the advertised tool set (``oara doctor``'s
+#: extended check adds the count of tools actually offered to the same text).
+ADVERTISED_TOOLS_ROW = "Advertised tools"
+
+
+def always_loaded_case(config: dict | None) -> tuple[str, str, str | None]:
+    """Does the advertised tool set follow the shipped default, or is it pinned?
+
+    Returns ``(status, text, fix)``. Reads the same rule the loader boots with
+    (``shipped_defaults.resolve_always_loaded``), so the row and the boot line
+    cannot disagree. A pinned list that leaves out tools the shipped default
+    offers is a warning: that is exactly how ``skill`` stayed out of every
+    config setup wrote before 0.9.5.
+
+    Under ``local_catalog: stubs`` (the default) the list is not consulted: a
+    local run offers every tool, the ambient ten with their full schema and
+    the rest as stubs (context/tool_stubs.py), so the row says that instead.
+    """
+    from prometheus.config.shipped_defaults import (
+        ALWAYS_LOADED_ABSENT,
+        ALWAYS_LOADED_PINNED,
+        SHIPPED_ALWAYS_LOADED,
+        always_loaded_origin,
+    )
+
+    tools_cfg = (config or {}).get("tools")
+    deferred = (tools_cfg or {}).get("deferred_loading") if isinstance(tools_cfg, dict) else None
+    deferred = deferred if isinstance(deferred, dict) else {}
+    from prometheus.context.tool_stubs import catalog_mode
+
+    if catalog_mode(deferred) == "stubs":
+        return ("ok", "local_catalog stubs: a local run offers every tool, the ambient ten with "
+                "their full schema and the rest as stubs; always_loaded applies to "
+                "local_catalog names only", None)
+    origin = always_loaded_origin(deferred)
+    shipped = len(SHIPPED_ALWAYS_LOADED)
+    if origin == ALWAYS_LOADED_ABSENT:
+        return "ok", f"follows the shipped default ({shipped} tools)", None
+    if origin != ALWAYS_LOADED_PINNED:
+        return ("ok", f"follows the shipped default ({shipped} tools): the config lists "
+                "a set Prometheus shipped as its default, which counts as the default", None)
+    configured = deferred["always_loaded"]
+    remove = ("delete tools.deferred_loading.always_loaded to follow the shipped default")
+    if not isinstance(configured, (list, tuple)):
+        return ("warning", "pinned by tools.deferred_loading.always_loaded, which is not a list",
+                f"Write a list of tool names, or {remove}.")
+    missing = [name for name in SHIPPED_ALWAYS_LOADED if name not in configured]
+    if missing:
+        return ("warning",
+                f"pinned by tools.deferred_loading.always_loaded ({len(configured)} tools); "
+                f"not offered from the shipped default: {', '.join(missing)}",
+                f"Add them to the list, or {remove}.")
+    return ("ok", f"pinned by tools.deferred_loading.always_loaded ({len(configured)} tools, "
+            "every shipped default among them)", None)
+
+
+def check_always_loaded(config: dict | None) -> DiagnosticCheck:
+    """The advertised tool set: following the shipped default, or pinned."""
+    status, text, fix = always_loaded_case(config)
+    return DiagnosticCheck(
+        name=ADVERTISED_TOOLS_ROW, category="resources", status=status,
+        message=text, fix=fix,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Doctor
 # ---------------------------------------------------------------------------
 
+def check_pause() -> DiagnosticCheck:
+    """Is everything paused (engine/pause.py)? Since when, never who or why (those are on ``/api/status``). An
+    unreadable pause file counts as paused, so it is an error with what to do."""
+    from prometheus.engine import pause
+
+    resume = ("Resume from the owner's Telegram (/resume), or DELETE /api/pause from a device carrying the "
+              "person mark (/person allow <device id>).")
+    # The file this process reads: the daemon's own, or (a CLI run) the one it was told, else this machine's default.
+    where = pause.child_env_entry()[pause.CHILD_ENV]
+    try:
+        info = pause.current()
+    except Exception as exc:                               # noqa: BLE001 - a doctor row must not take the report down
+        return DiagnosticCheck("Pause", "platform", "error",
+                               f"the pause state could not be read ({type(exc).__name__}) from {where}", fix=resume)
+    if info is None:
+        return DiagnosticCheck("Pause", "platform", "ok", f"not paused ({where})")
+    if info.by == "unreadable" and info.reason.startswith("pause state unreadable"):
+        return DiagnosticCheck(
+            "Pause", "platform", "error",
+            f"the pause file is unreadable ({info.reason.split(': ', 1)[-1]}), so everything counts as paused",
+            fix=f"{resume} Resuming rewrites the file; check its owner and permissions if it stays unreadable.")
+    try:
+        since = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(info.since))
+    except (OverflowError, ValueError, OSError):
+        since = f"{info.since:.0f}"
+    return DiagnosticCheck("Pause", "platform", "warning", f"everything is PAUSED (since {since})", fix=resume)
+
+
 class Doctor:
     """Diagnoses Prometheus configuration against model capabilities."""
 
-    def __init__(self, config: dict | None = None) -> None:
+    def __init__(
+        self, config: dict | None = None, config_path: str | Path | None = None,
+    ) -> None:
         self.config = config or {}
+        # The ``--config`` the daemon was started with, so the Config row
+        # checks the file the daemon read. None searches the usual places.
+        self.config_path = config_path
         self.registry = self._load_registry()
 
     def _repo_root(self) -> Path:
-        """Project root used to locate the bundled config files
-        (``config/prometheus.yaml``, ``config/model_registry.yaml``).
+        """Project root used to locate ``config/model_registry.yaml``.
 
         Defaults to the package's repo root, but is overridable via a
-        ``repo_root`` attribute so tests can point the config checks at a
-        fixture. Otherwise they depend on a gitignored ``config/prometheus.yaml``
-        existing at the real repo root — absent in any linked git worktree (and
-        in an installed package), which made ``test_full_diagnose_all_ok`` fail
-        outside the daemon's checkout.
+        ``repo_root`` attribute so tests can point the registry lookup at a
+        fixture. The Config row does not use it: it follows
+        ``config_search_paths``, like ``load_config``.
         """
         return getattr(self, "repo_root", None) or Path(__file__).resolve().parents[3]
 
@@ -138,6 +323,9 @@ class Doctor:
         checks.append(self._check_python_version())
         checks.append(self._check_uv())
         checks.append(self._check_config_valid())
+        checks.append(check_router(self.config))
+        checks.append(check_always_loaded(self.config))
+        checks.append(check_pause())
         checks.append(self._check_data_dir())
         checks.append(self._check_bootstrap_files())
         checks.append(self._check_dependencies())
@@ -209,25 +397,39 @@ class Doctor:
         )
 
     def _check_config_valid(self) -> DiagnosticCheck:
-        """Does prometheus.yaml parse without errors?"""
-        config_path = self._repo_root() / "config" / "prometheus.yaml"
-        if not config_path.exists():
+        """Does prometheus.yaml parse without errors?
+
+        Checks the file ``load_config`` reads, found by the same search
+        (:func:`prometheus.config.defaults.config_search_paths`). It used to
+        look only at ``<repo>/config/prometheus.yaml``, so a daemon running on
+        ``~/.prometheus/prometheus.yaml`` reported its config missing.
+        """
+        from prometheus.config.defaults import config_search_paths, resolve_config_path
+
+        explicit = getattr(self, "config_path", None)
+        config_path = resolve_config_path(explicit)
+        if not config_path.is_file():
+            searched = ", ".join(str(p) for p in config_search_paths(explicit))
             return DiagnosticCheck(
                 name="Config", category="platform", status="error",
-                message="config/prometheus.yaml not found",
-                fix="Run `python -m prometheus --setup` or copy prometheus.yaml.default",
+                message=f"prometheus.yaml not found (searched: {searched})",
+                fix="Run `oara setup` to create one.",
             )
         try:
             yaml.safe_load(config_path.read_text(encoding="utf-8"))
             return DiagnosticCheck(
                 name="Config", category="platform", status="ok",
-                message="valid",
+                message=f"loaded {config_path}",
             )
         except yaml.YAMLError as exc:
             return DiagnosticCheck(
                 name="Config", category="platform", status="error",
-                message=f"YAML parse error: {exc}",
-                fix="Fix syntax errors in config/prometheus.yaml",
+                # yaml_error_summary, NOT str(exc): the latter quotes the
+                # file (a snippet, or a tag/alias value it read back), and
+                # prometheus.yaml keeps credentials inline. See
+                # yaml_error_summary.
+                message=f"YAML parse error: {yaml_error_summary(exc)}",
+                fix=f"Fix syntax errors in {config_path}",
             )
 
     def _check_data_dir(self) -> DiagnosticCheck:
@@ -289,7 +491,25 @@ class Doctor:
     # ------------------------------------------------------------------
 
     async def _check_inference(self, state: AnatomyState) -> DiagnosticCheck:
-        """Is the inference engine reachable?"""
+        """Is the inference engine reachable?
+
+        The URL is DISPLAYED through ``api.turn_errors.redact_url``, the same
+        helper the message path uses: ``state.inference_url`` can carry
+        ``user:pass@`` (a llama.cpp server behind an authenticating proxy) or a
+        ``?api_key=``, and this row goes to a chat as ``/doctor`` output, which
+        ``install_log_redaction`` does not cover. The REQUEST below still uses
+        the real URL — redaction is display-only.
+        """
+        engine = state.inference_engine.replace("_", ".")
+        from prometheus.providers.registry import ProviderRegistry
+
+        if ProviderRegistry.is_cloud(state.inference_engine):
+            # Before the address check: a cloud provider has no local server to reach (and usually no base_url at
+            # all); its key is the Cloud keys row's.
+            return DiagnosticCheck(
+                name="Inference", category="connectivity", status="info",
+                message=f"{engine} is a cloud provider: nothing on this machine to probe",
+            )
         url = state.inference_url
         if not url:
             return DiagnosticCheck(
@@ -297,27 +517,48 @@ class Doctor:
                 message="No inference URL configured",
                 fix="Set model.base_url in prometheus.yaml.",
             )
-        engine = state.inference_engine.replace("_", ".")
+        from prometheus.providers.openai_compat import models_url
+        from prometheus.providers.registry import local_server_headers
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                if "llama" in state.inference_engine:
-                    resp = await client.get(f"{url}/v1/models")
-                else:
+            # A server started with a key (llama.cpp's --api-key) answers only with it.
+            headers = local_server_headers(self.config.get("model") or {})
+        except ValueError as exc:
+            return DiagnosticCheck(
+                name="Inference", category="connectivity", status="error",
+                message=f"{engine} at {redact_url(url)}: {exc}",
+                fix="Add the key to the env file, or clear model.api_key_env if the server takes none.",
+            )
+        try:
+            async with httpx.AsyncClient(timeout=5.0, headers=headers) as client:
+                # By the exact engine: Ollama's own list, the OpenAI-shaped one for llama.cpp, LM Studio, vLLM and the
+                # rest (a base ending in /v1 is already the API root). "llama" in "ollama" used to send Ollama to
+                # llama.cpp's path, and everything else to Ollama's.
+                if state.inference_engine == "ollama":
                     resp = await client.get(f"{url}/api/tags")
+                else:
+                    resp = await client.get(models_url(url))
                 resp.raise_for_status()
             return DiagnosticCheck(
                 name="Inference", category="connectivity", status="ok",
-                message=f"{engine} reachable at {url}",
+                message=f"{engine} reachable at {redact_url(url)}",
             )
         except Exception:
             return DiagnosticCheck(
                 name="Inference", category="connectivity", status="error",
-                message=f"{engine} not responding at {url}",
+                message=f"{engine} not responding at {redact_url(url)}",
                 fix="Check that the server is running on the target machine.",
             )
 
     def _check_telegram_token(self) -> DiagnosticCheck:
-        """Is the Telegram bot token configured?"""
+        """Is the Telegram bot token configured?
+
+        Set/not-set ONLY — the value is never echoed, not even "masked". The
+        previous form printed ``token[:4] + "..." + token[-4:]``, which is not
+        a mask: for a Telegram token the head IS the bot id and the tail is
+        real entropy from the secret half, so it published usable pieces of a
+        live credential into a terminal, a Telegram chat and CI logs. This
+        matches `_check_cloud_keys`, which has always reported presence only.
+        """
         import os
         # Check env var (primary) then config
         token = os.environ.get("PROMETHEUS_TELEGRAM_TOKEN", "")
@@ -330,11 +571,9 @@ class Doctor:
                 message="bot token not configured",
                 fix="Get a token from @BotFather and set PROMETHEUS_TELEGRAM_TOKEN env var.",
             )
-        # Mask the token for display
-        masked = token[:4] + "..." + token[-4:]
         return DiagnosticCheck(
             name="Telegram", category="connectivity", status="ok",
-            message=f"bot token set ({masked})",
+            message="bot token set",
         )
 
     def _check_cloud_keys(self) -> DiagnosticCheck:
@@ -353,6 +592,7 @@ class Doctor:
             ("GLM", "ZAI_API_KEY"),
             ("MiMo", "MIMO_API_KEY"),
             ("Qwen", "QWEN_API_KEY"),
+            ("OpenRouter", "OPENROUTER_API_KEY"),
             # Presence only — a custom endpoint is the usual cause of a 403 on
             # a key that is otherwise valid, so it is worth seeing in /doctor.
             ("Qwen endpoint override", "QWEN_BASE_URL"),
@@ -477,6 +717,14 @@ class Doctor:
                 name="GPU", category="resources", status="info",
                 message=f"{state.gpu_name} detected but VRAM stats unavailable",
                 fix="Ensure nvidia-smi is accessible (locally or via SSH).",
+            )
+        if state.gpu_is_remote and state.gpu_probe_method == "not_configured":
+            # Inference runs on another machine and no SSH user is set to read
+            # its card. That is not "no GPU", and it is not running on CPU.
+            return DiagnosticCheck(
+                name="GPU", category="resources", status="info",
+                message="Inference GPU on another machine: not configured",
+                fix="Set anatomy.ssh_user and anatomy.ssh_key to read its VRAM.",
             )
         return DiagnosticCheck(
             name="GPU", category="resources", status="warning",

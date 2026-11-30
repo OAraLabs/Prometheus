@@ -79,6 +79,33 @@ def test_an_unusable_observation_refuses_rather_than_returning_nothing():
         build_candidates(dead)
 
 
+def test_an_empty_tree_is_unusable_not_three_keys():
+    """D10. An observation with a snapshot id and no elements used to yield
+    ``key-return``/``key-tab``/``key-escape`` — a 3-row table aimed at a
+    window nobody could see, and the loop's "abstained" branch never fired.
+    """
+    empty = Observation(
+        target="box", app="a", pid=1, window_id=2, snapshot_id="s1",
+    )
+    with pytest.raises(UnusableObservation) as exc:
+        build_candidates(empty)
+    assert "no elements" in str(exc.value)
+
+
+def test_candidate_ids_and_descriptions_are_pinned():
+    """PR 1 changes what the adapter REPORTS, never what the table OFFERS.
+    A chooser, a recorded skill or a test written against these strings must
+    not drift because the observation grew fields."""
+    cands = build_candidates(_obs())
+    assert [(c.candidate_id, c.description) for c in cands] == [
+        ("click-0", "Click the push button 'Send'"),
+        ("click-1", "Click the push button 'Cancel'"),
+        ("key-return", "Press return"),
+        ("key-tab", "Press tab"),
+        ("key-escape", "Press escape"),
+    ]
+
+
 def test_duplicate_candidate_ids_are_refused_at_build_time():
     from prometheus.computer.candidates import _assert_unique_ids
     from prometheus.computer.types import Candidate
@@ -166,7 +193,10 @@ def test_one_action_goes_through_the_whole_path():
     assert result.candidate is not None
     assert "Send" in result.candidate.description
     assert prompted, "the action executed without ever reaching the gate"
-    assert result.extent == "box:scratchapp:click:background"
+    # Site UNKNOWN (`?`): this fixture carries none of the completeness
+    # evidence `-` needs (candidates.site_of), so the extent is gated and
+    # never rememberable — exactly as for a real window we cannot vouch for.
+    assert result.extent == "box:scratchapp:?:click:background"
     assert driver.dispatched, "nothing reached the driver"
     verb, args = driver.dispatched[0]
     assert verb == "click"
@@ -214,6 +244,21 @@ def test_a_chooser_that_matches_nothing_abstains_rather_than_guessing():
         f"the chooser guessed instead of abstaining: {result.status}"
     )
     assert driver.dispatched == []
+
+
+def test_nothing_acts_on_an_empty_tree_even_when_the_operator_approves():
+    """D10, end to end. Before, the empty window offered Return; a chooser
+    picked it, the operator approved, and the key reached the driver."""
+    empty = Observation(
+        target="box", app="scratchapp", pid=1, window_id=2,
+        snapshot_id="s1",
+    )
+    loop, driver, prompted = _loop(
+        ScriptedChooser(["key-return"]), driver=FixtureDriver([empty]))
+    result = _run(loop, goal="press return")
+    assert result.status == "blocked"
+    assert driver.dispatched == []
+    assert not prompted
 
 
 def test_the_driver_refuses_a_stale_snapshot_even_if_everything_else_passes():
@@ -295,13 +340,18 @@ def test_a_live_display_with_no_a11y_bus_is_refused(tmp_path, monkeypatch):
     The display here is a REAL listening socket, so this exercises the real
     connect() rather than relying on the host having one.
     """
+    import shutil
     import socket
+    import tempfile
+    from pathlib import Path
 
     from prometheus.computer import driver as _driver
     from prometheus.computer.driver import STATE_ACT_ONLY, check_preconditions
 
-    x11 = tmp_path / "X11-unix"
-    x11.mkdir()
+    # Not tmp_path: on macOS its path puts the socket past the 104-byte
+    # AF_UNIX limit and bind() raises before the probe runs. X servers keep
+    # their sockets in a short dir under /tmp too, so one stands in here.
+    x11 = Path(tempfile.mkdtemp(prefix="x11-", dir="/tmp"))
     monkeypatch.setattr(_driver, "X11_SOCKET_DIR", str(x11))
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.bind(str(x11 / "X7"))
@@ -317,3 +367,4 @@ def test_a_live_display_with_no_a11y_bus_is_refused(tmp_path, monkeypatch):
         )
     finally:
         sock.close()
+        shutil.rmtree(x11, ignore_errors=True)

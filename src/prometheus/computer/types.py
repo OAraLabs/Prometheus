@@ -42,6 +42,17 @@ RESERVED_CANDIDATE_IDS: frozenset[str] = frozenset(
 )
 
 
+#: Roles whose accessible NAME can be the text they hold. GTK4 names a text
+#: view by its contents (GNOME Text Editor's document arrived as
+#: "text box 'Rig note: water the plants…'"), so describing one by its label
+#: put a document's text — including text a person typed in an earlier task —
+#: into the chooser's view, the approval prompt, the persisted action log and
+#: every Beacon. These are described by their role alone.
+CONTENT_NAMED_ROLES: frozenset[str] = frozenset({
+    "text box", "document text", "paragraph",
+})
+
+
 @dataclass(frozen=True)
 class Element:
     """One accessible element from a window snapshot."""
@@ -54,7 +65,18 @@ class Element:
     label: str = ""
     value: str | None = None
     actions: tuple[str, ...] = ()
+    #: ⚠ NOT REPORTED BY THE DRIVER. cua-driver 0.28.2's ``WindowElement`` has
+    #: no such field, so the adapter never sets it; only fixtures do. Type
+    #: candidates fall back on the role (``candidates._EDITABLE_ROLES``).
     editable: bool = False
+    #: As the driver reports them (``WindowElement``). None means the driver
+    #: did not say — never "false".
+    enabled: bool | None = None
+    selected: bool | None = None
+    #: The element sits inside a web page. The signal the ``site`` consent
+    #: term needs (computer-use v1.1 §5.4); carried here, not yet ruled on.
+    in_web_content: bool | None = None
+    parent_index: int | None = None
 
     def describe(self) -> str:
         """How this element reads to a human — and to the chooser.
@@ -62,6 +84,8 @@ class Element:
         Role first, then label: a chooser scanning ten candidates is looking
         for "the button" or "the text field" before it is looking for a name.
         """
+        if self.role.lower() in CONTENT_NAMED_ROLES:
+            return self.role.strip()
         label = f" {self.label!r}" if self.label else ""
         return f"{self.role}{label}".strip()
 
@@ -84,15 +108,83 @@ class Observation:
     snapshot_id: str
     elements: tuple[Element, ...] = ()
     #: Set when the observation could not be trusted (no display, empty tree,
-    #: a stale session). An observation carrying this must NOT be built into
-    #: candidates — see ``candidates.build_candidates``.
+    #: a degraded walk, a stale session). An observation carrying this must
+    #: NOT be built into candidates — see ``candidates.build_candidates``.
     unusable_reason: str | None = None
+    #: The driver's OWN report on this snapshot (``WindowStateOutput``). They
+    #: were dropped, so a truncated or degraded tree read as a complete one —
+    #: the "shaped like success" failure this module exists to refuse.
+    #:
+    #: ``degraded`` makes the observation unusable. ``truncated`` does not: a
+    #: big app truncates at the adapter's element cap and must still work,
+    #: but nothing may treat a truncated tree as the whole window.
+    #: ``elements_complete`` is carried and NOT relied on: 0.28.2 hard-codes
+    #: it false on Linux.
+    degraded: bool = False
+    degraded_reason: str | None = None
+    truncated: bool = False
+    truncation_reason: str | None = None
+    elements_complete: bool | None = None
+    total_element_count: int | None = None
+    returned_element_count: int | None = None
+    #: True when ANY node of the walk — tokenless ones included — is flagged
+    #: ``in_web_content`` or has a document-family role (role contains
+    #: "document", or is "embedded"). ``elements`` holds only ADDRESSABLE
+    #: nodes, so a tokenless document node would otherwise be invisible to
+    #: anything asking "is there web content in this window?" — the question
+    #: the ``site`` consent term turns on (computer-use v1.1 §5.4). None means
+    #: the driver returned no nodes to judge by: no evidence either way.
+    web_content_seen: bool | None = None
 
     def element_by_index(self, index: int) -> Element | None:
         for el in self.elements:
             if el.element_index == index:
                 return el
         return None
+
+
+@dataclass(frozen=True)
+class WindowCapture:
+    """One window-scoped snapshot WITH its pixels (computer-use v1.1 PR 6b).
+
+    The same fields the password and completeness checks already read on an
+    :class:`Observation`, plus the image — one call, so the checks and the
+    picture describe the same moment. It is NOT an Observation: nothing may
+    build candidates from it, because a capture is for a person to look at and
+    must never feed a decision.
+
+    ``image_*`` are None when the driver returned no usable inline image.
+    ``app_name`` is the driver's own report at capture time, which is what
+    makes the D19 window-identity check possible: a window that now belongs to
+    another app is not the window the person approved.
+    """
+
+    target: str
+    app: str
+    pid: int
+    window_id: int
+    #: The driver's report of which app owns this window right now. None means
+    #: it could not say, which fails closed — see thumbnails.decide_capture.
+    app_name: str | None = None
+    #: Every node the walk returned, INCLUDING tokenless ones. The password
+    #: check reads the whole walk: a password field is exactly the kind of node
+    #: a filter drops from the clickable set.
+    roles: tuple[str, ...] = ()
+    #: Text fields in the walk that carry no name. GTK4 reports a password
+    #: entry as an unnamed "text box", exactly like an empty entry, so one of
+    #: these may be a password field the roles cannot show (computer-use rig,
+    #: 2026-10-23): the picture is skipped.
+    unnamed_text_fields: int = 0
+    degraded: bool = False
+    truncated: bool = False
+    #: The driver's own verdict on whether the frame is trustworthy. None
+    #: means it did not report either way (which is not a refusal); only an
+    #: explicit False skips.
+    frame_valid: bool | None = None
+    image_mime: str | None = None
+    image_base64: str | None = None
+    image_width: int | None = None
+    image_height: int | None = None
 
 
 @dataclass(frozen=True)

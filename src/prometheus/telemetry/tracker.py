@@ -18,17 +18,21 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import time
 import traceback as _traceback
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from prometheus.security.log_redaction import redact_capture as _redact
+from prometheus.security.log_redaction import redact_json_text, redact_secrets
 
 from prometheus.telemetry.db import connect_telemetry_db
 from prometheus.telemetry.latency import LatencyAggregate
+from prometheus.telemetry.writer import TelemetryV2Writer
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +58,8 @@ _CLOUD_PROVIDERS: frozenset[str] = frozenset(
         "deepseek", "kimi", "glm", "mimo",
         # Alibaba (2026-08) — the omission described above.
         "qwen",
+        # OpenRouter (2026-10): a cloud API reached with a paid key, however many vendors' models it routes to.
+        "openrouter",
     }
 )
 
@@ -63,7 +69,7 @@ _CLOUD_PROVIDERS: frozenset[str] = frozenset(
 # as cloud is the worse direction — it would file student output as teacher
 # exemplars and quietly poison the training corpus.
 _LOCAL_PROVIDERS: frozenset[str] = frozenset(
-    {"llama_cpp", "ollama", "lm_studio", "vllm", "stub"}
+    {"llama_cpp", "ollama", "lm_studio", "vllm", "openai_compatible", "stub"}
 )
 
 
@@ -95,6 +101,29 @@ NON_CALL_FAILURE_TYPES: frozenset[str] = POLICY_ERROR_TYPES | EXECUTED_ERROR_TYP
 # as a repeated string literal plus prose until /api/tools/recent shipped without it and served
 # a feed that was half loop echoes. Named so a fourth reader cannot miss it.
 SYNTHETIC_TOOL_NAME = "_loop_transition"
+
+# A LUCKY GUESS IS A MARKER, NOT A CALL. When the model calls a deferred tool by
+# name (registered, but not in the schemas its run advertised), the loop notes
+# it. It used to note it as a second ``tool_calls`` row — success=1, this
+# error_type, no session id — written just before the call's own row, so every
+# per-call reader counted one call twice and a failed call half-succeeded
+# (WP-X.21 T2, docs/audits/TELEMETRY-GAPS.md). The loop now writes the marker to
+# ``subsystem_runs`` (agent_loop / LUCKY_GUESS_OPERATION, with the session). The
+# rows written before that stay in ``tool_calls``; every per-call reader skips
+# them by this error_type, the way it skips SYNTHETIC_TOOL_NAME.
+LUCKY_GUESS_ERROR_TYPE = "lucky_guess"
+LUCKY_GUESS_OPERATION = "lucky_guess"
+
+# One ``subsystem_runs`` row per ``skill`` tool call (tools/builtin/skill.py): outcome "success"
+# is a load, "failed" a lookup that found nothing. Kept in subsystem_runs rather than a table of
+# its own on purpose: the parity harness dumps every table of every store, so a new table would
+# move every golden without a single request changing. ``skill_load_stats`` is the reader.
+SKILL_LOAD_SUBSYSTEM = "skills"
+SKILL_LOAD_OPERATION = "load"
+
+# Telemetry v2: how much of a tool's result `tool_calls.result_summary` keeps.
+# Enough to tell what came back; the full result is in lcm.db, by tool_use_id.
+RESULT_SUMMARY_CHARS = 500
 
 
 # FOUNDATION 1.3: the telemetry schema version. The first real version
@@ -234,6 +263,74 @@ CREATE TABLE IF NOT EXISTS signal_events (
     source_subsystem  TEXT NOT NULL,        -- ActivitySignal.source: "SkillCreator", ...
     read_at           TEXT                  -- nullable: when surfaced to user (reserved)
 );
+
+-- TELEMETRY V2 (WP-X.54 T-1). Three tables for the training flywheel: when a
+-- turn ended and why, what every model response was, and which tools it was
+-- offered. Written ONLY through telemetry/writer.py's queue (ruling 6); T-1
+-- creates them and nothing writes them yet. Additive: no schema_version bump
+-- (ruling 4). schema_meta `telemetry_v2_since` marks when the schema arrived;
+-- `telemetry_v2_capture_since` (stamped by T-3) marks when writing started.
+
+-- One row per turn: one run_loop call, i.e. one user request and everything
+-- the loop did until it yielded or was stopped (ruling 3; in coding mode one
+-- episode, ruling 5). Written as two upserts, start and end, because the turn
+-- id is minted before anything that can raise.
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id                 TEXT PRIMARY KEY,   -- divergence.new_task_id(): "<session>:<uuid4 hex>"
+    session_id              TEXT NOT NULL,
+    coding_run_id           TEXT,               -- coding mode: the run this episode belongs to
+    surface                 TEXT,               -- beacon / telegram / slack / discord / rest / cli / coding_mode
+    mode                    TEXT,               -- agent / chat
+    started_at              REAL,
+    ended_at                REAL,
+    rounds                  INTEGER,
+    total_prompt_tokens     INTEGER,
+    total_completion_tokens INTEGER,
+    models_used             TEXT,               -- JSON array of model ids, in order, deduplicated
+    tools_used              TEXT,               -- JSON array of tool names actually called
+    -- Calls the loop never ran (repeat guard, iteration cap). Counted here,
+    -- never invented as tool_calls rows (ruling 2).
+    not_run_calls           INTEGER,
+    first_prose_round       INTEGER,            -- round of the first prose-only response
+    terminal_kind           TEXT,               -- response_kind of the last response
+    forced_stop_reason      TEXT,               -- circuit_breaker / iteration_limit / ... ; NULL = not forced
+    task_class              TEXT,               -- derived offline; NULL at write time
+    outcome                 TEXT,               -- spec 4.4 vocabulary; NULL = not yet known
+    outcome_source          TEXT,
+    outcome_at              REAL                -- an outcome can arrive after ended_at
+);
+
+-- One row per model response in the loop. Tokens, duration and the model are
+-- NOT copied here: they are on the round's agent_loop/loop_round row in
+-- subsystem_runs, which `loop_round_id` points at (ruling 1).
+CREATE TABLE IF NOT EXISTS responses (
+    id                  INTEGER PRIMARY KEY,
+    ts                  REAL NOT NULL,          -- when the write was QUEUED
+    session_id          TEXT NOT NULL,
+    turn_id             TEXT,                   -- turns.turn_id
+    round_index         INTEGER NOT NULL,       -- 0-based, as subsystem_runs.round_index
+    loop_round_id       TEXT,                   -- subsystem_runs.id of this round's loop_round row
+    provider            TEXT,
+    adapter_tier        TEXT,                   -- off / light / full
+    ctx_window          INTEGER,
+    tool_set_hash       TEXT,                   -- tool_sets.tool_set_hash; NULL = no tools offered
+    response_kind       TEXT NOT NULL,          -- tool_call / prose / mixed / empty / error
+    tool_call_count     INTEGER,
+    prose_chars         INTEGER,
+    prose               TEXT,                   -- redacted; only the turn's first and last prose (option b)
+    mode                TEXT,
+    surface             TEXT,
+    forced_tool_choice  TEXT                    -- the tool a forced round required, else NULL
+);
+
+-- The tools offered in a round, stored once per distinct set and keyed by a
+-- hash of it; responses carry only the hash (Will's addition, 2026-09-30).
+CREATE TABLE IF NOT EXISTS tool_sets (
+    tool_set_hash   TEXT PRIMARY KEY,           -- writer.tool_set_row()
+    tool_names      TEXT NOT NULL,              -- JSON array, sorted, deduplicated
+    tool_count      INTEGER NOT NULL,
+    created_at      REAL NOT NULL               -- first time this set was offered
+);
 """
 
 # Indexes run AFTER _migrate_schema so they can reference columns that are
@@ -266,6 +363,10 @@ CREATE INDEX IF NOT EXISTS idx_subsystem_runs_session_ts ON subsystem_runs (sess
 -- hydration; the composite index serves both.
 CREATE INDEX IF NOT EXISTS idx_signal_events_type_time
     ON signal_events (signal_type, timestamp DESC);
+
+-- Telemetry v2: a turn's responses, and a session's turns.
+CREATE INDEX IF NOT EXISTS idx_responses_turn ON responses (turn_id, round_index);
+CREATE INDEX IF NOT EXISTS idx_turns_session ON turns (session_id);
 """
 
 
@@ -301,6 +402,24 @@ _EXPECTED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         # memory/lcm_summary_store.py — different database; the telemetry
         # name is the fleet-facing one from the spec.
         ("node_id", "TEXT"),
+        # TELEMETRY V2 (WP-X.54 T-1). NULL on every row written before the
+        # `telemetry_v2_capture_since` key (T-3 stamps it when it starts
+        # writing; see _stamp_telemetry_v2_boundary), and never backfilled. Riding on the
+        # INSERT that already happens, so no new statement per call.
+        #
+        # Rule for the writers (audit Q6): on `_loop_transition` rows only
+        # turn_id and round_index may be filled. Several readers exclude those
+        # rows only because their other columns hold NULL or 0.
+        #
+        # Deliberately NOT here: `result_status` (derived from success and
+        # error_type, ruling 2) and `repaired` (the existing `repairs` count).
+        ("turn_id", "TEXT"),          # turns.turn_id
+        ("round_index", "INTEGER"),   # as subsystem_runs.round_index
+        ("tool_use_id", "TEXT"),      # the call's id; joins to lcm.db tool_result blocks
+        ("repair_kind", "TEXT"),      # which adapter repair changed the call
+        ("raw_before_repair", "TEXT"),  # the call as the model emitted it, redacted
+        ("retry_index", "INTEGER"),   # 0 = first attempt, n = n-th retry of the same call
+        ("result_summary", "TEXT"),   # the tool result's first RESULT_SUMMARY_CHARS, redacted
     ],
     "circuit_breaker_diagnostics": [
         ("golden_reference", "TEXT"),
@@ -442,6 +561,49 @@ def _response_body(exc: BaseException) -> str | None:
     return None
 
 
+def insert_silent_failure(
+    conn: sqlite3.Connection,
+    subsystem: str,
+    operation: str,
+    exc: BaseException,
+    context: dict[str, Any] | None = None,
+) -> None:
+    """INSERT one ``silent_failures`` row on ``conn``. The caller commits.
+
+    Shared by :meth:`ToolCallTelemetry.record_silent_failure` and the v2
+    writer's thread, which has its own connection. Raises on a failed INSERT;
+    both callers catch it.
+    """
+    try:
+        ctx_json = json.dumps(context, default=str) if context else None
+    except Exception:
+        ctx_json = None
+    try:
+        tb_text = "".join(_traceback.format_exception(type(exc), exc, exc.__traceback__))
+    except Exception:
+        tb_text = ""
+    conn.execute(
+        """
+        INSERT INTO silent_failures
+          (id, timestamp, subsystem, operation,
+           exception_type, exception_msg, traceback, context,
+           response_body)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            uuid4().hex,
+            time.time(),
+            subsystem,
+            operation,
+            type(exc).__name__,
+            _redact(str(exc)[:2000]),
+            _redact(tb_text[:8000]),
+            _redact(ctx_json),
+            _redact(_response_body(exc)),
+        ),
+    )
+
+
 class ToolCallTelemetry:
     """Record and report tool-call outcomes.
 
@@ -497,6 +659,7 @@ class ToolCallTelemetry:
         self._migrate_schema()
         self._migrate_latency_nullable()
         self._stamp_billing_boundary()
+        self._stamp_telemetry_v2_boundary()
         self._conn.executescript(_SCHEMA_SQL_INDEXES)
         # A DB at or below the current version is stamped current — the
         # additive migration above IS the upgrade path. A legacy DB (no
@@ -522,6 +685,11 @@ class ToolCallTelemetry:
         # (the entry points do that, at first run). NULL honestly until
         # an identity exists.
         self._node_id: str | None = None
+        # Telemetry v2's queued writer. Started on first use, so a process
+        # that never writes the v2 tables runs no extra thread.
+        self._v2_writer: TelemetryV2Writer | None = None
+        self._v2_writer_lock = threading.Lock()
+        self._v2_capture_stamped = False
 
     def _current_node_id(self) -> str | None:
         """The node ID to stamp on rows. Cached once found.
@@ -560,6 +728,12 @@ class ToolCallTelemetry:
     #: the old NOT NULL DEFAULT, which is what readers tag as `unknown`.
     LATENCY_NULLABLE_SINCE_KEY = "latency_nullable_since"
     BILLING_RECORDED_SINCE_KEY = "billing_recorded_since"
+    TELEMETRY_V2_SINCE_KEY = "telemetry_v2_since"
+    #: When the loop first WROTE telemetry v2 (T-3), as distinct from when the
+    #: schema arrived (``telemetry_v2_since``, T-1). Rows older than this carry
+    #: NULL in the v2 columns because nothing wrote them, not because the value
+    #: was NULL (Will's ruling, 2026-09-30).
+    TELEMETRY_V2_CAPTURE_SINCE_KEY = "telemetry_v2_capture_since"
 
     def _restore_pre_v2(self) -> None:
         """Undo a half-applied rebuild: put ``tool_calls_pre_v2`` back.
@@ -782,6 +956,55 @@ class ToolCallTelemetry:
         except sqlite3.DatabaseError:
             pass
 
+    def _stamp_telemetry_v2_boundary(self) -> None:
+        """Record when this database gained the telemetry v2 schema. Set once.
+
+        THIS IS SCHEMA ARRIVAL, NOT CAPTURE. It says from when the v2 tables
+        and columns EXIST; it does not say from when anything writes them.
+        T-1 ships the schema alone, so rows written after this instant can
+        still carry NULL in every v2 column. The write points (T-3) stamp a
+        separate ``telemetry_v2_capture_since`` key the first time they write,
+        and that key, not this one, separates "not recorded" from "recorded as
+        NULL" (Will's ruling, 2026-09-30). This split is what lets T-1 deploy
+        on its own. Rows from before either key are never backfilled.
+        INSERT OR IGNORE, like the billing boundary: reopening never moves it.
+
+        This replaces a schema_version bump (ruling 4). The additions are
+        purely additive and a v3 binary simply ignores them, so refusing to
+        open — what a bump would make a rolled-back binary do — buys nothing.
+        """
+        try:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)",
+                (self.TELEMETRY_V2_SINCE_KEY, str(time.time())),
+            )
+            self._conn.commit()
+        except sqlite3.DatabaseError:
+            pass
+
+    def telemetry_v2_boundary(self) -> float | None:
+        """Timestamp from which this database had the v2 schema, or None."""
+        return self._meta_float(self.TELEMETRY_V2_SINCE_KEY)
+
+    def telemetry_v2_capture_boundary(self) -> float | None:
+        """Timestamp from which the loop wrote telemetry v2, or None if it never has."""
+        return self._meta_float(self.TELEMETRY_V2_CAPTURE_SINCE_KEY)
+
+    def _meta_float(self, key: str) -> float | None:
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = ?",
+                (key,),
+            ).fetchone()
+        except sqlite3.DatabaseError:
+            return None
+        if row is None:
+            return None
+        try:
+            return float(row[0])
+        except (TypeError, ValueError):
+            return None
+
     def billing_boundary(self) -> float | None:
         """Timestamp from which ``billing_mode`` was written by the writer.
 
@@ -867,8 +1090,15 @@ class ToolCallTelemetry:
         served_model: str | None = None,
         session_id: str | None = None,
         tool_schema: str | None = None,
+        turn_id: str | None = None,
+        round_index: int | None = None,
+        tool_use_id: str | None = None,
+        repair_kind: str | None = None,
+        raw_before_repair: str | None = None,
+        retry_index: int | None = None,
+        result_summary: str | None = None,
     ) -> None:
-        """Record a single tool-call outcome.
+        """Record a single tool-call outcome. Never raises.
 
         Golden Trace Capture sprint additions (all keyword-only for clarity):
           - ``raw_model_output``: the text the model produced BEFORE adapter
@@ -892,7 +1122,76 @@ class ToolCallTelemetry:
         provider is cloud AND ``success`` AND ``retries == 0`` AND
         ``raw_model_output`` was supplied. Only cloud wins count as "teacher
         model" examples worth keeping.
+
+        Telemetry v2 (WP-X.54) fields, all optional and NULL when not given:
+        ``turn_id`` and ``round_index`` place the call in its turn;
+        ``tool_use_id`` is the call's own id; ``repair_kind``,
+        ``raw_before_repair`` and ``retry_index`` describe what the adapter
+        did to it; ``result_summary`` is the start of the tool's result.
+        ``raw_before_repair`` and ``result_summary`` are redacted, and the
+        summary is cut to ``RESULT_SUMMARY_CHARS`` AFTER redaction, so a cut
+        can never leave half a token unmatched.
+
+        NEVER RAISES. The agent loop calls this inside ``_log_iteration`` and
+        on every tool path; a raise there ended the turn, or turned a tool
+        call that succeeded into a reported failure (audit 2026-09-30). A
+        failed write is a WARNING plus a ``silent_failures`` row
+        (``telemetry`` / ``record``), as ``record_signal_event`` already does.
         """
+        try:
+            self._record(
+                model, tool_name, success, retries, latency_ms, error_type, error_detail,
+                raw_model_output=raw_model_output, parsed_tool_call=parsed_tool_call,
+                provider=provider, repairs=repairs, served_model=served_model,
+                session_id=session_id, tool_schema=tool_schema, turn_id=turn_id,
+                round_index=round_index, tool_use_id=tool_use_id, repair_kind=repair_kind,
+                raw_before_repair=raw_before_repair, retry_index=retry_index,
+                result_summary=result_summary,
+            )
+        except Exception as exc:
+            # Undo the half: a commit that failed (the lock case) leaves the
+            # INSERT pending, and the silent_failures commit below would
+            # otherwise write the row this WARNING says was lost.
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            log.warning(
+                "ToolCallTelemetry.record: write failed for model=%s tool=%s",
+                model, tool_name, exc_info=True,
+            )
+            self.record_silent_failure(
+                subsystem="telemetry",
+                operation="record",
+                exc=exc,
+                context={"model": model, "tool_name": tool_name, "session_id": session_id},
+            )
+
+    def _record(
+        self,
+        model: str,
+        tool_name: str,
+        success: bool,
+        retries: int,
+        latency_ms: float | None,
+        error_type: str | None,
+        error_detail: str | None,
+        *,
+        raw_model_output: str | None,
+        parsed_tool_call: str | None,
+        provider: str,
+        repairs: int,
+        served_model: str | None,
+        session_id: str | None,
+        tool_schema: str | None,
+        turn_id: str | None,
+        round_index: int | None,
+        tool_use_id: str | None,
+        repair_kind: str | None,
+        raw_before_repair: str | None,
+        retry_index: int | None,
+        result_summary: str | None,
+    ) -> None:
         is_golden = (
             provider in _CLOUD_PROVIDERS
             and success
@@ -907,15 +1206,26 @@ class ToolCallTelemetry:
         from prometheus.security.log_redaction import redact_capture
         error_detail = redact_capture(error_detail)
         raw_model_output = redact_capture(raw_model_output)
-        parsed_tool_call = redact_capture(parsed_tool_call)
+        # A JSON string: redacted value by value, or a token right after an
+        # escaped newline is missed (X.37, redact_json_text).
+        parsed_tool_call = redact_json_text(parsed_tool_call)
+        # Either may be JSON (the raw call) or plain text (a tool's output);
+        # redact_json_text handles both. Redact first, then cut.
+        raw_before_repair = redact_json_text(raw_before_repair)
+        result_summary = redact_json_text(result_summary)
+        if result_summary is not None:
+            result_summary = result_summary[:RESULT_SUMMARY_CHARS]
         self._conn.execute(
             """
             INSERT INTO tool_calls
               (id, timestamp, model, tool_name, success, retries, latency_ms,
                error_type, error_detail,
                raw_model_output, parsed_tool_call, is_golden, repairs,
-               served_model, session_id, tool_schema, node_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               served_model, session_id, tool_schema, node_id,
+               turn_id, round_index, tool_use_id, repair_kind,
+               raw_before_repair, retry_index, result_summary)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uuid4().hex,
@@ -935,6 +1245,13 @@ class ToolCallTelemetry:
                 session_id,
                 tool_schema,
                 self._current_node_id(),
+                turn_id,
+                round_index,
+                tool_use_id,
+                repair_kind,
+                raw_before_repair,
+                retry_index,
+                result_summary,
             ),
         )
         self._conn.commit()
@@ -966,8 +1283,50 @@ class ToolCallTelemetry:
         ``parsed_tool_call`` JSON from the best-match golden trace for this
         tool (or None if no golden trace exists). Stored for later analysis
         of "what would a cloud teacher have done differently".
+
+        NEVER RAISES, like :meth:`record`. The loop's call site already
+        catches (``engine/agent_loop.py``, the circuit breaker's diagnosis),
+        but only into a log line; other callers do not catch at all. A failed
+        write now rolls back and becomes a WARNING plus a ``silent_failures``
+        row (``telemetry`` / ``record_diagnosis``), which ``/health`` sees.
         """
-        sample = (raw_sample or "")[:500]
+        try:
+            self._record_diagnosis(
+                model_id, adapter_tier, tool_name, failure_category, config_drift,
+                raw_sample, recovered, recovery_method, golden_reference=golden_reference,
+            )
+        except Exception as exc:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            log.warning(
+                "ToolCallTelemetry.record_diagnosis: write failed for model=%s tool=%s",
+                model_id, tool_name, exc_info=True,
+            )
+            self.record_silent_failure(
+                subsystem="telemetry",
+                operation="record_diagnosis",
+                exc=exc,
+                context={"model_id": model_id, "tool_name": tool_name,
+                         "failure_category": failure_category},
+            )
+
+    def _record_diagnosis(
+        self,
+        model_id: str,
+        adapter_tier: str,
+        tool_name: str,
+        failure_category: str,
+        config_drift: bool,
+        raw_sample: str | None,
+        recovered: bool,
+        recovery_method: str,
+        *,
+        golden_reference: str | None,
+    ) -> None:
+        # Redact before truncating: a cut can leave a token too short to match.
+        sample = redact_secrets(raw_sample or "")[:500]
         self._conn.execute(
             """
             INSERT INTO circuit_breaker_diagnostics
@@ -987,7 +1346,7 @@ class ToolCallTelemetry:
                 sample,
                 1 if recovered else 0,
                 recovery_method,
-                golden_reference,
+                redact_json_text(golden_reference),
             ),
         )
         self._conn.commit()
@@ -1024,36 +1383,17 @@ class ToolCallTelemetry:
         could not tell a media-marker rejection from a context overflow.
         """
         try:
-            ctx_json = json.dumps(context, default=str) if context else None
-        except Exception:
-            ctx_json = None
-        try:
-            tb_text = "".join(_traceback.format_exception(type(exc), exc, exc.__traceback__))
-        except Exception:
-            tb_text = ""
-        try:
-            self._conn.execute(
-                """
-                INSERT INTO silent_failures
-                  (id, timestamp, subsystem, operation,
-                   exception_type, exception_msg, traceback, context,
-                   response_body)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    uuid4().hex,
-                    time.time(),
-                    subsystem,
-                    operation,
-                    type(exc).__name__,
-                    _redact(str(exc)[:2000]),
-                    _redact(tb_text[:8000]),
-                    _redact(ctx_json),
-                    _redact(_response_body(exc)),
-                ),
-            )
+            insert_silent_failure(self._conn, subsystem, operation, exc, context)
             self._conn.commit()
+            _mark_recorded(exc)
         except Exception:
+            # A refused INSERT aborts the statement, not the implicit
+            # transaction: without this the connection keeps the write lock
+            # until its next commit, and every other writer waits on it.
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
             # Never let telemetry plumbing crash a subsystem path. The whole
             # point of this table is observability — a write failure here
             # would be ironic but not load-bearing.
@@ -1081,7 +1421,7 @@ class ToolCallTelemetry:
         cache_write_tokens: int | None = None,
         billing_mode: str | None = None,
         billing_marker: str | None = None,
-    ) -> None:
+    ) -> str | None:
         """Record one autonomous-subsystem cycle / pass / invocation.
 
         The companion to :meth:`record_silent_failure`. Every Curator pass,
@@ -1105,11 +1445,20 @@ class ToolCallTelemetry:
         different from any particular mode: a reader must be able to tell
         "nobody recorded this" from "this was metered". See the column comment
         in ``_EXPECTED_COLUMNS``.
+
+        Returns the new row's ``id``, or None when the write failed. Telemetry
+        v2's ``responses.loop_round_id`` points at the round's row by this id
+        (ruling 1), instead of copying its tokens, duration and model.
         """
         if outcome not in {"success", "partial", "failed", "skipped"}:
             outcome = "failed"
+        run_id: str | None = uuid4().hex
         try:
-            summary_json = json.dumps(summary, default=str) if summary else None
+            # Redacted after serialising, so a value default=str turned into
+            # text is covered too (X.37).
+            summary_json = (
+                redact_json_text(json.dumps(summary, default=str)) if summary else None
+            )
         except Exception:
             summary_json = None
         try:
@@ -1125,7 +1474,7 @@ class ToolCallTelemetry:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    uuid4().hex,
+                    run_id,
                     time.time(),
                     subsystem,
                     operation,
@@ -1147,6 +1496,7 @@ class ToolCallTelemetry:
             )
             self._conn.commit()
         except Exception:
+            run_id = None
             log.warning(
                 "ToolCallTelemetry.record_run: write failed for "
                 "subsystem=%s operation=%s",
@@ -1164,9 +1514,10 @@ class ToolCallTelemetry:
 
                 handle = get_cost_tracker_handle()
                 if handle is not None:
-                    handle.record(model, input_tokens or 0, output_tokens or 0)
+                    handle.record(model, input_tokens or 0, output_tokens or 0, billing_mode=billing_mode)
             except Exception:
                 log.debug("cost tracker feed skipped", exc_info=True)
+        return run_id
 
     # ------------------------------------------------------------------
     # SignalBus Persistence sprint — signal_events writer + reader
@@ -1206,7 +1557,10 @@ class ToolCallTelemetry:
 
         ts = timestamp_iso or datetime.now(timezone.utc).isoformat()
         try:
-            payload_json = json.dumps(payload or {}, default=str)
+            # A payload can carry conversation text (skill_created's
+            # trigger_task; a teacher escalation's user request and tool
+            # results), so it is redacted (X.37).
+            payload_json = redact_json_text(json.dumps(payload or {}, default=str)) or "{}"
         except Exception:
             payload_json = "{}"
 
@@ -1243,6 +1597,29 @@ class ToolCallTelemetry:
                 pass
             return None
 
+    def prune_signal_events(
+        self, *, kinds: tuple[str, ...] | list[str], session_id: str, keep: int,
+    ) -> int:
+        """Keep the newest *keep* rows of *kinds* for one chat session; delete
+        the rest. Returns how many were deleted. Other sessions and other
+        kinds are untouched. (computer-use v1.1: the desktop action log's
+        ``computer_use.action_log.keep_per_session``.)"""
+        if not kinds or not session_id or keep <= 0:
+            return 0
+        marks = ",".join("?" * len(kinds))
+        scope = (f"signal_type IN ({marks}) AND "
+                 f"json_extract(payload, '$.session_id') = ?")
+        try:
+            cur = self._conn.execute(
+                f"DELETE FROM signal_events WHERE {scope} AND id NOT IN ("
+                f"SELECT id FROM signal_events WHERE {scope} "
+                f"ORDER BY timestamp DESC, id DESC LIMIT ?)",
+                (*kinds, session_id, *kinds, session_id, int(keep)))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+        except sqlite3.DatabaseError:
+            return 0
+
     def signal_events_since(
         self,
         since: str | None = None,
@@ -1250,6 +1627,7 @@ class ToolCallTelemetry:
         signal_type: str | None = None,
         signal_types: list[str] | None = None,
         limit: int = 100,
+        session_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return ``signal_events`` rows, newest first.
 
@@ -1259,6 +1637,9 @@ class ToolCallTelemetry:
             signal_types: multi-type filter; takes precedence over
                 ``signal_type`` if both are supplied.
             limit: max rows to return.
+            session_id: only rows whose payload names this chat session
+                (``payload.session_id``) — how a reconnecting Beacon backfills
+                one conversation's desktop action log.
 
         The composite index ``idx_signal_events_type_time`` makes the
         single-type + ``ORDER BY timestamp DESC`` path index-only.
@@ -1279,9 +1660,12 @@ class ToolCallTelemetry:
         elif signal_type is not None:
             where.append("signal_type = ?")
             params.append(signal_type)
+        if session_id is not None:
+            where.append("json_extract(payload, '$.session_id') = ?")
+            params.append(session_id)
         if where:
             query_parts.append("WHERE " + " AND ".join(where))
-        query_parts.append("ORDER BY timestamp DESC LIMIT ?")
+        query_parts.append("ORDER BY timestamp DESC, id DESC LIMIT ?")
         params.append(max(1, int(limit)))
         query = " ".join(query_parts)
 
@@ -1305,6 +1689,42 @@ class ToolCallTelemetry:
                 "read_at": row[5],
             })
         return out
+
+    def skill_load_stats(self) -> dict[str, dict[str, Any]]:
+        """Loads per skill: ``{name: {loads, last_loaded_at, source, file}}``.
+
+        Only successful loads count; a lookup that found nothing is a
+        ``failed`` row and is not a use of any skill. ``source`` and ``file``
+        (the skill file's stem) come from the most recent load, so a skill that
+        moved between sources reports where it was last served from. Empty when
+        nothing has been loaded — which is itself the answer, not an error.
+        """
+        try:
+            rows = self._conn.execute(
+                "SELECT summary_json, timestamp FROM subsystem_runs "
+                "WHERE subsystem = ? AND operation = ? AND outcome = 'success' "
+                "ORDER BY timestamp, rowid",
+                (SKILL_LOAD_SUBSYSTEM, SKILL_LOAD_OPERATION),
+            ).fetchall()
+        except sqlite3.Error:
+            log.warning("skill_load_stats: query failed", exc_info=True)
+            return {}
+        stats: dict[str, dict[str, Any]] = {}
+        for summary_json, ts in rows:
+            try:
+                summary = json.loads(summary_json or "{}")
+            except (TypeError, ValueError):
+                continue
+            name = summary.get("skill") if isinstance(summary, dict) else None
+            if not isinstance(name, str) or not name:
+                continue
+            entry = stats.setdefault(name, {"loads": 0, "last_loaded_at": 0.0,
+                                             "source": None, "file": None})
+            entry["loads"] += 1
+            entry["last_loaded_at"] = max(entry["last_loaded_at"], float(ts))
+            entry["source"] = summary.get("source")
+            entry["file"] = summary.get("file")
+        return stats
 
     def last_request_tokens(self, session_id: str) -> dict[str, Any] | None:
         """The size of the most recent prompt the agent loop SENT for one session, as the provider
@@ -1341,6 +1761,59 @@ class ToolCallTelemetry:
             return None
         return {"input_tokens": int(row[0]), "model": row[1], "timestamp": float(row[2])}
 
+    def degeneration_summary(self, since: float | None = None) -> list[dict[str, Any]]:
+        """Degenerate-output guard firings (#772), per model and provider.
+
+        One entry per (requested model, provider): how many rounds were
+        dropped, the LOWEST context size any of them was sent at, and when the
+        last one happened — the evidence a per-model compaction threshold is
+        set from (#773). Counts firings only (``retried`` and ``turn_ended``),
+        not the ``retry_ok`` rows that record a recovery. Lowest first.
+        """
+        sql = (
+            "SELECT model, json_extract(summary_json, '$.provider'), COUNT(*), "
+            "MIN(input_tokens), MAX(timestamp) FROM subsystem_runs "
+            "WHERE subsystem = 'agent_loop' AND operation = 'degenerate_output' "
+            "AND json_extract(summary_json, '$.outcome') IN ('retried', 'turn_ended')"
+        )
+        params: tuple = ()
+        if since is not None:
+            sql += " AND timestamp >= ?"
+            params = (since,)
+        sql += " GROUP BY 1, 2 ORDER BY 4"
+        try:
+            rows = self._conn.execute(sql, params).fetchall()
+        except sqlite3.Error:
+            log.warning("degeneration_summary: query failed", exc_info=True)
+            return []
+        return [
+            {"model": m, "provider": p, "count": int(n),
+             "min_input_tokens": int(lo) if lo is not None else None,
+             "last_at": float(last) if last is not None else None}
+            for m, p, n, lo, last in rows
+        ]
+
+    def session_last_round_dropped(self, session_id: str) -> bool:
+        """True when *session_id*'s most recent round was dropped and ENDED the turn (#772).
+
+        The guard writes its row after the round's own ``loop_round`` row, so
+        the newest of the two kinds says what happened last. A drop that was
+        retried successfully is followed by a newer ``loop_round`` row, and a
+        user's next message adds one too — either clears this.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT operation, json_extract(summary_json, '$.outcome') FROM subsystem_runs "
+                "WHERE session_id = ? AND subsystem = 'agent_loop' "
+                "AND operation IN ('loop_round', 'degenerate_output') "
+                "ORDER BY timestamp DESC, rowid DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            log.warning("session_last_round_dropped: query failed for %r", session_id, exc_info=True)
+            return False
+        return bool(row) and row[0] == "degenerate_output" and row[1] == "turn_ended"
+
     def usage_rollup(
         self,
         *,
@@ -1368,6 +1841,12 @@ class ToolCallTelemetry:
 
         ``tracking_since`` is the first row that carried tokens — a dashboard must be able to say
         what window it is summing, because rows older than that exist and have no token data.
+
+        ``cached_input_tokens`` per model is ``None`` when NO row in the group recorded a cache
+        count — "not recorded", which is not "0 cached" (#119's None ≠ 0; a cold cache is a real
+        0 and stays 0). ``cache_reported_runs`` says how many of ``runs`` did record one, so a
+        partial sum is never mistaken for a whole. It used to be ``COALESCE(SUM(...), 0)``, which
+        reported 0 for every model while no row held a count at all (WP-X.21 T6, reader half).
         """
         window_start: float | None = None
         if days is not None and days > 0:
@@ -1383,7 +1862,9 @@ class ToolCallTelemetry:
             per_model = self._conn.execute(
                 "SELECT COALESCE(model, ''), COUNT(*), "
                 "COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), "
-                "COALESCE(SUM(cached_input_tokens), 0), MIN(timestamp), MAX(timestamp) "
+                # SUM over all-NULL is NULL: "not recorded", kept as such.
+                "SUM(cached_input_tokens), COUNT(cached_input_tokens), "
+                "MIN(timestamp), MAX(timestamp) "
                 f"FROM subsystem_runs {where} GROUP BY COALESCE(model, '') "
                 "ORDER BY SUM(input_tokens) DESC",
                 tuple(params),
@@ -1433,9 +1914,11 @@ class ToolCallTelemetry:
                     "runs": r[1],
                     "input_tokens": r[2],
                     "output_tokens": r[3],
+                    # None = no run in the group recorded a cache count. NOT 0.
                     "cached_input_tokens": r[4],
-                    "first_seen": r[5],
-                    "last_seen": r[6],
+                    "cache_reported_runs": r[5],
+                    "first_seen": r[6],
+                    "last_seen": r[7],
                 }
                 for r in per_model
             ],
@@ -1471,9 +1954,12 @@ class ToolCallTelemetry:
         query = (
             "SELECT id, timestamp, model, tool_name, success, retries, "
             "latency_ms, error_type, error_detail, parsed_tool_call "
-            "FROM tool_calls WHERE tool_name != ?"
+            "FROM tool_calls WHERE tool_name != ? "
+            # A lucky-guess marker is not a call: the feed showed it as a
+            # phantom success beside the real row (LUCKY_GUESS_ERROR_TYPE).
+            "AND (error_type IS NULL OR error_type != ?)"
         )
-        params: list[Any] = [SYNTHETIC_TOOL_NAME]
+        params: list[Any] = [SYNTHETIC_TOOL_NAME, LUCKY_GUESS_ERROR_TYPE]
         if tool_name is not None:
             query += " AND tool_name = ?"
             params.append(tool_name)
@@ -1663,8 +2149,12 @@ class ToolCallTelemetry:
                 "SELECT COUNT(*), COALESCE(SUM(success), 0), "
                 f"COALESCE(SUM(error_type IN ({_ph})), 0) "
                 "FROM tool_calls WHERE timestamp >= ? "
-                "AND tool_name != ?",
-                (*NON_CALL_FAILURE_TYPES, since, SYNTHETIC_TOOL_NAME),
+                "AND tool_name != ? "
+                # Nor the old lucky-guess markers: a success=1 twin of a call
+                # that has its own row (LUCKY_GUESS_ERROR_TYPE).
+                "AND (error_type IS NULL OR error_type != ?)",
+                (*NON_CALL_FAILURE_TYPES, since, SYNTHETIC_TOOL_NAME,
+                 LUCKY_GUESS_ERROR_TYPE),
             ).fetchone() or (0, 0, 0)
             t_total, t_succ, t_denied = (
                 int(t_total or 0), int(t_succ or 0), int(t_denied or 0),
@@ -2068,15 +2558,17 @@ class ToolCallTelemetry:
         """
         # M1: drop synthetic ``_loop_transition`` rows so the per-tool breakdown
         # doesn't list a fake "tool" and the totals aren't inflated by the loop
-        # echo of every real tool call.
+        # echo of every real tool call. Same for the old lucky-guess markers: a
+        # success=1 twin of a call that has its own row (LUCKY_GUESS_ERROR_TYPE).
         query = (
             "SELECT model, tool_name, success, retries, latency_ms, error_type,"
             " timestamp FROM tool_calls WHERE tool_name != ?"
+            " AND (error_type IS NULL OR error_type != ?)"
         )
-        params: tuple = (SYNTHETIC_TOOL_NAME,)
+        params: tuple = (SYNTHETIC_TOOL_NAME, LUCKY_GUESS_ERROR_TYPE)
         if since is not None:
             query += " AND timestamp >= ?"
-            params = (SYNTHETIC_TOOL_NAME, since)  # APPEND — do not drop the exclusion bind
+            params = (*params, since)  # APPEND — do not drop the exclusion binds
         rows = self._conn.execute(query, params).fetchall()
 
         if not rows:
@@ -2186,8 +2678,36 @@ class ToolCallTelemetry:
         """
         return self._db_path
 
+    def v2_writer(self) -> TelemetryV2Writer:
+        """The queued writer for the telemetry v2 tables, started on first call.
+
+        One per tracker, on the same file, with its own connection and
+        thread (see telemetry/writer.py). ``close()`` drains it.
+        """
+        with self._v2_writer_lock:
+            if self._v2_writer is None:
+                self._v2_writer = TelemetryV2Writer(self._db_path)
+            return self._v2_writer
+
+    def v2_capture_writer(self) -> TelemetryV2Writer:
+        """The v2 writer, for a caller about to write v2 rows (the loop, T-3).
+
+        The first call also queues the ``telemetry_v2_capture_since`` stamp,
+        ahead of the rows it is about to queue, so the key's value is never
+        later than the first row it vouches for. INSERT OR IGNORE: a later
+        process, or another tracker on the same file, never moves it.
+        """
+        writer = self.v2_writer()
+        if not self._v2_capture_stamped:
+            self._v2_capture_stamped = True
+            writer.stamp_meta(self.TELEMETRY_V2_CAPTURE_SINCE_KEY)
+        return writer
+
     def close(self) -> None:
-        """Close the database connection."""
+        """Drain the v2 writer, if one was started, then close the connection."""
+        writer = self._v2_writer
+        if writer is not None:
+            writer.close()
         self._conn.close()
 
     def __del__(self) -> None:
@@ -2219,3 +2739,59 @@ def set_telemetry_handle(tel: "ToolCallTelemetry | None") -> None:
 def get_telemetry_handle() -> "ToolCallTelemetry | None":
     """Return the registered telemetry handle (None if not wired)."""
     return _telemetry_singleton
+
+
+# ---------------------------------------------------------------------------
+# Each failure once — the "already on file" mark.
+# ---------------------------------------------------------------------------
+
+#: Set on an exception once ``record_silent_failure`` has WRITTEN a row for it
+#: (after the commit, so a refused write leaves no mark). A handler further up
+#: the stack that records failures too checks it and skips: live, 92 of 95
+#: ``web_bridge`` rows were a provider error the loop's envelope had already
+#: written, recorded again by the WS bridge.
+_RECORDED_MARK = "_prometheus_silent_failure_recorded"
+
+
+def _mark_recorded(exc: BaseException) -> None:
+    try:
+        setattr(exc, _RECORDED_MARK, True)
+    except Exception:  # an exception type that refuses attributes: no mark
+        pass
+
+
+def silent_failure_recorded(exc: BaseException) -> bool:
+    """True once a ``silent_failures`` row has been written for this exception object."""
+    return getattr(exc, _RECORDED_MARK, False) is True
+
+
+# ---------------------------------------------------------------------------
+# The off switch — ``infrastructure.telemetry_enabled: false``.
+# ---------------------------------------------------------------------------
+
+#: What a surface says instead of its data when telemetry was switched off.
+TELEMETRY_OFF_NOTE = "telemetry is off (infrastructure.telemetry_enabled: false)"
+
+# Off means NO tracker, so a None handle alone cannot tell "switched off" from
+# "never wired" — and only the second one is a fault worth a "restart" hint.
+# Kept apart from the handle so a caller that swaps and restores the handle
+# (the gym runners) never flips it.
+_telemetry_off = False
+
+
+def telemetry_enabled(config: Mapping[str, Any]) -> bool:
+    """``infrastructure.telemetry_enabled`` (default on) — the one reading of
+    the key, shared by the daemon, the CLI and the coding entry point."""
+    infra = config.get("infrastructure") or {}
+    return bool(infra.get("telemetry_enabled", True))
+
+
+def set_telemetry_off(off: bool) -> None:
+    """Record that telemetry was switched off by config (the daemon sets it)."""
+    global _telemetry_off
+    _telemetry_off = bool(off)
+
+
+def telemetry_is_off() -> bool:
+    """True when telemetry was switched off by config, not merely unwired."""
+    return _telemetry_off

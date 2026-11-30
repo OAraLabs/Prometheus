@@ -35,6 +35,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from prometheus.config.paths import get_data_dir
 
@@ -104,6 +105,10 @@ _ENV_HIJACK_NAMES = frozenset({
 #: any normal launcher, so accepting one only stores something unusable.
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+#: HTTP header names (RFC 9110 tokens). Anything else is refused by the HTTP
+#: client at connect time; refusing it here says so when the server is saved.
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
 
 def _has_control_chars(text: str) -> bool:
     """True if *text* carries a C0 control, DEL, or a NUL.
@@ -119,6 +124,25 @@ def _has_control_chars(text: str) -> bool:
 
 class McpStoreError(ValueError):
     """A definition the store refuses; the message is client-facing."""
+
+
+def check_header_map(headers: Any, what: str = "headers") -> dict[str, str]:
+    """A ``{Name: value}`` map of HTTP headers, or McpStoreError.
+
+    Header values are sent on every request to the server, so a CR or LF in one
+    would split the request. Values are secrets: a refusal names the header,
+    never its value.
+    """
+    if not isinstance(headers, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in headers.items()
+    ):
+        raise McpStoreError(f"{what} must be a {{Name: value}} string map")
+    for k, v in headers.items():
+        if not _HEADER_NAME_RE.match(k):
+            raise McpStoreError(f"header name {k!r} is not a valid HTTP header name")
+        if _has_control_chars(v):
+            raise McpStoreError(f"header {k!r} contains control characters")
+    return headers
 
 
 class McpServerStore:
@@ -145,7 +169,8 @@ class McpServerStore:
 
     def _save(self, servers: dict[str, dict[str, Any]]) -> None:
         tmp = self._path.with_name(self._path.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # O_NOFOLLOW: a symlink planted as the side file would otherwise take the definitions, credentials and all.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(servers, fh, indent=2)
         os.replace(tmp, self._path)
@@ -170,6 +195,20 @@ class McpServerStore:
             raise McpStoreError(
                 "definition needs a stdio `command` or an http/sse `url`"
             )
+        # ── url / headers ──────────────────────────────────────────────
+        # An http(s) URL with a host, nothing else: the runtime connects to it.
+        # Header values are sent on every request to that server, so a CR or LF
+        # in one would split the request; refused like control characters in
+        # an env value.
+        url = definition.get("url")
+        if url is not None:
+            if not isinstance(url, str) or _has_control_chars(url) or any(c.isspace() for c in url):
+                raise McpStoreError("url must be a string with no spaces or control characters")
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                raise McpStoreError("url must be an http:// or https:// address with a host")
+        if definition.get("headers") is not None:
+            check_header_map(definition["headers"])
         # ── command / args / cwd ───────────────────────────────────────
         # Previously unchecked in full: presence of `command` was the ONLY
         # test, and args/cwd were never looked at on any path. These reach
@@ -297,9 +336,21 @@ def merged_server_configs(config: dict[str, Any],
     ``enabled: false`` (store-managed only) keeps the definition but
     excludes it from the merge — the runtime never sees it, so its tools
     are structurally absent rather than registered-then-hidden.
+
+    Each store definition passes the REST door's own ``validate`` again here,
+    on the way to being STARTED: the file is read at boot, and a definition
+    that reached it some other way than the door (written by hand, or by
+    anything that could write the data directory) is skipped and named, not
+    launched.
     """
     merged: dict[str, dict[str, Any]] = {}
     for name, definition in store.load().items():
+        try:
+            store.validate(name, definition)
+        except McpStoreError as exc:
+            logger.warning("MCP: store server %r NOT started — the definition fails the store's own check: %s",
+                           name, exc)
+            continue
         if definition.get("enabled", True):
             merged[name] = {
                 k: v for k, v in definition.items() if k != "enabled"

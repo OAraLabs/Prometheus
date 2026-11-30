@@ -1,0 +1,2616 @@
+{
+ "steps": [
+  {
+   "end": "chat_done",
+   "error_event": null,
+   "messages": [
+    {
+     "content": "Let's play a memory game. The first word is 'amber'. Just reply 'noted'.",
+     "content_json": {
+      "$json": [
+       {
+        "text": "Let's play a memory game. The first word is 'amber'. Just reply 'noted'.",
+        "type": "text"
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "user"
+    },
+    {
+     "content": "noted",
+     "content_json": {
+      "$json": [
+       {
+        "text": "noted",
+        "type": "text"
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "assistant"
+    }
+   ],
+   "op": "chat",
+   "reply": "noted",
+   "session": "desktop:parity-compact"
+  },
+  {
+   "end": "chat_done",
+   "error_event": null,
+   "messages": [
+    {
+     "content": "The second word is 'birch'. Just reply 'noted'.",
+     "content_json": {
+      "$json": [
+       {
+        "text": "The second word is 'birch'. Just reply 'noted'.",
+        "type": "text"
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "user"
+    },
+    {
+     "content": "noted",
+     "content_json": {
+      "$json": [
+       {
+        "text": "noted",
+        "type": "text"
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "assistant"
+    }
+   ],
+   "op": "chat",
+   "reply": "noted",
+   "session": "desktop:parity-compact"
+  },
+  {
+   "end": "chat_done",
+   "error_event": null,
+   "messages": [
+    {
+     "content": "The third word is 'cobalt'. Just reply 'noted'.",
+     "content_json": {
+      "$json": [
+       {
+        "text": "The third word is 'cobalt'. Just reply 'noted'.",
+        "type": "text"
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "user"
+    },
+    {
+     "content": "noted",
+     "content_json": {
+      "$json": [
+       {
+        "text": "noted",
+        "type": "text"
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "assistant"
+    }
+   ],
+   "op": "chat",
+   "reply": "noted",
+   "session": "desktop:parity-compact"
+  },
+  {
+   "end": "chat_done",
+   "error_event": null,
+   "messages": [
+    {
+     "content": "What were the three words, in order? Answer in one line.",
+     "content_json": {
+      "$json": [
+       {
+        "text": "What were the three words, in order? Answer in one line.",
+        "type": "text"
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "user"
+    },
+    {
+     "content": "amber, birch, cobalt",
+     "content_json": {
+      "$json": [
+       {
+        "text": "amber, birch, cobalt",
+        "type": "text"
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "assistant"
+    }
+   ],
+   "op": "chat",
+   "reply": "amber, birch, cobalt",
+   "session": "desktop:parity-compact"
+  }
+ ],
+ "stores": {
+  "home/.prometheus/.daemon_started": {
+   "replaced": "<boot-specific>"
+  },
+  "home/.prometheus/checkpoints/checkpoints.db": {
+   "sqlite": {
+    "checkpoint_files": {
+     "columns": [
+      "checkpoint_id",
+      "rel_path",
+      "sha256",
+      "size",
+      "mtime",
+      "mode"
+     ],
+     "rows": []
+    },
+    "checkpoint_skipped": {
+     "columns": [
+      "checkpoint_id",
+      "rel_path",
+      "reason"
+     ],
+     "rows": []
+    },
+    "checkpoints": {
+     "columns": [
+      "id",
+      "session_id",
+      "workspace",
+      "label",
+      "created_at",
+      "files",
+      "bytes",
+      "skipped"
+     ],
+     "rows": []
+    }
+   }
+  },
+  "home/.prometheus/data/archive.jsonl": {
+   "jsonl": [
+    {
+     "data": {
+      "args": {
+       "config": "/tmp/prometheus-parity/home/.prometheus/prometheus.yaml",
+       "debug": false,
+       "telegram_only": false
+      }
+     },
+     "timestamp": "<time>",
+     "type": "daemon_start"
+    },
+    {
+     "data": {},
+     "timestamp": "<time>",
+     "type": "daemon_shutdown"
+    }
+   ]
+  },
+  "home/.prometheus/data/devices.db": {
+   "sqlite": {
+    "activity_tokens": {
+     "columns": [
+      "device_id",
+      "session_id",
+      "activity_token",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "api_devices": {
+     "columns": [
+      "id",
+      "name",
+      "platform",
+      "token_sha256",
+      "created_at",
+      "last_seen_at",
+      "revoked_at",
+      "apns_token",
+      "apns_environment",
+      "apns_bundle_id",
+      "push_failures",
+      "last_push_at",
+      "last_push_status"
+     ],
+     "rows": []
+    }
+   }
+  },
+  "home/.prometheus/data/lcm.db": {
+   "sqlite": {
+    "chat_projects": {
+     "columns": [
+      "id",
+      "name",
+      "name_folded",
+      "folder",
+      "folder_managed",
+      "import_key",
+      "position",
+      "created_at",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "chat_projects_rev": {
+     "columns": [
+      "id",
+      "rev"
+     ],
+     "rows": [
+      [
+       1,
+       0
+      ]
+     ]
+    },
+    "checkpoints": {
+     "columns": [
+      "id",
+      "task_id",
+      "step_number",
+      "goal_hash",
+      "goal_description",
+      "messages_json",
+      "tool_calls_json",
+      "divergence_score",
+      "created_at"
+     ],
+     "rows": []
+    },
+    "lcm_messages": {
+     "columns": [
+      "id",
+      "session_id",
+      "turn_index",
+      "role",
+      "content",
+      "content_json",
+      "token_count",
+      "timestamp",
+      "compacted",
+      "provenance",
+      "is_trusted",
+      "author"
+     ],
+     "rows": [
+      [
+       "<uuid:1>",
+       "desktop:parity-compact",
+       0,
+       "user",
+       "Let's play a memory game. The first word is 'amber'. Just reply 'noted'.",
+       {
+        "$json": [
+         {
+          "text": "Let's play a memory game. The first word is 'amber'. Just reply 'noted'.",
+          "type": "text"
+         }
+        ]
+       },
+       18,
+       "<time>",
+       0,
+       "user",
+       1,
+       null
+      ],
+      [
+       "<uuid:2>",
+       "desktop:parity-compact",
+       1,
+       "assistant",
+       "noted",
+       {
+        "$json": [
+         {
+          "text": "noted",
+          "type": "text"
+         }
+        ]
+       },
+       1,
+       "<time>",
+       0,
+       "user",
+       0,
+       null
+      ],
+      [
+       "<uuid:3>",
+       "desktop:parity-compact",
+       2,
+       "user",
+       "The second word is 'birch'. Just reply 'noted'.",
+       {
+        "$json": [
+         {
+          "text": "The second word is 'birch'. Just reply 'noted'.",
+          "type": "text"
+         }
+        ]
+       },
+       11,
+       "<time>",
+       0,
+       "user",
+       1,
+       null
+      ],
+      [
+       "<uuid:4>",
+       "desktop:parity-compact",
+       3,
+       "assistant",
+       "noted",
+       {
+        "$json": [
+         {
+          "text": "noted",
+          "type": "text"
+         }
+        ]
+       },
+       1,
+       "<time>",
+       0,
+       "user",
+       0,
+       null
+      ],
+      [
+       "<uuid:5>",
+       "desktop:parity-compact",
+       4,
+       "user",
+       "The third word is 'cobalt'. Just reply 'noted'.",
+       {
+        "$json": [
+         {
+          "text": "The third word is 'cobalt'. Just reply 'noted'.",
+          "type": "text"
+         }
+        ]
+       },
+       11,
+       "<time>",
+       0,
+       "user",
+       1,
+       null
+      ],
+      [
+       "<uuid:6>",
+       "desktop:parity-compact",
+       5,
+       "assistant",
+       "noted",
+       {
+        "$json": [
+         {
+          "text": "noted",
+          "type": "text"
+         }
+        ]
+       },
+       1,
+       "<time>",
+       0,
+       "user",
+       0,
+       null
+      ],
+      [
+       "<uuid:7>",
+       "desktop:parity-compact",
+       6,
+       "user",
+       "What were the three words, in order? Answer in one line.",
+       {
+        "$json": [
+         {
+          "text": "What were the three words, in order? Answer in one line.",
+          "type": "text"
+         }
+        ]
+       },
+       14,
+       "<time>",
+       0,
+       "user",
+       1,
+       null
+      ],
+      [
+       "<uuid:8>",
+       "desktop:parity-compact",
+       7,
+       "assistant",
+       "amber, birch, cobalt",
+       {
+        "$json": [
+         {
+          "text": "amber, birch, cobalt",
+          "type": "text"
+         }
+        ]
+       },
+       5,
+       "<time>",
+       0,
+       "user",
+       0,
+       null
+      ]
+     ]
+    },
+    "lcm_messages_fts": {
+     "columns": [
+      "content"
+     ],
+     "rows": [
+      [
+       "Let's play a memory game. The first word is 'amber'. Just reply 'noted'."
+      ],
+      [
+       "noted"
+      ],
+      [
+       "The second word is 'birch'. Just reply 'noted'."
+      ],
+      [
+       "noted"
+      ],
+      [
+       "The third word is 'cobalt'. Just reply 'noted'."
+      ],
+      [
+       "noted"
+      ],
+      [
+       "What were the three words, in order? Answer in one line."
+      ],
+      [
+       "amber, birch, cobalt"
+      ]
+     ]
+    },
+    "lcm_messages_fts_config": {
+     "columns": [
+      "k",
+      "v"
+     ],
+     "rows": [
+      [
+       "version",
+       4
+      ]
+     ]
+    },
+    "lcm_messages_fts_data": {
+     "columns": [
+      "id",
+      "block"
+     ],
+     "rows": [
+      [
+       1,
+       {
+        "$bytes_sha256": "bf37c3988f6d7c36",
+        "len": 2
+       }
+      ],
+      [
+       10,
+       {
+        "$bytes_sha256": "5c19cbb477341170",
+        "len": 33
+       }
+      ],
+      [
+       137438953473,
+       {
+        "$bytes_sha256": "d817e74e92d33270",
+        "len": 139
+       }
+      ],
+      [
+       274877906945,
+       {
+        "$bytes_sha256": "885f4c38079f0a8a",
+        "len": 15
+       }
+      ],
+      [
+       412316860417,
+       {
+        "$bytes_sha256": "0379914cc04309d7",
+        "len": 86
+       }
+      ],
+      [
+       549755813889,
+       {
+        "$bytes_sha256": "4c5dc102bfbbe3fc",
+        "len": 15
+       }
+      ],
+      [
+       687194767361,
+       {
+        "$bytes_sha256": "039511bf44fc1919",
+        "len": 84
+       }
+      ],
+      [
+       824633720833,
+       {
+        "$bytes_sha256": "21ab7b1973ba9fa8",
+        "len": 15
+       }
+      ],
+      [
+       962072674305,
+       {
+        "$bytes_sha256": "66828045983cec80",
+        "len": 101
+       }
+      ],
+      [
+       1099511627777,
+       {
+        "$bytes_sha256": "43bedeb59450f4fe",
+        "len": 38
+       }
+      ]
+     ]
+    },
+    "lcm_messages_fts_docsize": {
+     "columns": [
+      "id",
+      "sz"
+     ],
+     "rows": [
+      [
+       1,
+       {
+        "$bytes_sha256": "4d7b3ef7300acf70",
+        "len": 1
+       }
+      ],
+      [
+       2,
+       {
+        "$bytes_sha256": "4bf5122f344554c5",
+        "len": 1
+       }
+      ],
+      [
+       3,
+       {
+        "$bytes_sha256": "beead77994cf5733",
+        "len": 1
+       }
+      ],
+      [
+       4,
+       {
+        "$bytes_sha256": "4bf5122f344554c5",
+        "len": 1
+       }
+      ],
+      [
+       5,
+       {
+        "$bytes_sha256": "beead77994cf5733",
+        "len": 1
+       }
+      ],
+      [
+       6,
+       {
+        "$bytes_sha256": "4bf5122f344554c5",
+        "len": 1
+       }
+      ],
+      [
+       7,
+       {
+        "$bytes_sha256": "e7cf46a078fed4fa",
+        "len": 1
+       }
+      ],
+      [
+       8,
+       {
+        "$bytes_sha256": "084fed08b978af4d",
+        "len": 1
+       }
+      ]
+     ]
+    },
+    "lcm_messages_fts_idx": {
+     "columns": [
+      "segid",
+      "term",
+      "pgno"
+     ],
+     "rows": [
+      [
+       1,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       },
+       2
+      ],
+      [
+       2,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       },
+       2
+      ],
+      [
+       3,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       },
+       2
+      ],
+      [
+       4,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       },
+       2
+      ],
+      [
+       5,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       },
+       2
+      ],
+      [
+       6,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       },
+       2
+      ],
+      [
+       7,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       },
+       2
+      ],
+      [
+       8,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       },
+       2
+      ]
+     ]
+    },
+    "lcm_summaries": {
+     "columns": [
+      "id",
+      "session_id",
+      "parent_ids",
+      "source_message_ids",
+      "summary_text",
+      "depth",
+      "token_count",
+      "created_at",
+      "is_leaf"
+     ],
+     "rows": []
+    },
+    "lcm_summaries_fts": {
+     "columns": [
+      "summary_text"
+     ],
+     "rows": []
+    },
+    "lcm_summaries_fts_config": {
+     "columns": [
+      "k",
+      "v"
+     ],
+     "rows": [
+      [
+       "version",
+       4
+      ]
+     ]
+    },
+    "lcm_summaries_fts_data": {
+     "columns": [
+      "id",
+      "block"
+     ],
+     "rows": [
+      [
+       1,
+       {
+        "$bytes_sha256": "e3b0c44298fc1c14",
+        "len": 0
+       }
+      ],
+      [
+       10,
+       {
+        "$bytes_sha256": "837885c8f8091aea",
+        "len": 7
+       }
+      ]
+     ]
+    },
+    "lcm_summaries_fts_docsize": {
+     "columns": [
+      "id",
+      "sz"
+     ],
+     "rows": []
+    },
+    "lcm_summaries_fts_idx": {
+     "columns": [
+      "segid",
+      "term",
+      "pgno"
+     ],
+     "rows": []
+    },
+    "message_client_ids": {
+     "columns": [
+      "session_id",
+      "row_id",
+      "client_msg_id",
+      "created_at"
+     ],
+     "rows": []
+    },
+    "session_backends": {
+     "columns": [
+      "session_id",
+      "key",
+      "set_by",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "session_chat_projects": {
+     "columns": [
+      "session_id",
+      "project_id",
+      "filed_at"
+     ],
+     "rows": []
+    },
+    "session_forks": {
+     "columns": [
+      "session_id",
+      "origin_session",
+      "origin_rowid",
+      "created_at"
+     ],
+     "rows": []
+    },
+    "session_pins": {
+     "columns": [
+      "session_id",
+      "pinned_at"
+     ],
+     "rows": []
+    },
+    "session_profiles": {
+     "columns": [
+      "session_id",
+      "profile",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "session_titles": {
+     "columns": [
+      "session_id",
+      "title",
+      "updated_at"
+     ],
+     "rows": [
+      [
+       "desktop:parity-compact",
+       "Memory Game First Word",
+       "<time>"
+      ]
+     ]
+    },
+    "session_tombstones": {
+     "columns": [
+      "session_id",
+      "deleted_at"
+     ],
+     "rows": []
+    },
+    "session_workspaces": {
+     "columns": [
+      "session_id",
+      "path",
+      "set_by",
+      "updated_at"
+     ],
+     "rows": []
+    }
+   }
+  },
+  "home/.prometheus/data/security/audit.db": {
+   "sqlite": {
+    "permission_audit": {
+     "columns": [
+      "id",
+      "timestamp",
+      "tool_name",
+      "decision",
+      "trust_level",
+      "reason",
+      "tool_input_summary",
+      "user_id",
+      "session_id"
+     ],
+     "rows": []
+    }
+   }
+  },
+  "home/.prometheus/data/tasks.db": {
+   "sqlite": {
+    "tasks": {
+     "columns": [
+      "id",
+      "type",
+      "status",
+      "description",
+      "cwd",
+      "output_file",
+      "command",
+      "prompt",
+      "created_at",
+      "started_at",
+      "ended_at",
+      "return_code",
+      "metadata",
+      "session_id",
+      "notify_target",
+      "on_complete",
+      "reengage_prompt",
+      "timeout_seconds",
+      "artifact_path",
+      "error",
+      "spec"
+     ],
+     "rows": []
+    }
+   }
+  },
+  "home/.prometheus/data/training.db": {
+   "sqlite": {
+    "training_pairs": {
+     "columns": [
+      "id",
+      "timestamp",
+      "pair_source",
+      "model_id",
+      "tool_name",
+      "context",
+      "rejected",
+      "chosen",
+      "meta",
+      "context_hash",
+      "turn_id",
+      "round_index",
+      "repair_kind",
+      "outcome"
+     ],
+     "rows": []
+    }
+   }
+  },
+  "home/.prometheus/memory.db": {
+   "sqlite": {
+    "extractor_cursors": {
+     "columns": [
+      "scope",
+      "last_row_id",
+      "updated_at"
+     ],
+     "rows": [
+      [
+       "*",
+       0,
+       "<time>"
+      ]
+     ]
+    },
+    "memories": {
+     "columns": [
+      "id",
+      "entity_type",
+      "entity_name",
+      "relationship",
+      "fact",
+      "confidence",
+      "source_event_ids",
+      "last_mentioned",
+      "mention_count",
+      "tags",
+      "timestamp",
+      "manual"
+     ],
+     "rows": []
+    },
+    "memories_fts": {
+     "columns": [
+      "id",
+      "entity_name",
+      "fact"
+     ],
+     "rows": []
+    },
+    "memories_fts_config": {
+     "columns": [
+      "k",
+      "v"
+     ],
+     "rows": [
+      [
+       "version",
+       4
+      ]
+     ]
+    },
+    "memories_fts_data": {
+     "columns": [
+      "id",
+      "block"
+     ],
+     "rows": [
+      [
+       1,
+       {
+        "$bytes_sha256": "df3f619804a92fdb",
+        "len": 4
+       }
+      ],
+      [
+       10,
+       {
+        "$bytes_sha256": "837885c8f8091aea",
+        "len": 7
+       }
+      ]
+     ]
+    },
+    "memories_fts_docsize": {
+     "columns": [
+      "id",
+      "sz"
+     ],
+     "rows": []
+    },
+    "memories_fts_idx": {
+     "columns": [
+      "segid",
+      "term",
+      "pgno"
+     ],
+     "rows": []
+    },
+    "messages": {
+     "columns": [
+      "id",
+      "session_id",
+      "role",
+      "content",
+      "timestamp",
+      "compressed"
+     ],
+     "rows": []
+    },
+    "messages_fts": {
+     "columns": [
+      "id",
+      "content"
+     ],
+     "rows": []
+    },
+    "messages_fts_config": {
+     "columns": [
+      "k",
+      "v"
+     ],
+     "rows": [
+      [
+       "version",
+       4
+      ]
+     ]
+    },
+    "messages_fts_data": {
+     "columns": [
+      "id",
+      "block"
+     ],
+     "rows": [
+      [
+       1,
+       {
+        "$bytes_sha256": "709e80c88487a241",
+        "len": 3
+       }
+      ],
+      [
+       10,
+       {
+        "$bytes_sha256": "837885c8f8091aea",
+        "len": 7
+       }
+      ]
+     ]
+    },
+    "messages_fts_docsize": {
+     "columns": [
+      "id",
+      "sz"
+     ],
+     "rows": []
+    },
+    "messages_fts_idx": {
+     "columns": [
+      "segid",
+      "term",
+      "pgno"
+     ],
+     "rows": []
+    },
+    "store_marks": {
+     "columns": [
+      "name",
+      "value",
+      "updated_at"
+     ],
+     "rows": []
+    },
+    "summaries": {
+     "columns": [
+      "id",
+      "source_message_ids",
+      "summary_text",
+      "level",
+      "timestamp"
+     ],
+     "rows": []
+    }
+   }
+  },
+  "home/.prometheus/node/node.key": {
+   "replaced": "<boot-specific>"
+  },
+  "home/.prometheus/node/node.pub": {
+   "replaced": "<boot-specific>"
+  },
+  "home/.prometheus/prometheus.yaml": {
+   "replaced": "<harness-input>"
+  },
+  "home/.prometheus/telemetry.db": {
+   "sqlite": {
+    "circuit_breaker_diagnostics": {
+     "columns": [
+      "id",
+      "timestamp",
+      "model_id",
+      "adapter_tier",
+      "tool_name",
+      "failure_category",
+      "config_drift",
+      "raw_sample",
+      "recovered",
+      "recovery_method",
+      "golden_reference"
+     ],
+     "rows": []
+    },
+    "responses": {
+     "columns": [
+      "id",
+      "ts",
+      "session_id",
+      "turn_id",
+      "round_index",
+      "loop_round_id",
+      "provider",
+      "adapter_tier",
+      "ctx_window",
+      "tool_set_hash",
+      "response_kind",
+      "tool_call_count",
+      "prose_chars",
+      "prose",
+      "mode",
+      "surface",
+      "forced_tool_choice"
+     ],
+     "rows": [
+      [
+       1,
+       "<time>",
+       "desktop:parity-compact",
+       "<turn:1>",
+       0,
+       "<uuid:9>",
+       "llama_cpp",
+       "light",
+       32768,
+       "ace59500b5eb5a30",
+       "prose",
+       0,
+       5,
+       "noted",
+       "agent",
+       "beacon",
+       null
+      ],
+      [
+       2,
+       "<time>",
+       "desktop:parity-compact",
+       "<turn:2>",
+       0,
+       "<uuid:10>",
+       "llama_cpp",
+       "light",
+       32768,
+       "ace59500b5eb5a30",
+       "prose",
+       0,
+       5,
+       "noted",
+       "agent",
+       "beacon",
+       null
+      ],
+      [
+       3,
+       "<time>",
+       "desktop:parity-compact",
+       "<turn:3>",
+       0,
+       "<uuid:11>",
+       "llama_cpp",
+       "light",
+       32768,
+       "ace59500b5eb5a30",
+       "prose",
+       0,
+       5,
+       "noted",
+       "agent",
+       "beacon",
+       null
+      ],
+      [
+       4,
+       "<time>",
+       "desktop:parity-compact",
+       "<turn:4>",
+       0,
+       "<uuid:12>",
+       "llama_cpp",
+       "light",
+       32768,
+       "ace59500b5eb5a30",
+       "prose",
+       0,
+       20,
+       "amber, birch, cobalt",
+       "agent",
+       "beacon",
+       null
+      ]
+     ]
+    },
+    "schema_meta": {
+     "columns": [
+      "key",
+      "value"
+     ],
+     "rows": [
+      [
+       "latency_nullable_since",
+       "0.0"
+      ],
+      [
+       "billing_recorded_since",
+       "<time>"
+      ],
+      [
+       "telemetry_v2_since",
+       "<time>"
+      ],
+      [
+       "created_at",
+       "<time>"
+      ],
+      [
+       "created_by",
+       "prometheus telemetry v3"
+      ],
+      [
+       "schema_version",
+       "3"
+      ],
+      [
+       "telemetry_v2_capture_since",
+       "<time>"
+      ]
+     ]
+    },
+    "signal_events": {
+     "columns": [
+      "id",
+      "timestamp",
+      "signal_type",
+      "payload",
+      "source_subsystem",
+      "read_at"
+     ],
+     "rows": [
+      [
+       1,
+       "<time>",
+       "context_compaction_noop",
+       {
+        "$json": {
+         "calibration": 1.0,
+         "over_by": 6051,
+         "session_id": "desktop:parity-compact",
+         "span_messages": 0,
+         "threshold": 655,
+         "tokens_before": 6706,
+         "tokens_before_estimated": 6706,
+         "trigger": "threshold"
+        }
+       },
+       "context_compactor",
+       null
+      ],
+      [
+       2,
+       "<time>",
+       "context_compaction_stuck",
+       {
+        "$json": {
+         "ceiling": 655,
+         "over_by": 6051,
+         "session_id": "desktop:parity-compact",
+         "tokens": 6706
+        }
+       },
+       "context_compactor",
+       null
+      ],
+      [
+       3,
+       "<time>",
+       "context_compaction_noop",
+       {
+        "$json": {
+         "calibration": 1.113,
+         "over_by": 6837,
+         "session_id": "desktop:parity-compact",
+         "span_messages": 2,
+         "threshold": 655,
+         "tokens_before": 7492,
+         "tokens_before_estimated": 6733,
+         "trigger": "threshold"
+        }
+       },
+       "context_compactor",
+       null
+      ],
+      [
+       4,
+       "<time>",
+       "context_compaction_stuck",
+       {
+        "$json": {
+         "ceiling": 655,
+         "over_by": 6837,
+         "session_id": "desktop:parity-compact",
+         "tokens": 7492
+        }
+       },
+       "context_compactor",
+       null
+      ],
+      [
+       5,
+       "<time>",
+       "context_compaction_stuck",
+       {
+        "$json": {
+         "ceiling": 655,
+         "over_by": 6853,
+         "session_id": "desktop:parity-compact",
+         "tokens": 7508
+        }
+       },
+       "context_compactor",
+       null
+      ],
+      [
+       6,
+       "<time>",
+       "context_compaction",
+       {
+        "$json": {
+         "cache_hit": false,
+         "calibration": 1.113,
+         "ceiling": 655,
+         "chunks": 1,
+         "converged": false,
+         "duration_ms": "<ms>",
+         "over_by": 6853,
+         "session_id": "desktop:parity-compact",
+         "span_messages": 4,
+         "summarizer_input_omitted": 0,
+         "summarizer_input_truncated": 0,
+         "target": 458,
+         "threshold": 655,
+         "threshold_source": "global pct",
+         "tokens_after": 7508,
+         "tokens_before": 7522,
+         "tokens_before_estimated": 6760,
+         "tool_results_trimmed": 0,
+         "trigger": "threshold"
+        }
+       },
+       "context_compactor",
+       null
+      ],
+      [
+       7,
+       "<time>",
+       "context_compaction_stuck",
+       {
+        "$json": {
+         "ceiling": 655,
+         "over_by": 6849,
+         "session_id": "desktop:parity-compact",
+         "tokens": 7504
+        }
+       },
+       "context_compactor",
+       null
+      ],
+      [
+       8,
+       "<time>",
+       "context_compaction",
+       {
+        "$json": {
+         "cache_hit": false,
+         "calibration": 1.112,
+         "ceiling": 655,
+         "chunks": 1,
+         "converged": false,
+         "duration_ms": "<ms>",
+         "over_by": 6849,
+         "session_id": "desktop:parity-compact",
+         "span_messages": 6,
+         "summarizer_input_omitted": 0,
+         "summarizer_input_truncated": 0,
+         "target": 458,
+         "threshold": 655,
+         "threshold_source": "global pct",
+         "tokens_after": 7504,
+         "tokens_before": 7551,
+         "tokens_before_estimated": 6789,
+         "tool_results_trimmed": 0,
+         "trigger": "threshold"
+        }
+       },
+       "context_compactor",
+       null
+      ]
+     ]
+    },
+    "silent_failures": {
+     "columns": [
+      "id",
+      "timestamp",
+      "subsystem",
+      "operation",
+      "exception_type",
+      "exception_msg",
+      "traceback",
+      "context",
+      "response_body"
+     ],
+     "rows": []
+    },
+    "subsystem_runs": {
+     "columns": [
+      "id",
+      "timestamp",
+      "subsystem",
+      "operation",
+      "duration_ms",
+      "outcome",
+      "summary_json",
+      "input_tokens",
+      "output_tokens",
+      "round_index",
+      "session_id",
+      "model",
+      "thinking",
+      "cached_input_tokens",
+      "cache_write_tokens",
+      "node_id",
+      "billing_mode",
+      "billing_marker"
+     ],
+     "rows": [
+      [
+       "<uuid:13>",
+       "<time>",
+       "tool_registration",
+       "TaskCreateTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "TaskCreateTool",
+         "module_path": "prometheus.tools.builtin.task_create"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:14>",
+       "<time>",
+       "tool_registration",
+       "GitHubSearchTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "GitHubSearchTool",
+         "module_path": "prometheus.symbiote.github_search"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:15>",
+       "<time>",
+       "tool_registration",
+       "SymbioteScoutTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "SymbioteScoutTool",
+         "module_path": "prometheus.tools.builtin.symbiote_scout"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:16>",
+       "<time>",
+       "tool_registration",
+       "SymbioteHarvestTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "SymbioteHarvestTool",
+         "module_path": "prometheus.tools.builtin.symbiote_harvest"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:17>",
+       "<time>",
+       "tool_registration",
+       "SymbioteGraftTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "SymbioteGraftTool",
+         "module_path": "prometheus.tools.builtin.symbiote_graft"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:18>",
+       "<time>",
+       "tool_registration",
+       "SymbioteStatusTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "SymbioteStatusTool",
+         "module_path": "prometheus.tools.builtin.symbiote_status"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:19>",
+       "<time>",
+       "tool_registration",
+       "SkillTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "SkillTool",
+         "module_path": "prometheus.tools.builtin.skill"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:20>",
+       "<time>",
+       "tool_registration",
+       "MemoryTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "MemoryTool",
+         "module_path": "prometheus.memory.hermes_memory_tool"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:21>",
+       "<time>",
+       "tool_registration",
+       "TodoWriteTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "TodoWriteTool",
+         "module_path": "prometheus.tools.builtin.todo_write"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:22>",
+       "<time>",
+       "tool_registration",
+       "VaultSearchTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "VaultSearchTool",
+         "module_path": "prometheus.tools.builtin.vault"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:23>",
+       "<time>",
+       "tool_registration",
+       "VaultReadTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "VaultReadTool",
+         "module_path": "prometheus.tools.builtin.vault"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:24>",
+       "<time>",
+       "tool_registration",
+       "AnatomyTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "AnatomyTool",
+         "module_path": "prometheus.tools.builtin.anatomy"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:25>",
+       "<time>",
+       "tool_registration",
+       "BrowserTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "BrowserTool",
+         "module_path": "prometheus.tools.builtin.browser"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:26>",
+       "<time>",
+       "tool_registration",
+       "SessionsListTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "SessionsListTool",
+         "module_path": "prometheus.tools.builtin.sessions_list"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:27>",
+       "<time>",
+       "tool_registration",
+       "SessionsSendTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "SessionsSendTool",
+         "module_path": "prometheus.tools.builtin.sessions_send"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:28>",
+       "<time>",
+       "tool_registration",
+       "SessionsSpawnTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "SessionsSpawnTool",
+         "module_path": "prometheus.tools.builtin.sessions_spawn"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:29>",
+       "<time>",
+       "tool_registration",
+       "TaskGetTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "TaskGetTool",
+         "module_path": "prometheus.tools.builtin.task_get"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:30>",
+       "<time>",
+       "tool_registration",
+       "TaskListTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "TaskListTool",
+         "module_path": "prometheus.tools.builtin.task_list"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:31>",
+       "<time>",
+       "tool_registration",
+       "TaskUpdateTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "TaskUpdateTool",
+         "module_path": "prometheus.tools.builtin.task_update"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:32>",
+       "<time>",
+       "tool_registration",
+       "TaskStopTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "TaskStopTool",
+         "module_path": "prometheus.tools.builtin.task_stop"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:33>",
+       "<time>",
+       "tool_registration",
+       "TaskOutputTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "TaskOutputTool",
+         "module_path": "prometheus.tools.builtin.task_output"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:34>",
+       "<time>",
+       "tool_registration",
+       "ImageGenerateTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "ImageGenerateTool",
+         "module_path": "prometheus.tools.builtin.image_generate"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:35>",
+       "<time>",
+       "tool_registration",
+       "KlingVideoTool",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "class_name": "KlingVideoTool",
+         "module_path": "prometheus.tools.builtin.video_generate"
+        }
+       },
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:36>",
+       "<time>",
+       "agent_loop",
+       "tool_advertisement",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "advertised": 51,
+         "catalog": "stubs",
+         "deferred_active": true,
+         "profile": "full",
+         "registered_total": 51,
+         "source": "auto → enabled (local provider, tier light)",
+         "stubs": 41
+        }
+       },
+       null,
+       null,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:9>",
+       "<time>",
+       "agent_loop",
+       "loop_round",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       7462,
+       3,
+       0,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       5454,
+       null,
+       "<node>",
+       "local",
+       null
+      ],
+      [
+       "<uuid:37>",
+       "<time>",
+       "session_titles",
+       "generate",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       82,
+       5,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       78,
+       null,
+       "<node>",
+       "local",
+       null
+      ],
+      [
+       "<uuid:38>",
+       "<time>",
+       "agent_loop",
+       "tool_advertisement",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "advertised": 51,
+         "catalog": "stubs",
+         "deferred_active": true,
+         "profile": "full",
+         "registered_total": 51,
+         "source": "auto → enabled (local provider, tier light)",
+         "stubs": 41
+        }
+       },
+       null,
+       null,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:10>",
+       "<time>",
+       "agent_loop",
+       "loop_round",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       7492,
+       3,
+       0,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       7464,
+       null,
+       "<node>",
+       "local",
+       null
+      ],
+      [
+       "<uuid:39>",
+       "<time>",
+       "agent_loop",
+       "tool_advertisement",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "advertised": 51,
+         "catalog": "stubs",
+         "deferred_active": true,
+         "profile": "full",
+         "registered_total": 51,
+         "source": "auto → enabled (local provider, tier light)",
+         "stubs": 41
+        }
+       },
+       null,
+       null,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:40>",
+       "<time>",
+       "context_compactor",
+       "summarize_span",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "context": {
+          "part": "1/1",
+          "session_id": "desktop:parity-compact",
+          "span_messages": 4
+         },
+         "output_chars": 125
+        }
+       },
+       129,
+       35,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       null,
+       0,
+       null,
+       "<node>",
+       "local",
+       null
+      ],
+      [
+       "<uuid:11>",
+       "<time>",
+       "agent_loop",
+       "loop_round",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       7506,
+       3,
+       0,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       5451,
+       null,
+       "<node>",
+       "local",
+       null
+      ],
+      [
+       "<uuid:41>",
+       "<time>",
+       "agent_loop",
+       "tool_advertisement",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "advertised": 51,
+         "catalog": "stubs",
+         "deferred_active": true,
+         "profile": "full",
+         "registered_total": 51,
+         "source": "auto → enabled (local provider, tier light)",
+         "stubs": 41
+        }
+       },
+       null,
+       null,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       null,
+       null,
+       null,
+       "<node>",
+       null,
+       null
+      ],
+      [
+       "<uuid:42>",
+       "<time>",
+       "context_compactor",
+       "summarize_span",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "context": {
+          "part": "1/1",
+          "session_id": "desktop:parity-compact",
+          "span_messages": 6
+         },
+         "output_chars": 115
+        }
+       },
+       150,
+       34,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       null,
+       0,
+       null,
+       "<node>",
+       "local",
+       null
+      ],
+      [
+       "<uuid:12>",
+       "<time>",
+       "agent_loop",
+       "loop_round",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       7505,
+       8,
+       0,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       5458,
+       null,
+       "<node>",
+       "local",
+       null
+      ]
+     ]
+    },
+    "tool_calls": {
+     "columns": [
+      "id",
+      "timestamp",
+      "model",
+      "tool_name",
+      "success",
+      "retries",
+      "latency_ms",
+      "error_type",
+      "error_detail",
+      "raw_model_output",
+      "parsed_tool_call",
+      "is_golden",
+      "repairs",
+      "served_model",
+      "session_id",
+      "tool_schema",
+      "node_id",
+      "turn_id",
+      "round_index",
+      "tool_use_id",
+      "repair_kind",
+      "raw_before_repair",
+      "retry_index",
+      "result_summary"
+     ],
+     "rows": []
+    },
+    "tool_sets": {
+     "columns": [
+      "tool_set_hash",
+      "tool_names",
+      "tool_count",
+      "created_at"
+     ],
+     "rows": [
+      [
+       "ace59500b5eb5a30",
+       {
+        "$json": [
+         "agent",
+         "anatomy",
+         "ask_user",
+         "bash",
+         "browser",
+         "cron_create",
+         "cron_delete",
+         "cron_list",
+         "dashboard",
+         "download_file",
+         "edit_file",
+         "github_search",
+         "glob",
+         "grep",
+         "image_generate",
+         "lcm_describe",
+         "lcm_expand",
+         "lcm_expand_query",
+         "lcm_grep",
+         "memory",
+         "message",
+         "notebook_edit",
+         "read_file",
+         "sentinel_status",
+         "sessions_list",
+         "sessions_send",
+         "sessions_spawn",
+         "skill",
+         "symbiote_graft",
+         "symbiote_harvest",
+         "symbiote_scout",
+         "symbiote_status",
+         "task_create",
+         "task_get",
+         "task_list",
+         "task_output",
+         "task_stop",
+         "task_update",
+         "todo_write",
+         "tool_search",
+         "tts",
+         "vault_read",
+         "vault_search",
+         "video_generate",
+         "web_fetch",
+         "web_search",
+         "wiki_compile",
+         "wiki_lint",
+         "wiki_query",
+         "write_file",
+         "youtube_transcript"
+        ]
+       },
+       51,
+       "<time>"
+      ]
+     ]
+    },
+    "turns": {
+     "columns": [
+      "turn_id",
+      "session_id",
+      "coding_run_id",
+      "surface",
+      "mode",
+      "started_at",
+      "ended_at",
+      "rounds",
+      "total_prompt_tokens",
+      "total_completion_tokens",
+      "models_used",
+      "tools_used",
+      "not_run_calls",
+      "first_prose_round",
+      "terminal_kind",
+      "forced_stop_reason",
+      "task_class",
+      "outcome",
+      "outcome_source",
+      "outcome_at"
+     ],
+     "rows": [
+      [
+       "<turn:1>",
+       "desktop:parity-compact",
+       null,
+       "beacon",
+       "agent",
+       "<time>",
+       "<time>",
+       1,
+       7462,
+       3,
+       {
+        "$json": [
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+        ]
+       },
+       {
+        "$json": []
+       },
+       0,
+       0,
+       "prose",
+       null,
+       null,
+       null,
+       null,
+       null
+      ],
+      [
+       "<turn:2>",
+       "desktop:parity-compact",
+       null,
+       "beacon",
+       "agent",
+       "<time>",
+       "<time>",
+       1,
+       7492,
+       3,
+       {
+        "$json": [
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+        ]
+       },
+       {
+        "$json": []
+       },
+       0,
+       0,
+       "prose",
+       null,
+       null,
+       null,
+       null,
+       null
+      ],
+      [
+       "<turn:3>",
+       "desktop:parity-compact",
+       null,
+       "beacon",
+       "agent",
+       "<time>",
+       "<time>",
+       1,
+       7506,
+       3,
+       {
+        "$json": [
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+        ]
+       },
+       {
+        "$json": []
+       },
+       0,
+       0,
+       "prose",
+       null,
+       null,
+       "accepted_user",
+       "user_signal",
+       "<time>"
+      ],
+      [
+       "<turn:4>",
+       "desktop:parity-compact",
+       null,
+       "beacon",
+       "agent",
+       "<time>",
+       "<time>",
+       1,
+       7505,
+       8,
+       {
+        "$json": [
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
+        ]
+       },
+       {
+        "$json": []
+       },
+       0,
+       0,
+       "prose",
+       null,
+       null,
+       null,
+       null,
+       null
+      ]
+     ]
+    }
+   }
+  }
+ }
+}

@@ -150,14 +150,15 @@ async def test_context_says_which_part_could_not_be_checked(py_project):
 @pytest.mark.asyncio
 async def test_unreadable_file_is_not_reported_as_symbol_not_found(py_project, monkeypatch):
     root, src = py_project
-    real_read_text = Path.read_text
+    from prometheus.security import safe_fs
+    real_read_text = safe_fs.read_text
 
-    def deny(self, *a, **kw):
-        if self.resolve() == src.resolve():
+    def deny(path, *a, **kw):                      # the tool reads through safe_fs (no links followed)
+        if Path(path).resolve() == src.resolve():
             raise PermissionError("denied")
-        return real_read_text(self, *a, **kw)
+        return real_read_text(path, *a, **kw)
 
-    monkeypatch.setattr(Path, "read_text", deny)
+    monkeypatch.setattr(safe_fs, "read_text", deny)
     result = await _run(LSPOrchestrator(), ToolExecutionContext(cwd=root), action="definition", file=str(src), symbol="foo")
 
     assert result.is_error

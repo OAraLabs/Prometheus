@@ -42,6 +42,10 @@ from prometheus.providers.base import (
 from prometheus.telemetry.tracker import ToolCallTelemetry
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult
 from prometheus.permissions.checker import SecurityGate
+from prometheus.permissions.approver import in_process
+
+#: Who answers in these tests: an in-process caller (W4 records it).
+BY = in_process("test")
 
 pytestmark = pytest.mark.integration
 
@@ -1319,7 +1323,7 @@ class TestSprint15cApprovalQueue:
             await asyncio.sleep(0.05)
             pending = queue.list_pending()
             assert len(pending) == 1
-            await queue.approve(pending[0].request_id)
+            await queue.approve(pending[0].request_id, by=BY)
             return await task
 
         result = asyncio.run(_test())
@@ -2151,9 +2155,16 @@ class TestSprint18AnatomyWiring:
             prompt = build_runtime_system_prompt(cwd=str(tmp_path))
 
         static, _ = prompt.split(SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
-        # The real hostname should appear in the static section via ANATOMY.md
-        assert state.hostname in static
+        # The section arrives with what the machine can do, but not its name:
+        # the model reads "this machine" (infra/model_view.py). A hostname that
+        # local_names() skips (loopback, under 3 characters) stays readable.
+        from prometheus.infra.model_view import local_names
+
         assert "## Infrastructure" in static
+        assert state.cpu[:40] in static
+        if state.hostname.lower() in local_names():
+            assert state.hostname not in static
+            assert "| this machine | Host |" in static
 
     def test_update_active_preserves_architecture(self, tmp_path: Path) -> None:
         """AnatomyWriter.update_active_section updates VRAM without clobbering other sections."""
@@ -5286,7 +5297,9 @@ class TestCircuitBreakerDiagnosis:
         adapter = MagicMock()
         adapter.tier = "off"
         ctx = LoopContext(
-            provider=MagicMock(),
+            # Named, not a bare MagicMock: a CLOUD provider at tier off is
+            # retried at off, never bumped (WP-X.41). This pins the local case.
+            provider=MagicMock(provider_name="llama_cpp"),
             model="test-model",
             system_prompt="",
             max_tokens=256,
@@ -5708,7 +5721,7 @@ class TestLcmContextResolver:
         from prometheus.sentinel.golden_trace_exporter import lcm_context_resolver
 
         class _Boom:
-            def get_messages(self, *a, **kw):
+            def messages_before(self, *a, **kw):
                 raise RuntimeError("db gone")
 
         resolver = lcm_context_resolver(_Boom())
@@ -5809,8 +5822,11 @@ class _FakeConvStore:
     def __init__(self, messages_by_session: dict[str, list]):
         self._by_session = messages_by_session
 
-    def get_messages(self, session_id: str, limit: int = 500, **kw):
-        return self._by_session.get(session_id, [])[:limit]
+    def messages_before(self, session_id: str, timestamp: float, *, limit: int):
+        # NOT filtered by time, so the resolver's own strictly-before check
+        # is what these tests exercise. The real store's read is covered by
+        # tests/test_golden_trace_context_window.py.
+        return self._by_session.get(session_id, [])[-limit:]
 
 
 def _conv_store_for(session_id: str, *, at: float | None = None) -> _FakeConvStore:
@@ -6449,7 +6465,7 @@ class TestSunriseAgentLoopHooksList:
 
 
 class TestSunriseSkillRefiner:
-    """SkillRefiner.from_config gating + maybe_refine_recent hook integration."""
+    """SkillRefiner.from_config gating + maybe_refine_loaded hook integration."""
 
     def test_from_config_returns_none_when_disabled(self, tmp_path):
         """from_config returns None when skill_refinement_enabled is False."""
@@ -6477,8 +6493,14 @@ class TestSunriseSkillRefiner:
         assert result is not None
         assert result._model == "test-model"
 
-    def test_maybe_refine_recent_picks_newest_skill(self, tmp_path, monkeypatch):
-        """maybe_refine_recent finds the most recently modified auto-skill."""
+    def test_maybe_refine_loaded_refines_the_loaded_skill_not_the_newest(
+        self, tmp_path, monkeypatch
+    ):
+        """The hook refines the auto skill the task LOADED — never "the newest file".
+
+        maybe_refine_recent used to pick the most recently modified auto skill
+        after any 3+ call task; see tests/test_skill_refiner_loaded_only.py.
+        """
         import time
         from prometheus.learning.skill_refiner import SkillRefiner
 
@@ -6487,7 +6509,7 @@ class TestSunriseSkillRefiner:
         old = auto_dir / "old-skill.md"
         new = auto_dir / "new-skill.md"
         old.write_text("---\nname: old\n---\nold")
-        time.sleep(0.05)  # ensure mtime ordering
+        time.sleep(0.05)  # new is the newest file; the old heuristic picked it
         new.write_text("---\nname: new\n---\nnew")
 
         captured: dict[str, Any] = {}
@@ -6501,15 +6523,19 @@ class TestSunriseSkillRefiner:
         monkeypatch.setattr(SkillRefiner, "maybe_refine", fake_maybe_refine)
 
         refiner = SkillRefiner(MagicMock(), auto_dir=auto_dir, min_tool_calls=2)
-        trace = [{"tool_name": "Bash"}, {"tool_name": "Read"}, {"tool_name": "Edit"}]
-        ok = asyncio.run(refiner.maybe_refine_recent("did the thing", trace))
+        trace = [
+            {"tool_name": "skill", "tool_input": {"name": "old"}, "is_error": False},
+            {"tool_name": "Read", "tool_input": {}, "is_error": False},
+            {"tool_name": "Edit", "tool_input": {}, "is_error": False},
+        ]
+        ok = asyncio.run(refiner.maybe_refine_loaded("did the thing", trace, "done"))
         assert ok is True
-        assert captured["path"] == new
+        assert captured["path"] == old
         assert captured["trace_len"] == 3
         assert captured["outcome"] == "did the thing"
 
-    def test_maybe_refine_recent_skips_short_traces(self, tmp_path):
-        """maybe_refine_recent returns False if trace is below threshold."""
+    def test_maybe_refine_loaded_skips_short_traces(self, tmp_path):
+        """maybe_refine_loaded returns False if trace is below threshold."""
         from prometheus.learning.skill_refiner import SkillRefiner
 
         auto_dir = tmp_path / "auto"
@@ -6517,18 +6543,20 @@ class TestSunriseSkillRefiner:
         (auto_dir / "skill.md").write_text("---\nname: x\n---\nbody")
 
         refiner = SkillRefiner(MagicMock(), auto_dir=auto_dir, min_tool_calls=5)
-        ok = asyncio.run(refiner.maybe_refine_recent("task", [{"tool_name": "Bash"}]))
+        trace = [{"tool_name": "skill", "tool_input": {"name": "x"}, "is_error": False}]
+        ok = asyncio.run(refiner.maybe_refine_loaded("task", trace, "done"))
         assert ok is False
 
-    def test_maybe_refine_recent_skips_empty_dir(self, tmp_path):
-        """maybe_refine_recent returns False when auto_dir is empty."""
+    def test_maybe_refine_loaded_skips_empty_dir(self, tmp_path):
+        """maybe_refine_loaded returns False when auto_dir is empty."""
         from prometheus.learning.skill_refiner import SkillRefiner
 
         auto_dir = tmp_path / "auto"
         auto_dir.mkdir()
         refiner = SkillRefiner(MagicMock(), auto_dir=auto_dir, min_tool_calls=1)
-        trace = [{"tool_name": "Bash"}, {"tool_name": "Read"}]
-        ok = asyncio.run(refiner.maybe_refine_recent("task", trace))
+        trace = [{"tool_name": "skill", "tool_input": {"name": "x"}, "is_error": False},
+                 {"tool_name": "Read", "tool_input": {}, "is_error": False}]
+        ok = asyncio.run(refiner.maybe_refine_loaded("task", trace, "done"))
         assert ok is False
 
 
@@ -7059,7 +7087,6 @@ class TestSunriseGEPAEngineWiring:
         opt = GEPAOptimizer(
             provider=None,
             config={"gepa_enabled": False},
-            trajectories_dir=tmp_path / "trajectories",
             skills_auto_dir=tmp_path / "skills" / "auto",
         )
         engine = GEPAEngine(optimizer=opt, signal_bus=bus, config={
@@ -7102,7 +7129,6 @@ class TestSunriseGEPAEngineWiring:
         opt = GEPAOptimizer(
             provider=None,
             config={"gepa_enabled": False},
-            trajectories_dir=tmp_path / "trajectories",
             skills_auto_dir=tmp_path / "skills" / "auto",
         )
         engine = GEPAEngine(optimizer=opt, signal_bus=bus, config={
@@ -7132,7 +7158,6 @@ class TestSunriseGEPAEngineWiring:
         opt = GEPAOptimizer(
             provider=None,
             config={"gepa_enabled": False},  # disabled → fast cycle
-            trajectories_dir=tmp_path / "trajectories",
             skills_auto_dir=tmp_path / "skills" / "auto",
         )
         engine = GEPAEngine(optimizer=opt, signal_bus=bus, config={
@@ -7660,18 +7685,27 @@ class TestVisibleMemorySkillsWiring:
         """test_curator_writes_report + test_curator_archives_dont_delete"""
         import asyncio
         import time as _t
-        import os
         from prometheus.learning.skill_state import SkillStateStore
         from prometheus.learning.curator import Curator
         from prometheus.providers.base import ApiTextDeltaEvent
+
+        from prometheus.telemetry.tracker import (
+            SKILL_LOAD_OPERATION,
+            SKILL_LOAD_SUBSYSTEM,
+            ToolCallTelemetry,
+        )
 
         auto = tmp_path / "skills" / "auto"
         auto.mkdir(parents=True)
         (auto / "a.md").write_text("---\nname: a\n---\n# A\n")
         (auto / "b.md").write_text("---\nname: b\n---\n# B\n")
-        # Make 'a' old enough to be archived by mtime.
-        old_t = _t.time() - 200 * 86400
-        os.utime(auto / "a.md", (old_t, old_t))
+        # Make 'a' old enough to be archived: its last LOAD was 200 days ago
+        # (the Curator ages on loads now, not on file mtime).
+        tel = ToolCallTelemetry(tmp_path / "t.db")
+        tel.record_run(SKILL_LOAD_SUBSYSTEM, SKILL_LOAD_OPERATION, "success",
+                       summary={"skill": "a", "source": "auto", "file": "a"})
+        tel._conn.execute("UPDATE subsystem_runs SET timestamp = ?",
+                          (_t.time() - 200 * 86400,))
 
         class P:
             async def stream_message(self, req):
@@ -7686,6 +7720,7 @@ class TestVisibleMemorySkillsWiring:
             reports_dir=tmp_path / "curator",
             state_store=SkillStateStore(tmp_path / "_state.json"),
             interval_seconds=60,
+            telemetry=tel,
         )
         run = asyncio.run(c.run_once())
 
@@ -7950,10 +7985,13 @@ class TestVisibleMemorySkillsWiring:
             assert hasattr(TelegramAdapter, attr), f"missing {attr}"
 
     def test_skills_list_includes_auto_state(self, tmp_path, monkeypatch):
-        """test_skills_list_includes_usage — /skills list reflects mtime + state."""
+        """test_skills_list_includes_usage — /skills list reflects the file date + state
+        when no load counter is wired (the counter path: test_skills_last_used.py)."""
         # Redirect config dir so the test doesn't read the real ~/.prometheus.
         from prometheus.config import paths
         monkeypatch.setattr(paths, "get_config_dir", lambda: tmp_path)
+        # Another test may leave a process-wide telemetry handle set.
+        monkeypatch.setattr("prometheus.telemetry.tracker.get_telemetry_handle", lambda: None)
 
         auto = tmp_path / "skills" / "auto"
         auto.mkdir(parents=True)
@@ -7963,7 +8001,7 @@ class TestVisibleMemorySkillsWiring:
         from prometheus.gateway import commands
         out = commands.cmd_skills_auto_list()
         assert "hello" in out
-        assert "d ago" in out  # mtime annotation present
+        assert "modified" in out and "d ago" in out  # the file date, labelled as one
 
     def test_curator_run_immediate_returns_report(self, tmp_path):
         """test_curator_run_immediate_returns_report — `/curator run` summary."""

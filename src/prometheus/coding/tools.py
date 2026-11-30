@@ -23,13 +23,16 @@ otherwise kill the edit→test→re-edit cycle the whole sprint exists to build)
 from __future__ import annotations
 
 import fnmatch
+import functools
 import logging
 import re
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from prometheus.security import safe_fs
 from prometheus.coding.sandbox import Sandbox, SandboxViolation
+from prometheus.security.shell_floor import ShellFloorRefused
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult
 
 log = logging.getLogger(__name__)
@@ -49,6 +52,25 @@ def _numbered(text: str, start: int = 1) -> str:
 
 def _violation(exc: SandboxViolation) -> ToolResult:
     return ToolResult(output=f"SANDBOX VIOLATION: {exc}", is_error=True)
+
+
+_ANY_DIRS = "\ue000"  # private-use char: never in a real pattern
+
+
+@functools.lru_cache(maxsize=256)
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """fnmatch's regex for *pattern*, with each ``**/`` also matching zero directories.
+
+    fnmatch alone reads ``**/`` as ``*/``, which needs a ``/`` in the path, so
+    ``**/*.py`` missed ``export.py`` and ``src/**/*.py`` missed ``src/calc.py``.
+    Everything else (``*`` spanning ``/``, ``?``, ``[...]``) stays fnmatch's.
+    """
+    rx = fnmatch.translate(pattern.replace("**/", _ANY_DIRS))
+    return re.compile(rx.replace(_ANY_DIRS, "(?:.*/)?"))
+
+
+def _glob_match(rel: str, pattern: str) -> bool:
+    return _glob_regex(pattern).match(rel) is not None
 
 
 def _iter_files(root: Path):
@@ -122,8 +144,10 @@ class CodeViewTool(BaseTool):
                 is_error=True,
             )
 
+        # The path the sandbox resolved, read through no link (security/safe_fs.py, GHSA-wgcv-xw9m-9q9q): a command
+        # still running from code_run could swap a folder for a link between the check and the read.
         try:
-            text = real.read_text(encoding="utf-8", errors="replace")
+            text = safe_fs.read_text(real, errors="replace")
         except OSError as exc:
             return ToolResult(output=f"READ FAILED: {exc}", is_error=True)
 
@@ -203,7 +227,10 @@ class CodeStrReplaceTool(BaseTool):
                 is_error=True,
             )
 
-        text = real.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = safe_fs.read_text(real, errors="replace")   # through no link, as code_view
+        except OSError as exc:
+            return ToolResult(output=f"READ FAILED: {exc}", is_error=True)
         count = text.count(arguments.old_str)
         if count == 0:
             return ToolResult(
@@ -226,7 +253,10 @@ class CodeStrReplaceTool(BaseTool):
             )
 
         new_text = text.replace(arguments.old_str, arguments.new_str, 1)
-        real.write_text(new_text, encoding="utf-8")
+        try:
+            safe_fs.write_text(real, new_text, create_parents=False)   # through no link
+        except OSError as exc:
+            return ToolResult(output=f"WRITE FAILED: {exc}", is_error=True)
 
         # Show the edited region so the model can verify without re-viewing.
         offset = new_text.index(arguments.new_str) if arguments.new_str else 0
@@ -271,7 +301,7 @@ class CodeCreateTool(BaseTool):
             real = self._sandbox.resolve(arguments.path)
         except SandboxViolation as exc:
             return _violation(exc)
-        if real.exists():
+        if safe_fs.exists(real):
             return ToolResult(
                 output=(
                     f"ALREADY EXISTS: {arguments.path!r}. Nothing was written. "
@@ -279,8 +309,10 @@ class CodeCreateTool(BaseTool):
                 ),
                 is_error=True,
             )
-        real.parent.mkdir(parents=True, exist_ok=True)
-        real.write_text(arguments.content, encoding="utf-8")
+        try:
+            safe_fs.write_text(real, arguments.content)   # through no link, folders made one level at a time
+        except OSError as exc:
+            return ToolResult(output=f"WRITE FAILED: {exc}", is_error=True)
         return ToolResult(
             output=f"OK — created {arguments.path} "
             f"({len(arguments.content)} chars, "
@@ -331,12 +363,16 @@ class CodeGrepTool(BaseTool):
         hits: list[str] = []
         for f in _iter_files(root):
             rel = f.relative_to(root).as_posix()
-            if not fnmatch.fnmatch(rel, arguments.path_glob):
+            if not _glob_match(rel, arguments.path_glob):
                 continue
             try:
                 if f.stat().st_size > _GREP_FILE_SIZE_CAP:
                     continue
-                text = f.read_text(encoding="utf-8")
+                # Read through no link, and only inside the jail: a name the walk listed may lead elsewhere by now.
+                real = f.resolve()
+                if not real.is_relative_to(root.resolve()):
+                    continue
+                text = safe_fs.read_text(real)
             except (OSError, UnicodeDecodeError):
                 continue
             for i, line in enumerate(text.splitlines(), 1):
@@ -382,7 +418,7 @@ class CodeGlobTool(BaseTool):
         matches = sorted(
             f.relative_to(root).as_posix()
             for f in _iter_files(root)
-            if fnmatch.fnmatch(f.relative_to(root).as_posix(), arguments.pattern)
+            if _glob_match(f.relative_to(root).as_posix(), arguments.pattern)
         )
         if not matches:
             return ToolResult(output=f"NO FILES match {arguments.pattern!r}")
@@ -438,6 +474,9 @@ class CodeRunTool(BaseTool):
             )
         except SandboxViolation as exc:
             return _violation(exc)
+        except ShellFloorRefused as exc:
+            # Required and unavailable: nothing ran. The text names the fix.
+            return ToolResult(output=str(exc), is_error=True)
         except OSError as exc:
             return ToolResult(output=f"SPAWN FAILED: {exc}", is_error=True)
 

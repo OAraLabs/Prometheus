@@ -32,6 +32,7 @@ from prometheus.providers.stub import (
     RETRYABLE_STATUS_CODES,
     _build_openai_messages,
     _parse_assistant_message,
+    _unreadable_call_ids,
 )
 
 log = logging.getLogger(__name__)
@@ -41,6 +42,15 @@ log = logging.getLogger(__name__)
 # trailing segment only, so Gemini's /v1beta/openai base (final segment
 # "openai") keeps the historical behavior.
 _VERSIONED_BASE_RE = re.compile(r"/v\d+[a-z0-9]*$")
+
+
+def models_url(base_url: str) -> str:
+    """``/models`` under a base by the same rule as :func:`_chat_completions_url`: a base ending in a version segment
+    is the API root (``…/v1`` → ``…/v1/models``), anything else gets ``/v1/models``."""
+    base = base_url.rstrip("/")
+    if _VERSIONED_BASE_RE.search(base):
+        return f"{base}/models"
+    return f"{base}/v1/models"
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -60,20 +70,21 @@ def _chat_completions_url(base_url: str) -> str:
     return f"{base}/v1/chat/completions"
 
 
-def _native_tool_choice(tool_choice: object) -> object:
+def _native_tool_choice(tool_choice: object, *, provider_name: str = "") -> object:
     """Map the engine's per-call tool_choice to the OpenAI-compatible native param.
 
-    force-search (IGNITION): replaces the historical hardcode — for "auto" it
-    returns the exact same ``"auto"`` string, so the default path serializes
-    byte-identically to before. ``required`` -> ``"required"``; ``{"tool": X}``
-    -> ``{"type": "function", "function": {"name": X}}``.
-
-    Fail-loud guard: any other value raises. "none" never reaches here on the
-    engine path (run_loop sends no tools, so this block is skipped). A silent
-    degrade-to-auto or dropped key would defeat a forced turn invisibly.
+    MiMo only supports ``tool_choice="auto"`` and silently removes other
+    values. Refuse forced choices for MiMo instead of pretending the directive
+    was enforced when the server may choose not to call a tool.
     """
     if tool_choice == "auto" or tool_choice is None:
         return "auto"
+    if provider_name.casefold() == "mimo":
+        raise ValueError(
+            "MiMo only supports tool_choice='auto'; forced tool calls are not "
+            "supported by this provider. Use a provider that supports forced "
+            "tool choice, or allow automatic tool selection."
+        )
     if tool_choice == "required":
         return "required"
     if isinstance(tool_choice, dict) and isinstance(tool_choice.get("tool"), str) and tool_choice["tool"]:
@@ -169,7 +180,7 @@ class OpenAICompatProvider(ModelProvider):
         base_url: str,
         api_key: "str | Callable[[], str | None]",
         model: str = "",
-        default_max_tokens: int = 4096,
+        route_max_tokens: int | None = None,
         timeout: float = 120.0,
         provider_name: str = "",
         vision: bool = False,
@@ -198,7 +209,11 @@ class OpenAICompatProvider(ModelProvider):
         # at construction — providers here are long-lived and cached.
         self._api_key = api_key
         self._model = model
-        self._default_max_tokens = default_max_tokens
+        # The route's max_tokens (see ModelProvider.route_max_tokens). It used
+        # to be a fallback for a request that named no limit, and the loop's
+        # request always named 4096, so a configured value never reached the
+        # wire. The output-cap resolver reads it now.
+        self.route_max_tokens = route_max_tokens
         self._timeout = timeout
 
     def _resolve_bearer(self) -> str:
@@ -233,7 +248,7 @@ class OpenAICompatProvider(ModelProvider):
         payload: dict[str, Any] = {
             "model": request.model or self._model,
             "messages": messages,
-            "max_tokens": request.max_tokens or self._default_max_tokens,
+            "max_tokens": request.max_tokens or self.route_max_tokens or 4096,
             "stream": True,
             # SPRINT-loop-envelope (F1): OpenAI-compat servers only emit the
             # usage chunk when asked — without this the stream parser's
@@ -259,7 +274,9 @@ class OpenAICompatProvider(ModelProvider):
                 }
                 for t in request.tools
             ]
-            payload["tool_choice"] = _native_tool_choice(getattr(request, "tool_choice", "auto"))
+            payload["tool_choice"] = _native_tool_choice(
+                getattr(request, "tool_choice", "auto"), provider_name=self.provider_name
+            )
 
         # Build URL — version-suffixed bases (/v1, /v4, /v1beta) already name
         # the API root; everything else gets the /v1 prefix.
@@ -283,6 +300,7 @@ class OpenAICompatProvider(ModelProvider):
         cache_write: int | None = None
         input_tokens = 0
         output_tokens = 0
+        served_model: str | None = None
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             async with client.stream(
@@ -343,6 +361,11 @@ class OpenAICompatProvider(ModelProvider):
                     except json.JSONDecodeError:
                         continue
 
+                    # What served this call, as the service names it on every
+                    # chunk (WP-X.21 T12a). A cloud alias can resolve to a
+                    # dated snapshot; the requested name stays in `model`.
+                    served_model = chunk.get("model") or served_model
+
                     if "usage" in chunk:
                         u = chunk["usage"] or {}
                         input_tokens = u.get("prompt_tokens", 0)
@@ -399,4 +422,6 @@ class OpenAICompatProvider(ModelProvider):
             ),
             stop_reason=finish_reason,
             dropped_malformed=dropped_malformed,
+            unreadable_tool_calls=_unreadable_call_ids(final_choice, finish_reason),
+            served_model=served_model,
         )

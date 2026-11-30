@@ -60,8 +60,8 @@ def get_config_file_path() -> Path:
     return get_config_dir() / _CONFIG_FILE_NAME
 
 
-def get_data_dir() -> Path:
-    """Return the data directory for caches, history, etc.
+def data_dir_path() -> Path:
+    """Where the data directory IS. Creates nothing — see :func:`config_dir_path`.
 
     Resolution order:
     1. PROMETHEUS_DATA_DIR environment variable
@@ -69,10 +69,16 @@ def get_data_dir() -> Path:
     """
     env_dir = os.environ.get("PROMETHEUS_DATA_DIR")
     if env_dir:
-        data_dir = Path(env_dir)
-    else:
-        data_dir = get_config_dir() / "data"
+        return Path(env_dir)
+    return config_dir_path() / "data"
 
+
+def get_data_dir() -> Path:
+    """Return the data directory for caches, history, etc., creating it if needed.
+
+    The location comes from :func:`data_dir_path`; this adds the ``mkdir``.
+    """
+    data_dir = data_dir_path()
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
 
@@ -191,6 +197,15 @@ def get_lcm_db_path() -> Path:
     return get_data_dir() / _LCM_DB_NAME
 
 
+def lcm_db_path() -> Path:
+    """Where :func:`get_lcm_db_path` resolves, creating nothing.
+
+    For readers that must leave no directory behind when there is no store
+    yet — ``oara gepa dry-run`` reports on a box without creating state on it.
+    """
+    return data_dir_path() / _LCM_DB_NAME
+
+
 def get_legacy_lcm_db_path() -> Path:
     """Return the pre-2026-08-12 config-root ``lcm.db``.
 
@@ -206,6 +221,15 @@ def get_legacy_lcm_db_path() -> Path:
     for the test that pins the decision as deliberate.
     """
     return get_config_dir() / _LCM_DB_NAME
+
+
+def legacy_lcm_db_path() -> Path:
+    """Where :func:`get_legacy_lcm_db_path` resolves, creating nothing.
+
+    ``oara scrub`` reads the legacy file too (its ``checkpoints`` table can hold
+    conversation messages), and its dry run must leave no directory behind.
+    """
+    return config_dir_path() / _LCM_DB_NAME
 
 
 def get_project_config_dir(cwd: str | Path) -> Path:
@@ -237,6 +261,17 @@ def get_workspace_dir() -> Path:
     return workspace_dir
 
 
+def node_dir_path() -> Path:
+    """Where the node-identity directory IS. Creates nothing.
+
+    ``PROMETHEUS_NODE_DIR``, else ``<config dir>/node``. Use this for QUESTIONS ("is there a key
+    yet?"), and :func:`get_node_dir` only when about to write: an unauthenticated request that asks
+    where a key lives must not create the directory it lives in.
+    """
+    env_dir = os.environ.get("PROMETHEUS_NODE_DIR")
+    return Path(env_dir) if env_dir else config_dir_path() / "node"
+
+
 def get_node_dir() -> Path:
     """Return the node-identity directory (~/.prometheus/node), mode 0700.
 
@@ -249,11 +284,7 @@ def get_node_dir() -> Path:
     0700 because it holds private-key material; the mode is enforced only
     at creation (a deliberate later chmod by the operator is theirs to own).
     """
-    env_dir = os.environ.get("PROMETHEUS_NODE_DIR")
-    if env_dir:
-        node_dir = Path(env_dir)
-    else:
-        node_dir = get_config_dir() / "node"
+    node_dir = node_dir_path()
 
     if not node_dir.exists():
         node_dir.mkdir(parents=True)

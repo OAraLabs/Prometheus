@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **405** of
+Every key in `config/prometheus.yaml.default` — **484** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -35,14 +35,13 @@ none either — the key is documented so its absence is visible.
 | `model.verify_thinking_suppression` | `warn` |
 | `model.max_tool_iterations` | `500` |
 | `model.max_tool_iterations_cloud` | `500` |
-| `model.fallback_provider` | `ollama` |
-| `model.fallback_url` | `http://localhost:11434` |
+| `model.max_turns` | `500` |
 | `compaction` | *(section)* |
 | `compaction.enabled` | `True` |
 | `compaction.max_summary_tokens` | `512` |
 | `compaction.protect_recent_turns` | `8` |
 | `compaction.reserve_tokens` | `4096` |
-| `compaction.threshold_pct` | `0.75` |
+| `compaction.threshold_pct` | `0.8` |
 | `checkpoints` | *(section)* |
 | `checkpoints.enabled` | `True` |
 | `checkpoints.max_file_bytes` | `2000000` |
@@ -54,10 +53,8 @@ none either — the key is documented so its absence is visible.
 | `sessions.rehydrate` | `False` |
 | `context` | *(section)* |
 | `context.effective_limit` | `24000` |
-| `context.compression_trigger` | `0.75` |
 | `context.tool_result_max` | `4000` |
 | `context.tool_results_turn_budget` | `8000` |
-| `context.reserved_output` | `2000` |
 | `context.fresh_tail_count` | `32` |
 | `context.microcompact_after_turns` | `3` |
 | `context.microcompact_keep_chars` | `200` |
@@ -71,21 +68,24 @@ none either — the key is documented so its absence is visible.
 | `tools` | *(section)* |
 | `tools.deferred_loading` | *(section)* |
 | `tools.deferred_loading.enabled` | `auto` |
-| `tools.deferred_loading.always_loaded` | `['bash', 'task_create', 'read_file', 'write_file', 'edit_file', 'grep', 'glob', 'tool_search', 'web_search', 'web_fetch', 'memory']` |
+| `tools.deferred_loading.local_catalog` | `stubs` |
+| `tools.deferred_loading.always_loaded` | `['bash', 'task_create', 'read_file', 'write_file', 'edit_file', 'grep', 'glob', 'tool_search', 'skill', 'web_search', 'web_fetch', 'memory']` |
 | `tools.deferred_loading.mcp_always_deferred` | `False` |
 | `tools.deferred_loading.search_mcp` | `True` |
 | `adapter` | *(section)* |
 | `adapter.adaptive_strictness` | `False` |
 | `adapter.strictness_window` | `100` |
 | `adapter.strictness_threshold` | `0.8` |
+| `adapter.model_tiers` | `{}` *(open map)* |
 | `adapter.unwrap_dict_args` | *(empty — no code default)* |
 | `security` | *(section)* |
 | `security.permission_mode` | `default` |
 | `security.workspace_root` | `~/.prometheus/workspace` |
 | `security.dashboard_tool_bind_host` | `127.0.0.1` |
 | `security.denied_commands` | `['DROP TABLE']` |
-| `security.denied_paths` | `['/etc', '/sys', '/boot', '/*/.ssh', '/*/.gnupg', '/*/.config/*/*env']` |
-| `security.bash_confinement` | `off` |
+| `security.denied_paths` | `['/etc', '/sys', '/boot', '/*/.ssh', '/*/.gnupg', '/*/.config/*/*env', '/*/Library/Application Support/Prometheus/pairing', '/*/.local/share/prometheus/pairing', '/*/.prometheus/data/devices.db*', '/*/.prometheus/data/cron_jobs.json*', '/*/.prometheus/data/cron_history.jsonl*', '/*/.prometheus/data/cron_undelivered.jsonl*', '/*/.prometheus/data/cron_scheduler.pid*', '/*/.prometheus/node', '/*/.prometheus/data/mcp_servers.json*', '/*/.prometheus/xai_oauth.json*', '/*/.prometheus/data/pause.json*', '/*/.config/prometheus']` |
+| `security.bash_confinement` | `auto` |
+| `security.bash_allow_ssh` | `False` |
 | `security.bash_write_confinement` | `auto` |
 | `security.bash_write_allow` | `[]` |
 | `security.bash_max_file_gb` | `8` |
@@ -98,17 +98,16 @@ none either — the key is documented so its absence is visible.
 | `security.approval_queue` | *(section)* |
 | `security.approval_queue.enabled` | `False` |
 | `security.approval_queue.timeout_seconds` | `1800` |
+| `security.grants` | `[]` |
 | `security.allowed_commands` | `[]` |
 | `infrastructure` | *(section)* |
 | `infrastructure.archive_enabled` | `True` |
 | `infrastructure.telemetry_enabled` | `True` |
-| `infrastructure.gpu_host` | `` |
-| `infrastructure.mini_host` | `` |
-| `infrastructure.mini_port` | `8005` |
 | `gateway` | *(section)* |
 | `gateway.telegram_enabled` | `False` |
 | `gateway.telegram_token` | `` |
 | `gateway.allowed_chat_ids` | `[]` |
+| `gateway.owner_user_ids` | `[]` |
 | `gateway.proxy_url` | *(empty — no code default)* |
 | `gateway.heartbeat_interval` | `30` |
 | `gateway.cron_enabled` | `True` |
@@ -119,7 +118,7 @@ none either — the key is documented so its absence is visible.
 | `gateway.media.max_file_size_mb` | `20` |
 | `gateway.media.cache_dir` | `~/.prometheus/cache/media` |
 | `gateway.media.allowed_image_types` | `['image/jpeg', 'image/png', 'image/gif', 'image/webp']` |
-| `gateway.media.allowed_audio_types` | `['audio/ogg', 'audio/mpeg', 'audio/wav']` |
+| `gateway.media.allowed_audio_types` | `['audio/ogg', 'audio/mpeg', 'audio/wav', 'audio/mp4', 'audio/webm']` |
 | `gateway.media.allowed_document_types` | `['application/pdf', 'text/plain', 'text/markdown', 'text/csv', 'text/html', 'text/javascript', 'text/x-python', 'text/x-shellscript', 'text/typescript', 'application/json', 'application/sql', 'application/toml', 'application/xml', 'application/x-yaml']` |
 | `gateway.media.cache_max_mb` | `512` |
 | `gateway.media.free_disk_floor_mb` | `1024` |
@@ -131,12 +130,14 @@ none either — the key is documented so its absence is visible.
 | `gateway.slack.bot_token` | `` |
 | `gateway.slack.app_token` | `` |
 | `gateway.slack.allowed_channels` | `[]` |
+| `gateway.slack.owner_user_ids` | `[]` |
 | `gateway.discord` | *(section)* |
 | `gateway.discord.enabled` | `False` |
 | `gateway.discord.token` | `` |
 | `gateway.discord.guild_ids` | `[]` |
 | `gateway.discord.channel_ids` | `[]` |
 | `gateway.discord.user_ids` | `[]` |
+| `gateway.discord.owner_user_ids` | `[]` |
 | `gateway.discord.skill_event_notifications` | `quiet` |
 | `gateway.discord.long_reply_threshold` | `800` |
 | `gateway.paperclip` | *(section)* |
@@ -162,15 +163,29 @@ none either — the key is documented so its absence is visible.
 | `whisper.model` | `base` |
 | `whisper.device` | `auto` |
 | `whisper.language` | `en` |
+| `whisper.url` | `` |
+| `stt` | *(section)* |
+| `stt.url` | `` |
+| `stt.api_key_env` | `` |
+| `stt.model` | `whisper-1` |
+| `stt.timeout_seconds` | `60` |
+| `tts` | *(section)* |
+| `tts.url` | `` |
+| `tts.api_key_env` | `` |
+| `tts.model` | `tts-1` |
+| `tts.voice` | `` |
+| `tts.timeout_seconds` | `60` |
+| `speech` | *(section)* |
+| `speech.settings` | *(section)* |
+| `speech.settings.allow_remote` | `False` |
+| `speech.backends` | *(section)* |
+| `speech.backends.stt` | `[]` |
+| `speech.backends.tts` | `[]` |
 | `router` | *(section)* |
 | `router.overrides` | *(section)* |
 | `router.overrides.enabled` | `True` |
 | `router.overrides.sticky` | `True` |
 | `router.fallback` | `[]` |
-| `router.auxiliary` | *(section)* |
-| `router.auxiliary.compression` | *(empty — no code default)* |
-| `router.auxiliary.summarization` | *(empty — no code default)* |
-| `router.auxiliary.vision` | *(empty — no code default)* |
 | `router.escalation` | *(section)* |
 | `router.escalation.as_subagent` | `True` |
 | `router.escalation.budget_usd` | `1.0` |
@@ -194,7 +209,7 @@ none either — the key is documented so its absence is visible.
 | `slash_commands.gemini` | *(section)* |
 | `slash_commands.gemini.provider` | `gemini` |
 | `slash_commands.gemini.api_key_env` | `GEMINI_API_KEY` |
-| `slash_commands.gemini.model` | `gemini-2.5-flash` |
+| `slash_commands.gemini.model` | `gemini-3.5-flash-lite` |
 | `slash_commands.xai` | *(section)* |
 | `slash_commands.xai.provider` | `xai` |
 | `slash_commands.xai.api_key_env` | `XAI_API_KEY` |
@@ -214,7 +229,7 @@ none either — the key is documented so its absence is visible.
 | `slash_commands.mimo` | *(section)* |
 | `slash_commands.mimo.provider` | `mimo` |
 | `slash_commands.mimo.api_key_env` | `MIMO_API_KEY` |
-| `slash_commands.mimo.model` | `mimo-v2.5-pro` |
+| `slash_commands.mimo.model` | `mimo-v2.6-pro` |
 | `slash_commands.qwen` | *(section)* |
 | `slash_commands.qwen.provider` | `qwen` |
 | `slash_commands.qwen.api_key_env` | `QWEN_API_KEY` |
@@ -229,6 +244,7 @@ none either — the key is documented so its absence is visible.
 | `learning.nudge_interval` | `15` |
 | `learning.auto_skill_creation` | `True` |
 | `learning.skill_min_tool_calls` | `3` |
+| `learning.skill_dedupe_threshold` | `0.8` |
 | `learning.skill_refinement_enabled` | `False` |
 | `learning.skill_refiner_model` | `default` |
 | `learning.curator_enabled` | `True` |
@@ -241,10 +257,12 @@ none either — the key is documented so its absence is visible.
 | `learning.gepa_enabled` | `False` |
 | `learning.gepa_max_skills_per_cycle` | `3` |
 | `learning.gepa_variants_per_skill` | `3` |
-| `learning.gepa_min_traces_required` | `10` |
+| `learning.gepa_min_loads` | `3` |
+| `learning.gepa_min_margin` | `0.15` |
 | `learning.gepa_judge_threshold` | `0.7` |
 | `learning.gepa_min_idle_minutes` | `10` |
 | `learning.gepa_max_frequency_hours` | `24` |
+| `learning.gepa_allow_hosted` | `False` |
 | `learning.gepa_model` | `default` |
 | `learning.live_recorder` | *(section)* |
 | `learning.live_recorder.enabled` | `True` |
@@ -319,6 +337,8 @@ none either — the key is documented so its absence is visible.
 | `sentinel.digest_lookback_hours` | `24` |
 | `sentinel.nudge_cooldown_minutes` | `60` |
 | `memory` | *(section)* |
+| `memory.extraction` | *(section)* |
+| `memory.extraction.enabled` | `True` |
 | `memory.recall` | *(section)* |
 | `memory.recall.enabled` | `True` |
 | `memory.recall.max_facts` | `6` |
@@ -328,8 +348,31 @@ none either — the key is documented so its absence is visible.
 | `web.enabled` | `True` |
 | `web.api_port` | `8005` |
 | `web.ws_port` | `8010` |
+| `web.tls_api_port` | `8006` |
+| `web.tls_ws_port` | `8011` |
+| `web.bind` | *(empty — no code default)* |
+| `web.trusted_proxies` | `[]` |
+| `web.identity_hosts` | `[]` |
+| `web.tailscale` | *(section)* |
+| `web.tailscale.enabled` | `False` |
+| `web.tailscale.name` | *(empty — no code default)* |
+| `web.tailscale.rest_port` | `443` |
+| `web.tailscale.ws_port` | `8443` |
 | `web.api_token` | *(empty — no code default)* |
 | `web.dashboard_port` | `3002` |
+| `pairing` | *(section)* |
+| `pairing.display_name` | `` |
+| `pairing.requests_enabled` | `True` |
+| `pairing.request_ttl_seconds` | `300` |
+| `pairing.max_pending` | `3` |
+| `pairing.max_pending_per_source` | `1` |
+| `pairing.max_requests_per_source_per_hour` | `10` |
+| `pairing.telegram_prompts` | `False` |
+| `network` | *(section)* |
+| `network.home_network` | `False` |
+| `network.allow_plaintext_lan` | `False` |
+| `discovery` | *(section)* |
+| `discovery.mdns` | `True` |
 | `push` | *(section)* |
 | `push.enabled` | `False` |
 | `push.apns` | *(section)* |
@@ -337,6 +380,9 @@ none either — the key is documented so its absence is visible.
 | `push.apns.key_id` | *(empty — no code default)* |
 | `push.apns.team_id` | *(empty — no code default)* |
 | `push.apns.topic` | *(empty — no code default)* |
+| `push.critical_tools` | *(empty — no code default)* |
+| `push.critical_commands` | *(empty — no code default)* |
+| `push.critical_paths` | *(empty — no code default)* |
 | `image_generation` | *(section)* |
 | `image_generation.default_backend` | `auto` |
 | `image_generation.comfyui` | *(section)* |
@@ -378,16 +424,41 @@ none either — the key is documented so its absence is visible.
 | `backend_probe` | *(section)* |
 | `backend_probe.ttl_s` | `60` |
 | `backend_probe.timeout_s` | `5.0` |
+| `computer_use` | *(section)* |
+| `computer_use.enabled` | `False` |
+| `computer_use.targets` | `{}` *(open map)* |
+| `computer_use.probe` | *(section)* |
+| `computer_use.probe.ttl_s` | `60` |
+| `computer_use.probe.timeout_s` | `5.0` |
+| `computer_use.apps` | *(section)* |
+| `computer_use.apps.aliases` | `{}` *(open map)* |
+| `computer_use.task` | *(section)* |
+| `computer_use.task.max_steps` | `20` |
+| `computer_use.task.max_seconds` | `600` |
+| `computer_use.task.max_approvals` | `10` |
+| `computer_use.task.max_reobserve` | `3` |
+| `computer_use.action_log` | *(section)* |
+| `computer_use.action_log.keep_per_session` | `200` |
+| `computer_use.thumbnails` | *(section)* |
+| `computer_use.thumbnails.enabled` | `True` |
+| `computer_use.thumbnails.max_dimension` | `480` |
+| `computer_use.thumbnails.persist` | `False` |
 | `anatomy` | *(section)* |
 | `anatomy.enabled` | `True` |
 | `anatomy.scan_on_startup` | `True` |
 | `anatomy.include_in_system_prompt` | `True` |
+| `anatomy.include_in_hosted_prompt` | `False` |
+| `anatomy.include_addresses` | `False` |
+| `anatomy.include_addresses_in_chat` | `False` |
 | `anatomy.ssh_user` | `` |
 | `anatomy.ssh_key` | `` |
 | `mcp_servers` | `{}` *(open map)* |
 | `mcp` | *(section)* |
 | `mcp.rest_management` | `True` |
 | `hooks` | `{}` *(open map)* |
+| `blackboard` | *(section)* |
+| `blackboard.run_events` | *(section)* |
+| `blackboard.run_events.enabled` | `False` |
 | `evals` | *(section)* |
 | `evals.results_dir` | `~/.prometheus/eval_results` |
 | `evals.skip_network_tasks` | `True` |
@@ -405,12 +476,17 @@ none either — the key is documented so its absence is visible.
 | `doctor` | *(section)* |
 | `doctor.startup_check` | `True` |
 | `doctor.registry_file` | `config/model_registry.yaml` |
+| `projects` | *(section)* |
+| `projects.root` | `~/prometheus-projects` |
 | `tasks` | *(section)* |
 | `tasks.enabled` | `True` |
 | `tasks.default_timeout_seconds` | `3600` |
 | `tasks.poll_initial_interval_seconds` | `5` |
 | `tasks.poll_max_interval_seconds` | `120` |
 | `tasks.reengage_turn_cap` | `3` |
+| `workers` | *(section)* |
+| `workers.model` | `` |
+| `workers.timeout_minutes` | `60` |
 | `heartbeat` | *(section)* |
 | `heartbeat.maintenance_db` | `` |
 | `documents` | *(section)* |
@@ -421,3 +497,6 @@ none either — the key is documented so its absence is visible.
 | `escalation.max_tokens` | `4096` |
 | `escalation.teacher_model` | *(empty — no code default)* |
 | `escalation.teacher_provider` | `anthropic` |
+| `acp` | *(section)* |
+| `acp.enabled` | `False` |
+| `acp.clients` | `{}` *(open map)* |

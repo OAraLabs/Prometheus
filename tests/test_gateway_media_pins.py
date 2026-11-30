@@ -53,8 +53,8 @@ def _fake_tool_cls(recorder: dict, result: _FakeToolResult | Exception):
     """A stand-in for VisionTool / WhisperSTTTool recording execute() args."""
 
     class _FakeTool:
-        def __init__(self):
-            pass
+        def __init__(self, **kwargs):
+            recorder["init"] = kwargs
 
         async def execute(self, tool_input, context):
             recorder["input"] = tool_input
@@ -73,8 +73,14 @@ def _fake_tool_cls(recorder: dict, result: _FakeToolResult | Exception):
 
 class TestDescribeImagePins:
     @pytest.mark.asyncio
-    async def test_describe_image_success_pin(self, monkeypatch):
+    async def test_describe_image_success_pin(self, monkeypatch, tmp_path):
         import prometheus.tools.builtin.vision as vision_mod
+        from prometheus.gateway.media_cache import image_cache_dir
+
+        # A stored upload, in the media cache: vision reads nothing else (GHSA-v65x-3634-7pcm).
+        monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path / "config"))
+        img = image_cache_dir() / "img_abc.jpg"
+        img.write_bytes(b"jpegbytes")
 
         rec: dict = {}
         monkeypatch.setattr(
@@ -82,10 +88,10 @@ class TestDescribeImagePins:
             _fake_tool_cls(rec, _FakeToolResult("a red fox on snow")),
         )
         adapter = _make_adapter()
-        out = await adapter._describe_image("/tmp/img_abc.jpg")
+        out = await adapter._describe_image(str(img))
         assert out == "a red fox on snow"
         # Exact question string + image path forwarded to VisionInput.
-        assert rec["input"].image_path == "/tmp/img_abc.jpg"
+        assert rec["input"].image_path == str(img)
         assert rec["input"].question == "Describe this image in detail."
         # The agent loop's provider rides along for multimodal routing.
         assert rec["context"].metadata["provider"] is adapter.agent_loop._provider
@@ -146,6 +152,9 @@ class TestTranscribeAudioPins:
         out = await adapter._transcribe_audio("/tmp/audio_ab.ogg")
         assert out == "hello prometheus"
         assert rec["input"].audio_path == "/tmp/audio_ab.ogg"
+        # The adapter's own config reaches the tool, for stt.url, and so does a list for the
+        # "speech-to-text server down / back" sentence (None when the caller did not ask for one).
+        assert rec["init"] == {"config": adapter._prometheus_config, "notices": None}
 
     @pytest.mark.asyncio
     async def test_transcribe_failure_pin(self, monkeypatch):
@@ -174,10 +183,14 @@ class TestTruncateForContextPins:
         assert adapter._truncate_for_context("short doc") == "short doc"
 
     def test_long_text_truncation_pin(self):
-        """Pin the exact truncation formula + suffix format."""
+        """Pin the exact truncation formula + suffix format.
+
+        The reply room is the request's max_tokens (output_caps.reply_room):
+        the default 4,096 for a model with no cap, not context.reserved_output."""
         import json
 
         from prometheus.context.token_estimation import estimate_tokens
+        from prometheus.providers.output_caps import DEFAULT_REPLY_TOKENS
 
         system_prompt = "You are Prometheus."
         registry = ToolRegistry()
@@ -185,7 +198,7 @@ class TestTruncateForContextPins:
             system_prompt=system_prompt,
             tool_registry=registry,
             prometheus_config={
-                "context": {"effective_limit": 3000, "reserved_output": 100},
+                "context": {"effective_limit": 9000, "reserved_output": 100},
             },
         )
         # No live provider → server_context_size is absent on AsyncMock?
@@ -197,8 +210,9 @@ class TestTruncateForContextPins:
 
         prompt_tokens = estimate_tokens(system_prompt)
         tool_tokens = len(json.dumps(registry.list_schemas())) // 4
-        overhead = prompt_tokens + tool_tokens + 100 + 500
-        max_doc_tokens = max(2000, 3000 - overhead)
+        overhead = prompt_tokens + tool_tokens + DEFAULT_REPLY_TOKENS + 500
+        max_doc_tokens = max(2000, 9000 - overhead)
+        assert max_doc_tokens > 2000, "precondition: the floor must not hide the reply room"
         doc_tokens = estimate_tokens(text)
         expected = text[: max_doc_tokens * 4] + (
             f"\n\n[... truncated to fit context window "
@@ -238,7 +252,8 @@ class TestPhotoFlowPin:
             vision_mod, "VisionTool",
             _fake_tool_cls(rec, _FakeToolResult("a whiteboard diagram")),
         )
-        cached = tmp_path / "img_pin.jpg"
+        monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path / "config"))
+        cached = mc.image_cache_dir() / "img_pin.jpg"  # where an upload is stored (GHSA-v65x-3634-7pcm)
         cached.write_bytes(b"jpegbytes")
         monkeypatch.setattr(
             mc, "cache_image_from_bytes", lambda data, ext=".jpg": str(cached),

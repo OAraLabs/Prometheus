@@ -45,10 +45,22 @@ class BaseTool(ABC):
     # "use LoopContext.tool_timeout_seconds". Tools that legitimately run longer
     # than the global default (e.g. a full test run) set a larger value here.
     execution_timeout_seconds: float | None = None
+    # One or two plain-language requests this tool answers ("schedule a
+    # recurring job"). tool_search ranks on them, so a model that describes
+    # the job finds the tool (audit 2026-10-16). Never sent in the schema.
+    find_me: tuple[str, ...] = ()
 
     @abstractmethod
     async def execute(self, arguments: BaseModel, context: ToolExecutionContext) -> ToolResult:
         """Execute the tool."""
+
+    def requires_owner_approval(self, arguments: BaseModel) -> str | None:
+        """Why this call needs the owner's own approval, whatever the mode or a remembered grant says; None if not.
+
+        The agent loop sends such a call to the approval queue with this reason and the call's arguments, and runs it
+        only if the owner says yes. A call made with no approval channel is refused.
+        """
+        return None
 
     def is_read_only(self, arguments: BaseModel) -> bool:
         """Return whether the invocation is read-only."""

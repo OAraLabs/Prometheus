@@ -286,7 +286,7 @@ class HookEvent(str, Enum):
     POST_TOOL_USE = "post_tool_use"
 
 # schemas.py — Pydantic hook definitions
-CommandHookDefinition(command, timeout_seconds=30, matcher=None, block_on_failure=False)
+CommandHookDefinition(command, timeout_seconds=30, matcher=None, block_on_failure=False, env_allowlist=[])
 HttpHookDefinition(url, headers={}, timeout_seconds=30, matcher=None, block_on_failure=False)
 PromptHookDefinition(prompt, model=None, timeout_seconds=30, matcher=None, block_on_failure=True)
 AgentHookDefinition(prompt, model=None, timeout_seconds=60, matcher=None, block_on_failure=True)
@@ -318,7 +318,10 @@ class HookExecutor:
     async def execute(event: HookEvent, payload: dict) -> AggregatedHookResult
     def update_registry(registry: HookRegistry) -> None
     # Runs all hooks registered for event whose matcher matches payload["tool_name"]
-    # Command hooks: /bin/bash -lc; sets PROMETHEUS_HOOK_EVENT + PROMETHEUS_HOOK_PAYLOAD env vars
+    # Command hooks: /bin/bash --noprofile --norc -c (never a login shell); sets PROMETHEUS_HOOK_EVENT + PROMETHEUS_HOOK_PAYLOAD env vars;
+    #   env is PATH, HOME, USER, LANG, LC_*, TMPDIR, SHELL + the hook's env_allowlist, nothing inherited
+    # Prompt/agent hooks: bounded by timeout_seconds; a timeout or raise is a failed HookResult
+    #   (blocked = block_on_failure) and one WARNING, never an exception out of execute()
     # HTTP hooks: POST {event, payload} JSON
     # Prompt/agent hooks: calls provider.stream_message(), parses {"ok": bool} JSON response
 ```
@@ -837,7 +840,7 @@ load_user_skills() -> list[SkillDefinition]           # reads ~/.prometheus/skil
 load_skill_registry(cwd=None) -> SkillRegistry        # builtin + user merged
 ```
 
-**Builtin skills** — `src/prometheus/skills/builtin/`: `commit.md`, `debug.md`, `plan.md`
+**Builtin skills** — `src/prometheus/skills/builtin/`: `commit.md`, `debug.md`, `plan.md`, `beacon-plate.md` (default HTML/PDF house style)
 
 **Wires into**: `SkillTool` (`tools/builtin/skill.py`) exposes registry to agent via `skill` tool name.
 
@@ -1162,7 +1165,7 @@ def is_scheduler_running() -> bool
 def stop_scheduler() -> bool
 
 # Job execution
-async def execute_job(job: dict) -> dict        # /bin/bash -lc, 300s timeout
+async def execute_job(job: dict) -> dict        # operator jobs: bash --noprofile --norc -c; 300s timeout
 async def run_scheduler_loop(*, once=False) -> None   # main loop, signal-aware
 def scheduler_status() -> dict
 ```
@@ -2588,9 +2591,13 @@ load_golden_dataset(tier=None, skip_network=True) -> list[GoldenTask]
 ```python
 @dataclass
 class JudgeVerdict:
-    score: float         # 0.0-1.0
+    score: float | None  # 0.0-1.0; None when status is "unparseable"
     reasoning: str
     raw_response: str
+    status: str = "parsed"  # "parsed" | "unparseable" (the reply held no verdict)
+
+# The one strict reader of judge replies; the ladder's strict_judge_score uses it too
+def parse_judge_reply(raw: str, form: str = "json") -> JudgeVerdict   # form: "json" | "geval"
 
 class PrometheusJudge:
     def __init__(self, base_url="http://<gpu-host>:8080", model=None, timeout=120.0)
@@ -4178,7 +4185,8 @@ context:
 class ToolDashboard:
     def get_stats(hours: int = 24) -> dict
     # Returns: success_rate_by_tool, most_called, avg_latency_by_tool,
-    #          circuit_breaker_trips, lucky_guesses, adapter_repairs
+    #          circuit_breaker_trips, lucky_guesses, adapter_repairs,
+    #          validation_failures
 ```
 
 - `/tools` Telegram command calls `ToolDashboard.get_stats()` and formats for chat

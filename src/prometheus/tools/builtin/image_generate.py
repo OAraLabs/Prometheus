@@ -39,6 +39,7 @@ both.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import uuid
@@ -49,6 +50,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, Field
 
+from prometheus.security import safe_fs
 from prometheus.security.path_guard import assert_path_under_roots
 from prometheus.permissions.path_schema import PATH_FIELD_WRITE
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
@@ -191,6 +193,7 @@ class ImageGenerateTool(BaseTool):
         "for reproducible output."
     )
     input_model = ImageGenerateInput
+    find_me = ("generate an image from a prompt", "create a picture")
     # CLOUD EXPANSION (2026-07): the dashscope path can legitimately run
     # poll-budget (300s) + submit + download — past the agent loop's 300s
     # default tool timeout. Raise the per-tool bar so a slow WAN render
@@ -211,15 +214,51 @@ class ImageGenerateTool(BaseTool):
         arguments: ImageGenerateInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
+        # The session workspace's images/ folder is an allowed root for THIS
+        # call, when the session has a workspace — see _allowed_image_roots.
+        # Set before the early guard so both checks see the same roots, and
+        # reset on every exit so it never outlives the call.
+        meta = getattr(context, "metadata", None) or {}
+        roots_token = _SESSION_IMAGE_ROOTS.set(
+            _session_image_roots(meta.get("workspace_roots")))
+        checked_token = _CHECKED_OUTPUT.set(None)
+        try:
+            return await self._execute(arguments, context)
+        except OSError as exc:   # safe_fs.PathChanged included: from a sink, which only catches ValueError
+            return ToolResult(output=f"image_generate: could not save the image: {exc}", is_error=True)
+        finally:
+            _CHECKED_OUTPUT.reset(checked_token)
+            _SESSION_IMAGE_ROOTS.reset(roots_token)
+
+    async def _execute(
+        self,
+        arguments: ImageGenerateInput,
+        context: ToolExecutionContext,
+    ) -> ToolResult:
         # Gate a model-supplied output_path BEFORE doing any work, so an
         # out-of-bounds path is refused without burning a generation call and
         # without ever reaching the write sink. The same guard fires again at
         # the sink (_save_image_bytes) as defense-in-depth.
         if arguments.output_path is not None:
+            # A relative output_path resolves against the tool context's cwd
+            # (the session workspace in a workspace session), like write_file
+            # — made absolute HERE so the guard and every sink rule on the one
+            # path. Left relative, both resolved it against the daemon
+            # PROCESS's directory.
+            #
+            # Resolved ONCE, here, against the path the gate checked, and never again: generation takes seconds,
+            # and a folder swapped for a link meanwhile must not move the write (security/safe_fs.py,
+            # GHSA-wgcv-xw9m-9q9q). The sink writes this exact path through no link.
+            try:
+                dest = safe_fs.resolve_tool_path(arguments.output_path, Path(context.cwd), context.metadata)
+            except safe_fs.PathChanged as exc:
+                return ToolResult(output=f"image_generate: {exc}", is_error=True)
+            arguments = arguments.model_copy(update={"output_path": str(dest)})
             try:
                 assert_path_under_roots(
                     arguments.output_path, _allowed_image_roots()
                 )
+                _CHECKED_OUTPUT.set(dest)
             except ValueError as exc:
                 return ToolResult(
                     output=(
@@ -926,6 +965,44 @@ def _ext_from_content_type(content_type: str) -> str:
     }.get(ct, ".jpg")
 
 
+# The session workspace's images/ folder for the call in progress, or () when
+# the session has no workspace. A ContextVar for the reason agent_loop's
+# _RUN_PATHS is one: the tool object is shared by every session, and the sink
+# (_save_image_bytes) runs inside the backends, which are handed no context.
+_SESSION_IMAGE_ROOTS: contextvars.ContextVar[tuple[Path, ...]] = (
+    contextvars.ContextVar("prometheus_session_image_roots", default=()))
+
+#: The output path this call checked at its start, resolved. The sink writes exactly this path, without resolving it
+#: again (a link swapped in during generation would otherwise move the write).
+_CHECKED_OUTPUT: contextvars.ContextVar[Path | None] = (
+    contextvars.ContextVar("prometheus_checked_image_output", default=None))
+
+
+def _session_image_roots(workspace_roots: Any) -> tuple[Path, ...]:
+    """``<workspace>/images`` for each session workspace root.
+
+    ``workspace_roots`` is ``context.metadata["workspace_roots"]``, which the
+    agent loop fills only in a workspace session (None otherwise), so a
+    session without one gets no extra root and behaves exactly as before.
+
+    An ``images`` that resolves OUTSIDE its workspace is skipped. The session
+    workspace is often a cloned repository, and the guard resolves roots
+    before comparing: an ``images`` symlink to ``~/.prometheus/data`` would
+    otherwise turn ``images/lcm.db`` into an allowed write onto the daemon's
+    state — the defect the narrow allow-list below exists to close.
+    """
+    roots: list[Path] = []
+    for workspace in workspace_roots or ():
+        try:
+            base = Path(workspace).expanduser().resolve()
+            images = (base / "images").resolve()
+        except (OSError, RuntimeError):
+            continue
+        if images.is_relative_to(base):
+            roots.append(base / "images")
+    return tuple(roots)
+
+
 def _allowed_image_roots() -> list[Path]:
     """Directories ``image_generate`` may write to when ``output_path`` is set.
 
@@ -948,6 +1025,9 @@ def _allowed_image_roots() -> list[Path]:
 
       * ``cache/images/`` — where un-overridden output already goes
       * ``<workspace>/images/`` — so a run can keep its pictures beside its work
+      * ``<session workspace>/images/`` — the same, for a session bound to a
+        workspace of its own; set per call by ``execute``, empty otherwise
+        (see ``_session_image_roots``)
 
     Both are created on demand, so a first-time override does not fail on a
     missing directory.
@@ -972,6 +1052,7 @@ def _allowed_image_roots() -> list[Path]:
         roots.append(workspace_images)
     except Exception:  # pragma: no cover - workspace dir is best-effort
         pass
+    roots.extend(_SESSION_IMAGE_ROOTS.get())
     return roots
 
 
@@ -983,9 +1064,15 @@ def _save_image_bytes(
         # that escapes the allow-list is rejected even if the literal string
         # starts under an allowed root. Raises ValueError on violation — the
         # backend callers convert that into a ToolResult(is_error=True).
-        path = assert_path_under_roots(override_path, _allowed_image_roots())
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        checked = _CHECKED_OUTPUT.get()
+        if checked is not None and Path(override_path) == checked:
+            # Resolved and checked once, at the start of this call; resolving again here would follow a link
+            # swapped in during generation.
+            path = checked
+        else:
+            path = assert_path_under_roots(override_path, _allowed_image_roots())
+        # Written through no link (security/safe_fs.py, GHSA-wgcv-xw9m-9q9q).
+        safe_fs.write_bytes(path, data)
         return str(path)
     from prometheus.gateway.media_cache import cache_image_from_bytes
     return cache_image_from_bytes(data, ext=ext)

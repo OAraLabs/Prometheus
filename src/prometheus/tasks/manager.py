@@ -22,13 +22,19 @@ On top of the original in-memory manager this adds, all backward-compatibly
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hmac
+import inspect
+import json
 import logging
 import os
+import secrets
 import shlex
 import signal
+import sys
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,11 +49,25 @@ from prometheus.tasks.types import (
     TaskType,
 )
 from prometheus.tasks.watchers import poll_until, watch_for_file
+from prometheus.utils.child_python import prometheus_argv
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from prometheus.tasks.store import TaskStore
 
 log = logging.getLogger(__name__)
+
+
+def _why_process_ended(task: TaskRecord, return_code: int | None, *, timed_out: bool) -> str:
+    """How a worker's process ended, in the words a person reads on a withdrawn approval."""
+    if timed_out:
+        return "its time limit ran out"
+    if task.status == "killed" or (return_code is not None and return_code < 0):
+        return "it was stopped"
+    if return_code == 0:
+        return "it finished"
+    return f"it exited with code {return_code}"
 
 
 def _signal_process_group(process: asyncio.subprocess.Process, sig: int) -> None:
@@ -71,6 +91,9 @@ def _signal_process_group(process: asyncio.subprocess.Process, sig: int) -> None
 
 # Defaults; the daemon overrides from config["tasks"].
 DEFAULT_TIMEOUT_SECONDS = 3600
+#: A worker's limit until the daemon reads ``workers.timeout_minutes`` (tasks/worker_settings.py): an hour of working
+#: time.
+DEFAULT_WORKER_TIMEOUT_SECONDS = 3600
 DEFAULT_POLL_INITIAL_INTERVAL = 5.0
 DEFAULT_POLL_MAX_INTERVAL = 120.0
 
@@ -156,8 +179,26 @@ class BackgroundTaskManager:
         # the perimeter — not a redaction pass over a field that holds the
         # secret, but a shape in which the secret is never in that field.
         self._task_env: dict[str, dict[str, str]] = {}
+        # Tasks whose command the DAEMON built (a sub-agent launch, a coding
+        # run's launcher) and which therefore run WITHOUT the shell floor. In
+        # memory only, and the default is the other way round: a task id that
+        # is not here is floored, so a lost entry costs a refused launch, never
+        # an unfloored model command. See security/shell_floor.py.
+        self._unfloored: set[str] = set()
+        # A session's own workspace roots, per task, for the write floor —
+        # the same "session roots replace the configured ones" rule the bash
+        # tool applies (item W). Absent = the configured roots.
+        self._task_roots: dict[str, tuple[str, ...]] = {}
         self._generations: dict[str, int] = {}
         self._emitted: set[str] = set()
+        #: A worker's time limit when its creator names none: ``workers.timeout_minutes``, set by the daemon. WORKING
+        #: time: the clock stops while the worker waits for a person (``waiting_for_approval``).
+        self.worker_timeout_seconds: int = DEFAULT_WORKER_TIMEOUT_SECONDS
+        # The approval-wait clock, per task (monotonic): open waits, since when the clock has been stopped, and the
+        # time already spent stopped by this process of the task.
+        self._approval_waits: dict[str, int] = {}
+        self._paused_since: dict[str, float] = {}
+        self._paused_total: dict[str, float] = {}
 
         # Optional collaborators (wired by the daemon; None in lightweight use).
         self.signal_bus = signal_bus
@@ -174,6 +215,41 @@ class BackgroundTaskManager:
         self.poll_initial_interval = poll_initial_interval
         self.poll_max_interval = poll_max_interval
         self.default_timeout_seconds = default_timeout_seconds
+        #: The config file the daemon booted from, passed to every worker it
+        #: starts so the child resolves its route against the SAME config
+        #: (tasks/worker_route.py). None outside the daemon: the child searches.
+        self.child_config_path: str | None = None
+        #: Where a worker asks for approval (``POST /api/workers/approvals``),
+        #: set by the web launcher. None: a worker has no one to ask, and its
+        #: requests are denied (tasks/worker_approval docs in cli/worker_approval.py).
+        self.worker_approval_url: str | None = None
+        #: Per-worker approval tokens. IN MEMORY ONLY, like ``_task_env``: the
+        #: child gets its token through the environment overlay, and nothing
+        #: durable has a field for it.
+        self._worker_tokens: dict[str, str] = {}
+        #: Called with ``(task_id, why)`` the moment a WORKER's process ends, however it ended (see
+        #: ``add_process_end_listener``).
+        self._process_end_listeners: list[Callable[[str, str], Any]] = []
+
+    def add_process_end_listener(self, listener: Callable[[str, str], Any]) -> None:
+        """Be told, the moment a worker's process ends, which worker and why in plain words ("it finished", "its
+        time limit ran out", "it was stopped", "it exited with code N").
+
+        For every end: a normal exit, the time limit, a stop, a kill, a crash, and the process a context-overflow
+        retry replaces. The web plane uses it to withdraw the worker's approval requests at once (nothing is left to
+        act on an answer). A listener may be async (awaited); one that raises or stalls is logged and skipped, and
+        never changes how the task ends.
+        """
+        self._process_end_listeners.append(listener)
+
+    async def _tell_process_ended(self, task_id: str, why: str) -> None:
+        for listener in tuple(self._process_end_listeners):
+            try:
+                result = listener(task_id, why)
+                if inspect.isawaitable(result):
+                    await asyncio.wait_for(result, timeout=10)
+            except Exception:  # noqa: BLE001 - a listener never decides how a task ends
+                log.warning("a process-end listener failed for task %s", task_id, exc_info=True)
 
     # ------------------------------------------------------------------
     # Creation
@@ -192,6 +268,9 @@ class BackgroundTaskManager:
         reengage_prompt: str | None = None,
         timeout_seconds: int | None = None,
         env_overlay: Mapping[str, str] | None = None,
+        workspace_roots: Sequence[str | Path] | None = None,
+        floored: bool = True,
+        task_id: str | None = None,
     ) -> TaskRecord:
         """Start a background shell command and return its TaskRecord.
 
@@ -205,6 +284,13 @@ class BackgroundTaskManager:
         in memory only. It is never written to the TaskRecord, never persisted,
         never serialised to REST, and never rendered into model context — which
         is the whole reason it exists. See ``create_agent_task``.
+
+        ``floored`` (default True) runs the command behind the bash tool's
+        read and write floors with its scrubbed environment
+        (security/shell_floor.py) — every command a model wrote. Only a
+        command the DAEMON built passes False. A floor that is required and
+        unavailable yields a ``blocked`` record and no process, exactly like a
+        gate refusal: nothing ran.
         """
         blocked = self._vet_command(command)
         record = self._new_record(
@@ -217,6 +303,7 @@ class BackgroundTaskManager:
             on_complete=on_complete,
             reengage_prompt=reengage_prompt,
             timeout_seconds=timeout_seconds,
+            task_id=task_id,
         )
         if blocked is not None:
             record.status = "blocked"
@@ -235,8 +322,22 @@ class BackgroundTaskManager:
         # writes the record, which deliberately has nowhere to put this.
         if env_overlay:
             self._task_env[record.id] = dict(env_overlay)
+        if not floored:
+            self._unfloored.add(record.id)
+        if workspace_roots:
+            self._task_roots[record.id] = tuple(str(r) for r in workspace_roots)
         self._persist(record)
-        await self._start_process(record.id)
+        from prometheus.security.shell_floor import ShellFloorRefused
+
+        try:
+            await self._start_process(record.id)
+        except ShellFloorRefused as exc:
+            record.status = "blocked"
+            record.error = f"blocked: {exc}"
+            record.ended_at = time.time()
+            self._persist(record)
+            log.warning("Task %s refused by the shell floor: %s", record.id,
+                        exc.write_floor)
         return record
 
     async def create_agent_task(
@@ -247,6 +348,9 @@ class BackgroundTaskManager:
         cwd: str | Path,
         task_type: TaskType = "local_agent",
         model: str | None = None,
+        route: str | None = None,
+        metadata: Mapping[str, str] | None = None,
+        worker: bool = False,
         api_key: str | None = None,
         command: str | None = None,
         session_id: str | None = None,
@@ -256,6 +360,17 @@ class BackgroundTaskManager:
         timeout_seconds: int | None = None,
     ) -> TaskRecord:
         """Start a Prometheus agent as a subprocess task.
+
+        *route* is a picker key (``qwen``, ``4090``, ``local``) the child
+        resolves as a full route against :attr:`child_config_path` — the spawn
+        tools decide it (tasks/worker_route.py) and pass nothing else, so no
+        endpoint or credential is ever on the command line. *model* is the
+        older bare ``--model`` (a name for the configured provider), kept for
+        callers that use it. *metadata* is added to the task record.
+
+        *worker* starts it as a spawned worker (``--worker``): the prompt is
+        its whole brief, one turn, stdin is closed after it, and the process
+        exits with a result line the record keeps (``worker_result``).
 
         THE CREDENTIAL NEVER ENTERS ``command``.
 
@@ -291,21 +406,54 @@ class BackgroundTaskManager:
         reads it — including this very process, whose ``os.environ`` is the
         fallback source.
         """
+        command_was_built = command is None
+        worker_task_id: str | None = None
         if command is None:
-            effective_api_key = api_key or os.environ.get("ANTHROPIC_API_KEY")
-            if not effective_api_key:
-                raise ValueError(
-                    "Local agent tasks require ANTHROPIC_API_KEY or an explicit command override"
-                )
-            cmd = ["python", "-m", "prometheus"]
+            # No credential is required to START a worker: it runs on a route
+            # (often a local box) and reads its own credential from the
+            # environment it inherits, as the daemon does. A worker used to be
+            # refused without ANTHROPIC_API_KEY whatever it would run on.
+            # The daemon's OWN interpreter, not whatever `python` is on PATH.
+            # A Mac has no `python` at all ("command not found"), and where
+            # one exists it is rarely the interpreter Prometheus is installed
+            # in (a Homebrew install lives in its own venv), so the child died
+            # before it started: "No module named ..." (WP-X.24). And with -P -s, so a
+            # module in the task's directory never shadows a real one (utils/child_python.py).
+            cmd = prometheus_argv()
+            if self.child_config_path:
+                cmd.extend(["--config", self.child_config_path])
+            if route:
+                cmd.extend(["--route", route])
+            if worker:
+                cmd.append("--worker")
             if model:
                 cmd.extend(["--model", model])
             command = " ".join(shlex.quote(part) for part in cmd)
-            env_overlay = {"ANTHROPIC_API_KEY": effective_api_key}
+            # A key the caller passed still travels only in the environment.
+            env_overlay = {"ANTHROPIC_API_KEY": api_key} if api_key else None
+            if worker and self.worker_approval_url:
+                # The worker asks its parent conversation for approval with a
+                # token minted here and held in memory only (PR-6, #704). It
+                # goes to the worker on STDIN, never in its environment, which
+                # /proc/<pid>/environ would show to the model's shell
+                # (tasks/worker_auth.py). The id and URL are not secrets.
+                worker_task_id = _task_id(task_type)
+                self._mint_worker_token(worker_task_id)
+                env_overlay = {
+                    **(env_overlay or {}),
+                    "PROMETHEUS_WORKER_TASK_ID": worker_task_id,
+                    "PROMETHEUS_WORKER_APPROVAL_URL": self.worker_approval_url,
+                }
+            # The daemon built this command; nothing in it is the model's.
+            # The sub-agent's own bash tool carries the floor.
+            floored = False
         else:
             # An explicit command override is the caller's own string; it gets
-            # no credential injected into it, and inherits os.environ as before.
+            # no credential injected into it. Whose string it is cannot be
+            # known here, so it is floored, with the bash tool's scrubbed
+            # environment.
             env_overlay = None
+            floored = True
 
         record = await self.create_shell_task(
             command=command,
@@ -316,14 +464,26 @@ class BackgroundTaskManager:
             notify_target=notify_target,
             on_complete=on_complete,
             reengage_prompt=reengage_prompt,
-            timeout_seconds=timeout_seconds,
+            # A worker's limit is the owner's workers.timeout_minutes unless the caller names one.
+            timeout_seconds=(timeout_seconds if timeout_seconds is not None
+                             else self.worker_timeout_seconds if worker else None),
             env_overlay=env_overlay,
+            floored=floored,
+            task_id=worker_task_id,
         )
         # A refusal ("blocked") or a launch that failed outright — either way no
         # process is attached, so there is no stdin to write the prompt to.
         if record.status in ("blocked", "failed"):
+            if worker_task_id:
+                self._worker_tokens.pop(worker_task_id, None)
             return record
         updated = replace(record, prompt=prompt)
+        if metadata:
+            updated.metadata.update({str(k): str(v) for k, v in metadata.items()})
+        if worker and command_was_built:
+            # Set BEFORE the prompt is written: write_to_task closes a worker's
+            # stdin after its one brief.
+            updated.metadata["worker"] = "1"
         self._tasks[record.id] = updated
         self._persist(updated)
         await self.write_to_task(record.id, prompt)
@@ -380,9 +540,26 @@ class BackgroundTaskManager:
         on_complete: OnComplete = "notify",
         reengage_prompt: str | None = None,
         timeout_seconds: int | None = None,
+        workspace_roots: Sequence[str | Path] | None = None,
     ) -> TaskRecord:
-        """Poll *poll_predicate* (a shell command) until it exits 0, or timeout."""
+        """Poll *poll_predicate* (a shell command) until it exits 0, or timeout.
+
+        The predicate is always the model's, so it always runs behind the
+        shell floor. The floor is checked HERE as well as on every run, so a
+        required-but-unavailable floor refuses at register — where the model
+        is told — rather than failing silently on each poll until timeout.
+        """
         blocked = self._vet_command(poll_predicate)
+        if blocked is None:
+            from prometheus.security.shell_floor import (
+                ShellFloorRefused,
+                floored_argv,
+            )
+
+            try:
+                floored_argv(poll_predicate, cwd=cwd, workspaces=workspace_roots)
+            except ShellFloorRefused as exc:
+                blocked = f"blocked: {exc}"
         record = self._new_record(
             task_type="poll",
             description=description,
@@ -404,6 +581,8 @@ class BackgroundTaskManager:
             return record
         record.output_file.write_text("", encoding="utf-8")
         self._tasks[record.id] = record
+        if workspace_roots:
+            self._task_roots[record.id] = tuple(str(r) for r in workspace_roots)
         self._persist(record)
         self._waiters[record.id] = asyncio.create_task(self._run_poll(record.id))
         return record
@@ -473,6 +652,14 @@ class BackgroundTaskManager:
             tasks = [t for t in tasks if t.status == status]
         return sorted(tasks, key=lambda t: t.created_at, reverse=True)
 
+    def running_tasks(self) -> list[TaskRecord]:
+        """The tasks THIS process is running now, from memory only (no store read).
+
+        For a caller that asks often (the Live Activity watcher, every 10 s): a running task is always in memory,
+        because this process launched it or :meth:`resume_running` re-read it at startup.
+        """
+        return [t for t in list(self._tasks.values()) if t.status == "running"]
+
     def update_task(
         self,
         task_id: str,
@@ -495,6 +682,31 @@ class BackgroundTaskManager:
                 task.metadata.pop("status_note", None)
         self._persist(task)
         return task
+
+    @contextlib.asynccontextmanager
+    async def waiting_for_approval(self, task_id: str) -> AsyncIterator[None]:
+        """Stop *task_id*'s time-limit clock for as long as this block runs: the daemon wraps each approval request a
+        worker files, so time spent waiting for a person never counts against the worker. Waits that overlap stop it
+        once, and it starts again when the last one ends."""
+        if self._approval_waits.get(task_id, 0) == 0:
+            self._paused_since[task_id] = time.monotonic()
+        self._approval_waits[task_id] = self._approval_waits.get(task_id, 0) + 1
+        try:
+            yield
+        finally:
+            left = self._approval_waits.get(task_id, 1) - 1
+            if left > 0:
+                self._approval_waits[task_id] = left
+            else:
+                self._approval_waits.pop(task_id, None)
+                since = self._paused_since.pop(task_id, None)
+                if since is not None and task_id in self._processes:      # a wait that outlived its process counts
+                    self._paused_total[task_id] = self._paused_total.get(task_id, 0.0) + time.monotonic() - since
+
+    def _waited(self, task_id: str) -> float:
+        """Seconds *task_id*'s clock has been stopped, an open wait included."""
+        since = self._paused_since.get(task_id)
+        return self._paused_total.get(task_id, 0.0) + (time.monotonic() - since if since is not None else 0.0)
 
     async def stop_task(self, task_id: str) -> TaskRecord:
         """Terminate a running task (SIGTERM then SIGKILL, or cancel a watcher)."""
@@ -528,20 +740,68 @@ class BackgroundTaskManager:
         # _watch_process sees the killed status and emits + persists.
         return task
 
+    def _mint_worker_token(self, task_id: str) -> str:
+        """A fresh approval token for *task_id*, replacing any earlier one."""
+        token = secrets.token_urlsafe(32)
+        self._worker_tokens[task_id] = token
+        return token
+
+    def _worker_stdin_text(self, task_id: str, data: str) -> str:
+        """What a worker's stdin gets: its token line (if it has a token), then *data*."""
+        from prometheus.tasks.worker_auth import token_line
+
+        token = self._worker_tokens.get(task_id)
+        body = data.rstrip("\n") + "\n"
+        return (token_line(token) + body) if token else body
+
+    def verify_worker_token(self, task_id: str, token: str) -> TaskRecord | None:
+        """The RUNNING worker *task_id* if *token* is its approval token, else None."""
+        expected = self._worker_tokens.get(task_id)
+        record = self._tasks.get(task_id)
+        if not expected or not token or record is None or record.status != "running":
+            return None
+        if not hmac.compare_digest(expected.encode(), token.encode()):
+            return None
+        return record
+
     async def write_to_task(self, task_id: str, data: str) -> None:
-        """Write a line to the task's stdin."""
+        """Write a line to the task's stdin.
+
+        A WORKER takes exactly one brief: its stdin is closed after it, and a
+        write while it runs is refused (its turn has its brief already). Once
+        it has exited, a write starts it again with *data* as the new brief,
+        as any agent task restarts.
+        """
         task = self._require_task(task_id)
+        is_worker = task.metadata.get("worker") == "1"
         async with self._input_locks[task_id]:
+            running = self._processes.get(task_id)
+            if (is_worker and running is not None and running.returncode is None
+                    and (running.stdin is None or running.stdin.is_closing())):
+                raise ValueError(
+                    f"Task {task_id} is a worker: it takes one brief, and accepts no "
+                    f"more input while it runs. Wait for its result, or stop it and "
+                    f"spawn another.")
             process = await self._ensure_writable_process(task)
-            process.stdin.write((data.rstrip("\n") + "\n").encode("utf-8"))
+
+            def _text() -> bytes:
+                # A worker's token line rides ahead of its brief; read per
+                # write, because a restart mints a fresh token.
+                if is_worker:
+                    return self._worker_stdin_text(task_id, data).encode("utf-8")
+                return (data.rstrip("\n") + "\n").encode("utf-8")
+
+            process.stdin.write(_text())
             try:
                 await process.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
                 if task.type not in {"local_agent", "remote_agent", "in_process_teammate"}:
                     raise ValueError(f"Task {task_id} does not accept input") from None
                 process = await self._restart_agent_task(task)
-                process.stdin.write((data.rstrip("\n") + "\n").encode("utf-8"))
+                process.stdin.write(_text())
                 await process.stdin.drain()
+            if is_worker:
+                process.stdin.close()
 
     def read_task_output(self, task_id: str, *, max_bytes: int = 12000) -> str:
         """Return the tail of a task's output log."""
@@ -574,6 +834,7 @@ class BackgroundTaskManager:
             log.warning("resume_running: TaskStore.list failed", exc_info=True)
             return
 
+        orphans: list[TaskRecord] = []
         for rec in stale:
             self._tasks[rec.id] = rec
             if rec.type == "file_watch":
@@ -583,12 +844,71 @@ class BackgroundTaskManager:
                 self._waiters[rec.id] = asyncio.create_task(self._run_poll(rec.id))
                 log.info("Resumed poll task %s", rec.id)
             else:
-                rec.status = "failed"
-                rec.error = "daemon_restart"
-                rec.ended_at = time.time()
-                self._persist(rec)
-                await self._emit_completion(rec)
-                log.info("Reaped orphaned process task %s (daemon_restart)", rec.id)
+                orphans.append(rec)
+        # The OS process handle is gone with the old daemon, but the process
+        # may not be: it runs in a session of its own. Stop it (Will's ruling,
+        # 2026-09-20: "kill on reap"), then reap the record. Concurrently, so
+        # several orphans cost one grace period, not one each.
+        outcomes = await asyncio.gather(
+            *(self._stop_orphan(rec) for rec in orphans), return_exceptions=True)
+        for rec, outcome in zip(orphans, outcomes):
+            rec.metadata["restart_reap"] = (
+                outcome if isinstance(outcome, str) else f"could not be stopped: {outcome!r}")
+            rec.status = "failed"
+            rec.error = "daemon_restart"
+            rec.ended_at = time.time()
+            self._persist(rec)
+            await self._emit_completion(rec)
+            log.info("Reaped orphaned process task %s (daemon_restart): %s",
+                     rec.id, rec.metadata["restart_reap"])
+
+    async def _stop_orphan(self, rec: TaskRecord) -> str:
+        """Stop a previous daemon's process for *rec*, if it is still that process.
+
+        Returns what happened, for the record. Signals nothing it cannot show
+        is ours: the recorded pid must still carry the recorded start marker.
+        Then the whole tree goes — the task's process group and every
+        descendant's, including one that started a session of its own (a
+        worker's tool calls) — SIGTERM, then SIGKILL after the grace period.
+        """
+        try:
+            pid = int(rec.metadata.get("pid") or 0)
+        except ValueError:
+            pid = 0
+        if pid <= 1 or pid == os.getpid():
+            return "no pid recorded"
+        current = await _process_start_marker(pid)
+        if current is None:
+            return "already gone"
+        if not rec.metadata.get("pid_started") or current != rec.metadata["pid_started"]:
+            return "pid now belongs to another process; left alone"
+        tree = await _process_tree(pid)
+        members = set(tree)
+        own_group = os.getpgrp()
+        groups = set()
+        for p in tree:
+            try:
+                g = os.getpgid(p)
+            except OSError:
+                continue
+            if g in members and g != own_group:
+                groups.add(g)
+        _signal_all(groups, tree, signal.SIGTERM)
+        deadline = time.monotonic() + ORPHAN_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            if not [p for p in tree if await _process_start_marker(p) is not None]:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            _signal_all(groups, tree, signal.SIGKILL)
+        for p in tree:  # a re-exec in place keeps the pid: reap our own children
+            try:
+                os.waitpid(p, os.WNOHANG)
+            except (ChildProcessError, OSError):
+                pass
+        log.warning("Stopped orphaned task %s: %d process(es) left by the previous daemon",
+                    rec.id, len(tree))
+        return "stopped"
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -644,8 +964,9 @@ class BackgroundTaskManager:
         reengage_prompt: str | None = None,
         timeout_seconds: int | None = None,
         spec: dict[str, Any] | None = None,
+        task_id: str | None = None,
     ) -> TaskRecord:
-        task_id = _task_id(task_type)
+        task_id = task_id or _task_id(task_type)
         effective_timeout = (
             timeout_seconds if timeout_seconds is not None else self.default_timeout_seconds
         )
@@ -755,6 +1076,78 @@ class BackgroundTaskManager:
 
         self._leak_state.drained = True
 
+    async def _retry_worker_on_parent_route(self, task: TaskRecord) -> bool:
+        """Re-run a worker ONCE on its parent's route when it ran out of context
+        on a smaller route the worker-model setting chose (Will's ruling D3).
+
+        A worker already on its parent's route is not retried: the same prompt
+        cannot fit the same window, and the code says so in its own words
+        ("retrying unchanged will fail the same way"). That is recorded, so the
+        report can say why. Returns True when the retry is running.
+        """
+        if task.status != "failed" or task.error not in _RETRY_ON_PARENT_REASONS:
+            return False
+        if task.metadata.get("worker_retry"):
+            return False  # once
+        parent = task.metadata.get("parent_route")
+        current = task.metadata.get("worker_route")
+        if not parent or not current or task.prompt is None or not task.command:
+            return False
+        if parent == current:
+            task.metadata["worker_retry_skipped"] = (
+                "it already ran on this conversation's route, and the same prompt "
+                "cannot fit the same window")
+            return False
+        command = _swap_route(task.command, parent)
+        if command is None:
+            return False
+        first = _json_or_none(task.metadata.get("worker_result"))
+        task.metadata["worker_retry"] = json.dumps({
+            "from_route": current, "to_route": parent,
+            "first_error": task.error, "first_result": first,
+        })
+        task.metadata["worker_route"] = parent
+        task.metadata.pop("worker_result", None)
+        task.command = command
+        task.status = "running"
+        task.error = None
+        task.return_code = None
+        task.ended_at = None
+        task.started_at = time.time()
+        self._emitted.discard(task.id)
+        self._persist(task)
+        log.warning("worker %s ran out of context on %s; retrying once on its parent's "
+                    "route %s", task.id, current, parent)
+        if self.worker_approval_url:
+            self._mint_worker_token(task.id)  # a new process, a new token
+        try:
+            process = await self._start_process(task.id)
+            assert process.stdin is not None
+            process.stdin.write(self._worker_stdin_text(task.id, task.prompt).encode("utf-8"))
+            await process.stdin.drain()
+            process.stdin.close()
+        except Exception as exc:  # noqa: BLE001 — the retry failed to start; report the first failure
+            log.warning("worker %s retry could not start: %s", task.id, exc)
+            task.status = "failed"
+            task.error = f"retry on {parent} could not start"
+            task.ended_at = time.time()
+            return False
+        return True
+
+    def _record_worker_result(self, task: TaskRecord, *, timed_out: bool) -> None:
+        """Copy a worker's result line onto its record; name its failure."""
+        from prometheus.tasks.worker_result import parse_result
+
+        result = parse_result(self.read_task_output(task.id, max_bytes=16000))
+        if result is not None:
+            task.metadata["worker_result"] = json.dumps(result)
+        if timed_out or task.status == "killed" or task.status == "completed":
+            return
+        if result is not None and result.get("status") == "failed":
+            task.error = str(result.get("reason") or "failed")
+        elif task.error is None:
+            task.error = f"worker exited {task.return_code} without a result"
+
     async def _emit_completion(self, task: TaskRecord) -> None:
         """Emit ``task_completed`` / ``task_failed`` once per terminal task."""
         if self.signal_bus is None or task.status not in TERMINAL_STATUSES:
@@ -787,6 +1180,10 @@ class BackgroundTaskManager:
                         "on_complete": task.on_complete,
                         "reengage_prompt": task.reengage_prompt,
                         "output_tail": self.read_task_output(task.id, max_bytes=4000),
+                        # A worker's own result line, parsed (worker_result.py).
+                        "worker_result": _json_or_none(task.metadata.get("worker_result")),
+                        # Its route, and the retry on its parent's route if any.
+                        "worker": _worker_view(task),
                     },
                     source="task_supervisor",
                 )
@@ -805,17 +1202,40 @@ class BackgroundTaskManager:
         # the command), not just /bin/bash — otherwise children orphan and run
         # on. Same fix as tools/builtin/bash.py.
         # The overlay is in-memory only (see create_shell_task). When absent —
-        # a task restarted after a daemon restart, say — the child simply
-        # inherits os.environ, which is where the key came from in the first
-        # place. Nothing silently swaps one credential for another: the overlay
-        # only ever holds what this process was given.
+        # a task restarted after a daemon restart, say — the child reads its
+        # provider key from the environment it gets, which is where the key
+        # came from in the first place. Nothing silently swaps one credential
+        # for another: the overlay only ever holds what this process was given.
         overlay = self._task_env.get(task_id)
-        env = {**os.environ, **overlay} if overlay else None
+        if task_id in self._unfloored:
+            # Outside the floor, so no login file runs first (security/unconfined_shell.py).
+            from prometheus.security.unconfined_shell import UNCONFINED_SHELL, unconfined_shell_env
+
+            argv = [*UNCONFINED_SHELL, task.command]
+            # A command the daemon built (a worker, a spawned agent, a coding
+            # run): provider keys and nothing else secret. Never os.environ
+            # whole, with or without an overlay: it holds the API token, and a
+            # worker's model shell can read /proc/$PPID/environ
+            # (tasks/child_env.py).
+            from prometheus.tasks.child_env import task_child_env
+
+            env = unconfined_shell_env(task_child_env(overlay, config_path=self.child_config_path))
+        else:
+            # A model-written command: the bash tool's read floor, write floor
+            # and environment scrub. Raises ShellFloorRefused BEFORE anything
+            # is spawned when a required floor is unavailable.
+            from prometheus.security.shell_floor import floored_argv, model_shell_env
+
+            argv, floors = floored_argv(
+                task.command, cwd=task.cwd,
+                workspaces=self._task_roots.get(task_id))
+            env = model_shell_env(overlay)
+            # Per task, so one that ran WITHOUT a floor says so where it ran.
+            task.metadata["read_floor"] = floors.read_floor
+            task.metadata["write_floor"] = floors.write_floor
 
         process = await asyncio.create_subprocess_exec(
-            "/bin/bash",
-            "-lc",
-            task.command,
+            *argv,
             cwd=task.cwd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -825,6 +1245,13 @@ class BackgroundTaskManager:
         )
         self._leak_state.spawned = True
         self._processes[task_id] = process
+        # Record WHICH process this is, durably, so a daemon that restarts
+        # while it runs can find it and stop it (resume_running): the pid,
+        # and its start time to tell it apart from a later process that
+        # reuses the pid. "You can't kill what you can't find."
+        task.metadata["pid"] = str(process.pid)
+        task.metadata["pid_started"] = await _process_start_marker(process.pid) or ""
+        self._persist(task)
         self._waiters[task_id] = asyncio.create_task(
             self._watch_process(task_id, process, generation)
         )
@@ -840,16 +1267,40 @@ class BackgroundTaskManager:
         task = self._tasks[task_id]
         timed_out = False
         timeout = task.timeout_seconds
+        started = time.monotonic()
+        self._paused_total[task_id] = 0.0       # this process's clock; an earlier process of the task kept its own
         try:
             if timeout and timeout > 0:
-                return_code = await asyncio.wait_for(process.wait(), timeout=timeout)
+                # WORKING time: wall time minus the time spent waiting for a person (waiting_for_approval). When the
+                # wait runs out, look again: a wait for approval may have stopped the clock meanwhile.
+                while True:
+                    left = timeout - (time.monotonic() - started - self._waited(task_id))
+                    if left <= 0:
+                        raise asyncio.TimeoutError
+                    if task_id in self._paused_since:
+                        left = max(left, 1.0)   # stopped: nothing to count down, so do not spin
+                    try:
+                        return_code = await asyncio.wait_for(process.wait(), timeout=left)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
             else:
                 return_code = await process.wait()
         except asyncio.TimeoutError:
             timed_out = True
             _signal_process_group(process, signal.SIGKILL)
             return_code = await process.wait()
+            # What the parent's report says (completion_handler._worker_report): the limit, the time it worked and
+            # the time it waited for a person. Recorded only for a stop for time, so no other record changes.
+            waited = self._waited(task_id)
+            task.metadata["time_limit_seconds"] = str(timeout)
+            task.metadata["active_seconds"] = f"{max(0.0, time.monotonic() - started - waited):.1f}"
+            task.metadata["approval_wait_seconds"] = f"{waited:.1f}" if waited >= 0.05 else "0"
         await reader
+        if task.metadata.get("worker") == "1":
+            # Before anything else, the generation check included: the process that asked is gone, whatever comes
+            # next (a retry, a restart by input), and an answer to it can no longer reach anything.
+            await self._tell_process_ended(task_id, _why_process_ended(task, return_code, timed_out=timed_out))
         if self._generations.get(task_id) != generation:
             return
         task.return_code = return_code
@@ -858,9 +1309,16 @@ class BackgroundTaskManager:
             task.error = "timeout"
         elif task.status != "killed":
             task.status = "completed" if return_code == 0 else "failed"
+        if task.metadata.get("worker") == "1":
+            self._record_worker_result(task, timed_out=timed_out)
         task.ended_at = time.time()
         self._processes.pop(task_id, None)
         self._waiters.pop(task_id, None)
+        self._paused_total.pop(task_id, None)
+        # After the pops: a retry registers its own process and waiter.
+        if task.metadata.get("worker") == "1" and await self._retry_worker_on_parent_route(task):
+            return
+        self._worker_tokens.pop(task_id, None)
         self._persist(task)
         await self._emit_completion(task)
 
@@ -894,6 +1352,9 @@ class BackgroundTaskManager:
     async def _run_poll(self, task_id: str) -> None:
         task = self._tasks[task_id]
         predicate = task.spec.get("predicate_cmd", "")
+        from prometheus.security.shell_floor import ShellFloorRefused
+
+        refused = False
         try:
             ok = await poll_until(
                 predicate,
@@ -901,9 +1362,15 @@ class BackgroundTaskManager:
                 timeout_seconds=task.timeout_seconds,
                 initial_interval=self.poll_initial_interval,
                 max_interval=self.poll_max_interval,
+                workspaces=self._task_roots.get(task_id),
             )
         except asyncio.CancelledError:
             raise
+        except ShellFloorRefused as exc:
+            # The floor was there at register and is gone now (a profile
+            # unloaded, a resumed task on a host without it). Nothing ran.
+            ok, refused = False, True
+            task.error = f"blocked: {exc}"
         except Exception as exc:  # noqa: BLE001
             ok = False
             task.error = f"poll error: {exc}"
@@ -911,6 +1378,8 @@ class BackgroundTaskManager:
             return
         if ok:
             task.status = "completed"
+        elif refused:
+            task.status = "blocked"
         else:
             task.status = "failed"
             if task.error is None:
@@ -947,6 +1416,10 @@ class BackgroundTaskManager:
             await waiter
         restart_count = int(task.metadata.get("restart_count", "0")) + 1
         task.metadata["restart_count"] = str(restart_count)
+        if task.metadata.get("worker") == "1" and self.worker_approval_url:
+            # A relaunched worker is a new process: a fresh token, and the old
+            # one stops working (#720 review).
+            self._mint_worker_token(task.id)
         task.status = "running"
         task.started_at = time.time()
         task.ended_at = None
@@ -970,6 +1443,121 @@ def get_task_manager() -> BackgroundTaskManager:
         _DEFAULT_MANAGER = BackgroundTaskManager()
         _DEFAULT_MANAGER_KEY = current_key
     return _DEFAULT_MANAGER
+
+
+#: A worker that failed for one of these on a route the worker-model setting
+#: chose is retried once on its parent's route (Will's ruling D3).
+_RETRY_ON_PARENT_REASONS = frozenset({"context_overflow", "context_preflight_refusal"})
+
+
+#: How long an orphaned task's processes get after SIGTERM, at restart,
+#: before SIGKILL.
+ORPHAN_GRACE_SECONDS = 5.0
+
+
+async def _process_start_marker(pid: int) -> str | None:
+    """A token naming THIS process instance (its start time), or None when the
+    pid is gone or a zombie. Linux reads /proc/<pid>/stat (start time in clock
+    ticks since boot, field 22); elsewhere (macOS) ``ps -o stat=,lstart=``."""
+    if sys.platform.startswith("linux"):
+        try:
+            data = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            return None
+        # comm (field 2) is parenthesised and may hold spaces: split after it.
+        rest = data[data.rfind(")") + 2:].split()
+        if len(rest) < 20 or rest[0] == "Z":
+            return None
+        return f"proc:{rest[19]}"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ps", "-o", "stat=,lstart=", "-p", str(pid),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+    except (OSError, asyncio.TimeoutError):
+        return None
+    text = out.decode("utf-8", "replace").strip()
+    if not text or text.split()[0].startswith("Z"):
+        return None
+    return "ps:" + " ".join(text.split()[1:])
+
+
+async def _process_tree(root: int) -> list[int]:
+    """*root* and every descendant of it (``ps -A -o pid=,ppid=``)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ps", "-A", "-o", "pid=,ppid=",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+    except (OSError, asyncio.TimeoutError):
+        return [root]
+    children: dict[int, list[int]] = {}
+    for line in out.decode("utf-8", "replace").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    tree, todo = [root], [root]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in tree:
+                tree.append(child)
+                todo.append(child)
+    return tree
+
+
+def _signal_all(groups: set[int], pids: list[int], sig: int) -> None:
+    """*sig* to each process group in *groups*, then to each pid (best effort)."""
+    for g in groups:
+        try:
+            os.killpg(g, sig)
+        except OSError:
+            pass
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
+
+
+def _swap_route(command: str, key: str) -> str | None:
+    """*command* with its ``--route`` value replaced by *key*, or None."""
+    parts = shlex.split(command)
+    if "--route" not in parts:
+        return None
+    i = parts.index("--route")
+    if i + 1 >= len(parts):
+        return None
+    parts[i + 1] = key
+    return " ".join(shlex.quote(p) for p in parts)
+
+
+def _worker_view(task: TaskRecord) -> dict[str, Any] | None:
+    """The public facts about a worker's route for its completion payload."""
+    if task.metadata.get("worker") != "1":
+        return None
+    md = task.metadata
+    view: dict[str, Any] = {
+        "route": md.get("worker_route"),
+        "parent_route": md.get("parent_route"),
+        "source": md.get("worker_route_source"),
+        "retry": _json_or_none(md.get("worker_retry")),
+        "retry_skipped": md.get("worker_retry_skipped"),
+    }
+    if md.get("time_limit_seconds"):
+        # Only for a worker stopped for time: its limit and what it spent, for the plain report to its conversation.
+        view["time_limit"] = {"limit_seconds": int(md["time_limit_seconds"]),
+                              "active_seconds": float(md.get("active_seconds") or 0),
+                              "waited_seconds": float(md.get("approval_wait_seconds") or 0)}
+    return view
+
+
+def _json_or_none(text: str | None) -> Any:
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
 
 
 def _task_id(task_type: TaskType) -> str:

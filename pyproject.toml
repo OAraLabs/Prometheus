@@ -6,8 +6,8 @@ build-backend = "hatchling.build"
 # PyPI: `prometheus` is taken by prometheus-client; we publish as
 # `oara-prometheus` but the import path / console scripts stay as `prometheus`.
 name = "oara-prometheus"
-version = "0.9.1"
-description = "Sovereign AI agent harness — extract, adapt, integrate"
+version = "0.9.26"
+description = "An AI agent daemon that runs on hardware you own."
 readme = "README.md"
 requires-python = ">=3.11"
 # PEP 639: an SPDX expression, emitted as License-Expression. It deprecates
@@ -31,6 +31,9 @@ classifiers = [
 dependencies = [
     "pydantic>=2.0",
     "httpx>=0.27",
+    # Imported directly by hooks/executor.py (cancel-safe TLS for http hooks), so
+    # declared rather than left to httpx's own dependency. Floor from uv.lock.
+    "httpcore>=1.0.9",
     "pyyaml>=6.0",
     "rich>=13.0",
     # >=4.14.2: CVE-2026-63374 and CVE-2026-64847 both land in 4.14.2. The floor is the
@@ -40,15 +43,57 @@ dependencies = [
     "python-telegram-bot>=21.0",
     "croniter>=2.0",
     "python-docx>=1.1.0",
-    "PyMuPDF>=1.24.0",
+    # PDF text (utils/file_extract.py) and image downscaling (gateway/image_prep.py). PyMuPDF did both
+    # until 0.9.9; it is AGPL-3.0, so the Mac app shipped without it and lost both. pypdfium2 is
+    # BSD-3-Clause or Apache-2.0 (PDFium's bundled libraries carry their own licences, listed in its
+    # wheel), Pillow is MIT-CMU. The comparison that justified the swap, on ten real PDFs:
+    # docs/audits/pdf-extraction/.
+    "pypdfium2>=5.14.0",
+    "Pillow>=12.3.0",
     "openpyxl>=3.1.0",
     # piper-tts, sounddevice and scipy are NOT here — see the `voice` extra.
-    "watchdog>=4.0",
+    # 7.0 is the first watchdog with macOS wheels for Python 3.14 (6.0.0 had none, so 0.9.18 skipped it on exactly
+    # that platform). An older one would be a source build there, needing Apple's command line tools. `file_watch`
+    # still polls when watchdog is absent (tasks/watchers.py); the wheels-only resolve in CI (quality) goes red if a
+    # base dependency loses its wheel again.
+    "watchdog>=7.0",
     # FOUNDATION Part 3.2: node identity is Ed25519, and identity must not
     # inherit the optional-extra fragility the push stack has (enabled-but-
     # missing-deps as a boot failure). Already in the lock via authlib; this
     # makes it a declared base need. The push extra keeps its own pin.
     "cryptography>=42",
+    # The web API — the REST server Beacon pairs with and the WebSocket
+    # bridge it streams from. Base since 0.9.2: until then it was the `web`
+    # extra, so `pip install oara-prometheus` (and the Homebrew formula,
+    # built from this list) could not start `oara daemon` at all, not even
+    # into setup mode. Plain uvicorn, not uvicorn[standard]: the daemon runs
+    # its WebSocket bridge on `websockets` directly and needs none of the
+    # standard extras' native speedups. tests/test_web_is_base.py pins this.
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "websockets>=12",
+    # The live recorder's multipart trace upload (POST
+    # /api/learning/live-upload — Record a Skill) parses with it; without it
+    # that endpoint answers 400. Beacon uses it, so a plain install carries it.
+    # >=0.0.31: every advisory published against it is fixed by 0.0.31, the
+    # last being CVE-2026-53540 (0.0.30 still carries it — pip-audit). The
+    # floor matters as much as the lock: the lock pinned 0.0.29 through four
+    # of those advisories while this package was extra-only, where CI's audit
+    # of the base closure never looked.
+    "python-multipart>=0.0.31",
+    # >=1.3.1: CVE-2026-54282, CVE-2026-54283, CVE-2026-48817 and
+    # CVE-2026-48818 are all fixed by 1.3.1 (the last, CVE-2026-54283, in
+    # 1.3.1 itself). starlette is fastapi's dependency, not a direct one of
+    # ours — but the floor is the DURABLE half of this fix: pip will not
+    # upgrade an already-installed starlette that still satisfies fastapi's
+    # range, so without it an upgraded install keeps the vulnerable version,
+    # and a future re-resolve can walk straight back onto one.
+    "starlette>=1.3.1",
+    # The Linux "- OS:" line of the system prompt's environment section (context/environment.py, detect_os:
+    # "24.04 (Noble Numbat)" rather than a kernel release). It was only ever present because the Anthropic SDK
+    # depended on it; when the `anthropic` extra stopped installing that SDK (0.9.9) the line changed on every
+    # Linux install, which the parity replay caught. Declared where it is used. Apache-2.0, pure Python.
+    "distro>=1.9.0; sys_platform == 'linux'",
 ]
 
 [project.urls]
@@ -58,7 +103,11 @@ Issues = "https://github.com/OAraLabs/Prometheus/issues"
 Documentation = "https://github.com/OAraLabs/Prometheus/tree/main/docs/guide"
 
 [project.optional-dependencies]
-anthropic = ["anthropic>=0.40"]
+# EMPTY ON PURPOSE (0.9.9). This used to install the Anthropic SDK, which nothing imports: the Anthropic
+# provider speaks HTTP itself (providers/anthropic.py, httpx). The name stays so an existing
+# `pip install 'oara-prometheus[anthropic]'` or `uv sync --extra anthropic` keeps working, as `web` does.
+# tests/test_anthropic_sdk_unused.py pins both halves.
+anthropic = []
 # GRAFT-MOBILE-BRIDGE 2: APNs push. ES256 JWT is hand-rolled on cryptography
 # (no APNs library, per the spec); h2 gives httpx its HTTP/2. push.enabled
 # with these missing fails the boot loudly.
@@ -72,7 +121,17 @@ browser = ["playwright>=1.40"]
 # be exercised without a display, so installing it in CI would buy nothing
 # and would imply coverage that does not exist. See
 # computer/cua.py's module docstring.
-computer = ["cua-driver>=0.28,<1"]
+#
+# ⚠ AN EXACT PIN, ON PURPOSE (computer-use v1.1, D12). A minor-line release
+# can change the SDK's types: 0.28.3 made `GetWindowStateInput` take a REQUIRED
+# `max_image_dimension` and gave `ActionResult` `summary` and `error`, and an
+# adapter built for 0.28.2 raised on every observation there. The lock is not
+# a guard, since `pip install 'oara-prometheus[computer]'` ignores it. Moved
+# 0.28.2 -> 0.28.3 on 2026-11-13 (0.28.2 was removed from PyPI) with the
+# adapter adapted. Upgrading is a deliberate change: bump this, re-run the
+# real-SDK half of tests/test_cua_adapter.py against the new wheel, and run
+# the on-box check (observe, click, type) before the next deploy.
+computer = ["cua-driver==0.28.3"]
 # Onboarding Phase 0 papercut: whisper STT was used for voice input but
 # never declared anywhere. The faster-whisper python API is the pip-
 # installable engine; the whisper/faster-whisper-xxl CLIs also work.
@@ -95,37 +154,82 @@ voice = [
     "sounddevice>=0.5.5",
     "scipy>=1.17.1",
 ]
+# SkillCreator's near-duplicate gate (prometheus.skills.similarity): the
+# encoder runtime. The voice extra already brings all three (piper-tts →
+# onnxruntime, faster-whisper → tokenizers). Optional like voice: without it
+# the gate skips the check and logs why; skill creation never depends on it.
+# onnxruntime has no Intel-Mac wheel after 1.23.2 (see voice, above).
+skills = ["numpy>=1.26", "onnxruntime>=1.18", "tokenizers>=0.15"]
 # UPPER BOUND IS LOAD-BEARING — see tests/test_mcp_dependency_pin.py.
 # mcp 2.x moved ClientSession.list_tools to a keyword-only `params=`;
 # mcp/runtime.py calls it with `cursor=`, so 2.x is a TypeError on the
 # FIRST discovery call and every server connection dies there.
-mcp = ["mcp>=1.0,<2"]
-slack = ["slack-bolt>=1.18.0", "slack-sdk>=3.27.0"]
+# >=1.28.1: CVE-2026-52870 and CVE-2026-52869 are fixed in 1.27.2 and
+# CVE-2026-59950 in 1.28.1. The floor is the DURABLE half of the fix — pip
+# keeps an installed mcp that still satisfies the requirement, so an upgraded
+# install would otherwise keep a vulnerable SDK. pydantic-settings is mcp's
+# dependency, not ours, but gets a floor for the same reason: >=2.14.2
+# (CVE-2026-58203). So does pyjwt, also mcp's: >=2.15.1 (CVE-2026-101918,
+# fixed in 2.15.0; 2.15.1 is the version uv.lock resolves and audits clean).
+mcp = ["mcp>=1.28.1,<2", "pydantic-settings>=2.14.2", "pyjwt>=2.15.1"]
+# aiohttp: the Slack gateway runs slack-bolt's AsyncApp over Socket Mode, and
+# both need it (slack_bolt's async handler and slack_sdk's async web client
+# import it) without declaring it, so slack-bolt alone installs none. The
+# floor is the same security floor as the `discord` extra below.
+slack = ["slack-bolt>=1.18.0", "slack-sdk>=3.27.0", "aiohttp>=3.14.4"]
 # SPRINT G2: Discord gateway adapter. Optional so base installs stay slim
 # (discord.py pulls aiohttp); import-guarded exactly like the slack extra.
-discord = ["discord.py>=2.3.0"]
-# Polish sprint WS2: Beacon dashboard backend + WS bridge. Optional so the
-# CLI/Telegram-only path stays slim. python-multipart backs the live
-# recorder's multipart trace upload (POST /api/learning/live-upload).
-web = ["fastapi>=0.110", "uvicorn>=0.27", "websockets>=12", "python-multipart>=0.0.9"]
+# >=3.14.4: aiohttp is discord.py's HTTP and gateway client, and 3.14.4 is the
+# first release with every advisory against 3.14.3 and earlier fixed (the last
+# three: CVE-2026-111063, CVE-2026-111064 and GHSA-2g87-pp6c-29x5). discord.py's
+# own range admits older ones, and pip keeps an installed version that
+# satisfies it — so the floor has to be ours.
+discord = ["discord.py>=2.3.0", "aiohttp>=3.14.4"]
+# Announce this Prometheus on the home network (mDNS _prometheus._tcp, web/discovery.py)
+# so a phone on the same Wi-Fi finds it without an address. Optional on purpose:
+# zeroconf is LGPL-2.1-or-later and has one dependency of its own (ifaddr, MIT), and
+# it only matters to someone who turns home-network mode on. Without it the daemon
+# starts, serves and pairs exactly as before and says so once in the log. Not in
+# `full`: this is a choice about what the machine says on the network, not a
+# convenience. Prometheus.app ships it (packaging/macos/build_app.py, with its
+# license text in the bundle); the Docker image does not (mDNS does not cross
+# Docker's default bridge network). The floor is the release this was written and
+# tested against.
+discovery = ["zeroconf>=0.151.5"]
+# Polish sprint WS2: Beacon dashboard backend + WS bridge. Everything here is
+# a BASE dependency since 0.9.2, so the extra adds nothing; it stays defined,
+# with the same packages, so every existing `pip install
+# 'oara-prometheus[web]'` still works.
+web = ["fastapi>=0.110", "uvicorn>=0.27", "websockets>=12", "python-multipart>=0.0.31"]
 evals = [
     "deepeval>=2.0",
-    "arize-phoenix>=5.0",
+    # >=16.4.0: arize-phoenix pins strawberry-graphql EXACTLY, and every
+    # release before 16.4.0 pins 0.314.3 (three advisories, fixed by 0.315.7);
+    # 16.4.0 pins 0.316.0. Floored here because no strawberry requirement of
+    # ours could move it past phoenix's pin — the [tool.uv] override-dependencies
+    # entry below is what does, and its comment explains why an override rather
+    # than this floor or a phoenix bump.
+    "arize-phoenix>=16.4.0",
     "opentelemetry-api>=1.20",
     "opentelemetry-sdk>=1.20",
 ]
 # Polish sprint WS4: meta-extra so `pip install oara-prometheus[full]`
 # pulls in every optional surface. The README docs install
-#     `pip install oara-prometheus` for the minimal CLI/Telegram path
-#     `pip install oara-prometheus[full]` to get the dashboard, Slack,
-#       browser tools, MCP, and the Anthropic provider in one step.
+#     `pip install oara-prometheus` for the daemon, its web API and Beacon
+#       pairing, the CLI and Telegram
+#     `pip install oara-prometheus[full]` to add Slack, Discord, MCP, the
+#       browser tool, the Anthropic provider and voice output in one step.
+# fastapi/uvicorn/websockets stay listed here although the base now carries
+# them, so `full` never depends on where the base list happens to stand.
 full = [
-    "anthropic>=0.40",
     "playwright>=1.40",
-    "mcp>=1.0,<2",  # upper bound load-bearing — see the `mcp` extra above
+    "mcp>=1.28.1,<2",  # floor and upper bound both load-bearing — see the `mcp` extra above
+    "pydantic-settings>=2.14.2",  # mcp's; security floor — see the `mcp` extra
+    "pyjwt>=2.15.1",  # mcp's; security floor — see the `mcp` extra
     "slack-bolt>=1.18.0",
     "slack-sdk>=3.27.0",
     "discord.py>=2.3.0",
+    "aiohttp>=3.14.4",  # discord.py's and the Slack gateway's; security floor — see the `discord` extra
     "fastapi>=0.110",
     "uvicorn>=0.27",
     "websockets>=12",
@@ -187,6 +291,13 @@ include = ["src/prometheus/web/static/*"]
 # `cli.generate_identity.identity_template_path()`, which looks here first.
 "templates/SOUL.md.template" = "prometheus/templates/SOUL.md.template"
 "templates/AGENTS.md.template" = "prometheus/templates/AGENTS.md.template"
+# And again: the model registry decides the adapter tier for local models
+# (listed with native tool calling -> "light", otherwise "full"). It sat at
+# the repo root, so every pip and Homebrew install ran every local model at
+# "full". Resolved by `config.model_registry.get_model_registry_path()`,
+# which looks here first. The sdist already carries it under /config, and a
+# wheel built FROM the sdist (Homebrew's path) picks it up through this line.
+"config/model_registry.yaml" = "prometheus/config/model_registry.yaml"
 
 # ---------------------------------------------------------------------------
 # SDIST — an explicit ALLOWLIST, because the default is not a decision.
@@ -290,3 +401,48 @@ exclude_also = [
     "raise NotImplementedError",
     "@(abc\\.)?abstractmethod",
 ]
+
+[tool.uv]
+# WHY THIS OVERRIDE EXISTS
+# ------------------------
+# strawberry-graphql 0.316.0 carries CVE-2026-107727 (fixed 0.327.2) and
+# CVE-2026-107728 (fixed 0.326.1). The `quality` job audits every extra, so it
+# went red and blocks every PR — including ones that touch no dependency.
+#
+# It cannot be fixed by a floor, because strawberry reaches the lock ONLY as a
+# transitive dep of arize-phoenix, and phoenix pins it EXACTLY
+# (strawberry-graphql==0.316.0). A requirement of ours cannot move an exact
+# upstream pin.
+#
+# Nor by bumping phoenix. Versions that pin a fixed strawberry
+# (>=20.13.0 -> 0.327.7) also declare a HARD dependency on
+# fastmcp-slim[client,server]>=4 (no extra marker, so it cannot be declined),
+# which requires mcp>=2.0.0 — and `mcp<2` is deliberate and test-guarded:
+# mcp 2.0.0 changed list_tools(cursor=) to list_tools(*, params=) and
+# prometheus.mcp.runtime._list_all_tools passes cursor= unconditionally, so
+# under 2.x every configured MCP server fails on its first discovery call.
+# See tests/test_mcp_dependency_pin.py. Bumping phoenix was tried and produced
+# exactly those four failures.
+#
+# Note 20.10.0-20.12 are NOT sufficient either: they pin 0.327.0, which clears
+# -107728 but not -107727.
+#
+# WHAT THIS OVERRIDES, AND WHAT IT COSTS
+# --------------------------------------
+# Phoenix 16.4.0 declares it does not support a strawberry newer than 0.316.0,
+# and this forces 0.332.0. Anything exercising Phoenix's GraphQL/server surface
+# is therefore running an untested pairing — we are telling an upstream that its
+# pin does not apply to us.
+#
+# That is accepted because nothing here uses that surface: the one Phoenix call
+# in the tree is tracing/phoenix.py's `phoenix.otel.register`, optional and
+# import-guarded, and `evals` is NOT a deploy extra
+# (PROMETHEUS_DEPLOY_EXTRAS is "anthropic mcp push voice"), so this cannot
+# change what the daemon runs. graphql-core moves 3.2.8 -> 3.3.0 with it, since
+# strawberry requires it. No package is added or removed.
+#
+# If Phoenix's GraphQL features are ever used, re-test this pairing first.
+# Removing the override: bump arize-phoenix to >=20.13.0 AND port
+# _list_all_tools to mcp 2.x's params= signature in the same change, or the
+# lock will not resolve.
+override-dependencies = ["strawberry-graphql>=0.327.2"]

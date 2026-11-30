@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from prometheus.config.shipped_defaults import SHIPPED_ALWAYS_LOADED
+from prometheus.config.shipped_defaults import resolve_always_loaded
 from prometheus.tools.base import ToolRegistry
 
 log = logging.getLogger(__name__)
@@ -118,6 +118,17 @@ class DynamicToolLoader:
         self._registry = registry
         self._deferred = deferred_config or {}
         self._configured = _normalize_enabled(self._deferred.get("enabled", "auto"))
+        # How a deferred local run offers the tools it does not describe in
+        # full (context/tool_stubs.py): "stubs", or "names" for the 0.9.12
+        # catalog. Anything else is a typo: say so and use the default.
+        from prometheus.context.tool_stubs import CATALOG_MODES, DEFAULT_CATALOG, catalog_mode
+
+        mode = catalog_mode(self._deferred)
+        raw = self._deferred.get("local_catalog")
+        if raw and str(raw) != mode:
+            log.warning("tools.deferred_loading.local_catalog = %r is not one of %s; using %r",
+                        raw, ", ".join(CATALOG_MODES), DEFAULT_CATALOG)
+        self.catalog_mode: str = mode
         # always_loaded is parsed unconditionally now: with mode "auto" the
         # decision isn't known until run start (resolve_deferred), so the set
         # must be ready either way. Do NOT mutate this set per-tier — it is
@@ -130,13 +141,15 @@ class DynamicToolLoader:
         # An operator who genuinely wants an empty set writes
         # ``always_loaded: []`` explicitly, which is honoured (the key is
         # present, so the fallback never fires).
-        configured = self._deferred.get("always_loaded")
+        # A list Prometheus itself shipped as the default (setup wrote one into
+        # every config it made until 0.9.5) follows the NEWEST default instead:
+        # resolve_always_loaded is the one rule, shared with config/divergence.
         # Runtime-registered (dynamic) names inside _always_loaded — MCP
         # today. Tracked apart so a registry change can replace them
         # without touching the operator's static list.
         self._dynamic_names: frozenset[str] = frozenset()
         self._always_loaded: frozenset[str] = frozenset(
-            SHIPPED_ALWAYS_LOADED if configured is None else configured
+            resolve_always_loaded(self._deferred)
         )
 
     def add_always_loaded(self, names: list[str] | set[str]) -> None:
@@ -248,6 +261,19 @@ class DynamicToolLoader:
         if deferred:
             return self._deferred_schemas()
         return self._registry.to_api_schema()
+
+    def offered_for_run(self, deferred: bool) -> tuple[list[str], list[str]]:
+        """(names with a full schema, names as stubs) that a run with this
+        deferral decision offers: what the loop sends, for the surfaces that
+        report it (the boot line, /api/tools/deferred). Under local_catalog
+        "stubs" a deferred run offers every tool, so always_loaded decides
+        nothing there."""
+        if deferred and self.catalog_mode == "stubs":
+            from prometheus.context.tool_stubs import catalog
+
+            block, stubs = catalog(self.schemas_for_run(False))
+            return [s["name"] for s in block if s["name"] not in stubs], sorted(stubs)
+        return [s["name"] for s in self.schemas_for_run(deferred)], []
 
     def active_schemas(
         self,

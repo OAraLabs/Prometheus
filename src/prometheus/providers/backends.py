@@ -54,9 +54,10 @@ PROBES
 ------
 * llama.cpp: ``GET /props`` (``default_generation_settings.n_ctx``,
   ``modalities.vision``, ``model_path``) and ``GET /v1/models`` (the id).
-* ollama: ``GET /api/tags`` (pulled), ``GET /api/ps`` (loaded), and
-  ``POST /api/show`` for the spec's default model (``*.context_length`` in
-  ``model_info``, ``capabilities``).
+* ollama: ``GET /api/tags`` (pulled), ``GET /api/ps`` (loaded, and the
+  window a loaded model serves: ``context_length``), and
+  ``POST /api/show`` for the spec's default model (``capabilities``, and the
+  TRAINED ``*.context_length`` in ``model_info``, kept as ``trained_ctx``).
 
 Results are cached per backend with a TTL. A probe that fails records the
 error and keeps the last good ``model``/``n_ctx`` visible as *stale*, so a
@@ -75,6 +76,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from collections.abc import Mapping
@@ -89,6 +91,12 @@ PRIMARY_NAME = "local"
 
 #: Telegram's command grammar — a backend name IS a slash command.
 NAME_RE = re.compile(r"^[a-z0-9_]{1,32}$")
+
+#: What ``api_key_env`` must look like: the NAME of an environment variable, never the key itself.
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+#: Providers whose server can be started with a key (llama.cpp's ``--api-key``). Ollama has none of its own.
+KEYED_PROVIDERS = frozenset({"llama_cpp"})
 
 #: Provider names this registry knows how to probe. Anything else is refused
 #: at load: a "backend" the registry cannot ask is a URL, not a backend.
@@ -124,6 +132,7 @@ class BackendSpec:
     models: tuple[str, ...] = ()
     context_limit: int | None = None   # operator HINT; a probe result outranks it
     is_primary: bool = False
+    api_key_env: str | None = None     # the variable holding the server's key, never the key
 
     def provider_config(self, model: str | None = None) -> dict[str, Any]:
         """The provider-config tuple the router/registry build from — the same
@@ -137,6 +146,8 @@ class BackendSpec:
         chosen = model or self.model
         if chosen:
             cfg["model"] = chosen
+        if self.api_key_env:
+            cfg["api_key_env"] = self.api_key_env
         return cfg
 
 
@@ -255,10 +266,26 @@ def _validate_spec(name: object, raw: object, reserved: frozenset[str]) -> Backe
             raise BackendConfigError(f"backends.{sname}: context_limit must be an integer") from None
         if context_limit <= 0:
             raise BackendConfigError(f"backends.{sname}: context_limit must be positive")
+    api_key_env = _key_env(raw.get("api_key_env"), provider, f"backends.{sname}")
     return BackendSpec(
         name=sname, provider=provider, base_url=base_url, model=model,
-        models=models, context_limit=context_limit,
+        models=models, context_limit=context_limit, api_key_env=api_key_env,
     )
+
+
+def _key_env(raw: Any, provider: str, where: str) -> str | None:
+    """``api_key_env`` checked: empty is no key; a name for a provider that sends none, or something that is not
+    a variable's name (a pasted key, say), is refused. The refusal never repeats the value."""
+    if raw is None or raw == "":
+        return None
+    if provider not in KEYED_PROVIDERS:
+        raise BackendConfigError(f"{where}: api_key_env is not read for provider {provider} (its server takes no key)")
+    if not isinstance(raw, str) or not ENV_NAME_RE.match(raw):
+        raise BackendConfigError(
+            f"{where}: api_key_env must be the name of an environment variable (letters, digits, underscore), "
+            "not the key itself"
+        )
+    return raw
 
 
 class BackendRegistry:
@@ -312,6 +339,9 @@ class BackendRegistry:
                 base_url=str(model_cfg.get("base_url") or default_url).rstrip("/"),
                 model=(str(model_cfg.get("model")).strip() or None) if model_cfg.get("model") else None,
                 is_primary=True,
+                # The primary's key variable rides along, so switching a session back to `local` keeps it. A bad
+                # name here is the provider's to refuse at boot; the registry just does not carry it.
+                api_key_env=_primary_key_env(model_cfg, primary_provider),
             ))
         # A cloud primary has no local backend to probe; the registry then holds
         # only the configured backends. `local` stays reserved either way.
@@ -523,6 +553,10 @@ def get_registry() -> BackendRegistry | None:
     return _REGISTRY
 
 
+#: Local engines by the name a person knows them by, for a row's label ("llama.cpp · Qwen3.8-27B").
+ENGINE_NAMES = {"llama_cpp": "llama.cpp", "ollama": "Ollama", "lm_studio": "LM Studio", "vllm": "vLLM"}
+
+
 def _short_model(identity: str | None) -> str | None:
     """`/home/x/models/Qwen3.8-27B-UD-Q4_K_XL.gguf` → `Qwen3.8-27B-UD-Q4_K_XL`."""
     if not identity:
@@ -534,13 +568,28 @@ def _short_model(identity: str | None) -> str | None:
 # ── the default probe ───────────────────────────────────────────────────────
 
 
+def _primary_key_env(model_cfg: Mapping[str, Any], provider: str) -> str | None:
+    try:
+        return _key_env(model_cfg.get("api_key_env"), provider, "model")
+    except BackendConfigError:
+        return None
+
+
 async def probe_backend(spec: BackendSpec, timeout_s: float) -> BackendStatus:
-    """Ask the box what it serves. HTTP only — no SSH, no credentials."""
+    """Ask the box what it serves. HTTP only — no SSH. A server started with a key gets it as a bearer token; a
+    key variable that is not set is reported, and the box is not asked without it."""
     import httpx
 
     st = BackendStatus(name=spec.name, provider=spec.provider, base_url=spec.base_url)
+    headers: dict[str, str] = {}
+    if spec.api_key_env:
+        key = os.environ.get(spec.api_key_env, "")
+        if not key:
+            st.error = f"{spec.api_key_env} is not set (the key for this server)"
+            return st
+        headers["Authorization"] = f"Bearer {key}"
     started = time.monotonic()
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
+    async with httpx.AsyncClient(timeout=timeout_s, headers=headers) as client:
         if spec.provider == "llama_cpp":
             await _probe_llama_cpp(client, spec, st)
         elif spec.provider == "ollama":
@@ -575,6 +624,14 @@ async def _probe_llama_cpp(client: Any, spec: BackendSpec, st: BackendStatus) ->
         log.debug("backend %s: /v1/models failed (%s); using model_path", spec.name, exc)
     if not st.model:
         st.model = st.model_path
+    # What the served chat template does with tools, from the payload already
+    # in hand — the same reading the provider's detect_tool_template makes, so
+    # the catalog, /doctor and the boot primary cannot disagree about a box.
+    from prometheus.adapter.tier import classify_template
+
+    st.extra["tool_template"] = classify_template(
+        chat_template=props.get("chat_template"), caps=props.get("chat_template_caps"),
+    ).as_dict()
     st.ok = True
 
 
@@ -583,11 +640,16 @@ async def _probe_ollama(client: Any, spec: BackendSpec, st: BackendStatus) -> No
     tags_resp.raise_for_status()
     tags = (tags_resp.json() or {}).get("models") or []
     st.available_models = tuple(str(m.get("name") or "") for m in tags if m.get("name"))
+    loaded_ctx: dict[str, int] = {}
     try:
         ps_resp = await client.get(f"{spec.base_url}/api/ps")
         if ps_resp.status_code == 200:
             loaded = (ps_resp.json() or {}).get("models") or []
             st.loaded_models = tuple(str(m.get("name") or "") for m in loaded if m.get("name"))
+            for m in loaded:
+                value = m.get("context_length")
+                if m.get("name") and isinstance(value, int) and value > 0:
+                    loaded_ctx[str(m["name"])] = value
     except Exception as exc:  # noqa: BLE001
         log.debug("backend %s: /api/ps failed (%s)", spec.name, exc)
     # The model this backend will serve for us: the spec's default, else the
@@ -607,8 +669,10 @@ async def _probe_ollama(client: Any, spec: BackendSpec, st: BackendStatus) -> No
                 info = show.get("model_info") or {}
                 for key, value in info.items():
                     if str(key).endswith(".context_length"):
+                        # The TRAINED length: the most num_ctx can ask, not the
+                        # window served (audit 2026-10-16). Kept for /backends.
                         try:
-                            st.n_ctx = int(value)
+                            st.extra["trained_ctx"] = int(value)
                         except (TypeError, ValueError):
                             pass
                         break
@@ -616,8 +680,21 @@ async def _probe_ollama(client: Any, spec: BackendSpec, st: BackendStatus) -> No
                 if isinstance(caps, list):
                     st.vision = "vision" in caps
                 st.extra["capabilities"] = caps
+                # Same reading as OllamaProvider.detect_tool_template, from the
+                # payload already in hand (see _probe_llama_cpp).
+                from prometheus.adapter.tier import classify_template
+
+                st.extra["tool_template"] = classify_template(
+                    ollama_capabilities=caps if isinstance(caps, list) else None,
+                    ollama_template=show.get("template"),
+                ).as_dict()
         except Exception as exc:  # noqa: BLE001
             log.debug("backend %s: /api/show failed (%s)", spec.name, exc)
+    # The window SERVED is the loaded model's num_ctx (/api/ps context_length).
+    # Not loaded: unknown here, so the budget comes from the backend's
+    # context_limit or the configured window, and the provider sends that as
+    # num_ctx, which is what Ollama then loads.
+    st.n_ctx = loaded_ctx.get(target) if target else None
     # `ok` = the server answered. A missing model is reported in `error` but the
     # box is up — the distinction /backends needs to show.
     st.ok = True

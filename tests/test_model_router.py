@@ -6,22 +6,27 @@ user overrides, adapter auto-adjustment, and config loading.
 
 from __future__ import annotations
 
+import logging
 import os
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from prometheus.providers.registry import ProviderRegistry
 from prometheus.router.model_router import (
     ModelRouter,
     RouteDecision,
     RouteReason,
     RouterConfig,
+    RoutingRule,
     OVERRIDE_PRESETS,
     TaskClassifier,
     TaskType,
     _build_adapter_for,
     load_router_config,
+    read_router_config,
 )
 
 
@@ -201,27 +206,561 @@ class TestFallback:
         assert r.get_fallback() is None
 
 
-# -- Auxiliary ---------------------------------------------------------------
+# The live daemon's chain, by shape: a llama.cpp primary, then an Ollama box,
+# then Anthropic. The hosts are placeholders.
+LIVE_SHAPED_CHAIN = [
+    {"provider": "ollama", "base_url": "http://ollama-box:11434", "model": "qwen3.5:9b"},
+    {"provider": "anthropic", "model": "claude-sonnet-4-5"},
+]
 
-class TestAuxiliary:
-    def test_auxiliary_with_config_uses_configured(self):
-        r = _make_router(
-            auxiliary_vision={"provider": "llama_cpp", "base_url": "http://localhost:8080"},
-        )
-        d = r.route_auxiliary("vision")
-        assert d.reason == RouteReason.AUXILIARY
-        assert d.provider is not r.primary_provider
 
-    def test_auxiliary_without_config_uses_primary(self):
-        r = _make_router()
-        d = r.route_auxiliary("vision")
-        assert d.reason == RouteReason.AUXILIARY
-        assert d.provider is r.primary_provider
+def _live_shaped_loop(monkeypatch, chain=LIVE_SHAPED_CHAIN):
+    """A real primary, a real router and the loop's own context, so the name
+    the router is told is the name the loop reads off a real provider."""
+    from prometheus.engine.agent_loop import LoopContext
 
-    def test_auxiliary_unknown_task_uses_primary(self):
-        r = _make_router()
-        d = r.route_auxiliary("nonexistent")
-        assert d.provider is r.primary_provider
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+    primary = ProviderRegistry.create({"provider": "llama_cpp", "base_url": "http://primary:8080"})
+    router = ModelRouter(
+        config=load_router_config({"router": {"fallback": chain}}),
+        primary_provider=primary,
+        primary_adapter=MagicMock(),
+        primary_model="qwen3.8-27b",
+    )
+    ctx = LoopContext(
+        provider=primary, model="qwen3.8-27b", system_prompt="test",
+        max_tokens=256, model_router=router, adapter=MagicMock(),
+    )
+    return router, ctx
+
+
+class TestFallbackNeverReturnsTheFailedProvider:
+    """The circuit breaker's model switch walks router.fallback, and so does the
+    hook contract's recovery from a failed pick. Each hop must leave the
+    provider that just failed."""
+
+    def test_second_hop_leaves_the_provider_that_just_failed(self, monkeypatch):
+        # What the loop does on each formatting-error trip: ask, then swap in
+        # whatever came back. On origin/main the second ask handed back the
+        # Ollama box that had just failed, because the router ignored the name
+        # and the loop called that box "llama_cpp" anyway.
+        from prometheus.engine.agent_loop import _try_model_fallback
+        from prometheus.providers.anthropic import AnthropicProvider
+        from prometheus.providers.ollama import OllamaProvider
+
+        _, ctx = _live_shaped_loop(monkeypatch)
+
+        first = _try_model_fallback(ctx)
+        assert isinstance(first.provider, OllamaProvider)
+        ctx.provider = first.provider
+
+        second = _try_model_fallback(ctx)
+        assert second is not None
+        assert second.provider is not first.provider
+        assert isinstance(second.provider, AnthropicProvider)
+        assert second.provider_name == "anthropic"
+
+    def test_an_entry_of_the_failed_provider_is_skipped(self):
+        r = _make_router(fallback_chain=[
+            {"provider": "ollama", "base_url": "http://ollama-box:11434", "model": "qwen3.5:9b"},
+            {"provider": "llama_cpp", "base_url": "http://other-box:8080"},
+        ])
+
+        d = r.get_fallback("ollama")
+
+        assert d is not None and d.provider_name == "llama_cpp"
+
+    def test_a_chain_that_runs_out_says_so_in_a_warning(self, monkeypatch, caplog):
+        from prometheus.engine.agent_loop import _try_model_fallback
+
+        _, ctx = _live_shaped_loop(monkeypatch, chain=LIVE_SHAPED_CHAIN[:1])
+        ctx.provider = _try_model_fallback(ctx).provider
+
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            assert _try_model_fallback(ctx) is None
+
+        [message] = _router_warnings(caplog).splitlines()
+        assert "no fallback left" in message
+        # Names the provider that failed, and why the one entry was passed over.
+        assert "after ollama failed" in message
+        assert "ollama/qwen3.5:9b: skipped, ollama is what failed" in message
+
+    def test_an_entry_that_cannot_be_built_is_named_in_the_warning(self, monkeypatch, caplog):
+        monkeypatch.delenv("ROUTER_TEST_UNSET_KEY", raising=False)
+        r = _make_router(fallback_chain=[
+            {"provider": "anthropic", "model": "claude-sonnet-4-5",
+             "api_key_env": "ROUTER_TEST_UNSET_KEY"},
+        ])
+
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            assert r.get_fallback("llama_cpp") is None
+
+        text = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "anthropic/claude-sonnet-4-5: could not be built" in text
+        assert "ROUTER_TEST_UNSET_KEY is not set" in text
+
+    def test_a_failed_build_never_logs_the_entrys_key(self, monkeypatch, caplog):
+        # The entry is logged by provider and model. It used to be logged
+        # whole, api_key included, at DEBUG.
+        def refuse(cfg):
+            raise ValueError("endpoint refused")
+
+        monkeypatch.setattr(ProviderRegistry, "create", staticmethod(refuse))
+        r = _make_router(fallback_chain=[
+            {"provider": "openai", "api_key": "sk-router-test-secret", "model": "gpt-5.6-luna"},
+        ])
+
+        with caplog.at_level(logging.DEBUG, logger="prometheus.router.model_router"):
+            assert r.get_fallback("llama_cpp") is None
+
+        assert caplog.records
+        assert not any("sk-router-test-secret" in rec.getMessage() for rec in caplog.records)
+
+    @pytest.mark.parametrize("name", ProviderRegistry.list_providers())
+    def test_every_provider_names_itself_by_the_key_it_was_built_from(self, name, monkeypatch):
+        # The loop tells the router which provider failed by reading this
+        # attribute (agent_loop._try_model_fallback), defaulting to "llama_cpp"
+        # when it is missing. Only the OpenAI-compatible class carried it, so an
+        # Anthropic or Ollama failure was reported as a llama.cpp one.
+        from prometheus.providers import xai_oauth
+        from prometheus.providers.registry import CLOUD_DEFAULTS
+
+        monkeypatch.setattr(xai_oauth, "is_logged_in", lambda: False)
+        env = CLOUD_DEFAULTS.get(name, {}).get("default_env")
+        if env:
+            monkeypatch.setenv(env, "test-key")
+
+        provider = ProviderRegistry.create({"provider": name})
+
+        assert provider.provider_name == name
+
+
+# -- Task-type rule provider cache -------------------------------------------
+
+CODE_MSG = "write a python function to parse json"
+REASONING_MSG = "explain the tradeoffs of immutable data structures in depth"
+# What YAML builds from `0x` + 4000 hex digits: the loader takes it, but
+# repr() and str() refuse it (past Python's 4300-digit conversion limit).
+HUGE_INT = 1 << 16000
+
+
+class TestTaskRuleProviderCache:
+    """Real providers, not a mocked registry: what matters is the host each
+    decision's provider will actually send to."""
+
+    @pytest.fixture(autouse=True)
+    def _huge_int_stays_unprintable(self, caplog):
+        # HUGE_INT tests nothing once PYTHONINTMAXSTRDIGITS=0 lifts the limit,
+        # so pin the default. And keep the router's DEBUG traceback out of the
+        # capture: the router's own lines name a rule by index, never by value.
+        old = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(4300)
+        caplog.set_level(logging.INFO, logger="prometheus.router.model_router")
+        yield
+        sys.set_int_max_str_digits(old)
+
+    def test_same_model_on_two_hosts_reaches_each_host(self):
+        # Two llama.cpp boxes serving one model. Keyed on "provider:model",
+        # the second rule was handed the provider built for the first box.
+        r = _make_router(task_rules=[
+            RoutingRule(TaskType.CODE_GENERATION, "llama_cpp", "qwen3.8-27b",
+                        base_url="http://gpu-a:8080"),
+            RoutingRule(TaskType.REASONING, "llama_cpp", "qwen3.8-27b",
+                        base_url="http://gpu-b:8080"),
+        ])
+        code = r.route(CODE_MSG)
+        reasoning = r.route(REASONING_MSG)
+
+        assert code.reason == reasoning.reason == RouteReason.TASK_RULE
+        assert code.provider._base_url == "http://gpu-a:8080"
+        assert reasoning.provider._base_url == "http://gpu-b:8080"
+
+    def test_rules_naming_one_endpoint_share_one_provider(self):
+        # The other direction: the key must not grow fields that do not
+        # change the endpoint (task_type here), or the cache stops caching.
+        r = _make_router(task_rules=[
+            RoutingRule(TaskType.CODE_GENERATION, "llama_cpp", "qwen3.8-27b",
+                        base_url="http://gpu-a:8080"),
+            RoutingRule(TaskType.REASONING, "llama_cpp", "qwen3.8-27b",
+                        base_url="http://gpu-a:8080"),
+        ])
+        code, reasoning = r.route(CODE_MSG), r.route(REASONING_MSG)
+
+        assert code.reason == reasoning.reason == RouteReason.TASK_RULE
+        assert code.provider is reasoning.provider
+
+    def test_same_host_different_model_gets_its_own_provider(self):
+        # vllm, not llama_cpp: llama.cpp ignores the model, vllm sends it.
+        r = _make_router(task_rules=[
+            RoutingRule(TaskType.CODE_GENERATION, "vllm", "model-a",
+                        base_url="http://gpu-a:8000/v1"),
+            RoutingRule(TaskType.REASONING, "vllm", "model-b",
+                        base_url="http://gpu-a:8000/v1"),
+        ])
+
+        assert r.route(CODE_MSG).provider._model == "model-a"
+        assert r.route(REASONING_MSG).provider._model == "model-b"
+
+    def test_same_host_different_provider_gets_its_own_provider(self):
+        from prometheus.providers.llama_cpp import LlamaCppProvider
+        from prometheus.providers.openai_compat import OpenAICompatProvider
+
+        r = _make_router(task_rules=[
+            RoutingRule(TaskType.CODE_GENERATION, "llama_cpp", "qwen3.8-27b",
+                        base_url="http://gpu-a:8080"),
+            RoutingRule(TaskType.REASONING, "vllm", "qwen3.8-27b",
+                        base_url="http://gpu-a:8080"),
+        ])
+
+        assert isinstance(r.route(CODE_MSG).provider, LlamaCppProvider)
+        assert isinstance(r.route(REASONING_MSG).provider, OpenAICompatProvider)
+
+    @pytest.mark.parametrize("base_url", [None, ""])
+    def test_rule_without_base_url_reaches_the_default_host(self, base_url):
+        # base_url stays out of the config when unset: passing it through
+        # would fail the llama.cpp build (None) or aim it at "" instead.
+        r = _make_router(task_rules=[
+            RoutingRule(TaskType.CODE_GENERATION, "llama_cpp", "qwen3.8-27b",
+                        base_url=base_url),
+        ])
+        decision = r.route(CODE_MSG)
+
+        assert decision.reason == RouteReason.TASK_RULE
+        assert decision.provider._base_url == "http://localhost:8080"
+
+    @pytest.mark.parametrize("malformed", [
+        {"base_url": ["http://gpu-a:8080"]},
+        {"base_url": {"host": "gpu-a", "port": 8080}},
+        {"base_url": HUGE_INT},
+        {"provider": ["llama_cpp"]},
+    ])
+    def test_malformed_rule_still_falls_through_to_primary(self, malformed):
+        # YAML can put a list, a map or an unprintable int where a string
+        # belongs. Building that provider fails, and a rule whose provider
+        # cannot be built falls through to the next branch. A key made from
+        # the raw values raised (unhashable type: 'list') out of route() before
+        # it got that far, and a repr() key made outside the try raised on
+        # HUGE_INT.
+        fields = {"provider": "llama_cpp", "model": "qwen3.8-27b", **malformed}
+        r = _make_router(task_rules=[RoutingRule(TaskType.CODE_GENERATION, **fields)])
+
+        decision = r.route(CODE_MSG)
+
+        assert decision.reason == RouteReason.PRIMARY
+        assert decision.provider is r.primary_provider
+
+    @pytest.mark.parametrize("field", ["provider", "model"])
+    def test_unprintable_rule_field_falls_through_instead_of_raising(self, field):
+        # origin/main raised here: its f-string key printed provider and model
+        # outside the try. A rule that cannot be keyed now falls through like
+        # one that cannot be built. For the model, llama.cpp would otherwise
+        # build fine and route a turn whose model cannot be printed.
+        fields = {"provider": "llama_cpp", "model": "qwen3.8-27b", field: HUGE_INT}
+        r = _make_router(task_rules=[RoutingRule(TaskType.CODE_GENERATION, **fields)])
+
+        decision = r.route(CODE_MSG)
+
+        assert decision.reason == RouteReason.PRIMARY
+        assert decision.provider is r.primary_provider
+
+
+# -- Rule and fallback fields ------------------------------------------------
+
+class _RecordingConfig(dict):
+    """A provider config that remembers every key read from it."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read: set[str] = set()
+
+    def get(self, key, default=None):
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self.read.add(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self.read.add(key)
+        return super().__contains__(key)
+
+
+def _router_from_yaml(router_section: dict) -> ModelRouter:
+    return ModelRouter(
+        config=load_router_config({"router": router_section}),
+        primary_provider=MagicMock(),
+        primary_adapter=MagicMock(),
+        primary_model="gemma4-26b",
+    )
+
+
+def _router_warnings(caplog) -> str:
+    return "\n".join(
+        rec.getMessage() for rec in caplog.records
+        if rec.name == "prometheus.router.model_router" and rec.levelno >= logging.WARNING
+    )
+
+
+class TestRuleAndFallbackFields:
+    """Every field a rule or fallback entry carries is either honoured or
+    refused at load, loudly. None is dropped."""
+
+    @pytest.mark.parametrize("name", ProviderRegistry.list_providers())
+    def test_the_declared_keys_are_exactly_the_keys_create_reads(self, name, monkeypatch):
+        # Load-time refusal trusts this table, so it is pinned to the factory
+        # itself: a key create() starts reading must be declared, or a config
+        # using it is refused; a declared key create() stops reading would be
+        # accepted and dropped.
+        from prometheus.providers import xai_oauth
+        from prometheus.providers.registry import CLOUD_DEFAULTS, PROVIDER_CONFIG_KEYS
+
+        assert set(PROVIDER_CONFIG_KEYS) == set(ProviderRegistry.list_providers())
+        monkeypatch.setattr(xai_oauth, "is_logged_in", lambda: False)
+        env = CLOUD_DEFAULTS.get(name, {}).get("default_env")
+        if env:
+            monkeypatch.setenv(env, "test-key")
+        cfg = _RecordingConfig(provider=name)
+
+        ProviderRegistry.create(cfg)
+
+        assert cfg.read == PROVIDER_CONFIG_KEYS[name]
+
+    def test_a_rules_api_key_env_reaches_its_provider(self, monkeypatch):
+        # origin/main built the rule's provider from provider, model and
+        # base_url only, so it quietly used OPENAI_API_KEY.
+        monkeypatch.setenv("OPENAI_API_KEY", "the-default-key")
+        monkeypatch.setenv("ROUTER_TEST_RULE_KEY", "the-rules-key")
+        r = _router_from_yaml({"rules": [{
+            "task_type": "code_generation", "provider": "openai",
+            "model": "gpt-5.6-luna", "api_key_env": "ROUTER_TEST_RULE_KEY",
+        }]})
+
+        decision = r.route(CODE_MSG)
+
+        assert decision.reason == RouteReason.TASK_RULE
+        assert decision.provider._api_key == "the-rules-key"
+
+    def test_every_other_rule_field_reaches_its_provider(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        monkeypatch.setenv("ROUTER_TEST_BASE_URL", "http://rule-host:9000/v1")
+        r = _router_from_yaml({"rules": [{
+            "task_type": "code_generation", "provider": "openai", "model": "gpt-5.6-luna",
+            "base_url_env": "ROUTER_TEST_BASE_URL", "timeout": 7.5,
+            "max_tokens": 1234, "vision": True,
+        }]})
+
+        provider = r.route(CODE_MSG).provider
+
+        assert provider._base_url == "http://rule-host:9000/v1"
+        assert provider._timeout == 7.5
+        assert provider.route_max_tokens == 1234
+        assert provider.supports_vision is True
+
+    def test_rules_differing_only_in_key_get_their_own_providers(self, monkeypatch):
+        # The cache key is the whole provider config (#569), so a newly
+        # honoured field separates providers without anyone remembering to.
+        monkeypatch.setenv("ROUTER_TEST_KEY_A", "key-a")
+        monkeypatch.setenv("ROUTER_TEST_KEY_B", "key-b")
+        r = _router_from_yaml({"rules": [
+            {"task_type": "code_generation", "provider": "openai",
+             "model": "gpt-5.6-luna", "api_key_env": "ROUTER_TEST_KEY_A"},
+            {"task_type": "reasoning", "provider": "openai",
+             "model": "gpt-5.6-luna", "api_key_env": "ROUTER_TEST_KEY_B"},
+        ]})
+
+        assert r.route(CODE_MSG).provider._api_key == "key-a"
+        assert r.route(REASONING_MSG).provider._api_key == "key-b"
+
+    def test_a_llama_cpp_rules_suppress_thinking_reaches_its_provider(self):
+        r = _router_from_yaml({"rules": [{
+            "task_type": "code_generation", "provider": "llama_cpp",
+            "model": "qwen3.8-27b", "suppress_thinking": False,
+        }]})
+
+        assert r.route(CODE_MSG).provider._suppress_thinking is False
+
+    @pytest.mark.parametrize("section", ["rules", "fallback"])
+    def test_a_misspelt_key_is_refused_at_load(self, section, caplog):
+        entry = {"provider": "openai", "model": "gpt-5.6-luna", "api_key_evn": "MY_KEY"}
+        if section == "rules":
+            entry["task_type"] = "code_generation"
+
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {section: [entry]}})
+
+        assert (cfg.task_rules if section == "rules" else cfg.fallback_chain) == []
+        warnings = _router_warnings(caplog)
+        assert f"router.{section}[0]" in warnings
+        assert "api_key_evn" in warnings
+
+    @pytest.mark.parametrize("section", ["rules", "fallback"])
+    def test_a_key_its_provider_never_reads_is_refused_at_load(self, section, caplog):
+        # api_key_env is real, but Ollama sends no key, so an Ollama entry
+        # carrying one would run unauthenticated without a word. (llama.cpp
+        # reads one since its server can be started with --api-key.)
+        entry = {"provider": "ollama", "model": "qwen3.5:9b", "api_key_env": "MY_KEY"}
+        if section == "rules":
+            entry["task_type"] = "code_generation"
+
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {section: [entry]}})
+
+        assert (cfg.task_rules if section == "rules" else cfg.fallback_chain) == []
+        warnings = _router_warnings(caplog)
+        assert "api_key_env" in warnings
+        assert "ollama" in warnings
+
+    @pytest.mark.parametrize("section", ["rules", "fallback"])
+    def test_an_unknown_provider_is_refused_at_load(self, section, caplog):
+        entry = {"provider": "openia", "model": "gpt-5.6-luna"}
+        if section == "rules":
+            entry["task_type"] = "code_generation"
+
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {section: [entry]}})
+
+        assert (cfg.task_rules if section == "rules" else cfg.fallback_chain) == []
+        assert "openia" in _router_warnings(caplog)
+
+    def test_a_rule_without_a_provider_is_refused_for_that(self, caplog):
+        # Not for its api_key_env, which is what the llama.cpp default would
+        # have said.
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {"rules": [
+                {"task_type": "code_generation", "model": "m", "api_key_env": "MY_KEY"},
+            ]}})
+
+        assert cfg.task_rules == []
+        assert _router_warnings(caplog) == "router.rules[0] ?/m refused: missing provider"
+
+    def test_a_rule_whose_key_is_not_set_says_so_once(self, monkeypatch, caplog):
+        # Honouring api_key_env means an unset variable now fails the build
+        # instead of borrowing the default key. That must not be quiet either.
+        monkeypatch.delenv("ROUTER_TEST_UNSET_KEY", raising=False)
+        r = _router_from_yaml({"rules": [{
+            "task_type": "code_generation", "provider": "openai",
+            "model": "gpt-5.6-luna", "api_key_env": "ROUTER_TEST_UNSET_KEY",
+        }]})
+
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            first, second = r.route(CODE_MSG), r.route(CODE_MSG)
+
+        assert first.reason == second.reason == RouteReason.PRIMARY
+        warnings = _router_warnings(caplog).splitlines()
+        assert len(warnings) == 1
+        assert "router.rules[0] (code_generation) cannot be built" in warnings[0]
+        assert "ROUTER_TEST_UNSET_KEY is not set" in warnings[0]
+
+    def test_a_fallback_entry_that_is_not_a_mapping_is_refused_at_load(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {"fallback": ["anthropic"]}})
+
+        assert cfg.fallback_chain == []
+        assert "router.fallback[0]" in _router_warnings(caplog)
+
+    def test_a_fallback_entry_without_a_provider_is_refused_at_load(self, caplog):
+        # It used to build a llama.cpp provider on localhost:8080 by default.
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {"fallback": [
+                {"base_url": "http://ollama-box:11434", "model": "qwen3.5:9b"},
+            ]}})
+
+        assert cfg.fallback_chain == []
+        assert _router_warnings(caplog) == (
+            "router.fallback[0] ?/qwen3.5:9b refused: missing provider")
+
+    def test_each_refused_entry_is_one_warning_naming_it_and_its_key(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {
+                "fallback": [
+                    LIVE_SHAPED_CHAIN[0],
+                    {"provider": "ollama", "model": "q", "api_key_env": "K"},
+                ],
+                "rules": [
+                    {"task_type": "reasoning", "provider": "openai", "model": "g",
+                     "api_key_evn": "K", "timout": 5},
+                ],
+            }})
+
+        assert cfg.fallback_chain == [LIVE_SHAPED_CHAIN[0]]
+        fallback_line, rule_line = _router_warnings(caplog).splitlines()
+        assert fallback_line.startswith("router.fallback[1] ollama/q refused: api_key_env is not read")
+        assert rule_line.startswith("router.rules[0] openai/g refused: api_key_evn, timout are not read")
+        assert cfg.problems == [fallback_line, rule_line]
+
+    def test_read_router_config_logs_nothing(self, caplog):
+        # /doctor reads the same parse; it must not re-log the boot WARNINGs.
+        with caplog.at_level(logging.DEBUG, logger="prometheus.router.model_router"):
+            cfg = read_router_config({"router": {"fallback": [{"provider": "x"}]}})
+
+        assert cfg.problems == ["router.fallback[0] x/? refused: unknown provider 'x'"]
+        assert not caplog.records
+
+    @pytest.mark.parametrize("section", ["smart_routing", "escalation", "overrides"])
+    def test_an_empty_router_subsection_does_not_break_boot(self, section):
+        # `smart_routing:` with nothing under it is YAML null, and .get on it
+        # raised out of load_router_config — which the daemon calls at boot.
+        cfg = load_router_config({"router": {section: None}})
+
+        assert cfg.problems == []
+
+    def test_a_malformed_name_cannot_take_the_load_down(self, caplog):
+        # A label that formats a 4300-digit int raises; the load must not.
+        with caplog.at_level(logging.INFO, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {"rules": [
+                {"task_type": "code_generation", "provider": "llama_cpp", "model": HUGE_INT},
+            ], "fallback": [{"provider": "llama_cpp", "model": HUGE_INT, "bogus": 1}]}})
+
+        assert len(cfg.task_rules) == 1
+        assert "router.fallback[0] llama_cpp/<int> refused" in _router_warnings(caplog)
+
+    def test_a_refusal_never_logs_a_value(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger="prometheus.router.model_router"):
+            load_router_config({"router": {
+                "rules": [{"task_type": "code_generation", "provider": "openai",
+                           "model": "m", "api_key": "sk-router-test-secret", "bogus": 1}],
+                "fallback": [{"provider": "openai", "model": "m",
+                              "api_key": "sk-router-test-secret", "bogus": 1}],
+            }})
+
+        assert caplog.records
+        assert not any("sk-router-test-secret" in rec.getMessage() for rec in caplog.records)
+
+    def test_the_live_shaped_chain_loads_unchanged_and_quietly(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            cfg = load_router_config({"router": {"fallback": LIVE_SHAPED_CHAIN}})
+
+        assert cfg.fallback_chain == LIVE_SHAPED_CHAIN
+        assert _router_warnings(caplog) == ""
+
+    @pytest.mark.parametrize("section", ["rules", "fallback"])
+    def test_an_empty_section_loads_as_empty(self, section):
+        # `fallback:` with no value is YAML null; iterating it crashed the
+        # router's constructor.
+        cfg = load_router_config({"router": {section: None}})
+        _router_from_yaml({section: None})
+
+        assert (cfg.task_rules if section == "rules" else cfg.fallback_chain) == []
+
+
+# -- router.auxiliary (removed) ----------------------------------------------
+
+class TestAuxiliaryRemoved:
+    """route_auxiliary had no caller from the first commit on, so a provider
+    configured under router.auxiliary was never used."""
+
+    def test_a_configured_auxiliary_block_is_refused_loudly(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="prometheus.router.model_router"):
+            load_router_config({"router": {"auxiliary": {
+                "vision": {"provider": "openai", "model": "gpt-4o"},
+            }}})
+
+        assert "router.auxiliary: config key is deprecated" in _router_warnings(caplog)
+
+    def test_the_router_has_no_auxiliary_route(self):
+        assert not hasattr(ModelRouter, "route_auxiliary")
+        assert "AUXILIARY" not in RouteReason.__members__
 
 
 # -- Adapter auto-adjustment ------------------------------------------------
@@ -275,9 +814,6 @@ class TestConfigLoading:
                     "provider": {"provider": "anthropic", "model": "claude-sonnet-4-6"},
                     "as_subagent": False,
                 },
-                "auxiliary": {
-                    "vision": {"provider": "openai", "model": "gpt-4o"},
-                },
             }
         })
         assert len(cfg.fallback_chain) == 1
@@ -285,7 +821,6 @@ class TestConfigLoading:
         assert cfg.max_simple_chars == 200
         assert cfg.escalation_enabled is True
         assert cfg.escalation_as_subagent is False
-        assert cfg.auxiliary_vision is not None
 
 
 # -- Status ------------------------------------------------------------------
@@ -700,9 +1235,10 @@ class TestModelChoices:
             PRESET_MODEL_CHOICES,
         )
         default = OVERRIDE_PRESETS["qwen"]["model"]
-        cfg = {"slash_commands": {"qwen": {"models": ["qwen4-max", "qwen4-flash"]}}}
+        # Names no built-in list carries (qwen4-max became a real one on 2026-11-23).
+        cfg = {"slash_commands": {"qwen": {"models": ["qwen5-max", "qwen5-flash"]}}}
         choices = resolve_model_choices("qwen", cfg)
-        assert choices == (default, "qwen4-max", "qwen4-flash")
+        assert choices == (default, "qwen5-max", "qwen5-flash")
         # REPLACED, not merged — assert against the built-in list itself rather
         # than one name plucked out of it, so this keeps holding as that list moves.
         assert not (set(PRESET_MODEL_CHOICES["qwen"]) - {default}) & set(choices)

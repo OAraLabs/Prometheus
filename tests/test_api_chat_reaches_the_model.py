@@ -78,19 +78,27 @@ class _RecordingLoop:
         )
 
 
+def wire_runtime_prompt(app, prompt: str = "sys"):
+    """What ``launch_web`` does after ``create_app``: the bridge, holding the
+    shared web LoopContext, on ``app.state``. The route reads its system prompt
+    there and answers 503 without it (tests/test_api_chat_runtime_prompt.py)."""
+    app.state.ws_bridge = SimpleNamespace(loop_context=SimpleNamespace(system_prompt=prompt))
+    return app
+
+
 @pytest.fixture
 def client_and_loop(tmp_path, monkeypatch):
     monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path))
     loop = _RecordingLoop()
     app = create_app(
-        {"gateway": {"system_prompt": "sys"}},
+        {},
         session_mgr=SessionManager(),
         # THE REAL SkillRegistry — the object whose missing method was the bug.
         # A mock would answer `list_schemas` happily and prove nothing.
         skill_registry=SkillRegistry(),
         agent_loop=loop,
     )
-    return TestClient(app), loop
+    return TestClient(wire_runtime_prompt(app)), loop
 
 
 def test_the_route_reaches_the_model(client_and_loop):
@@ -128,7 +136,22 @@ def test_the_route_does_not_pass_a_tools_argument(client_and_loop):
         f"the route still passes tools={loop.calls[0].get('tools')!r}; "
         f"run_async accepts that parameter and never reads it"
     )
-    assert set(loop.calls[0]) == {"system_prompt", "messages"}
+    assert set(loop.calls[0]) == {"system_prompt", "messages", "record_session_id", "surface"}
+    # Telemetry v2 (WP-X.54 T-3): record-only, like record_session_id.
+    assert loop.calls[0]["surface"] == "rest"
+
+
+def test_the_route_records_its_turns_under_the_conversation(client_and_loop):
+    """WP-X.21 T4. The route persists the turn under ``web:<id>`` in LCM but
+    handed the loop no session, so every telemetry row the turn wrote was
+    session-less. It now passes that id as ``record_session_id``: RECORD-ONLY,
+    so the loop's own session (and with it the permission origin, 'system')
+    is untouched — ``session_id`` must still not be passed."""
+    client, loop = client_and_loop
+    client.post("/api/chat", json={"session_id": "s1", "content": "hi"})
+
+    assert loop.calls[0]["record_session_id"] == "web:s1"
+    assert "session_id" not in loop.calls[0]
 
 
 def test_the_skill_registry_still_has_no_list_schemas():

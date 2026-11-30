@@ -13,12 +13,12 @@ green).
 from __future__ import annotations
 
 import shlex
-import sys
 from pathlib import Path
 from typing import Any
 
 from prometheus.config.paths import get_data_dir
 from prometheus.tasks.types import TaskRecord
+from prometheus.utils.child_python import prometheus_argv
 
 
 def coding_control_dir(task_id: str) -> Path:
@@ -46,8 +46,15 @@ def build_coding_command(
     Uses the running interpreter so the managed subprocess gets the same
     environment (venv) the daemon runs under.
     """
+    # Global CLI options must precede the `code` subcommand; argparse does not
+    # accept the daemon's --config after the subcommand-specific arguments.
     parts: list[str] = [
-        sys.executable, "-m", "prometheus", "code",
+        *prometheus_argv(),
+    ]
+    if config_path:
+        parts += ["--config", config_path]
+    parts += [
+        "code",
         "--repo", repo,
         "--task", description,
         "--acceptance", acceptance_command,
@@ -59,8 +66,6 @@ def build_coding_command(
         parts += ["--sandbox-parent", sandbox_parent]
     if control_dir:
         parts += ["--control-dir", control_dir]
-    if config_path:
-        parts += ["--config", config_path]
     if suppress_thinking:
         parts += ["--suppress-thinking"]
     return " ".join(shlex.quote(p) for p in parts)
@@ -88,6 +93,12 @@ async def create_coding_managed_task(
     the wall cap plus headroom so the manager's own watchdog backstops a
     hung run without racing the session's honest abandonment.
     """
+    # Coding subprocesses must load the same configuration as the daemon.
+    # Otherwise a daemon started with --config can accept a run, while the child
+    # silently falls back to defaults (often coding.enabled: false).
+    if config_path is None:
+        config_path = getattr(manager, "child_config_path", None)
+
     command = build_coding_command(
         repo=repo,
         description=description,
@@ -113,4 +124,9 @@ async def create_coding_managed_task(
         notify_target=notify_target,
         on_complete="notify",
         timeout_seconds=timeout_seconds or (max_wall_seconds + 300),
+        # The daemon built this command (`python -m prometheus code ...`);
+        # the model's commands inside the run are floored where they run,
+        # in the coding sandbox. The launcher itself needs the daemon's
+        # environment and writes its state dirs.
+        floored=False,
     )
