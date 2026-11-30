@@ -2109,6 +2109,12 @@ async def _sc_reset(ctx: CommandContext, args: str) -> str:
     clear a poisoned in-memory history; only one of them is what a user who
     typed /reset asked for.
     """
+    # Through the manager whenever there is one: it records the reset durably, so
+    # neither the next message nor a daemon restart brings the history back, and it
+    # also covers a session not loaded since a restart (ctx.session is None then).
+    if ctx.session_manager is not None and ctx.session_id:
+        ctx.session_manager.clear(ctx.session_id)
+        return "🧹 Conversation history cleared."
     if ctx.session is None:
         return "No active session."
     ctx.session.clear()

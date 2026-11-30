@@ -280,6 +280,16 @@ class LCMConversationStore:
                 deleted_at REAL NOT NULL
             );
 
+            -- /reset boundary. /reset empties a session's live history but the
+            -- append-only rows stay, so a restore after a daemon restart
+            -- (sessions.rehydrate) must start AFTER the newest row the reset
+            -- covered: after_rowid. A later /reset moves it forward.
+            CREATE TABLE IF NOT EXISTS session_resets (
+                session_id  TEXT PRIMARY KEY,
+                after_rowid INTEGER NOT NULL,
+                reset_at    REAL NOT NULL
+            );
+
             -- Session display titles (GRAFT-MOBILE-BRIDGE 7). A session id is
             -- <gateway>:<uuid> and carries no name; a phone list of those is
             -- unreadable. Generated from the first exchange (or set manually
@@ -944,6 +954,7 @@ class LCMConversationStore:
         *,
         limit: int,
         before: int | None = None,
+        after: int | None = None,
         session_id: str | None = None,
         include_compacted: bool = True,
     ) -> tuple[list[MessagePart], bool]:
@@ -958,12 +969,18 @@ class LCMConversationStore:
         guessing from a full page. Distinct from :meth:`messages_after_id`
         (the forward ``?since=`` cursor): a forward cursor cannot page
         backwards from the present, which is exactly the mobile cold-open.
+
+        ``after=<rowid>`` is a floor (``rowid > after``): the page never reaches
+        back past it, and ``has_more`` is False at it. The /reset restore uses it.
         """
         sql = "SELECT rowid AS row_id, * FROM lcm_messages WHERE 1=1"
         params: list[object] = []
         if before is not None:
             sql += " AND rowid < ?"
             params.append(before)
+        if after is not None:
+            sql += " AND rowid > ?"
+            params.append(after)
         if session_id is not None:
             sql += " AND session_id = ?"
             params.append(session_id)
@@ -1249,7 +1266,7 @@ class LCMConversationStore:
             #    list so a NEW side table is a compile-time-visible omission
             #    here, not a silent survivor.
             for table in ("session_titles", "session_profiles", "session_pins",
-                          "session_tombstones", "session_forks", "session_workspaces",
+                          "session_tombstones", "session_resets", "session_forks", "session_workspaces",
                           "session_backends", "message_client_ids", "session_chat_projects"):
                 counts[table] = self._conn.execute(
                     f"DELETE FROM {table} WHERE session_id = ?", (session_id,)
@@ -1342,6 +1359,30 @@ class LCMConversationStore:
             (session_id, time.time()),
         )
         self._commit()
+
+    @_serialized_write
+    def record_session_reset(self, session_id: str) -> int:
+        """Record a /reset of *session_id*: rows up to its current newest rowid are
+        pre-reset and are never restored into a live session again. Returns that
+        boundary (0 for a session with no rows yet). The rows themselves stay
+        (append-only); search, history and export still see them.
+        """
+        after = self.max_rowid(session_id)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO session_resets (session_id, after_rowid, reset_at)"
+            " VALUES (?, ?, ?)",
+            (session_id, after, time.time()),
+        )
+        self._commit()
+        return after
+
+    def session_reset_floor(self, session_id: str) -> int:
+        """The rowid a restore of *session_id* must start after: the newest row its
+        last /reset covered, or 0 when it was never reset."""
+        row = self._conn.execute(
+            "SELECT after_rowid FROM session_resets WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return int(row["after_rowid"]) if row else 0
 
     # ------------------------------------------------------------------
     # Session titles (GRAFT-MOBILE-BRIDGE 7)
