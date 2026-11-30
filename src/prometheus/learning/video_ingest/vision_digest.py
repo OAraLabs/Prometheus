@@ -369,6 +369,8 @@ async def _call_vision(
         model=model,
         messages=[{"role": "user", "content": content}],  # raw payload, see module docstring
         max_tokens=max_tokens,
+        suppress_tools=True,
+        tool_choice="none",
     )
     text_parts: list[str] = []
     async for event in provider.stream_message(request):

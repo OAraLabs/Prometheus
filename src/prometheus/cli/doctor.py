@@ -1390,6 +1390,137 @@ def check_memory_extraction(config: dict[str, Any]) -> DiagnosticCheck:
     )
 
 
+DEFAULT_ZERO_FACT_RUN_THRESHOLD = 10
+
+
+def check_memory_extraction_yield(
+    config: dict[str, Any],
+    *,
+    min_runs: int = DEFAULT_ZERO_FACT_RUN_THRESHOLD,
+    telemetry_db: Path | None = None,
+    memory_db: Path | None = None,
+    junk_archive: Path | None = None,
+) -> DiagnosticCheck:
+    """Alarm when memory extraction has run N+ times with 0 new facts persisted.
+
+    Catches silent extraction failures (e.g. a constrained grammar forcing
+    tool-call JSON or a schema mismatch) where ``extract_memory_batch`` logs
+    ``success`` in ``telemetry.db`` while ``memory.db`` receives zero new rows.
+    Also reports the count of junk-filtered facts archived (never discarded)
+    in ``memory-quarantine-archive.jsonl``.
+    """
+    import sqlite3
+
+    from prometheus.memory.entity_validation import count_archived_junk_facts
+    from prometheus.memory.learning_switch import extraction_enabled
+
+    if not extraction_enabled(config):
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="info",
+            message="memory extraction disabled — yield check skipped",
+        )
+
+    cfg_dir = get_config_dir()
+    tdb = telemetry_db or (cfg_dir / "telemetry.db")
+    mdb = memory_db or (cfg_dir / "memory.db")
+    jarch = junk_archive or (cfg_dir / "memory-quarantine-archive.jsonl")
+    archived_junk = count_archived_junk_facts(jarch)
+    junk_suffix = f"; {archived_junk} dropped fact(s) archived"
+
+    if not tdb.exists():
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="ok",
+            message=f"no extraction history yet{junk_suffix}",
+        )
+
+    try:
+        tconn = sqlite3.connect(f"file:{tdb}?mode=ro", uri=True)
+        try:
+            has_runs = tconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subsystem_runs'"
+            ).fetchone()
+            if not has_runs:
+                return DiagnosticCheck(
+                    name="Memory extraction yield", category="resources", status="ok",
+                    message=f"no extraction history yet{junk_suffix}",
+                )
+            runs = tconn.execute(
+                "SELECT timestamp FROM subsystem_runs "
+                "WHERE subsystem = 'memory_extractor' AND operation = 'extract_memory_batch' "
+                "ORDER BY timestamp DESC LIMIT ?",
+                (min_runs,),
+            ).fetchall()
+            window_floor = float(runs[-1][0]) if runs else 0.0
+            parse_failures = tconn.execute(
+                "SELECT COUNT(*) FROM subsystem_runs "
+                "WHERE subsystem = 'memory_extractor' "
+                "  AND operation = 'parse_memory_batch' "
+                "  AND outcome = 'failed' "
+                "  AND timestamp >= ?",
+                (window_floor,),
+            ).fetchone()[0]
+        finally:
+            tconn.close()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="warning",
+            message=f"could not read telemetry.db ({type(exc).__name__}: {exc}){junk_suffix}",
+        )
+
+    if len(runs) < min_runs and parse_failures == 0:
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="ok",
+            message=f"{len(runs)} extraction run(s) recorded (< {min_runs} threshold){junk_suffix}",
+        )
+
+    latest_fact_ts: float | None = None
+    if mdb.exists():
+        try:
+            mconn = sqlite3.connect(f"file:{mdb}?mode=ro", uri=True)
+            try:
+                cols = {r[1] for r in mconn.execute("PRAGMA table_info(memories)")}
+                if "timestamp" in cols:
+                    if "manual" in cols:
+                        row = mconn.execute(
+                            "SELECT MAX(timestamp) FROM memories WHERE COALESCE(manual, 0) = 0"
+                        ).fetchone()
+                    else:
+                        row = mconn.execute(
+                            "SELECT MAX(timestamp) FROM memories"
+                        ).fetchone()
+                    if row and row[0] is not None:
+                        latest_fact_ts = float(row[0])
+            finally:
+                mconn.close()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            return DiagnosticCheck(
+                name="Memory extraction yield", category="resources", status="warning",
+                message=f"could not read memory.db ({type(exc).__name__}: {exc}){junk_suffix}",
+            )
+
+    zero_yield = len(runs) >= min_runs and (
+        latest_fact_ts is None or latest_fact_ts < window_floor
+    )
+    if zero_yield or parse_failures > 0:
+        status = "error" if parse_failures > 0 else "warning"
+        parts: list[str] = []
+        if zero_yield:
+            parts.append(f"0 facts persisted across the last {len(runs)} extraction run(s)")
+        if parse_failures > 0:
+            parts.append(f"{parse_failures} JSON parse failure(s) in recent window")
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status=status,
+            message="; ".join(parts) + junk_suffix,
+            fix="Check MemoryExtractor logs for parse warnings or grammar constraints, "
+                "then stop the daemon and run `oara memory-repair` (dry run first) to rewind and recover.",
+        )
+
+    return DiagnosticCheck(
+        name="Memory extraction yield", category="resources", status="ok",
+        message=f"healthy — facts persisted within the last {len(runs)} extraction run(s){junk_suffix}",
+    )
+
+
 def check_whisper(config: dict[str, Any]) -> DiagnosticCheck:
     """Whisper available when voice is enabled?"""
     whisper_cfg = config.get("whisper", {}) or {}
@@ -1601,6 +1732,7 @@ def run_extended_checks(
         check_config_pins(),
         check_trajectory_export(config),
         check_memory_extraction(config),
+        check_memory_extraction_yield(config),
         check_whisper(config),
         *check_voice_remotes(config, timeout=timeout),
         check_pause(),

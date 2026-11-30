@@ -250,6 +250,12 @@ class LLMCallEnvelope:
         # Build the request with the canonically correct content shape.
         # This is the structural barrier against ed8f1a6 — there is no
         # call site that can pass `content=prompt`.
+        #
+        # Side calls (memory extraction, summarization, curation, synthesis,
+        # titles) never offer tools and expect plain text or non-tool JSON.
+        # Setting suppress_tools=True and tool_choice="none" ensures local
+        # providers (LlamaCppProvider) drop the boot tool-calling GBNF grammar
+        # instead of constraining `{...}` outputs into fake tool calls.
         request = ApiMessageRequest(
             model=model,
             messages=[
@@ -259,6 +265,8 @@ class LLMCallEnvelope:
                 )
             ],
             max_tokens=max_tokens,
+            suppress_tools=True,
+            tool_choice="none",
         )
 
         # PAUSE EVERYTHING (engine/pause.py): no side model call while paused (titles, compaction, extraction, the

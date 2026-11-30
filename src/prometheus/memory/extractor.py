@@ -38,7 +38,7 @@ import re
 import time
 from typing import TYPE_CHECKING, Callable
 
-from prometheus.memory.entity_validation import classify_entity, quarantine
+from prometheus.memory.entity_validation import archive_dropped_fact, classify_fact, quarantine
 from prometheus.memory.store import EXTRACTOR_GLOBAL_SCOPE, MemoryStore
 from prometheus.utils.file_extract import owner_words
 
@@ -601,17 +601,32 @@ class MemoryExtractor:
         if raw is None:
             return None
 
-        facts = self._parse_facts(raw)
+        facts, format_failed = self._parse_facts_result(raw)
+        if format_failed:
+            # JSON-shaped output that yielded zero valid facts (e.g. a
+            # misconfigured grammar forcing tool-call JSON, or broken schema)
+            # is a failed extraction, not "nothing worth remembering". Record
+            # the failure in telemetry and return None so run_once holds the
+            # cursor instead of skipping the batch.
+            self._record_parse_failure(raw, len(messages))
+            return None
         source_ids = [m["id"] for m in messages]
         persisted = 0
         persisted_facts: list[dict] = []
         for fact in facts:
-            # Structural entity gate: never persist junk (paths, code
-            # identifiers, shell syntax, over-long task strings) as entities.
-            # Rejections are quarantined for inspection, not silently dropped.
+            # Structural + junk gate: never persist paths, code identifiers,
+            # test/eval artifacts, or empty-conversation meta chatter as facts.
+            # Rejections are archived losslessly (never discarded) and logged
+            # to the quarantine log for auditability.
             entity_name = fact.get("entity_name", "")
-            reason = classify_entity(entity_name)
+            reason = classify_fact(entity_name, fact.get("fact"))
             if reason is not None:
+                archive_dropped_fact(
+                    fact,
+                    reason,
+                    context="extractor",
+                    source_event_ids=source_ids,
+                )
                 quarantine(str(entity_name), reason, context="extractor")
                 continue
             # Near-duplicate folding: rewrite a paraphrase to the stored
@@ -679,6 +694,40 @@ class MemoryExtractor:
             )
         return None
 
+    def _record_parse_failure(self, raw: str, batch_size: int) -> None:
+        """Record a JSON format failure in telemetry (best-effort, never raises)."""
+        if self._telemetry is None:
+            return
+        exc = ValueError(
+            f"MemoryExtractor: no facts parsed from {len(raw)} chars of "
+            f"JSON-shaped model output"
+        )
+        try:
+            if hasattr(self._telemetry, "record_silent_failure"):
+                self._telemetry.record_silent_failure(
+                    subsystem="memory_extractor",
+                    operation="parse_memory_batch",
+                    exc=exc,
+                    context={
+                        "output_chars": len(raw),
+                        "batch_size": batch_size,
+                        "head": raw[:120],
+                    },
+                )
+            if hasattr(self._telemetry, "record_run"):
+                self._telemetry.record_run(
+                    subsystem="memory_extractor",
+                    operation="parse_memory_batch",
+                    outcome="failed",
+                    summary={
+                        "output_chars": len(raw),
+                        "batch_size": batch_size,
+                    },
+                    model=self._model,
+                )
+        except Exception:
+            log.debug("MemoryExtractor: failed to record parse failure", exc_info=True)
+
     async def _call_model(self, prompt: str) -> str | None:
         """Invoke the model via LLMCallEnvelope. Returns None on failure."""
         return await self._envelope.call(
@@ -725,18 +774,29 @@ class MemoryExtractor:
             lines.append(f"[{role}]: {content}")
         return "\n".join(lines)
 
-    @staticmethod
-    def _parse_facts(raw: str) -> list[dict]:
+    @classmethod
+    def _parse_facts(cls, raw: str) -> list[dict]:
         """Parse facts from JSON, fenced JSON, or newline-delimited JSON.
 
         Models commonly pretty-print JSON across multiple lines or wrap it in
         Markdown fences. Parsing one line at a time silently discarded those
         valid responses, leaving memory extraction with zero facts.
         """
+        facts, _ = cls._parse_facts_result(raw)
+        return facts
+
+    @staticmethod
+    def _parse_facts_result(raw: str) -> tuple[list[dict], bool]:
+        """Return ``(facts, format_failed)``.
+
+        ``format_failed`` is True only when the model emitted JSON-shaped text
+        (containing ``{``) that yielded zero valid fact objects and was not a
+        well-formed empty reply (``[]`` or ``{"facts": []}``).
+        """
         required = {"entity_name", "fact"}
         text = raw.strip()
         if not text:
-            return []
+            return [], False
 
         # Markdown fences are presentation, not part of the JSON payload.
         if text.startswith("```"):
@@ -769,12 +829,12 @@ class MemoryExtractor:
         else:
             parsed = valid_facts(document)
             if parsed:
-                return parsed
+                return parsed, False
             if document == [] or (
                 isinstance(document, dict) and document.get("facts") == []
             ):
                 # The model's way of saying "nothing here", not a format failure.
-                return []
+                return [], False
 
         # Fallback: decode consecutive JSON values from prose/NDJSON. Unlike
         # splitlines(), raw_decode supports pretty-printed, multi-line objects.
@@ -801,4 +861,5 @@ class MemoryExtractor:
                 "model output; head: %r",
                 len(raw), raw[:120],
             )
-        return facts
+            return [], True
+        return facts, False

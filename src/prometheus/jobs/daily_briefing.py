@@ -153,6 +153,8 @@ async def _summarize(provider: Any, model: str, search_text: str) -> str:
         ],
         system_prompt=SYSTEM_PROMPT,
         max_tokens=600,
+        suppress_tools=True,
+        tool_choice="none",
     )
     deltas: list[str] = []
     final_text = ""

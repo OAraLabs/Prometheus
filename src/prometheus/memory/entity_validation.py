@@ -16,10 +16,12 @@ module constants on purpose — they are the per-install tuning surface.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from prometheus.config.paths import get_config_dir
 
@@ -36,7 +38,66 @@ _FILE_EXT_RE = re.compile(
     r"\.(py|pyc|js|mjs|cjs|ts|tsx|jsx|md|markdown|txt|rst|json|ya?ml|toml|ini|cfg|"
     r"conf|sh|bash|zsh|fish|rs|go|c|cc|cpp|cxx|h|hpp|java|rb|php|pl|swift|kt|scala|"
     r"sql|csv|tsv|parquet|log|db|sqlite|srt|vtt|html?|css|scss|sass|xml|svg|lock|"
-    r"gguf|safetensors|bin|png|jpe?g|gif|webp|pdf|zip|tar|gz|whl)$",
+    r"gguf|safetensors|bin|png|jpe?g|gif|webp|pdf|zip|tar|gz|whl|docx?|xlsx?|pptx?)$",
+    re.IGNORECASE,
+)
+
+# Bare extension mentions such as ".doc", ".srt file", ".pdf file".
+_BARE_EXT_RE = re.compile(r"^\.[a-z0-9]{2,6}(?:\s+file)?$", re.IGNORECASE)
+
+# Bare IPv4 address literal (network address, not a durable entity).
+_IP_ADDR_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+
+# Probe/process numeric identifiers such as "1861770.1781106000724" or long
+# opaque integer IDs (>= 7 digits). Short hardware numbers like "3090" / "4090"
+# are intentionally untouched.
+_NUMERIC_ID_RE = re.compile(r"^(?:\d{5,}(?:\.\d+)+|\d{7,})$")
+
+# Domain-agnostic synthetic test, eval, smoke-probe, and harness-task phrases
+# that must never become entity pages.
+_TEST_EVAL_ENTITY_RE = re.compile(
+    r"(?:"
+    r"\bre-key\s+probe\b|"
+    r"\bpaste-marker\b|"
+    r"\bsmoke\s+(?:test|probe)\b|"
+    r"\bstep-\d+\s+smoke\b|"
+    r"\b(?:eval|bench|test)\s+fixture\b|"
+    r"\b(?:parity\s+proof|proof\s+verification)\b|"
+    r"^(?:run|pass|keep|maintain|verify)\s+(?:the\s+)?(?:full\s+)?(?:green\s+)?(?:test\s+)?suite\b|"
+    r"^(?:full\s+(?:test\s+)?|test\s+)suite(?:\s+(?:must\s+pass|pass(?:es|ing)?|status|requirement|verification|execution|validation))?$|"
+    r"^(?:find\s+and\s+)?fix\s+(?:all\s+)?(?:validation\s+)?(?:test\s+)?regressions?\b|"
+    r"^\d+\s+tests?$"
+    r")",
+    re.IGNORECASE,
+)
+
+# Empty-conversation / extraction-meta chatter where the extractor narrates
+# empty input or its own system prompt instead of a real user fact.
+_EMPTY_CONVO_FACT_RE = re.compile(
+    r"(?:"
+    r"\bprovided\s+no\s+(?:conversational|substantive|specific)\s+(?:content|information)\b|"
+    r"\bhas\s+not\s+provided\s+any\s+(?:specific|substantive|conversational)\s+(?:information|content)\b|"
+    r"\bprovided\s+(?:a\s+series\s+of\s+)?empty\s+messages?\b|"
+    r"\bno\s+(?:substantive|conversational)\s+content\s+(?:in\s+the\s+messages|to\s+extract)\b|"
+    r"\bno\s+facts\s+(?:worth\s+remembering|to\s+extract)\b|"
+    r"\binteracting\s+with\s+the\s+(?:memory\s+extraction\s+system|assistant)\b|"
+    r"\bprovided\s+a\s+system-internal\s+instruction\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Synthetic test, eval, and probe-harness fact text.
+_TEST_EVAL_FACT_RE = re.compile(
+    r"(?:"
+    r"\bre-key\s+probe\b|"
+    r"\bpaste-marker\b|"
+    r"\bstep-\d+\s+smoke\b|"
+    r"\bsynthetic\s+(?:probe|fixture|eval)\b|"
+    r"\beval(?:uation)?\s+harness\b|"
+    r"\bbakeoff\b|"
+    r"\bmimicking\s+a\s+\w+\s+tool\s+call\s+without\s+actually\s+executing\s+it\b|"
+    r"\bfinding\s+and\s+fixing\s+a\s+regression\s+in\s+the\s+test\s+suite\s+without\s+modifying\s+any\s+tests\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -100,9 +161,10 @@ def classify_entity(name: str | None, *, allowlist: set[str] | None = None) -> s
     """Return a rejection reason if *name* is structurally not a valid entity.
 
     Returns ``None`` when the candidate is acceptable. Deterministic — no
-    network, no embeddings, no content denylist. Reasons (checked in order):
-    ``empty``, ``too_long``, ``path``, ``filename``, ``code_syntax``,
-    ``code_identifier``, ``phrase_too_long``.
+    network, no embeddings, no domain denylist. Reasons (checked in order):
+    ``empty``, ``too_long``, ``path``, ``filename``, ``ip_address``,
+    ``numeric_id``, ``code_syntax``, ``code_identifier``,
+    ``test_or_eval_artifact``, ``phrase_too_long``.
     """
     if name is None:
         return "empty"
@@ -116,14 +178,47 @@ def classify_entity(name: str | None, *, allowlist: set[str] | None = None) -> s
         return "too_long"
     if "/" in s or "\\" in s:
         return "path"
-    if _FILE_EXT_RE.search(s):
+    if _FILE_EXT_RE.search(s) or _BARE_EXT_RE.match(s):
         return "filename"
+    if _IP_ADDR_RE.match(s):
+        return "ip_address"
+    if _NUMERIC_ID_RE.match(s):
+        return "numeric_id"
     if _METACHAR_RE.search(s):
         return "code_syntax"
     if _CODE_IDENT_RE.search(s):
         return "code_identifier"
+    if _TEST_EVAL_ENTITY_RE.search(s):
+        return "test_or_eval_artifact"
     if len(s.split()) > MAX_ENTITY_WORDS:
         return "phrase_too_long"
+    return None
+
+
+def classify_fact(
+    entity_name: str | None,
+    fact: str | None,
+    *,
+    manual: bool = False,
+    allowlist: set[str] | None = None,
+) -> str | None:
+    """Return a rejection reason if *fact* is empty-conversation or test/eval junk.
+
+    Manual ``/note`` facts (``manual=True``) are explicitly authored by the
+    operator and are never rejected here. Entity structural checks are still
+    handled by :func:`classify_entity` (called first unless allow-listed).
+    """
+    if manual:
+        return None
+    if fact is None or not fact.strip():
+        return "empty_fact"
+    entity_reason = classify_entity(entity_name, allowlist=allowlist)
+    if entity_reason is not None:
+        return entity_reason
+    if _EMPTY_CONVO_FACT_RE.search(fact):
+        return "empty_conversation"
+    if _TEST_EVAL_FACT_RE.search(fact):
+        return "test_or_eval_artifact"
     return None
 
 
@@ -132,8 +227,70 @@ def is_valid_entity(name: str | None) -> bool:
     return classify_entity(name) is None
 
 
+def is_valid_fact(
+    entity_name: str | None,
+    fact: str | None,
+    *,
+    manual: bool = False,
+) -> bool:
+    """True iff *(entity_name, fact)* passes both entity and fact junk filters."""
+    return classify_fact(entity_name, fact, manual=manual) is None
+
+
 def _default_quarantine_path() -> Path:
     return get_config_dir() / "memory-quarantine.log"
+
+
+def _default_junk_archive_path() -> Path:
+    return get_config_dir() / "memory-quarantine-archive.jsonl"
+
+
+def archive_dropped_fact(
+    fact: dict[str, Any],
+    reason: str,
+    *,
+    context: str = "",
+    source_event_ids: list[str] | None = None,
+    path: Path | None = None,
+) -> None:
+    """Append a full lossless JSON record for a fact dropped by the junk filter.
+
+    Junk-filtered facts are archived rather than discarded so an operator can
+    audit false positives and recover any entry. Best-effort: I/O failures are
+    logged loudly and never raise.
+    """
+    target = path or _default_junk_archive_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "archived_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "reason": reason,
+            "context": context,
+            "entity_type": fact.get("entity_type"),
+            "entity_name": fact.get("entity_name"),
+            "relationship": fact.get("relationship"),
+            "fact": fact.get("fact"),
+            "confidence": fact.get("confidence"),
+            "tags": fact.get("tags", []),
+            "source_event_ids": list(source_event_ids or fact.get("source_event_ids") or []),
+        }
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError:
+        log.warning("Could not write junk fact archive at %s", target, exc_info=True)
+
+
+def count_archived_junk_facts(path: Path | None = None) -> int:
+    """Return the number of archived dropped-fact records in the JSONL archive."""
+    target = path or _default_junk_archive_path()
+    if not target.exists():
+        return 0
+    try:
+        with target.open("r", encoding="utf-8") as fh:
+            return sum(1 for line in fh if line.strip())
+    except OSError:
+        log.warning("Could not read junk fact archive at %s", target, exc_info=True)
+        return 0
 
 
 def quarantine(

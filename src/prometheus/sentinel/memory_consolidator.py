@@ -100,8 +100,18 @@ class MemoryConsolidator:
                         None, a["fact"].lower(), b["fact"].lower()
                     ).ratio()
                     if ratio >= self._similarity_threshold:
-                        # Keep the one with higher confidence
-                        keep, remove = (a, b) if a["confidence"] >= b["confidence"] else (b, a)
+                        # Never delete a manual (/note) fact during ambient dedup.
+                        a_manual = bool(a.get("manual"))
+                        b_manual = bool(b.get("manual"))
+                        if a_manual and b_manual:
+                            continue
+                        if a_manual:
+                            keep, remove = a, b
+                        elif b_manual:
+                            keep, remove = b, a
+                        else:
+                            # Keep the one with higher confidence
+                            keep, remove = (a, b) if a["confidence"] >= b["confidence"] else (b, a)
                         new_count = keep.get("mention_count", 1) + remove.get("mention_count", 1)
                         self._store.update_memory(
                             keep["id"], mention_count=new_count
@@ -139,6 +149,9 @@ class MemoryConsolidator:
         decayed = 0
 
         for mem in memories:
+            # Manually pinned /note facts are durable and exempt from staleness decay.
+            if mem.get("manual"):
+                continue
             if mem["confidence"] <= self._min_confidence:
                 continue
             last = mem.get("last_mentioned", mem.get("timestamp", 0))
@@ -167,6 +180,8 @@ class MemoryConsolidator:
         )
         removed = 0
         for mem in memories:
+            if mem.get("manual"):
+                continue
             if mem["confidence"] < self._min_confidence:
                 self._store.delete_memory(mem["id"])
                 removed += 1
