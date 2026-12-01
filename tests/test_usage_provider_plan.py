@@ -340,3 +340,25 @@ def test_the_migration_adds_the_columns_to_an_existing_db_and_is_idempotent(tmp_
     assert _columns(db) == cols, "a second open changed the schema"
     assert again._read_stored_schema_version() == version, "an additive column bumped the schema version"
     again.close()
+
+
+def test_an_openai_provider_on_a_third_party_host_keeps_its_registry_name(tmp_path, monkeypatch):
+    tel = ToolCallTelemetry(db_path=tmp_path / "t.db")
+    _call(tel, _provider("openai", base_url="https://llm.example.net/v1", model="m-third"), "m-third")
+    _call(tel, _provider("openai", model="m-native"), "m-native")
+    body = _usage(tel, monkeypatch)
+    assert _model(body, "m-third")["provider"] == "openai"     # not joined to the gpt key card it did not pay through
+    assert _model(body, "m-native")["provider"] == "gpt"
+
+
+def test_splitting_by_provider_keeps_each_models_totals_and_reason(tmp_path, monkeypatch):
+    tel = ToolCallTelemetry(db_path=tmp_path / "t.db")
+    _call(tel, _provider("qwen", base_url=_endpoint("qwen", "token-plan"), model="shared", tokens=70), "shared")
+    _call(tel, _provider("openai", base_url="https://llm.example.net/v1", model="shared", tokens=30), "shared")
+    row = _model(_usage(tel, monkeypatch), "shared")
+    assert row["input_tokens"] == 100 and row["output_tokens"] == 2
+    assert sum(b["input_tokens"] for b in row["billing_breakdown"]) == 100
+    assert len(row["billing_breakdown"]) == 2 and row["provider"] == "mixed"
+    if row["billing"] == "mixed":
+        n = len({b["billing"] for b in row["billing_breakdown"]})
+        assert row["billing_reason"].startswith(f"{n} billing periods")

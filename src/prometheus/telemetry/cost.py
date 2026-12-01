@@ -334,9 +334,38 @@ def provider_id_of(provider: object) -> str | None:
     try:
         from prometheus.router.model_router import OVERRIDE_PRESETS
 
-        return next((key for key, preset in OVERRIDE_PRESETS.items() if preset.get("provider") == name), name)
+        key = next((k for k, preset in OVERRIDE_PRESETS.items() if preset.get("provider") == name), None)
+        if key is None:
+            return name
+        # A registry name is shared by every endpoint that speaks its protocol (any OpenAI-compatible host is an
+        # ``openai`` provider). Name the key card only when this object points at that card's own hosts: its
+        # default endpoint or one of its plans. Elsewhere (a third-party or self-hosted base_url) the registry
+        # name stays, so a row is never joined to a card it was not paid through. An object that exposes no
+        # endpoint keeps the card (the native providers build their own default).
+        raw = getattr(provider, "base_url", None) or getattr(provider, "_base_url", None)
+        if not isinstance(raw, str) or not raw.strip():
+            return key
+        hosts = _card_hosts(name, key)
+        # A card with no listed host (the native Anthropic provider builds its own default) cannot be checked: keep it.
+        return key if not hosts or _host_of(raw) in hosts else name
     except Exception:  # noqa: BLE001
         return name
+
+
+def _host_of(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    return (urlsplit(url.strip()).hostname or "").lower()
+
+
+def _card_hosts(registry_name: str, card: str) -> set[str]:
+    """The hosts a key card's calls go to: the registry's default endpoint and every plan endpoint for that card."""
+    from prometheus.providers.plans import plans_for
+    from prometheus.providers.registry import CLOUD_DEFAULTS
+
+    hosts = {_host_of(str((CLOUD_DEFAULTS.get(registry_name) or {}).get("base_url") or ""))}
+    hosts |= {_host_of(p.endpoint) for p in plans_for(card)}
+    return {h for h in hosts if h}
 
 
 def plan_id_of(provider_id: str | None, provider: object) -> str | None:

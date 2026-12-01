@@ -3089,15 +3089,15 @@ def create_app(
             mode = modes_present.pop() if len(modes_present) == 1 else "mixed"
             source = min(sources_present, key=lambda x: _SOURCE_RANK.get(x, 0))
             if mode == "mixed":
-                reason = (
-                    f"{len(breakdown)} billing periods: "
-                    + ", ".join(sorted({b["billing"] for b in breakdown}))
-                )
+                # Billing periods, not segments: a segment is now also split by provider and plan.
+                periods = sorted({b["billing"] for b in breakdown})
+                reason = f"{len(periods)} billing periods: " + ", ".join(periods)
             else:
                 reason = breakdown[0]["billing_reason"]
 
             if model_cost is not None:
                 total_cost += model_cost
+            row_provider, row_plan = _row_provider_plan(breakdown)
             models.append({
                 **m,
                 "billing": mode,
@@ -3105,8 +3105,8 @@ def create_app(
                 "billing_reason": reason,
                 # null, NOT 0.0 — see the docstring. A client rendering this as $0.00 is a bug.
                 "cost_usd": None if model_cost is None else round(model_cost, 4),
-                "provider": _row_provider_plan(breakdown)[0],
-                "plan": _row_provider_plan(breakdown)[1],
+                "provider": row_provider,
+                "plan": row_plan,
                 "billing_breakdown": breakdown,
                 "first_seen": iso(m["first_seen"]),
                 "last_seen": iso(m["last_seen"]),
