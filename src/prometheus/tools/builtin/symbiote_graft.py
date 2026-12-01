@@ -40,12 +40,29 @@ class SymbioteGraftTool(BaseTool):
         del arguments
         return False
 
+    def requires_owner_approval(self, arguments: BaseModel) -> str | None:
+        # The owner's own approval on every call, whatever the mode or a remembered grant says. This tool used
+        # to approve the step itself (coordinator.approve_*), and with no path or command the gate auto-allowed
+        # it in every mode, so text the model read could drive scout, harvest and graft to code running in the
+        # daemon. A call with no approval channel (a worker, cron) is refused.
+        del arguments
+        return ("symbiote_graft writes harvested code into Prometheus's own source and runs its tests: the same step /symbiote approve puts behind the owner's approval, so it runs only if the owner approves")
+
     async def execute(
         self,
         arguments: BaseModel,
         context: ToolExecutionContext,
     ) -> ToolResult:
         del context
+        from prometheus.engine.tool_context import OWNER_APPROVED
+
+        if not OWNER_APPROVED.get():
+            # Checked here as well as in the loop: with the gate off, or called outside the agent loop, there is no
+            # approval step in front of this, and the step still must not run.
+            return ToolResult(
+                output="Not started: a SYMBIOTE graft needs the owner's approval, and none was given for this call.",
+                is_error=True,
+            )
         args = arguments
         assert isinstance(args, SymbioteGraftInput)
         coordinator = get_coordinator()

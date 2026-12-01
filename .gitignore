@@ -12,6 +12,7 @@ build/
 
 # uv / venv
 .venv/
+.venv
 venv/
 .uv/
 

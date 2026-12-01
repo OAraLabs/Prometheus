@@ -52,6 +52,16 @@ from prometheus.tools.base import ToolExecutionContext
 from prometheus.tools.builtin.task_create import TaskCreateTool, TaskCreateToolInput
 from tests.test_bash_confinement import needs_profile, require_floor_subject
 
+
+class _AllowGate:
+    """Allows every command. A manager with no gate refuses model-written commands (tasks/manager._vet_command);
+    these tests are about what happens after the gate, so they give it one that says yes."""
+
+    def evaluate(self, tool_name, *, command=None, origin=None, **_kw):  # noqa: ANN001
+        from types import SimpleNamespace
+        return SimpleNamespace(action="ALLOW", reason="")
+
+
 #: Set in the daemon's environment by every test; must never reach a child.
 SECRET_NAME = "PROMETHEUS_API_TOKEN"
 
@@ -91,6 +101,7 @@ def _configure(*, read: str = "off", write: str = "off",
 async def _model_task(cwd: Path, **fields):
     """A task started the way a model starts one: the task_create TOOL."""
     manager = get_task_manager()
+    manager.security_gate = _AllowGate()
     manager.poll_initial_interval = 0.5
     manager.poll_max_interval = 0.5
     res = await TaskCreateTool().execute(
@@ -470,6 +481,7 @@ class TestDaemonAuthoredCommandsAreNotFloored:
     @pytest.mark.asyncio
     async def test_a_sub_agent_launch_is_not_floored(self, tmp_path, monkeypatch):
         manager = get_task_manager()
+        manager.security_gate = _AllowGate()
         seen: dict = {}
 
         async def spy(**kwargs):
@@ -510,6 +522,7 @@ class TestDaemonAuthoredCommandsAreNotFloored:
         monkeypatch.setenv("ANTHROPIC_API_KEY", provider_key)
         _configure(read="required")
         manager = get_task_manager()
+        manager.security_gate = _AllowGate()
         task = await manager.create_shell_task(
             command=f"echo RAN; printenv ANTHROPIC_API_KEY; printenv {SECRET_NAME} || echo NO_API_TOKEN",
             description="daemon-authored", cwd=tmp_path, floored=False)

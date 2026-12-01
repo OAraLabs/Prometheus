@@ -13,6 +13,15 @@ from prometheus.tasks.manager import BackgroundTaskManager, _task_id
 from prometheus.tasks.types import TaskRecord, TaskStatus, TaskType
 
 
+class _AllowGate:
+    """Allows every command. A manager with no gate refuses model-written commands (tasks/manager._vet_command);
+    these tests are about what happens after the gate, so they give it one that says yes."""
+
+    def evaluate(self, tool_name, *, command=None, origin=None, **_kw):  # noqa: ANN001
+        from types import SimpleNamespace
+        return SimpleNamespace(action="ALLOW", reason="")
+
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -21,7 +30,7 @@ from prometheus.tasks.types import TaskRecord, TaskStatus, TaskType
 
 def _manager_with_tmp(tmp: str) -> BackgroundTaskManager:
     """Return a BackgroundTaskManager with tasks dir overridden to tmp."""
-    mgr = BackgroundTaskManager()
+    mgr = BackgroundTaskManager(security_gate=_AllowGate())
     return mgr
 
 
@@ -81,7 +90,7 @@ def test_task_ids_are_unique():
 async def test_create_shell_task():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             task = await mgr.create_shell_task(
                 command="echo hello",
                 description="Say hello",
@@ -102,7 +111,7 @@ async def test_create_shell_task():
 async def test_shell_task_output():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             task = await mgr.create_shell_task(
                 command="echo 'output text'",
                 description="Echo test",
@@ -117,7 +126,7 @@ async def test_shell_task_output():
 async def test_shell_task_failing_command():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             task = await mgr.create_shell_task(
                 command="exit 1",
                 description="Failing task",
@@ -136,7 +145,7 @@ async def test_stop_task_kills_child_process_group():
     running. Regression for the 2026-06-21 orphan bug (same fix as bash.py)."""
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             marker = Path(tmp) / "orphan_marker"
             task = await mgr.create_shell_task(
                 command=f"( sleep 3 && touch {marker} ) & sleep 3",
@@ -161,7 +170,7 @@ async def test_stop_task_kills_child_process_group():
 async def test_list_tasks():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             await mgr.create_shell_task(command="echo a", description="A", cwd=tmp)
             await mgr.create_shell_task(command="echo b", description="B", cwd=tmp)
             tasks = mgr.list_tasks()
@@ -172,7 +181,7 @@ async def test_list_tasks():
 async def test_list_tasks_filtered_by_status():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             task = await mgr.create_shell_task(command="echo x", description="X", cwd=tmp)
             await asyncio.sleep(0.3)
             completed = mgr.list_tasks(status="completed")
@@ -185,7 +194,7 @@ async def test_list_tasks_filtered_by_status():
 async def test_get_task_returns_none_for_unknown():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             assert mgr.get_task("nonexistent") is None
 
 
@@ -193,7 +202,7 @@ async def test_get_task_returns_none_for_unknown():
 async def test_update_task_description():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             task = await mgr.create_shell_task(
                 command="sleep 10",
                 description="Original",
@@ -209,7 +218,7 @@ async def test_update_task_description():
 async def test_update_task_progress():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             task = await mgr.create_shell_task(
                 command="sleep 10",
                 description="Progress test",
@@ -229,7 +238,7 @@ async def test_update_task_progress():
 async def test_stop_task():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             task = await mgr.create_shell_task(
                 command="sleep 60",
                 description="Long task",
@@ -244,6 +253,6 @@ async def test_stop_task():
 async def test_stop_nonexistent_task_raises():
     with tempfile.TemporaryDirectory() as tmp:
         with patch("prometheus.tasks.manager.get_tasks_dir", return_value=Path(tmp)):
-            mgr = BackgroundTaskManager()
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
             with pytest.raises(ValueError, match="No task found"):
                 await mgr.stop_task("nonexistent-id")

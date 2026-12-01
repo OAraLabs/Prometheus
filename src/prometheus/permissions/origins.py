@@ -11,7 +11,7 @@ Origins:
 
 * ``terminal``   — the global token or an owner device: the full kit.
 * ``voice_box``  — a scoped device marked as a voice box: read-only, home
-  status, memory read, a to-do list. Anyone in the room can talk to it;
+  status, memory read. Anyone in the room can talk to it;
   misheard audio is a real risk, so it gets the smallest surface.
 * ``android_ptt`` / ``glasses`` / ``ios_ptt`` — a deliberate press on a
   device a person carries: the voice-box set plus messaging and memory
@@ -59,7 +59,7 @@ _VOICE_BOX_TOOLS = [
     "cron_list",                   # read the schedule; creating a job is a shell command (above)
     "sentinel_status", "anatomy", "dashboard",
     "web_search", "web_fetch",
-    "todo_write",
+    # todo_write is not here: a voice device writes no files of any kind, not even a to-do list.
 ]
 
 #: A deliberate press on a carried device adds messaging. Memory writes are
@@ -70,7 +70,7 @@ _PTT_EXTRA = ["message"]
 _CAPABILITY_SETS: dict[str, AgentProfile] = {
     "voice_box": AgentProfile(
         name="origin:voice_box",
-        description="Always-on voice box: read-only, home status, memory read, a to-do list.",
+        description="Always-on voice box: read-only, home status, memory read.",
         bootstrap_files=[],
         tools=list(_VOICE_BOX_TOOLS),
         held=True,

@@ -292,7 +292,7 @@ class BackgroundTaskManager:
         unavailable yields a ``blocked`` record and no process, exactly like a
         gate refusal: nothing ran.
         """
-        blocked = self._vet_command(command)
+        blocked = self._vet_command(command, model_written=floored)
         record = self._new_record(
             task_type=task_type,
             description=description,
@@ -988,14 +988,23 @@ class BackgroundTaskManager:
             spec=spec or {},
         )
 
-    def _vet_command(self, command: str) -> str | None:
+    def _vet_command(self, command: str, *, model_written: bool = True) -> str | None:
         """Return None if the command is allowed, else a ``"blocked: ..."`` reason.
 
         Vets at system trust (``origin="system"``), exactly like cron: anything
         other than an ALLOW verdict is blocked, since a background task has no
         human approver. Fails closed on any gate error.
+
+        A model-written command with NO gate is blocked too. This used to return "allowed": only the daemon
+        handed its manager a gate, so in a worker or CLI process (``task_create`` local_bash or poll from a
+        worker that a ``local_agent`` task started) any command ran with no check at all, past cautious mode's
+        "every shell command asks". A command the daemon built itself (``model_written=False``: the worker's
+        own launch line) carries nothing of the model's and is not refused for want of a gate.
         """
         if self.security_gate is None:
+            if model_written:
+                return ("blocked: no SecurityGate in this process, so a background shell command cannot be "
+                        "vetted; it does not run")
             return None
         try:
             decision = self.security_gate.evaluate("bash", command=command, origin="system")

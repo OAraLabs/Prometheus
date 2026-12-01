@@ -4,6 +4,9 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+- Tools: `todo_write` keeps each conversation's to-do list in one file of its own under the config folder (`~/.prometheus/todos/`), one line per item. It no longer takes a `path` (a call that names one is refused), and an item with a line break or control character is refused. Voice devices no longer have it. Lists written before this stay where they were.
+- Tasks: a background shell task or poll started in a worker or CLI process is checked by the same security gate as the loop. A process with no gate refuses a model-written background command instead of running it.
+- SYMBIOTE: `symbiote_harvest` and `symbiote_graft` ask the owner every time, as `/symbiote approve` does, whatever the permission mode. With no one to ask (a worker, a scheduled job, the gate off) they do not run.
 - Docs: the features guide no longer says the environment scrub means "the token can't be read through a side door". It says what the scrub does: it removes secret-named variables from what the shell starts with.
 - Tools: the `lsp` tool no longer answers "none found" or "No diagnostics" when nothing could check. With no server for the file type, the server's binary not on the daemon's PATH, a failed start or a failed request, it returns an error that names the reason and the fix (the binary and its install command). An empty answer now comes only from a server that answered, and a file it cannot read is "could not read", not "symbol not found". `oara doctor` gets one row per supported language saying whether its server is installed, checked on the daemon unit's own PATH.
 - Chat: a message or file a device sends over the WebSocket or through `POST /api/chat` now runs under the same per-device settings as one sent through `POST /api/chat/send`.
