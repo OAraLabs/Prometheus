@@ -15,15 +15,18 @@ Configure `libraries:` in `prometheus.yaml` (the legacy single-path `vault.root`
 
 ```yaml
 libraries:
-  - name: work
-    path: ~/docs/work-vault
-    description: "Engineering notes and decisions"
-  - name: playbook
-    path: ~/docs/team-playbook
-    description: "Approved SOPs and team guides"
+  - name: personal
+    path: ~/docs/personal-vault
+    description: "Private engineering notes and decisions"
+    sensitive: true       # default: true (fail-closed)
+  - name: home
+    path: ~/docs/home-manuals
+    description: "Kitchen-safe appliance manuals and schedules"
+    sensitive: false      # explicitly opted in for voice/PTT/glasses origins
 ```
 
-* `vault_search` searches across all attached libraries by default (tagging every result with `[library:<name>]`) or restricts to a single library with `library="<name>"`.
+* **Per-library sensitivity (`sensitive: true` by default):** Every attached library defaults to `sensitive: true` (fail-closed). Held origins (`voice_box`, `android_ptt`, `ios_ptt`, `glasses`) may only `vault_search` / `vault_read` libraries explicitly marked `sensitive: false` — enforced both on direct file tools and when search delegates through the `brain` Extension (`exclude_sensitive: true` + client-side hit/neighbor filtering).
+* `vault_search` searches across all permitted libraries by default (tagging every result with `[library:<name>]`) or restricts to a single library with `library="<name>"`.
 * `vault_read` accepts an optional `library` parameter and enforces strict path + symlink confinement within that library's root.
 * Both tools remain structurally read-only — zero write APIs are imported in `prometheus.tools.builtin.vault`.
 

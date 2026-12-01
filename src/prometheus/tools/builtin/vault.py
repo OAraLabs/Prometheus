@@ -128,13 +128,58 @@ def get_brain_extension() -> object | None:
     return _brain_extension_client
 
 
-def _format_extension_search(query: str, library: str | None, payload: dict) -> ToolResult | None:
-    """Render a ``POST /v1/search`` payload from the ``brain`` Extension, or None if invalid."""
+def _held_origin_name(context: ToolExecutionContext | None) -> str | None:
+    """Return the active held origin name (e.g. ``origin:voice_box``), or ``None`` for terminal.
+
+    Authoritative source is ``RUN_PROFILE`` (set by ``agent_loop`` from the
+    authenticated device credential — never spoofable by tool arguments or
+    prompt text). Also honors an explicit held ``origin`` in
+    ``context.metadata`` when invoked outside ``agent_loop``.
+    """
+    from prometheus.config.profiles import RUN_PROFILE
+
+    prof = RUN_PROFILE.get()
+    if prof is not None:
+        pname = str(getattr(prof, "name", "") or "")
+        if getattr(prof, "held", False) or pname.startswith("origin:"):
+            return pname or "held"
+    if context is not None and isinstance(context.metadata, dict):
+        origin = str(context.metadata.get("origin") or "").strip().lower()
+        if origin and origin != "terminal" and (
+            origin in ("voice_box", "glasses") or origin.endswith("_ptt")
+        ):
+            return f"origin:{origin}"
+    return None
+
+
+def _format_extension_search(
+    query: str,
+    library: str | None,
+    payload: dict,
+    *,
+    allowed_libraries: set[str] | None = None,
+) -> ToolResult | None:
+    """Render a ``POST /v1/search`` payload from the ``brain`` Extension, or None if invalid.
+
+    When *allowed_libraries* is provided (held-origin defense-in-depth), every
+    hit and graph neighbor outside *allowed_libraries* is stripped before rendering.
+    """
     hits = payload.get("hits")
     if not isinstance(hits, list) or not hits:
         return None
+    if allowed_libraries is not None:
+        hits = [h for h in hits if isinstance(h, dict) and str(h.get("library") or "") in allowed_libraries]
+        if not hits:
+            return None
     neighbors = payload.get("neighbors") or []
-    scope = library or "all attached libraries & memory"
+    if allowed_libraries is not None and isinstance(neighbors, list):
+        neighbors = [
+            n for n in neighbors
+            if isinstance(n, dict) and str(n.get("library") or "") in allowed_libraries
+        ]
+    scope = library or (
+        ", ".join(sorted(allowed_libraries)) if allowed_libraries is not None else "all attached libraries & memory"
+    )
     lines = [
         f"Brain graph search ({scope}) — {len(hits)} match(es) for {query!r}:",
         "",
@@ -616,7 +661,6 @@ class VaultSearchTool(BaseTool):
     async def execute(
         self, arguments: VaultSearchInput, context: ToolExecutionContext
     ) -> ToolResult:
-        del context
         from prometheus.engine.tool_context import bot_can_read_main_memory, is_bot_run_context
 
         if is_bot_run_context() and not bot_can_read_main_memory():
@@ -629,17 +673,50 @@ class VaultSearchTool(BaseTool):
         except KeyError as exc:
             return ToolResult(output=str(exc), is_error=True)
 
+        # Held-origin sensitivity gate: voice_box, *_ptt, and glasses may ONLY
+        # search libraries explicitly marked sensitive=False (including via brain Extension).
+        held_origin = _held_origin_name(context)
+        allowed_lib_names: set[str] | None = None
+        if held_origin is not None:
+            if arguments.library and selected_libs[0].sensitive:
+                return ToolResult(
+                    output=(
+                        f"Refused: reference library {selected_libs[0].name!r} is marked "
+                        f"sensitive and is not accessible from held origin {held_origin!r}."
+                    ),
+                    is_error=True,
+                )
+            selected_libs = [lib for lib in selected_libs if not lib.sensitive]
+            if not selected_libs:
+                return ToolResult(
+                    output=(
+                        f"Refused: no non-sensitive reference libraries are available "
+                        f"from held origin {held_origin!r}."
+                    ),
+                    is_error=True,
+                )
+            allowed_lib_names = {lib.name for lib in selected_libs}
+            multi_mode = True
+
         # If a `brain` Extension client is pinned, prefer its fast hybrid + PPR
         # graph search (fail-open to built-in keyword search if offline/empty).
         ext_client = get_brain_extension()
         if ext_client is not None and hasattr(ext_client, "search"):
-            ext_payload = ext_client.search(
-                arguments.query,
-                library=arguments.library,
-                limit=_MAX_PAGES,
-            )
+            ext_kwargs: dict = {
+                "library": arguments.library,
+                "limit": _MAX_PAGES,
+            }
+            if held_origin is not None:
+                ext_kwargs["libraries"] = sorted(allowed_lib_names or ())
+                ext_kwargs["exclude_sensitive"] = True
+            ext_payload = ext_client.search(arguments.query, **ext_kwargs)
             if isinstance(ext_payload, dict):
-                rendered_ext = _format_extension_search(arguments.query, arguments.library, ext_payload)
+                rendered_ext = _format_extension_search(
+                    arguments.query,
+                    arguments.library,
+                    ext_payload,
+                    allowed_libraries=allowed_lib_names,
+                )
                 if rendered_ext is not None:
                     return rendered_ext
 
@@ -980,7 +1057,6 @@ class VaultReadTool(BaseTool):
     async def execute(
         self, arguments: VaultReadInput, context: ToolExecutionContext
     ) -> ToolResult:
-        del context
         from prometheus.engine.tool_context import bot_can_read_main_memory, is_bot_run_context
 
         if is_bot_run_context() and not bot_can_read_main_memory():
@@ -994,6 +1070,15 @@ class VaultReadTool(BaseTool):
             return ToolResult(output=str(exc), is_error=True)
 
         chosen = selected_libs[0]
+        held_origin = _held_origin_name(context)
+        if held_origin is not None and chosen.sensitive:
+            return ToolResult(
+                output=(
+                    f"Refused: reference library {chosen.name!r} is marked sensitive "
+                    f"and is not accessible from held origin {held_origin!r}."
+                ),
+                is_error=True,
+            )
         try:
             root = _require_root(chosen.path, label=chosen.name if arguments.library else None)
         except VaultRootUnavailable as exc:

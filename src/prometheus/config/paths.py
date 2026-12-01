@@ -478,11 +478,17 @@ _LIBRARY_NAME_RE = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 @_dataclass(frozen=True)
 class ReferenceLibrary:
-    """One named read-only Reference Library attached to this Prometheus instance."""
+    """One named read-only Reference Library attached to this Prometheus instance.
+
+    ``sensitive`` defaults to ``True`` (fail-closed): held origins such as
+    ``voice_box``, ``*_ptt``, and ``glasses`` may only search or read libraries
+    explicitly marked ``sensitive: false``.
+    """
 
     name: str
     path: Path
     description: str = ""
+    sensitive: bool = True
 
 
 _libraries_override: tuple[ReferenceLibrary, ...] | None = None
@@ -527,6 +533,7 @@ def resolve_libraries(config: dict | None = None) -> list[ReferenceLibrary]:
                     name=name,
                     path=Path(str(raw_path)).expanduser(),
                     description=str(entry.get("description") or "").strip(),
+                    sensitive=bool(entry.get("sensitive", True)),
                 )
             )
             seen.add(name)
@@ -534,8 +541,9 @@ def resolve_libraries(config: dict | None = None) -> list[ReferenceLibrary]:
     if out:
         return out
 
-    # Backwards-compatible single-vault fallback
-    return [ReferenceLibrary(name="default", path=resolve_vault_root(config))]
+    # Backwards-compatible single-vault fallback (sensitive by default unless explicitly false)
+    vault_sensitive = bool(((config or {}).get("vault") or {}).get("sensitive", True))
+    return [ReferenceLibrary(name="default", path=resolve_vault_root(config), sensitive=vault_sensitive)]
 
 
 def get_libraries() -> list[ReferenceLibrary]:
