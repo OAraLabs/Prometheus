@@ -4174,7 +4174,7 @@ def create_app(
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         except FileNotFoundError:
-            return JSONResponse(status_code=404, content={"error": "not_found"})
+            return JSONResponse(status_code=404, content={"error": "not_found", "rev": ""})
         except OSError:
             if path.is_symlink():
                 return JSONResponse(status_code=409, content={"error": "not_a_regular_file"})
@@ -4188,7 +4188,11 @@ def create_app(
             raw = fh.read(SOUL_MAX_BYTES + 1)
         if len(raw) > SOUL_MAX_BYTES:
             return JSONResponse(status_code=413, content={"error": "too_large", "limit": SOUL_MAX_BYTES})
-        return {"content": raw.decode("utf-8", errors="replace"), "bytes": len(raw), "modified_at": st.st_mtime}
+        from prometheus.web.soul_routes import soul_rev
+
+        # rev: what PUT /api/soul takes back as base_rev, so a save never overwrites a change it did not see.
+        return {"content": raw.decode("utf-8", errors="replace"), "bytes": len(raw), "modified_at": st.st_mtime,
+                "rev": soul_rev(raw)}
 
     # ── Memory (Polish sprint WS2) ─────────────────────────────────
 
@@ -7487,6 +7491,12 @@ def create_app(
     from prometheus.web.speech_settings_routes import register_speech_settings_routes
 
     register_speech_settings_routes(app)
+
+    # PUT /api/soul: the owner edits or creates SOUL.md, with a backup and an audit row (web/soul_routes.py).
+    # OPERATOR_ONLY in route_access; the GET is in the Persona block above.
+    from prometheus.web.soul_routes import register_soul_routes
+
+    register_soul_routes(app, cap=SOUL_MAX_BYTES)
 
     # Where speech-to-text and text-to-speech go, and their keys: the OWNER's only (OPERATOR_ONLY in route_access).
     from prometheus.web.speech_backends_routes import register_speech_backends_routes
