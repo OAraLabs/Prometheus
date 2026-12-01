@@ -2397,8 +2397,11 @@ def main() -> None:
 
         set_libraries(resolve_libraries(config))
         recall_cfg = RecallConfig.from_config(config)
+        brain_ext = resolve_brain_extension(config, recall_cfg)
+        if brain_ext is not None:
+            from prometheus.tools.builtin.vault import set_brain_extension
+            set_brain_extension(brain_ext)
         if recall_cfg.enabled:
-            brain_ext = resolve_brain_extension(config, recall_cfg)
             memory_recall = MemoryRecall(
                 store=MemoryStore(),
                 config=recall_cfg,

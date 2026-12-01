@@ -35,6 +35,7 @@ from prometheus.tools.builtin.vault import (
     VaultReadTool,
     VaultSearchInput,
     VaultSearchTool,
+    set_brain_extension,
 )
 
 
@@ -43,6 +44,7 @@ def _reset_library_globals():
     yield
     set_libraries(None)
     set_vault_root(None)
+    set_brain_extension(None)
 
 
 def _make_library(root: Path, files: dict[str, str]) -> Path:
@@ -164,7 +166,29 @@ def _start_mock_brain_server(expected_token: str, *, mode: str = "ok") -> tuple[
                 self.send_response(500)
                 self.end_headers()
                 return
-            if mode == "silent":
+            if self.path == "/v1/search":
+                payload = json.dumps({
+                    "hits": [
+                        {
+                            "library": "eng",
+                            "rel_path": "wiki/sources/Runtime.md",
+                            "title": "Runtime",
+                            "breadcrumb": "Runtime > Architecture",
+                            "byte_offset": 120,
+                            "score": 1.42,
+                            "snippet": "Deterministic local state machine.",
+                        }
+                    ],
+                    "neighbors": [
+                        {
+                            "library": "eng",
+                            "rel_path": "wiki/sources/Storage.md",
+                            "title": "Storage",
+                            "summary": "SQLite WAL persistence layer.",
+                        }
+                    ],
+                }).encode("utf-8")
+            elif mode == "silent":
                 payload = json.dumps({"triggered": False, "rendered": ""}).encode("utf-8")
             else:
                 payload = json.dumps({
@@ -256,3 +280,44 @@ def test_brain_extension_passive_recall_merge_auth_and_fail_open(tmp_path: Path,
         assert "Deployment freezes run every Friday afternoon." in out_slow
     finally:
         srv_slow.shutdown()
+
+
+def test_vault_search_delegates_to_brain_extension_and_fails_open(tmp_path: Path, monkeypatch) -> None:
+    lib_eng = _make_library(
+        tmp_path / "eng",
+        {
+            "wiki/index.md": "# Engineering\n- [Runtime](sources/Runtime.md) — local runtime\n",
+            "wiki/sources/Runtime.md": "# Runtime\nFallback keyword match content.\n",
+        },
+    )
+    set_libraries([ReferenceLibrary(name="eng", path=lib_eng)])
+    monkeypatch.setenv("TEST_BRAIN_SEARCH_TOKEN", "tok-search-0001")
+
+    # 1. Extension online -> vault_search returns hybrid graph hits + PPR neighbors
+    srv, url, seen = _start_mock_brain_server("tok-search-0001", mode="ok")
+    try:
+        cfg = {"extensions": {"brain": {"url": url, "kind": "brain", "token_env": "TEST_BRAIN_SEARCH_TOKEN"}}}
+        set_brain_extension(resolve_brain_extension(cfg))
+        st = VaultSearchTool()
+        res = asyncio.run(st.execute(VaultSearchInput(query="state machine", library="eng"), ToolExecutionContext(cwd=tmp_path)))
+        assert not res.is_error
+        assert "Brain graph search" in res.output
+        assert "[library:eng] Runtime > Architecture" in res.output
+        assert "Related graph neighbors (PPR):" in res.output
+        assert "[[Storage]]" in res.output
+        assert seen[-1]["path"] == "/v1/search"
+        assert seen[-1]["auth"] == "Bearer tok-search-0001"
+    finally:
+        srv.shutdown()
+
+    # 2. Extension offline/error -> vault_search fails open cleanly to built-in keyword search
+    srv_err, url_err, _ = _start_mock_brain_server("tok-search-0001", mode="error")
+    try:
+        cfg_err = {"extensions": {"brain": {"url": url_err, "kind": "brain", "token_env": "TEST_BRAIN_SEARCH_TOKEN"}}}
+        set_brain_extension(resolve_brain_extension(cfg_err))
+        st = VaultSearchTool()
+        res_fb = asyncio.run(st.execute(VaultSearchInput(query="Fallback keyword match", library="eng"), ToolExecutionContext(cwd=tmp_path)))
+        assert not res_fb.is_error
+        assert "[library:eng] Runtime" in res_fb.output
+    finally:
+        srv_err.shutdown()

@@ -141,6 +141,41 @@ class BrainExtensionRecallClient:
             )
             return ""
 
+    def search(
+        self,
+        query: str,
+        *,
+        library: str | None = None,
+        limit: int = 8,
+    ) -> dict | None:
+        """Query ``POST /v1/search`` for active hybrid + graph search; returns None on failure (fail-open)."""
+        if not query or not getattr(self._entry, "enabled", True):
+            return None
+        try:
+            import httpx
+
+            url = f"{self._entry.url}/v1/search"
+            headers = dict(self._entry.read_headers())
+            payload: dict = {"query": query, "limit": max(1, min(25, int(limit)))}
+            if library:
+                payload["library"] = library
+            # Active tool calls allow slightly more headroom than passive per-turn recall
+            active_timeout = min(max(self._timeout_s * 4.0, 1.0), float(getattr(self._entry, "timeout_s", 2.0)))
+            with httpx.Client(timeout=active_timeout) as client:
+                resp = client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                log.debug("BrainExtensionRecallClient(%s).search: HTTP %d", self.extension_name, resp.status_code)
+                return None
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except Exception:
+            log.debug(
+                "BrainExtensionRecallClient(%s).search: unreachable or timed out — falling back to built-in search",
+                self.extension_name,
+                exc_info=True,
+            )
+            return None
+
 
 def resolve_brain_extension(config: dict | None, recall_cfg: RecallConfig | None = None) -> BrainExtensionRecallClient | None:
     """Return a :class:`BrainExtensionRecallClient` if a ``brain`` extension is enabled in *config*."""

@@ -2302,8 +2302,11 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         # pattern as session_manager.lcm_engine above) — run_async reads the
         # attribute per call, so this reaches every subsequent turn.
         recall_cfg = RecallConfig.from_config(config)
+        brain_ext = resolve_brain_extension(config, recall_cfg)
+        if brain_ext is not None:
+            from prometheus.tools.builtin.vault import set_brain_extension
+            set_brain_extension(brain_ext)
         if recall_cfg.enabled:
-            brain_ext = resolve_brain_extension(config, recall_cfg)
             memory_recall = MemoryRecall(
                 store=memory_store,
                 config=recall_cfg,

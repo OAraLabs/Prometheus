@@ -110,6 +110,64 @@ _INDEX_ENTRY = re.compile(r"^- \[(.+?)\]\((.+?)\)\s*(?:—\s*(.*))?$")
 
 _WORD = re.compile(r"[A-Za-z0-9_]{3,}")
 
+# Optional process-wide read-only handle to the out-of-process `brain` Extension
+# (set at daemon/CLI startup when `extensions.brain` is configured). Strictly
+# read-only: vault_search delegates to POST /v1/search and fails open to built-in
+# keyword scanning when unset or unreachable.
+_brain_extension_client: object | None = None
+
+
+def set_brain_extension(client: object | None) -> None:
+    """Pin an optional read-only ``brain`` Extension client for ``vault_search``."""
+    global _brain_extension_client
+    _brain_extension_client = client
+
+
+def get_brain_extension() -> object | None:
+    """Return the pinned ``brain`` Extension client, or ``None``."""
+    return _brain_extension_client
+
+
+def _format_extension_search(query: str, library: str | None, payload: dict) -> ToolResult | None:
+    """Render a ``POST /v1/search`` payload from the ``brain`` Extension, or None if invalid."""
+    hits = payload.get("hits")
+    if not isinstance(hits, list) or not hits:
+        return None
+    neighbors = payload.get("neighbors") or []
+    scope = library or "all attached libraries & memory"
+    lines = [
+        f"Brain graph search ({scope}) — {len(hits)} match(es) for {query!r}:",
+        "",
+    ]
+    budget = _MAX_RESULT_CHARS
+    for h in hits[:_MAX_PAGES]:
+        if not isinstance(h, dict):
+            continue
+        lib = str(h.get("library") or "default")
+        tag = "memory" if lib == "memory" else f"library:{lib}"
+        crumb = str(h.get("breadcrumb") or h.get("title") or "Untitled")
+        rel = str(h.get("rel_path") or "")
+        off = int(h.get("byte_offset") or 0)
+        score = float(h.get("score") or 0.0)
+        snip = str(h.get("snippet") or "").strip()
+        block = f"## [{tag}] {crumb}  [{rel} @{off}]  (score {score:.2f})\n    {snip}\n"
+        if len(block) > budget:
+            break
+        budget -= len(block)
+        lines.append(block)
+    if isinstance(neighbors, list) and neighbors and budget > 120:
+        lines.append("Related graph neighbors (PPR):")
+        for n in neighbors[:4]:
+            if not isinstance(n, dict):
+                continue
+            nlib = str(n.get("library") or "default")
+            ntag = "memory" if nlib == "memory" else f"library:{nlib}"
+            ntitle = str(n.get("title") or "")
+            npath = str(n.get("rel_path") or "")
+            nsum = str(n.get("summary") or "")[:120]
+            lines.append(f"  - [{ntag}] [[{ntitle}]] ({npath}) — {nsum}")
+    return ToolResult(output="\n".join(lines))
+
 # Chronological journals, not knowledge pages. ``wiki/log.md`` is ~80 KB of
 # every ingest, compile, lint and finding ever recorded, so on a raw term count
 # it outscores the entity page that actually answers the question — observed
@@ -570,6 +628,20 @@ class VaultSearchTool(BaseTool):
             selected_libs, multi_mode = _select_libraries(arguments.library)
         except KeyError as exc:
             return ToolResult(output=str(exc), is_error=True)
+
+        # If a `brain` Extension client is pinned, prefer its fast hybrid + PPR
+        # graph search (fail-open to built-in keyword search if offline/empty).
+        ext_client = get_brain_extension()
+        if ext_client is not None and hasattr(ext_client, "search"):
+            ext_payload = ext_client.search(
+                arguments.query,
+                library=arguments.library,
+                limit=_MAX_PAGES,
+            )
+            if isinstance(ext_payload, dict):
+                rendered_ext = _format_extension_search(arguments.query, arguments.library, ext_payload)
+                if rendered_ext is not None:
+                    return rendered_ext
 
         # Single-library backwards-compatible path (exact legacy error & output format)
         if not multi_mode and not arguments.library:
