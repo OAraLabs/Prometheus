@@ -2918,7 +2918,7 @@ wheels = [
 
 [[package]]
 name = "oara-prometheus"
-version = "0.9.27"
+version = "0.9.28"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
