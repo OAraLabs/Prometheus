@@ -5896,6 +5896,19 @@ def create_app(
         from prometheus.engine.messages import SCOPED_DEVICE_AUTHOR
         _identity = getattr(request.state, "device_identity", None)
         _scoped = _identity is not None and not getattr(_identity, "is_operator", False)
+        # The turn's voice origin, from the credential only, exactly as POST /api/chat/send derives it: a device the
+        # operator marked as a voice node runs under that origin's held capability profile on EVERY route, this one
+        # included. An unmarked scoped device and the operator are unchanged. A mark that cannot be read runs nothing.
+        _voice_held = None
+        if _scoped:
+            from prometheus.permissions.origins import capability_profile, origin_for_identity
+            try:
+                _origin = origin_for_identity(_identity, marked_origin=_devices_or_create().device_origin(_identity.id))
+            except Exception:  # noqa: BLE001 - unreadable mark: never run the turn without its hold
+                logger.warning("api/chat: a device's voice origin could not be read; nothing was run", exc_info=True)
+                return JSONResponse(status_code=503, content={"error": "unavailable",
+                                                              "detail": "this device's settings could not be read"})
+            _voice_held = capability_profile(_origin) if _origin else None
         session.add_user_message(content, **({"author": SCOPED_DEVICE_AUTHOR} if _scoped else {}))
         # pre_len AFTER the user append — the index in result.messages where
         # the loop's new content starts, same as every gateway adapter. The
@@ -5906,6 +5919,7 @@ def create_app(
 
         from prometheus.engine.agent_loop import MaxTurnsExhausted
         from prometheus.engine.tool_context import turn_mcp_headers
+
 
         try:
             # NO `tools=` ARGUMENT. This line used to read
@@ -5939,6 +5953,7 @@ def create_app(
                     # override lookup for this route, which stays 'system'.
                     record_session_id=f"web:{session_id}",
                     surface="rest",
+                    **({"held_profile": _voice_held} if _voice_held is not None else {}),
                 ))
             session.add_result_messages(result.messages, pre_len)
             reply = {
