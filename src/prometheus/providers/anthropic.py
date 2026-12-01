@@ -248,8 +248,11 @@ class AnthropicProvider(ModelProvider):
                 yield event
 
     def _stream(self, request: ApiMessageRequest, *, strip_thinking: bool) -> AsyncIterator[ApiStreamEvent]:
+        # The ordinary call keeps the one-argument ``_call_once(request)`` shape every provider shares (tests
+        # substitute it); only the one-time recovery passes the keyword.
         return stream_with_retry(
-            lambda: self._call_once(request, strip_thinking=strip_thinking),
+            (lambda: self._call_once(request, strip_thinking=True)) if strip_thinking
+            else (lambda: self._call_once(request)),
             retryable_status=_RETRYABLE_STATUS_CODES,
             label="Anthropic",
             max_retries=_MAX_RETRIES,
