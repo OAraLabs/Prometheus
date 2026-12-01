@@ -1086,6 +1086,136 @@ def _catalog_for(context: "LoopContext", tier: str | None, active_profile: objec
     return _profiled(loader.schemas_for_run(deferred)), frozenset()
 
 
+@dataclass(frozen=True)
+class RunAdvertisement:
+    """What a run is offered, decided once at run start by :func:`resolve_run_advertisement`."""
+
+    #: The schemas the run sends (under local_catalog "stubs", the full ones and the skeletons together).
+    schemas: list[dict]
+    #: The deferral tri-state, resolved for this run's adapter, and why.
+    deferred: bool
+    source: str
+    #: The profile the run is limited to, advertised AND called (``RUN_PROFILE``); None for no limit. A
+    #: non-held profile that matches none of the advertised tools is ignored (None), a held one never is.
+    profile: object | None
+    #: The profile the operator HOLDS this run to (a held device, a voice origin), or None.
+    held: object | None
+    #: The tool names sent as skeletons (local_catalog "stubs" on a deferred run); None when none were.
+    undescribed: frozenset[str] | None
+    catalog_mode: str
+
+
+def resolve_run_advertisement(
+    context: "LoopContext",
+    *,
+    tools_enabled: bool,
+    effective_session_id: str | None,
+    record_session_id: str | None = None,
+    quiet: bool = False,
+) -> RunAdvertisement:
+    """The tools a run is offered and the profile it is limited to, by the run-start rules.
+
+    Moved verbatim out of ``_run_loop``, which calls it once per run (after routing, before the round loop) and
+    applies its two side effects itself: ``RUN_PROFILE`` and the stub catalog's state. Pure otherwise, so
+    ``GET /api/sessions/{id}/toolsets`` (tools/toolsets.py) asks the very same question for a chat's next run.
+    ``quiet`` turns the empty-filter ERROR into a debug line, for a reader that is not starting a run.
+    """
+    tool_schema: list[dict] = []
+    deferred_tools_active = False
+    deferred_source = "tools disabled"
+    if tools_enabled:
+        if context.tool_loader is not None and hasattr(context.tool_loader, "resolve_deferred"):
+            deferred_tools_active, deferred_source = (
+                context.tool_loader.resolve_deferred(context.adapter)
+            )
+            tool_schema = context.tool_loader.schemas_for_run(deferred_tools_active)
+        elif context.tool_loader is not None and hasattr(context.tool_loader, "active_schemas"):
+            # Duck-typed loaders (tests, plugins) without the tri-state API.
+            deferred_source = "legacy loader (no tri-state support)"
+            tool_schema = context.tool_loader.active_schemas()
+        elif context.tool_registry is not None and hasattr(context.tool_registry, "to_api_schema"):
+            deferred_source = "no tool loader (registry direct)"
+            tool_schema = context.tool_registry.to_api_schema()
+
+    # Agent profile filter (selector survey → wired). Applied HERE — after
+    # source resolution so it treats all three sources identically, before
+    # the freeze so the run stays prefix-stable, and before the telemetry row
+    # so "advertised" states what the model actually saw. Resolved per run:
+    # a /profile or Beacon switch affects the next run, not a restart.
+    active_profile = None
+    # A HELD run first (a device the operator holds to a profile): its profile limits what the run is offered
+    # AND what it may call, with no fallback that widens it, whether or not tools are advertised this run.
+    _hold = (_run_hold(context.profile_resolver, effective_session_id, record_session_id)
+             if context.profile_resolver is not None else None)
+    if _hold is not None:
+        active_profile = _hold
+        if tool_schema:
+            tool_schema = _profiled_or_all(tool_schema, _hold)
+    elif tools_enabled and tool_schema and context.profile_resolver is not None:
+        try:
+            # Pass the run's session so a session-bound profile wins over the global
+            # one. BOTH ARITIES are supported deliberately: a resolver written before
+            # per-session binding takes no argument, and letting that raise would be
+            # caught below and silently advertise the UNFILTERED catalog — a profile
+            # mechanism disabled by a signature mismatch, which is precisely how the
+            # 2026-08-11 survey found this whole feature was a label. Narrow TypeError
+            # only, so a real error inside the resolver still surfaces.
+            #
+            # effective_session_id, NOT context.session_id (#458): on the web path
+            # the context is shared and its id is the routing namespace ("web"),
+            # not this turn's conversation. Resolving a session-bound profile
+            # under "web" looks up the wrong binding — the same substitution the
+            # telemetry row had. DESCRIPTIVE READERS ONLY (see the
+            # effective_session_id definition in _run_loop): never feed this to
+            # origin_from_session_id.
+            try:
+                active_profile = context.profile_resolver(effective_session_id)
+            except TypeError:
+                active_profile = context.profile_resolver()
+        except Exception:
+            log.warning("profile resolver failed — advertising unfiltered", exc_info=True)
+        if active_profile is not None:
+            from prometheus.config.profiles import filter_tools_by_profile
+
+            filtered = filter_tools_by_profile(tool_schema, active_profile)
+            if filtered:
+                tool_schema = filtered
+            else:
+                # A profile that filters the catalog to NOTHING is a config
+                # error wearing a quiet face — advertising zero tools is the
+                # vault_search failure shape (the model concludes the
+                # capability does not exist). Fail loud, run unfiltered.
+                (log.debug if quiet else log.error)(
+                    "profile %r filtered all %d advertised tools — "
+                    "advertising unfiltered instead; fix the profile's tool "
+                    "names", active_profile.name, len(tool_schema),
+                )
+                active_profile = None
+        # What the run advertises and what it may CALL now follow the same profile: before this, the
+        # call path read the full registry, so a tool the profile left out ran when the model named
+        # it. Returned (and set by run_loop) after the empty-filter fallback above, so a profile that
+        # matches no tool limits neither.
+
+    # A deferred local run offers EVERY tool (audit 2026-10-16, fix 3): the
+    # most-used in full, the rest as skeletons, sorted, frozen for the run
+    # (context/tool_stubs.py). tools.deferred_loading.local_catalog "names"
+    # keeps the old catalog.
+    _catalog_mode = getattr(context.tool_loader, "catalog_mode", "names")
+    _undescribed: frozenset[str] | None = None
+    if tools_enabled and deferred_tools_active and _catalog_mode == "stubs":
+        from prometheus.context.tool_stubs import catalog as _catalog
+
+        _every = context.tool_loader.schemas_for_run(False)  # type: ignore[union-attr]
+        if active_profile is not None:
+            _every = _profiled_or_all(_every, active_profile)
+        tool_schema, _undescribed = _catalog(_every)
+
+    return RunAdvertisement(
+        schemas=tool_schema, deferred=deferred_tools_active, source=deferred_source,
+        profile=active_profile, held=_hold, undescribed=_undescribed, catalog_mode=_catalog_mode,
+    )
+
+
 # The run's _CatalogState, or None when every offered tool was described in
 # full. One mutable object per run, for _RUN_TURN's reason.
 _RUN_CATALOG: contextvars.ContextVar = contextvars.ContextVar("prometheus_run_catalog", default=None)
@@ -1909,102 +2039,26 @@ async def _run_loop(
     # structurally impossible and every registered tool shipped every round
     # (measured: 49 schemas, ~9.6k tokens, 60.7% of round 0 on the EMBERFALL
     # baseline, of which 3 tools were used).
-    tool_schema: list[dict] = []
-    deferred_tools_active = False
-    deferred_source = "tools disabled"
-    if tools_enabled:
-        if context.tool_loader is not None and hasattr(context.tool_loader, "resolve_deferred"):
-            deferred_tools_active, deferred_source = (
-                context.tool_loader.resolve_deferred(context.adapter)
-            )
-            tool_schema = context.tool_loader.schemas_for_run(deferred_tools_active)
-        elif context.tool_loader is not None and hasattr(context.tool_loader, "active_schemas"):
-            # Duck-typed loaders (tests, plugins) without the tri-state API.
-            deferred_source = "legacy loader (no tri-state support)"
-            tool_schema = context.tool_loader.active_schemas()
-        elif context.tool_registry is not None and hasattr(context.tool_registry, "to_api_schema"):
-            deferred_source = "no tool loader (registry direct)"
-            tool_schema = context.tool_registry.to_api_schema()
-
-    # Agent profile filter (selector survey → wired). Applied HERE — after
-    # source resolution so it treats all three sources identically, before
-    # the freeze so the run stays prefix-stable, and before the telemetry row
-    # so "advertised" states what the model actually saw. Resolved per run:
-    # a /profile or Beacon switch affects the next run, not a restart.
-    active_profile = None
-    # A HELD run first (a device the operator holds to a profile): its profile limits what the run is offered
-    # AND what it may call, with no fallback that widens it, whether or not tools are advertised this run.
-    _hold = (_run_hold(context.profile_resolver, effective_session_id, record_session_id)
-             if context.profile_resolver is not None else None)
-    if _hold is not None:
+    # The decision itself is resolve_run_advertisement (beside _catalog_for): ONE function, so what a run is
+    # offered and what GET /api/sessions/{id}/toolsets reports (tools/toolsets.py) cannot drift apart. Its two
+    # per-run side effects stay here: the profile the call path enforces, and the stub catalog's state.
+    _adv = resolve_run_advertisement(
+        context, tools_enabled=tools_enabled,
+        effective_session_id=effective_session_id, record_session_id=record_session_id,
+    )
+    tool_schema: list[dict] = _adv.schemas
+    deferred_tools_active = _adv.deferred
+    deferred_source = _adv.source
+    active_profile = _adv.profile
+    _hold = _adv.held
+    if active_profile is not None:
+        # What the run advertises and what it may CALL follow the same profile (see resolve_run_advertisement).
         from prometheus.config.profiles import RUN_PROFILE
 
-        active_profile = _hold
-        if tool_schema:
-            tool_schema = _profiled_or_all(tool_schema, _hold)
-        RUN_PROFILE.set(_hold)  # type: ignore[arg-type]
-    elif tools_enabled and tool_schema and context.profile_resolver is not None:
-        try:
-            # Pass the run's session so a session-bound profile wins over the global
-            # one. BOTH ARITIES are supported deliberately: a resolver written before
-            # per-session binding takes no argument, and letting that raise would be
-            # caught below and silently advertise the UNFILTERED catalog — a profile
-            # mechanism disabled by a signature mismatch, which is precisely how the
-            # 2026-08-11 survey found this whole feature was a label. Narrow TypeError
-            # only, so a real error inside the resolver still surfaces.
-            #
-            # effective_session_id, NOT context.session_id (#458): on the web path
-            # the context is shared and its id is the routing namespace ("web"),
-            # not this turn's conversation. Resolving a session-bound profile
-            # under "web" looks up the wrong binding — the same substitution the
-            # telemetry row below had. DESCRIPTIVE READERS ONLY (see the
-            # effective_session_id definition above): never feed this to
-            # origin_from_session_id.
-            try:
-                active_profile = context.profile_resolver(effective_session_id)
-            except TypeError:
-                active_profile = context.profile_resolver()
-        except Exception:
-            log.warning("profile resolver failed — advertising unfiltered", exc_info=True)
-        if active_profile is not None:
-            from prometheus.config.profiles import filter_tools_by_profile
-
-            filtered = filter_tools_by_profile(tool_schema, active_profile)
-            if filtered:
-                tool_schema = filtered
-            else:
-                # A profile that filters the catalog to NOTHING is a config
-                # error wearing a quiet face — advertising zero tools is the
-                # vault_search failure shape (the model concludes the
-                # capability does not exist). Fail loud, run unfiltered.
-                log.error(
-                    "profile %r filtered all %d advertised tools — "
-                    "advertising unfiltered instead; fix the profile's tool "
-                    "names", active_profile.name, len(tool_schema),
-                )
-                active_profile = None
-        if active_profile is not None:
-            # What the run advertises and what it may CALL now follow the same profile: before this, the
-            # call path read the full registry, so a tool the profile left out ran when the model named
-            # it. Set after the empty-filter fallback above, so a profile that matches no tool limits
-            # neither.
-            from prometheus.config.profiles import RUN_PROFILE
-
-            RUN_PROFILE.set(active_profile)
-
-    # A deferred local run offers EVERY tool (audit 2026-10-16, fix 3): the
-    # most-used in full, the rest as skeletons, sorted, frozen for the run
-    # (context/tool_stubs.py). tools.deferred_loading.local_catalog "names"
-    # keeps the old catalog.
-    _catalog_mode = getattr(context.tool_loader, "catalog_mode", "names")
-    if tools_enabled and deferred_tools_active and _catalog_mode == "stubs":
-        from prometheus.context.tool_stubs import catalog as _catalog
-
-        _every = context.tool_loader.schemas_for_run(False)
-        if active_profile is not None:
-            _every = _profiled_or_all(_every, active_profile)
-        tool_schema, _undescribed = _catalog(_every)
-        _RUN_CATALOG.set(_CatalogState(_undescribed))
+        RUN_PROFILE.set(active_profile)  # type: ignore[arg-type]
+    _catalog_mode = _adv.catalog_mode
+    if _adv.undescribed is not None:
+        _RUN_CATALOG.set(_CatalogState(_adv.undescribed))
 
     # A/B measurability: one row per run stating what was advertised and why,
     # so deferred-vs-full comparisons come straight out of the DB instead of
@@ -3535,10 +3589,9 @@ async def _run_loop(
                 _reg = getattr(context, "tool_registry", None)
                 _tool_obj = _reg.get(_name) if _reg is not None else None
                 if _tool_obj is not None:
-                    try:
-                        _ro = bool(_tool_obj.is_read_only(None))
-                    except Exception:
-                        _ro = False
+                    from prometheus.tools.base import declared_read_only
+
+                    _ro = declared_read_only(_tool_obj)
                 _ro_cache[_name] = _ro
             repeat_trip = repeat_detector.record(
                 _tc, _r.content, blocked=(_i in _blocked),

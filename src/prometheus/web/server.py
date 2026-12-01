@@ -7547,6 +7547,15 @@ def create_app(
 
     register_git_routes(app, config=config, conversation_store=_conversation_store)
 
+    # ── Tool groups a chat's next run is offered (capability toolsets; Beacon's R1) ────
+    # Read-only; the operator, and a scoped device for its own sessions (the session path guard answers 404 for others).
+    from prometheus.web.toolsets_routes import register_toolsets_routes
+
+    register_toolsets_routes(
+        app, devices=_devices, mcp_definitions=_mcp_all_definitions,
+        is_operator=lambda request: _scope(request).unrestricted,
+    )
+
     # ── Extensions: out-of-process companion services (OAra Gym, OAra Voice; docs/design/extension-hooks.md) ──
     # Operator only (web/route_access.py); read and control URLs stay strictly separated.
     from prometheus.web.extension_routes import register_extension_routes

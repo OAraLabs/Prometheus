@@ -53,6 +53,11 @@ class McpToolAdapter(BaseTool):
         self.name = safe_name
         self.description = tool_info.description
 
+    @property
+    def server_name(self) -> str:
+        """The configured name of the MCP server this tool comes from (its group in tools/toolsets.py)."""
+        return self._tool_info.server_name
+
     def is_read_only(self, arguments: BaseModel) -> bool:
         # FOUNDATION 2.3a: honest, not hopeful. The old hardcoded True made
         # every MCP call fall through the SecurityGate as auto-allow — a
