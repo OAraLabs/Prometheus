@@ -36,6 +36,7 @@ from typing import Any
 import yaml
 
 from prometheus.config.paths import get_config_dir
+from prometheus.providers.anthropic_models import CLAUDE_SETUP_DEFAULT
 from prometheus.config.shipped_defaults import SHIPPED_MAX_TOOL_ITERATIONS
 from prometheus.web.bind import FRESH_INSTALL_BIND
 
@@ -329,7 +330,7 @@ _ENV_TEMPLATE = """# Prometheus environment file — secrets live here, not in p
 # produced a config the Models tab refused to show. Both are asserted by
 # tests/test_model_catalog_consistency.py now.
 _CLOUD_FAST_PROVIDERS: dict[str, tuple[str, str, int]] = {
-    "anthropic": ("ANTHROPIC_API_KEY", "claude-sonnet-5", 100000),
+    "anthropic": ("ANTHROPIC_API_KEY", CLAUDE_SETUP_DEFAULT, 100000),
     "openai": ("OPENAI_API_KEY", "gpt-5.6-luna", 64000),
     # CLOUD EXPANSION (2026-07)
     "deepseek": ("DEEPSEEK_API_KEY", "deepseek-flash", 64000),

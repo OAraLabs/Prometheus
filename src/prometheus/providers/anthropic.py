@@ -28,6 +28,7 @@ from prometheus.engine.messages import (
     ToolUseBlock,
 )
 from prometheus.engine.usage import UsageSnapshot
+from prometheus.providers.anthropic_models import CLAUDE_RUNTIME_DEFAULT, forced_tool_choice_supported
 from prometheus.providers.retry import stream_with_retry
 from prometheus.providers.base import (
     ApiMessageCompleteEvent,
@@ -42,7 +43,7 @@ from prometheus.providers.base import (
 log = logging.getLogger(__name__)
 
 _ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
-_DEFAULT_MODEL = "claude-haiku-4-5-20251001"
+_DEFAULT_MODEL = CLAUDE_RUNTIME_DEFAULT
 _ANTHROPIC_VERSION = "2023-06-01"
 _MAX_RETRIES = 3
 _BASE_DELAY = 1.0
@@ -106,7 +107,7 @@ class AnthropicStreamError(RuntimeError):
         )
 
 
-def _native_tool_choice(tool_choice: object) -> dict:
+def _native_tool_choice(tool_choice: object, model: str = "") -> dict:
     """Map the engine's per-call tool_choice to Anthropic's native param.
 
     force-search (IGNITION): this replaces the historical hardcode — for
@@ -119,13 +120,27 @@ def _native_tool_choice(tool_choice: object) -> dict:
     engine path (run_loop sends no tools, so the tools/tool_choice block is
     skipped entirely — that IS Anthropic-native "no tools"). A silent
     degrade-to-auto or dropped key would defeat a forced turn invisibly.
+
+    Models that refuse a forced choice (Opus 5.5, Sonnet 5.5, the Fable and
+    Mythos 5.x line: a 400 on every such request) get ``{"type": "auto"}``
+    instead, with a warning naming the turn: the turn still runs and the tool
+    stays offered, where sending the forced shape would fail the turn outright.
     """
     if tool_choice == "auto" or tool_choice is None:
         return {"type": "auto"}
+    forced: dict | None = None
     if tool_choice == "required":
-        return {"type": "any"}
-    if isinstance(tool_choice, dict) and isinstance(tool_choice.get("tool"), str) and tool_choice["tool"]:
-        return {"type": "tool", "name": tool_choice["tool"]}
+        forced = {"type": "any"}
+    elif isinstance(tool_choice, dict) and isinstance(tool_choice.get("tool"), str) and tool_choice["tool"]:
+        forced = {"type": "tool", "name": tool_choice["tool"]}
+    if forced is not None:
+        if forced_tool_choice_supported(model):
+            return forced
+        log.warning(
+            "%s refuses a forced tool_choice (%r); sending auto, so the model may answer without the tool",
+            model, tool_choice,
+        )
+        return {"type": "auto"}
     raise ValueError(
         f"unmapped tool_choice {tool_choice!r} for the Anthropic provider — "
         "expected 'auto' | 'required' | {'tool': <name>} (with tools present; "
@@ -144,13 +159,16 @@ _CACHE_THRESHOLD_CHARS = 1024
 # resolution is informational only — used for logs and tests that want the
 # fully-pinned ID. ``resolve_model_alias`` returns the input unchanged when
 # the alias is not in this map.
+#
+# Retired and retiring entries stay (labelled) so an old config still resolves to
+# a name the logs can show; nothing offers them (anthropic_models.py).
 _MODEL_ALIASES: dict[str, str] = {
-    "claude-sonnet-4-5": "claude-sonnet-4-5-20250929",
     "claude-haiku-4-5": "claude-haiku-4-5-20251001",
-    "claude-opus-4-5": "claude-opus-4-5-20251101",
-    "claude-opus-4-1": "claude-opus-4-1-20250805",
-    "claude-sonnet-4-0": "claude-sonnet-4-20250514",
-    "claude-opus-4-0": "claude-opus-4-20250514",
+    "claude-opus-4-5": "claude-opus-4-5-20251101",      # deprecated; retires 2027-01-22
+    "claude-sonnet-4-5": "claude-sonnet-4-5-20250929",  # retired
+    "claude-opus-4-1": "claude-opus-4-1-20250805",      # retired
+    "claude-sonnet-4-0": "claude-sonnet-4-20250514",    # retired
+    "claude-opus-4-0": "claude-opus-4-20250514",        # retired
     # 4.6+ IDs (claude-sonnet-4-6, claude-opus-4-6, claude-opus-4-7, etc.)
     # are dateless pinned snapshots; no entry needed.
 }
@@ -206,21 +224,42 @@ class AnthropicProvider(ModelProvider):
     async def stream_message(
         self, request: ApiMessageRequest
     ) -> AsyncIterator[ApiStreamEvent]:
-        """Stream a response from the Anthropic API."""
+        """Stream a response from the Anthropic API.
 
-        async for event in stream_with_retry(
-            lambda: self._call_once(request),
+        On models that bind a thinking block to the conversation that produced
+        it (the 5.x line), an edited history (compaction, a rebuilt system
+        prompt) makes the later blocks invalid, and an account the check is
+        enforced on answers 400 before any output. Anthropic's documented
+        recovery is to send the same request once more with every thinking
+        block removed; the model answers that turn without the earlier
+        reasoning. That happens at most once per call, and only for that 400.
+        """
+        try:
+            async for event in self._stream(request, strip_thinking=False):
+                yield event
+        except httpx.HTTPStatusError as exc:
+            if not _thinking_bound_elsewhere(exc) or not _has_thinking(request.messages):
+                raise
+            log.warning(
+                "Anthropic refused this history's thinking blocks (edited since they were made); "
+                "resending once without them"
+            )
+            async for event in self._stream(request, strip_thinking=True):
+                yield event
+
+    def _stream(self, request: ApiMessageRequest, *, strip_thinking: bool) -> AsyncIterator[ApiStreamEvent]:
+        return stream_with_retry(
+            lambda: self._call_once(request, strip_thinking=strip_thinking),
             retryable_status=_RETRYABLE_STATUS_CODES,
             label="Anthropic",
             max_retries=_MAX_RETRIES,
-        ):
-            yield event
+        )
 
     async def _call_once(
-        self, request: ApiMessageRequest
+        self, request: ApiMessageRequest, *, strip_thinking: bool = False
     ) -> AsyncIterator[ApiStreamEvent]:
         """Single streaming call to the Anthropic Messages API."""
-        messages = _build_anthropic_messages(request.messages)
+        messages = _build_anthropic_messages(request.messages, strip_thinking=strip_thinking)
 
         payload: dict[str, Any] = {
             "model": request.model or self._model,
@@ -256,7 +295,7 @@ class AnthropicProvider(ModelProvider):
                 for t in request.tools
                 if t.get("name")
             ]
-            payload["tool_choice"] = _native_tool_choice(getattr(request, "tool_choice", "auto"))
+            payload["tool_choice"] = _native_tool_choice(getattr(request, "tool_choice", "auto"), payload["model"])
 
         headers = {
             "x-api-key": self._api_key,
@@ -465,10 +504,34 @@ class AnthropicProvider(ModelProvider):
         )
 
 
+def _has_thinking(messages: list[ConversationMessage]) -> bool:
+    """Whether stripping thinking would change the request at all (a resend without any is the same request)."""
+    return any(isinstance(block, (ThinkingBlock, RedactedThinkingBlock))
+               for msg in messages if msg.role == "assistant" for block in msg.content)
+
+
+def _thinking_bound_elsewhere(exc: httpx.HTTPStatusError) -> bool:
+    """The 400 Anthropic sends when a replayed thinking block no longer matches the history before it."""
+    if exc.response is None or exc.response.status_code != 400:
+        return False
+    try:
+        text = exc.response.text
+    except httpx.ResponseNotRead:
+        return False
+    return "bound to a different conversation" in text
+
+
 def _build_anthropic_messages(
     messages: list[ConversationMessage],
+    *,
+    strip_thinking: bool = False,
 ) -> list[dict[str, Any]]:
-    """Convert ConversationMessages to Anthropic API message format."""
+    """Convert ConversationMessages to Anthropic API message format.
+
+    ``strip_thinking`` leaves out every thinking and redacted-thinking block
+    (each turn's text and tool calls stay): the one-time recovery for a history
+    whose blocks Anthropic no longer accepts (``stream_message``).
+    """
     from prometheus.engine.messages import ToolResultBlock
 
     result: list[dict[str, Any]] = []
@@ -486,6 +549,8 @@ def _build_anthropic_messages(
                         "name": block.name,
                         "input": block.input,
                     })
+                elif strip_thinking and isinstance(block, (ThinkingBlock, RedactedThinkingBlock)):
+                    continue
                 elif isinstance(block, ThinkingBlock):
                     # #333: Anthropic REQUIRES prior thinking blocks back in
                     # a multi-turn tool-use exchange, signature intact. A
