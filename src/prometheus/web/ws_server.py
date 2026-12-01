@@ -1168,6 +1168,9 @@ class WebSocketBridge:
         # JobActivityAttributes Live Activities for long jobs (push/job_activity.py).
         if dispatcher is not None:
             caps.append("job_activities")
+        # GET /api/usage: every models[] row and billing_breakdown segment carries `provider` and `plan`, stamped
+        # at call time (telemetry/cost.provider_plan_stamp). A client must not wait for them on a daemon without it.
+        caps.append("usage_provider")
         caps.append("pause")          # PUT/DELETE /api/pause, `paused` on /api/status (engine/pause.py)
         caps.append("plans")          # subscription plans on /api/providers/keys (providers/plans.py)
         caps.append("soul_write")     # PUT /api/soul: the owner edits or creates SOUL.md (web/soul_routes.py)
