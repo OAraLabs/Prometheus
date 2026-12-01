@@ -8,7 +8,7 @@ Beacon is the native desktop client for the Prometheus daemon — an Electron ap
 
 ## Getting Beacon
 
-Honest status first: Beacon is free to use but not open source, and it is in beta. Every release publishes its builds — a `.dmg` for macOS (Apple silicon), an `.AppImage` and a `.deb` for Linux — from the [releases page](https://github.com/OAraLabs/beacon/releases/latest), and [oara.ai/beacon](https://oara.ai/beacon) reads whatever is newest there.
+Honest status first: Beacon is MIT-licensed and in beta. Every release publishes its builds — a `.dmg` for macOS (Apple silicon), an `.AppImage` and a `.deb` for Linux — from the [releases page](https://github.com/OAraLabs/beacon/releases/latest), and [oara.ai/beacon](https://oara.ai/beacon) reads whatever is newest there.
 
 **Signing:** the macOS app and disk image are **signed, notarized and stapled** with an Apple Developer ID, so Gatekeeper opens them without ceremony. The Linux AppImage and `.deb` are **not** signed.
 

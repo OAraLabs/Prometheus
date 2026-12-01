@@ -20,7 +20,7 @@ Prometheus is an AI agent that runs as a daemon on hardware you own, and keeps w
 Prometheus is two pieces that pair with a 6-digit code:
 
 - **The daemon** — an always-on Python agent runtime that you can run as a systemd user service on Linux: cron and background tasks stored on disk, chat gateways (Telegram, plus Slack and Discord gateways on the same command layer, not yet run in production; all off until a token is added), lossless memory, a registry of every local inference box you own, opt-in coding runs in a sandboxed clone, a security gate, a Model Adapter Layer that repairs open models' tool calls, and a bearer-token REST + WebSocket control plane — plus an OpenAI-compatible `/v1` surface so anything that already speaks OpenAI can talk to it.
-- **[Beacon](https://oara.ai/beacon)** — free to use, closed source, in beta. Its native desktop cockpit (macOS / Linux): chat with live tool timelines and `@`-references, Mission Control, a Loop Manager for coding runs, per-turn file checkpoints you can restore, a documents editor with AI redlines, Kanban, telemetry feeds, and per-provider key management. [Beacon for iOS](https://oara.ai/beacon-ios) rides the same control plane (per-device tokens, pagination); it is a private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS".
+- **[Beacon](https://oara.ai/beacon)** — MIT-licensed, in beta. Its native desktop cockpit (macOS / Linux): chat with live tool timelines and `@`-references, Mission Control, a Loop Manager for coding runs, per-turn file checkpoints you can restore, a documents editor with AI redlines, Kanban, telemetry feeds, and per-provider key management. [Beacon for iOS](https://oara.ai/beacon-ios) rides the same control plane (per-device tokens, pagination); it is a private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS".
 
 ```bash
 pip install 'oara-prometheus[full]'   # Python 3.11+
@@ -67,7 +67,7 @@ That is the environment the CI test job runs in, so a local run exercises the sa
 - **A working directory per conversation, with undo** — `/workspace <path>` points a chat at a repo; the security gate follows it, project instructions (`PROMETHEUS.md`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`…) load from it, and every turn takes a file checkpoint first so a bad edit is one REST call (or one Beacon click) from undone.
 - **Sees what you show it** — images reach a vision-capable model as images, not paraphrases; stored by reference so the bytes never bloat the transcript. `@file`, `@diff` and `@url` in the composer resolve on the daemon, scoped to the conversation's workspace.
 - **Telemetry that stays home** — every tool call, repair, and token count logged to SQLite on your own disk and sent nowhere. It's the raw material for tuning the adapter, and the capture/export half of a fine-tuning loop (the training half is not built): the data big labs keep for themselves, kept by you instead.
-- **A desktop cockpit** — Beacon (free to use, closed source, in beta) pairs to the daemon over your LAN or tailnet and gives every subsystem a native surface; the model picker groups your own boxes above the cloud presets with each box's health.
+- **A desktop cockpit** — Beacon (MIT-licensed, in beta) pairs to the daemon over your LAN or tailnet and gives every subsystem a native surface; the model picker groups your own boxes above the cloud presets with each box's health.
 
 > **Status:** Active development. Expect rough edges. Fixes land weekly. Feedback welcome.
 
@@ -413,7 +413,7 @@ Exit code is nonzero when anything is broken, so it also works in scripts.
 
 ### Get Beacon
 
-Beacon — free to use, closed source, in beta. Builds — macOS dmg, Linux AppImage/deb — are published when Beacon leaves beta, and until then early users get draft builds ([oara.ai/beacon](https://oara.ai/beacon)). Beacon for iOS: private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS" ([oara.ai/beacon-ios](https://oara.ai/beacon-ios)). First launch walks you through pairing — the full flow with screenshots is in the [install guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/install.md), and the app tour is in the [Beacon guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/beacon.md).
+Beacon — MIT-licensed, in beta. Prebuilt releases — macOS dmg, Linux AppImage/deb — are published on the [releases page](https://github.com/OAraLabs/beacon/releases/latest) ([oara.ai/beacon](https://oara.ai/beacon)). Beacon for iOS: private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS" ([oara.ai/beacon-ios](https://oara.ai/beacon-ios)). First launch walks you through pairing — the full flow with screenshots is in the [install guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/install.md), and the app tour is in the [Beacon guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/beacon.md).
 
 ![Beacon's setup wizard pairing with a daemon](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/install-2-pairing.png)
 
