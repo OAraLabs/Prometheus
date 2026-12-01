@@ -77,7 +77,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from prometheus.config.paths import get_vault_root
+from prometheus.config.paths import ReferenceLibrary, get_libraries, get_vault_root
 from prometheus.permissions.path_schema import PATH_FIELD_READ
 from prometheus.security import safe_fs
 from prometheus.security.path_guard import denying_entry
@@ -209,54 +209,77 @@ def _floored(path: Path) -> str | None:
     return denying_entry(path, _floor_entries())
 
 
-def _require_root() -> Path:
-    """Return the vault root, or raise :class:`VaultRootUnavailable`.
+def _require_root(root: Path | None = None, *, label: str | None = None) -> Path:
+    """Return a validated vault/library root, or raise :class:`VaultRootUnavailable`.
 
     The root is pinned: the first call records where it resolved and that
     directory's device and inode, and a later call refuses a root that has
     changed since. A root under the read floor is refused outright.
     """
-    root = get_vault_root()
+    target = root if root is not None else get_vault_root()
     try:
-        resolved = root.resolve()
+        resolved = target.resolve()
     except OSError as exc:
-        raise VaultRootUnavailable(root, f"path could not be resolved ({exc})") from exc
+        raise VaultRootUnavailable(target, f"path could not be resolved ({exc})") from exc
     try:
         st = os.stat(resolved, follow_symlinks=False)
     except FileNotFoundError:
-        raise VaultRootUnavailable(root, "no such directory") from None
+        why = f"no such directory (library {label!r})" if label else "no such directory"
+        raise VaultRootUnavailable(target, why) from None
     except OSError as exc:
-        raise VaultRootUnavailable(root, f"directory is not readable ({exc})") from exc
+        raise VaultRootUnavailable(target, f"directory is not readable ({exc})") from exc
     if not stat.S_ISDIR(st.st_mode):
-        raise VaultRootUnavailable(root, "path exists but is not a directory")
+        raise VaultRootUnavailable(target, "path exists but is not a directory")
     entry = _floored(resolved)
     if entry is not None:
         raise VaultRootUnavailable(
-            root, f"it resolves to {resolved}, which Prometheus never reads for a tool ({entry})")
+            target, f"it resolves to {resolved}, which Prometheus never reads for a tool ({entry})")
     identity = (st.st_dev, st.st_ino)
-    pin = _ROOT_PINS.setdefault(str(root), (resolved, identity))
+    pin = _ROOT_PINS.setdefault(str(target), (resolved, identity))
     if pin != (resolved, identity):
         what = (f"the folder at {resolved} was replaced by another one" if pin[0] == resolved
                 else f"it was {pin[0]}, now {resolved}")
         raise VaultRootUnavailable(
-            root,
+            target,
             f"the vault root changed after this process first used it ({what}); "
             f"restart Prometheus to use the new folder")
     try:
         safe_fs.list_dir(resolved)
     except OSError as exc:
-        raise VaultRootUnavailable(root, f"directory is not readable ({exc})") from exc
+        raise VaultRootUnavailable(target, f"directory is not readable ({exc})") from exc
     return resolved
 
 
 def pin_vault_root() -> None:
-    """Pin the configured vault root now, if there is one (the tools call this
-    when they are built, at boot). Quiet: a missing vault is reported when a
-    tool is used."""
+    """Pin the configured vault root and every attached library now (the tools
+    call this when they are built, at boot). Quiet: a missing vault is reported
+    when a tool is used."""
     try:
-        _require_root()
-    except (VaultRootUnavailable, OSError):
-        pass
+        roots = [(lib.path, lib.name) for lib in get_libraries()]
+    except Exception:  # noqa: BLE001 — a bad library entry is reported where it is read
+        roots = []
+    for path, name in roots or [(None, None)]:
+        try:
+            _require_root(path, label=name)
+        except (VaultRootUnavailable, OSError):
+            pass
+
+
+def _select_libraries(library_name: str | None) -> tuple[list[ReferenceLibrary], bool]:
+    """Return (selected_libraries, multi_mode).
+
+    Raises KeyError if *library_name* is not among the attached libraries.
+    """
+    libs = get_libraries()
+    multi = len(libs) > 1 or (len(libs) == 1 and libs[0].name != "default")
+    if library_name:
+        wanted = library_name.strip().lower()
+        matched = [lib for lib in libs if lib.name == wanted]
+        if not matched:
+            avail = ", ".join(lib.name for lib in libs) or "(none)"
+            raise KeyError(f"Unknown reference library {library_name!r}. Attached libraries: {avail}")
+        return matched, multi
+    return libs, multi
 
 
 def _is_excluded(rel: Path) -> bool:
@@ -497,24 +520,31 @@ class VaultSearchInput(BaseModel):
     """Arguments for vault_search."""
 
     query: str = Field(
-        description="What to look for in the brain vault's compiled knowledge.",
+        description="What to look for in the attached reference library's compiled knowledge.",
+    )
+    library: str | None = Field(
+        default=None,
+        description=(
+            "Optional reference library name to restrict the search to (when multiple "
+            "libraries are attached via `libraries:`). Omit to search all attached libraries."
+        ),
     )
 
 
 class VaultSearchTool(BaseTool):
-    """Search the brain vault's wiki tree."""
+    """Search the brain vault / attached reference libraries' wiki tree."""
 
     name = "vault_search"
     description = (
-        "Search the BRAIN VAULT — the owner's second brain, compiled "
-        "from their notes and past conversations: projects, decisions, "
-        "people, companies and standing engineering principles. Returns "
-        "matching page paths with context; read a full page with vault_read. "
-        "Searches the vault's compiled wiki/ tree. This is NOT the Prometheus "
-        "wiki (wiki_query) — different knowledge, different root."
+        "Search the BRAIN VAULT / attached Reference Libraries — the owner's "
+        "curated read-only knowledge bases (projects, decisions, people, "
+        "standing engineering principles). Supports multiple attached libraries "
+        "via the optional `library` filter. Returns matching page paths with "
+        "context; read a full page with vault_read. Searches compiled wiki/ "
+        "trees. This is NOT Prometheus's own memory wiki (wiki_query)."
     )
     input_model = VaultSearchInput
-    find_me = ("search the brain vault", "search the second brain notes")
+    find_me = ("search the brain vault", "search reference libraries", "search the second brain notes")
     example_call = {"query": "standing principles verification"}
 
     def __init__(self) -> None:
@@ -537,21 +567,90 @@ class VaultSearchTool(BaseTool):
                 is_error=True,
             )
         try:
-            root = _require_root()
-        except VaultRootUnavailable as exc:
-            return exc.as_result()
+            selected_libs, multi_mode = _select_libraries(arguments.library)
+        except KeyError as exc:
+            return ToolResult(output=str(exc), is_error=True)
 
-        wiki = root / _SEARCH_SUBDIR
-        if not wiki.is_dir():
-            return ToolResult(
-                output=(
-                    f"Brain vault has no {_SEARCH_SUBDIR}/ tree at {wiki} — "
-                    f"the root resolved ({root}) but its compiled knowledge "
-                    f"directory is missing."
-                ),
-                is_error=True,
-            )
+        # Single-library backwards-compatible path (exact legacy error & output format)
+        if not multi_mode and not arguments.library:
+            try:
+                root = _require_root(selected_libs[0].path)
+            except VaultRootUnavailable as exc:
+                return exc.as_result()
 
+            wiki = root / _SEARCH_SUBDIR
+            if not wiki.is_dir():
+                return ToolResult(
+                    output=(
+                        f"Brain vault has no {_SEARCH_SUBDIR}/ tree at {wiki} — "
+                        f"the root resolved ({root}) but its compiled knowledge "
+                        f"directory is missing."
+                    ),
+                    is_error=True,
+                )
+
+            words = _keywords(arguments.query)
+            if not words:
+                return ToolResult(
+                    output=(
+                        "Empty query — vault_search needs at least one word of "
+                        "three or more characters."
+                    ),
+                    is_error=True,
+                )
+
+            seen: set[str] = set()
+            ranked: list[tuple[int, str, str]] = []
+            for score, name, rel in _index_candidates(root, wiki, words):
+                if rel not in seen and _inside(root, wiki / rel) is not None:
+                    seen.add(rel)
+                    ranked.append((score, name, rel))
+            for score, name, rel in _content_matches(root, wiki, words):
+                if rel not in seen:
+                    seen.add(rel)
+                    ranked.append((score, name, rel))
+
+            if not ranked:
+                raw_n = _count_raw_sources(root)
+                return ToolResult(output=(
+                    f"No matches in the brain vault's {_SEARCH_SUBDIR}/ tree for "
+                    f"{arguments.query!r}.\n"
+                    f"\n"
+                    f"SCOPE OF THIS SEARCH: the compiled wiki/ pages only. It did "
+                    f"NOT search {_RAW_SUBDIR}/, which holds {raw_n} unsummarised "
+                    f"source files (conversation exports, specs, converted docs).\n"
+                    f"To go further: read a related page and follow its `sources:` "
+                    f"frontmatter, or vault_read a path under {_RAW_SUBDIR}/ "
+                    f"directly. That is the vault's own escalation procedure — the "
+                    f"wiki is the compiled view, raw/ is the record it came from."
+                ))
+
+            lines = [
+                f"Brain vault — {len(ranked)} page(s) matching {arguments.query!r} "
+                f"(showing up to {_MAX_PAGES}):",
+                "",
+            ]
+            budget = _MAX_RESULT_CHARS
+            shown = 0
+            for score, name, rel in ranked[:_MAX_PAGES]:
+                block = [f"## {name}  [{_SEARCH_SUBDIR}/{rel}]  (score {score})"]
+                block += [f"    {c}" for c in _context_for(root, wiki / rel, words)]
+                block.append("")
+                text = "\n".join(block)
+                if len(text) > budget:
+                    break
+                budget -= len(text)
+                lines.append(text)
+                shown += 1
+
+            if shown < len(ranked):
+                lines.append(
+                    f"({len(ranked) - shown} further match(es) not shown — refine "
+                    f"the query, or vault_read a path above for the full page.)"
+                )
+            return ToolResult(output="\n".join(lines))
+
+        # Multi-library (or explicitly named library) search path
         words = _keywords(arguments.query)
         if not words:
             return ToolResult(
@@ -562,49 +661,59 @@ class VaultSearchTool(BaseTool):
                 is_error=True,
             )
 
-        seen: set[str] = set()
-        ranked: list[tuple[int, str, str]] = []
-        for score, name, rel in _index_candidates(root, wiki, words):
-            # An index entry is an untrusted path: index.md is a file like any
-            # other, and "[x](../../../etc/passwd)" is a traversal wearing a
-            # label. Confine before the page is ever opened.
-            if rel not in seen and _inside(root, wiki / rel) is not None:
-                seen.add(rel)
-                ranked.append((score, name, rel))
-        for score, name, rel in _content_matches(root, wiki, words):
-            if rel not in seen:
-                seen.add(rel)
-                ranked.append((score, name, rel))
+        # (score, lib_name, page_name, rel_under_wiki, wiki_path)
+        ranked_multi: list[tuple[int, str, str, str, Path]] = []
+        unavailable: list[str] = []
+        searched_names: list[str] = []
+        total_raw = 0
 
-        if not ranked:
-            # THE VISIBLE MISS. An empty result that names its own scope is
-            # honest; one that just says "nothing found" invites the reader to
-            # conclude the vault has nothing on the subject, when in fact the
-            # unsummarised sources were never looked at.
-            raw_n = _count_raw_sources(root)
+        for lib in selected_libs:
+            try:
+                root = _require_root(lib.path, label=lib.name)
+            except VaultRootUnavailable as exc:
+                unavailable.append(f"{lib.name} ({exc.why})")
+                continue
+            wiki = root / _SEARCH_SUBDIR
+            if not wiki.is_dir():
+                unavailable.append(f"{lib.name} (missing {_SEARCH_SUBDIR}/)")
+                continue
+            searched_names.append(lib.name)
+            total_raw += _count_raw_sources(root)
+            seen_lib: set[str] = set()
+            for score, name, rel in _index_candidates(root, wiki, words):
+                if rel not in seen_lib and _inside(root, wiki / rel) is not None:
+                    seen_lib.add(rel)
+                    ranked_multi.append((score, lib.name, name, rel, wiki))
+            for score, name, rel in _content_matches(root, wiki, words):
+                if rel not in seen_lib:
+                    seen_lib.add(rel)
+                    ranked_multi.append((score, lib.name, name, rel, wiki))
+
+        if not searched_names:
+            return ToolResult(
+                output="No attached reference libraries are available: " + "; ".join(unavailable),
+                is_error=True,
+            )
+
+        ranked_multi.sort(key=lambda item: (-item[0], item[1], item[3]))
+        if not ranked_multi:
+            scope = ", ".join(searched_names)
             return ToolResult(output=(
-                f"No matches in the brain vault's {_SEARCH_SUBDIR}/ tree for "
-                f"{arguments.query!r}.\n"
-                f"\n"
-                f"SCOPE OF THIS SEARCH: the compiled wiki/ pages only. It did "
-                f"NOT search {_RAW_SUBDIR}/, which holds {raw_n} unsummarised "
-                f"source files (conversation exports, specs, converted docs).\n"
-                f"To go further: read a related page and follow its `sources:` "
-                f"frontmatter, or vault_read a path under {_RAW_SUBDIR}/ "
-                f"directly. That is the vault's own escalation procedure — the "
-                f"wiki is the compiled view, raw/ is the record it came from."
+                f"No matches in attached reference libraries ({scope}) for {arguments.query!r}.\n"
+                f"SCOPE: compiled wiki/ trees only ({total_raw} unsummarised raw/ files not searched)."
             ))
 
+        scope = ", ".join(searched_names)
         lines = [
-            f"Brain vault — {len(ranked)} page(s) matching {arguments.query!r} "
-            f"(showing up to {_MAX_PAGES}):",
+            f"Reference libraries ({scope}) — {len(ranked_multi)} page(s) matching "
+            f"{arguments.query!r} (showing up to {_MAX_PAGES}):",
             "",
         ]
         budget = _MAX_RESULT_CHARS
         shown = 0
-        for score, name, rel in ranked[:_MAX_PAGES]:
-            block = [f"## {name}  [{_SEARCH_SUBDIR}/{rel}]  (score {score})"]
-            block += [f"    {c}" for c in _context_for(root, wiki / rel, words)]
+        for score, lib_name, name, rel, wiki in ranked_multi[:_MAX_PAGES]:
+            block = [f"## [library:{lib_name}] {name}  [{_SEARCH_SUBDIR}/{rel}]  (score {score})"]
+            block += [f"    {c}" for c in _context_for(wiki.parent, wiki / rel, words)]
             block.append("")
             text = "\n".join(block)
             if len(text) > budget:
@@ -613,10 +722,10 @@ class VaultSearchTool(BaseTool):
             lines.append(text)
             shown += 1
 
-        if shown < len(ranked):
+        if shown < len(ranked_multi):
             lines.append(
-                f"({len(ranked) - shown} further match(es) not shown — refine "
-                f"the query, or vault_read a path above for the full page.)"
+                f"({len(ranked_multi) - shown} further match(es) not shown — refine "
+                f"the query, or pass library=\"<name>\" to vault_read.)"
             )
         return ToolResult(output="\n".join(lines))
 
@@ -743,9 +852,15 @@ class VaultReadInput(BaseModel):
     path: str = Field(
         json_schema_extra=PATH_FIELD_READ,
         description=(
-            "Path relative to the brain vault root, e.g. "
-            "'wiki/sources/concepts/Standing-Principles.md' or "
-            "'raw/claude-chats/2026-04-24-prometheus3.md'."
+            "Path relative to the reference library / brain vault root, e.g. "
+            "'wiki/sources/concepts/Standing-Principles.md'."
+        ),
+    )
+    library: str | None = Field(
+        default=None,
+        description=(
+            "Optional reference library name when multiple libraries are attached "
+            "(matching the `[library:<name>]` tag from vault_search)."
         ),
     )
     offset: int = Field(
@@ -767,19 +882,19 @@ class VaultReadInput(BaseModel):
 
 
 class VaultReadTool(BaseTool):
-    """Read one page from the brain vault."""
+    """Read one page from the brain vault or an attached reference library."""
 
     name = "vault_read"
     description = (
-        "Read a file from the BRAIN VAULT by its vault-relative "
-        "path — compiled pages under wiki/, original sources under raw/, "
-        "human notes under notes/. Read-only. Large files come in windows: "
+        "Read a file from the BRAIN VAULT or an attached Reference Library by "
+        "its library-relative path — compiled pages under wiki/, original "
+        "sources under raw/, human notes under notes/. Pass `library` when "
+        "reading from a named library. Read-only. Large files come in windows: "
         "a partial read names the true size, the next offset, and an "
-        "outline of '@offset heading' jump targets. Use vault_search first "
-        "to find the path (its context lines carry @offset for jumping)."
+        "outline of '@offset heading' jump targets."
     )
     input_model = VaultReadInput
-    find_me = ("read a file from the brain vault", "open a vault note")
+    find_me = ("read a file from the brain vault", "read from a reference library", "open a vault note")
     example_call = {"path": "wiki/index.md"}
 
     def __init__(self) -> None:
@@ -802,7 +917,13 @@ class VaultReadTool(BaseTool):
                 is_error=True,
             )
         try:
-            root = _require_root()
+            selected_libs, _ = _select_libraries(arguments.library)
+        except KeyError as exc:
+            return ToolResult(output=str(exc), is_error=True)
+
+        chosen = selected_libs[0]
+        try:
+            root = _require_root(chosen.path, label=chosen.name if arguments.library else None)
         except VaultRootUnavailable as exc:
             return exc.as_result()
 

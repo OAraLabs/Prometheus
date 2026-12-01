@@ -808,6 +808,14 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     vault_root = resolve_vault_root(config)
     set_vault_root(vault_root)
     logger.info("Brain vault root resolved to %s (read-only)", vault_root)
+    from prometheus.config.paths import resolve_libraries, set_libraries
+    _attached_libs = resolve_libraries(config)
+    set_libraries(_attached_libs)
+    if len(_attached_libs) > 1 or (_attached_libs and _attached_libs[0].name != "default"):
+        logger.info(
+            "Reference libraries attached (read-only): %s",
+            ", ".join(f"{lib.name}={lib.path}" for lib in _attached_libs),
+        )
     if vault_root == wiki_root:
         logger.warning(
             "Brain vault root and Prometheus wiki root are THE SAME PATH (%s) "
@@ -2275,7 +2283,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     memory_recall = None  # set below when the store comes up; web path reads it
     try:
         from prometheus.memory.learning_switch import start_memory_extraction
-        from prometheus.memory.recall import MemoryRecall, RecallConfig
+        from prometheus.memory.recall import MemoryRecall, RecallConfig, resolve_brain_extension
         from prometheus.memory.store import MemoryStore
         from prometheus.memory.wiki_compiler import WikiCompiler
         from prometheus.tools.builtin.wiki_compile import set_wiki_compiler
@@ -2295,13 +2303,19 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         # attribute per call, so this reaches every subsequent turn.
         recall_cfg = RecallConfig.from_config(config)
         if recall_cfg.enabled:
-            memory_recall = MemoryRecall(store=memory_store, config=recall_cfg)
+            brain_ext = resolve_brain_extension(config, recall_cfg)
+            memory_recall = MemoryRecall(
+                store=memory_store,
+                config=recall_cfg,
+                brain_extension=brain_ext,
+            )
             agent_loop.memory_recall = memory_recall
             logger.info(
-                "Memory recall wired (max_facts=%d, max_chars=%d, min_confidence=%.2f)",
+                "Memory recall wired (max_facts=%d, max_chars=%d, min_confidence=%.2f, brain_extension=%s)",
                 recall_cfg.max_facts,
                 recall_cfg.max_chars,
                 recall_cfg.min_confidence,
+                brain_ext.extension_name if brain_ext else "none",
             )
         else:
             logger.info("Memory recall disabled (memory.recall.enabled=false)")

@@ -460,6 +460,91 @@ def get_vault_root() -> Path:
     return resolve_vault_root()
 
 
+# ---------------------------------------------------------------------------
+# REFERENCE LIBRARIES — multi-root read-only attachment (libraries: list)
+#
+# Allows a Prometheus instance to mount 0, 1, or N named read-only Reference
+# Libraries (Obsidian vaults, curated doc trees, playbooks) without conflating
+# them with Prometheus's own writable Memory (memory.db / wiki_root).
+# Backwards-compatible: when `libraries:` is not configured, falls back to the
+# single `vault.root` / PROMETHEUS_VAULT / ~/brain-vault root as "default".
+# ---------------------------------------------------------------------------
+
+import re as _re
+from dataclasses import dataclass as _dataclass
+
+_LIBRARY_NAME_RE = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+@_dataclass(frozen=True)
+class ReferenceLibrary:
+    """One named read-only Reference Library attached to this Prometheus instance."""
+
+    name: str
+    path: Path
+    description: str = ""
+
+
+_libraries_override: tuple[ReferenceLibrary, ...] | None = None
+
+
+def set_libraries(libraries: list[ReferenceLibrary] | tuple[ReferenceLibrary, ...] | None) -> None:
+    """Pin the process-wide list of read-only Reference Libraries at daemon start.
+
+    Passing ``None`` clears the override (used by tests).
+    """
+    global _libraries_override
+    _libraries_override = tuple(libraries) if libraries is not None else None
+
+
+def resolve_libraries(config: dict | None = None) -> list[ReferenceLibrary]:
+    """Resolve read-only Reference Libraries from ``libraries:`` or ``vault.root``.
+
+    Pure: does not mutate process globals and never creates directories.
+    """
+    raw_libs = (config or {}).get("libraries")
+    out: list[ReferenceLibrary] = []
+    seen: set[str] = set()
+
+    if isinstance(raw_libs, list) and raw_libs:
+        for entry in raw_libs:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("enabled", True) is False:
+                continue
+            name = str(entry.get("name") or "").strip().lower()
+            if not _LIBRARY_NAME_RE.match(name):
+                raise ValueError(
+                    f"Invalid reference library name {name!r}: must match {_LIBRARY_NAME_RE.pattern}"
+                )
+            if name in seen:
+                raise ValueError(f"Duplicate reference library name: {name!r}")
+            raw_path = entry.get("path")
+            if not raw_path:
+                raise ValueError(f"Reference library {name!r} is missing required 'path'")
+            out.append(
+                ReferenceLibrary(
+                    name=name,
+                    path=Path(str(raw_path)).expanduser(),
+                    description=str(entry.get("description") or "").strip(),
+                )
+            )
+            seen.add(name)
+
+    if out:
+        return out
+
+    # Backwards-compatible single-vault fallback
+    return [ReferenceLibrary(name="default", path=resolve_vault_root(config))]
+
+
+def get_libraries() -> list[ReferenceLibrary]:
+    """Return attached Reference Libraries: pinned override, else single vault root."""
+    if _libraries_override is not None:
+        return list(_libraries_override)
+    return [ReferenceLibrary(name="default", path=get_vault_root())]
+
+
 def get_artifacts_dir() -> Path:
     """Return the agent's artifact OUTBOX (~/.prometheus/files).
 

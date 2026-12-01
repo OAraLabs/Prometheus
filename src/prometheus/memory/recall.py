@@ -62,6 +62,8 @@ class RecallConfig:
     min_confidence: float = 0.6
     max_keywords: int = 12    # cap on search terms taken from the message
     per_entity_cap: int = 2   # diversity guard: max facts from one entity
+    brain_max_chars: int = 1800   # cap for optional brain extension recall
+    brain_timeout_s: float = 0.25  # tight local timeout; fail-open on timeout
 
     @classmethod
     def from_config(cls, config: dict | None) -> "RecallConfig":
@@ -78,7 +80,94 @@ class RecallConfig:
             per_entity_cap=int(
                 section.get("per_entity_cap", defaults.per_entity_cap)
             ),
+            brain_max_chars=max(
+                200,
+                min(8000, int(section.get("brain_max_chars", defaults.brain_max_chars))),
+            ),
+            brain_timeout_s=max(
+                0.05,
+                min(2.0, float(section.get("brain_timeout_s", defaults.brain_timeout_s))),
+            ),
         )
+
+
+class BrainExtensionRecallClient:
+    """Fail-open HTTP client for an out-of-process ``brain`` Extension (``POST /v1/recall``).
+
+    Reuses :class:`prometheus.extensions.registry.ExtensionEntry` so loopback
+    restriction, ``allow_remote`` gating, and bearer token headers follow the
+    exact extension security contract.
+    """
+
+    def __init__(self, entry, *, timeout_s: float = 0.25, max_chars: int = 1800) -> None:
+        self._entry = entry
+        self._timeout_s = min(float(timeout_s), float(getattr(entry, "timeout_s", timeout_s)))
+        self._max_chars = max_chars
+
+    @property
+    def extension_name(self) -> str:
+        return str(getattr(self._entry, "name", "brain"))
+
+    def recall(self, query: str) -> str:
+        """Query ``POST /v1/recall``; return rendered snippet or ``""`` (fail-open)."""
+        if not query or not getattr(self._entry, "enabled", True):
+            return ""
+        try:
+            import httpx
+
+            url = f"{self._entry.url}/v1/recall"
+            headers = dict(self._entry.read_headers())
+            with httpx.Client(timeout=self._timeout_s) as client:
+                resp = client.post(
+                    url,
+                    json={"query": query, "max_chars": self._max_chars},
+                    headers=headers,
+                )
+            if resp.status_code != 200:
+                log.debug("BrainExtensionRecallClient(%s): HTTP %d", self.extension_name, resp.status_code)
+                return ""
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("triggered"):
+                return ""
+            rendered = str(data.get("rendered") or "").strip()
+            if not rendered:
+                return ""
+            return rendered[: self._max_chars]
+        except Exception:
+            log.debug(
+                "BrainExtensionRecallClient(%s): unreachable or timed out — falling back to core memory",
+                self.extension_name,
+                exc_info=True,
+            )
+            return ""
+
+
+def resolve_brain_extension(config: dict | None, recall_cfg: RecallConfig | None = None) -> BrainExtensionRecallClient | None:
+    """Return a :class:`BrainExtensionRecallClient` if a ``brain`` extension is enabled in *config*."""
+    if not config:
+        return None
+    try:
+        from prometheus.extensions.registry import load_extension_registry
+
+        registry = load_extension_registry(config)
+    except Exception:
+        log.warning("Failed to load extensions registry for brain recall — skipping", exc_info=True)
+        return None
+
+    entry = registry.get("brain")
+    if entry is None:
+        for candidate in registry.enabled_entries():
+            if candidate.kind == "brain":
+                entry = candidate
+                break
+    if entry is None or not entry.enabled:
+        return None
+    rcfg = recall_cfg or RecallConfig.from_config(config)
+    return BrainExtensionRecallClient(
+        entry,
+        timeout_s=rcfg.brain_timeout_s,
+        max_chars=rcfg.brain_max_chars,
+    )
 
 
 _HEADER = "# Recalled memory"
@@ -96,12 +185,20 @@ class MemoryRecall:
     Stateless between calls; safe to share across sessions. The store's own
     read-lock wrappers make concurrent use from the event loop safe, and the
     single FTS query per turn is a few milliseconds against a multi-MB db —
-    negligible next to a model call.
+    negligible next to a model call. When an out-of-process ``brain`` Extension
+    is wired, graph/library recall is merged fail-open alongside core facts.
     """
 
-    def __init__(self, store, config: RecallConfig | None = None) -> None:
+    def __init__(
+        self,
+        store,
+        config: RecallConfig | None = None,
+        *,
+        brain_extension: BrainExtensionRecallClient | None = None,
+    ) -> None:
         self._store = store
         self._config = config or RecallConfig()
+        self._brain_extension = brain_extension
 
     # ------------------------------------------------------------------
     # public API
@@ -123,26 +220,37 @@ class MemoryRecall:
         # B-2 / B-3: isolated or malformed bot runs never passively recall main memory.
         if is_bot_run_context() and not bot_can_read_main_memory():
             return ""
+
+
+        brain_block = ""
+        if self._brain_extension is not None:
+            brain_block = self._brain_extension.recall(query)
+
+        core_block = ""
         keywords = self._extract_keywords(query)
-        if not keywords:
-            return ""
-        try:
-            candidates = self._store.search_memories(
-                query=" ".join(keywords),
-                min_confidence=cfg.min_confidence,
-                limit=cfg.max_facts * 4,  # headroom for dedup + entity cap
-                match_any=True,
-            )
-        except Exception:
-            log.warning(
-                "MemoryRecall: search failed — continuing without recall",
-                exc_info=True,
-            )
-            return ""
-        selected = self._select(candidates)
-        if not selected:
-            return ""
-        return self._render(selected)
+        if keywords:
+            try:
+                candidates = self._store.search_memories(
+                    query=" ".join(keywords),
+                    min_confidence=cfg.min_confidence,
+                    limit=cfg.max_facts * 4,  # headroom for dedup + entity cap
+                    match_any=True,
+                )
+            except Exception:
+                log.warning(
+                    "MemoryRecall: search failed — continuing without recall",
+                    exc_info=True,
+                )
+                candidates = []
+            selected = self._select(candidates)
+            if selected:
+                core_block = self._render(selected)
+
+        if core_block and brain_block:
+            return f"{core_block}\n\n{brain_block}"
+        if brain_block:
+            return f"{_HEADER}\n\n{_PREAMBLE}\n\n{brain_block}"
+        return core_block
 
     # ------------------------------------------------------------------
     # internals
