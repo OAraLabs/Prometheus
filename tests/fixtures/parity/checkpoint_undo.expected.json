@@ -1318,7 +1318,9 @@
       "cache_write_tokens",
       "node_id",
       "billing_mode",
-      "billing_marker"
+      "billing_marker",
+      "provider",
+      "plan"
      ],
      "rows": [
       [
@@ -1343,6 +1345,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1369,6 +1373,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1393,6 +1399,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1419,6 +1427,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1443,6 +1453,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1469,6 +1481,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1493,6 +1507,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1519,6 +1535,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1543,6 +1561,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1569,6 +1589,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1593,6 +1615,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1619,6 +1643,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1643,6 +1669,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1669,6 +1697,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1693,6 +1723,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1719,6 +1751,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1743,6 +1777,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1769,6 +1805,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1793,6 +1831,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1819,6 +1859,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1843,6 +1885,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1869,6 +1913,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1893,6 +1939,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1924,6 +1972,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1949,6 +1999,8 @@
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
@@ -1974,6 +2026,8 @@
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
@@ -1999,6 +2053,8 @@
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ]
      ]

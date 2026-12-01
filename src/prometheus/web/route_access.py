@@ -298,8 +298,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/skills/{name}"),
     ("DELETE", "/api/skills/{name}/pin"),
     ("POST", "/api/skills/{name}/pin"),
-    # /api/soul — the persona every prompt carries (SOUL.md); the owner's to read
+    # /api/soul — the persona every prompt carries (SOUL.md); the owner's to read and to change
     ("GET", "/api/soul"),
+    ("PUT", "/api/soul"),
     # /api/status
     ("GET", "/api/status"),
     # /api/speech/settings — the voice box's runtime settings, the same for every device: the owner's to change

@@ -2924,6 +2924,18 @@ def create_app(
         renders, and it would do it on the day a plan lapses — the worst day to hand a client a
         shape it has never seen. ``billing_breakdown`` is additive: a client that ignores it is
         exactly as correct as it was before, and a client that reads it gets the whole truth.
+
+        PROVIDER AND PLAN, ALSO STAMPED AT CALL TIME. Each ``billing_breakdown`` segment is one
+        (billing mode, provider, plan) group and carries ``provider`` (the ``services[].id`` of
+        ``/api/providers/keys``, or the registry name of a provider no preset builds, such as
+        ``llama_cpp``) and ``plan`` (a ``providers/plans.py`` plan id, ``custom`` or
+        ``workspace``). Both are ``null`` on rows written before they were recorded, and ``plan``
+        is ``null`` on a provider without plans. Never a host. The model row keeps ONE ROW PER
+        MODEL and carries the same two fields, summarised over its STAMPED segments (provider
+        recorded): the value when they agree, ``"mixed"`` when they differ, ``null`` when none is
+        stamped. Unstamped (older) segments are left out of that summary but keep ``null``.
+        Nothing is re-derived from today's configuration: a plan changed later does not move a
+        row that was spent under the old one.
         """
         from datetime import datetime, timezone
 
@@ -2997,6 +3009,20 @@ def create_app(
                 return None
             return (inp * price[0] + out * price[1]) / 1_000_000
 
+        def _row_provider_plan(breakdown: list[dict]) -> tuple[str | None, str | None]:
+            # A model row's provider / plan, from its STAMPED segments only (provider recorded):
+            # the value when they agree, "mixed" when they differ, null when none is stamped.
+            # Rows written before the fields existed are left out of the summary, or nearly
+            # every model would read "mixed" for weeks after an upgrade; their segments still
+            # say null. Within stamped segments a null plan is a real "no plan" and counts.
+            stamped = [b for b in breakdown if b["provider"] is not None]
+            if not stamped:
+                return None, None
+            providers = {b["provider"] for b in stamped}
+            plans = {b["plan"] for b in stamped}
+            return (providers.pop() if len(providers) == 1 else "mixed",
+                    plans.pop() if len(plans) == 1 else "mixed")
+
         models: list[dict] = []
         coverage: dict[str, dict] = {}
         total_cost = 0.0
@@ -3011,6 +3037,7 @@ def create_app(
                 "billing_mode": None,
                 "runs": m["runs"], "input_tokens": m["input_tokens"],
                 "output_tokens": m["output_tokens"], "first_seen": m["first_seen"],
+                "provider": None, "plan": None,
             }]
 
             breakdown: list[dict] = []
@@ -3044,6 +3071,9 @@ def create_app(
                     "input_tokens": row["input_tokens"],
                     "output_tokens": row["output_tokens"],
                     "cost_usd": None if seg_cost is None else round(seg_cost, 4),
+                    # Stamped at call time; null = not recorded. Ids, never a host.
+                    "provider": row.get("provider"),
+                    "plan": row.get("plan"),
                 })
                 bucket = coverage.setdefault(
                     mode, {"models": 0, "input_tokens": 0, "output_tokens": 0}
@@ -3059,15 +3089,15 @@ def create_app(
             mode = modes_present.pop() if len(modes_present) == 1 else "mixed"
             source = min(sources_present, key=lambda x: _SOURCE_RANK.get(x, 0))
             if mode == "mixed":
-                reason = (
-                    f"{len(breakdown)} billing periods: "
-                    + ", ".join(sorted({b["billing"] for b in breakdown}))
-                )
+                # Billing periods, not segments: a segment is now also split by provider and plan.
+                periods = sorted({b["billing"] for b in breakdown})
+                reason = f"{len(periods)} billing periods: " + ", ".join(periods)
             else:
                 reason = breakdown[0]["billing_reason"]
 
             if model_cost is not None:
                 total_cost += model_cost
+            row_provider, row_plan = _row_provider_plan(breakdown)
             models.append({
                 **m,
                 "billing": mode,
@@ -3075,6 +3105,8 @@ def create_app(
                 "billing_reason": reason,
                 # null, NOT 0.0 — see the docstring. A client rendering this as $0.00 is a bug.
                 "cost_usd": None if model_cost is None else round(model_cost, 4),
+                "provider": row_provider,
+                "plan": row_plan,
                 "billing_breakdown": breakdown,
                 "first_seen": iso(m["first_seen"]),
                 "last_seen": iso(m["last_seen"]),
@@ -4174,7 +4206,7 @@ def create_app(
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         except FileNotFoundError:
-            return JSONResponse(status_code=404, content={"error": "not_found"})
+            return JSONResponse(status_code=404, content={"error": "not_found", "rev": ""})
         except OSError:
             if path.is_symlink():
                 return JSONResponse(status_code=409, content={"error": "not_a_regular_file"})
@@ -4188,7 +4220,11 @@ def create_app(
             raw = fh.read(SOUL_MAX_BYTES + 1)
         if len(raw) > SOUL_MAX_BYTES:
             return JSONResponse(status_code=413, content={"error": "too_large", "limit": SOUL_MAX_BYTES})
-        return {"content": raw.decode("utf-8", errors="replace"), "bytes": len(raw), "modified_at": st.st_mtime}
+        from prometheus.web.soul_routes import soul_rev
+
+        # rev: what PUT /api/soul takes back as base_rev, so a save never overwrites a change it did not see.
+        return {"content": raw.decode("utf-8", errors="replace"), "bytes": len(raw), "modified_at": st.st_mtime,
+                "rev": soul_rev(raw)}
 
     # ── Memory (Polish sprint WS2) ─────────────────────────────────
 
@@ -7487,6 +7523,12 @@ def create_app(
     from prometheus.web.speech_settings_routes import register_speech_settings_routes
 
     register_speech_settings_routes(app)
+
+    # PUT /api/soul: the owner edits or creates SOUL.md, with a backup and an audit row (web/soul_routes.py).
+    # OPERATOR_ONLY in route_access; the GET is in the Persona block above.
+    from prometheus.web.soul_routes import register_soul_routes
+
+    register_soul_routes(app, cap=SOUL_MAX_BYTES)
 
     # Where speech-to-text and text-to-speech go, and their keys: the OWNER's only (OPERATOR_ONLY in route_access).
     from prometheus.web.speech_backends_routes import register_speech_backends_routes

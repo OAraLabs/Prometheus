@@ -142,7 +142,7 @@ one is the explanation.
 | `/api/skills/list` | GET |
 | `/api/skills/{name}` | GET |
 | `/api/skills/{name}/pin` | DELETE, POST |
-| `/api/soul` | GET |
+| `/api/soul` | GET, PUT |
 | `/api/speech` | GET |
 | `/api/speech/backends` | GET, PUT |
 | `/api/speech/backends/{backend_id}/test` | POST |

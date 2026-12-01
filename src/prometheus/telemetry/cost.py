@@ -313,6 +313,92 @@ def billing_stamp_full(
         return None, None
 
 
+def provider_id_of(provider: object) -> str | None:
+    """The provider id a call is going through, for a row ABOUT TO BE RECORDED.
+
+    The id ``GET /api/providers/keys`` lists as ``services[].id`` (``claude``, ``gpt``, ``qwen``) when the live
+    provider's registry name is the one a catalog preset builds, so a phone can join a usage row to the key card it
+    was paid through. A provider no preset builds keeps its registry name (``llama_cpp``, ``ollama``, ``openrouter``,
+    ``stub``): still the id the call went through, never a host. None when the object names no provider.
+
+    Read from the provider object the call used, never from configuration: configuration says where the model
+    would go if it were called now, and that moves under history's feet.
+    """
+    try:
+        name = getattr(provider, "provider_name", None)
+    except Exception:  # noqa: BLE001 — never break a call to label it
+        return None
+    if not isinstance(name, str) or not name.strip():
+        return None
+    name = name.strip()
+    try:
+        from prometheus.router.model_router import OVERRIDE_PRESETS
+
+        key = next((k for k, preset in OVERRIDE_PRESETS.items() if preset.get("provider") == name), None)
+        if key is None:
+            return name
+        # A registry name is shared by every endpoint that speaks its protocol (any OpenAI-compatible host is an
+        # ``openai`` provider). Name the key card only when this object points at that card's own hosts: its
+        # default endpoint or one of its plans. Elsewhere (a third-party or self-hosted base_url) the registry
+        # name stays, so a row is never joined to a card it was not paid through. An object that exposes no
+        # endpoint keeps the card (the native providers build their own default).
+        raw = getattr(provider, "base_url", None) or getattr(provider, "_base_url", None)
+        if not isinstance(raw, str) or not raw.strip():
+            return key
+        hosts = _card_hosts(name, key)
+        # A card with no listed host (the native Anthropic provider builds its own default) cannot be checked: keep it.
+        return key if not hosts or _host_of(raw) in hosts else name
+    except Exception:  # noqa: BLE001
+        return name
+
+
+def _host_of(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    return (urlsplit(url.strip()).hostname or "").lower()
+
+
+def _card_hosts(registry_name: str, card: str) -> set[str]:
+    """The hosts a key card's calls go to: the registry's default endpoint and every plan endpoint for that card."""
+    from prometheus.providers.plans import plans_for
+    from prometheus.providers.registry import CLOUD_DEFAULTS
+
+    hosts = {_host_of(str((CLOUD_DEFAULTS.get(registry_name) or {}).get("base_url") or ""))}
+    hosts |= {_host_of(p.endpoint) for p in plans_for(card)}
+    return {h for h in hosts if h}
+
+
+def plan_id_of(provider_id: str | None, provider: object) -> str | None:
+    """The plan in force for this call: a ``providers/plans.py`` plan id, ``"custom"`` or ``"workspace"``, or None.
+
+    Matched from the endpoint the live provider object was built against, the same object that is about to be
+    paid through, so a plan changed after the call cannot rewrite which plan it was. The endpoint is read only to be
+    matched and is then dropped: what returns is an id from a fixed list (a workspace host answers ``"workspace"``,
+    one on no list ``"custom"``), never a host or a URL. None for a provider without plans, and None when the
+    provider does not expose its endpoint: ``plan_for_endpoint`` reads an empty endpoint as the default plan, which
+    would be a guess.
+    """
+    if not provider_id:
+        return None
+    try:
+        from prometheus.providers.plans import plan_for_endpoint, plans_for
+
+        if not plans_for(provider_id):
+            return None
+        raw = getattr(provider, "base_url", None) or getattr(provider, "_base_url", None)
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        return plan_for_endpoint(provider_id, raw)
+    except Exception:  # noqa: BLE001 — never break a call to label it
+        return None
+
+
+def provider_plan_stamp(provider: object) -> tuple[str | None, str | None]:
+    """``(provider id, plan id)`` for a call ABOUT TO BE RECORDED. Never raises; see the two helpers."""
+    provider_id = provider_id_of(provider)
+    return provider_id, plan_id_of(provider_id, provider)
+
+
 def billing_stamp(model: str | None, provider: object) -> str | None:
     """The ``billing_mode`` for a call ABOUT TO BE RECORDED.
 
