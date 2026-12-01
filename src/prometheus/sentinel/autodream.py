@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from prometheus.sentinel.memory_consolidator import MemoryConsolidator
     from prometheus.sentinel.telemetry_digest import TelemetryDigest
     from prometheus.sentinel.wiki_lint import WikiLinter
+    from prometheus.sentinel.wiki_synthesizer import WikiSynthesizer
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class AutoDreamEngine:
         memory_consolidator: MemoryConsolidator | None = None,
         telemetry_digest: TelemetryDigest | None = None,
         knowledge_synth: KnowledgeSynthesizer | None = None,
+        wiki_synthesizer: WikiSynthesizer | None = None,
         config: dict[str, Any] | None = None,
     ) -> None:
         self._bus = bus
@@ -58,12 +60,14 @@ class AutoDreamEngine:
         self._memory_consolidator = memory_consolidator
         self._telemetry_digest = telemetry_digest
         self._knowledge_synth = knowledge_synth
+        self._wiki_synthesizer = wiki_synthesizer
 
         cfg = config or {}
         self._dream_interval = cfg.get("dream_interval_minutes", 30) * 60
         self._budget_tokens = cfg.get("dream_budget_tokens", 2000)
         self._auto_fix_wiki = cfg.get("auto_fix_wiki", True)
         self._synthesis_enabled = cfg.get("synthesis_enabled", True)
+        self._wiki_synthesis_enabled = cfg.get("wiki_synthesis_enabled", True)
 
         self._dreaming = False
         self._last_cycle: float = 0.0
@@ -129,8 +133,14 @@ class AutoDreamEngine:
         phases: list[tuple[str, object | None, object]] = [
             ("wiki_lint", self._wiki_linter, self._phase_wiki_lint),
             ("memory_consolidation", self._memory_consolidator, self._phase_memory_consolidation),
-            ("telemetry_digest", self._telemetry_digest, self._phase_telemetry_digest),
         ]
+        if self._wiki_synthesis_enabled:
+            phases.append((
+                "wiki_synthesis",
+                self._wiki_synthesizer,
+                lambda: self._phase_wiki_synthesis(was_dreaming=was_dreaming),
+            ))
+        phases.append(("telemetry_digest", self._telemetry_digest, self._phase_telemetry_digest))
         if self._synthesis_enabled:
             phases.append(("knowledge_synthesis", self._knowledge_synth, self._phase_knowledge_synthesis))
 
@@ -247,6 +257,18 @@ class AutoDreamEngine:
                 source="autodream",
             ))
         return summary
+
+    async def _phase_wiki_synthesis(self, *, was_dreaming: bool) -> dict[str, Any]:
+        """Idle-time local LLM synthesis of dirty entity pages in wiki_root."""
+        res = await self._wiki_synthesizer.synthesize_dirty(  # type: ignore[union-attr]
+            should_continue=(lambda: self._dreaming) if was_dreaming else None,
+        )
+        return {
+            "pages_synthesized": len(res.synthesized),
+            "skipped_clean": res.skipped_clean,
+            "failed": len(res.failed),
+            "aborted_early": res.aborted_early,
+        }
 
     async def _phase_knowledge_synthesis(self) -> dict[str, Any]:
         """Phase 4: LLM-powered cross-entity insight generation."""

@@ -2479,6 +2479,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             from prometheus.sentinel.memory_consolidator import MemoryConsolidator
             from prometheus.sentinel.telemetry_digest import TelemetryDigest
             from prometheus.sentinel.knowledge_synth import KnowledgeSynthesizer
+            from prometheus.sentinel.wiki_synthesizer import WikiSynthesizer
             from prometheus.tools.builtin.sentinel_status import set_sentinel_components
             from prometheus.tools.builtin.wiki_lint_tool import (
                 set_wiki_linter as set_lint_wiki_linter,
@@ -2530,6 +2531,22 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                     wiki_root=wiki_root,
                 )
 
+            wiki_synthesizer = None
+            if (
+                "memory_store" in dir()
+                and insight_synthesis_enabled(config, sentinel_config)
+                and sentinel_config.get("wiki_synthesis_enabled", True)
+            ):
+                wiki_synthesizer = WikiSynthesizer(
+                    store=memory_store,
+                    provider=provider,
+                    model=model_name,
+                    wiki_root=wiki_root,
+                    wiki_compiler=wiki_compiler if "wiki_compiler" in dir() else None,
+                    max_pages_per_cycle=sentinel_config.get("wiki_synthesis_max_pages", 3),
+                    telemetry=telemetry,
+                )
+
             # Orchestrators
             autodream = AutoDreamEngine(
                 signal_bus,
@@ -2537,6 +2554,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 memory_consolidator=mem_consolidator,
                 telemetry_digest=tel_digest,
                 knowledge_synth=knowledge_synth,
+                wiki_synthesizer=wiki_synthesizer,
                 config=sentinel_config,
             )
             observer = ActivityObserver(
