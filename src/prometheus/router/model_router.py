@@ -18,6 +18,8 @@ from enum import Enum
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
+from prometheus.providers.anthropic_models import CLAUDE_HAIKU, CLAUDE_OPUS, CLAUDE_RUNTIME_DEFAULT, CLAUDE_SONNET
+
 log = logging.getLogger(__name__)
 
 
@@ -300,8 +302,9 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
         # Defaulting to Haiku 4.5 for the /claude pilot: cheap + fast for
         # interactive chat. Users wanting a heavier model can set an explicit
         # slash_commands.claude block in prometheus.yaml — see
-        # resolve_slash_command_target() below.
-        "model": "claude-haiku-4-5-20251001",
+        # resolve_slash_command_target() below. The value lives in
+        # providers/anthropic_models.py with every other Claude default.
+        "model": CLAUDE_RUNTIME_DEFAULT,
     },
     "gpt": {
         "provider": "openai",
@@ -397,12 +400,17 @@ SLASH_COMMAND_NAMES: tuple[str, ...] = (
 # chat/completions works (see providers/xai_oauth.py), so discovery cannot be
 # relied on uniformly. The list is configured, not enumerated.
 PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
+    # The current family first, then earlier models Anthropic still serves.
+    # Nothing retired or deprecated (providers/anthropic_models.py;
+    # tests/test_catalog_retired_models.py).
     "claude": (
-        "claude-haiku-4-5-20251001",
+        CLAUDE_RUNTIME_DEFAULT,
+        CLAUDE_HAIKU,
+        CLAUDE_SONNET,
+        CLAUDE_OPUS,
         "claude-sonnet-5",
-        "claude-sonnet-4-6",
-        "claude-sonnet-4-5",
         "claude-opus-5",
+        "claude-sonnet-4-6",
     ),
     "gpt": (
         "gpt-5.6-luna",
@@ -873,7 +881,7 @@ def log_slash_command_wiring(
 
     Output shape:
 
-        INFO  slash_commands.claude  → anthropic / claude-sonnet-4-5
+        INFO  slash_commands.claude  → anthropic / claude-sonnet-5-5
         INFO  slash_commands.gpt     → openai / gpt-4o
         INFO  slash_commands.gemini  → gemini / gemini-3.5-flash-lite
         INFO  slash_commands.xai     → xai / grok-4.5

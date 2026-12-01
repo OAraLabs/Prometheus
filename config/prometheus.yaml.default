@@ -215,7 +215,7 @@ context:
   # materially SMALLER than cloud_default_limit. Example:
   #
   #   model_overrides:
-  #     claude-sonnet-4-5:
+  #     claude-haiku-4-5:
   #       effective_limit: 200000
   #     gpt-4o:
   #       effective_limit: 128000
@@ -914,7 +914,7 @@ router:
 #
 #   model:   the model this slash command runs.
 #              claude:
-#                model: claude-opus-5
+#                model: claude-opus-5-5
 #
 #   models:  the list the Models tab (GET /api/models) lets you pick from.
 #            Setting it REPLACES the built-in list wholesale, so a provider
@@ -922,8 +922,8 @@ router:
 #            Prometheus release needed. The `model:` above is always offered
 #            and always first, whether or not you repeat it in the list.
 #              claude:
-#                model: claude-sonnet-5
-#                models: [claude-sonnet-5, claude-opus-5, claude-haiku-4-5]
+#                model: claude-sonnet-5-5
+#                models: [claude-sonnet-5-5, claude-opus-5-5, claude-haiku-5-5]
 #
 # `model:` alone is enough to RUN anything. Add `models:` when you want it
 # selectable from the UI too.
@@ -936,10 +936,10 @@ router:
 # than discovered — which is why it is yours to override.
 # ─────────────────────────────────────────────────────────────────────────
 #
-# Model field accepts either a provider alias (e.g. claude-sonnet-4-5,
-# claude-haiku-4-5) or a fully pinned snapshot ID
-# (claude-sonnet-4-5-20250929). Anthropic pre-4.6 aliases resolve
-# server-side; 4.6+ IDs are already dateless pinned snapshots. For
+# Model field accepts either a provider alias (e.g. claude-haiku-4-5)
+# or a fully pinned snapshot ID (claude-haiku-4-5-20251001). Anthropic
+# pre-4.6 aliases resolve server-side; 4.6+ IDs (claude-sonnet-5-5) are
+# already dateless pinned snapshots. For
 # OpenAI / Gemini / xAI use the model name the provider exposes
 # (e.g. gpt-5.6-luna, gemini-3.8-flash, grok-4.5).
 #

@@ -29,6 +29,16 @@ RETIRED = {
 }
 
 
+def _claude_not_offered() -> dict[str, str]:
+    """Anthropic's retired models (already gone) and deprecated ones (with their date): neither is offered."""
+    from prometheus.providers.anthropic_models import CLAUDE_RETIRED, CLAUDE_RETIRING
+
+    return {**{m: "retired" for m in CLAUDE_RETIRED}, **CLAUDE_RETIRING}
+
+
+RETIRED.update(_claude_not_offered())
+
+
 def _offered_and_defaults() -> dict[str, set[str]]:
     """Every model name a user can pick or gets by default, by where it is."""
     from prometheus.cli.init import _CLOUD_FAST_PROVIDERS
@@ -68,3 +78,46 @@ def test_the_wizard_says_gpt_6_astra_cannot_call_tools():
 
     [desc] = [d for name, d, _p in CLOUD_PROVIDER_MODELS["openai"] if name == "gpt-6-astra"]
     assert "no tool calls" in desc
+
+
+def test_claude_defaults_come_from_one_place():
+    """The provider, the registry and the /claude preset name the same default, and setup recommends the current
+    Sonnet, all read from providers/anthropic_models.py."""
+    from prometheus.cli.init import _CLOUD_FAST_PROVIDERS
+    from prometheus.providers import anthropic as provider
+    from prometheus.providers.anthropic_models import CLAUDE_RUNTIME_DEFAULT, CLAUDE_SETUP_DEFAULT, CLAUDE_SONNET
+    from prometheus.providers.registry import CLOUD_DEFAULTS
+    from prometheus.router.model_router import OVERRIDE_PRESETS, PRESET_MODEL_CHOICES
+
+    assert provider._DEFAULT_MODEL == CLOUD_DEFAULTS["anthropic"]["model"] == CLAUDE_RUNTIME_DEFAULT
+    assert OVERRIDE_PRESETS["claude"]["model"] == PRESET_MODEL_CHOICES["claude"][0] == CLAUDE_RUNTIME_DEFAULT
+    assert CLAUDE_SETUP_DEFAULT == CLAUDE_SONNET == _CLOUD_FAST_PROVIDERS["anthropic"][1]
+
+
+def test_the_claude_picker_offers_the_current_family_and_each_is_priced_and_capped():
+    from prometheus.providers.anthropic_models import CLAUDE_CURRENT
+    from prometheus.providers.output_caps import MODEL_OUTPUT_LIMITS
+    from prometheus.router.model_router import PRESET_MODEL_CHOICES
+    from prometheus.setup_wizard import CLOUD_PROVIDER_MODELS
+    from prometheus.telemetry.cost import PRICING
+
+    wizard = {m for m, _d, _p in CLOUD_PROVIDER_MODELS["anthropic"]}
+    for model in CLAUDE_CURRENT:
+        assert model in PRESET_MODEL_CHOICES["claude"]
+        assert model in wizard
+        assert model in PRICING
+        assert MODEL_OUTPUT_LIMITS[model].maximum == 128000
+
+
+def test_a_retired_claude_model_still_costs_out_for_old_usage_rows():
+    from prometheus.telemetry.cost import PRICING
+
+    for model in ("claude-sonnet-4-5", "claude-sonnet-4-5-20250929", "claude-sonnet-4-20250514",
+                  "claude-opus-4-1-20250805"):
+        assert model in PRICING
+
+
+def test_a_migrated_config_naming_retired_sonnet_4_lands_on_the_current_sonnet():
+    from prometheus.cli.migrate import OPENCLAW_MODEL_MAP
+
+    assert OPENCLAW_MODEL_MAP["anthropic/claude-sonnet-4-20250514"] == "anthropic/claude-sonnet-5-5"

@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from prometheus.providers.base import ModelProvider
+from prometheus.providers.anthropic_models import CLAUDE_RUNTIME_DEFAULT
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ CLOUD_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_base_url_env": "XAI_BASE_URL",
     },
     "anthropic": {
-        "model": "claude-haiku-4-5-20251001",
+        "model": CLAUDE_RUNTIME_DEFAULT,
         "default_env": "ANTHROPIC_API_KEY",
         "default_base_url_env": "ANTHROPIC_BASE_URL",
     },
@@ -520,7 +521,7 @@ class ProviderRegistry:
             kwargs: dict[str, Any] = {
                 "api_key": api_key,
                 "model": config.get(
-                    "model", defaults.get("model", "claude-haiku-4-5-20251001")
+                    "model", defaults.get("model", CLAUDE_RUNTIME_DEFAULT)
                 ),
                 "timeout": config.get("timeout", 120.0),
                 "prompt_caching": config.get("prompt_caching", True),
