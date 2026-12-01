@@ -1312,12 +1312,12 @@
        {
         "$json": {
          "calibration": 1.0,
-         "over_by": 6051,
+         "over_by": 6044,
          "session_id": "desktop:parity-compact",
          "span_messages": 0,
          "threshold": 655,
-         "tokens_before": 6706,
-         "tokens_before_estimated": 6706,
+         "tokens_before": 6699,
+         "tokens_before_estimated": 6699,
          "trigger": "threshold"
         }
        },
@@ -1331,9 +1331,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6051,
+         "over_by": 6044,
          "session_id": "desktop:parity-compact",
-         "tokens": 6706
+         "tokens": 6699
         }
        },
        "context_compactor",
@@ -1345,13 +1345,13 @@
        "context_compaction_noop",
        {
         "$json": {
-         "calibration": 1.113,
+         "calibration": 1.114,
          "over_by": 6837,
          "session_id": "desktop:parity-compact",
          "span_messages": 2,
          "threshold": 655,
          "tokens_before": 7492,
-         "tokens_before_estimated": 6733,
+         "tokens_before_estimated": 6726,
          "trigger": "threshold"
         }
        },
@@ -1395,7 +1395,7 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.113,
+         "calibration": 1.114,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
@@ -1410,7 +1410,7 @@
          "threshold_source": "global pct",
          "tokens_after": 7508,
          "tokens_before": 7522,
-         "tokens_before_estimated": 6760,
+         "tokens_before_estimated": 6753,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
         }
@@ -1440,7 +1440,7 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.112,
+         "calibration": 1.113,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
@@ -1455,7 +1455,7 @@
          "threshold_source": "global pct",
          "tokens_after": 7504,
          "tokens_before": 7551,
-         "tokens_before_estimated": 6789,
+         "tokens_before_estimated": 6782,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
         }

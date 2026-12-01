@@ -112,7 +112,7 @@ def test_voice_box_advertises_only_the_voice_set():
     expected = set(capability_profile("voice_box").tools) & registry
     assert advertised == expected
     for forbidden in ("bash", "write_file", "edit_file", "download_file", "agent",
-                      "sessions_spawn", "task_create", "cron_delete", "message"):
+                      "sessions_spawn", "task_create", "cron_create", "cron_delete", "message"):
         assert forbidden not in advertised, forbidden
 
 
@@ -174,3 +174,13 @@ def test_a_voice_turn_cannot_call_bash_even_when_the_model_names_it():
     assert refusals, "the bash call must produce a tool result"
     assert all(b.is_error for b in refusals)
     assert any("not available" in str(b.content) for b in refusals)
+
+
+def test_no_voice_origin_can_schedule_a_job():
+    """A scheduled job is a shell command the scheduler runs later, so no voice origin is given cron_create
+    (a press on a carried device included). Listing the schedule stays."""
+    for origin in ("voice_box", "android_ptt", "glasses", "ios_ptt"):
+        tools = capability_profile(origin).tools
+        assert "cron_create" not in tools, origin
+        assert "cron_delete" not in tools and "bash" not in tools, origin
+        assert "cron_list" in tools, origin

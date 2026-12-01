@@ -8,7 +8,8 @@ THE DEFECT THIS EXISTS TO CLOSE
 
 **Not one of the 51 registered tools declares a parameter called
 ``file_path``.** ``write_file``, ``edit_file``, ``read_file``,
-``notebook_edit``, ``todo_write`` and ``vault_read`` declare ``path``;
+``notebook_edit``, ``todo_write`` and ``vault_read`` declared ``path``
+(``todo_write`` has since lost it: it writes one fixed file per conversation);
 ``image_generate`` and ``tts`` declare ``output_path``; ``video_generate``
 declares ``image_path``; ``download_file`` declares ``destination``; and
 ``youtube_transcript`` declares ``save_to``.
@@ -154,11 +155,11 @@ PATH_PARAM_EXEMPT: dict[str, str] = {
         "path that does not exist. The tool confines itself: it resolves "
         "under the vault root and refuses to escape it, and it cannot write "
         "at all. Pinned by test_vault_read_confines_itself.",
-    "todo_write":
-        "`path` is relative to a runtime scratchpad the tool owns, not a "
-        "user-supplied filesystem path. Pinned by "
-        "test_todo_write_confines_itself.",
 }
+# todo_write was exempt here with "`path` is relative to a runtime scratchpad the tool owns". The scratchpad
+# was the daemon's working directory ("/" under launchd), so the exemption let any turn append lines to a
+# shell rc file with no prompt. The tool now takes no path (one fixed file per conversation under the config
+# folder), so there is nothing to exempt. tests/test_todo_write_fixed_file.py pins both halves.
 
 # _PATH_SHAPED (a substring tuple over parameter NAMES) lived here and was
 # the THIRD name-pattern enumeration to get this wrong: it had no "root",

@@ -4,6 +4,20 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+## 0.9.28 (2026-12-01)
+
+### Security advisories
+
+Two advisories are fixed in this release: [GHSA-mpc7-qf3p-jxf6](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-mpc7-qf3p-jxf6) (the to-do tool could append to files outside its folder) and [GHSA-4v24-9mqv-xrpf](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-4v24-9mqv-xrpf) (a voice-marked device's typed turns were not held to its tool set).
+
+- Security ([GHSA-mpc7-qf3p-jxf6](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-mpc7-qf3p-jxf6)), tools: `todo_write` keeps each conversation's to-do list in one file of its own under the config folder (`~/.prometheus/todos/`), one line per item. It no longer takes a `path` (a call that names one is refused), and an item with a line break or control character is refused. Voice devices no longer have it. Lists written before this stay where they were.
+- Security ([GHSA-4v24-9mqv-xrpf](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-4v24-9mqv-xrpf)), chat: a message or file a device sends over the WebSocket or through `POST /api/chat` now runs under the same per-device settings as one sent through `POST /api/chat/send`.
+- Security ([GHSA-4v24-9mqv-xrpf](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-4v24-9mqv-xrpf)), voice: a device marked as a voice box or a push-to-talk device can list scheduled jobs but no longer create them; a scheduled job runs a shell command, which those devices are not given.
+- Security, tasks: a background shell task or poll started in a worker or CLI process is checked by the same security gate as the loop. A process with no gate refuses a model-written background command instead of running it.
+- Security, SYMBIOTE: `symbiote_harvest` and `symbiote_graft` ask the owner every time, as `/symbiote approve` does, whatever the permission mode. With no one to ask (a worker, a scheduled job, the gate off) they do not run.
+
+### Also
+
 - Docs: the features guide no longer says the environment scrub means "the token can't be read through a side door". It says what the scrub does: it removes secret-named variables from what the shell starts with.
 - Tools: the `lsp` tool no longer answers "none found" or "No diagnostics" when nothing could check. With no server for the file type, the server's binary not on the daemon's PATH, a failed start or a failed request, it returns an error that names the reason and the fix (the binary and its install command). An empty answer now comes only from a server that answered, and a file it cannot read is "could not read", not "symbol not found". `oara doctor` gets one row per supported language saying whether its server is installed, checked on the daemon unit's own PATH.
 - Sessions: `GET /api/sessions/{id}/toolsets` says which groups of tools a chat's next run is offered (`files`, `shell`, `web`, `memory` and the rest, plus one `mcp:<server>` group per MCP server), each tool with its read-only flag, and a plain `reason` for a group that is off: the profile leaves it out, nothing in it is registered, or the MCP server is not connected, turned off or filtered by `allowed_tools`. `enabled` comes from the same function a run starts with (`resolve_run_advertisement`, moved out of `run_loop`), so a held device's profile and a voice-marked device's capability set apply exactly as they will on the run. Read-only; the operator for any session and a scoped device for its own; never carries arguments, paths, commands, environment or a server's error detail. Advertised by `toolsets` in `server_capabilities`.

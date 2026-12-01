@@ -6697,8 +6697,13 @@ class AgentLoop:
         record_session_id: str | None = None,
         record_summary: dict | None = None,
         surface: str | None = None,
+        held_profile: object | None = None,
     ) -> RunResult:
         """Run the agent loop asynchronously, return a RunResult.
+
+        ``held_profile`` (an ``AgentProfile`` with ``held=True``) holds this run to that capability set, the way the
+        web bridge's per-turn context does for a credential-derived voice origin (permissions/origins.py): the
+        resolver returns it for every lookup, so the advertised schema AND the call path are cut to it.
 
         Phase 3.5: ``session_id`` is forwarded into LoopContext so the
         ModelRouter's per-session override lookup can fire (or bypass,
@@ -6743,7 +6748,7 @@ class AgentLoop:
                 return await AgentLoop.run_async(
                     self, system_prompt, user_message, messages=messages, session_id=session_id,
                     session_state=session_state, tool_choice=tool_choice, record_session_id=record_session_id,
-                    record_summary=record_summary, surface=surface)
+                    record_summary=record_summary, surface=surface, held_profile=held_profile)
 
             return await _pause.run_as_turn(_as_turn())
         if messages is not None:
@@ -6804,6 +6809,10 @@ class AgentLoop:
             # It is now a field, so both loops get it and both guards apply.
             nudge=self._nudge,
         )
+        if held_profile is not None:
+            # This run is held to one capability set whatever the session's own profile says (POST /api/chat for a
+            # marked device). The field is forwarded above as is, so the web bridge's own context stays in step.
+            context.profile_resolver = lambda *a, _p=held_profile: _p
 
         last_text = ""
         last_usage = UsageSnapshot()

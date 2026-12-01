@@ -200,7 +200,13 @@ async def test_shutdown_reaps_a_process_that_is_still_running():
     there, and deleting `await process.wait()` left every test green. A control
     that is never reached by the cases around it needs its own case.
     """
-    mgr = BackgroundTaskManager()
+    from types import SimpleNamespace
+
+    class _AllowGate:  # a manager with no gate refuses model-written commands; this test needs one to run
+        def evaluate(self, *_a, **_kw):
+            return SimpleNamespace(action="ALLOW", reason="")
+
+    mgr = BackgroundTaskManager(security_gate=_AllowGate())
     task = await mgr.create_shell_task(
         command="sleep 120", description="still running", cwd="/tmp"
     )

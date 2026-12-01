@@ -69,13 +69,22 @@ from prometheus.tasks.store import TaskStore  # noqa: E402
 FAKE_KEY = "sk-ant-api03-NOT-A-REAL-KEY-" + "0" * 40
 
 
+class _AllowGate:
+    """Allows every command. A manager with no gate refuses model-written commands (tasks/manager._vet_command);
+    these tests are about what happens after the gate, so they give it one that says yes."""
+
+    def evaluate(self, tool_name, *, command=None, origin=None, **_kw):  # noqa: ANN001
+        from types import SimpleNamespace
+        return SimpleNamespace(action="ALLOW", reason="")
+
+
 @pytest.fixture
 def manager(tmp_path, monkeypatch):
     monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(
         "prometheus.tasks.manager.get_tasks_dir", lambda: tmp_path, raising=False
     )
-    mgr = BackgroundTaskManager()
+    mgr = BackgroundTaskManager(security_gate=_AllowGate())
     mgr.store = TaskStore(tmp_path / "tasks.db")
 
     # THE CHILD IS A REAL AGENT NOW (WP-X.24). While the command was a bare

@@ -2187,6 +2187,12 @@ def main() -> None:
         model_cfg["model"] = model_name
 
     security_gate = create_security_gate(security_cfg, getattr(args, "config", None))
+    # The background-task manager vets every shell command a task_create call starts, with the same gate the
+    # loop uses. Only the daemon used to hand it one, so in this process (a worker, or the CLI) its commands ran
+    # unvetted; with no gate it now refuses them (tasks/manager._vet_command).
+    from prometheus.tasks.manager import get_task_manager
+
+    get_task_manager().security_gate = security_gate
     registry = create_tool_registry(
         security_cfg, security_gate=security_gate,
         memory_extraction=extraction_enabled(config),

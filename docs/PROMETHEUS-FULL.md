@@ -958,7 +958,7 @@ Output streamed to `~/.prometheus/data/tasks/<id>.log`. Agent tasks restart on b
 | `task_update.py` | `task_update` | `task_id`, `description?`, `progress?`, `status_note?` |
 | `task_stop.py` | `task_stop` | `task_id` |
 | `task_output.py` | `task_output` | `task_id`, `max_bytes?` |
-| `todo_write.py` | `todo_write` | `item`, `checked?`, `path?` |
+| `todo_write.py` | `todo_write` | `item`, `checked?` |
 
 All extend `BaseTool` from `prometheus.tools.base`.
 

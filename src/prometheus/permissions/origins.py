@@ -10,8 +10,8 @@ the daemon reads it off the token the node holds.
 Origins:
 
 * ``terminal``   — the global token or an owner device: the full kit.
-* ``voice_box``  — a scoped device marked as a voice box: read-only, timers,
-  reminders, home status, memory read. Anyone in the room can talk to it;
+* ``voice_box``  — a scoped device marked as a voice box: read-only, home
+  status, memory read. Anyone in the room can talk to it;
   misheard audio is a real risk, so it gets the smallest surface.
 * ``android_ptt`` / ``glasses`` / ``ios_ptt`` — a deliberate press on a
   device a person carries: the voice-box set plus messaging and memory
@@ -46,18 +46,20 @@ from prometheus.config.profiles import AgentProfile
 #: The origins a credential may resolve to. ``terminal`` is the operator's.
 ORIGINS = ("terminal", "voice_box", "android_ptt", "glasses", "ios_ptt")
 
-#: What a voice box may do: read, remember, schedule — never write files,
-#: run a shell, or touch the desktop. Timers/reminders ride cron_create with
-#: the gate's own approval tier still in force.
+#: What a voice box may do: read and remember — never write files, run a
+#: shell, schedule one, or touch the desktop. ``cron_create`` is not here: a
+#: scheduled job IS a shell command (the scheduler runs it behind the shell
+#: floor), and there is no message-only job kind to offer instead, so a voice
+#: device can list scheduled jobs but not create one.
 _VOICE_BOX_TOOLS = [
     "read_file", "grep", "glob",
     "wiki_query", "lcm_grep", "lcm_expand", "lcm_describe", "lcm_expand_query",
     "vault_search", "vault_read",
     "memory",                      # list only in effect: writes need the owner's card
-    "cron_list", "cron_create",    # timers and reminders; the gate still rules on each
+    "cron_list",                   # read the schedule; creating a job is a shell command (above)
     "sentinel_status", "anatomy", "dashboard",
     "web_search", "web_fetch",
-    "todo_write",
+    # todo_write is not here: a voice device writes no files of any kind, not even a to-do list.
 ]
 
 #: A deliberate press on a carried device adds messaging. Memory writes are
@@ -68,7 +70,7 @@ _PTT_EXTRA = ["message"]
 _CAPABILITY_SETS: dict[str, AgentProfile] = {
     "voice_box": AgentProfile(
         name="origin:voice_box",
-        description="Always-on voice box: read-only, timers, reminders, home status, memory read.",
+        description="Always-on voice box: read-only, home status, memory read.",
         bootstrap_files=[],
         tools=list(_VOICE_BOX_TOOLS),
         held=True,
