@@ -17,7 +17,7 @@ Rules (docs/design/acp-gateway.md, track A4 plan):
   message, errors — goes to stderr, so an editor's frame parser never sees it.
 - **The relay validates, never answers.** Each stdin line is parsed with
   ``acp.framing.parse_frame`` only to validate (malformed → JSON-RPC error on
-  stdout where an id is recoverable, else dropped with a stderr note), then
+  stdout with the recovered id, or ``id: null`` if unrecoverable), then
   forwarded verbatim. The gateway re-parses authoritatively. ``initialize``
   is forwarded like everything else; the gateway negotiates.
 - **Transport failure is an answer, not a hang.** Daemon unreachable, auth
@@ -45,6 +45,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import ssl
 import sys
 import time
@@ -215,16 +216,27 @@ def load_credential(path: Path) -> dict[str, Any] | None:
 
 
 def save_credential(path: Path, data: dict[str, Any]) -> None:
-    """0600 file inside a 0700 dir, from the first byte (O_EXCL-style: the
-    temp file is created 0600 and renamed over, so no world-readable window)."""
+    """0600 file inside a 0700 dir, from the first byte (O_EXCL temp file
+    created 0600 and renamed over, so no world-readable window). Only tightens
+    parent dir perms when creating it, avoiding PermissionError/mutation on
+    caller-supplied shared parents like /tmp or ~."""
+    parent_existed = path.parent.exists()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp, path)
+    if not parent_existed:
+        os.chmod(path.parent, 0o700)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # ── pairing (D14: the existing flow, one new platform value) ─────────────────
@@ -416,10 +428,14 @@ class Relay:
         done, pending = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         for task in done:
             exc = task.exception()
             if exc is not None:
                 raise exc
+        if down in done and self.in_flight:
+            self.fail_in_flight("daemon closed the connection")
 
     def fail_in_flight(self, reason: str) -> None:
         """Transport failure: answer every in-flight client request with a
@@ -515,7 +531,11 @@ async def _connect_and_relay(relay: Relay, ws_base: str, credential: dict[str, A
     kwargs: dict[str, Any] = {}
     pin = credential.get("tls_spki_sha256")
     if urlsplit(url).scheme == "wss":
-        kwargs["ssl"] = _pinned_ssl_context()
+        if pin:
+            kwargs["ssl"] = _pinned_ssl_context()
+        else:
+            # Never disable TLS verification without an enforced SPKI pin.
+            kwargs["ssl"] = ssl.create_default_context()
     try:
         async with websockets.connect(url, **kwargs) as ws:
             if pin and urlsplit(url).scheme == "wss":
