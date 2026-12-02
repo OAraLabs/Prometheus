@@ -1026,3 +1026,68 @@ def test_a_subagent_of_a_held_run_is_held_too(tmp_path: Path, monkeypatch) -> No
     asyncio.run(spawn(None))
     assert any("SENSITIVE-7731" in s for s in seen), seen           # the owner's own subagent reads it
     assert catalogs and all("personal" in c for c in catalogs), catalogs
+
+
+def test_a_subagent_keeps_a_limiting_profile_and_its_spawn_refusal(tmp_path: Path, monkeypatch) -> None:
+    """A session profile that limits tools (not held) also reaches the subagent, so a worker process (which
+    would have every tool) is refused there as in the parent. An unlimited profile leaves subagents as before."""
+    from dataclasses import replace
+
+    from pydantic import BaseModel
+
+    from prometheus.config.profiles import RUN_PROFILE, AgentProfile, current_run_profile, spawn_refusal
+    from prometheus.coordinator import agent_definitions
+    from prometheus.coordinator.subagent import SubagentSpawner
+    from prometheus.engine.messages import ConversationMessage, TextBlock, ToolResultBlock, ToolUseBlock
+    from prometheus.engine.usage import UsageSnapshot
+    from prometheus.providers.base import ApiMessageCompleteEvent, ModelProvider
+    from prometheus.tools.base import BaseTool, ToolRegistry, ToolResult
+
+    seen: list[tuple[object, object]] = []
+
+    class _In(BaseModel):
+        pass
+
+    class _Probe(BaseTool):
+        name = "probe"
+        description = "records the run's profile"
+        input_model = _In
+
+        def is_read_only(self, arguments):
+            return True
+
+        async def execute(self, arguments, context):
+            profile = current_run_profile()
+            seen.append((getattr(profile, "name", None), spawn_refusal("task_create", starts="worker")))
+            return ToolResult(output="ok")
+
+    def _reply(blocks):
+        return ApiMessageCompleteEvent(message=ConversationMessage(role="assistant", content=blocks),
+                                       usage=UsageSnapshot(input_tokens=1, output_tokens=1), stop_reason="stop")
+
+    class _Provider(ModelProvider):
+        async def stream_message(self, request):
+            if any(isinstance(b, ToolResultBlock) for b in request.messages[-1].content):
+                yield _reply([TextBlock(text="done")])
+            else:
+                yield _reply([ToolUseBlock(id="p1", name="probe", input={})])
+
+    monkeypatch.setitem(agent_definitions._BUILTIN_AGENTS, "prober",
+                        agent_definitions.AgentDefinition(name="prober", description="p", tools=["probe"]))
+    registry = ToolRegistry()
+    registry.register(_Probe())
+    spawner = SubagentSpawner(_Provider(), parent_tool_registry=registry, model="m", cwd=tmp_path)
+
+    async def spawn(profile):
+        tok = RUN_PROFILE.set(profile)
+        try:
+            return await spawner.spawn("probe", agent_type="prober")
+        finally:
+            RUN_PROFILE.reset(tok)
+
+    assert asyncio.run(spawn(replace(AgentProfile(name="limited"), tools=["agent", "probe", "task_create"]))).success
+    assert asyncio.run(spawn(AgentProfile(name="open"))).success
+    assert len(seen) == 2, seen
+    (limited_name, limited_refusal), (open_name, open_refusal) = seen
+    assert limited_name == "limited" and limited_refusal and "worker process" in limited_refusal
+    assert open_name is None and open_refusal is None               # an unlimited profile: subagents unchanged
