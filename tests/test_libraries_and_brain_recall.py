@@ -913,7 +913,8 @@ def test_a_held_run_cannot_read_a_sensitive_library_with_the_file_tools(tmp_path
     tok = RUN_PROFILE.set(capability_profile("voice_box"))
     try:
         refused = read(secret / "wiki" / "plan.md")
-        assert "SENSITIVE-7731" not in refused and "sensitive reference library" in refused
+        assert "SENSITIVE-7731" not in refused and "may not be read from this device" in refused
+        assert "sensitive" not in refused.lower() and "librar" not in refused.lower()   # nor that one is there
         assert "PUBLIC-OK" in read(public / "wiki" / "manual.md")      # admission: the open library reads
     finally:
         RUN_PROFILE.reset(tok)
