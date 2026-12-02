@@ -2395,7 +2395,10 @@ def main() -> None:
         from prometheus.memory.recall import MemoryRecall, RecallConfig, resolve_brain_extension
         from prometheus.memory.store import MemoryStore
 
-        set_libraries(resolve_libraries(config))
+        library_errors: list[str] = []
+        set_libraries(resolve_libraries(config, errors=library_errors))
+        for why in library_errors:
+            log.error("Reference library not attached: %s", why)
         recall_cfg = RecallConfig.from_config(config)
         brain_ext = resolve_brain_extension(config, recall_cfg)
         if brain_ext is not None:

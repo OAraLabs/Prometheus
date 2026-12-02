@@ -22,11 +22,10 @@ Hard guardrails (safe for 9B local models):
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
-import os
 import re
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +43,7 @@ from prometheus.memory.wiki_compiler import (
 from prometheus.security.log_redaction import redact_secrets
 
 if TYPE_CHECKING:
+    from prometheus.telemetry.tracker import ToolCallTelemetry
     from prometheus.memory.store import MemoryStore
     from prometheus.providers.base import ModelProvider
 
@@ -113,7 +113,7 @@ class WikiSynthesizer:
         wiki_compiler: WikiCompiler | None = None,
         max_pages_per_cycle: int = 3,
         max_tokens: int = 1200,
-        telemetry: object | None = None,
+        telemetry: ToolCallTelemetry | None = None,
     ) -> None:
         from prometheus.learning.llm_envelope import LLMCallEnvelope
 
@@ -212,16 +212,11 @@ class WikiSynthesizer:
                 linkable=linkable,
                 sections=parsed_sections,
             )
-            self._atomic_write(page_path, rendered)
+            await asyncio.to_thread(self._under_compiler_lock, self._atomic_write, page_path, rendered)
             result.synthesized.append(entity_name)
 
         if result.synthesized:
-            self._compiler._regenerate_index()
-            self._compiler._log_line(
-                f"synthesize | {len(result.synthesized)} page(s) synthesized, "
-                f"{result.skipped_clean} unchanged"
-            )
-            self._compiler._update_watermark()
+            await asyncio.to_thread(self._under_compiler_lock, self._finish_cycle, result)
             log.info(
                 "WikiSynthesizer: synthesized %d page(s) (%d unchanged, %d failed)",
                 len(result.synthesized),
@@ -324,22 +319,31 @@ class WikiSynthesizer:
             raise ValueError(f"Refused path escaping wiki_root: {target}")
         return target
 
+    def _under_compiler_lock(self, fn: Callable[..., None], *args: object) -> None:
+        """Run *fn* holding the WikiCompiler's lock (in a worker thread), so a compile and a synthesis never
+        write the same page, the index or the watermark at once."""
+        lock = getattr(self._compiler, "_lock", None)
+        if lock is None:
+            fn(*args)
+            return
+        with lock:
+            fn(*args)
+
+    def _finish_cycle(self, result: SynthCycleResult) -> None:
+        self._compiler._regenerate_index()
+        self._compiler._log_line(
+            f"synthesize | {len(result.synthesized)} page(s) synthesized, "
+            f"{result.skipped_clean} unchanged"
+        )
+        self._compiler._update_watermark()
+
     @staticmethod
     def _atomic_write(path: Path, content: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".synth-", suffix=".tmp", dir=str(path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(content)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        """Replace *path* atomically without following a link anywhere along it (``safe_fs``): the wiki is a
+        folder a shell can change, and a folder swapped for a link must not redirect the daemon's write."""
+        from prometheus.security import safe_fs
+
+        safe_fs.write_text(path, content, create_parents=True)
 
     # ------------------------------------------------------------------
     # LLM call & 9B-safe post-validation

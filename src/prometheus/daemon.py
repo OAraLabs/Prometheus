@@ -809,7 +809,10 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     set_vault_root(vault_root)
     logger.info("Brain vault root resolved to %s (read-only)", vault_root)
     from prometheus.config.paths import resolve_libraries, set_libraries
-    _attached_libs = resolve_libraries(config)
+    _library_errors: list[str] = []
+    _attached_libs = resolve_libraries(config, errors=_library_errors)
+    for _why in _library_errors:
+        logger.error("Reference library not attached: %s", _why)
     set_libraries(_attached_libs)
     if len(_attached_libs) > 1 or (_attached_libs and _attached_libs[0].name != "default"):
         logger.info(
@@ -2538,7 +2541,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             if (
                 "memory_store" in dir()
                 and insight_synthesis_enabled(config, sentinel_config)
-                and sentinel_config.get("wiki_synthesis_enabled", True)
+                and sentinel_config.get("wiki_synthesis_enabled", False)
             ):
                 wiki_synthesizer = WikiSynthesizer(
                     store=memory_store,

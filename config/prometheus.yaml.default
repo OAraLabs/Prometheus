@@ -1249,6 +1249,11 @@ sentinel:
   confidence_decay_rate: 0.05
   digest_lookback_hours: 24
   nudge_cooldown_minutes: 60
+  # Idle-time wiki synthesis: rewrites up to `wiki_synthesis_max_pages` wiki
+  # pages per idle cycle from the memory facts that changed under them
+  # (docs/MEMORY-LIBRARIES.md). Off unless turned on here.
+  wiki_synthesis_enabled: false
+  wiki_synthesis_max_pages: 3
 
 # Passive memory recall (MEMORY-3 follow-up). At the start of every agent
 # turn the latest user message is matched (FTS5, any-token) against the
@@ -1272,6 +1277,12 @@ memory:
     max_facts: 6          # hard cap on facts injected per turn
     max_chars: 900        # hard cap on the rendered block, preamble included
     min_confidence: 0.6   # ignore low-confidence extracted facts
+    # With a `brain` Extension configured (extensions:), its recall can follow
+    # the memory block each turn, framed as untrusted reference data. Off:
+    # libraries are searched on demand with vault_search instead.
+    brain_passive_enabled: false
+    brain_max_chars: 1800
+    brain_timeout_s: 0.25
 
 # Beacon dashboard + REST/WS control plane. ON by default (Onboarding
 # Phase 0): the daemon mints a PROMETHEUS_API_TOKEN into the env file on

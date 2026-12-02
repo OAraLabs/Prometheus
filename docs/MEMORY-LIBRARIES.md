@@ -25,8 +25,11 @@ libraries:
     sensitive: false      # explicitly opted in for voice/PTT/glasses origins
 ```
 
-* **Per-library sensitivity (`sensitive: true` by default):** Every attached library defaults to `sensitive: true` (fail-closed). Held origins (`voice_box`, `android_ptt`, `ios_ptt`, `glasses`) may only `vault_search` / `vault_read` libraries explicitly marked `sensitive: false` — enforced on the `vault_search` tool description, direct file tools, and `brain` Extension delegation (`exclude_sensitive: true` + client-side hit/neighbor filtering).
-* **Forbidden library paths (symlink-resolved):** Attaching `/`, `$HOME` itself, `~/.ssh`, `~/.secrets`, the Prometheus config directory, or any path containing or inside them is refused.
+* **Per-library sensitivity (`sensitive: true` by default):** Every attached library defaults to `sensitive: true` (fail-closed), and so does the single vault set by `vault.root` (set `vault.sensitive: false` to change that). Held origins (`voice_box`, `android_ptt`, `ios_ptt`, `glasses`) may only `vault_search` / `vault_read` libraries explicitly marked `sensitive: false` — enforced on the `vault_search` tool description a held run is offered, both tools' calls, and `brain` Extension delegation (`exclude_sensitive: true` + client-side hit/neighbor filtering). **A voice device therefore has no vault access until a library is marked `sensitive: false`.**
+* **Forbidden library paths (links followed, case ignored):** A library may not be, sit inside, or contain: `/`, the home folder or anything above it, credentials and key folders (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.oara`, `~/.secrets`, `~/.password-store`, `~/.netrc`, all of `~/.config`), Prometheus's own folders (`~/.prometheus`, its config and data folders), browser, mail and keychain folders under `~/Library`, and system folders (`/etc`, `/usr`, `/System` and the like). Anything the read floor refuses (the shell's denied paths) is refused too. A blocklist and not a list of allowed parents: the vault tools give no read the confined shell lacks, because the read floor is checked again on every read, so the list's job is to stop a mistaken configuration, not to be the boundary.
+* **A bad entry is left out, not fatal:** an entry with a bad name, a reserved name (`memory`, `default`), a duplicate, no path or a forbidden path is not attached, and the daemon and the CLI both log `Reference library not attached: <why>` and start with the rest. When every entry is bad, no library is attached (the `vault.root` vault is not used in their place).
+* **The root is pinned:** each library's folder (and `vault.root`) is recorded when the tools are built at boot, by its resolved path and its device and inode; a folder that has changed since is refused until the daemon restarts. Files are opened without following a link, and the read floor and the forbidden list apply to every root and file, `vault.root` and `PROMETHEUS_VAULT` included.
+* **Untrusted data:** every `vault_search` and `vault_read` result (pages, file names, brain hits) comes framed as untrusted reference data between `<reference_data>` delimiters, with any delimiter inside the text neutralised.
 * **Lean on-demand lookup:** `vault_search` includes a compact, session-frozen, alphabetically sorted 1-line catalog of visible libraries in its tool description so the model reaches for `vault_search` automatically when it does not know — with zero library content injected into pre-context.
 * `vault_search` searches across all permitted libraries by default (tagging every result with `[library:<name>]`) or restricts to a single library with `library="<name>"`.
 * `vault_read` accepts an optional `library` parameter and enforces strict path + symlink confinement within that library's root.
@@ -55,8 +58,8 @@ memory:
 ```
 
 * **Active search (`vault_search`):** Delegates to `POST /v1/search` for ~10–15 ms hybrid + graph-neighbor search and fails open to built-in multi-library keyword scanning when unset or unreachable.
-* **Passive recall (`MemoryRecall`):** Existing `memory.db` passive recall remains active as-is. Passive `brain` pre-context recall (`POST /v1/recall`) is **disabled by default** (`brain_passive_enabled: false`) to keep turn prompts lean; if explicitly opted in, recalled text is wrapped in `<recalled_reference_data>` untrusted reference framing and fails open to `memory.db`.
-* **Security:** Reuses the standard Extension registry rules (loopback-only unless `allow_remote: true`, bearer token read from `token_env`).
+* **Passive recall (`MemoryRecall`):** The `memory.db` `# Recalled memory` block is unchanged. Passive `brain` pre-context recall (`POST /v1/recall`) is **disabled by default** (`brain_passive_enabled: false`) to keep turn prompts lean; if turned on, the Extension's text follows the memory block as its own `# Recalled from attached libraries` block, framed as untrusted reference data, and a failure or timeout leaves just the memory block. The call runs in a worker thread, so a slow Extension never stalls other sessions. Held runs (voice devices) get no passive recall.
+* **Security:** Reuses the standard Extension registry rules (loopback-only unless `allow_remote: true`, bearer token read from `token_env`). Proxy settings in the environment are ignored for these calls, so the token never goes to a proxy.
 
 ---
 
@@ -66,7 +69,7 @@ During SENTINEL idle cycles, `WikiSynthesizer` upgrades raw fact dumps in `wiki_
 
 * **Dirty-entity queue (`facts_hash`):** Skips unchanged entities with zero LLM calls.
 * **Deterministic guardrails:** YAML frontmatter, canonical `aliases`, verbatim `## Pinned Notes` (from `manual=1` `/note` rows), and verified `## Related` links are assembled in code — never entrusted to the model.
-* **Zone-confined & atomic:** Writes strictly inside `wiki_root/{people,clients,projects,topics}/` via atomic replace; validation or model failures leave the prior page untouched.
+* **Zone-confined & atomic:** Writes strictly inside `wiki_root/{people,clients,projects,topics}/` via atomic replace that follows no link, holding the wiki compiler's lock; validation or model failures leave the prior page untouched.
 * **Configuration (`sentinel:` block):**
-  * `wiki_synthesis_enabled`: `true` (default; also respects `memory.extraction.enabled: false`)
+  * `wiki_synthesis_enabled`: `false` (default; set `true` to turn it on. It also respects `memory.extraction.enabled: false`)
   * `wiki_synthesis_max_pages`: `3` (default pages synthesized per idle cycle; aborts immediately on `idle_end`)

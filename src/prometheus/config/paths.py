@@ -12,6 +12,8 @@ Follows XDG-like conventions with ~/.prometheus/ as the default base directory.
 from __future__ import annotations
 
 import os
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 _DEFAULT_BASE_DIR = ".prometheus"
@@ -470,13 +472,37 @@ def get_vault_root() -> Path:
 # single `vault.root` / PROMETHEUS_VAULT / ~/brain-vault root as "default".
 # ---------------------------------------------------------------------------
 
-import re as _re
-from dataclasses import dataclass as _dataclass
+_LIBRARY_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
-_LIBRARY_NAME_RE = _re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+# Names a library may not take: ``memory`` is how recall and brain search tag Prometheus's own memory, and
+# ``default`` is the implicit single vault.
+_RESERVED_LIBRARY_NAMES = frozenset({"memory", "default"})
+
+# Trees under the home folder that a library may not be, sit inside, or contain: credentials, keys, tokens,
+# browser and mail data, and Prometheus's own state. Compared without case (a case-insensitive disk reads
+# ``~/.SSH`` as ``~/.ssh``). The read floor (``safe_fs.read_floor_entries``) is checked as well, at
+# configuration and again on every read.
+_FORBIDDEN_HOME_TREES: tuple[str, ...] = (
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".oara", ".secrets", ".password-store",
+    ".netrc", ".config", ".prometheus", ".local/share/prometheus", ".mozilla",
+    "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Safari",
+    "Library/LaunchAgents", "Library/Application Support/Prometheus",
+    "Library/Application Support/Google", "Library/Application Support/Firefox",
+    "Library/Application Support/BraveSoftware", "Library/Application Support/Microsoft Edge",
+)
+
+# System trees a library may not be, sit inside, or contain.
+_FORBIDDEN_SYSTEM_TREES: tuple[str, ...] = (
+    "/etc", "/private/etc", "/root", "/var/root", "/private/var/root", "/var/db", "/private/var/db",
+    "/proc", "/sys", "/dev", "/boot", "/System", "/Library/Keychains", "/usr", "/bin", "/sbin",
+)
 
 
-@_dataclass(frozen=True)
+def _folded(path: Path) -> Path:
+    return Path(str(path).casefold())
+
+
+@dataclass(frozen=True)
 class ReferenceLibrary:
     """One named read-only Reference Library attached to this Prometheus instance.
 
@@ -503,49 +529,68 @@ def set_libraries(libraries: list[ReferenceLibrary] | tuple[ReferenceLibrary, ..
     _libraries_override = tuple(libraries) if libraries is not None else None
 
 
+def library_path_problem(
+    path: str | Path,
+    *,
+    home: Path | None = None,
+    prometheus_dir: Path | None = None,
+) -> str | None:
+    """Why *path* (resolved, links followed) may not be a reference library, or None.
+
+    Refused: the filesystem root, the home folder and anything above it; a credentials, key, browser or
+    Prometheus-state tree (``_FORBIDDEN_HOME_TREES``, ``_FORBIDDEN_SYSTEM_TREES``, the Prometheus config
+    and data folders); anything inside one of those or containing one; anything the read floor refuses.
+    """
+    resolved = Path(path).expanduser().resolve()
+    home_dir = (home or Path.home()).expanduser().resolve()
+    folded = _folded(resolved)
+    if folded == _folded(Path(resolved.anchor or "/")):
+        return "the filesystem root is forbidden"
+    if _folded(home_dir).is_relative_to(folded):
+        return "the home folder, or a folder above it, is forbidden"
+
+    forbidden: list[tuple[str, Path]] = [(f"~/{rel}", home_dir / rel) for rel in _FORBIDDEN_HOME_TREES]
+    forbidden += [(tree, Path(tree)) for tree in _FORBIDDEN_SYSTEM_TREES]
+    forbidden.append(("the Prometheus config dir", prometheus_dir or config_dir_path()))
+    if prometheus_dir is None:
+        forbidden.append(("the Prometheus data dir", data_dir_path()))
+    for label, target in forbidden:
+        for spelling in {target.expanduser(), target.expanduser().resolve()}:
+            t = _folded(spelling)
+            if folded == t or folded.is_relative_to(t):
+                return f"inside forbidden {label} ({spelling})"
+            if t.is_relative_to(folded):
+                return f"contains forbidden {label} ({spelling})"
+
+    from prometheus.security import safe_fs
+    from prometheus.security.path_guard import denying_entry
+
+    entry = denying_entry(resolved, safe_fs.read_floor_entries())
+    if entry is not None:
+        return f"Prometheus never reads it for a tool ({entry})"
+    return None
+
+
 def validate_library_path(
     path: str | Path,
     *,
     home: Path | None = None,
     prometheus_dir: Path | None = None,
 ) -> Path:
-    """Resolve symlinks and refuse forbidden system, secret, or config paths.
-
-    Refuses ``/``, ``$HOME`` itself, ``~/.ssh``, ``~/.secrets``, the Prometheus
-    config directory, and any path containing or inside those forbidden dirs
-    after resolving symlinks.
-    """
+    """Resolve *path* (following links) and raise ``ValueError`` when :func:`library_path_problem` refuses it."""
     resolved = Path(path).expanduser().resolve()
-    home_dir = (home or Path.home()).expanduser().resolve()
-    prom_dir = (prometheus_dir or config_dir_path()).expanduser().resolve()
-    root_dir = Path(resolved.anchor or "/")
-
-    if resolved == root_dir:
-        raise ValueError(f"Refused library path {resolved}: filesystem root is forbidden")
-    if resolved == home_dir:
-        raise ValueError(f"Refused library path {resolved}: $HOME itself is forbidden")
-
-    forbidden: tuple[tuple[str, Path], ...] = (
-        ("~/.ssh", (home_dir / ".ssh").resolve()),
-        ("~/.secrets", (home_dir / ".secrets").resolve()),
-        ("Prometheus config dir", prom_dir),
-    )
-    for label, target in forbidden:
-        if resolved == target or resolved.is_relative_to(target):
-            raise ValueError(
-                f"Refused library path {resolved}: inside forbidden {label} ({target})"
-            )
-        if target.is_relative_to(resolved):
-            raise ValueError(
-                f"Refused library path {resolved}: contains forbidden {label} ({target})"
-            )
+    why = library_path_problem(resolved, home=home, prometheus_dir=prometheus_dir)
+    if why is not None:
+        raise ValueError(f"Refused library path {resolved}: {why}")
     return resolved
 
 
-def resolve_libraries(config: dict | None = None) -> list[ReferenceLibrary]:
+def resolve_libraries(config: dict | None = None, *, errors: list[str] | None = None) -> list[ReferenceLibrary]:
     """Resolve read-only Reference Libraries from ``libraries:`` or ``vault.root``.
 
-    Pure: does not mutate process globals and never creates directories.
+    Pure: does not mutate process globals and never creates directories. A bad entry raises ``ValueError``;
+    with *errors*, it is left out and its reason appended instead, so the daemon and the CLI both start with
+    the libraries that are fine and say which were not attached.
     """
     raw_libs = (config or {}).get("libraries")
     out: list[ReferenceLibrary] = []
@@ -553,37 +598,46 @@ def resolve_libraries(config: dict | None = None) -> list[ReferenceLibrary]:
 
     if isinstance(raw_libs, list) and raw_libs:
         for entry in raw_libs:
-            if not isinstance(entry, dict):
+            try:
+                lib = _library_entry(entry, seen)
+            except ValueError as exc:
+                if errors is None:
+                    raise
+                errors.append(str(exc))
                 continue
-            if entry.get("enabled", True) is False:
-                continue
-            name = str(entry.get("name") or "").strip().lower()
-            if not _LIBRARY_NAME_RE.match(name):
-                raise ValueError(
-                    f"Invalid reference library name {name!r}: must match {_LIBRARY_NAME_RE.pattern}"
-                )
-            if name in seen:
-                raise ValueError(f"Duplicate reference library name: {name!r}")
-            raw_path = entry.get("path")
-            if not raw_path:
-                raise ValueError(f"Reference library {name!r} is missing required 'path'")
-            validated_path = validate_library_path(str(raw_path))
-            out.append(
-                ReferenceLibrary(
-                    name=name,
-                    path=validated_path,
-                    description=str(entry.get("description") or "").strip(),
-                    sensitive=bool(entry.get("sensitive", True)),
-                )
-            )
-            seen.add(name)
+            if lib is not None:
+                out.append(lib)
+                seen.add(lib.name)
 
-    if out:
+    if out or (isinstance(raw_libs, list) and raw_libs):
+        # Libraries were configured: what is valid of them, and never the default vault in their place.
         return out
 
     # Backwards-compatible single-vault fallback (sensitive by default unless explicitly false)
-    vault_sensitive = bool(((config or {}).get("vault") or {}).get("sensitive", True))
+    vault_sensitive = ((config or {}).get("vault") or {}).get("sensitive", True) is not False
     return [ReferenceLibrary(name="default", path=resolve_vault_root(config), sensitive=vault_sensitive)]
+
+
+def _library_entry(entry: object, seen: set[str]) -> ReferenceLibrary | None:
+    """One ``libraries:`` entry, validated; None for a disabled or non-mapping entry."""
+    if not isinstance(entry, dict) or entry.get("enabled", True) is False:
+        return None
+    name = str(entry.get("name") or "").strip().lower()
+    if not _LIBRARY_NAME_RE.match(name):
+        raise ValueError(f"Invalid reference library name {name!r}: must match {_LIBRARY_NAME_RE.pattern}")
+    if name in _RESERVED_LIBRARY_NAMES:
+        raise ValueError(f"Reference library name {name!r} is reserved")
+    if name in seen:
+        raise ValueError(f"Duplicate reference library name: {name!r}")
+    raw_path = entry.get("path")
+    if not raw_path:
+        raise ValueError(f"Reference library {name!r} is missing required 'path'")
+    return ReferenceLibrary(
+        name=name,
+        path=validate_library_path(str(raw_path)),
+        description=str(entry.get("description") or "").strip(),
+        sensitive=entry.get("sensitive", True) is not False,
+    )
 
 
 def get_libraries() -> list[ReferenceLibrary]:

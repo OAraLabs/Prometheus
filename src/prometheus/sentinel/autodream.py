@@ -67,7 +67,7 @@ class AutoDreamEngine:
         self._budget_tokens = cfg.get("dream_budget_tokens", 2000)
         self._auto_fix_wiki = cfg.get("auto_fix_wiki", True)
         self._synthesis_enabled = cfg.get("synthesis_enabled", True)
-        self._wiki_synthesis_enabled = cfg.get("wiki_synthesis_enabled", True)
+        self._wiki_synthesis_enabled = cfg.get("wiki_synthesis_enabled", False)
 
         self._dreaming = False
         self._last_cycle: float = 0.0

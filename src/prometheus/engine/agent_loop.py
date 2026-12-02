@@ -1156,6 +1156,38 @@ def resolve_run_advertisement(
 ) -> RunAdvertisement:
     """The tools a run is offered and the profile it is limited to, by the run-start rules.
 
+    A HELD run's profile is worked out first and is in effect (``RUN_PROFILE``) while the schemas are built: a
+    tool whose description depends on who is asking (``vault_search``'s library catalog leaves out sensitive
+    libraries on a held run) describes itself to the held run. It is reset before this returns.
+    """
+    hold = (_run_hold(context.profile_resolver, effective_session_id, record_session_id)
+            if context.profile_resolver is not None else None)
+    if hold is None:
+        return _resolve_run_advertisement(
+            context, tools_enabled=tools_enabled, effective_session_id=effective_session_id,
+            record_session_id=record_session_id, quiet=quiet, hold=None)
+    from prometheus.config.profiles import RUN_PROFILE
+
+    token = RUN_PROFILE.set(hold)  # type: ignore[arg-type]
+    try:
+        return _resolve_run_advertisement(
+            context, tools_enabled=tools_enabled, effective_session_id=effective_session_id,
+            record_session_id=record_session_id, quiet=quiet, hold=hold)
+    finally:
+        RUN_PROFILE.reset(token)
+
+
+def _resolve_run_advertisement(
+    context: "LoopContext",
+    *,
+    tools_enabled: bool,
+    effective_session_id: str | None,
+    record_session_id: str | None,
+    quiet: bool,
+    hold: object | None,
+) -> RunAdvertisement:
+    """:func:`resolve_run_advertisement`, with the run's hold already worked out.
+
     Moved verbatim out of ``_run_loop``, which calls it once per run (after routing, before the round loop) and
     applies its two side effects itself: ``RUN_PROFILE`` and the stub catalog's state. Pure otherwise, so
     ``GET /api/sessions/{id}/toolsets`` (tools/toolsets.py) asks the very same question for a chat's next run.
@@ -1186,8 +1218,7 @@ def resolve_run_advertisement(
     active_profile = None
     # A HELD run first (a device the operator holds to a profile): its profile limits what the run is offered
     # AND what it may call, with no fallback that widens it, whether or not tools are advertised this run.
-    _hold = (_run_hold(context.profile_resolver, effective_session_id, record_session_id)
-             if context.profile_resolver is not None else None)
+    _hold = hold
     if _hold is not None:
         active_profile = _hold
         if tool_schema:
@@ -2392,7 +2423,9 @@ async def _run_loop(
         )
         if _latest_user_text:
             try:
-                _recall_block = context.memory_recall.recall(_latest_user_text)
+                _arecall = getattr(context.memory_recall, "arecall", None)
+                _recall_block = (await _arecall(_latest_user_text) if callable(_arecall)
+                                 else context.memory_recall.recall(_latest_user_text))
             except Exception:
                 _recall_block = ""
                 log.warning(
