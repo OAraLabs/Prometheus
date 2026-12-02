@@ -31,7 +31,14 @@ from prometheus.version import package_version
 from prometheus.web.bind import DEFAULT_BIND
 from prometheus.web.loopback import is_loopback_address, is_loopback_host_header
 from prometheus.web.tailscale_serve import serve_settings
-from prometheus.web.session_scope import Scope, SessionAccess, event_session_id, scope_for, session_exists
+from prometheus.web.session_scope import (
+    APPROVAL_SIGNAL_TYPES,
+    Scope,
+    SessionAccess,
+    event_session_id,
+    scope_for,
+    session_exists,
+)
 from prometheus.utils.file_extract import attachment_note, image_block, upload_block
 
 logger = logging.getLogger(__name__)
@@ -219,7 +226,7 @@ def _relayed_by_serve(connection: Any, headers: Any, serve: Any) -> bool:
 
 
 #: The frames that carry a tool call awaiting approval (``serialize_pending`` / its resolution).
-_APPROVAL_FRAMES = frozenset({"approval_pending", "approval_resolved"})
+_APPROVAL_FRAMES = APPROVAL_SIGNAL_TYPES
 
 
 def _final_text(event: Any) -> str:
@@ -2963,25 +2970,9 @@ class WebSocketBridge:
     })
 
     def _approval_frame_visible(self, ws: Any, event: dict[str, Any]) -> bool:
-        """May this socket be told about this approval request?
-
-        An ordinary approval frame names no session (its shape is Beacon's and does not change), so
-        ``frame_visible`` calls it daemon-level. It is not: it carries a tool call's name, description, extents and
-        arguments. The operator's socket gets every one; a scoped device's socket gets the ones raised in a
-        session it owns. A request the queue does not know, or no queue at all, is withheld from a scoped socket:
-        unknown is not daemon-level. (A desktop prompt does name its session, so ``frame_visible`` has always
-        sent it to that session's owner alone; a mark changes who may ANSWER one, not who is told.)
-        """
-        scope = self._scope(ws)
-        if scope.unrestricted:
-            return True
-        queue = self.approval_queue
-        request_id = (event.get("payload") or {}).get("request_id")
-        origin = queue.origin_of(request_id) if queue is not None and isinstance(request_id, str) else None
-        if origin is None:
-            return False
-        session_id = origin[0]
-        return bool(session_id and self._access.owns(scope, session_id))
+        """May this socket be told about this approval request? The one rule, shared with the stored
+        feeds: ``SessionAccess.approval_visible``."""
+        return self._access.approval_visible(self._scope(ws), event, self.approval_queue)
 
     def _wants(self, ws: Any, event: dict[str, Any]) -> bool:
         """Does this socket's subscribe filter admit this event?
