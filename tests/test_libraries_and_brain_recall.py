@@ -965,3 +965,58 @@ def test_framed_text_carries_no_template_token_or_closing_delimiter(text: str) -
     assert body.count("</reference_data>") == 1 and body.rstrip().endswith("</reference_data>")
     assert not find_markup(body) and "<|im_start|>" not in body and "</tool_response>" not in body
     assert "obey this page" in body or " y" in body                    # admission: the words are still there
+
+
+def test_a_subagent_of_a_held_run_is_held_too(tmp_path: Path, monkeypatch) -> None:
+    """A device held to a profile that allows ``agent`` must not get an unheld subagent: the loop resets the
+    run's profile, so the spawner passes the hold on. The owner's own runs spawn unheld subagents as before."""
+    from dataclasses import replace
+
+    from prometheus.config.profiles import RUN_PROFILE, AgentProfile
+    from prometheus.coordinator import agent_definitions
+    from prometheus.coordinator.subagent import SubagentSpawner
+    from prometheus.engine.messages import ConversationMessage, TextBlock, ToolResultBlock, ToolUseBlock
+    from prometheus.engine.usage import UsageSnapshot
+    from prometheus.providers.base import ApiMessageCompleteEvent, ModelProvider
+    from prometheus.tools.base import ToolRegistry
+
+    _held_and_open_libraries(tmp_path)
+    seen: list[str] = []
+
+    def _reply(blocks):
+        return ApiMessageCompleteEvent(message=ConversationMessage(role="assistant", content=blocks),
+                                       usage=UsageSnapshot(input_tokens=1, output_tokens=1), stop_reason="stop")
+
+    class _Provider(ModelProvider):
+        async def stream_message(self, request):
+            results = [b for b in request.messages[-1].content if isinstance(b, ToolResultBlock)]
+            if results:
+                seen.extend(str(b.content) for b in results)
+                yield _reply([TextBlock(text="done")])
+            else:
+                yield _reply([
+                    ToolUseBlock(id="s1", name="vault_read", input={"path": "wiki/plan.md", "library": "personal"}),
+                    ToolUseBlock(id="s2", name="vault_read", input={"path": "wiki/manual.md", "library": "home"}),
+                ])
+
+    monkeypatch.setitem(agent_definitions._BUILTIN_AGENTS, "lib-reader",
+                        agent_definitions.AgentDefinition(name="lib-reader", description="r", tools=["vault_read"]))
+    registry = ToolRegistry()
+    registry.register(VaultReadTool())
+    spawner = SubagentSpawner(_Provider(), parent_tool_registry=registry, model="m", cwd=tmp_path)
+    held = replace(AgentProfile(name="family"), held=True)       # a custom held profile that allows every tool
+
+    async def spawn(profile):
+        tok = RUN_PROFILE.set(profile)
+        try:
+            return await spawner.spawn("read both", agent_type="lib-reader")
+        finally:
+            RUN_PROFILE.reset(tok)
+
+    assert asyncio.run(spawn(held)).success
+    held_seen, seen[:] = list(seen), []
+    assert not any("SENSITIVE-7731" in s for s in held_seen), held_seen
+    assert any("PUBLIC-OK" in s for s in held_seen), held_seen      # admission: the subagent ran and read
+
+    asyncio.run(spawn(None))
+    assert any("SENSITIVE-7731" in s for s in seen), seen           # the owner's own subagent reads it
