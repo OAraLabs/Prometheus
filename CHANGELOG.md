@@ -4,6 +4,7 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+- Blackboard: delegation chain telemetry (`blackboard.delegation_chain.enabled`, experimental, off by default). Adds two nullable columns to `tool_calls` — `acting_agent` and `delegated_by` — populated at record time from run-scoped contextvars (`RUN_ACTING`, `RUN_DELEGATED`). With `blackboard.delegation_chain.enabled: true` (literal true only), daemon turns record `acting_agent: "agent:<system.name>"` and `delegated_by: "owner"`, and spawned subagents record `acting_agent: "subagent:<id>"` and `delegated_by: "<parent acting_agent>"`. Off (the shipped default): both columns stay `NULL`; pre-existing rows are never backfilled. Protocol: `docs/contracts/blackboard.md` §10.
 - Profiles: a subagent started by a held run, or by a run whose profile limits its tools, now runs under that profile. Before, only its tool list was limited and its own run had no profile, so it could start a worker process (which has every tool) and skipped the held-run checks.
 
 ## 0.9.28 (2026-12-01)

@@ -712,6 +712,16 @@ class LoopContext:
     permission_prompt: PermissionPrompt | None = None
     ask_user_prompt: AskUserPrompt | None = None
     tool_metadata: dict[str, object] | None = None
+    # Delegation chain (blackboard protocol §10, experimental, off by
+    # default): who this run's agent IS and who granted it the turn. Set by
+    # the surface that builds the context (the daemon reads
+    # blackboard.delegation_chain; a subagent spawner names the parent).
+    # None = the feature is off or the surface has no identity to give —
+    # the telemetry rows then carry NULL, exactly as before. The loop
+    # publishes them to RUN_ACTING / RUN_DELEGATED around the run so every
+    # tool_calls row records who acted and who granted it.
+    acting_agent: str | None = None
+    delegated_by: str | None = None
     # Sprint 10: Model Router + Divergence Detector
     model_router: object | None = None
     divergence_detector: object | None = None
@@ -1760,6 +1770,14 @@ async def run_loop(
     from prometheus.config.profiles import RUN_PROFILE as _RUN_PROFILE
     _profile_token = _RUN_PROFILE.set(None)
     _session_token = _RUN_SESSION.set(None if ephemeral else recorded_session_id)
+    # Delegation chain (blackboard protocol §10): publish who acts and who
+    # granted, ONLY when the context carries them (the surface sets them
+    # only when blackboard.delegation_chain.enabled is true). None otherwise
+    # — the telemetry rows carry NULL exactly as before. Reset in the same
+    # finally as RUN_SESSION, on every exit path.
+    from prometheus.engine.tool_context import RUN_ACTING as _RUN_ACTING, RUN_DELEGATED as _RUN_DELEGATED
+    _acting_token = _RUN_ACTING.set(context.acting_agent)
+    _delegated_token = _RUN_DELEGATED.set(context.delegated_by)
     # Gateway trust: a turn a group member asked for teaches nothing (training pairs read it; tools get it below).
     from prometheus.engine.tool_context import TURN_TRUST as _TURN_TRUST, turn_trust_of as _turn_trust_of
     _turn_trust_token = _TURN_TRUST.set(_turn_trust_of(messages))
@@ -1825,6 +1843,8 @@ async def run_loop(
         _RUN_CATALOG.reset(_catalog_token)
         _RUN_PROFILE.reset(_profile_token)
         _RUN_SESSION.reset(_session_token)
+        _RUN_ACTING.reset(_acting_token)
+        _RUN_DELEGATED.reset(_delegated_token)
         _TURN_TRUST.reset(_turn_trust_token)
         if turn_key is not None:
             try:
@@ -6593,12 +6613,18 @@ class AgentLoop:
         checkpoint_store: object | None = None,
         fallback: object | None = None,
         output_caps: object | None = None,
+        acting_agent: str | None = None,
+        delegated_by: str | None = None,
     ) -> None:
         self._provider = provider
         # SPRINT-provider-fallback: where a terminal provider failure degrades to.
         self._fallback = fallback
         # Per-model output caps (LoopContext.output_caps).
         self._output_caps = output_caps
+        # Delegation chain (blackboard protocol §10): the surface sets these
+        # only when the feature is enabled; None otherwise.
+        self._acting_agent = acting_agent
+        self._delegated_by = delegated_by
         self._model = model
         self._tool_result_max = tool_result_max
         self._compactor = compactor
@@ -6782,6 +6808,8 @@ class AgentLoop:
             post_result_hooks=self._post_result_hooks,
             tool_loader=self._tool_loader,
             tool_metadata=self._tool_metadata,
+            acting_agent=self._acting_agent,
+            delegated_by=self._delegated_by,
             session_id=session_id,
             session_state=session_state,
             file_mutation_verifier=self._file_mutation_verifier,
