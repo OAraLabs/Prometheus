@@ -324,10 +324,9 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
     "xai": {
         "provider": "xai",
         "api_key_env": "XAI_API_KEY",
-        # grok-4.5 must be requested EXPLICITLY: probed 2026-07-10 on the
-        # SuperGrok OAuth surface, "grok-3"/"grok-4"/"grok-4-latest" are all
-        # silently served as grok-4.3; only "grok-4.5" gets the newest model.
-        "model": "grok-4.5",
+        # The newest grok must be requested by its EXACT name: probed 2026-07-10 on the SuperGrok OAuth surface,
+        # "grok-3"/"grok-4"/"grok-4-latest" were all silently served as grok-4.3. grok-4.7: probed 2026-12-02 on the SuperGrok OAuth surface: the response's reported model was grok-4.7 for "grok-4.7" and grok-4.5 for "grok-4.5", while "grok-4-latest" is still served as grok-4.3.
+        "model": "grok-4.7",
     },
     # -- CLOUD EXPANSION (2026-07) --
     "deepseek": {
@@ -385,8 +384,8 @@ SLASH_COMMAND_NAMES: tuple[str, ...] = (
 # Models tab nothing to offer, which defeats the point: the tab becomes a
 # provider switcher rather than a model switcher. Every entry below is a model
 # the provider's OWN model-list page carries (verified 2026-09-21), so a preset
-# should be single-entry only when there is a documented reason — xai is the
-# one such case, and it says why.
+# should be single-entry only when there is a documented reason (none is
+# today; xai was until it gained a second name served as itself, 2026-12-02).
 #
 # THESE LISTS ARE DELIBERATELY CONSERVATIVE. They carry only names verified
 # against provider docs at the time of writing, because a wrong name is a
@@ -445,9 +444,13 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         "qwen3.8-flash",
         "qwen3.7-plus",
     ),
-    # xai is intentionally single-entry: "grok-3"/"grok-4"/"grok-4-latest" are
-    # silently served as grok-4.3 on the OAuth surface (probed 2026-07-10), so
-    # offering them would be offering models the user does not actually get.
+    # xai offers only EXACT names a probe saw served as themselves: "grok-3"/"grok-4"/"grok-4-latest" are silently
+    # served as grok-4.3 on the OAuth surface (probed 2026-07-10, again 2026-12-02), so offering them would be offering
+    # models the user does not actually get. grok-4.7 and grok-4.5 each reported their own name (2026-12-02).
+    "xai": (
+        "grok-4.7",
+        "grok-4.5",
+    ),
 }
 
 # Separator between a preset key and a specific model in a catalog key

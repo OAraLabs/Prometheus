@@ -4,6 +4,7 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+- Models, xAI: the default is now `grok-4.7`, and the model picker lists both `grok-4.7` and `grok-4.5`. Each name was checked on 2026-12-02: the response reported the model asked for. `grok-4.5` is priced at $2/$6 per million input/output tokens, not the old $3/$15 placeholder, with the long-prompt rate ($4/$12) above 200K tokens. `grok-4.7` has a 500K context window.
 - Profiles: a subagent started by a held run, or by a run whose profile limits its tools, now runs under that profile. Before, only its tool list was limited and its own run had no profile, so it could start a worker process (which has every tool) and skipped the held-run checks.
 
 ## 0.9.28 (2026-12-01)

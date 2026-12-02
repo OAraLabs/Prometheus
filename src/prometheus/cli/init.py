@@ -347,7 +347,7 @@ _CLOUD_FAST_PROVIDERS: dict[str, tuple[str, str, int]] = {
     # CLOUD_DEFAULTS' and OVERRIDE_PRESETS' (tests/test_model_catalog_consistency.py holds the three together); the
     # budget is the wizard's (setup_wizard.PROVIDER_EFFECTIVE_LIMITS).
     "gemini": ("GEMINI_API_KEY", "gemini-3.5-flash-lite", 64000),
-    "xai": ("XAI_API_KEY", "grok-4.5", 64000),
+    "xai": ("XAI_API_KEY", "grok-4.7", 64000),
 }
 
 
