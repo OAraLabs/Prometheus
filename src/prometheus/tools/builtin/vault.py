@@ -29,6 +29,19 @@ outside the tree, so a naive resolve-and-read would happily follow it out.
 ``_confine`` refuses that, and the test suite exercises the actual symlink
 where it exists rather than a synthetic stand-in.
 
+THE ROOT IS PINNED, AND THE FLOOR STILL HOLDS. These tools run inside the
+daemon, outside the shell's Seatbelt or AppArmor floor, and the gate does not
+check ``vault_read``'s path (it confines itself). So the root cannot be found
+again on every call: a shell that can write the folder holding the vault could
+put a link to a protected folder in its place. The first use records the
+root's resolved path and its device and inode (the tools also do it when they
+are built, at boot), and a later call refuses a root that has changed until
+the process restarts. Every path, the root included, is checked against the
+read floor (``safe_fs.read_floor_entries``: the gate's denied paths and the
+credential floor), and files and folders are opened from ``/`` without
+following a link (``safe_fs``), so a folder swapped after the check is refused
+rather than followed.
+
 FAILS LOUD. An absent or unreadable vault root returns an error naming the
 resolved path and the config key that sets it. A search that matches nothing
 says so AND states what it did not cover — the ``wiki/`` scope, and the
@@ -56,13 +69,18 @@ read into a jump instead of a crawl.
 from __future__ import annotations
 
 import logging
+import os
 import re
+import stat
+import time
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from prometheus.config.paths import get_vault_root
 from prometheus.permissions.path_schema import PATH_FIELD_READ
+from prometheus.security import safe_fs
+from prometheus.security.path_guard import denying_entry
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
 
 log = logging.getLogger(__name__)
@@ -73,6 +91,10 @@ log = logging.getLogger(__name__)
 _NON_CONTENT_DIRS: frozenset[str] = frozenset({
     ".git", ".venv", ".githooks", "__pycache__", ".pytest_cache",
 })
+
+# The vault root each configured location resolved to the first time this
+# process used it: configured path -> (resolved path, (st_dev, st_ino)).
+_ROOT_PINS: dict[str, tuple[Path, tuple[int, int]]] = {}
 
 # Search is scoped to the compiled knowledge tree, per the vault's own §5
 # query procedure: read the index, drill into pages, and escalate to raw/ only
@@ -168,27 +190,79 @@ class VaultRootUnavailable(Exception):
         )
 
 
+# The read floor's entries, kept for a moment: a search checks every page, and building the list resolves
+# several paths each time (3,000 pages went from 0.2 s to 0.7 s without this).
+_FLOOR_TTL = 2.0
+_floor_cache: tuple[float, tuple[str, ...]] | None = None
+
+
+def _floor_entries() -> tuple[str, ...]:
+    global _floor_cache
+    now = time.monotonic()
+    if _floor_cache is None or now - _floor_cache[0] > _FLOOR_TTL:
+        _floor_cache = (now, tuple(safe_fs.read_floor_entries()))
+    return _floor_cache[1]
+
+
+def _floored(path: Path) -> str | None:
+    """The read-floor entry that refuses *path* (resolved), or None."""
+    return denying_entry(path, _floor_entries())
+
+
 def _require_root() -> Path:
-    """Return the vault root, or raise :class:`VaultRootUnavailable`."""
+    """Return the vault root, or raise :class:`VaultRootUnavailable`.
+
+    The root is pinned: the first call records where it resolved and that
+    directory's device and inode, and a later call refuses a root that has
+    changed since. A root under the read floor is refused outright.
+    """
     root = get_vault_root()
     try:
         resolved = root.resolve()
     except OSError as exc:
         raise VaultRootUnavailable(root, f"path could not be resolved ({exc})") from exc
-    if not resolved.exists():
-        raise VaultRootUnavailable(root, "no such directory")
-    if not resolved.is_dir():
-        raise VaultRootUnavailable(root, "path exists but is not a directory")
     try:
-        next(resolved.iterdir(), None)
+        st = os.stat(resolved, follow_symlinks=False)
+    except FileNotFoundError:
+        raise VaultRootUnavailable(root, "no such directory") from None
+    except OSError as exc:
+        raise VaultRootUnavailable(root, f"directory is not readable ({exc})") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise VaultRootUnavailable(root, "path exists but is not a directory")
+    entry = _floored(resolved)
+    if entry is not None:
+        raise VaultRootUnavailable(
+            root, f"it resolves to {resolved}, which Prometheus never reads for a tool ({entry})")
+    identity = (st.st_dev, st.st_ino)
+    pin = _ROOT_PINS.setdefault(str(root), (resolved, identity))
+    if pin != (resolved, identity):
+        what = (f"the folder at {resolved} was replaced by another one" if pin[0] == resolved
+                else f"it was {pin[0]}, now {resolved}")
+        raise VaultRootUnavailable(
+            root,
+            f"the vault root changed after this process first used it ({what}); "
+            f"restart Prometheus to use the new folder")
+    try:
+        safe_fs.list_dir(resolved)
     except OSError as exc:
         raise VaultRootUnavailable(root, f"directory is not readable ({exc})") from exc
     return resolved
 
 
+def pin_vault_root() -> None:
+    """Pin the configured vault root now, if there is one (the tools call this
+    when they are built, at boot). Quiet: a missing vault is reported when a
+    tool is used."""
+    try:
+        _require_root()
+    except (VaultRootUnavailable, OSError):
+        pass
+
+
 def _is_excluded(rel: Path) -> bool:
-    """True if any component names a non-content directory."""
-    return any(part in _NON_CONTENT_DIRS for part in rel.parts)
+    """True if any component names a non-content directory. Compared without
+    case: on a disk that ignores case, ``.GIT/config`` is ``.git/config``."""
+    return any(part.casefold() in _NON_CONTENT_DIRS for part in rel.parts)
 
 
 def _confine(root: Path, candidate: Path) -> Path:
@@ -218,7 +292,18 @@ def _confine(root: Path, candidate: Path) -> Path:
             f"path is inside a non-content directory ({rel}) — the brain vault "
             f"tools read compiled knowledge and sources, not git or venv internals"
         )
+    entry = _floored(resolved)
+    if entry is not None:
+        raise ValueError(f"{rel} is a path Prometheus never reads for a tool ({entry}) — refused")
     return resolved
+
+
+def _read_page(root: Path, candidate: Path) -> str:
+    """The text of *candidate*, confined to *root* and opened without following
+    a link (``safe_fs``): a folder swapped for a link after the check fails the
+    open. Raises ``ValueError`` when confinement refuses, ``OSError`` when the
+    file cannot be read."""
+    return safe_fs.read_text(_confine(root, candidate), errors="replace")
 
 
 def _count_raw_sources(root: Path) -> int:
@@ -226,15 +311,23 @@ def _count_raw_sources(root: Path) -> int:
 
     The miss message quotes this figure, and a hardcoded one becomes a lie the
     first time an ingest runs — the same class as a config key asserting a
-    control nobody maintains. Only walked on the miss path.
+    control nobody maintains. Only walked on the miss path. ``raw/`` must be
+    the vault's own folder (a link out of the vault counts as nothing), and
+    the walk follows no link, so it never counts or wanders outside the vault.
     """
     raw = root / _RAW_SUBDIR
-    if not raw.is_dir():
-        return 0
     try:
-        return sum(1 for p in raw.rglob("*") if p.is_file())
+        st = os.stat(raw, follow_symlinks=False)
     except OSError:
         return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return 0
+    count = 0
+    for _dirpath, _dirs, files in os.walk(raw, followlinks=False):
+        count += len(files)
+        if count >= 100_000:
+            break
+    return count
 
 
 def _keywords(query: str) -> set[str]:
@@ -256,18 +349,15 @@ def _inside(root: Path, candidate: Path) -> Path | None:
         return None
 
 
-def _index_candidates(wiki: Path, words: set[str]) -> list[tuple[int, str, str]]:
+def _index_candidates(root: Path, wiki: Path, words: set[str]) -> list[tuple[int, str, str]]:
     """Score ``index.md`` entries by keyword overlap → (score, name, relpath).
 
     Index-first, the way the vault's own §5 query procedure and the compile
     agents navigate: *"Read wiki/index.md first. Drill into linked pages."*
     """
-    index = wiki / "index.md"
-    if not index.is_file():
-        return []
     try:
-        text = index.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = _read_page(root, wiki / "index.md")
+    except (OSError, ValueError):
         return []
     scored: list[tuple[int, str, str]] = []
     for line in text.splitlines():
@@ -300,11 +390,9 @@ def _content_matches(
         # rglob yields symlinks. Reading one followed it out of the vault and
         # printed the target's contents — caught by
         # test_a_symlink_escape_is_not_reachable_through_search_either.
-        if _inside(root, path) is None:
-            continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text = _read_page(root, path)
+        except (OSError, ValueError):
             continue
         low = text.lower()
         hits = sum(low.count(w) for w in words)
@@ -352,7 +440,7 @@ def _frontmatter_end(text: str) -> int:
     return m.end() if m else 0
 
 
-def _context_for(page: Path, words: set[str]) -> list[str]:
+def _context_for(root: Path, page: Path, words: set[str]) -> list[str]:
     """Matching lines from *page* as ``@offset text``, padded with opening prose.
 
     Padding matters: an index hit means the query matched the page's TITLE or
@@ -368,8 +456,8 @@ def _context_for(page: Path, words: set[str]) -> list[str]:
     once. With the offset, the follow-up read is a jump, not a crawl.
     """
     try:
-        text = page.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = _read_page(root, page)
+    except (OSError, ValueError):
         return []
 
     body = _frontmatter_end(text)
@@ -429,6 +517,10 @@ class VaultSearchTool(BaseTool):
     find_me = ("search the brain vault", "search the second brain notes")
     example_call = {"query": "standing principles verification"}
 
+    def __init__(self) -> None:
+        super().__init__()
+        pin_vault_root()   # at boot, before any turn can move the root
+
     def is_read_only(self, arguments: VaultSearchInput) -> bool:
         del arguments
         return True
@@ -465,7 +557,7 @@ class VaultSearchTool(BaseTool):
 
         seen: set[str] = set()
         ranked: list[tuple[int, str, str]] = []
-        for score, name, rel in _index_candidates(wiki, words):
+        for score, name, rel in _index_candidates(root, wiki, words):
             # An index entry is an untrusted path: index.md is a file like any
             # other, and "[x](../../../etc/passwd)" is a traversal wearing a
             # label. Confine before the page is ever opened.
@@ -505,7 +597,7 @@ class VaultSearchTool(BaseTool):
         shown = 0
         for score, name, rel in ranked[:_MAX_PAGES]:
             block = [f"## {name}  [{_SEARCH_SUBDIR}/{rel}]  (score {score})"]
-            block += [f"    {c}" for c in _context_for(wiki / rel, words)]
+            block += [f"    {c}" for c in _context_for(root, wiki / rel, words)]
             block.append("")
             text = "\n".join(block)
             if len(text) > budget:
@@ -683,6 +775,10 @@ class VaultReadTool(BaseTool):
     find_me = ("read a file from the brain vault", "open a vault note")
     example_call = {"path": "wiki/index.md"}
 
+    def __init__(self) -> None:
+        super().__init__()
+        pin_vault_root()   # at boot, before any turn can move the root
+
     def is_read_only(self, arguments: VaultReadInput) -> bool:
         del arguments
         return True
@@ -717,7 +813,7 @@ class VaultReadTool(BaseTool):
         except ValueError as exc:
             return ToolResult(output=f"Refused: {exc}", is_error=True)
 
-        if not resolved.exists():
+        if not safe_fs.exists(resolved):
             return ToolResult(
                 output=(
                     f"No such file in the brain vault: {raw_path}\n"
@@ -728,11 +824,12 @@ class VaultReadTool(BaseTool):
             )
         if resolved.is_dir():
             try:
-                entries = sorted(
-                    p.name + ("/" if p.is_dir() else "")
-                    for p in resolved.iterdir()
-                    if not _is_excluded(p.relative_to(root))
-                )
+                entries = [
+                    name + ("/" if is_dir else "")
+                    for name, is_dir in safe_fs.list_dir(resolved)
+                    if not _is_excluded((resolved / name).relative_to(root))
+                    and _floored(resolved / name) is None
+                ]
             except OSError as exc:
                 return ToolResult(
                     output=f"Directory is not readable: {raw_path} ({exc})",
@@ -744,7 +841,7 @@ class VaultReadTool(BaseTool):
             )
 
         try:
-            text = resolved.read_text(encoding="utf-8", errors="replace")
+            text = safe_fs.read_text(resolved, errors="replace")
         except OSError as exc:
             return ToolResult(
                 output=f"Could not read {raw_path}: {exc}", is_error=True,

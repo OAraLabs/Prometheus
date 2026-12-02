@@ -33,6 +33,7 @@ from prometheus.web.public_routes import is_public_route
 from prometheus.web.pause_routes import paused_response, register_pause_routes
 from prometheus.web.serving import bound_port
 from prometheus.web.session_scope import (
+    APPROVAL_SIGNAL_TYPES,
     Scope,
     SessionAccess,
     scope_for,
@@ -4120,6 +4121,26 @@ def create_app(
 
     # ── Events (SignalBus Persistence sprint) ──────────────────────
 
+    def _feed_row_visible(who: Scope, row: dict[str, Any]) -> bool:
+        """May *who* read this stored signal row? The WebSocket's rule, applied to the stored feeds.
+
+        A row that names a session goes to that session's owner. An approval row names none, yet it carries
+        another session's pending call (tool, description, extents, redacted arguments), so it goes through
+        ``SessionAccess.approval_visible`` exactly as the live frame does (GHSA-ff4g-4jxf-f2xr). Fails closed.
+        """
+        event = {"payload": row.get("payload")}
+        try:
+            if not _access.frame_visible(who, event):
+                return False
+            if row.get("signal_type") in APPROVAL_SIGNAL_TYPES:
+                return _access.approval_visible(who, event, getattr(app.state, "approval_queue", None))
+            return True
+        except Exception:
+            logger.warning("device scoping could not decide a stored %s row: withheld",
+                        row.get("signal_type"), exc_info=True)
+            return False
+
+
     @app.get("/api/events/recent")
     async def get_events_recent(
         request: Request,
@@ -4165,8 +4186,8 @@ def create_app(
         # Already shaped as the spec expects (dicts with id, timestamp,
         # signal_type, payload, source_subsystem). A device gets the rows that name
         # its sessions plus the daemon-level ones that name none, so it can come
-        # back with fewer than `limit` rows.
-        return [r for r in rows if _access.frame_visible(who, {"payload": r.get("payload")})]
+        # back with fewer than `limit` rows. An approval row is never daemon-level.
+        return [r for r in rows if _feed_row_visible(who, r)]
 
     # ── Activity feed (Polish sprint WS2) ──────────────────────────
     # Alias for /api/events/recent under the "activity" namespace. The
@@ -4186,7 +4207,7 @@ def create_app(
         # Same rule as /api/events/recent: a device's feed holds only its own sessions' events
         # and the daemon-level ones.
         who = _scope(request)
-        return [r for r in rows if _access.frame_visible(who, {"payload": r.get("payload")})]
+        return [r for r in rows if _feed_row_visible(who, r)]
 
     # ── Persona ────────────────────────────────────────────────────
 

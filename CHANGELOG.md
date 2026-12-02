@@ -4,6 +4,17 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+## 0.9.29 (2026-12-02)
+
+### Security advisories
+
+Two advisories are fixed in this release: [GHSA-f79m-vx66-x8h5](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-f79m-vx66-x8h5) (the vault tools followed a vault root replaced by a link) and [GHSA-ff4g-4jxf-f2xr](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-ff4g-4jxf-f2xr) (a scoped device could read other sessions' pending approval requests from the event feeds).
+
+- Security ([GHSA-f79m-vx66-x8h5](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-f79m-vx66-x8h5)), vault: `vault_read` and `vault_search` pin the vault root the first time it is used (its resolved path and its device and inode, recorded when the tools are built at boot); a root that has changed since is refused until the daemon restarts. A root or file under the read floor (the credentials folder, `~/.ssh` and the rest of the denied paths) is refused, files and folders are opened without following a link, a hard link to a floored file is refused, and `.git` and the other non-content folders are refused whatever their case.
+- Security, devices: a paired device with a scoped token could read other sessions' pending approval requests (tool, description, paths and redacted arguments) from `GET /api/events/recent` and `GET /api/activity/recent`. Approval rows in both feeds now follow the WebSocket's rule: a scoped device sees only its own sessions' requests ([GHSA-ff4g-4jxf-f2xr](https://github.com/OAraLabs/Prometheus/security/advisories/GHSA-ff4g-4jxf-f2xr)).
+
+### Also
+
 - Profiles: a subagent started by a held run, or by a run whose profile limits its tools, now runs under that profile. Before, only its tool list was limited and its own run had no profile, so it could start a worker process (which has every tool) and skipped the held-run checks.
 
 ## 0.9.28 (2026-12-01)

@@ -224,3 +224,87 @@ def test_the_composite_queue_asks_each_queue():
     assert both.origin_of("aaaa0001") == ("web:one", False) and both.origin_of("bbbb0001") == ("web:two", False)
     assert both.origin_of("zzzz0001") is None
 
+
+
+# ── the stored feeds (GHSA-ff4g-4jxf-f2xr) ───────────────────────────────────
+#
+# The bus stores every approval_pending/approval_resolved in signal_events, and /api/events/recent and
+# /api/activity/recent are open to scoped devices. They applied only frame_visible, and an ordinary approval
+# payload names no session, so every scoped device read every session's pending calls from them.
+
+_FEEDS = ("/api/events/recent", "/api/activity/recent")
+
+
+@pytest.fixture
+def feed_world(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from prometheus.sentinel.signals import SignalBus
+    from prometheus.telemetry import tracker
+    from prometheus.telemetry.tracker import ToolCallTelemetry
+    from tests.support.device_world import World
+
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(tmp_path))
+    world = World(tmp_path)
+    tel = ToolCallTelemetry(db_path=tmp_path / "telemetry.db")
+    monkeypatch.setattr(tracker, "get_telemetry_handle", lambda: tel)
+    queue = ApprovalQueue(security_gate=SecurityGate(mode=PermissionMode.DEFAULT, audit_logger=None))
+    queue.signal_bus = SignalBus(telemetry=tel, history_limit=100)
+    world.app.state.approval_queue = queue
+    return world, queue
+
+
+async def _raise(queue, request_id: str, session_id: str, marker: str) -> None:
+    action = PendingAction(request_id=request_id, tool_name="bash", description=f"run {marker}",
+                           session_id=session_id, arguments={"command": f"echo {marker}"})
+    queue._register(action)
+    await queue._emit("approval_pending", queue.serialize_pending(action))
+    await queue._emit("approval_resolved", {"request_id": request_id, "resolution": "denied",
+                                            "reason": f"no {marker}"})
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_device_reads_only_its_own_sessions_approvals_from_the_feeds(feed_world):
+    world, queue = feed_world
+    await _raise(queue, "feed0001", world.device_session("a"), "ALPHA-ONLY")
+    await _raise(queue, "feed0002", world.operator_session(), "OPERATOR-ONLY")
+
+    for path in _FEEDS:
+        a, b, op = (world.call(who, "GET", path) for who in ("a", "b", "op"))
+        assert a.status_code == b.status_code == op.status_code == 200, path
+        assert "ALPHA-ONLY" in a.text and "OPERATOR-ONLY" not in a.text, path
+        assert "ALPHA-ONLY" not in b.text and "OPERATOR-ONLY" not in b.text, path
+        assert "feed0001" not in b.text and "feed0002" not in b.text, path   # nor that a request exists
+        assert "ALPHA-ONLY" in op.text and "OPERATOR-ONLY" in op.text, path
+
+
+@pytest.mark.asyncio
+async def test_a_stored_approval_the_queue_no_longer_knows_is_withheld_from_scoped_devices(feed_world):
+    """After a restart the queue's origin log is empty, while the rows stay in signal_events."""
+    world, queue = feed_world
+    await _raise(queue, "feed0003", world.device_session("a"), "BEFORE-RESTART")
+    queue._origins.clear()
+
+    for path in _FEEDS:
+        assert "BEFORE-RESTART" not in world.call("a", "GET", path).text, path
+        assert "BEFORE-RESTART" in world.call("op", "GET", path).text, path
+
+
+@pytest.mark.asyncio
+async def test_with_no_queue_the_feeds_give_scoped_devices_no_approvals(feed_world):
+    world, queue = feed_world
+    await _raise(queue, "feed0004", world.device_session("a"), "NO-QUEUE")
+    world.app.state.approval_queue = None
+
+    for path in _FEEDS:
+        assert "NO-QUEUE" not in world.call("a", "GET", path).text, path
+
+
+@pytest.mark.asyncio
+async def test_other_daemon_level_rows_still_reach_scoped_devices(feed_world):
+    world, queue = feed_world
+    from prometheus.sentinel.signals import ActivitySignal
+
+    await queue.signal_bus.emit(ActivitySignal(kind="memory_updated", payload={"note": "DAEMON-LEVEL"},
+                                               source="test"))
+    for path in _FEEDS:
+        assert "DAEMON-LEVEL" in world.call("b", "GET", path).text, path
