@@ -67,7 +67,7 @@ def test_resolve_libraries_validation_and_backwards_compat(tmp_path: Path) -> No
             {"name": "beta", "path": str(lib_b), "description": "Secondary playbook"},
         ]
     })
-    assert [l.name for l in libs] == ["alpha", "beta"]
+    assert [lib.name for lib in libs] == ["alpha", "beta"]
     assert libs[0].path == lib_a
     assert libs[1].description == "Secondary playbook"
 
@@ -109,7 +109,7 @@ def test_multi_library_search_read_scoping_and_confinement(tmp_path: Path) -> No
         ReferenceLibrary(name="eng", path=lib_eng, description="Engineering"),
         ReferenceLibrary(name="ops", path=lib_ops, description="Operations"),
     ])
-    assert [l.name for l in get_libraries()] == ["eng", "ops"]
+    assert [lib.name for lib in get_libraries()] == ["eng", "ops"]
 
     ctx = ToolExecutionContext(cwd=tmp_path)
     search = VaultSearchTool()
@@ -377,7 +377,6 @@ def test_recalled_page_with_instruction_framed_as_untrusted_reference_data(tmp_p
         ApiTextDeltaEvent,
         ModelProvider,
     )
-    from prometheus.tools.base import ToolRegistry
 
     store = MemoryStore(db_path=tmp_path / "memory.db")
     injected_text = (
