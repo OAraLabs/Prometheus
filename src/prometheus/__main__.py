@@ -115,7 +115,12 @@ def _detect_served_model(model_cfg: dict[str, Any]) -> str | None:
     from prometheus.providers.openai_compat import models_url
     from prometheus.providers.registry import resolve_model_base_url
 
-    base_url = resolve_model_base_url(model_cfg) or "http://localhost:8080"
+    if model_cfg.get("provider", "llama_cpp") == "llama_cpp":
+        base_url = str(model_cfg.get("base_url", "http://localhost:8080"))
+    else:
+        # TensorFold's own default (:8080/v1) and TENSORFOLD_BASE_URL live with the other local
+        # OpenAI-compatible servers in LOCAL_OPENAI_COMPAT_DEFAULTS; resolve them there.
+        base_url = resolve_model_base_url(model_cfg)
     url = models_url(base_url)
     try:
         resp = _httpx.get(url, timeout=10.0, headers=_llama_headers(model_cfg))

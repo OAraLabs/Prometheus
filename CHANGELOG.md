@@ -4,6 +4,8 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+- Providers: TensorFold works as a local inference server (`provider: tensorfold`, default `http://localhost:8080/v1`, or `TENSORFOLD_BASE_URL`). `oara setup` and `backends:` tell it apart from llama.cpp on `:8080` by what its `/v1/models` answers (`owned_by: "tensorfold"`). The served model, its context window and whether it takes images are read from the same answer at startup. A TensorFold server started with `--api-key` works too: put the key in the env file as `TENSORFOLD_API_KEY` and name it in `model.api_key_env`.
+
 ## 0.9.28 (2026-12-01)
 
 ### Security advisories
