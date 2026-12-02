@@ -769,6 +769,7 @@ class WebSocketBridge:
         # mirror): on the bridge path it is refused before any session surface.
         identity = self._ws_identity.get(websocket)
         if identity is not None and getattr(identity, "platform", None) == "acp":
+            self._ws_identity.pop(websocket, None)
             await self._close_unauthorized(websocket, "acp device on the bridge path")
             return
 

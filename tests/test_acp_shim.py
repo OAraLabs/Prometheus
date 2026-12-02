@@ -367,3 +367,35 @@ def test_the_default_client_name_has_no_machine_name():
     import socket
 
     assert socket.gethostname().split(".")[0] not in name
+
+
+def test_wss_without_pin_uses_verified_ssl_context(monkeypatch):
+    import asyncio
+    import ssl
+    import websockets
+
+    seen_ssl: list[ssl.SSLContext | None] = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_connect(url, **kwargs):
+        seen_ssl.append(kwargs.get("ssl"))
+        raise _Stop()
+
+    monkeypatch.setattr(websockets, "connect", fake_connect)
+
+    # Without a pin: must use CA + hostname verification (never CERT_NONE).
+    with pytest.raises(_Stop):
+        asyncio.run(shim._connect_and_relay(shim.Relay(), "wss://example.com:8011", {"token": "t"}))
+    assert seen_ssl[-1] is not None
+    assert seen_ssl[-1].verify_mode == ssl.CERT_REQUIRED
+    assert seen_ssl[-1].check_hostname is True
+
+    # With a pin: uses _pinned_ssl_context (SPKI pin verified post-handshake).
+    with pytest.raises(_Stop):
+        asyncio.run(shim._connect_and_relay(
+            shim.Relay(), "wss://example.com:8011", {"token": "t", "tls_spki_sha256": "aa" * 32},
+        ))
+    assert seen_ssl[-1] is not None
+    assert seen_ssl[-1].verify_mode == ssl.CERT_NONE
