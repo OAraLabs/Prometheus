@@ -1,0 +1,28 @@
+post_install() {
+  cat <<'EOF'
+==> OAra Prometheus installed.
+    Quick start (Arch Linux / Omarchy):
+      1. oara setup --fast       # auto-detects Ollama / llama.cpp / LM Studio
+      2. systemctl --user daemon-reload
+      3. systemctl --user enable --now prometheus
+      4. oara doctor             # verify daemon, local models, and token
+
+    Omarchy optional web dashboard:
+      omarchy-webapp-install "Prometheus" "http://127.0.0.1:8005"
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> OAra Prometheus upgraded.
+    If the daemon is running as a user service, restart it to load the new release:
+      systemctl --user daemon-reload && systemctl --user restart prometheus
+EOF
+}
+
+pre_remove() {
+  cat <<'EOF'
+==> Remember to stop the user service if running:
+      systemctl --user disable --now prometheus
+EOF
+}
