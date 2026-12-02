@@ -2084,7 +2084,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": [
       [
@@ -2153,7 +2155,9 @@
        null,
        null,
        0,
-       "Wrote /tmp/prometheus-parity/ws/scratch/greeting.txt"
+       "Wrote /tmp/prometheus-parity/ws/scratch/greeting.txt",
+       null,
+       null
       ],
       [
        "<uuid:34>",
@@ -2227,7 +2231,9 @@
        null,
        null,
        0,
-       "hello parity---\nwidgets: 99"
+       "hello parity---\nwidgets: 99",
+       null,
+       null
       ],
       [
        "<uuid:35>",
@@ -2249,6 +2255,8 @@
        "<node>",
        "<turn:1>",
        0,
+       null,
+       null,
        null,
        null,
        null,

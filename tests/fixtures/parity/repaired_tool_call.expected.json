@@ -1923,7 +1923,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": [
       [
@@ -2001,7 +2003,9 @@
         }
        },
        0,
-       "     1\tthe answer file says: forty-two"
+       "     1\tthe answer file says: forty-two",
+       null,
+       null
       ],
       [
        "<uuid:33>",
@@ -2023,6 +2027,8 @@
        "<node>",
        "<turn:1>",
        0,
+       null,
+       null,
        null,
        null,
        null,

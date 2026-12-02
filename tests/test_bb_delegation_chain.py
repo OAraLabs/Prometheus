@@ -244,7 +244,11 @@ def test_subagent_propagates_delegation_chain_only_when_parent_active(tmp_path: 
             t_act = RUN_ACTING.set("agent:prometheus")
             t_del = RUN_DELEGATED.set("owner")
             try:
-                return await spawner.spawn("probe", agent_type="prober")
+                res = await spawner.spawn("probe", agent_type="prober")
+                # Child's finally must restore the parent's delegation context intact
+                assert RUN_ACTING.get() == "agent:prometheus"
+                assert RUN_DELEGATED.get() == "owner"
+                return res
             finally:
                 RUN_ACTING.reset(t_act)
                 RUN_DELEGATED.reset(t_del)
