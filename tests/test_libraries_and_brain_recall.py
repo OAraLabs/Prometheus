@@ -981,6 +981,7 @@ def test_a_subagent_of_a_held_run_is_held_too(tmp_path: Path, monkeypatch) -> No
 
     _held_and_open_libraries(tmp_path)
     seen: list[str] = []
+    catalogs: list[str] = []
 
     def _reply(blocks):
         return ApiMessageCompleteEvent(message=ConversationMessage(role="assistant", content=blocks),
@@ -988,6 +989,7 @@ def test_a_subagent_of_a_held_run_is_held_too(tmp_path: Path, monkeypatch) -> No
 
     class _Provider(ModelProvider):
         async def stream_message(self, request):
+            catalogs.extend(str(t.get("description", "")) for t in request.tools if t.get("name") == "vault_search")
             results = [b for b in request.messages[-1].content if isinstance(b, ToolResultBlock)]
             if results:
                 seen.extend(str(b.content) for b in results)
@@ -999,9 +1001,11 @@ def test_a_subagent_of_a_held_run_is_held_too(tmp_path: Path, monkeypatch) -> No
                 ])
 
     monkeypatch.setitem(agent_definitions._BUILTIN_AGENTS, "lib-reader",
-                        agent_definitions.AgentDefinition(name="lib-reader", description="r", tools=["vault_read"]))
+                        agent_definitions.AgentDefinition(name="lib-reader", description="r",
+                                                                  tools=["vault_read", "vault_search"]))
     registry = ToolRegistry()
     registry.register(VaultReadTool())
+    registry.register(VaultSearchTool())
     spawner = SubagentSpawner(_Provider(), parent_tool_registry=registry, model="m", cwd=tmp_path)
     held = replace(AgentProfile(name="family"), held=True)       # a custom held profile that allows every tool
 
@@ -1016,6 +1020,9 @@ def test_a_subagent_of_a_held_run_is_held_too(tmp_path: Path, monkeypatch) -> No
     held_seen, seen[:] = list(seen), []
     assert not any("SENSITIVE-7731" in s for s in held_seen), held_seen
     assert any("PUBLIC-OK" in s for s in held_seen), held_seen      # admission: the subagent ran and read
+    assert catalogs and all("home" in c and "personal" not in c for c in catalogs), catalogs
+    catalogs.clear()
 
     asyncio.run(spawn(None))
     assert any("SENSITIVE-7731" in s for s in seen), seen           # the owner's own subagent reads it
+    assert catalogs and all("personal" in c for c in catalogs), catalogs
