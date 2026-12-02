@@ -586,7 +586,7 @@ def test_held_origins_blocked_from_sensitive_libraries_direct_and_via_extension(
             # 1. Direct vault_read refused on sensitive library, allowed on non-sensitive library
             r_priv = asyncio.run(reader.execute(VaultReadInput(path="wiki/sources/Secrets.md", library="personal"), ctx))
             assert r_priv.is_error
-            assert "sensitive" in r_priv.output.lower()
+            assert "Unknown reference library 'personal'" in r_priv.output    # refused as a name it cannot see
             assert "Private financial" not in r_priv.output
 
             r_pub = asyncio.run(reader.execute(VaultReadInput(path="wiki/sources/Manuals.md", library="home"), ctx))
@@ -597,7 +597,7 @@ def test_held_origins_blocked_from_sensitive_libraries_direct_and_via_extension(
             set_brain_extension(None)
             s_expl = asyncio.run(search.execute(VaultSearchInput(query="financial strategy", library="personal"), ctx))
             assert s_expl.is_error
-            assert "sensitive" in s_expl.output.lower()
+            assert "Unknown reference library 'personal'" in s_expl.output
 
             s_unfilt = asyncio.run(search.execute(VaultSearchInput(query="financial strategy"), ctx))
             assert "Private financial" not in s_unfilt.output
@@ -1091,3 +1091,92 @@ def test_a_subagent_keeps_a_limiting_profile_and_its_spawn_refusal(tmp_path: Pat
     (limited_name, limited_refusal), (open_name, open_refusal) = seen
     assert limited_name == "limited" and limited_refusal and "worker process" in limited_refusal
     assert open_name is None and open_refusal is None               # an unlimited profile: subagents unchanged
+
+
+# ---------------------------------------------------------------------------
+# A held run never learns a sensitive library's name, nor whether one exists
+# ---------------------------------------------------------------------------
+
+def _held_ctx(tmp_path: Path, how: str):
+    """A held voice_box run, by RUN_PROFILE (the agent loop) or by the context's origin (a direct call)."""
+    from contextlib import nullcontext
+
+    from prometheus.config.profiles import RUN_PROFILE
+    from prometheus.permissions.origins import capability_profile
+
+    if how == "profile":
+        class _Held:
+            def __enter__(self):
+                self.tok = RUN_PROFILE.set(capability_profile("voice_box"))
+
+            def __exit__(self, *exc):
+                RUN_PROFILE.reset(self.tok)
+        return ToolExecutionContext(cwd=tmp_path), _Held()
+    return ToolExecutionContext(cwd=tmp_path, metadata={"origin": "voice_box"}), nullcontext()
+
+
+def _call(tool: str, ctx: ToolExecutionContext, library: str | None):
+    if tool == "vault_search":
+        return asyncio.run(VaultSearchTool().execute(VaultSearchInput(query="strategy filter", library=library), ctx))
+    return asyncio.run(VaultReadTool().execute(VaultReadInput(path="wiki/manual.md", library=library), ctx))
+
+
+@pytest.mark.parametrize("how", ["profile", "origin"])
+@pytest.mark.parametrize("tool", ["vault_search", "vault_read"])
+def test_a_held_run_is_answered_alike_for_a_sensitive_name_and_an_unknown_one(
+        tmp_path: Path, tool: str, how: str) -> None:
+    _held_and_open_libraries(tmp_path)
+    ctx, held = _held_ctx(tmp_path, how)
+    with held:
+        real = _call(tool, ctx, "personal")
+        shouted = _call(tool, ctx, "PERSONAL")
+        unknown = _call(tool, ctx, "nosuch")
+        allowed = _call(tool, ctx, "home")
+    assert real.is_error and shouted.is_error and unknown.is_error
+    assert real.output.replace("'personal'", "'<name>'") == unknown.output.replace("'nosuch'", "'<name>'")
+    assert shouted.output.replace("'PERSONAL'", "'<name>'") == unknown.output.replace("'nosuch'", "'<name>'")
+    assert "home" in unknown.output                                   # it lists what the run may use ...
+    for out in (real.output.replace("'personal'", ""), shouted.output.replace("'PERSONAL'", ""), unknown.output):
+        assert "personal" not in out.lower() and "sensitive" not in out.lower(), out   # ... and nothing else
+    assert "SENSITIVE-7731" not in real.output
+    assert not allowed.is_error and "PUBLIC-OK" in allowed.output     # admission: the open library answers
+
+
+@pytest.mark.parametrize("tool", ["vault_search", "vault_read"])
+@pytest.mark.parametrize("library", [None, "personal", "nosuch"])
+def test_a_held_run_cannot_tell_only_sensitive_libraries_from_none(tmp_path: Path, tool: str, library) -> None:
+    secret = _make_library(tmp_path / "personal", {"wiki/manual.md": "strategy SENSITIVE-7731\n"})
+    ctx, held = _held_ctx(tmp_path, "profile")
+    answers = []
+    for libs in ([ReferenceLibrary(name="personal", path=secret, sensitive=True)], []):
+        set_libraries(libs)
+        with held:
+            answers.append(_call(tool, ctx, library))
+    assert all(a.is_error for a in answers)
+    norm = [a.output.replace(f"{library!r}", "'<name>'") for a in answers]
+    assert norm[0] == norm[1], norm
+    assert "personal" not in norm[0] and "sensitive" not in norm[0].lower() and "SENSITIVE-7731" not in norm[0]
+
+
+def test_a_held_vault_read_without_a_library_reads_the_first_it_may_use(tmp_path: Path) -> None:
+    """The sensitive library is first in the config; a held read with no ``library`` reads the first library
+    the run may use rather than being refused with a mention of the sensitive one."""
+    _held_and_open_libraries(tmp_path)
+    ctx, held = _held_ctx(tmp_path, "profile")
+    with held:
+        res = _call("vault_read", ctx, None)
+    assert not res.is_error and "PUBLIC-OK" in res.output and "personal" not in res.output
+
+
+@pytest.mark.parametrize("tool", ["vault_search", "vault_read"])
+def test_the_owners_run_still_names_every_library(tmp_path: Path, tool: str) -> None:
+    _held_and_open_libraries(tmp_path)
+    ctx = ToolExecutionContext(cwd=tmp_path)
+    unknown = _call(tool, ctx, "nosuch")
+    assert unknown.is_error
+    assert "Unknown reference library 'nosuch'. Attached libraries: personal, home" in unknown.output
+    if tool == "vault_search":
+        assert "SENSITIVE-7731" in _call(tool, ctx, "personal").output
+    else:
+        res = asyncio.run(VaultReadTool().execute(VaultReadInput(path="wiki/plan.md", library="personal"), ctx))
+        assert not res.is_error and "SENSITIVE-7731" in res.output

@@ -396,13 +396,26 @@ def pin_vault_root() -> None:
             pass
 
 
-def _select_libraries(library_name: str | None) -> tuple[list[ReferenceLibrary], bool]:
+def _permitted_libraries(held: bool) -> list[ReferenceLibrary]:
+    """The attached libraries a run may use, in config order: all of them, or on a held run only those
+    marked ``sensitive: false``. The one sensitivity rule for what a run is told (:func:`_visible_libraries`)
+    and what it may select (:func:`_select_libraries`)."""
+    return [lib for lib in get_libraries() if not (held and lib.sensitive)]
+
+
+def _select_libraries(library_name: str | None, held_origin: str | None = None
+                      ) -> tuple[list[ReferenceLibrary], bool]:
     """Return (selected_libraries, multi_mode).
 
-    Raises KeyError if *library_name* is not among the attached libraries.
+    Raises KeyError if *library_name* is not among the libraries the run may use. On a held run
+    (*held_origin*) a sensitive library is not among them: asking for one by name gets the same answer as
+    asking for a name that does not exist, and no message names a sensitive library or says whether one
+    exists.
     """
-    libs = get_libraries()
+    libs = _permitted_libraries(held_origin is not None)
     if not libs:
+        if held_origin is not None:
+            raise KeyError(f"No reference library is available from held origin {held_origin!r}.")
         raise KeyError(
             "No reference library is attached: every `libraries:` entry was refused "
             "(the daemon log names each one and why)")
@@ -689,8 +702,7 @@ def _visible_libraries() -> list[ReferenceLibrary]:
     libs = get_libraries()
     if len(libs) == 1 and libs[0].name == "default" and not libs[0].description:
         return []
-    held = _held_origin_name(None)
-    return sorted((lib for lib in libs if not (held is not None and lib.sensitive)), key=lambda item: item.name)
+    return sorted(_permitted_libraries(_held_origin_name(None) is not None), key=lambda item: item.name)
 
 
 def _with_library_enum(schema: dict[str, Any], visible: list[ReferenceLibrary]) -> dict[str, Any]:
@@ -768,33 +780,18 @@ class VaultSearchTool(BaseTool):
     async def _search(
         self, arguments: VaultSearchInput, context: ToolExecutionContext
     ) -> ToolResult:
+        # Held-origin sensitivity gate: voice_box, *_ptt, and glasses may ONLY
+        # search libraries explicitly marked sensitive=False (including via brain Extension).
+        # The selection itself leaves sensitive libraries out, so a held run's
+        # refusals name none and are the same for a sensitive name and an unknown one.
+        held_origin = _held_origin_name(context)
         try:
-            selected_libs, multi_mode = _select_libraries(arguments.library)
+            selected_libs, multi_mode = _select_libraries(arguments.library, held_origin)
         except KeyError as exc:
             return ToolResult(output=str(exc), is_error=True)
 
-        # Held-origin sensitivity gate: voice_box, *_ptt, and glasses may ONLY
-        # search libraries explicitly marked sensitive=False (including via brain Extension).
-        held_origin = _held_origin_name(context)
         allowed_lib_names: set[str] | None = None
         if held_origin is not None:
-            if arguments.library and selected_libs[0].sensitive:
-                return ToolResult(
-                    output=(
-                        f"Refused: reference library {selected_libs[0].name!r} is marked "
-                        f"sensitive and is not accessible from held origin {held_origin!r}."
-                    ),
-                    is_error=True,
-                )
-            selected_libs = [lib for lib in selected_libs if not lib.sensitive]
-            if not selected_libs:
-                return ToolResult(
-                    output=(
-                        f"Refused: no non-sensitive reference libraries are available "
-                        f"from held origin {held_origin!r}."
-                    ),
-                    is_error=True,
-                )
             allowed_lib_names = {lib.name for lib in selected_libs}
             multi_mode = True
 
@@ -1173,21 +1170,15 @@ class VaultReadTool(BaseTool):
     async def _read(
         self, arguments: VaultReadInput, context: ToolExecutionContext
     ) -> ToolResult:
+        # A held run selects among the libraries it may use only (see _select_libraries): a sensitive one is
+        # refused as an unknown name, and without a name the first library it may use is read.
+        held_origin = _held_origin_name(context)
         try:
-            selected_libs, _ = _select_libraries(arguments.library)
+            selected_libs, _ = _select_libraries(arguments.library, held_origin)
         except KeyError as exc:
             return ToolResult(output=str(exc), is_error=True)
 
         chosen = selected_libs[0]
-        held_origin = _held_origin_name(context)
-        if held_origin is not None and chosen.sensitive:
-            return ToolResult(
-                output=(
-                    f"Refused: reference library {chosen.name!r} is marked sensitive "
-                    f"and is not accessible from held origin {held_origin!r}."
-                ),
-                is_error=True,
-            )
         try:
             root = _require_root(chosen.path, label=chosen.name if arguments.library else None)
         except VaultRootUnavailable as exc:
