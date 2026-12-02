@@ -187,17 +187,17 @@ class SessionMap:
         except ValidationError as exc:
             raise _params_error("session/prompt", exc) from exc
         session_id = req.session_id
-        if not is_acp_session(session_id) or self._deleted(session_id) \
-                or not self._exists(session_id):
+        if not is_acp_session(session_id):
             raise SessionNotFound(session_id)
         key_obj = req.idempotency_key
         # The generated type is a RootModel[str]; the wire value is .root.
         key: str | None = key_obj.root if key_obj is not None else None
-        if key is not None:
-            if not (1 <= len(key) <= IDEMPOTENCY_KEY_MAX):
-                raise FrameError(INVALID_PARAMS, "idempotencyKey must be 1..255 characters")
         text = "\n".join(b.text for b in req.prompt if getattr(b, "text", None))
         with self.store.transaction():
+            if self._deleted(session_id) or not self._exists(session_id):
+                raise SessionNotFound(session_id)
+            if key is not None and not (1 <= len(key) <= IDEMPOTENCY_KEY_MAX):
+                raise FrameError(INVALID_PARAMS, "idempotencyKey must be 1..255 characters")
             if key is not None:
                 stored = self.store.get_message_client_ids(session_id)
                 for row_id, cid in stored.items():
