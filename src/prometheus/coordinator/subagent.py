@@ -172,6 +172,15 @@ class SubagentSpawner:
             effective_prompt = effective_prompt or "You are a helpful assistant."
 
         registry = self._build_tool_registry(effective_tools)
+        # A held run (a voice device, a device held to a custom profile), or one whose profile limits its tools,
+        # holds its subagents to that profile too. The registry cut above keeps the tools; this keeps the profile
+        # itself, which the subagent's loop would otherwise reset to none: the spawn refusal (no worker process for a
+        # limited run) and the other held-run checks read the profile, not the tool list.
+        from prometheus.config.profiles import current_run_profile, profile_restricts
+
+        parent_profile = current_run_profile()
+        held_profile = (parent_profile if getattr(parent_profile, "held", False) or profile_restricts(parent_profile)
+                        else None)
 
         loop = AgentLoop(
             provider=self._provider,
@@ -198,6 +207,7 @@ class SubagentSpawner:
                 user_message=task,
                 record_session_id=record_session_id,
                 record_summary={"parent_session": parent_session_id},
+                held_profile=held_profile,
             )
             return SubagentResult(
                 agent_id=agent_id,
