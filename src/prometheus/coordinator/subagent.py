@@ -182,6 +182,14 @@ class SubagentSpawner:
         held_profile = (parent_profile if getattr(parent_profile, "held", False) or profile_restricts(parent_profile)
                         else None)
 
+        # Delegation chain (blackboard protocol §10, off by default): when the
+        # spawning run carries an acting identity, the subagent records itself
+        # as acting_agent and the parent as delegated_by; None when off.
+        from prometheus.engine.tool_context import RUN_ACTING
+
+        parent_acting = RUN_ACTING.get()
+        child_acting = f"subagent:{agent_id}" if parent_acting is not None else None
+
         loop = AgentLoop(
             provider=self._provider,
             model=model or self._model,
@@ -192,6 +200,8 @@ class SubagentSpawner:
             telemetry=self._telemetry,
             cwd=self._cwd,
             permission_checker=self._permission_checker,
+            acting_agent=child_acting,
+            delegated_by=parent_acting,
         )
 
         logger.info(

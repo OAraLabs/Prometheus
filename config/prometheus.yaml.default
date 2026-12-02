@@ -1715,6 +1715,12 @@ hooks: {}
 blackboard:
   run_events:
     enabled: false
+  # Delegation chain (blackboard protocol §10, experimental, off by default):
+  # populates nullable acting_agent and delegated_by columns on tool_calls
+  # telemetry rows (literal true only). Off (the shipped default): both
+  # columns remain NULL, never backfilled.
+  delegation_chain:
+    enabled: false
 
 evals:
   results_dir: "~/.prometheus/eval_results"

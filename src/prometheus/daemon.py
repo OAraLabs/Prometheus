@@ -244,6 +244,38 @@ def _warn_absent_gating_keys(config: dict[str, Any]) -> None:
             )
 
 
+def _delegation_chain_enabled(config: dict[str, Any]) -> bool:
+    """blackboard.delegation_chain.enabled — literal true only, ships false."""
+    section = config.get("blackboard")
+    if not isinstance(section, dict):
+        return False
+    chain = section.get("delegation_chain")
+    if not isinstance(chain, dict):
+        return False
+    return chain.get("enabled", False) is True
+
+
+def _delegation_acting(config: dict[str, Any]) -> str | None:
+    """The acting agent's identity for the daemon's own turns, or None.
+
+    None when the feature is off. When on: the config's agent name
+    (system.name, the assistant's own name) prefixed ``agent:`` — a stable
+    identity, not a model name. A surface with a richer identity (a
+    subagent spawner, an ACP driver) sets its own on the context it builds.
+    """
+    if not _delegation_chain_enabled(config):
+        return None
+    name = str((config.get("system") or {}).get("name") or "prometheus")
+    return f"agent:{name}"
+
+
+def _delegation_grantor(config: dict[str, Any]) -> str | None:
+    """Who granted the daemon's own turns: the owner. None when off."""
+    if not _delegation_chain_enabled(config):
+        return None
+    return "owner"
+
+
 def build_tool_registry(
     security_cfg: dict[str, Any] | None = None, *, memory_extraction: bool = True,
 ) -> ToolRegistry:
@@ -1498,6 +1530,12 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         tool_loader=tool_loader,
         nudge=nudge,
         file_mutation_verifier=fmv,
+        # Delegation chain (blackboard protocol §10, experimental): who acts
+        # and who granted, on every tool_calls row. Off (the shipped default)
+        # → None → NULL columns, exactly as before. The daemon's own turns
+        # act as the agent the config names; the owner granted them.
+        acting_agent=_delegation_acting(config),
+        delegated_by=_delegation_grantor(config),
         tool_result_max=config.get("context", {}).get("tool_result_max", 4000),
         # Selector-survey 2026-08-11: the five below had config keys the CLI
         # threaded and the daemon did not — every daemon surface ran on
@@ -2882,6 +2920,8 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 system_prompt=system_prompt,
                 max_tokens=4096,
                 output_caps=OutputCaps.from_config(config),
+                acting_agent=_delegation_acting(config),
+                delegated_by=_delegation_grantor(config),
                 tool_registry=registry,
                 # The SAME dict the AgentLoop's tools read, not a copy: the subagent spawner (#761) and the
                 # printing-press registry are attached there, and a Beacon turn built without them offered the
