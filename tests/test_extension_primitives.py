@@ -360,6 +360,9 @@ def test_targets_are_read_from_the_call_and_fail_closed(arguments, expected) -> 
     (("all",), {"tier": "ordinary", "devices": [{"id": "all"}]}, None),
     (("item.*",), {"tier": "ordinary", "devices": [{"id": "item.*"}]}, None),
     (("item.a",), None, None),                                                      # no preview, no memory
+    (("item.a,item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a,item.lock"}]}, None),  # split-able
+    (("item.a item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a item.lock"}]}, None),
+    (("item.a\nitem.lock",), {"tier": "ordinary", "devices": [{"id": "item.a\nitem.lock"}]}, None),
 ])
 def test_only_the_calls_own_single_target_is_remembered(targets, preview, expected) -> None:
     from prometheus.permissions.checker import tool_target_to_remember
@@ -498,3 +501,25 @@ def test_an_extension_refusing_prometheus_token_is_not_passed_off_as_the_clients
     answer["code"] = 409
     r = client.post("/api/extensions/sample/control/intent", json={"x": 1})
     assert r.status_code == 409                                                  # control passes the rest through
+
+
+def test_the_digest_holds_the_target_key_and_its_shape() -> None:
+    from prometheus.permissions.checker import tool_target_args_digest
+
+    base = tool_target_args_digest({"entity_id": "item.a", "mode": "on"})
+    assert base == tool_target_args_digest({"entity_id": "item.b", "mode": "on"})       # the target itself aside
+    for other in ({"target": "item.a", "mode": "on"}, {"resource_ids": ["item.a"], "mode": "on"},
+                  {"entity_ids": ["item.a"], "mode": "on"}):
+        assert tool_target_args_digest(other) != base, other
+
+
+def test_an_approval_card_is_never_stored_with_the_event() -> None:
+    from prometheus.sentinel.signals import ActivitySignal, SignalBus
+
+    payload = {"request_id": "r1", "tool_name": "mcp__x__act", "arguments": {"entity_id": "item.a"},
+               "card": {"built_by": "prometheus", "targets": ["item.a"]}}
+    stored = SignalBus.at_rest(ActivitySignal(kind="approval_pending", payload=payload, source="test"))
+    assert "card" not in stored.payload and stored.payload["arguments"] == {"entity_id": "item.a"}
+    assert "card" in payload                                                    # the live copy keeps it
+    plain = ActivitySignal(kind="approval_pending", payload={"request_id": "r2"}, source="test")
+    assert SignalBus.at_rest(plain) is plain                                     # nothing to drop: unchanged

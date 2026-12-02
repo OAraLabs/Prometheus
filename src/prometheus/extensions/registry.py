@@ -201,11 +201,11 @@ class ExtensionRegistry:
         return [self._entries[k] for k in sorted(self._entries) if self._entries[k].enabled]
 
     def find_for_mcp_server(self, server_slug: str) -> ExtensionEntry | None:
-        """The one enabled Extension whose name or ``mcp_server`` matches a sanitized MCP tool server prefix.
+        """The one enabled Extension whose configured ``mcp_server`` matches a sanitized MCP tool server prefix.
 
-        None when none does, and None when more than one does: the extension found here previews the call and can
-        enable a remembered grant for it, so an MCP server whose sanitized name collides with another
-        extension's must not be previewed by the wrong one.
+        Only ``mcp_server``, set by the owner: an Extension's own name ties it to no server. None when none
+        matches, and None when more than one does: the extension found here previews the call and can enable a
+        remembered grant for it, so a server must not be previewed by the wrong one.
         """
         slug = (server_slug or "").strip().lower()
         if not slug:
@@ -216,7 +216,7 @@ class ExtensionRegistry:
             return re.sub(r"_+", "_", norm).strip("_")
 
         matches = [e for e in self.enabled_entries()
-                   if any(c and (c == slug or _norm(c) == slug) for c in (e.name, e.mcp_server))]
+                   if e.mcp_server and (e.mcp_server == slug or _norm(e.mcp_server) == slug)]
         return matches[0] if len(matches) == 1 else None
 
     async def probe(
@@ -227,7 +227,7 @@ class ExtensionRegistry:
     ) -> dict[str, Any]:
         """Probe ``health`` and ``/integration/manifest`` on *entry* without leaking addresses."""
         owns = client is None
-        cli = client or httpx.AsyncClient(timeout=entry.timeout_s)
+        cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         healthy = False
         manifest: dict[str, Any] | None = None
         try:
@@ -286,7 +286,7 @@ class ExtensionRegistry:
         """
         segments = (subpath or "").split("/")
         if (not subpath or len(subpath) > 256
-                or not all(_READ_SEGMENT_RE.match(s) and s not in (".", "..") for s in segments)):
+                or not all(_READ_SEGMENT_RE.fullmatch(s) and s not in (".", "..") for s in segments)):
             # Empty segments (a leading, trailing or doubled slash), dot segments, ``%`` and anything outside
             # the safe set are refused rather than normalised: the path sent is exactly the path checked.
             raise ExtensionUnavailable("invalid extension read path", status_code=400, code="bad_extension_path")
@@ -299,7 +299,7 @@ class ExtensionRegistry:
                 code="extension_path_not_allowed",
             )
         owns = client is None
-        cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)  # no env proxy gets the read token
+        cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         try:
             try:
                 r = await cli.get(
@@ -360,7 +360,7 @@ class ExtensionRegistry:
     ) -> dict[str, Any]:
         """Fetch read-only status from *entry* using its read URL + read token only."""
         owns = client is None
-        cli = client or httpx.AsyncClient(timeout=entry.timeout_s)
+        cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         try:
             try:
                 r = await cli.get(f"{entry.url}{entry.status_path}", headers=entry.read_headers())
@@ -391,7 +391,7 @@ class ExtensionRegistry:
             raise ExtensionUnavailable("control service not configured", status_code=403, code="control_not_configured")
 
         owns = client is None
-        cli = client or httpx.AsyncClient(timeout=entry.timeout_s)
+        cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         try:
             try:
                 r = await cli.post(

@@ -458,7 +458,7 @@ _MCP_TARGET_KEYS = (
 
 #: Target spellings that name more than one thing. Never remembered, whatever an extension says about them.
 _WILDCARD_TARGETS = frozenset({"all", "none", "*"})
-_WILDCARD_CHARS = frozenset("*?[]")
+_WILDCARD_CHARS = frozenset("*?[];|")
 #: Most bytes of an extension's preview carried on an approval card; a bigger one is replaced by a note.
 _CARD_PREVIEW_MAX = 4096
 
@@ -501,8 +501,11 @@ def tool_target_args_digest(arguments: dict[str, Any] | None) -> str | None:
     assert isinstance(arguments, dict)
     key = next(k for k in _MCP_TARGET_KEYS if arguments.get(k) not in (None, "", [], ()))
     rest = {k: v for k, v in arguments.items() if k != key}
+    # The target's key and shape are held too: ``entity_id`` and ``resource_ids`` may mean different things to the
+    # server, and a grant made on one must not answer for the other.
+    shape = {"key": key, "list": not isinstance(arguments[key], str), "rest": rest}
     try:
-        canonical = json.dumps(rest, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        canonical = json.dumps(shape, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError):
         return None
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -529,7 +532,9 @@ def tool_target_to_remember(targets: tuple[str, ...], preview: dict[str, Any] | 
     if len(targets) != 1:
         return None
     target = targets[0]
-    if target.lower() in _WILDCARD_TARGETS or any(c in _WILDCARD_CHARS for c in target):
+    if (target.lower() in _WILDCARD_TARGETS or any(c in _WILDCARD_CHARS for c in target)
+            or "," in target or any(c.isspace() or not c.isprintable() for c in target)):
+        # A wildcard, or one string a server may split into several targets (``a,b``, ``a b``).
         return None
     if _preview_target_ids(preview) != [target]:
         return None

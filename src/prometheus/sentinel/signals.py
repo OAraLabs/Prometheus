@@ -115,16 +115,20 @@ class SignalBus:
         return them.
         """
         payload = signal.payload
-        if (signal.kind == "approval_pending" and isinstance(payload, dict)
-                and payload.get("task_id") is not None
-                and payload.get("arguments") is not None):
-            stored = dict(payload)
+        if signal.kind != "approval_pending" or not isinstance(payload, dict):
+            return signal
+        stored = dict(payload)
+        if payload.get("task_id") is not None and payload.get("arguments") is not None:
             stored["arguments"] = None
             stored.pop("arguments_cut", None)       # a warning that arguments were cut, over arguments that are not there
-            return ActivitySignal(kind=signal.kind, payload=stored,
-                                  source=signal.source,
-                                  timestamp=signal.timestamp)
-        return signal
+        # An Extension's approval card is the owner's and live only (REST and the WebSocket strip it for scoped
+        # callers): it is never stored, so no feed read back from storage can hand it to anyone.
+        stored.pop("card", None)
+        if stored == payload:
+            return signal
+        return ActivitySignal(kind=signal.kind, payload=stored,
+                              source=signal.source,
+                              timestamp=signal.timestamp)
 
     async def emit(self, signal: ActivitySignal) -> None:
         """Broadcast *signal* to matching subscribers and wildcards.

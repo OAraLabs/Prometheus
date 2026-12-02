@@ -134,19 +134,19 @@ def test_find_for_mcp_server_matches_direct_sanitized_and_alias():
             }
         }
     )
-    assert reg.find_for_mcp_server("widgets") is not None
-    assert reg.find_for_mcp_server("widgets").name == "widgets"
     assert reg.find_for_mcp_server("acme_widgets") is not None
     assert reg.find_for_mcp_server("acme_widgets").name == "widgets"
-    assert reg.find_for_mcp_server("my_tool") is not None
-    assert reg.find_for_mcp_server("my_tool").name == "my-tool"
+    assert reg.find_for_mcp_server("acme-widgets").name == "widgets"
+    # An Extension's own name ties it to no MCP server: only the owner's mcp_server does
+    assert reg.find_for_mcp_server("widgets") is None
+    assert reg.find_for_mcp_server("my_tool") is None
     assert reg.find_for_mcp_server("off") is None
     assert reg.find_for_mcp_server("unknown") is None
 
     # Two extensions that both answer to one server name: neither previews its calls
     clash = load_extension_registry({"extensions": {
-        "widgets": {"url": "http://127.0.0.1:19001"},
-        "other": {"url": "http://127.0.0.1:19004", "mcp_server": "widgets"},
+        "widgets": {"url": "http://127.0.0.1:19001", "mcp_server": "widgets"},
+        "other": {"url": "http://127.0.0.1:19004", "mcp_server": "Widgets"},
     }})
     assert clash.find_for_mcp_server("widgets") is None
 
@@ -277,7 +277,7 @@ async def test_security_gate_approval_preview_and_narrow_tool_target_grant():
 async def test_security_gate_approval_preview_degrades_gracefully_on_error():
     srv = _PreviewServer(lambda path, payload: (500, {"detail": "boom"}))
     try:
-        reg = ExtensionRegistry({"widgets": ExtensionEntry(name="widgets", url=srv.url)})
+        reg = ExtensionRegistry({"widgets": ExtensionEntry(name="widgets", url=srv.url, mcp_server="widgets")})
         gate = SecurityGate()
         queue = ApprovalQueue(security_gate=gate)
         gate._approval_queue = queue
@@ -428,7 +428,7 @@ async def test_agent_loop_execute_tool_call_respects_tool_target_grant_and_clear
         )
     )
     try:
-        reg = ExtensionRegistry({"widgets": ExtensionEntry(name="widgets", url=srv.url)})
+        reg = ExtensionRegistry({"widgets": ExtensionEntry(name="widgets", url=srv.url, mcp_server="widgets")})
         gate = SecurityGate()
         queue = ApprovalQueue(security_gate=gate)
         gate._approval_queue = queue
