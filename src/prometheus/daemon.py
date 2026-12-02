@@ -244,8 +244,10 @@ def _warn_absent_gating_keys(config: dict[str, Any]) -> None:
             )
 
 
-def _delegation_chain_enabled(config: dict[str, Any]) -> bool:
+def _delegation_chain_enabled(config: Any) -> bool:
     """blackboard.delegation_chain.enabled — literal true only, ships false."""
+    if not isinstance(config, dict):
+        return False
     section = config.get("blackboard")
     if not isinstance(section, dict):
         return False
@@ -255,7 +257,7 @@ def _delegation_chain_enabled(config: dict[str, Any]) -> bool:
     return chain.get("enabled", False) is True
 
 
-def _delegation_acting(config: dict[str, Any]) -> str | None:
+def _delegation_acting(config: Any) -> str | None:
     """The acting agent's identity for the daemon's own turns, or None.
 
     None when the feature is off. When on: the config's agent name
@@ -265,7 +267,9 @@ def _delegation_acting(config: dict[str, Any]) -> str | None:
     """
     if not _delegation_chain_enabled(config):
         return None
-    name = str((config.get("system") or {}).get("name") or "prometheus")
+    sys_cfg = config.get("system")
+    raw_name = sys_cfg.get("name", "Prometheus") if isinstance(sys_cfg, dict) else "Prometheus"
+    name = str(raw_name or "Prometheus")
     return f"agent:{name}"
 
 

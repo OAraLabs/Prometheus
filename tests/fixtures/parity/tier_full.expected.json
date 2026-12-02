@@ -2306,7 +2306,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": [
       [
@@ -2377,7 +2379,9 @@
        null,
        null,
        0,
-       "     1\tStock counts for this depot are kept in bin-7.txt."
+       "     1\tStock counts for this depot are kept in bin-7.txt.",
+       null,
+       null
       ],
       [
        "<uuid:40>",
@@ -2399,6 +2403,8 @@
        "<node>",
        "<turn:1>",
        0,
+       null,
+       null,
        null,
        null,
        null,
@@ -2473,7 +2479,9 @@
        null,
        null,
        0,
-       "     1\tbolts: 5\n     2\tgears: 14\n     3\twashers: 8"
+       "     1\tbolts: 5\n     2\tgears: 14\n     3\twashers: 8",
+       null,
+       null
       ],
       [
        "<uuid:42>",
@@ -2495,6 +2503,8 @@
        "<node>",
        "<turn:1>",
        1,
+       null,
+       null,
        null,
        null,
        null,
@@ -2567,7 +2577,9 @@
        null,
        null,
        0,
-       "Wrote /tmp/prometheus-parity/ws/depot/gears.txt"
+       "Wrote /tmp/prometheus-parity/ws/depot/gears.txt",
+       null,
+       null
       ],
       [
        "<uuid:44>",
@@ -2589,6 +2601,8 @@
        "<node>",
        "<turn:1>",
        2,
+       null,
+       null,
        null,
        null,
        null,

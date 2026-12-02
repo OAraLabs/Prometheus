@@ -1878,7 +1878,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": [
       [
@@ -1949,7 +1951,9 @@
        null,
        null,
        0,
-       "     1\ttally-source\n     2\tred: 4\n     3\tblue: 9\n     4\tgreen: 2"
+       "     1\ttally-source\n     2\tred: 4\n     3\tblue: 9\n     4\tgreen: 2",
+       null,
+       null
       ],
       [
        "<uuid:33>",
@@ -1971,6 +1975,8 @@
        "<node>",
        "<turn:1>",
        0,
+       null,
+       null,
        null,
        null,
        null,
