@@ -25,14 +25,16 @@ libraries:
     sensitive: false      # explicitly opted in for voice/PTT/glasses origins
 ```
 
-* **Per-library sensitivity (`sensitive: true` by default):** Every attached library defaults to `sensitive: true` (fail-closed). Held origins (`voice_box`, `android_ptt`, `ios_ptt`, `glasses`) may only `vault_search` / `vault_read` libraries explicitly marked `sensitive: false` — enforced both on direct file tools and when search delegates through the `brain` Extension (`exclude_sensitive: true` + client-side hit/neighbor filtering).
+* **Per-library sensitivity (`sensitive: true` by default):** Every attached library defaults to `sensitive: true` (fail-closed). Held origins (`voice_box`, `android_ptt`, `ios_ptt`, `glasses`) may only `vault_search` / `vault_read` libraries explicitly marked `sensitive: false` — enforced on the `vault_search` tool description, direct file tools, and `brain` Extension delegation (`exclude_sensitive: true` + client-side hit/neighbor filtering).
+* **Forbidden library paths (symlink-resolved):** Attaching `/`, `$HOME` itself, `~/.ssh`, `~/.secrets`, the Prometheus config directory, or any path containing or inside them is refused.
+* **Lean on-demand lookup:** `vault_search` includes a compact, session-frozen, alphabetically sorted 1-line catalog of visible libraries in its tool description so the model reaches for `vault_search` automatically when it does not know — with zero library content injected into pre-context.
 * `vault_search` searches across all permitted libraries by default (tagging every result with `[library:<name>]`) or restricts to a single library with `library="<name>"`.
 * `vault_read` accepts an optional `library` parameter and enforces strict path + symlink confinement within that library's root.
 * Both tools remain structurally read-only — zero write APIs are imported in `prometheus.tools.builtin.vault`.
 
 ---
 
-## Optional `brain` Extension (Hybrid + Graph Recall)
+## Optional `brain` Extension (Fast On-Demand Graph Search)
 
 When you run an out-of-process `brain` Extension implementing `/health`, `/integration/manifest`, `/v1/status`, `/v1/search`, and `/v1/recall`, wire it under `extensions:`:
 
@@ -46,13 +48,14 @@ extensions:
 
 memory:
   recall:
-    enabled: true
+    enabled: true                 # existing memory.db passive recall stays enabled
+    brain_passive_enabled: false  # default: false (keep pre-context lean; on-demand vault_search only)
     brain_max_chars: 1800
     brain_timeout_s: 0.25
 ```
 
-* **Passive recall (`MemoryRecall`):** Queries `POST /v1/recall` before each turn under a tight local timeout (`brain_timeout_s`), injecting bounded results request-only (never written to `lcm.db`). Respects extension silence (`triggered: false`) and fails open to `memory.db` if offline or slow.
-* **Active search (`vault_search`):** Delegates to `POST /v1/search` for hybrid + graph-neighbor search and fails open to built-in multi-library keyword scanning when unset or unreachable.
+* **Active search (`vault_search`):** Delegates to `POST /v1/search` for ~10–15 ms hybrid + graph-neighbor search and fails open to built-in multi-library keyword scanning when unset or unreachable.
+* **Passive recall (`MemoryRecall`):** Existing `memory.db` passive recall remains active as-is. Passive `brain` pre-context recall (`POST /v1/recall`) is **disabled by default** (`brain_passive_enabled: false`) to keep turn prompts lean; if explicitly opted in, recalled text is wrapped in `<recalled_reference_data>` untrusted reference framing and fails open to `memory.db`.
 * **Security:** Reuses the standard Extension registry rules (loopback-only unless `allow_remote: true`, bearer token read from `token_env`).
 
 ---

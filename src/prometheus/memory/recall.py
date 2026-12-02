@@ -62,7 +62,8 @@ class RecallConfig:
     min_confidence: float = 0.6
     max_keywords: int = 12    # cap on search terms taken from the message
     per_entity_cap: int = 2   # diversity guard: max facts from one entity
-    brain_max_chars: int = 1800   # cap for optional brain extension recall
+    brain_passive_enabled: bool = False  # passive brain pre-context injection is off by default (lean on-demand lookup)
+    brain_max_chars: int = 1800   # cap for optional passive brain extension recall
     brain_timeout_s: float = 0.25  # tight local timeout; fail-open on timeout
 
     @classmethod
@@ -79,6 +80,9 @@ class RecallConfig:
             max_keywords=int(section.get("max_keywords", defaults.max_keywords)),
             per_entity_cap=int(
                 section.get("per_entity_cap", defaults.per_entity_cap)
+            ),
+            brain_passive_enabled=bool(
+                section.get("brain_passive_enabled", defaults.brain_passive_enabled)
             ),
             brain_max_chars=max(
                 200,
@@ -275,7 +279,7 @@ class MemoryRecall:
 
 
         brain_block = ""
-        if self._brain_extension is not None:
+        if self._brain_extension is not None and cfg.brain_passive_enabled:
             brain_block = self._brain_extension.recall(query)
 
         core_lines: list[str] = []

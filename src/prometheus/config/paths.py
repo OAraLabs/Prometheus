@@ -503,6 +503,45 @@ def set_libraries(libraries: list[ReferenceLibrary] | tuple[ReferenceLibrary, ..
     _libraries_override = tuple(libraries) if libraries is not None else None
 
 
+def validate_library_path(
+    path: str | Path,
+    *,
+    home: Path | None = None,
+    prometheus_dir: Path | None = None,
+) -> Path:
+    """Resolve symlinks and refuse forbidden system, secret, or config paths.
+
+    Refuses ``/``, ``$HOME`` itself, ``~/.ssh``, ``~/.secrets``, the Prometheus
+    config directory, and any path containing or inside those forbidden dirs
+    after resolving symlinks.
+    """
+    resolved = Path(path).expanduser().resolve()
+    home_dir = (home or Path.home()).expanduser().resolve()
+    prom_dir = (prometheus_dir or config_dir_path()).expanduser().resolve()
+    root_dir = Path(resolved.anchor or "/")
+
+    if resolved == root_dir:
+        raise ValueError(f"Refused library path {resolved}: filesystem root is forbidden")
+    if resolved == home_dir:
+        raise ValueError(f"Refused library path {resolved}: $HOME itself is forbidden")
+
+    forbidden: tuple[tuple[str, Path], ...] = (
+        ("~/.ssh", (home_dir / ".ssh").resolve()),
+        ("~/.secrets", (home_dir / ".secrets").resolve()),
+        ("Prometheus config dir", prom_dir),
+    )
+    for label, target in forbidden:
+        if resolved == target or resolved.is_relative_to(target):
+            raise ValueError(
+                f"Refused library path {resolved}: inside forbidden {label} ({target})"
+            )
+        if target.is_relative_to(resolved):
+            raise ValueError(
+                f"Refused library path {resolved}: contains forbidden {label} ({target})"
+            )
+    return resolved
+
+
 def resolve_libraries(config: dict | None = None) -> list[ReferenceLibrary]:
     """Resolve read-only Reference Libraries from ``libraries:`` or ``vault.root``.
 
@@ -528,10 +567,11 @@ def resolve_libraries(config: dict | None = None) -> list[ReferenceLibrary]:
             raw_path = entry.get("path")
             if not raw_path:
                 raise ValueError(f"Reference library {name!r} is missing required 'path'")
+            validated_path = validate_library_path(str(raw_path))
             out.append(
                 ReferenceLibrary(
                     name=name,
-                    path=Path(str(raw_path)).expanduser(),
+                    path=validated_path,
                     description=str(entry.get("description") or "").strip(),
                     sensitive=bool(entry.get("sensitive", True)),
                 )

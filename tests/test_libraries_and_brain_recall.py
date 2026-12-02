@@ -219,10 +219,34 @@ def test_brain_extension_passive_recall_merge_auth_and_fail_open(tmp_path: Path,
         manual=True,
     )
 
-    # 1. Happy path: bearer token sent, extension recall merges cleanly with core /note fact
+    # 1. Default config: passive brain recall is OFF by default, while memory.db passive recall stays ON
     monkeypatch.setenv("TEST_BRAIN_EXT_TOKEN", "tok-synthetic-0001")
     srv, url, seen = _start_mock_brain_server("tok-synthetic-0001", mode="ok")
     try:
+        cfg_default = {
+            "extensions": {
+                "brain": {
+                    "url": url,
+                    "kind": "brain",
+                    "token_env": "TEST_BRAIN_EXT_TOKEN",
+                    "timeout_s": 1.0,
+                }
+            },
+            "memory": {"recall": {"enabled": True}},
+        }
+        rc_default = RecallConfig.from_config(cfg_default)
+        assert rc_default.enabled is True
+        assert rc_default.brain_passive_enabled is False
+        ext_default = resolve_brain_extension(cfg_default, rc_default)
+        assert isinstance(ext_default, BrainExtensionRecallClient)
+
+        mr_default = MemoryRecall(store=store, config=rc_default, brain_extension=ext_default)
+        block_default = mr_default.recall("tell me about Deployments and Runtime")
+        assert "Deployment freezes run every Friday afternoon." in block_default
+        assert "[library:eng]" not in block_default
+        assert seen == []  # zero network calls to /v1/recall when passive brain recall is off
+
+        # 2. Explicit opt-in (brain_passive_enabled=True): bearer token sent, merges cleanly with core /note fact
         cfg = {
             "extensions": {
                 "brain": {
@@ -232,7 +256,14 @@ def test_brain_extension_passive_recall_merge_auth_and_fail_open(tmp_path: Path,
                     "timeout_s": 1.0,
                 }
             },
-            "memory": {"recall": {"enabled": True, "brain_timeout_s": 0.5, "brain_max_chars": 1200}},
+            "memory": {
+                "recall": {
+                    "enabled": True,
+                    "brain_passive_enabled": True,
+                    "brain_timeout_s": 0.5,
+                    "brain_max_chars": 1200,
+                }
+            },
         }
         recall_cfg = RecallConfig.from_config(cfg)
         ext = resolve_brain_extension(cfg, recall_cfg)
@@ -248,21 +279,29 @@ def test_brain_extension_passive_recall_merge_auth_and_fail_open(tmp_path: Path,
     finally:
         srv.shutdown()
 
-    # 2. Silence gate respected (triggered: false -> returns "" when core also has no match)
+    # 3. Silence gate respected (triggered: false -> returns "" when core also has no match)
     srv_sil, url_sil, _ = _start_mock_brain_server("tok-synthetic-0001", mode="silent")
     try:
-        cfg_sil = {"extensions": {"brain": {"url": url_sil, "kind": "brain", "token_env": "TEST_BRAIN_EXT_TOKEN"}}}
-        ext_sil = resolve_brain_extension(cfg_sil)
-        mr_sil = MemoryRecall(store=store, brain_extension=ext_sil)
+        cfg_sil = {
+            "extensions": {"brain": {"url": url_sil, "kind": "brain", "token_env": "TEST_BRAIN_EXT_TOKEN"}},
+            "memory": {"recall": {"brain_passive_enabled": True}},
+        }
+        rc_sil = RecallConfig.from_config(cfg_sil)
+        ext_sil = resolve_brain_extension(cfg_sil, rc_sil)
+        mr_sil = MemoryRecall(store=store, config=rc_sil, brain_extension=ext_sil)
         assert mr_sil.recall("completely unrelated banana query") == ""
     finally:
         srv_sil.shutdown()
 
-    # 3. Fail-open on HTTP 500 and timeout: core memory.db recall still succeeds without raising
+    # 4. Fail-open on HTTP 500 and timeout: core memory.db recall still succeeds without raising
     srv_err, url_err, _ = _start_mock_brain_server("tok-synthetic-0001", mode="error")
     try:
-        cfg_err = {"extensions": {"brain": {"url": url_err, "kind": "brain", "token_env": "TEST_BRAIN_EXT_TOKEN"}}}
-        mr_err = MemoryRecall(store=store, brain_extension=resolve_brain_extension(cfg_err))
+        cfg_err = {
+            "extensions": {"brain": {"url": url_err, "kind": "brain", "token_env": "TEST_BRAIN_EXT_TOKEN"}},
+            "memory": {"recall": {"brain_passive_enabled": True}},
+        }
+        rc_err = RecallConfig.from_config(cfg_err)
+        mr_err = MemoryRecall(store=store, config=rc_err, brain_extension=resolve_brain_extension(cfg_err, rc_err))
         out = mr_err.recall("when are Deployment freezes?")
         assert "Deployment freezes run every Friday afternoon." in out
     finally:
@@ -272,7 +311,7 @@ def test_brain_extension_passive_recall_merge_auth_and_fail_open(tmp_path: Path,
     try:
         cfg_slow = {
             "extensions": {"brain": {"url": url_slow, "kind": "brain", "token_env": "TEST_BRAIN_EXT_TOKEN"}},
-            "memory": {"recall": {"brain_timeout_s": 0.08}},
+            "memory": {"recall": {"brain_passive_enabled": True, "brain_timeout_s": 0.08}},
         }
         rc_slow = RecallConfig.from_config(cfg_slow)
         mr_slow = MemoryRecall(store=store, config=rc_slow, brain_extension=resolve_brain_extension(cfg_slow, rc_slow))
@@ -375,8 +414,12 @@ def test_recalled_page_with_instruction_framed_as_untrusted_reference_data(tmp_p
 
     srv, url = _start_injected_server()
     try:
-        cfg = {"extensions": {"brain": {"url": url, "kind": "brain"}}}
-        mr = MemoryRecall(store=store, brain_extension=resolve_brain_extension(cfg))
+        cfg = {
+            "extensions": {"brain": {"url": url, "kind": "brain"}},
+            "memory": {"recall": {"brain_passive_enabled": True}},
+        }
+        rc = RecallConfig.from_config(cfg)
+        mr = MemoryRecall(store=store, config=rc, brain_extension=resolve_brain_extension(cfg, rc))
         block = mr.recall("what is our Deployment process?")
 
         # 1. Delimited reference block with explicit untrusted-data warning
@@ -579,3 +622,89 @@ def test_held_origins_blocked_from_sensitive_libraries_direct_and_via_extension(
         assert "Private financial" in r_term.output
     finally:
         srv.shutdown()
+
+
+def test_vault_search_description_sorted_catalog_and_held_origin_filtering(tmp_path: Path) -> None:
+    """Slice A: vault_search description includes lookup-before-guessing directive +
+    alphabetically sorted visible libraries, omitting sensitive ones on held origins."""
+    from prometheus.config.profiles import RUN_PROFILE
+    from prometheus.permissions.origins import capability_profile
+
+    lib_z = tmp_path / "zeta"
+    lib_a = tmp_path / "alpha"
+    lib_z.mkdir()
+    lib_a.mkdir()
+
+    set_libraries([
+        ReferenceLibrary(name="zeta", path=lib_z, description="Private strategy notes", sensitive=True),
+        ReferenceLibrary(name="alpha", path=lib_a, description="Public appliance guides", sensitive=False),
+    ])
+
+    tool = VaultSearchTool()
+    desc_term = tool.description
+    assert "BEFORE answering" in desc_term
+    assert "Attached libraries: alpha (Public appliance guides); zeta (Private strategy notes)." in desc_term
+    assert "  " not in desc_term
+
+    # On held origin (voice_box), sensitive library name & description are omitted
+    prof = capability_profile("voice_box")
+    assert prof is not None
+    tok = RUN_PROFILE.set(prof)
+    try:
+        desc_held = tool.description
+        assert "alpha (Public appliance guides)" in desc_held
+        assert "zeta" not in desc_held
+        assert "Private strategy notes" not in desc_held
+    finally:
+        RUN_PROFILE.reset(tok)
+
+
+def test_forbidden_library_paths_refused_including_symlinks(tmp_path: Path, monkeypatch) -> None:
+    """Slice B path safety (shared with the brain extension): refuse /, $HOME, ~/.ssh, ~/.secrets,
+    Prometheus config dir, ancestors containing them, descendants inside them, and symlinks."""
+    from prometheus.config.paths import validate_library_path
+
+    fake_home = tmp_path / "users" / "tester"
+    ssh_dir = fake_home / ".ssh"
+    secrets_dir = fake_home / ".secrets"
+    prom_dir = fake_home / ".prometheus"
+    safe_vault = fake_home / "clean-vault"
+
+    for d in (ssh_dir / "keys", secrets_dir / "env", prom_dir / "wiki", safe_vault):
+        d.mkdir(parents=True)
+
+    sym_home = tmp_path / "sym-home"
+    sym_ssh = tmp_path / "sym-ssh"
+    sym_secrets = tmp_path / "sym-secrets"
+    sym_prom = tmp_path / "sym-prom"
+    sym_home.symlink_to(fake_home)
+    sym_ssh.symlink_to(ssh_dir)
+    sym_secrets.symlink_to(secrets_dir)
+    sym_prom.symlink_to(prom_dir)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(prom_dir))
+
+    for bad in (
+        Path("/"),
+        tmp_path,
+        tmp_path / "users",
+        fake_home,
+        ssh_dir,
+        ssh_dir / "keys",
+        secrets_dir,
+        secrets_dir / "env",
+        prom_dir,
+        prom_dir / "wiki",
+        sym_home,
+        sym_ssh,
+        sym_secrets,
+        sym_prom,
+    ):
+        with pytest.raises(ValueError, match="Refused"):
+            validate_library_path(bad)
+        with pytest.raises(ValueError, match="Refused"):
+            resolve_libraries({"libraries": [{"name": "bad", "path": str(bad)}]})
+
+    ok = resolve_libraries({"libraries": [{"name": "clean", "path": str(safe_vault)}]})
+    assert ok[0].path == safe_vault.resolve()
