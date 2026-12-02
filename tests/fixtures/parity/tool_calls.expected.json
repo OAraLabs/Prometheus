@@ -23,15 +23,41 @@
      "content_json": {
       "$json": [
        {
-        "id": "uoo1kiySsqrtgAOsofNxOjJqeSAGQGhv",
+        "id": "d56BIsswTbYD4gqL6swYYex8Zf7VGBqW",
         "input": {
          "pattern": "*"
         },
         "name": "glob",
         "type": "tool_use"
-       },
+       }
+      ]
+     },
+     "is_trusted": true,
+     "provenance": "user",
+     "role": "assistant"
+    },
+    {
+     "content": "",
+     "content_json": {
+      "$json": [
        {
-        "id": "uaEFHPZk9ncbcHwbJkKpiEprxzC83DDj",
+        "content": "inventory.txt",
+        "is_error": false,
+        "tool_use_id": "d56BIsswTbYD4gqL6swYYex8Zf7VGBqW",
+        "type": "tool_result"
+       }
+      ]
+     },
+     "is_trusted": false,
+     "provenance": "user",
+     "role": "user"
+    },
+    {
+     "content": "",
+     "content_json": {
+      "$json": [
+       {
+        "id": "GgjfIbBvvTmsBYEJ7KNqZXXrjUzaBNFa",
         "input": {
          "path": "inventory.txt"
         },
@@ -49,15 +75,9 @@
      "content_json": {
       "$json": [
        {
-        "content": "inventory.txt",
-        "is_error": false,
-        "tool_use_id": "uoo1kiySsqrtgAOsofNxOjJqeSAGQGhv",
-        "type": "tool_result"
-       },
-       {
         "content": "     1\twidgets: 7\n     2\tgears: 3\n     3\tsprockets: 11",
         "is_error": false,
-        "tool_use_id": "uaEFHPZk9ncbcHwbJkKpiEprxzC83DDj",
+        "tool_use_id": "GgjfIbBvvTmsBYEJ7KNqZXXrjUzaBNFa",
         "type": "tool_result"
        }
       ]
@@ -67,11 +87,11 @@
      "role": "user"
     },
     {
-     "content": "There are **11 sprockets** in the inventory.",
+     "content": "The directory contains one file: `inventory.txt`.\n\nIt lists **11 sprockets** (along with 7 widgets and 3 gears).",
      "content_json": {
       "$json": [
        {
-        "text": "There are **11 sprockets** in the inventory.",
+        "text": "The directory contains one file: `inventory.txt`.\n\nIt lists **11 sprockets** (along with 7 widgets and 3 gears).",
         "type": "text"
        }
       ]
@@ -82,7 +102,7 @@
     }
    ],
    "op": "chat",
-   "reply": "There are **11 sprockets** in the inventory.",
+   "reply": "The directory contains one file: `inventory.txt`.\n\nIt lists **11 sprockets** (along with 7 widgets and 3 gears).",
    "session": "desktop:parity-tools"
   }
  ],
@@ -268,19 +288,11 @@
        {
         "$json": [
          {
-          "id": "uoo1kiySsqrtgAOsofNxOjJqeSAGQGhv",
+          "id": "d56BIsswTbYD4gqL6swYYex8Zf7VGBqW",
           "input": {
            "pattern": "*"
           },
           "name": "glob",
-          "type": "tool_use"
-         },
-         {
-          "id": "uaEFHPZk9ncbcHwbJkKpiEprxzC83DDj",
-          "input": {
-           "path": "inventory.txt"
-          },
-          "name": "read_file",
           "type": "tool_use"
          }
         ]
@@ -303,13 +315,7 @@
          {
           "content": "inventory.txt",
           "is_error": false,
-          "tool_use_id": "uoo1kiySsqrtgAOsofNxOjJqeSAGQGhv",
-          "type": "tool_result"
-         },
-         {
-          "content": "     1\twidgets: 7\n     2\tgears: 3\n     3\tsprockets: 11",
-          "is_error": false,
-          "tool_use_id": "uaEFHPZk9ncbcHwbJkKpiEprxzC83DDj",
+          "tool_use_id": "d56BIsswTbYD4gqL6swYYex8Zf7VGBqW",
           "type": "tool_result"
          }
         ]
@@ -326,16 +332,64 @@
        "desktop:parity-tools",
        3,
        "assistant",
-       "There are **11 sprockets** in the inventory.",
+       "",
        {
         "$json": [
          {
-          "text": "There are **11 sprockets** in the inventory.",
+          "id": "GgjfIbBvvTmsBYEJ7KNqZXXrjUzaBNFa",
+          "input": {
+           "path": "inventory.txt"
+          },
+          "name": "read_file",
+          "type": "tool_use"
+         }
+        ]
+       },
+       0,
+       "<time>",
+       0,
+       "user",
+       0,
+       null
+      ],
+      [
+       "<uuid:5>",
+       "desktop:parity-tools",
+       4,
+       "user",
+       "",
+       {
+        "$json": [
+         {
+          "content": "     1\twidgets: 7\n     2\tgears: 3\n     3\tsprockets: 11",
+          "is_error": false,
+          "tool_use_id": "GgjfIbBvvTmsBYEJ7KNqZXXrjUzaBNFa",
+          "type": "tool_result"
+         }
+        ]
+       },
+       0,
+       "<time>",
+       0,
+       "user",
+       0,
+       null
+      ],
+      [
+       "<uuid:6>",
+       "desktop:parity-tools",
+       5,
+       "assistant",
+       "The directory contains one file: `inventory.txt`.\n\nIt lists **11 sprockets** (along with 7 widgets and 3 gears).",
+       {
+        "$json": [
+         {
+          "text": "The directory contains one file: `inventory.txt`.\n\nIt lists **11 sprockets** (along with 7 widgets and 3 gears).",
           "type": "text"
          }
         ]
        },
-       11,
+       28,
        "<time>",
        0,
        "user",
@@ -359,7 +413,13 @@
        ""
       ],
       [
-       "There are **11 sprockets** in the inventory."
+       ""
+      ],
+      [
+       ""
+      ],
+      [
+       "The directory contains one file: `inventory.txt`.\n\nIt lists **11 sprockets** (along with 7 widgets and 3 gears)."
       ]
      ]
     },
@@ -384,7 +444,7 @@
       [
        1,
        {
-        "$bytes_sha256": "5853d0a6998c2fc2",
+        "$bytes_sha256": "5b1909208f5560ec",
         "len": 2
        }
       ],
@@ -405,8 +465,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "fa7c7f261cea1f21",
-        "len": 74
+        "$bytes_sha256": "68ff8ba58c07831f",
+        "len": 190
        }
       ]
      ]
@@ -441,7 +501,21 @@
       [
        4,
        {
-        "$bytes_sha256": "ca358758f6d27e6c",
+        "$bytes_sha256": "6e340b9cffb37a98",
+        "len": 1
+       }
+      ],
+      [
+       5,
+       {
+        "$bytes_sha256": "6e340b9cffb37a98",
+        "len": 1
+       }
+      ],
+      [
+       6,
+       {
+        "$bytes_sha256": "f299791cddd3d666",
         "len": 1
        }
       ]
@@ -608,7 +682,7 @@
      "rows": [
       [
        "desktop:parity-tools",
-       "Sprocket Inventory Check",
+       "Counting Sprockets in Inventory File",
        "<time>"
       ]
      ]
@@ -982,13 +1056,13 @@
        "desktop:parity-tools",
        "<turn:1>",
        0,
-       "<uuid:5>",
+       "<uuid:7>",
        "llama_cpp",
        "light",
-       131072,
+       32768,
        "ace59500b5eb5a30",
        "tool_call",
-       2,
+       1,
        0,
        null,
        "agent",
@@ -1001,15 +1075,34 @@
        "desktop:parity-tools",
        "<turn:1>",
        1,
-       "<uuid:6>",
+       "<uuid:8>",
        "llama_cpp",
        "light",
-       131072,
+       32768,
+       "ace59500b5eb5a30",
+       "tool_call",
+       1,
+       0,
+       null,
+       "agent",
+       "beacon",
+       null
+      ],
+      [
+       3,
+       "<time>",
+       "desktop:parity-tools",
+       "<turn:1>",
+       2,
+       "<uuid:9>",
+       "llama_cpp",
+       "light",
+       32768,
        "ace59500b5eb5a30",
        "prose",
        0,
-       44,
-       "There are **11 sprockets** in the inventory.",
+       112,
+       "The directory contains one file: `inventory.txt`.\n\nIt lists **11 sprockets** (along with 7 widgets and 3 gears).",
        "agent",
        "beacon",
        null
@@ -1096,11 +1189,13 @@
       "cache_write_tokens",
       "node_id",
       "billing_mode",
-      "billing_marker"
+      "billing_marker",
+      "provider",
+      "plan"
      ],
      "rows": [
       [
-       "<uuid:7>",
+       "<uuid:10>",
        "<time>",
        "tool_registration",
        "TaskCreateTool",
@@ -1122,10 +1217,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:8>",
+       "<uuid:11>",
        "<time>",
        "tool_registration",
        "GitHubSearchTool",
@@ -1147,10 +1244,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:9>",
+       "<uuid:12>",
        "<time>",
        "tool_registration",
        "SymbioteScoutTool",
@@ -1172,10 +1271,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:10>",
+       "<uuid:13>",
        "<time>",
        "tool_registration",
        "SymbioteHarvestTool",
@@ -1197,10 +1298,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:11>",
+       "<uuid:14>",
        "<time>",
        "tool_registration",
        "SymbioteGraftTool",
@@ -1222,10 +1325,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:12>",
+       "<uuid:15>",
        "<time>",
        "tool_registration",
        "SymbioteStatusTool",
@@ -1247,10 +1352,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:13>",
+       "<uuid:16>",
        "<time>",
        "tool_registration",
        "SkillTool",
@@ -1272,10 +1379,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:14>",
+       "<uuid:17>",
        "<time>",
        "tool_registration",
        "MemoryTool",
@@ -1297,10 +1406,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:15>",
+       "<uuid:18>",
        "<time>",
        "tool_registration",
        "TodoWriteTool",
@@ -1322,10 +1433,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:16>",
+       "<uuid:19>",
        "<time>",
        "tool_registration",
        "VaultSearchTool",
@@ -1347,10 +1460,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:17>",
+       "<uuid:20>",
        "<time>",
        "tool_registration",
        "VaultReadTool",
@@ -1372,10 +1487,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:18>",
+       "<uuid:21>",
        "<time>",
        "tool_registration",
        "AnatomyTool",
@@ -1397,10 +1514,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:19>",
+       "<uuid:22>",
        "<time>",
        "tool_registration",
        "BrowserTool",
@@ -1422,10 +1541,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:20>",
+       "<uuid:23>",
        "<time>",
        "tool_registration",
        "SessionsListTool",
@@ -1447,10 +1568,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:21>",
+       "<uuid:24>",
        "<time>",
        "tool_registration",
        "SessionsSendTool",
@@ -1472,10 +1595,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:22>",
+       "<uuid:25>",
        "<time>",
        "tool_registration",
        "SessionsSpawnTool",
@@ -1497,10 +1622,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:23>",
+       "<uuid:26>",
        "<time>",
        "tool_registration",
        "TaskGetTool",
@@ -1522,10 +1649,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:24>",
+       "<uuid:27>",
        "<time>",
        "tool_registration",
        "TaskListTool",
@@ -1547,10 +1676,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:25>",
+       "<uuid:28>",
        "<time>",
        "tool_registration",
        "TaskUpdateTool",
@@ -1572,10 +1703,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:26>",
+       "<uuid:29>",
        "<time>",
        "tool_registration",
        "TaskStopTool",
@@ -1597,10 +1730,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:27>",
+       "<uuid:30>",
        "<time>",
        "tool_registration",
        "TaskOutputTool",
@@ -1622,10 +1757,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:28>",
+       "<uuid:31>",
        "<time>",
        "tool_registration",
        "ImageGenerateTool",
@@ -1647,10 +1784,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:29>",
+       "<uuid:32>",
        "<time>",
        "tool_registration",
        "KlingVideoTool",
@@ -1672,10 +1811,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:30>",
+       "<uuid:33>",
        "<time>",
        "agent_loop",
        "tool_advertisement",
@@ -1696,16 +1837,18 @@
        null,
        null,
        "desktop:parity-tools",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        null,
        null,
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:5>",
+       "<uuid:7>",
        "<time>",
        "agent_loop",
        "loop_round",
@@ -1713,24 +1856,26 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "tool_calls"
         }
        },
-       7471,
-       52,
+       7474,
+       26,
        0,
        "desktop:parity-tools",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7427,
+       7430,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
-       "<uuid:6>",
+       "<uuid:8>",
        "<time>",
        "agent_loop",
        "loop_round",
@@ -1738,24 +1883,53 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
-         "stop_reason": "stop"
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "tool_calls"
         }
        },
-       7574,
-       14,
+       7519,
+       26,
        1,
        "desktop:parity-tools",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7522,
+       7499,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
-       "<uuid:31>",
+       "<uuid:9>",
+       "<time>",
+       "agent_loop",
+       "loop_round",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       7589,
+       32,
+       2,
+       "desktop:parity-tools",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       7544,
+       null,
+       "<node>",
+       "local",
+       null,
+       "llama_cpp",
+       null
+      ],
+      [
+       "<uuid:34>",
        "<time>",
        "session_titles",
        "generate",
@@ -1763,20 +1937,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "stop"
         }
        },
-       106,
-       6,
+       124,
+       10,
        null,
        "desktop:parity-tools",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
        15,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ]
      ]
@@ -1810,9 +1986,9 @@
      ],
      "rows": [
       [
-       "<uuid:32>",
+       "<uuid:35>",
        "<time>",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "glob",
        1,
        0,
@@ -1830,7 +2006,7 @@
        },
        0,
        0,
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "desktop:parity-tools",
        {
         "$json": {
@@ -1879,16 +2055,42 @@
        "<node>",
        "<turn:1>",
        0,
-       "uoo1kiySsqrtgAOsofNxOjJqeSAGQGhv",
+       "d56BIsswTbYD4gqL6swYYex8Zf7VGBqW",
        null,
        null,
        0,
        "inventory.txt"
       ],
       [
-       "<uuid:33>",
+       "<uuid:36>",
        "<time>",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       "_loop_transition",
+       1,
+       0,
+       null,
+       null,
+       null,
+       null,
+       null,
+       0,
+       0,
+       null,
+       "desktop:parity-tools",
+       null,
+       "<node>",
+       "<turn:1>",
+       0,
+       null,
+       null,
+       null,
+       null,
+       null
+      ],
+      [
+       "<uuid:37>",
+       "<time>",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "read_file",
        1,
        0,
@@ -1906,7 +2108,7 @@
        },
        0,
        0,
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "desktop:parity-tools",
        {
         "$json": {
@@ -1948,17 +2150,17 @@
        },
        "<node>",
        "<turn:1>",
-       0,
-       "uaEFHPZk9ncbcHwbJkKpiEprxzC83DDj",
+       1,
+       "GgjfIbBvvTmsBYEJ7KNqZXXrjUzaBNFa",
        null,
        null,
        0,
        "     1\twidgets: 7\n     2\tgears: 3\n     3\tsprockets: 11"
       ],
       [
-       "<uuid:34>",
+       "<uuid:38>",
        "<time>",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "_loop_transition",
        1,
        0,
@@ -1974,7 +2176,7 @@
        null,
        "<node>",
        "<turn:1>",
-       0,
+       1,
        null,
        null,
        null,
@@ -2085,12 +2287,12 @@
        "agent",
        "<time>",
        "<time>",
-       2,
-       15045,
-       66,
+       3,
+       22582,
+       84,
        {
         "$json": [
-         "OAra-Armilla-9B-v0.1"
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
         ]
        },
        {
@@ -2100,7 +2302,7 @@
         ]
        },
        0,
-       1,
+       2,
        "prose",
        null,
        null,

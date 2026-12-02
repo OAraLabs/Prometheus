@@ -46,13 +46,20 @@ PRICING: dict[str, tuple[float, float]] = {
     "gpt-4o-mini": (0.15, 0.60),
     "o3-mini": (1.10, 4.40),                        # not on the 2026-09 pricing page; kept for history
     # ── Anthropic — verified 2026-09-21 from
-    #    platform.claude.com/docs/en/about-claude/pricing
+    #    platform.claude.com/docs/en/about-claude/pricing; the 5.5 family and
+    #    the retired labels 2026-11-30. Retired models stay so old usage rows
+    #    still cost out (providers/anthropic_models.CLAUDE_RETIRED).
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-sonnet-5-5": (2.00, 10.00),
+    # Haiku 5.5 is $0.10/$0.50 up to a 100K-token prompt and $0.50/$2.50 past
+    # it: the upper tier is LONG_PROMPT_PRICING, applied per call.
+    "claude-haiku-5-5": (0.10, 0.50),
     "claude-opus-5": (5.00, 25.00),                 # #533: was MISSING while PRESET_MODEL_CHOICES offered it → billed $0
     "claude-opus-4-8": (5.00, 25.00),
     "claude-opus-4-7": (5.00, 25.00),
     "claude-opus-4-6": (5.00, 25.00),               # PR #19: was (15.00, 75.00) — pricing dropped to match Opus 4.5+
-    "claude-opus-4-5": (5.00, 25.00),               # added PR #19
-    "claude-opus-4-1-20250805": (15.00, 75.00),     # retired except on Bedrock/Google Cloud; kept for history
+    "claude-opus-4-5": (5.00, 25.00),               # added PR #19; deprecated, retires 2027-01-22
+    "claude-opus-4-1-20250805": (15.00, 75.00),     # RETIRED; kept for history
     # Sonnet 5 is CHEAPER than Sonnet 4.6, which is why it cannot inherit a
     # prefix match from one: the launch "introductory" $2/$10 became the
     # standard price (the scheduled 2026-09-01 rise to $3/$15 did not happen).
@@ -64,9 +71,9 @@ PRICING: dict[str, tuple[float, float]] = {
     # is unpriced until it is listed, which the tracker says out loud (billing mode `unknown`).
     "anthropic/claude-sonnet-5": (2.00, 10.00),
     "claude-sonnet-4-6": (3.00, 15.00),
-    "claude-sonnet-4-5": (3.00, 15.00),             # alias — added PR #19 (was missing despite being the user's /claude target)
-    "claude-sonnet-4-5-20250929": (3.00, 15.00),    # dated snapshot of Sonnet 4.5 — added PR #19
-    "claude-sonnet-4-20250514": (3.00, 15.00),      # legacy Sonnet 4 (deprecated June 2026)
+    "claude-sonnet-4-5": (3.00, 15.00),             # RETIRED; kept for history (alias, added PR #19)
+    "claude-sonnet-4-5-20250929": (3.00, 15.00),    # RETIRED; kept for history (dated Sonnet 4.5, PR #19)
+    "claude-sonnet-4-20250514": (3.00, 15.00),      # RETIRED; kept for history (Sonnet 4)
     "claude-haiku-4-5": (1.00, 5.00),               # alias — added PR #19
     "claude-haiku-4-5-20251001": (1.00, 5.00),      # PR #19: was (0.80, 4.00) — pricing increased on GA
     # Gemini — verified 2026-09-21 from ai.google.dev/gemini-api/docs/pricing.
@@ -169,7 +176,15 @@ SUBSCRIPTION_HOST_MARKERS: tuple[str, ...] = (
 METERED_GATEWAY_MARKERS: tuple[str, ...] = ("openrouter.ai",)
 
 
-def price_for(model: str) -> tuple[float, float] | None:
+# Models whose price rises past a prompt size: model -> (the largest prompt, in tokens, still at the PRICING rate,
+# the (input, output) per-Mtok price for a prompt above it). Applied per call, where the prompt size is known
+# (CostTracker.record); a total over many calls (the /api/usage rollup) can only use the PRICING rate.
+LONG_PROMPT_PRICING: dict[str, tuple[int, tuple[float, float]]] = {
+    "claude-haiku-5-5": (100_000, (0.50, 2.50)),
+}
+
+
+def price_for(model: str, prompt_tokens: int | None = None) -> tuple[float, float] | None:
     """The (input, output) per-Mtok price for *model*, or None if unpriced.
 
     THE one price lookup. It existed in three hand-copied forms — the tracker's
@@ -183,15 +198,21 @@ def price_for(model: str) -> tuple[float, float] | None:
     ``gpt-4o``). Longest wins because the table now holds overlapping families:
     a plain ``startswith`` scan over an unordered dict would let ``gpt-5.6``
     match a request for ``gpt-5.6-luna`` only by luck of iteration order.
+
+    ``prompt_tokens``, when the caller knows one call's prompt size, selects a
+    model's long-prompt rate (:data:`LONG_PROMPT_PRICING`) past its threshold.
     """
-    exact = PRICING.get(model)
-    if exact is not None:
-        return exact
-    best = ""
-    for key in PRICING:
-        if model.startswith(key) and len(key) > len(best):
-            best = key
-    return PRICING[best] if best else None
+    key = model if model in PRICING else ""
+    if not key:
+        for candidate in PRICING:
+            if model.startswith(candidate) and len(candidate) > len(key):
+                key = candidate
+    if not key:
+        return None
+    tier = LONG_PROMPT_PRICING.get(key)
+    if tier is not None and prompt_tokens is not None and prompt_tokens > tier[0]:
+        return tier[1]
+    return PRICING[key]
 
 
 def billing_for(model: str, base_url: str | None = None) -> tuple[BillingMode, str]:
@@ -313,6 +334,92 @@ def billing_stamp_full(
         return None, None
 
 
+def provider_id_of(provider: object) -> str | None:
+    """The provider id a call is going through, for a row ABOUT TO BE RECORDED.
+
+    The id ``GET /api/providers/keys`` lists as ``services[].id`` (``claude``, ``gpt``, ``qwen``) when the live
+    provider's registry name is the one a catalog preset builds, so a phone can join a usage row to the key card it
+    was paid through. A provider no preset builds keeps its registry name (``llama_cpp``, ``ollama``, ``openrouter``,
+    ``stub``): still the id the call went through, never a host. None when the object names no provider.
+
+    Read from the provider object the call used, never from configuration: configuration says where the model
+    would go if it were called now, and that moves under history's feet.
+    """
+    try:
+        name = getattr(provider, "provider_name", None)
+    except Exception:  # noqa: BLE001 — never break a call to label it
+        return None
+    if not isinstance(name, str) or not name.strip():
+        return None
+    name = name.strip()
+    try:
+        from prometheus.router.model_router import OVERRIDE_PRESETS
+
+        key = next((k for k, preset in OVERRIDE_PRESETS.items() if preset.get("provider") == name), None)
+        if key is None:
+            return name
+        # A registry name is shared by every endpoint that speaks its protocol (any OpenAI-compatible host is an
+        # ``openai`` provider). Name the key card only when this object points at that card's own hosts: its
+        # default endpoint or one of its plans. Elsewhere (a third-party or self-hosted base_url) the registry
+        # name stays, so a row is never joined to a card it was not paid through. An object that exposes no
+        # endpoint keeps the card (the native providers build their own default).
+        raw = getattr(provider, "base_url", None) or getattr(provider, "_base_url", None)
+        if not isinstance(raw, str) or not raw.strip():
+            return key
+        hosts = _card_hosts(name, key)
+        # A card with no listed host (the native Anthropic provider builds its own default) cannot be checked: keep it.
+        return key if not hosts or _host_of(raw) in hosts else name
+    except Exception:  # noqa: BLE001
+        return name
+
+
+def _host_of(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    return (urlsplit(url.strip()).hostname or "").lower()
+
+
+def _card_hosts(registry_name: str, card: str) -> set[str]:
+    """The hosts a key card's calls go to: the registry's default endpoint and every plan endpoint for that card."""
+    from prometheus.providers.plans import plans_for
+    from prometheus.providers.registry import CLOUD_DEFAULTS
+
+    hosts = {_host_of(str((CLOUD_DEFAULTS.get(registry_name) or {}).get("base_url") or ""))}
+    hosts |= {_host_of(p.endpoint) for p in plans_for(card)}
+    return {h for h in hosts if h}
+
+
+def plan_id_of(provider_id: str | None, provider: object) -> str | None:
+    """The plan in force for this call: a ``providers/plans.py`` plan id, ``"custom"`` or ``"workspace"``, or None.
+
+    Matched from the endpoint the live provider object was built against, the same object that is about to be
+    paid through, so a plan changed after the call cannot rewrite which plan it was. The endpoint is read only to be
+    matched and is then dropped: what returns is an id from a fixed list (a workspace host answers ``"workspace"``,
+    one on no list ``"custom"``), never a host or a URL. None for a provider without plans, and None when the
+    provider does not expose its endpoint: ``plan_for_endpoint`` reads an empty endpoint as the default plan, which
+    would be a guess.
+    """
+    if not provider_id:
+        return None
+    try:
+        from prometheus.providers.plans import plan_for_endpoint, plans_for
+
+        if not plans_for(provider_id):
+            return None
+        raw = getattr(provider, "base_url", None) or getattr(provider, "_base_url", None)
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        return plan_for_endpoint(provider_id, raw)
+    except Exception:  # noqa: BLE001 — never break a call to label it
+        return None
+
+
+def provider_plan_stamp(provider: object) -> tuple[str | None, str | None]:
+    """``(provider id, plan id)`` for a call ABOUT TO BE RECORDED. Never raises; see the two helpers."""
+    provider_id = provider_id_of(provider)
+    return provider_id, plan_id_of(provider_id, provider)
+
+
 def billing_stamp(model: str | None, provider: object) -> str | None:
     """The ``billing_mode`` for a call ABOUT TO BE RECORDED.
 
@@ -396,7 +503,7 @@ class CostTracker:
         ``cost_is_complete`` keys on :meth:`to_dict` for the rollup — rather
         than by changing this signature underneath every existing reader.
         """
-        pricing = price_for(model)
+        pricing = price_for(model, prompt_tokens=input_tokens)
 
         # ONE classification, driving both the number and the label. Computing
         # "is this free?" separately from "what did it cost?" is how the two

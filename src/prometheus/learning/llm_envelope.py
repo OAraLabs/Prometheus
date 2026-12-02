@@ -563,6 +563,7 @@ class LLMCallEnvelope:
         if self._telemetry is None:
             return None
         billing_mode, billing_marker = self._billing_of(model, provider)
+        provider_id, plan_id = self._route_of(provider)
         try:
             return self._telemetry.record_run(
                 subsystem=self._subsystem,
@@ -580,6 +581,8 @@ class LLMCallEnvelope:
                 thinking=thinking,
                 billing_mode=billing_mode,
                 billing_marker=billing_marker,
+                provider_id=provider_id,
+                plan_id=plan_id,
             )
         except Exception:
             log.debug(
@@ -668,6 +671,22 @@ class LLMCallEnvelope:
 
         return billing_stamp_full(model, provider)
 
+    def _route_of(self, provider: object | None) -> tuple[str | None, str | None]:
+        """(provider id, plan id) for a row about to be written.
+
+        Stamped beside the billing mode by every writer that stamps the mode, and
+        for the same reason: from the provider object this call actually went
+        through (the fallback's own provider on a degraded round, the override's
+        on a hosted route), never from configuration read later. Ids only — the
+        endpoint is matched to a plan id and dropped. See
+        ``telemetry/cost.provider_plan_stamp``.
+        """
+        if provider is None:
+            return None, None
+        from prometheus.telemetry.cost import provider_plan_stamp
+
+        return provider_plan_stamp(provider)
+
     def _record_failure(
         self,
         operation: str,
@@ -706,6 +725,7 @@ class LLMCallEnvelope:
         # if the provider's base_url moved between them — a mode and a marker
         # from different instants. One call, one tuple, one row.
         billing_mode, billing_marker = self._billing_of(model, provider)
+        provider_id, plan_id = self._route_of(provider)
         try:
             self._telemetry.record_silent_failure(
                 subsystem=self._subsystem,
@@ -722,6 +742,8 @@ class LLMCallEnvelope:
                 model=model,
                 billing_mode=billing_mode,
                 billing_marker=billing_marker,
+                provider_id=provider_id,
+                plan_id=plan_id,
                 session_id=session_id,
             )
         except Exception:
@@ -746,6 +768,7 @@ class LLMCallEnvelope:
         if self._telemetry is None:
             return
         billing_mode, billing_marker = self._billing_of(model, provider)
+        provider_id, plan_id = self._route_of(provider)
         try:
             self._telemetry.record_run(
                 subsystem=self._subsystem,
@@ -756,6 +779,8 @@ class LLMCallEnvelope:
                 model=model,
                 billing_mode=billing_mode,
                 billing_marker=billing_marker,
+                provider_id=provider_id,
+                plan_id=plan_id,
                 session_id=session_id,
             )
         except Exception:
@@ -781,6 +806,7 @@ class LLMCallEnvelope:
             return
         # Bound once, same reason as _record_failure.
         billing_mode, billing_marker = self._billing_of(model, provider)
+        provider_id, plan_id = self._route_of(provider)
         try:
             summary = {"output_chars": len(text)}
             if context:
@@ -794,6 +820,8 @@ class LLMCallEnvelope:
                 model=model,
                 billing_mode=billing_mode,
                 billing_marker=billing_marker,
+                provider_id=provider_id,
+                plan_id=plan_id,
                 input_tokens=getattr(usage, "input_tokens", None),
                 output_tokens=getattr(usage, "output_tokens", None),
                 cached_input_tokens=getattr(usage, "cached_input_tokens", None),

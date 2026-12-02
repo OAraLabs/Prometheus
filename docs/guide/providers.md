@@ -150,7 +150,7 @@ slash_commands:
   claude:
     provider: anthropic
     api_key_env: ANTHROPIC_API_KEY
-    model: claude-sonnet-4-5    # alias OR dated snapshot — Anthropic resolves either
+    model: claude-sonnet-5-5    # alias OR pinned id — Anthropic resolves either
   gpt:
     provider: openai
     api_key_env: OPENAI_API_KEY
@@ -258,7 +258,7 @@ Restart the daemon and grep the journal to verify the wiring:
 ```bash
 systemctl --user restart prometheus.service
 journalctl --user -u prometheus.service | grep slash_commands
-# INFO  slash_commands.claude  → anthropic / claude-sonnet-4-5
+# INFO  slash_commands.claude  → anthropic / claude-sonnet-5-5
 # INFO  slash_commands.gpt     → openai / gpt-5.6-luna
 # ...
 ```

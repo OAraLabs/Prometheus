@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 158 paths
+## Daemon app — 159 paths
 
 | Path | Methods |
 |---|---|
@@ -136,12 +136,13 @@ one is the explanation.
 | `/api/sessions/{session_id}/purge-preview` | GET |
 | `/api/sessions/{session_id}/speech` | GET |
 | `/api/sessions/{session_id}/title` | PUT |
+| `/api/sessions/{session_id}/toolsets` | GET |
 | `/api/sessions/{session_id}/workspace` | DELETE, GET, PUT |
 | `/api/skills` | GET |
 | `/api/skills/list` | GET |
 | `/api/skills/{name}` | GET |
 | `/api/skills/{name}/pin` | DELETE, POST |
-| `/api/soul` | GET |
+| `/api/soul` | GET, PUT |
 | `/api/speech` | GET |
 | `/api/speech/backends` | GET, PUT |
 | `/api/speech/backends/{backend_id}/test` | POST |

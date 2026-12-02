@@ -86,6 +86,7 @@ SCOPED_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("PUT", "/api/sessions/{session_id}/pin"),
     ("GET", "/api/sessions/{session_id}/fork"),
     ("POST", "/api/sessions/{session_id}/fork"),
+    ("GET", "/api/sessions/{session_id}/toolsets"),      # which tool groups its next run is offered (read-only)
     ("GET", "/api/events/recent"),
     ("GET", "/api/activity/recent"),                      # session-filtered for a scoped caller, like events
     ("POST", "/api/search"),
@@ -297,8 +298,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/skills/{name}"),
     ("DELETE", "/api/skills/{name}/pin"),
     ("POST", "/api/skills/{name}/pin"),
-    # /api/soul — the persona every prompt carries (SOUL.md); the owner's to read
+    # /api/soul — the persona every prompt carries (SOUL.md); the owner's to read and to change
     ("GET", "/api/soul"),
+    ("PUT", "/api/soul"),
     # /api/status
     ("GET", "/api/status"),
     # /api/speech/settings — the voice box's runtime settings, the same for every device: the owner's to change

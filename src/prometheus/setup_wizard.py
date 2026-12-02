@@ -26,6 +26,7 @@ import httpx
 import yaml
 
 from prometheus.config.paths import get_config_dir, get_wiki_root
+from prometheus.providers.anthropic_models import CLAUDE_SETUP_DEFAULT
 from prometheus.providers.registry import CLOUD_DEFAULTS, ProviderRegistry
 from prometheus.web.bind import FRESH_INSTALL_BIND
 
@@ -65,9 +66,9 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
         ("gpt-6-astra", "Flagship; no tool calls", "$10/$50 per 1M tokens"),
     ],
     "anthropic": [
-        ("claude-sonnet-5", "Best value", "$2/$10 per 1M tokens"),
-        ("claude-opus-5", "Flagship", "$5/$25 per 1M tokens"),
-        ("claude-haiku-4-5-20251001", "Fast + cheap", "$1/$5 per 1M tokens"),
+        ("claude-sonnet-5-5", "Best value", "$2/$10 per 1M tokens"),
+        ("claude-opus-5-5", "Flagship", "$4/$20 per 1M tokens"),
+        ("claude-haiku-5-5", "Fast + cheap", "$0.10/$0.50 per 1M tokens"),  # $0.50/$2.50 past a 100K prompt
     ],
     "gemini": [
         ("gemini-3.5-flash-lite", "Fast + cheap", "$0.30/$2.50 per 1M tokens"),
@@ -1119,7 +1120,7 @@ Run this wizard again after you're ready:
                     # Smoke-test fallback only — the wizard always sets
                     # _model_name by this point. Kept in step with
                     # _CLOUD_FAST_PROVIDERS["anthropic"].
-                    "model": self._model_name or "claude-sonnet-5",
+                    "model": self._model_name or CLAUDE_SETUP_DEFAULT,
                     "max_tokens": 32,
                     "messages": [{"role": "user", "content": "What is 2+2? Reply with just the number."}],
                 }

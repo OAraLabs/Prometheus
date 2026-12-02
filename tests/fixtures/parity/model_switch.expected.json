@@ -48,7 +48,7 @@
      "changed_at": null,
      "error": null,
      "latency_ms": "<ms>",
-     "n_ctx": 16384,
+     "n_ctx": 32768,
      "ok": true,
      "probed": true,
      "probed_at": "<time>",
@@ -106,12 +106,12 @@
     "auth": null,
     "available": true,
     "backend": "local",
-    "detail": "/models-root/distill/phase6/9b-r32-r7-max-derived/gguf/9b-r32-r7-max-derived-Q5_K_M.gguf",
+    "detail": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
     "health": {
      "changed_at": null,
      "error": null,
      "latency_ms": "<ms>",
-     "n_ctx": 131072,
+     "n_ctx": 32768,
      "ok": true,
      "probed": true,
      "probed_at": "<time>",
@@ -119,10 +119,10 @@
     },
     "is_default": true,
     "key": "local",
-    "label": "llama.cpp · 9b-r32-r7-max-derived-Q5_K_M",
-    "model": "OAra-Armilla-9B-v0.1",
+    "label": "llama.cpp · Qwen3.8-27B-UD-Q4_K_XL",
+    "model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
     "provider": "llama_cpp",
-    "vision": false
+    "vision": true
    },
    "status": 200
   },
@@ -785,7 +785,7 @@
      "rows": [
       [
        "desktop:parity-switch",
-       "Reply with exactly the word one",
+       "Exactly One",
        "<time>"
       ]
      ]
@@ -1113,7 +1113,7 @@
        "<uuid:7>",
        "llama_cpp",
        "light",
-       131072,
+       32768,
        "ace59500b5eb5a30",
        "prose",
        0,
@@ -1132,7 +1132,7 @@
        "<uuid:8>",
        "ollama",
        "full",
-       16384,
+       32768,
        "ace59500b5eb5a30",
        "prose",
        0,
@@ -1151,7 +1151,7 @@
        "<uuid:9>",
        "llama_cpp",
        "light",
-       131072,
+       32768,
        "ace59500b5eb5a30",
        "prose",
        0,
@@ -1243,7 +1243,9 @@
       "cache_write_tokens",
       "node_id",
       "billing_mode",
-      "billing_marker"
+      "billing_marker",
+      "provider",
+      "plan"
      ],
      "rows": [
       [
@@ -1268,6 +1270,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1294,6 +1298,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1318,6 +1324,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1344,6 +1352,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1368,6 +1378,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1394,6 +1406,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1418,6 +1432,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1444,6 +1460,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1468,6 +1486,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1494,6 +1514,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1518,6 +1540,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1544,6 +1568,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1568,6 +1594,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1594,6 +1622,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1618,6 +1648,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1644,6 +1676,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1668,6 +1702,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1694,6 +1730,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1718,6 +1756,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1744,6 +1784,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1768,6 +1810,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1794,6 +1838,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1819,6 +1865,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1843,11 +1891,13 @@
        null,
        null,
        "desktop:parity-switch",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        null,
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1860,24 +1910,53 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "stop"
         }
        },
-       7446,
+       7449,
        2,
        0,
        "desktop:parity-switch",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       6948,
+       5451,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
        "<uuid:34>",
+       "<time>",
+       "session_titles",
+       "generate",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       69,
+       3,
+       null,
+       "desktop:parity-switch",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       15,
+       null,
+       "<node>",
+       "local",
+       null,
+       "llama_cpp",
+       null
+      ],
+      [
+       "<uuid:35>",
        "<time>",
        "agent_loop",
        "tool_advertisement",
@@ -1904,31 +1983,8 @@
        null,
        "<node>",
        null,
-       null
-      ],
-      [
-       "<uuid:35>",
-       "<time>",
-       "session_titles",
-       "generate",
-       "<ms>",
-       "success",
-       {
-        "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
-         "stop_reason": "stop"
-        }
-       },
-       69,
-       7,
        null,
-       "desktop:parity-switch",
-       "OAra-Armilla-9B-v0.1",
-       0,
-       15,
        null,
-       "<node>",
-       "local",
        null
       ],
       [
@@ -1944,7 +2000,7 @@
          "stop_reason": "stop"
         }
        },
-       3194,
+       3193,
        2,
        0,
        "desktop:parity-switch",
@@ -1954,6 +2010,8 @@
        null,
        "<node>",
        "local",
+       null,
+       "ollama",
        null
       ],
       [
@@ -1978,11 +2036,13 @@
        null,
        null,
        "desktop:parity-switch",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        null,
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1995,20 +2055,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "stop"
         }
        },
-       7482,
+       7493,
        2,
        0,
        "desktop:parity-switch",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7442,
+       7450,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ]
      ]
@@ -2145,11 +2207,11 @@
        "<time>",
        "<time>",
        1,
-       7446,
+       7449,
        2,
        {
         "$json": [
-         "OAra-Armilla-9B-v0.1"
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
         ]
        },
        {
@@ -2173,7 +2235,7 @@
        "<time>",
        "<time>",
        1,
-       3194,
+       3193,
        2,
        {
         "$json": [
@@ -2201,11 +2263,11 @@
        "<time>",
        "<time>",
        1,
-       7482,
+       7493,
        2,
        {
         "$json": [
-         "OAra-Armilla-9B-v0.1"
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
         ]
        },
        {

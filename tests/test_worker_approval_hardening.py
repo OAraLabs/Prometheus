@@ -354,7 +354,7 @@ async def test_a_worker_that_is_refused_at_launch_leaves_no_token(tmp_path, monk
 
     mgr = BackgroundTaskManager()
     mgr.worker_approval_url = _BASE + "/api/workers/approvals"
-    monkeypatch.setattr(mgr, "_vet_command", lambda command: "blocked: not allowed here")
+    monkeypatch.setattr(mgr, "_vet_command", lambda command, **_kw: "blocked: not allowed here")
     monkeypatch.setattr(mgr_mod, "prometheus_argv", lambda *a: ["/bin/true", *a])
     rec = await mgr.create_agent_task(prompt="p", description="d", cwd=str(tmp_path),
                                       route="local", worker=True, session_id="beacon:abc")

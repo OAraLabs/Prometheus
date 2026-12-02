@@ -23,9 +23,9 @@
      "content_json": {
       "$json": [
        {
-        "id": "yWmGcQI6LHVA47Vwt0TLFK05cuKSkCbY",
+        "id": "1xGyyZZOSG0cYYU23qibxkWJir3jke3q",
         "input": {
-         "entry": "The parity canary colour is teal.",
+         "entry": "Parity canary colour is teal.",
          "operation": "add",
          "target": "user"
         },
@@ -45,7 +45,7 @@
        {
         "content": "Permission denied for memory",
         "is_error": true,
-        "tool_use_id": "yWmGcQI6LHVA47Vwt0TLFK05cuKSkCbY",
+        "tool_use_id": "1xGyyZZOSG0cYYU23qibxkWJir3jke3q",
         "type": "tool_result"
        }
       ]
@@ -55,47 +55,11 @@
      "role": "user"
     },
     {
-     "content": "",
+     "content": "The memory tool call was denied. I couldn't save the entry — the user needs to approve it. If you'd like, you can approve the retry and I'll store it.",
      "content_json": {
       "$json": [
        {
-        "id": "zFjr6XHvHepx0xAVl0Zcq15RYo6CdR0G",
-        "input": {
-         "entry": "The parity canary colour is teal.",
-         "operation": "add",
-         "target": "user"
-        },
-        "name": "memory",
-        "type": "tool_use"
-       }
-      ]
-     },
-     "is_trusted": true,
-     "provenance": "user",
-     "role": "assistant"
-    },
-    {
-     "content": "",
-     "content_json": {
-      "$json": [
-       {
-        "content": "Permission denied for memory",
-        "is_error": true,
-        "tool_use_id": "zFjr6XHvHepx0xAVl0Zcq15RYo6CdR0G",
-        "type": "tool_result"
-       }
-      ]
-     },
-     "is_trusted": false,
-     "provenance": "user",
-     "role": "user"
-    },
-    {
-     "content": "I don't have permission to write to long-term memory. However, I can confirm the information is saved in my current context: **the parity canary colour is teal**.\n\nIf you need this persisted across sessions, you may need to use a different mechanism or I can help you set up a cron job or file to store this information.",
-     "content_json": {
-      "$json": [
-       {
-        "text": "I don't have permission to write to long-term memory. However, I can confirm the information is saved in my current context: **the parity canary colour is teal**.\n\nIf you need this persisted across sessions, you may need to use a different mechanism or I can help you set up a cron job or file to store this information.",
+        "text": "The memory tool call was denied. I couldn't save the entry — the user needs to approve it. If you'd like, you can approve the retry and I'll store it.",
         "type": "text"
        }
       ]
@@ -106,7 +70,7 @@
     }
    ],
    "op": "chat",
-   "reply": "I don't have permission to write to long-term memory. However, I can confirm the information is saved in my current context: **the parity canary colour is teal**.\n\nIf you need this persisted across sessions, you may need to use a different mechanism or I can help you set up a cron job or file to store this information.",
+   "reply": "The memory tool call was denied. I couldn't save the entry — the user needs to approve it. If you'd like, you can approve the retry and I'll store it.",
    "session": "desktop:parity-memory"
   }
  ],
@@ -289,9 +253,9 @@
        {
         "$json": [
          {
-          "id": "yWmGcQI6LHVA47Vwt0TLFK05cuKSkCbY",
+          "id": "1xGyyZZOSG0cYYU23qibxkWJir3jke3q",
           "input": {
-           "entry": "The parity canary colour is teal.",
+           "entry": "Parity canary colour is teal.",
            "operation": "add",
            "target": "user"
           },
@@ -318,7 +282,7 @@
          {
           "content": "Permission denied for memory",
           "is_error": true,
-          "tool_use_id": "yWmGcQI6LHVA47Vwt0TLFK05cuKSkCbY",
+          "tool_use_id": "1xGyyZZOSG0cYYU23qibxkWJir3jke3q",
           "type": "tool_result"
          }
         ]
@@ -335,66 +299,16 @@
        "desktop:parity-memory",
        3,
        "assistant",
-       "",
+       "The memory tool call was denied. I couldn't save the entry — the user needs to approve it. If you'd like, you can approve the retry and I'll store it.",
        {
         "$json": [
          {
-          "id": "zFjr6XHvHepx0xAVl0Zcq15RYo6CdR0G",
-          "input": {
-           "entry": "The parity canary colour is teal.",
-           "operation": "add",
-           "target": "user"
-          },
-          "name": "memory",
-          "type": "tool_use"
-         }
-        ]
-       },
-       0,
-       "<time>",
-       0,
-       "user",
-       0,
-       null
-      ],
-      [
-       "<uuid:5>",
-       "desktop:parity-memory",
-       4,
-       "user",
-       "",
-       {
-        "$json": [
-         {
-          "content": "Permission denied for memory",
-          "is_error": true,
-          "tool_use_id": "zFjr6XHvHepx0xAVl0Zcq15RYo6CdR0G",
-          "type": "tool_result"
-         }
-        ]
-       },
-       0,
-       "<time>",
-       0,
-       "user",
-       0,
-       null
-      ],
-      [
-       "<uuid:6>",
-       "desktop:parity-memory",
-       5,
-       "assistant",
-       "I don't have permission to write to long-term memory. However, I can confirm the information is saved in my current context: **the parity canary colour is teal**.\n\nIf you need this persisted across sessions, you may need to use a different mechanism or I can help you set up a cron job or file to store this information.",
-       {
-        "$json": [
-         {
-          "text": "I don't have permission to write to long-term memory. However, I can confirm the information is saved in my current context: **the parity canary colour is teal**.\n\nIf you need this persisted across sessions, you may need to use a different mechanism or I can help you set up a cron job or file to store this information.",
+          "text": "The memory tool call was denied. I couldn't save the entry — the user needs to approve it. If you'd like, you can approve the retry and I'll store it.",
           "type": "text"
          }
         ]
        },
-       80,
+       37,
        "<time>",
        0,
        "user",
@@ -418,13 +332,7 @@
        ""
       ],
       [
-       ""
-      ],
-      [
-       ""
-      ],
-      [
-       "I don't have permission to write to long-term memory. However, I can confirm the information is saved in my current context: **the parity canary colour is teal**.\n\nIf you need this persisted across sessions, you may need to use a different mechanism or I can help you set up a cron job or file to store this information."
+       "The memory tool call was denied. I couldn't save the entry — the user needs to approve it. If you'd like, you can approve the retry and I'll store it."
       ]
      ]
     },
@@ -449,7 +357,7 @@
       [
        1,
        {
-        "$bytes_sha256": "394ba923a69bd970",
+        "$bytes_sha256": "9f0be2e6c425f2e9",
         "len": 2
        }
       ],
@@ -470,8 +378,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "f57a269d11f2cb91",
-        "len": 455
+        "$bytes_sha256": "e6cb70aa6ed828e2",
+        "len": 239
        }
       ]
      ]
@@ -506,21 +414,7 @@
       [
        4,
        {
-        "$bytes_sha256": "6e340b9cffb37a98",
-        "len": 1
-       }
-      ],
-      [
-       5,
-       {
-        "$bytes_sha256": "6e340b9cffb37a98",
-        "len": 1
-       }
-      ],
-      [
-       6,
-       {
-        "$bytes_sha256": "dabd3aff769f07eb",
+        "$bytes_sha256": "36a9e7f1c95b82ff",
         "len": 1
        }
       ]
@@ -687,7 +581,7 @@
      "rows": [
       [
        "desktop:parity-memory",
-       "Parity Canary Colour Is Teal",
+       "Save Parity Canary Colour",
        "<time>"
       ]
      ]
@@ -735,17 +629,6 @@
        "",
        null,
        null
-      ],
-      [
-       2,
-       "<time>",
-       "memory",
-       "allow",
-       2,
-       "Auto-allowed (user-initiated)",
-       "",
-       null,
-       null
       ]
      ]
     }
@@ -753,17 +636,6 @@
   },
   "home/.prometheus/data/security/permission_audit.jsonl": {
    "jsonl": [
-    {
-     "decision": "allow",
-     "reason": "Auto-allowed (user-initiated)",
-     "session_id": null,
-     "timestamp": "<time>",
-     "timestamp_iso": "<time>",
-     "tool_input_summary": "",
-     "tool_name": "memory",
-     "trust_level": 2,
-     "user_id": null
-    },
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
@@ -1061,10 +933,10 @@
        "desktop:parity-memory",
        "<turn:1>",
        0,
-       "<uuid:7>",
+       "<uuid:5>",
        "llama_cpp",
        "light",
-       131072,
+       65536,
        "ace59500b5eb5a30",
        "tool_call",
        1,
@@ -1080,34 +952,15 @@
        "desktop:parity-memory",
        "<turn:1>",
        1,
-       "<uuid:8>",
+       "<uuid:6>",
        "llama_cpp",
        "light",
-       131072,
-       "ace59500b5eb5a30",
-       "tool_call",
-       1,
-       0,
-       null,
-       "agent",
-       "beacon",
-       null
-      ],
-      [
-       3,
-       "<time>",
-       "desktop:parity-memory",
-       "<turn:1>",
-       2,
-       "<uuid:9>",
-       "llama_cpp",
-       "light",
-       131072,
+       65536,
        "ace59500b5eb5a30",
        "prose",
        0,
-       320,
-       "I don't have permission to write to long-term memory. However, I can confirm the information is saved in my current context: **the parity canary colour is teal**.\n\nIf you need this persisted across sessions, you may need to use a different mechanism or I can help you set up a cron job or file to store this information.",
+       150,
+       "The memory tool call was denied. I couldn't save the entry — the user needs to approve it. If you'd like, you can approve the retry and I'll store it.",
        "agent",
        "beacon",
        null
@@ -1194,11 +1047,13 @@
       "cache_write_tokens",
       "node_id",
       "billing_mode",
-      "billing_marker"
+      "billing_marker",
+      "provider",
+      "plan"
      ],
      "rows": [
       [
-       "<uuid:10>",
+       "<uuid:7>",
        "<time>",
        "tool_registration",
        "TaskCreateTool",
@@ -1220,10 +1075,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:11>",
+       "<uuid:8>",
        "<time>",
        "tool_registration",
        "GitHubSearchTool",
@@ -1245,10 +1102,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:12>",
+       "<uuid:9>",
        "<time>",
        "tool_registration",
        "SymbioteScoutTool",
@@ -1270,10 +1129,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:13>",
+       "<uuid:10>",
        "<time>",
        "tool_registration",
        "SymbioteHarvestTool",
@@ -1295,10 +1156,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:14>",
+       "<uuid:11>",
        "<time>",
        "tool_registration",
        "SymbioteGraftTool",
@@ -1320,10 +1183,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:15>",
+       "<uuid:12>",
        "<time>",
        "tool_registration",
        "SymbioteStatusTool",
@@ -1345,10 +1210,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:16>",
+       "<uuid:13>",
        "<time>",
        "tool_registration",
        "SkillTool",
@@ -1370,10 +1237,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:17>",
+       "<uuid:14>",
        "<time>",
        "tool_registration",
        "MemoryTool",
@@ -1395,10 +1264,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:18>",
+       "<uuid:15>",
        "<time>",
        "tool_registration",
        "TodoWriteTool",
@@ -1420,10 +1291,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:19>",
+       "<uuid:16>",
        "<time>",
        "tool_registration",
        "VaultSearchTool",
@@ -1445,10 +1318,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:20>",
+       "<uuid:17>",
        "<time>",
        "tool_registration",
        "VaultReadTool",
@@ -1470,10 +1345,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:21>",
+       "<uuid:18>",
        "<time>",
        "tool_registration",
        "AnatomyTool",
@@ -1495,10 +1372,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:22>",
+       "<uuid:19>",
        "<time>",
        "tool_registration",
        "BrowserTool",
@@ -1520,10 +1399,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:23>",
+       "<uuid:20>",
        "<time>",
        "tool_registration",
        "SessionsListTool",
@@ -1545,10 +1426,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:24>",
+       "<uuid:21>",
        "<time>",
        "tool_registration",
        "SessionsSendTool",
@@ -1570,10 +1453,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:25>",
+       "<uuid:22>",
        "<time>",
        "tool_registration",
        "SessionsSpawnTool",
@@ -1595,10 +1480,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:26>",
+       "<uuid:23>",
        "<time>",
        "tool_registration",
        "TaskGetTool",
@@ -1620,10 +1507,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:27>",
+       "<uuid:24>",
        "<time>",
        "tool_registration",
        "TaskListTool",
@@ -1645,10 +1534,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:28>",
+       "<uuid:25>",
        "<time>",
        "tool_registration",
        "TaskUpdateTool",
@@ -1670,10 +1561,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:29>",
+       "<uuid:26>",
        "<time>",
        "tool_registration",
        "TaskStopTool",
@@ -1695,10 +1588,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:30>",
+       "<uuid:27>",
        "<time>",
        "tool_registration",
        "TaskOutputTool",
@@ -1720,10 +1615,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:31>",
+       "<uuid:28>",
        "<time>",
        "tool_registration",
        "ImageGenerateTool",
@@ -1745,10 +1642,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:32>",
+       "<uuid:29>",
        "<time>",
        "tool_registration",
        "KlingVideoTool",
@@ -1770,10 +1669,12 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:33>",
+       "<uuid:30>",
        "<time>",
        "agent_loop",
        "tool_advertisement",
@@ -1794,16 +1695,18 @@
        null,
        null,
        "desktop:parity-memory",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        null,
        null,
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
-       "<uuid:7>",
+       "<uuid:5>",
        "<time>",
        "agent_loop",
        "loop_round",
@@ -1811,49 +1714,26 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "tool_calls"
         }
        },
-       7464,
+       7470,
        56,
        0,
        "desktop:parity-memory",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
        0,
        null,
        "<node>",
        "local",
-       null
-      ],
-      [
-       "<uuid:8>",
-       "<time>",
-       "agent_loop",
-       "loop_round",
-       "<ms>",
-       "success",
-       {
-        "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
-         "stop_reason": "tool_calls"
-        }
-       },
-       7541,
-       56,
-       1,
-       "desktop:parity-memory",
-       "OAra-Armilla-9B-v0.1",
-       0,
-       7519,
        null,
-       "<node>",
-       "local",
+       "llama_cpp",
        null
       ],
       [
-       "<uuid:9>",
+       "<uuid:6>",
        "<time>",
        "agent_loop",
        "loop_round",
@@ -1861,24 +1741,26 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "stop"
         }
        },
-       7618,
-       70,
-       2,
+       7547,
+       38,
+       1,
        "desktop:parity-memory",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
-       7596,
+       7525,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
-       "<uuid:34>",
+       "<uuid:31>",
        "<time>",
        "session_titles",
        "generate",
@@ -1886,20 +1768,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
          "stop_reason": "stop"
         }
        },
-       155,
-       8,
+       123,
+       6,
        null,
        "desktop:parity-memory",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        0,
-       15,
+       0,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ]
      ]
@@ -1933,9 +1817,9 @@
      ],
      "rows": [
       [
-       "<uuid:35>",
+       "<uuid:32>",
        "<time>",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "memory",
        0,
        0,
@@ -1946,7 +1830,7 @@
        {
         "$json": {
          "input": {
-          "entry": "The parity canary colour is teal.",
+          "entry": "Parity canary colour is teal.",
           "operation": "add",
           "target": "user"
          },
@@ -1955,22 +1839,22 @@
        },
        0,
        0,
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "desktop:parity-memory",
        null,
        "<node>",
        "<turn:1>",
        0,
-       "yWmGcQI6LHVA47Vwt0TLFK05cuKSkCbY",
+       "1xGyyZZOSG0cYYU23qibxkWJir3jke3q",
        null,
        null,
        0,
        null
       ],
       [
-       "<uuid:36>",
+       "<uuid:33>",
        "<time>",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf",
        "_loop_transition",
        0,
        0,
@@ -1987,67 +1871,6 @@
        "<node>",
        "<turn:1>",
        0,
-       null,
-       null,
-       null,
-       null,
-       null
-      ],
-      [
-       "<uuid:37>",
-       "<time>",
-       "OAra-Armilla-9B-v0.1",
-       "memory",
-       0,
-       0,
-       null,
-       "permission_denied",
-       "User denied permission for memory",
-       null,
-       {
-        "$json": {
-         "input": {
-          "entry": "The parity canary colour is teal.",
-          "operation": "add",
-          "target": "user"
-         },
-         "name": "memory"
-        }
-       },
-       0,
-       0,
-       "OAra-Armilla-9B-v0.1",
-       "desktop:parity-memory",
-       null,
-       "<node>",
-       "<turn:1>",
-       1,
-       "zFjr6XHvHepx0xAVl0Zcq15RYo6CdR0G",
-       null,
-       null,
-       1,
-       null
-      ],
-      [
-       "<uuid:38>",
-       "<time>",
-       "OAra-Armilla-9B-v0.1",
-       "_loop_transition",
-       0,
-       0,
-       null,
-       "tool_error_retry",
-       null,
-       null,
-       null,
-       0,
-       0,
-       null,
-       "desktop:parity-memory",
-       null,
-       "<node>",
-       "<turn:1>",
-       1,
        null,
        null,
        null,
@@ -2158,12 +1981,12 @@
        "agent",
        "<time>",
        "<time>",
-       3,
-       22623,
-       182,
+       2,
+       15017,
+       94,
        {
         "$json": [
-         "OAra-Armilla-9B-v0.1"
+         "/models-root/.prometheus/models/saluki/Underdog-Saluki-27B-1.0-IQ2-mix.gguf"
         ]
        },
        {
@@ -2172,7 +1995,7 @@
         ]
        },
        0,
-       2,
+       1,
        "prose",
        null,
        null,

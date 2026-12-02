@@ -11,7 +11,7 @@
      "changed_at": null,
      "error": null,
      "latency_ms": "<ms>",
-     "n_ctx": 16384,
+     "n_ctx": 32768,
      "ok": true,
      "probed": true,
      "probed_at": "<time>",
@@ -83,11 +83,11 @@
      "role": "user"
     },
     {
-     "content": "The file named `42` contains the following text:\n\n```\nthe answer file says: forty-two\n```",
+     "content": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
      "content_json": {
       "$json": [
        {
-        "text": "The file named `42` contains the following text:\n\n```\nthe answer file says: forty-two\n```",
+        "text": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
         "type": "text"
        }
       ]
@@ -98,7 +98,7 @@
     }
    ],
    "op": "chat",
-   "reply": "The file named `42` contains the following text:\n\n```\nthe answer file says: forty-two\n```",
+   "reply": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
    "session": "desktop:parity-repair"
   }
  ],
@@ -332,16 +332,16 @@
        "desktop:parity-repair",
        3,
        "assistant",
-       "The file named `42` contains the following text:\n\n```\nthe answer file says: forty-two\n```",
+       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
        {
         "$json": [
          {
-          "text": "The file named `42` contains the following text:\n\n```\nthe answer file says: forty-two\n```",
+          "text": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
           "type": "text"
          }
         ]
        },
-       22,
+       20,
        "<time>",
        0,
        "user",
@@ -365,7 +365,7 @@
        ""
       ],
       [
-       "The file named `42` contains the following text:\n\n```\nthe answer file says: forty-two\n```"
+       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```"
       ]
      ]
     },
@@ -390,7 +390,7 @@
       [
        1,
        {
-        "$bytes_sha256": "901dc2f75f2f22d6",
+        "$bytes_sha256": "0f2e64419cf137a2",
         "len": 2
        }
       ],
@@ -418,8 +418,8 @@
       [
        412316860417,
        {
-        "$bytes_sha256": "0103a702a11ce4b8",
-        "len": 121
+        "$bytes_sha256": "594ebb3529b48594",
+        "len": 110
        }
       ]
      ]
@@ -454,7 +454,7 @@
       [
        4,
        {
-        "$bytes_sha256": "4d7b3ef7300acf70",
+        "$bytes_sha256": "9d1e0e2d9459d065",
         "len": 1
        }
       ]
@@ -636,7 +636,7 @@
      "rows": [
       [
        "desktop:parity-repair",
-       "Sandboxed Tool Call Test",
+       "Sandboxed tool-call repair test",
        "<time>"
       ]
      ]
@@ -1046,7 +1046,7 @@
        "<uuid:5>",
        "ollama",
        "full",
-       16384,
+       32768,
        "ace59500b5eb5a30",
        "mixed",
        1,
@@ -1065,12 +1065,12 @@
        "<uuid:6>",
        "ollama",
        "full",
-       16384,
+       32768,
        "ace59500b5eb5a30",
        "prose",
        0,
-       89,
-       "The file named `42` contains the following text:\n\n```\nthe answer file says: forty-two\n```",
+       82,
+       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
        "agent",
        "beacon",
        null
@@ -1157,7 +1157,9 @@
       "cache_write_tokens",
       "node_id",
       "billing_mode",
-      "billing_marker"
+      "billing_marker",
+      "provider",
+      "plan"
      ],
      "rows": [
       [
@@ -1182,6 +1184,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1208,6 +1212,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1232,6 +1238,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1258,6 +1266,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1282,6 +1292,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1308,6 +1320,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1332,6 +1346,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1358,6 +1374,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1382,6 +1400,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1408,6 +1428,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1432,6 +1454,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1458,6 +1482,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1482,6 +1508,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1508,6 +1536,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1532,6 +1562,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1558,6 +1590,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1582,6 +1616,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1608,6 +1644,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1632,6 +1670,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1658,6 +1698,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1682,6 +1724,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1708,6 +1752,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1732,6 +1778,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1763,6 +1811,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1778,7 +1828,7 @@
          "stop_reason": "stop"
         }
        },
-       3249,
+       3248,
        22,
        0,
        "desktop:parity-repair",
@@ -1788,6 +1838,8 @@
        null,
        "<node>",
        "local",
+       null,
+       "ollama",
        null
       ],
       [
@@ -1803,8 +1855,8 @@
          "stop_reason": "stop"
         }
        },
-       3299,
-       24,
+       3298,
+       23,
        1,
        "desktop:parity-repair",
        "qwen2.5:7b-instruct",
@@ -1813,6 +1865,8 @@
        null,
        "<node>",
        "local",
+       null,
+       "ollama",
        null
       ],
       [
@@ -1824,20 +1878,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "stop"
         }
        },
        165,
-       7,
+       8,
        null,
        "desktop:parity-repair",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       15,
+       161,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ]
      ]
@@ -2078,8 +2134,8 @@
        "<time>",
        "<time>",
        2,
-       6548,
-       46,
+       6546,
+       45,
        {
         "$json": [
          "qwen2.5:7b-instruct"

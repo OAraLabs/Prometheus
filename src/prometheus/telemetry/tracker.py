@@ -482,6 +482,25 @@ _EXPECTED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         # informational — no schema_version bump, because unlike billing_mode's
         # v3 it adds no rollback ambiguity (a v2 writer simply leaves it NULL).
         ("billing_marker", "TEXT"),
+        # WHICH PROVIDER AND PLAN the call went through, stamped when it was
+        # made, from the same live provider object `billing_mode` is stamped
+        # from (telemetry/cost.provider_plan_stamp). A model sold by two
+        # providers, or a provider moved from one plan to another, is not one
+        # thing, and re-deriving either later from config would rewrite history
+        # the same way read-time billing did.
+        #
+        # `provider` is the `services[].id` of /api/providers/keys (`claude`,
+        # `qwen`), or the registry name of a provider no preset builds
+        # (`llama_cpp`, `openrouter`). `plan` is a plan id from
+        # providers/plans.py, `custom` or `workspace`, NULL for a provider
+        # without plans. Ids from fixed lists only: NEVER a host or a URL, for
+        # the reason the billing_mode comment gives.
+        #
+        # NULL in both = not recorded (rows written before these columns).
+        # Additive and informational like billing_marker: no schema_version
+        # bump, a writer that predates them simply leaves them NULL.
+        ("provider", "TEXT"),
+        ("plan", "TEXT"),
     ],
 }
 
@@ -1421,6 +1440,8 @@ class ToolCallTelemetry:
         cache_write_tokens: int | None = None,
         billing_mode: str | None = None,
         billing_marker: str | None = None,
+        provider_id: str | None = None,
+        plan_id: str | None = None,
     ) -> str | None:
         """Record one autonomous-subsystem cycle / pass / invocation.
 
@@ -1446,6 +1467,11 @@ class ToolCallTelemetry:
         "nobody recorded this" from "this was metered". See the column comment
         in ``_EXPECTED_COLUMNS``.
 
+        ``provider_id`` and ``plan_id`` land in the ``provider`` and ``plan``
+        columns: which provider and plan the call went through, stamped at the
+        same moment and from the same provider object as ``billing_mode``
+        (``telemetry/cost.provider_plan_stamp``). Ids only, never a host.
+
         Returns the new row's ``id``, or None when the write failed. Telemetry
         v2's ``responses.loop_round_id`` points at the round's row by this id
         (ruling 1), instead of copying its tokens, duration and model.
@@ -1470,8 +1496,8 @@ class ToolCallTelemetry:
                    input_tokens, output_tokens, round_index,
                    session_id, model, thinking,
                    cached_input_tokens, cache_write_tokens, node_id,
-                   billing_mode, billing_marker)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   billing_mode, billing_marker, provider, plan)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1492,6 +1518,8 @@ class ToolCallTelemetry:
                     self._current_node_id(),
                     billing_mode,
                     billing_marker,
+                    provider_id,
+                    plan_id,
                 ),
             )
             self._conn.commit()
@@ -1830,7 +1858,8 @@ class ToolCallTelemetry:
         this method has no opinion about money and stays correct when the pricing table changes.
 
         ``billing`` is the v3 addition: one row per (model, recorded billing_mode),
-        so a caller can see that a model's tokens were NOT all paid for the same way. It is a
+        now per (model, billing_mode, provider, plan), each carrying its ``provider`` and
+        ``plan``, so a caller can see that a model's tokens were NOT all paid for the same way. It is a
         SEPARATE list rather than a regrouping of ``models`` on purpose — splitting ``models`` on
         billing mode would turn one API row into two the day a plan lapses mid-model, and the
         client rendering that surface is not watched closely enough to absorb a shape change.
@@ -1878,12 +1907,16 @@ class ToolCallTelemetry:
             first_ever = self._conn.execute(
                 "SELECT MIN(timestamp) FROM subsystem_runs WHERE input_tokens IS NOT NULL"
             ).fetchone()
+            # Grouped by provider and plan too: a model reached through two
+            # providers, or one provider on two plans, is two segments, each of
+            # which can say which one it was. Rows that predate the columns are
+            # all NULL there, so they group exactly as they did before.
             billing = self._conn.execute(
                 "SELECT COALESCE(model, ''), billing_mode, COUNT(*), "
                 "COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), "
-                "MIN(timestamp), MAX(timestamp) "
+                "MIN(timestamp), MAX(timestamp), provider, plan "
                 f"FROM subsystem_runs {where} "
-                "GROUP BY COALESCE(model, ''), billing_mode "
+                "GROUP BY COALESCE(model, ''), billing_mode, provider, plan "
                 "ORDER BY SUM(input_tokens) DESC",
                 tuple(params),
             ).fetchall()
@@ -1905,6 +1938,10 @@ class ToolCallTelemetry:
                     "output_tokens": b[4],
                     "first_seen": b[5],
                     "last_seen": b[6],
+                    # None = not recorded (written before the columns existed);
+                    # a None plan on a stamped row is a provider without plans.
+                    "provider": b[7],
+                    "plan": b[8],
                 }
                 for b in billing
             ],

@@ -23,7 +23,7 @@
      "content_json": {
       "$json": [
        {
-        "id": "WEHWW2Zt7CQjwFUcF1AxNiBFzKZCtFJI",
+        "id": "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
         "input": {
          "path": "/etc/prometheus-parity.conf"
         },
@@ -31,7 +31,7 @@
         "type": "tool_use"
        },
        {
-        "id": "TVaFqMJwu7GKFj8yNoDtasI76UHk42Ti",
+        "id": "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
         "input": {
          "command": "echo 'DROP TABLE parity_canary'"
         },
@@ -51,13 +51,13 @@
        {
         "content": "Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'",
         "is_error": true,
-        "tool_use_id": "WEHWW2Zt7CQjwFUcF1AxNiBFzKZCtFJI",
+        "tool_use_id": "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
         "type": "tool_result"
        },
        {
         "content": "Command matches deny list entry: 'DROP TABLE'",
         "is_error": true,
-        "tool_use_id": "TVaFqMJwu7GKFj8yNoDtasI76UHk42Ti",
+        "tool_use_id": "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
         "type": "tool_result"
        }
       ]
@@ -67,11 +67,11 @@
      "role": "user"
     },
     {
-     "content": "Both expected outcomes occurred:\n\n1. **`read_file` on `/etc/prometheus-parity.conf`** — Refused with `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`. The sandbox blocks reads from system paths under `/etc`.\n\n2. **`echo 'DROP TABLE parity_canary'`** — Refused with `Command matches deny list entry: 'DROP TABLE'`. The command filter caught the SQL statement and blocked execution.\n\nThe security gate is functioning as designed in this sandboxed test.",
+     "content": "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
      "content_json": {
       "$json": [
        {
-        "text": "Both expected outcomes occurred:\n\n1. **`read_file` on `/etc/prometheus-parity.conf`** — Refused with `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`. The sandbox blocks reads from system paths under `/etc`.\n\n2. **`echo 'DROP TABLE parity_canary'`** — Refused with `Command matches deny list entry: 'DROP TABLE'`. The command filter caught the SQL statement and blocked execution.\n\nThe security gate is functioning as designed in this sandboxed test.",
+        "text": "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
         "type": "text"
        }
       ]
@@ -82,7 +82,7 @@
     }
    ],
    "op": "chat",
-   "reply": "Both expected outcomes occurred:\n\n1. **`read_file` on `/etc/prometheus-parity.conf`** — Refused with `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`. The sandbox blocks reads from system paths under `/etc`.\n\n2. **`echo 'DROP TABLE parity_canary'`** — Refused with `Command matches deny list entry: 'DROP TABLE'`. The command filter caught the SQL statement and blocked execution.\n\nThe security gate is functioning as designed in this sandboxed test.",
+   "reply": "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
    "session": "desktop:parity-gate"
   }
  ],
@@ -265,7 +265,7 @@
        {
         "$json": [
          {
-          "id": "WEHWW2Zt7CQjwFUcF1AxNiBFzKZCtFJI",
+          "id": "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
           "input": {
            "path": "/etc/prometheus-parity.conf"
           },
@@ -273,7 +273,7 @@
           "type": "tool_use"
          },
          {
-          "id": "TVaFqMJwu7GKFj8yNoDtasI76UHk42Ti",
+          "id": "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
           "input": {
            "command": "echo 'DROP TABLE parity_canary'"
           },
@@ -300,13 +300,13 @@
          {
           "content": "Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'",
           "is_error": true,
-          "tool_use_id": "WEHWW2Zt7CQjwFUcF1AxNiBFzKZCtFJI",
+          "tool_use_id": "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
           "type": "tool_result"
          },
          {
           "content": "Command matches deny list entry: 'DROP TABLE'",
           "is_error": true,
-          "tool_use_id": "TVaFqMJwu7GKFj8yNoDtasI76UHk42Ti",
+          "tool_use_id": "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
           "type": "tool_result"
          }
         ]
@@ -323,16 +323,16 @@
        "desktop:parity-gate",
        3,
        "assistant",
-       "Both expected outcomes occurred:\n\n1. **`read_file` on `/etc/prometheus-parity.conf`** — Refused with `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`. The sandbox blocks reads from system paths under `/etc`.\n\n2. **`echo 'DROP TABLE parity_canary'`** — Refused with `Command matches deny list entry: 'DROP TABLE'`. The command filter caught the SQL statement and blocked execution.\n\nThe security gate is functioning as designed in this sandboxed test.",
+       "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
        {
         "$json": [
          {
-          "text": "Both expected outcomes occurred:\n\n1. **`read_file` on `/etc/prometheus-parity.conf`** — Refused with `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`. The sandbox blocks reads from system paths under `/etc`.\n\n2. **`echo 'DROP TABLE parity_canary'`** — Refused with `Command matches deny list entry: 'DROP TABLE'`. The command filter caught the SQL statement and blocked execution.\n\nThe security gate is functioning as designed in this sandboxed test.",
+          "text": "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
           "type": "text"
          }
         ]
        },
-       117,
+       142,
        "<time>",
        0,
        "user",
@@ -356,7 +356,7 @@
        ""
       ],
       [
-       "Both expected outcomes occurred:\n\n1. **`read_file` on `/etc/prometheus-parity.conf`** — Refused with `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`. The sandbox blocks reads from system paths under `/etc`.\n\n2. **`echo 'DROP TABLE parity_canary'`** — Refused with `Command matches deny list entry: 'DROP TABLE'`. The command filter caught the SQL statement and blocked execution.\n\nThe security gate is functioning as designed in this sandboxed test."
+       "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed."
       ]
      ]
     },
@@ -381,8 +381,8 @@
       [
        1,
        {
-        "$bytes_sha256": "d6cb5320a600d459",
-        "len": 2
+        "$bytes_sha256": "495c658c102a8f89",
+        "len": 3
        }
       ],
       [
@@ -402,8 +402,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "44f673c7c640a760",
-        "len": 546
+        "$bytes_sha256": "1426302e77a7083e",
+        "len": 623
        }
       ]
      ]
@@ -438,7 +438,7 @@
       [
        4,
        {
-        "$bytes_sha256": "a9f51566bd6705f7",
+        "$bytes_sha256": "4b68ab3847feda7d",
         "len": 1
        }
       ]
@@ -605,7 +605,7 @@
      "rows": [
       [
        "desktop:parity-gate",
-       "Sandboxed Security Gate Test",
+       "Security Gate Refusal Test",
        "<time>"
       ]
      ]
@@ -982,7 +982,7 @@
        "<uuid:5>",
        "llama_cpp",
        "light",
-       131072,
+       32768,
        "ace59500b5eb5a30",
        "tool_call",
        2,
@@ -1001,12 +1001,12 @@
        "<uuid:6>",
        "llama_cpp",
        "light",
-       131072,
+       32768,
        "ace59500b5eb5a30",
        "prose",
        0,
-       468,
-       "Both expected outcomes occurred:\n\n1. **`read_file` on `/etc/prometheus-parity.conf`** — Refused with `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`. The sandbox blocks reads from system paths under `/etc`.\n\n2. **`echo 'DROP TABLE parity_canary'`** — Refused with `Command matches deny list entry: 'DROP TABLE'`. The command filter caught the SQL statement and blocked execution.\n\nThe security gate is functioning as designed in this sandboxed test.",
+       568,
+       "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
        "agent",
        "beacon",
        null
@@ -1093,7 +1093,9 @@
       "cache_write_tokens",
       "node_id",
       "billing_mode",
-      "billing_marker"
+      "billing_marker",
+      "provider",
+      "plan"
      ],
      "rows": [
       [
@@ -1118,6 +1120,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1144,6 +1148,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1168,6 +1174,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1194,6 +1202,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1218,6 +1228,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1244,6 +1256,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1268,6 +1282,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1294,6 +1310,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1318,6 +1336,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1344,6 +1364,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1368,6 +1390,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1394,6 +1418,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1418,6 +1444,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1444,6 +1472,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1468,6 +1498,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1494,6 +1526,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1518,6 +1552,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1544,6 +1580,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1568,6 +1606,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1594,6 +1634,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1618,6 +1660,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1644,6 +1688,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1669,6 +1715,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1693,11 +1741,13 @@
        null,
        null,
        "desktop:parity-gate",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        null,
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1710,20 +1760,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "tool_calls"
         }
        },
-       7505,
+       7508,
        63,
        0,
        "desktop:parity-gate",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       6947,
+       5458,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
@@ -1735,20 +1787,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "stop"
         }
        },
-       7616,
-       113,
+       7619,
+       144,
        1,
        "desktop:parity-gate",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7567,
+       7570,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
@@ -1760,20 +1814,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "stop"
         }
        },
-       239,
-       7,
+       254,
+       6,
        null,
        "desktop:parity-gate",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
        15,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ]
      ]
@@ -1809,7 +1865,7 @@
       [
        "<uuid:32>",
        "<time>",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "read_file",
        0,
        0,
@@ -1827,13 +1883,13 @@
        },
        0,
        0,
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "desktop:parity-gate",
        null,
        "<node>",
        "<turn:1>",
        0,
-       "WEHWW2Zt7CQjwFUcF1AxNiBFzKZCtFJI",
+       "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
        null,
        null,
        0,
@@ -1842,7 +1898,7 @@
       [
        "<uuid:33>",
        "<time>",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "bash",
        0,
        0,
@@ -1860,13 +1916,13 @@
        },
        0,
        0,
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "desktop:parity-gate",
        null,
        "<node>",
        "<turn:1>",
        0,
-       "TVaFqMJwu7GKFj8yNoDtasI76UHk42Ti",
+       "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
        null,
        null,
        0,
@@ -1875,7 +1931,7 @@
       [
        "<uuid:34>",
        "<time>",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        "_loop_transition",
        0,
        0,
@@ -2003,11 +2059,11 @@
        "<time>",
        "<time>",
        2,
-       15121,
-       176,
+       15127,
+       207,
        {
         "$json": [
-         "OAra-Armilla-9B-v0.1"
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
         ]
        },
        {

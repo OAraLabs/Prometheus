@@ -215,7 +215,7 @@ context:
   # materially SMALLER than cloud_default_limit. Example:
   #
   #   model_overrides:
-  #     claude-sonnet-4-5:
+  #     claude-haiku-4-5:
   #       effective_limit: 200000
   #     gpt-4o:
   #       effective_limit: 128000
@@ -914,7 +914,7 @@ router:
 #
 #   model:   the model this slash command runs.
 #              claude:
-#                model: claude-opus-5
+#                model: claude-opus-5-5
 #
 #   models:  the list the Models tab (GET /api/models) lets you pick from.
 #            Setting it REPLACES the built-in list wholesale, so a provider
@@ -922,8 +922,8 @@ router:
 #            Prometheus release needed. The `model:` above is always offered
 #            and always first, whether or not you repeat it in the list.
 #              claude:
-#                model: claude-sonnet-5
-#                models: [claude-sonnet-5, claude-opus-5, claude-haiku-4-5]
+#                model: claude-sonnet-5-5
+#                models: [claude-sonnet-5-5, claude-opus-5-5, claude-haiku-5-5]
 #
 # `model:` alone is enough to RUN anything. Add `models:` when you want it
 # selectable from the UI too.
@@ -936,10 +936,10 @@ router:
 # than discovered — which is why it is yours to override.
 # ─────────────────────────────────────────────────────────────────────────
 #
-# Model field accepts either a provider alias (e.g. claude-sonnet-4-5,
-# claude-haiku-4-5) or a fully pinned snapshot ID
-# (claude-sonnet-4-5-20250929). Anthropic pre-4.6 aliases resolve
-# server-side; 4.6+ IDs are already dateless pinned snapshots. For
+# Model field accepts either a provider alias (e.g. claude-haiku-4-5)
+# or a fully pinned snapshot ID (claude-haiku-4-5-20251001). Anthropic
+# pre-4.6 aliases resolve server-side; 4.6+ IDs (claude-sonnet-5-5) are
+# already dateless pinned snapshots. For
 # OpenAI / Gemini / xAI use the model name the provider exposes
 # (e.g. gpt-5.6-luna, gemini-3.8-flash, grok-4.5).
 #
@@ -1174,6 +1174,19 @@ coding:
   # handed a weaker sandbox than you asked for is the one failure mode you
   # would not notice. Pass allow_fallback=True only if you mean best-effort.
   sandbox_type: process
+  # Worktree per run (experimental, blackboard protocol §5): each coding run
+  # gets its own git WORKTREE of the source repo instead of a full clone,
+  # removed when the run completes (every exit path). Two runs on one repo
+  # no longer share a checkout; the per-run branch name gets a unique suffix
+  # because worktrees share the source's refs. The sandbox wrapper (process /
+  # bwrap / docker) is the same either way. Off: the full-clone behavior
+  # exactly as before. The worktree shares the source's OBJECT STORE — the
+  # isolation is the checkout, not the objects; choose docker/bwrap when the
+  # run must not reach the source's files at all. Removal NEVER discards
+  # uncommitted work: any dirty state at run end (a failed, stopped or
+  # timed-out run) is committed as a WIP commit on the run's branch and
+  # named on stderr; if it cannot be saved, the checkout is left in place.
+  worktree_per_run: false
   sandbox_dir: "~/.prometheus/coding/sandboxes/"
   max_task_duration_minutes: 120
   max_iterations: 50

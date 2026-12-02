@@ -50,6 +50,10 @@ EXPECTED_NEW_COLUMNS = {
             "turn_id", "round_index", "tool_use_id", "repair_kind",
             "raw_before_repair", "retry_index", "result_summary",
         ],
+        # Not T-1's: the provider and plan a call went through, stamped at call
+        # time (telemetry/cost.provider_plan_stamp). Same additive rule, and the
+        # same round trip proves it on a database from before them.
+        "subsystem_runs": ["provider", "plan"],
     },
     "training.db": {
         "training_pairs": ["turn_id", "round_index", "repair_kind", "outcome"],

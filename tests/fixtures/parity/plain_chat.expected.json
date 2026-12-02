@@ -19,11 +19,11 @@
      "role": "user"
     },
     {
-     "content": "Your lighthouse is shining brightly, guiding us safely through the code.",
+     "content": "Parity check complete — everything looks like a lighthouse in clear weather!",
      "content_json": {
       "$json": [
        {
-        "text": "Your lighthouse is shining brightly, guiding us safely through the code.",
+        "text": "Parity check complete — everything looks like a lighthouse in clear weather!",
         "type": "text"
        }
       ]
@@ -34,7 +34,7 @@
     }
    ],
    "op": "chat",
-   "reply": "Your lighthouse is shining brightly, guiding us safely through the code.",
+   "reply": "Parity check complete — everything looks like a lighthouse in clear weather!",
    "session": "desktop:parity-plain"
   }
  ],
@@ -213,16 +213,16 @@
        "desktop:parity-plain",
        1,
        "assistant",
-       "Your lighthouse is shining brightly, guiding us safely through the code.",
+       "Parity check complete — everything looks like a lighthouse in clear weather!",
        {
         "$json": [
          {
-          "text": "Your lighthouse is shining brightly, guiding us safely through the code.",
+          "text": "Parity check complete — everything looks like a lighthouse in clear weather!",
           "type": "text"
          }
         ]
        },
-       18,
+       19,
        "<time>",
        0,
        "user",
@@ -240,7 +240,7 @@
        "Parity check. Reply with one short friendly sentence that contains the word 'lighthouse'. Do not use any tools."
       ],
       [
-       "Your lighthouse is shining brightly, guiding us safely through the code."
+       "Parity check complete — everything looks like a lighthouse in clear weather!"
       ]
      ]
     },
@@ -286,8 +286,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "7946c0f02b9807ab",
-        "len": 127
+        "$bytes_sha256": "5680f9cfa8c200d9",
+        "len": 128
        }
       ]
      ]
@@ -475,7 +475,7 @@
      "rows": [
       [
        "desktop:parity-plain",
-       "Parity Check with Lighthouse",
+       "Lighthouse parity check complete",
        "<time>"
       ]
      ]
@@ -803,12 +803,12 @@
        "<uuid:3>",
        "llama_cpp",
        "light",
-       131072,
+       32768,
        "ace59500b5eb5a30",
        "prose",
        0,
-       72,
-       "Your lighthouse is shining brightly, guiding us safely through the code.",
+       76,
+       "Parity check complete — everything looks like a lighthouse in clear weather!",
        "agent",
        "beacon",
        null
@@ -895,7 +895,9 @@
       "cache_write_tokens",
       "node_id",
       "billing_mode",
-      "billing_marker"
+      "billing_marker",
+      "provider",
+      "plan"
      ],
      "rows": [
       [
@@ -920,6 +922,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -946,6 +950,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -970,6 +976,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -996,6 +1004,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1020,6 +1030,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1046,6 +1058,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1070,6 +1084,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1096,6 +1112,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1120,6 +1138,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1146,6 +1166,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1170,6 +1192,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1196,6 +1220,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1220,6 +1246,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1246,6 +1274,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1270,6 +1300,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1296,6 +1328,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1320,6 +1354,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1346,6 +1382,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1370,6 +1408,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1396,6 +1436,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1420,6 +1462,8 @@
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1446,6 +1490,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1471,6 +1517,8 @@
        null,
        "<node>",
        null,
+       null,
+       null,
        null
       ],
       [
@@ -1495,11 +1543,13 @@
        null,
        null,
        "desktop:parity-plain",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        null,
        null,
        null,
        "<node>",
+       null,
+       null,
        null,
        null
       ],
@@ -1512,20 +1562,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "stop"
         }
        },
-       7463,
-       15,
+       7466,
+       16,
        0,
        "desktop:parity-plain",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       0,
+       5451,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ],
       [
@@ -1537,20 +1589,22 @@
        "success",
        {
         "$json": {
-         "served_model": "OAra-Armilla-9B-v0.1",
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
          "stop_reason": "stop"
         }
        },
-       99,
-       7,
+       100,
+       6,
        null,
        "desktop:parity-plain",
-       "OAra-Armilla-9B-v0.1",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       0,
+       15,
        null,
        "<node>",
        "local",
+       null,
+       "llama_cpp",
        null
       ]
      ]
@@ -1687,11 +1741,11 @@
        "<time>",
        "<time>",
        1,
-       7463,
-       15,
+       7466,
+       16,
        {
         "$json": [
-         "OAra-Armilla-9B-v0.1"
+         "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
         ]
        },
        {

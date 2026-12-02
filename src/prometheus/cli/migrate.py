@@ -160,7 +160,8 @@ HERMES_PROVIDER_MAP: dict[str, str] = {
 }
 
 OPENCLAW_MODEL_MAP: dict[str, str] = {
-    "anthropic/claude-sonnet-4-20250514": "anthropic/claude-sonnet-4-20250514",
+    # Sonnet 4 is retired (a request naming it fails), so its config moves to the current Sonnet.
+    "anthropic/claude-sonnet-4-20250514": "anthropic/claude-sonnet-5-5",
     "anthropic/claude-haiku-4-5-20251001": "anthropic/claude-haiku-4-5-20251001",
     "ollama/qwen3.5:32b": "llama_cpp/auto",
     "ollama/gemma4:26b": "llama_cpp/auto",

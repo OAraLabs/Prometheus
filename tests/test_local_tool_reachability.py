@@ -192,7 +192,7 @@ def round_zero(reach):
 #: ToolResultBlocks and the adapter's retry prompt). A tool that ran and failed
 #: ("Tool X raised an exception", its own error text) did run.
 # Tools whose every write needs the owner's own approval, whatever the permission mode (BaseTool.requires_owner_approval).
-_OWNER_APPROVED_TOOLS = frozenset({"memory"})
+_OWNER_APPROVED_TOOLS = frozenset({"memory", "symbiote_harvest", "symbiote_graft"})
 
 _REFUSED = ("Unknown tool:", "Invalid input for ", "Permission denied for ", "pre_tool_use hook blocked",
             "No tool registry configured", "chat-template markup", "NOT EXECUTED",

@@ -274,23 +274,21 @@ def test_vault_read_confines_itself(tmp_path):
     assert result.is_error, "vault_read escaped its root via ../"
 
 
-def test_todo_write_confines_itself(tmp_path):
+def test_todo_write_takes_no_path(tmp_path):
+    """todo_write used to be EXEMPT here with a `path` "relative to a scratchpad" that was really the daemon's
+    working directory. It now takes no path: a call naming one is refused, and nothing is written there.
+    The rest is pinned in tests/test_todo_write_fixed_file.py."""
+    from pydantic import ValidationError
+
     from prometheus.__main__ import create_tool_registry
-    from prometheus.tools.base import ToolExecutionContext
 
     tool = create_tool_registry({}, None).get("todo_write")
-    work = tmp_path / "work"
-    work.mkdir()
-    escape = tmp_path / "escaped-todo.md"      # hermetic: outside `work`,
-    # inside tmp_path. An earlier version aimed at a FIXED /tmp path, so a
-    # mutated run left the file behind and the RESTORED run then failed — a
-    # test with global state cannot be used in a mutation matrix.
-    result = asyncio.run(tool.execute(
-        tool.input_model(item="x", path=f"../{escape.name}"),
-        ToolExecutionContext(cwd=str(work)),
-    ))
-    assert result.is_error, "todo_write did not refuse a ../ escape"
-    assert not escape.exists(), "todo_write escaped its working directory"
+    assert "todo_write" not in PATH_PARAM_EXEMPT
+    assert "path" not in tool.input_model.model_json_schema().get("properties", {})
+    escape = tmp_path / "escaped-todo.md"
+    with pytest.raises(ValidationError):
+        tool.input_model.model_validate({"item": "x", "path": str(escape)})
+    assert not escape.exists()
 
 
 # ── The pattern that hid this must be structurally impossible ──────────────

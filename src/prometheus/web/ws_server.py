@@ -413,6 +413,40 @@ class WebSocketBridge:
         whose identity was never recorded owns nothing."""
         return scope_for(self._ws_identity.get(websocket), auth_required=self.auth_required)
 
+    def _origin_for(self, websocket: Any) -> str | None:
+        """The turn's voice origin for a turn this socket starts (permissions/origins.py), from the credential the
+        socket authenticated with, exactly as ``POST /api/chat/send`` derives it: a device the operator marked as a
+        voice node runs its turns under that origin's held capability profile on EVERY route, this one included.
+        None for the operator and for an unmarked scoped device (today's behaviour). Never read from a frame.
+        Raises when the mark cannot be read: the caller refuses the turn rather than run it unheld."""
+        identity = self._ws_identity.get(websocket)
+        if identity is None:
+            if self.auth_required:
+                # Revoked (or never recorded) while this frame was being handled: never run it without its hold.
+                raise PermissionError("the socket's credential is gone")
+            return None
+        if getattr(identity, "is_operator", False):
+            return None
+        from prometheus.permissions.origins import origin_for_identity
+
+        lookup = getattr(self._device_store, "device_origin", None)
+        marked = lookup(identity.id) if callable(lookup) else None
+        return origin_for_identity(identity, marked_origin=marked)
+
+    async def _origin_or_refuse(self, websocket: Any, session_id: str) -> tuple[bool, str | None]:
+        """(go on?, origin). A mark that cannot be read refuses the turn with an error frame (fail closed)."""
+        try:
+            return True, self._origin_for(websocket)
+        except Exception:  # noqa: BLE001 - unreadable mark: never run the turn without its hold
+            logger.warning("ws: a device's voice origin could not be read; its message was not run", exc_info=True)
+            await self._send_one(websocket, {
+                "type": "error",
+                "timestamp": time.time(),
+                "payload": {"session_id": session_id, "message": "this device's settings could not be read; try again",
+                            "kind": "unavailable"},
+            })
+            return False, None
+
     async def _refuse_session(self, websocket: Any, session_id: str) -> None:
         """The one answer a device gets for a session that is not its own — the same whether
         the session exists or not, so the frame is no oracle for session ids."""
@@ -921,9 +955,13 @@ class WebSocketBridge:
                     })
                     return
             if session_id and content:
+                go, origin = await self._origin_or_refuse(websocket, session_id)
+                if not go:
+                    return
                 await self._handle_send_message(session_id, content, client_msg_id=client_msg_id,
                                                 mode=mode, tool_choice=tool_choice, blocks=blocks,
-                                                **({} if self._scope(websocket).unrestricted else {"operator": False}))
+                                                **({} if self._scope(websocket).unrestricted else {"operator": False}),
+                                                **({"origin": origin} if origin else {}))
 
         elif cmd_type == "chat_upload":
             # File upload from Beacon: { type: "chat_upload", payload: {
@@ -938,9 +976,13 @@ class WebSocketBridge:
                 await self._refuse_session(websocket, session_id)
                 return
             if session_id and content_b64:
+                go, origin = await self._origin_or_refuse(websocket, session_id)
+                if not go:
+                    return
                 await self._handle_file_upload(
                     session_id, filename, content_b64, mime_type, caption,
                     **({} if self._scope(websocket).unrestricted else {"operator": False}),
+                    **({"origin": origin} if origin else {}),
                 )
 
         elif cmd_type == "switch_session":
@@ -1004,6 +1046,7 @@ class WebSocketBridge:
         caption: str,
         *,
         operator: bool = True,
+        origin: str | None = None,
     ) -> None:
         """Handle a file upload from Beacon dashboard.
 
@@ -1038,7 +1081,8 @@ class WebSocketBridge:
             return
 
         if mime_type.startswith("audio/"):
-            await self._handle_audio_upload(session_id, filename, data, mime_type, caption, operator=operator)
+            await self._handle_audio_upload(session_id, filename, data, mime_type, caption, operator=operator,
+                                            origin=origin)
             return
 
         from pathlib import Path as _Path
@@ -1061,7 +1105,7 @@ class WebSocketBridge:
                 note = attachment_note(f"The user uploaded an image, {filename}; it could not be stored for analysis")
                 if caption:
                     note = f"{note}\n{caption}"
-                await self._handle_send_message(session_id, note, **({} if operator else {"operator": False}))
+                await self._handle_send_message(session_id, note, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
                 return
 
             # THE GATE. Ask the provider this turn will actually use — see
@@ -1091,7 +1135,7 @@ class WebSocketBridge:
                         filename, session_id,
                     )
                     await self._handle_send_message(session_id, user_text, blocks=[block],
-                                                   **({} if operator else {"operator": False}))
+                                                   **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
                     return
                 # prepare_image_block said no (unreadable / not an image) — fall
                 # through to the description path rather than dropping it.
@@ -1136,7 +1180,7 @@ class WebSocketBridge:
                 )
                 if caption:
                     note = f"{caption}\n\n{note}"
-                await self._handle_send_message(session_id, note, **({} if operator else {"operator": False}))
+                await self._handle_send_message(session_id, note, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
                 return
             extracted = extract_text(cached_path)
             if extracted:
@@ -1147,7 +1191,7 @@ class WebSocketBridge:
                 user_text = caption or attachment_note(f"The user sent a document: {filename}")
 
         # Dispatch as a user message (same as _handle_send_message)
-        await self._handle_send_message(session_id, user_text, **({} if operator else {"operator": False}))
+        await self._handle_send_message(session_id, user_text, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
 
     def _server_capabilities(self) -> list[str]:
         """What the ``subscribed`` ack tells a client this daemon can do (see the ack)."""
@@ -1168,8 +1212,12 @@ class WebSocketBridge:
         # JobActivityAttributes Live Activities for long jobs (push/job_activity.py).
         if dispatcher is not None:
             caps.append("job_activities")
+        # GET /api/usage: every models[] row and billing_breakdown segment carries `provider` and `plan`, stamped
+        # at call time (telemetry/cost.provider_plan_stamp). A client must not wait for them on a daemon without it.
+        caps.append("usage_provider")
         caps.append("pause")          # PUT/DELETE /api/pause, `paused` on /api/status (engine/pause.py)
         caps.append("plans")          # subscription plans on /api/providers/keys (providers/plans.py)
+        caps.append("soul_write")     # PUT /api/soul: the owner edits or creates SOUL.md (web/soul_routes.py)
         from prometheus.security.git_read import capability_ready
 
         if capability_ready():        # GET /api/sessions/{id}/git: only where the startup self-test proved the floor
@@ -1177,6 +1225,8 @@ class WebSocketBridge:
         # Every serialized approval request says whether it must be answered in the app (permissions/critical.py),
         # so a client can tell a missing ``critical`` (an older daemon) from ``false``.
         caps.append("approval_critical")
+        # GET /api/sessions/{id}/toolsets (web/toolsets_routes.py): which tool groups a chat's next run is offered.
+        caps.append("toolsets")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
     async def _system_note(self, session_id: str, content: str) -> None:
@@ -1193,6 +1243,7 @@ class WebSocketBridge:
 
     async def _handle_audio_upload(
         self, session_id: str, filename: str, data: bytes, mime_type: str, caption: str, *, operator: bool,
+        origin: str | None = None,
     ) -> None:
         """A voice message: checked like any inbound media, transcribed, and sent as the user's message.
 
@@ -1241,7 +1292,7 @@ class WebSocketBridge:
                 text = attachment_note(f"The user sent a voice message, {filename}; it could not be transcribed")
         if caption:
             text = f"{text}\n{caption}"
-        await self._handle_send_message(session_id, text, **({} if operator else {"operator": False}))
+        await self._handle_send_message(session_id, text, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
 
     async def _describe_image(self, image_path: str) -> str | None:
         """Run vision analysis on a cached image file.
