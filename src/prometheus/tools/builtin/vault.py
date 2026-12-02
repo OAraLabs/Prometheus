@@ -75,6 +75,7 @@ import re
 import stat
 import time
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -677,20 +678,45 @@ _VAULT_SEARCH_BASE_DESC = (
 )
 
 
-def _vault_search_description() -> str:
-    """Build deterministic, session-stable vault_search description with visible library catalog."""
-    libs = get_libraries()
-    # Skip unconfigured implicit single-vault fallback with no description so default
-    # installs keep the exact lean base description.
-    if len(libs) == 1 and libs[0].name == "default" and not libs[0].description:
-        return _VAULT_SEARCH_BASE_DESC
+def _visible_libraries() -> list[ReferenceLibrary]:
+    """The libraries a run is told about, sorted by name: ``vault_search``'s description catalog and the
+    ``library`` enum of both vault tools, so the two cannot disagree.
 
+    Empty for the implicit single vault (``default`` with no description), so a default install keeps the
+    lean description and an enum-free schema; a sensitive library is left out on a held run (read from
+    ``RUN_PROFILE``, which ``resolve_run_advertisement`` sets to the hold while a held run's schemas are built).
+    """
+    libs = get_libraries()
+    if len(libs) == 1 and libs[0].name == "default" and not libs[0].description:
+        return []
     held = _held_origin_name(None)
-    visible = [lib for lib in libs if not (held is not None and lib.sensitive)]
+    return sorted((lib for lib in libs if not (held is not None and lib.sensitive)), key=lambda item: item.name)
+
+
+def _with_library_enum(schema: dict[str, Any], visible: list[ReferenceLibrary]) -> dict[str, Any]:
+    """*schema* (a vault tool's input schema, from pydantic) with the ``library`` argument limited to the
+    *visible* names; unchanged when none are visible. The argument stays optional: pydantic's
+    ``anyOf [string, null]`` keeps its null branch and only the string branch gets the enum."""
+    names = [lib.name for lib in visible]
+    prop = (schema.get("properties") or {}).get("library")
+    if not names or not isinstance(prop, dict):
+        return schema
+    options = prop.get("anyOf")
+    if isinstance(options, list):
+        prop["anyOf"] = [{**o, "enum": names} if isinstance(o, dict) and o.get("type") == "string" else o
+                         for o in options]
+    else:
+        prop["enum"] = names
+    return schema
+
+
+def _vault_search_description(visible: list[ReferenceLibrary] | None = None) -> str:
+    """Build deterministic, session-stable vault_search description with visible library catalog."""
+    if visible is None:
+        visible = _visible_libraries()
     if not visible:
         return _VAULT_SEARCH_BASE_DESC
 
-    visible.sort(key=lambda item: item.name)
     entries: list[str] = []
     for lib in visible:
         desc = re.sub(r"\s+", " ", lib.description.strip())[:80]
@@ -704,7 +730,9 @@ class VaultSearchTool(BaseTool):
 
     name = "vault_search"
     input_model = VaultSearchInput
-    find_me = ("search the brain vault", "search reference libraries")
+    # tool_search ranks a query found inside one of these phrases at 0.5, ahead of any description match, so
+    # the words people use for it ("obsidian", "notes", "knowledge base", "past decisions") live here.
+    find_me = ("search my obsidian notes or knowledge base", "search the brain vault for past decisions")
     example_call = {"query": "standing principles verification"}
 
     def __init__(self) -> None:
@@ -714,6 +742,12 @@ class VaultSearchTool(BaseTool):
     @property
     def description(self) -> str:
         return _vault_search_description()
+
+    def advertised(self) -> tuple[str, dict[str, Any]]:
+        # One read of the visible libraries for both, so the catalog and the enum always name the same set.
+        visible = _visible_libraries()
+        return (_vault_search_description(visible),
+                _with_library_enum(self.input_model.model_json_schema(), visible))
 
     def is_read_only(self, arguments: VaultSearchInput) -> bool:
         del arguments
@@ -1115,6 +1149,10 @@ class VaultReadTool(BaseTool):
     def __init__(self) -> None:
         super().__init__()
         pin_vault_root()   # at boot, before any turn can move the root
+
+    def advertised(self) -> tuple[str, dict[str, Any]]:
+        # The same library names vault_search's catalog lists, read at the same moment.
+        return self.description, _with_library_enum(self.input_model.model_json_schema(), _visible_libraries())
 
     def is_read_only(self, arguments: VaultReadInput) -> bool:
         del arguments

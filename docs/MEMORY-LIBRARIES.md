@@ -33,6 +33,7 @@ libraries:
 * **Lean on-demand lookup:** `vault_search` includes a compact, session-frozen, alphabetically sorted 1-line catalog of visible libraries in its tool description so the model reaches for `vault_search` automatically when it does not know — with zero library content injected into pre-context.
 * `vault_search` searches across all permitted libraries by default (tagging every result with `[library:<name>]`) or restricts to a single library with `library="<name>"`.
 * `vault_read` accepts an optional `library` parameter and enforces strict path + symlink confinement within that library's root.
+* **Library names on local models:** the `library` argument of `vault_search` and `vault_read` carries the same visible names as the catalog, as an enum built in the same step (so the two always match within a run, and a held run's list leaves out sensitive libraries). A local run sends these tools as short entries whose one line of description cuts the catalog; the enum keeps every name there, however many libraries are attached. With no library attached (or only the implicit `vault.root` vault) there is no enum.
 * Both tools remain structurally read-only — zero write APIs are imported in `prometheus.tools.builtin.vault`.
 
 ---
