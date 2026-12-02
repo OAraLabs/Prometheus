@@ -1,0 +1,342 @@
+"""Red-first tests for generic Prometheus Extension, Approval, Grant, and
+Scheduled-run MCP primitives (zero integration-specific code).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+pytest.importorskip("fastapi")
+
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from prometheus.mcp.adapter import McpToolAdapter
+from prometheus.mcp.store import McpServerStore, McpStoreError
+from prometheus.mcp.types import McpCatalogTool
+from prometheus.permissions.approval_queue import (
+    ApprovalQueue,
+    PendingAction,
+    derive_grant,
+)
+from prometheus.permissions.approver import Approver
+from prometheus.permissions.checker import Grant, PermissionMode, SecurityGate
+from prometheus.web.extension_routes import register_extension_routes
+from prometheus.web.route_access import is_scoped_allowed
+
+
+# ── 1. Extension read-subpath proxying ────────────────────────────────
+
+
+def test_extension_read_subpath_route_is_operator_only() -> None:
+    assert is_scoped_allowed("GET", "/api/extensions/sample/v1/items") is False
+    assert is_scoped_allowed("GET", "/api/extensions/sample/v1/actions/req-1") is False
+
+
+def test_extension_read_subpath_proxy_and_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EXT_READ_TOK", "read-tok-xyz")
+    monkeypatch.setenv("EXT_CTRL_TOK", "ctrl-tok-xyz")
+    seen: list[tuple[str, str, str | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, str(req.url), req.headers.get("authorization")))
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/integration/manifest":
+            return httpx.Response(200, json={
+                "schema": "prometheus-extension-manifest/1",
+                "name": "sample",
+                "version": "0.1.0",
+                "kind": "connector",
+                "capabilities": ["sample/1"],
+                "read_paths": [
+                    "/v1/items",
+                    "/v1/activity",
+                    "/v1/actions/{request_id}",
+                    "/v1/approval-preview",
+                    "/etc/passwd",          # unsafe: must be dropped
+                    "/v1/bad/../escape",    # unsafe: must be dropped
+                ],
+            })
+        if req.url.path == "/v1/items":
+            return httpx.Response(200, json={"items": [{"id": "i1"}]})
+        if req.url.path == "/v1/activity":
+            return httpx.Response(200, json={
+                "entries": [],
+                "echo_query": dict(req.url.params),
+            })
+        if req.url.path == "/v1/actions/req-42":
+            return httpx.Response(200, json={"request_id": "req-42", "state": "done"})
+        if req.url.path == "/v1/approval-preview" and req.method == "POST":
+            return httpx.Response(200, json={"tier": "ordinary", "items": [{"id": "i1"}]})
+        return httpx.Response(404, json={"error": "not_found"})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg: dict[str, Any] = {
+        "extensions": {
+            "sample": {
+                "enabled": True,
+                "kind": "connector",
+                "url": "http://127.0.0.1:18124",
+                "token_env": "EXT_READ_TOK",
+                "control_url": "http://127.0.0.1:18125",
+                "control_token_env": "EXT_CTRL_TOK",
+            }
+        }
+    }
+    app = FastAPI()
+    reg = register_extension_routes(app, config=cfg, client_factory=lambda: mock_client)
+    client = TestClient(app)
+
+    # Probe populates manifest and sanitizes read_paths
+    r = client.get("/api/extensions")
+    assert r.status_code == 200
+    manifest = r.json()["extensions"][0]["manifest"]
+    assert "/v1/items" in manifest["read_paths"]
+    assert "/v1/actions/{request_id}" in manifest["read_paths"]
+    assert "/etc/passwd" not in manifest["read_paths"]
+    assert not any(".." in p for p in manifest["read_paths"])
+
+    # Allowlisted exact path works
+    r = client.get("/api/extensions/sample/v1/items")
+    assert r.status_code == 200
+    assert r.json() == {"items": [{"id": "i1"}]}
+
+    # Query params forwarded cleanly
+    r = client.get("/api/extensions/sample/v1/activity?limit=10&tier=sensitive")
+    assert r.status_code == 200
+    assert r.json()["echo_query"] == {"limit": "10", "tier": "sensitive"}
+
+    # Allowlisted single-segment template matches
+    r = client.get("/api/extensions/sample/v1/actions/req-42")
+    assert r.status_code == 200
+    assert r.json()["state"] == "done"
+
+    # Unallowlisted path refused
+    r = client.get("/api/extensions/sample/v1/secrets")
+    assert r.status_code == 404
+    assert r.json()["error"] == "extension_path_not_allowed"
+
+    # Preview helper uses read URL + read token only
+    entry = reg.get("sample")
+    assert entry is not None
+    preview = asyncio.run(
+        reg.post_read_preview(
+            entry,
+            {"tool": "mcp__sample__act", "arguments": {"entity_id": "i1"}},
+            client=mock_client,
+        )
+    )
+    assert preview == {"tier": "ordinary", "items": [{"id": "i1"}]}
+
+    # Strict read-token isolation: no call ever hit control_url or used ctrl token
+    for _method, url, auth in seen:
+        assert "18125" not in url
+        assert auth != "Bearer ctrl-tok-xyz"
+
+
+# ── 2. answered_on on approval_resolved + generic card on PendingAction
+
+
+def test_approval_resolved_includes_answered_on_and_card_owner_only() -> None:
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeBus:
+        async def emit(self, signal: Any) -> None:
+            emitted.append((signal.kind, dict(signal.payload)))
+
+    gate = SecurityGate(mode=PermissionMode.DEFAULT)
+    q = ApprovalQueue(security_gate=gate)
+    q.signal_bus = _FakeBus()
+
+    action = PendingAction(
+        request_id="req-card-1",
+        tool_name="mcp__sample__act",
+        description="Run sample action",
+        card={"kind": "connector", "tier": "ordinary", "targets": ["t1"]},
+    )
+
+    owner_view = q.serialize_pending(action, include_card=True)
+    assert owner_view["card"] == {"kind": "connector", "tier": "ordinary", "targets": ["t1"]}
+
+    scoped_view = q.serialize_pending(action, include_card=False)
+    assert "card" not in scoped_view
+
+    async def _run() -> None:
+        q.pending[action.request_id] = action
+        approver = Approver(kind="device-token", id="dev-1", name="Beacon on Studio")
+        ok = await q.approve(action.request_id, by=approver)
+        assert ok is True
+
+        action2 = PendingAction(
+            request_id="req-card-2",
+            tool_name="mcp__sample__act",
+            description="Run sample action 2",
+        )
+        q.pending[action2.request_id] = action2
+        ok2 = await q.deny(
+            action2.request_id,
+            by=Approver(kind="telegram", id="u1", name="owner_user", owner=True),
+        )
+        assert ok2 is True
+
+    asyncio.run(_run())
+
+    resolved = [p for k, p in emitted if k == "approval_resolved"]
+    assert len(resolved) == 2
+    assert resolved[0]["answered_on"] == "Beacon on Studio"
+    assert resolved[1]["answered_on"] == "Telegram"
+
+
+# ── 3. Generic per-target remembered grants (kind = "tool_target") ────
+
+
+def test_tool_target_grant_exact_match_persistence_and_multi_target() -> None:
+    g = Grant(
+        kind="tool_target",
+        value="item.hall_lamp",
+        tool_name="mcp__sample__act",
+        scope="persistent",
+    )
+    assert g.matches("mcp__sample__act", None, None, tool_target="item.hall_lamp") is True
+    # Exact match only — no prefix, no other item, no other tool
+    assert g.matches("mcp__sample__act", None, None, tool_target="item.hall_lamp_2") is False
+    assert g.matches("mcp__sample__act", None, None, tool_target="item.other") is False
+    assert g.matches("mcp__sample__other", None, None, tool_target="item.hall_lamp") is False
+    assert g.matches("mcp__sample__act", None, None, tool_target=None) is False
+    assert "item.hall_lamp" in g.describe()
+
+    # Round-trip through config dict
+    reloaded = Grant.from_config_dict(g.to_config_dict())
+    assert reloaded is not None
+    assert reloaded.kind == "tool_target"
+    assert reloaded.value == "item.hall_lamp"
+    assert reloaded.tool_name == "mcp__sample__act"
+
+    # Empty target value refused on reload
+    assert Grant.from_config_dict({"kind": "tool_target", "value": "", "tool": "mcp__sample__act"}) is None
+
+    # SecurityGate.evaluate: single matching target allowed; multi-target requires ALL covered
+    gate = SecurityGate(mode=PermissionMode.DEFAULT)
+    gate.add_grant(g)
+
+    dec_one = gate.evaluate("mcp__sample__act", tool_targets=["item.hall_lamp"])
+    assert dec_one.allowed
+
+    dec_other = gate.evaluate("mcp__sample__act", tool_targets=["item.kitchen_lamp"])
+    assert not dec_other.allowed
+    assert dec_other.action == "APPROVE"
+    assert dec_other.requires_confirmation
+
+    dec_multi_partial = gate.evaluate(
+        "mcp__sample__act",
+        tool_targets=["item.hall_lamp", "item.kitchen_lamp"],
+    )
+    assert not dec_multi_partial.allowed
+    assert dec_multi_partial.action == "APPROVE"
+    assert dec_multi_partial.requires_confirmation
+
+    gate.add_grant(Grant(kind="tool_target", value="item.kitchen_lamp", tool_name="mcp__sample__act"))
+    dec_multi_all = gate.evaluate(
+        "mcp__sample__act",
+        tool_targets=["item.hall_lamp", "item.kitchen_lamp"],
+    )
+    assert dec_multi_all.allowed
+
+    # derive_grant mints narrow tool_target grant (never widens to tool or root)
+    pending = PendingAction(
+        request_id="req-t1",
+        tool_name="mcp__sample__act",
+        description="Act on item.hall_lamp",
+        grant_tool_target="item.hall_lamp",
+    )
+    derived = derive_grant(pending, verb="always")
+    assert derived is not None
+    assert derived.kind == "tool_target"
+    assert derived.value == "item.hall_lamp"
+    assert derived.scope == "persistent"
+    assert derive_grant(pending, verb="always", root="/tmp") is None
+
+
+# ── 4. Scheduled-run MCP exposure gate (unattended_safe_tools) ────────
+
+
+def test_mcp_store_validates_unattended_safe_tools(tmp_path: Path) -> None:
+    store = McpServerStore(tmp_path / "mcp_servers.json")
+    store.upsert("sample", {
+        "transport": "streamable-http",
+        "url": "http://127.0.0.1:18124/mcp",
+        "allowed_tools": ["list_items", "act_ordinary", "act_sensitive"],
+        "unattended_safe_tools": ["list_items", "act_ordinary"],
+    })
+    loaded = store.load()
+    assert loaded["sample"]["unattended_safe_tools"] == ["list_items", "act_ordinary"]
+
+    with pytest.raises(McpStoreError, match="unattended_safe_tools"):
+        store.upsert("bad", {
+            "transport": "streamable-http",
+            "url": "http://127.0.0.1:18124/mcp",
+            "unattended_safe_tools": "not-a-list",
+        })
+
+
+def test_filter_unattended_mcp_tools_fail_closed() -> None:
+    from prometheus.mcp.adapter import filter_unattended_mcp_tools
+
+    rt = MagicMock()
+    t_list = McpToolAdapter(
+        rt,
+        McpCatalogTool(
+            server_name="sample", safe_server_name="sample",
+            tool_name="list_items", description="list", input_schema={},
+        ),
+        "mcp__sample__list_items",
+    )
+    t_ord = McpToolAdapter(
+        rt,
+        McpCatalogTool(
+            server_name="sample", safe_server_name="sample",
+            tool_name="act_ordinary", description="ord", input_schema={},
+        ),
+        "mcp__sample__act_ordinary",
+    )
+    t_sens = McpToolAdapter(
+        rt,
+        McpCatalogTool(
+            server_name="sample", safe_server_name="sample",
+            tool_name="act_sensitive", description="sens", input_schema={},
+        ),
+        "mcp__sample__act_sensitive",
+    )
+    t_other = McpToolAdapter(
+        rt,
+        McpCatalogTool(
+            server_name="unmarked", safe_server_name="unmarked",
+            tool_name="ping", description="ping", input_schema={},
+        ),
+        "mcp__unmarked__ping",
+    )
+    builtin = MagicMock()
+    builtin.name = "read_file"
+
+    configs = {
+        "sample": {"unattended_safe_tools": ["list_items", "act_ordinary"]},
+        "unmarked": {},  # absent -> fail closed
+    }
+    all_tools = [builtin, t_list, t_ord, t_sens, t_other]
+
+    # Interactive: unchanged
+    assert filter_unattended_mcp_tools(all_tools, configs, unattended=False) == all_tools
+
+    # Unattended: builtin + allowlisted only; sensitive + unmarked dropped
+    kept = filter_unattended_mcp_tools(all_tools, configs, unattended=True)
+    kept_names = [t.name for t in kept]
+    assert kept_names == ["read_file", "mcp__sample__list_items", "mcp__sample__act_ordinary"]

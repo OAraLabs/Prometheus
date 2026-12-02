@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 159 paths
+## Daemon app — 160 paths
 
 | Path | Methods |
 |---|---|
@@ -68,6 +68,7 @@ one is the explanation.
 | `/api/extensions/{name}/control/confirm` | POST |
 | `/api/extensions/{name}/control/intent` | POST |
 | `/api/extensions/{name}/status` | GET |
+| `/api/extensions/{name}/v1/{subpath:path}` | GET |
 | `/api/files` | GET |
 | `/api/files/read` | GET |
 | `/api/hello` | GET |

@@ -326,6 +326,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/extensions"),
     ("GET", "/api/extensions/traces/export"),
     ("GET", "/api/extensions/{name}/status"),
+    ("GET", "/api/extensions/{name}/v1/{subpath:path}"),
     ("POST", "/api/extensions/{name}/control/intent"),
     ("POST", "/api/extensions/{name}/control/confirm"),
     # /api/telemetry

@@ -144,6 +144,41 @@ def register_server_tools(
     )
 
 
+def filter_unattended_mcp_tools(
+    tools: list[Any],
+    server_configs: dict[str, dict[str, Any]],
+    *,
+    unattended: bool,
+) -> list[Any]:
+    """Filter MCP tools for scheduled/unattended runs (fail closed).
+
+    When ``unattended`` is False, returns ``tools`` unchanged. When True,
+    non-MCP tools stay untouched, and each ``McpToolAdapter`` is kept ONLY if
+    its raw ``tool_name`` is explicitly listed in its server's
+    ``unattended_safe_tools`` list. Servers without the key expose zero tools
+    in unattended runs.
+    """
+    if not unattended:
+        return list(tools)
+    kept: list[Any] = []
+    dropped_by_server: dict[str, int] = {}
+    for tool in tools:
+        if not isinstance(tool, McpToolAdapter):
+            kept.append(tool)
+            continue
+        srv = tool._tool_info.server_name
+        raw_name = tool._tool_info.tool_name
+        cfg = server_configs.get(srv) or {}
+        safe = cfg.get("unattended_safe_tools")
+        if isinstance(safe, list) and raw_name in safe:
+            kept.append(tool)
+        else:
+            dropped_by_server[srv] = dropped_by_server.get(srv, 0) + 1
+    for srv, count in sorted(dropped_by_server.items()):
+        logger.info("Unattended run filtered %d MCP tool(s) from server %r", count, srv)
+    return kept
+
+
 def unregister_tools(registry: Any, names: list[str]) -> int:
     """Remove previously registered MCP tool names. Returns how many were
     actually present — a caller logging this catches double-removal bugs."""

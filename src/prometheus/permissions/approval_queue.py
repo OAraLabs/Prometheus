@@ -93,6 +93,11 @@ class PendingAction:
     #: The computer-use extent, when this is a desktop action. Third member of
     #: the structured-target family above; see permissions/computer_extent.py.
     grant_computer_action: "Any | None" = None
+    #: Exact single target id for a per-target tool grant (``kind="tool_target"``).
+    grant_tool_target: str | None = None
+    #: Optional structured card payload from an out-of-process Extension
+    #: (owner-only; omitted by ``serialize_pending(..., include_card=False)``).
+    card: "dict[str, Any] | None" = None
     #: THE ARGUMENTS BEING APPROVED, redacted and truncated at the point of
     #: capture. Not decoration: for `type_text` the arguments ARE the decision,
     #: and approving a keystroke without seeing it is not consent. Kept as a
@@ -269,6 +274,20 @@ def derive_grant(
             granted_by=granted_by,
             # An app:verb:delivery extent covers exactly itself. There is no
             # wider version of it to opt into, so `… here` cannot widen it.
+            widened=False,
+            scope=stored_scope_for(verb),
+        )
+
+    if action.grant_tool_target:
+        if root or scope_widens(verb):
+            return None
+        from prometheus.permissions.checker import TOOL_TARGET_KIND
+        return Grant(
+            kind=TOOL_TARGET_KIND,
+            value=action.grant_tool_target,
+            tool_name=action.tool_name,
+            request_id=action.request_id,
+            granted_by=granted_by,
             widened=False,
             scope=stored_scope_for(verb),
         )
@@ -534,7 +553,7 @@ class ApprovalQueue:
         (or it is older than the log). Outlives the pending entry."""
         return self._origins.get(request_id)
 
-    def serialize_pending(self, action: PendingAction) -> dict:
+    def serialize_pending(self, action: PendingAction, *, include_card: bool = True) -> dict:
         """The canonical wire shape of one pending request.
 
         THE one serializer. THREE consumers take this dict — they cannot
@@ -608,6 +627,9 @@ class ApprovalQueue:
             **({"worker_task_id": action.worker_task_id, "session_id": action.session_id,
                 "once_only": True}
                if action.worker_task_id is not None else {}),
+            # Owner-only structured card payload supplied by an Extension.
+            **({"card": action.card}
+               if include_card and action.card is not None else {}),
         }
 
     async def _emit(self, kind: str, payload: dict) -> None:
@@ -1008,6 +1030,7 @@ class ApprovalQueue:
         await self._emit("approval_resolved", {
             "request_id": request_id, "resolution": "approved", "scope": scope,
             "approved_by": by.to_record(),
+            "answered_on": by.answered_on,
         })
         return True
 
@@ -1032,6 +1055,7 @@ class ApprovalQueue:
         await self._emit("approval_resolved", {
             "request_id": request_id, "resolution": "denied",
             "denied_by": by.to_record(),
+            "answered_on": by.answered_on,
         })
         return True
 
@@ -1188,8 +1212,8 @@ class ApprovalQueues:
     def _for(self, action: PendingAction) -> Any:
         return self.owner_of(action.request_id) or self._queues[0]
 
-    def serialize_pending(self, action: PendingAction) -> dict:
-        return self._for(action).serialize_pending(action)
+    def serialize_pending(self, action: PendingAction, *, include_card: bool = True) -> dict:
+        return self._for(action).serialize_pending(action, include_card=include_card)
 
     def expires_at(self, action: PendingAction) -> float:
         return self._for(action).expires_at(action)
