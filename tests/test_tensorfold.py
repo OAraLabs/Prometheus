@@ -433,3 +433,84 @@ class TestSetupConfigureAcceptsTensorfold:
         cfg = yaml.safe_load((config_dir / "prometheus.yaml").read_text(encoding="utf-8"))
         assert cfg["model"]["provider"] == "tensorfold"
         assert cfg["model"]["model"] == "mlx-community/Qwen3.5-2B-MLX-4bit"
+
+
+class TestStartupAutoDetection:
+    def test_provider_is_tensorfold_subclass_with_local_adapter_posture(self):
+        from prometheus.providers.openai_compat import OpenAICompatProvider
+        from prometheus.providers.tensorfold import TensorFoldProvider
+
+        p = ProviderRegistry.create({"provider": "tensorfold"})
+        assert isinstance(p, TensorFoldProvider)
+        assert isinstance(p, OpenAICompatProvider)
+        assert p.api_enforced_structure is False
+
+    def test_detect_loaded_model_context_and_vision_and_swap(self):
+        state = {"models": TENSORFOLD_MODELS}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path.split("?", 1)[0] == "/v1/models":
+                    body = json.dumps(state["models"]).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            p = ProviderRegistry.create({
+                "provider": "tensorfold",
+                "base_url": f"http://127.0.0.1:{port}/v1",
+                "model": "auto",
+            })
+            detected = asyncio.run(p.detect_loaded_model())
+            assert detected == "mlx-community/Qwen3.5-2B-MLX-4bit"
+            assert p.detected_model == "mlx-community/Qwen3.5-2B-MLX-4bit"
+            assert p._model == "mlx-community/Qwen3.5-2B-MLX-4bit"
+            assert asyncio.run(p.detect_context_size()) == 65536
+            assert asyncio.run(p.detect_vision()) is True
+            assert p.supports_vision is True
+
+            # Swap served model on the TensorFold server; next probe tracks it.
+            state["models"] = {
+                "object": "list",
+                "data": [{
+                    "id": "mlx-community/Qwen3.5-9B-MLX-4bit",
+                    "owned_by": "tensorfold",
+                    "capabilities": {"text_generation": True, "vision": False},
+                    "context_length": 32768,
+                    "max_model_len": 32768,
+                }],
+            }
+            assert asyncio.run(p.detect_loaded_model()) == "mlx-community/Qwen3.5-9B-MLX-4bit"
+            assert p._model == "mlx-community/Qwen3.5-9B-MLX-4bit"
+            assert asyncio.run(p.detect_context_size()) == 32768
+            assert asyncio.run(p.detect_vision()) is False
+            assert p.supports_vision is False
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cli_detect_served_model_handles_v1_and_bare_urls(self):
+        from prometheus.__main__ import _detect_served_model
+
+        with _serve_json({"/v1/models": TENSORFOLD_MODELS}) as port:
+            assert _detect_served_model({
+                "provider": "tensorfold",
+                "base_url": f"http://127.0.0.1:{port}/v1",
+            }) == "mlx-community/Qwen3.5-2B-MLX-4bit"
+            assert _detect_served_model({
+                "provider": "tensorfold",
+                "base_url": f"http://127.0.0.1:{port}",
+            }) == "mlx-community/Qwen3.5-2B-MLX-4bit"

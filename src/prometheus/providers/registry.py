@@ -496,7 +496,10 @@ class ProviderRegistry:
         defaults = _provider_defaults(provider_name)
 
         if provider_name in _OPENAI_COMPAT_PROVIDERS | _LOCAL_OPENAI_COMPAT_PROVIDERS:
-            from prometheus.providers.openai_compat import OpenAICompatProvider
+            if provider_name == "tensorfold":
+                from prometheus.providers.tensorfold import TensorFoldProvider as compat_cls
+            else:
+                from prometheus.providers.openai_compat import OpenAICompatProvider as compat_cls
 
             if provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS:
                 api_key: "str | object" = _resolve_local_bearer(config, provider_name)
@@ -504,7 +507,7 @@ class ProviderRegistry:
                 api_key = _resolve_xai_credential(config)
             else:
                 api_key = _resolve_api_key(config, provider_name)
-            return OpenAICompatProvider(
+            return compat_cls(
                 # The preset's DECLARED vision flag, carried from the catalog. Absent
                 # means False — a preset that says nothing is text-only until proven
                 # otherwise, the same posture /api/models serves to clients.
