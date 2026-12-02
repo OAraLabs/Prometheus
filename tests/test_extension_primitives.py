@@ -457,3 +457,44 @@ def test_filter_unattended_mcp_tools_fail_closed() -> None:
     kept = filter_unattended_mcp_tools(all_tools, configs, unattended=True)
     kept_names = [t.name for t in kept]
     assert kept_names == ["read_file", "mcp__sample__list_items", "mcp__sample__act_ordinary"]
+
+
+def test_an_extension_refusing_prometheus_token_is_not_passed_off_as_the_clients_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Extension's own 401/403 mean it refused PROMETHEUS's token. Passed through, a client reads them as its
+    own credential refused. They become 502 extension_error with upstream_status; other 4xx keep their status."""
+    monkeypatch.setenv("EXT_READ_TOK", "read-tok")
+    monkeypatch.setenv("EXT_CTRL_TOK", "ctrl-tok")
+    answer = {"code": 401}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/integration/manifest":
+            return httpx.Response(200, json={"read_paths": ["/v1/items", "/v1/missing"]})
+        if req.url.path == "/v1/missing":
+            return httpx.Response(404, json={"error": "nope"})
+        return httpx.Response(answer["code"], json={"error": "bad token"})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg: dict[str, Any] = {"extensions": {"sample": {
+        "url": "http://127.0.0.1:18124", "token_env": "EXT_READ_TOK",
+        "control_url": "http://127.0.0.1:18125", "control_token_env": "EXT_CTRL_TOK",
+    }}}
+    app = FastAPI()
+    register_extension_routes(app, config=cfg, client_factory=lambda: mock_client)
+    client = TestClient(app)
+    for code in (401, 403):
+        answer["code"] = code
+        for method, path, body in (("GET", "/api/extensions/sample/v1/items", None),
+                                   ("GET", "/api/extensions/sample/status", None),
+                                   ("POST", "/api/extensions/sample/control/intent", {"x": 1})):
+            r = client.request(method, path, json=body)
+            assert r.status_code == 502, (code, path)
+            assert r.json()["error"] == "extension_error" and r.json()["upstream_status"] == code, (code, path)
+    r = client.get("/api/extensions/sample/v1/missing")
+    assert r.status_code == 404 and r.json()["upstream_status"] == 404          # other 4xx keep their status
+    answer["code"] = 409
+    r = client.post("/api/extensions/sample/control/intent", json={"x": 1})
+    assert r.status_code == 409                                                  # control passes the rest through

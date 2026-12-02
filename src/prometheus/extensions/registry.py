@@ -74,10 +74,26 @@ class ExtensionConfigError(ValueError):
 class ExtensionUnavailable(RuntimeError):
     """Extension service could not be reached or answered an error."""
 
-    def __init__(self, message: str, *, status_code: int = 503, code: str = "extension_unavailable") -> None:
+    def __init__(self, message: str, *, status_code: int = 503, code: str = "extension_unavailable",
+                 upstream_status: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.upstream_status = upstream_status
+
+
+def _upstream_error(status: int) -> ExtensionUnavailable:
+    """The error for an Extension that answered *status* (400 or above).
+
+    A 5xx, and the Extension's own 401 or 403 (it refused Prometheus's token), become 502 ``extension_error``
+    with ``upstream_status``: passed through, a 401 reads as Prometheus refusing the CLIENT's credential, and a
+    client would drop a key that is fine. Any other 4xx keeps its status, as before.
+    """
+    if status >= 500 or status in (401, 403):
+        return ExtensionUnavailable(f"extension answered {status}", status_code=502, code="extension_error",
+                                    upstream_status=status)
+    return ExtensionUnavailable(f"extension answered {status}", status_code=status, code="extension_error",
+                                upstream_status=status)
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -294,11 +310,7 @@ class ExtensionRegistry:
             except Exception as exc:
                 raise ExtensionUnavailable("extension read endpoint unreachable", status_code=503) from exc
             if r.status_code >= 400:
-                raise ExtensionUnavailable(
-                    f"extension answered {r.status_code}",
-                    status_code=502 if r.status_code >= 500 else r.status_code,
-                    code="extension_error",
-                )
+                raise _upstream_error(r.status_code)
             try:
                 return r.json()
             except Exception as exc:
@@ -355,11 +367,7 @@ class ExtensionRegistry:
             except Exception as exc:
                 raise ExtensionUnavailable("extension status unreachable", status_code=503) from exc
             if r.status_code >= 400:
-                raise ExtensionUnavailable(
-                    f"extension answered {r.status_code}",
-                    status_code=502 if r.status_code >= 500 else r.status_code,
-                    code="extension_error",
-                )
+                raise _upstream_error(r.status_code)
             data = r.json()
             if not isinstance(data, dict):
                 raise ExtensionUnavailable("extension status must be a JSON object", status_code=502)
@@ -393,6 +401,9 @@ class ExtensionRegistry:
                 )
             except Exception as exc:
                 raise ExtensionUnavailable("extension control unreachable", status_code=503) from exc
+            if r.status_code in (401, 403):
+                # The Extension refused Prometheus's control token: not the client's credential (see _upstream_error).
+                raise _upstream_error(r.status_code)
             try:
                 body = r.json()
                 if not isinstance(body, dict):
