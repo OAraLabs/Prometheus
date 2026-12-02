@@ -177,6 +177,23 @@ def register_extension_routes(
             return _err(exc.status_code, exc.code, str(exc))
         return JSONResponse(content=data, headers=_NO_STORE)
 
+    @app.get("/api/extensions/{name}/v1/{subpath:path}")
+    async def extension_read_subpath(name: str, subpath: str, request: Request) -> JSONResponse:
+        entry = reg.get(name)
+        if entry is None or not entry.enabled:
+            return _err(404, "extension_not_found", f"unknown or disabled extension {name!r}")
+        params = dict(request.query_params)
+        try:
+            data = await reg.fetch_read_subpath(
+                entry,
+                subpath,
+                query_params=params or None,
+                client=_get_client(),
+            )
+        except ExtensionUnavailable as exc:
+            return _err(exc.status_code, exc.code, str(exc))
+        return JSONResponse(content=data, headers=_NO_STORE)
+
     @app.post("/api/extensions/{name}/control/intent")
     async def extension_control_intent(name: str, request: Request) -> JSONResponse:
         entry = reg.get(name)

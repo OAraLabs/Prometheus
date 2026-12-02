@@ -5513,8 +5513,12 @@ def create_app(
         # the WS ``approval_pending`` signal returns the SAME dict, so the REST
         # list and the push frame cannot drift. Provenance of the fields lives
         # on the serializer's docstring, where it is actually used.
-        return [queue.serialize_pending(a) for a in queue.list_pending()
-                if mine is None or a.request_id in mine]
+        items = [queue.serialize_pending(a) for a in queue.list_pending()
+                 if mine is None or a.request_id in mine]
+        if mine is not None:
+            for item in items:
+                item.pop("card", None)
+        return items
 
     @app.post("/api/approvals/{request_id}/approve")
     async def approve_action(
@@ -5789,7 +5793,10 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "unknown request"})
         if (refusal := _not_mine(request, request_id)) is not None:
             return refusal
-        return queue.serialize_pending(pending)
+        item = queue.serialize_pending(pending)
+        if _scoped_pending(request) is not None:
+            item.pop("card", None)
+        return item
 
     @app.post("/api/approvals/{request_id}/deny")
     async def deny_action(request_id: str, request: Request):

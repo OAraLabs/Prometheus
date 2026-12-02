@@ -440,6 +440,9 @@ class PermissionDecision:
 # trusted-command allowlist — so a grant can NEVER resurrect a blocked call.
 # It only silences calls that would otherwise have gone to APPROVE.
 
+TOOL_TARGET_KIND = "tool_target"
+
+
 @dataclass
 class Grant:
     """One remembered approval.
@@ -530,9 +533,17 @@ class Grant:
         file_path: str | None,
         command: str | None,
         computer_extent: str | None = None,
+        tool_target: str | None = None,
     ) -> bool:
         if self.kind == "tool":
             return tool_name == self.tool_name
+        if self.kind == TOOL_TARGET_KIND:
+            return (
+                bool(self.value)
+                and tool_name == self.tool_name
+                and bool(tool_target)
+                and tool_target == self.value
+            )
         if self.kind == COMPUTER_ACTION_KIND:
             # EXACT match, not a prefix. Every other kind here is a prefix
             # because paths and commands nest — /a/b is "inside" /a in a way an
@@ -611,8 +622,11 @@ class Grant:
     def from_config_dict(cls, d: dict) -> Grant | None:
         kind = d.get("kind")
         if kind not in ("path_prefix", "command_prefix", "tool",
-                        COMPUTER_ACTION_KIND):
+                        COMPUTER_ACTION_KIND, TOOL_TARGET_KIND):
             return None
+        if kind == TOOL_TARGET_KIND:
+            if not str(d.get("value", "")).strip() or not str(d.get("tool", "")).strip():
+                return None
         if kind == COMPUTER_ACTION_KIND:
             # REFUSE a value that does not carry every term, rather than
             # padding one in. A three-term row predates the target term, so
@@ -683,6 +697,8 @@ class Grant:
         )
         if self.kind == "tool":
             what = f"EVERY use of {self.tool_name}, on any target"
+        elif self.kind == TOOL_TARGET_KIND:
+            what = f"{self.tool_name} on target {self.value!r}, exactly"
         elif self.kind == "path_prefix":
             # NO FILESYSTEM CALL. The wording comes from the intent recorded
             # when the grant was built, not from what the disk looks like when
@@ -1205,6 +1221,7 @@ class SecurityGate:
         path_is_write: bool | None = None,
         computer_action: ComputerExtent | None = None,
         computer_unknown: str | None = None,
+        tool_targets: "tuple[str, ...] | list[str] | None" = None,
     ) -> PermissionDecision:
         """Evaluate whether a tool call is permitted.
 
@@ -1419,11 +1436,27 @@ class SecurityGate:
             # not assemble. For an ordinary tool nothing changes.
             matched = next(
                 (g for g in self._grants
-                 if (not is_computer or g.kind == COMPUTER_ACTION_KIND)
+                 if g.kind != TOOL_TARGET_KIND
+                 and (not is_computer or g.kind == COMPUTER_ACTION_KIND)
                  and g.matches(tool_name, file_path, command,
                                computer_action.value if computer_action else None)),
                 None,
             )
+            if matched is None and not is_computer and tool_targets:
+                targets = [str(t) for t in tool_targets if str(t)]
+                if targets and all(
+                    any(
+                        g.kind == TOOL_TARGET_KIND
+                        and g.matches(tool_name, None, None, tool_target=t)
+                        for g in self._grants
+                    )
+                    for t in targets
+                ):
+                    matched = next(
+                        g for g in self._grants
+                        if g.kind == TOOL_TARGET_KIND
+                        and g.matches(tool_name, None, None, tool_target=targets[0])
+                    )
             if matched is not None:
                 self._audit_log(
                     tool_name, AuditDecision.ALLOW,

@@ -87,7 +87,8 @@ def test_approve_emits_resolved(tmp_path):
     resolved = [(k, p) for k, p in bus.emitted if k == "approval_resolved"]
     assert len(resolved) == 1
     assert resolved[0][1] == {"request_id": rid, "resolution": "approved",
-                              "scope": "once", "approved_by": BY.to_record()}
+                              "scope": "once", "approved_by": BY.to_record(),
+                              "answered_on": BY.answered_on}
 
 
 def test_deny_emits_resolved(tmp_path):
@@ -106,7 +107,8 @@ def test_deny_emits_resolved(tmp_path):
     resolved = [(k, p) for k, p in bus.emitted if k == "approval_resolved"]
     assert len(resolved) == 1
     assert resolved[0][1] == {"request_id": rid, "resolution": "denied",
-                              "denied_by": BY.to_record()}
+                              "denied_by": BY.to_record(),
+                              "answered_on": BY.answered_on}
 
 
 def test_expiry_emits_resolved(tmp_path):
