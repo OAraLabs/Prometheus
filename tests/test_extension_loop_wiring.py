@@ -10,26 +10,28 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from pydantic import BaseModel, ConfigDict
 import pytest
+from pydantic import BaseModel, ConfigDict
 
-from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
-from prometheus.engine.tool_context import APPROVAL_REQUEST_ID
-from prometheus.extensions.registry import ExtensionEntry, ExtensionRegistry, load_extension_registry
-from prometheus.mcp.adapter import McpToolAdapter
-from prometheus.mcp.runtime import McpRuntime, _McpSession
-from prometheus.mcp.types import McpCatalogTool
-from prometheus.permissions.approval_queue import ApprovalQueue
-from prometheus.permissions.approver import DEVICE, Approver
-from prometheus.permissions.checker import (
+pytest.importorskip("fastapi")
+
+from prometheus.engine.agent_loop import LoopContext, _execute_tool_call  # noqa: E402
+from prometheus.engine.tool_context import APPROVAL_REQUEST_ID  # noqa: E402
+from prometheus.extensions.registry import ExtensionEntry, ExtensionRegistry, load_extension_registry  # noqa: E402
+from prometheus.mcp.adapter import McpToolAdapter  # noqa: E402
+from prometheus.mcp.runtime import McpRuntime, _McpSession  # noqa: E402
+from prometheus.mcp.types import McpCatalogTool  # noqa: E402
+from prometheus.permissions.approval_queue import ApprovalQueue  # noqa: E402
+from prometheus.permissions.approver import DEVICE, Approver  # noqa: E402
+from prometheus.permissions.checker import (  # noqa: E402
     SecurityGate,
     TOOL_TARGET_KIND,
     extract_mcp_tool_targets,
     tool_target_args_digest,
 )
-from prometheus.gateway.commands import approve_detail
-from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult
-from prometheus.web.server import create_app
+from prometheus.gateway.commands import approve_detail  # noqa: E402
+from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult  # noqa: E402
+from prometheus.web.server import create_app  # noqa: E402
 
 
 class _PreviewServer:
