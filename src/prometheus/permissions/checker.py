@@ -2646,6 +2646,13 @@ class SecurityGate:
             if _is_glob(denied):
                 return f"Path {file_path!r} matches denied pattern {denied!r}"
             return f"Path {file_path!r} is under denied prefix {denied!r}"
+        # A held run (a voice device) may not read a sensitive reference library with the file tools either.
+        from prometheus.config.paths import held_sensitive_entry
+
+        library = held_sensitive_entry(resolved)
+        if library is not None:
+            return (f"Path {file_path!r} is in a sensitive reference library ({library}), which this device "
+                    f"may not read")
         return ""
 
     def _within_workspace(self, file_path: str, roots: "tuple[Path, ...] | list[Path] | None" = None) -> bool:

@@ -484,9 +484,10 @@ _RESERVED_LIBRARY_NAMES = frozenset({"memory", "default"})
 # configuration and again on every read.
 _FORBIDDEN_HOME_TREES: tuple[str, ...] = (
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".oara", ".secrets", ".password-store",
-    ".netrc", ".config", ".prometheus", ".local/share/prometheus", ".mozilla",
+    ".netrc", ".config", ".prometheus", ".local/share/prometheus", ".local/share/keyrings", ".mozilla",
+    ".thunderbird", ".claude", ".cloudflared", "snap",
     "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Safari",
-    "Library/LaunchAgents", "Library/Application Support/Prometheus",
+    "Library/LaunchAgents", "Library/Group Containers", "Library/Application Support/Prometheus",
     "Library/Application Support/Google", "Library/Application Support/Firefox",
     "Library/Application Support/BraveSoftware", "Library/Application Support/Microsoft Edge",
 )
@@ -632,12 +633,44 @@ def _library_entry(entry: object, seen: set[str]) -> ReferenceLibrary | None:
     raw_path = entry.get("path")
     if not raw_path:
         raise ValueError(f"Reference library {name!r} is missing required 'path'")
+    try:
+        path = validate_library_path(str(raw_path))
+    except (RuntimeError, OSError) as exc:   # `~nosuchuser/...`, a loop of links: a bad entry, like the rest
+        raise ValueError(f"Reference library {name!r}: path {raw_path!r} could not be resolved ({exc})") from exc
     return ReferenceLibrary(
         name=name,
-        path=validate_library_path(str(raw_path)),
+        path=path,
         description=str(entry.get("description") or "").strip(),
         sensitive=entry.get("sensitive", True) is not False,
     )
+
+
+def held_run_sensitive_roots() -> tuple[Path, ...]:
+    """The folders of sensitive libraries when this run is HELD (a voice box, push-to-talk device, glasses, or
+    any device the owner holds to a profile), else ``()``.
+
+    The gate and the grep/glob prune refuse these for a held run, so a voice device cannot read a sensitive
+    library with ``read_file``, ``grep`` or ``glob`` when ``vault_read`` refuses it.
+    """
+    from prometheus.config.profiles import RUN_PROFILE
+
+    prof = RUN_PROFILE.get()
+    if prof is None:
+        return ()
+    if not (getattr(prof, "held", False) or str(getattr(prof, "name", "") or "").startswith("origin:")):
+        return ()
+    return tuple(lib.path for lib in get_libraries() if lib.sensitive)
+
+
+def held_sensitive_entry(path: str | Path) -> Path | None:
+    """The sensitive library folder that holds *path* (resolved) on a held run, or None."""
+    roots = held_run_sensitive_roots()
+    if not roots:
+        return None
+    from prometheus.security.path_guard import denying_entry
+
+    hit = denying_entry(str(path), [str(r) for r in roots])
+    return Path(hit) if hit is not None else None
 
 
 def get_libraries() -> list[ReferenceLibrary]:

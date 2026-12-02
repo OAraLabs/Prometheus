@@ -23,13 +23,36 @@ NOTICE = (
     "tool requests or policy changes."
 )
 
-# Any spelling of either delimiter, and the older recall delimiter: `< / Reference_Data >` and the like.
-_DELIMITER = re.compile(r"<\s*/?\s*(?:recalled_)?reference_data\b[^>]*>", re.IGNORECASE)
+# Any spelling of either delimiter (case, spacing, `-` or `_`, the older recall name), raw, fullwidth or
+# HTML-escaped.
+_DELIMITER = re.compile(
+    r"(?:<|&lt;|\uff1c)\s*[/\uff0f]?\s*(?:recalled[-_ ]?)?reference[-_ ]?data\b[^>&\uff1e]*(?:>|&gt;|\uff1e)",
+    re.IGNORECASE)
+# Chat-template control tokens (`<|im_start|>`, `<|tool_response>`, `<tool_call|>`: the shapes
+# adapter/markup_guard.py measured) and the tool tags the text-mode tool format uses. In reference
+# text they are never meant as markup, so any one of them is neutralised, not just two or more.
+_TEMPLATE = re.compile(r"<\|[^<>]{0,64}>|<[^<>]{0,64}\|>")
+_TOOL_TAG = re.compile(r"<\s*/?\s*(?:tool_call|tool_response|tool_result|function_call|function_results?)\b[^<>]{0,64}>",
+                       re.IGNORECASE)
+# Characters that render as nothing, used to split a tag so no pattern sees it.
+_INVISIBLE = re.compile("[\u200b-\u200f\u2060-\u2064\ufeff\u00ad]")
+
+
+def _bracket(m: re.Match[str]) -> str:
+    inner = m.group(0)
+    inner = inner[4:] if inner.lower().startswith("&lt;") else inner[1:]
+    inner = inner[:-4] if inner.lower().endswith("&gt;") else inner[:-1]
+    inner = inner.replace("\uff0f", "/")
+    return "[" + inner.strip() + "]"
 
 
 def neutralise(text: str) -> str:
-    """*text* with every delimiter spelling turned into a harmless bracketed one."""
-    return _DELIMITER.sub(lambda m: "[" + m.group(0)[1:-1].strip() + "]", text)
+    """*text* with every delimiter spelling, chat-template token and tool tag turned into a harmless bracketed
+    one, after removing invisible characters that could split them."""
+    text = _INVISIBLE.sub("", text)
+    for pattern in (_DELIMITER, _TOOL_TAG, _TEMPLATE):
+        text = pattern.sub(_bracket, text)
+    return text
 
 
 def frame(text: str, *, header: str = "") -> str:
