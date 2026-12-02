@@ -284,8 +284,15 @@ def gate_path_for(
         #   WORKSPACE_RELATIVE_WRITE_TARGETS for why that base is not the
         #   process's cwd. Never against `base` alone: without a workspace,
         #   `base` is the daemon's cwd.
-        resolvable = (declared.get(param) == PATH_KIND_DIR
-                      or tool_name in READ_ONLY_FILE_TARGETS)
+        # Only READ-ONLY directory roots auto-resolve against `base`; a
+        # written directory param (DIR_FIELD_WRITE, e.g. bb_merge.repo)
+        # follows the same rule as a written file so a relative path never
+        # resolves against the daemon's cwd or diverges from the tool.
+        is_read_dir = (
+            declared.get(param) == PATH_KIND_DIR
+            and not gate_path_is_write(tool_name, schema=schema)
+        )
+        resolvable = is_read_dir or tool_name in READ_ONLY_FILE_TARGETS
         if resolvable and base is not None:
             candidate = (Path(base).expanduser() / candidate)
         elif tool_name in WORKSPACE_RELATIVE_WRITE_TARGETS and write_base is not None:

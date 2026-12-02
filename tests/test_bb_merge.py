@@ -320,7 +320,6 @@ async def test_red_acceptance_does_not_advance_the_integration_branch(repo, tool
     assert body["merged_acceptance"]["passed"] is False
     assert _git(repo, "rev-parse", "bb/m1/integrate") == before
     # the red record IS on the board
-    from prometheus.coding.acceptance import _write_board_record  # noqa: F401
     rec = json.loads(_git(repo, "show",
                           f"refs/blackboard/m1:results/merged/m1.red/{body['merged_acceptance']['merge_id']}.json"))
     assert rec["passed"] is False
@@ -451,3 +450,56 @@ async def test_the_refused_advance_case_end_to_end(repo, tool, ctx):
                                   depends_on=["m1.i1"], mission="m1"), ctx)
     assert res2.is_error
     assert "m1.i1" in res2.output
+
+
+@pytest.mark.asyncio
+async def test_board_ref_is_not_model_controllable(repo, tool, ctx):
+    """Board ref is pinned to refs/blackboard — never exposed on BbMergeInput
+    so a caller cannot substitute a worker-writable ref to spoof roadmap or
+    dependency checks."""
+    schema = BbMergeInput.model_json_schema()
+    assert "board_ref" not in schema.get("properties", {})
+
+    from prometheus.coding.acceptance import AcceptanceError, board_ref_for
+
+    with pytest.raises(AcceptanceError):
+        board_ref_for("refs/heads/evil", "m1")
+    with pytest.raises(AcceptanceError):
+        board_ref_for("refs/blackboard/../heads", "m1")
+    assert board_ref_for("refs/blackboard", "m1") == "refs/blackboard/m1"
+
+
+@pytest.mark.asyncio
+async def test_relative_repo_is_unknown_at_gate_and_refused_by_tool(repo, tool, ctx, tmp_path):
+    """Written directory params (DIR_FIELD_WRITE) must NEVER auto-resolve
+    relative paths against daemon cwd at the gate, and bb_merge itself
+    refuses any non-absolute repo before running git."""
+    from prometheus.permissions.tool_paths import gate_path_for
+
+    schema = BbMergeInput.model_json_schema()
+    path, unknown = gate_path_for(
+        "bb_merge", {"repo": "."}, base=str(tmp_path), write_base=None, schema=schema
+    )
+    assert path is None and unknown is not None
+    # Even with a session workspace, bb_merge is not a workspace-relative
+    # write tool — relative repo stays UNKNOWN at the gate.
+    path2, unknown2 = gate_path_for(
+        "bb_merge", {"repo": "."}, base=str(tmp_path), write_base=str(tmp_path), schema=schema
+    )
+    assert path2 is None and unknown2 is not None
+
+    _worker_branch(repo, "bb/m1/i1/agent-a", "a.txt", "a\n")
+    before = _git(repo, "rev-parse", "bb/m1/integrate")
+    res = await tool.execute(
+        BbMergeInput(
+            repo=".",
+            branch="bb/m1/i1/agent-a",
+            into="bb/m1/integrate",
+            item_id="m1.i1",
+            intent=MergeIntent(what="rel", why="should be refused"),
+        ),
+        ctx,
+    )
+    assert res.is_error
+    assert "absolute" in res.output.lower()
+    assert _git(repo, "rev-parse", "bb/m1/integrate") == before
