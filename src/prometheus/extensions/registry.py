@@ -118,6 +118,7 @@ class ExtensionEntry:
     manifest_path: str = "/integration/manifest"
     health_path: str = "/health"
     read_paths: tuple[str, ...] = ()
+    mcp_server: str | None = None
     timeout_s: float = 5.0
     allow_remote: bool = False
 
@@ -179,6 +180,25 @@ class ExtensionRegistry:
 
     def enabled_entries(self) -> list[ExtensionEntry]:
         return [self._entries[k] for k in sorted(self._entries) if self._entries[k].enabled]
+
+    def find_for_mcp_server(self, server_slug: str) -> ExtensionEntry | None:
+        """Find an enabled Extension matching a sanitized MCP tool server prefix."""
+        slug = (server_slug or "").strip().lower()
+        if not slug:
+            return None
+        direct = self._entries.get(slug)
+        if direct is not None and direct.enabled:
+            return direct
+        for entry in self.enabled_entries():
+            candidates = (entry.name, entry.mcp_server)
+            for cand in candidates:
+                if not cand:
+                    continue
+                norm = re.sub(r"[^a-z0-9_]", "_", cand.strip().lower())
+                norm = re.sub(r"_+", "_", norm).strip("_")
+                if norm == slug:
+                    return entry
+        return None
 
     async def probe(
         self,
@@ -415,6 +435,7 @@ def load_extension_registry(config: dict[str, Any] | None) -> ExtensionRegistry:
             manifest_path=str(spec.get("manifest_path") or "/integration/manifest"),
             health_path=str(spec.get("health_path") or "/health"),
             read_paths=tuple(sanitize_read_paths(spec.get("read_paths"))),
+            mcp_server=str(spec["mcp_server"]).strip() if spec.get("mcp_server") else None,
             timeout_s=timeout_s,
             allow_remote=allow_remote,
         )

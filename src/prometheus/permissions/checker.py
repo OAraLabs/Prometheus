@@ -442,6 +442,55 @@ class PermissionDecision:
 
 TOOL_TARGET_KIND = "tool_target"
 
+_MCP_TARGET_KEYS = (
+    "entity_id",
+    "entity_ids",
+    "target_id",
+    "target_ids",
+    "resource_id",
+    "resource_ids",
+    "target",
+    "targets",
+)
+
+
+def extract_mcp_tool_targets(arguments: dict[str, Any] | None) -> tuple[str, ...]:
+    """Extract explicit target ids from generic MCP tool arguments (for exact per-target grants)."""
+    if not isinstance(arguments, dict):
+        return ()
+    for key in _MCP_TARGET_KEYS:
+        raw = arguments.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return (raw.strip(),)
+        if isinstance(raw, (list, tuple)):
+            vals = tuple(str(x).strip() for x in raw if isinstance(x, str) and x.strip())
+            if vals:
+                return vals
+    return ()
+
+
+def _grant_target_from_preview(preview: dict[str, Any] | None) -> str | None:
+    """Derive a single narrow target id from an Extension preview, or None if not rememberable."""
+    if not isinstance(preview, dict):
+        return None
+    tier = str(preview.get("tier") or "").strip().lower()
+    if tier == "critical":
+        return None
+    devices = preview.get("devices")
+    if not isinstance(devices, list) or len(devices) != 1:
+        return None
+    d = devices[0]
+    if not isinstance(d, dict):
+        return None
+    dev_id = str(d.get("id") or "").strip()
+    if not dev_id:
+        return None
+    if tier == "ordinary":
+        return dev_id
+    if tier == "sensitive" and d.get("relaxed") is True:
+        return dev_id
+    return None
+
 
 @dataclass
 class Grant:
@@ -2012,6 +2061,35 @@ class SecurityGate:
                 return f"Command matches deny list entry: {denied!r}"
         return ""
 
+    def attach_extension_registry(self, registry: Any) -> None:
+        """Attach an ExtensionRegistry for read-only approval-preview enrichment."""
+        self._extension_registry = registry
+
+    async def _resolve_extension_preview(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Best-effort read-only preview from a matching Extension for ``mcp__<ext>__<tool>``."""
+        reg = getattr(self, "_extension_registry", None)
+        if reg is None or not tool_name.startswith("mcp__"):
+            return None, None
+        parts = tool_name.split("__", 2)
+        if len(parts) != 3:
+            return None, None
+        ext_name, raw_tool = parts[1], parts[2]
+        finder = getattr(reg, "find_for_mcp_server", None)
+        entry = finder(ext_name) if callable(finder) else reg.get(ext_name)
+        if entry is None or not entry.enabled:
+            return None, None
+        preview = await reg.post_read_preview(
+            entry,
+            {"tool": raw_tool, "arguments": arguments or {}},
+        )
+        if not isinstance(preview, dict):
+            return None, None
+        return preview, _grant_target_from_preview(preview)
+
     async def request_approval(
         self,
         tool_name: str,
@@ -2042,15 +2120,22 @@ class SecurityGate:
         if queue is None:
             return False
         target = self.approve_target_for(reason)
+        card, grant_tool_target = await self._resolve_extension_preview(tool_name, arguments)
         try:
             from prometheus.permissions.approval_queue import ApprovalResult
             try:
+                extra_kw: dict[str, Any] = {}
+                if grant_tool_target is not None:
+                    extra_kw["grant_tool_target"] = grant_tool_target
+                if card is not None:
+                    extra_kw["card"] = card
                 result = await queue.request_approval(
                     tool_name, reason,
                     grant_file_path=target.get("file_path"),
                     grant_command=target.get("command"),
                     grant_computer_action=target.get("computer_action"),
                     arguments=arguments,
+                    **extra_kw,
                 )
             except TypeError:
                 # A queue predating the computer-use extent / the arguments
