@@ -53,6 +53,7 @@ from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
 log = logging.getLogger(__name__)
 
 _GIT_TIMEOUT = 120
+_BOARD_REF = "refs/blackboard"
 
 
 def merge_tool_enabled(config: Any) -> bool:
@@ -86,10 +87,6 @@ class BbMergeInput(BaseModel):
     depends_on: list[str] = Field(
         default_factory=list,
         description="Item ids that must already have a green post-merge result on the board",
-    )
-    board_ref: str = Field(
-        default="refs/blackboard",
-        description="The board ref prefix; results read from <ref>/<mission>/results/merged/",
     )
     mission: str = Field(default="", description="Mission id; defaults to the branch's bb/<mission>/ segment")
 
@@ -176,7 +173,13 @@ class BbMergeTool(BaseTool):
 
     async def execute(self, arguments: BaseModel, context: ToolExecutionContext) -> ToolResult:
         args: BbMergeInput = arguments  # type: ignore[assignment]
-        repo = Path(args.repo).expanduser().resolve()
+        raw_repo = Path(args.repo).expanduser()
+        if not raw_repo.is_absolute():
+            return ToolResult(
+                output=f"repo must be an absolute path (got {args.repo!r})",
+                is_error=True,
+            )
+        repo = raw_repo.resolve()
         if not (repo / ".git").exists():
             return ToolResult(output=f"not a git repository: {repo}", is_error=True)
 
@@ -198,8 +201,10 @@ class BbMergeTool(BaseTool):
                 is_error=True,
             )
 
-        # Rule 2: dependencies.
-        not_green = _green_dependencies(repo, args.board_ref, mission, args.depends_on)
+        # Rule 2: dependencies. Board ref is pinned to refs/blackboard — never
+        # model-supplied — so a caller cannot redirect roadmap or dependency
+        # checks to a worker-controlled branch.
+        not_green = _green_dependencies(repo, _BOARD_REF, mission, args.depends_on)
         if not_green:
             return ToolResult(
                 output="dependencies without a green post-merge result: " + ", ".join(not_green),
@@ -209,11 +214,12 @@ class BbMergeTool(BaseTool):
         # The branches must exist. The operator's working tree is NEVER
         # touched — no cleanliness requirement, no checkout: the merge is
         # built in a temporary worktree of the integration ref's tip.
-        for ref in (args.branch, args.into):
+        integrate_ref = f"refs/heads/{args.into}"
+        for ref, label in ((args.branch, args.branch), (integrate_ref, args.into)):
             check = _git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
             if check.returncode != 0:
-                return ToolResult(output=f"unknown branch or ref: {ref}", is_error=True)
-        old_tip = _git(repo, "rev-parse", args.into).stdout.strip()
+                return ToolResult(output=f"unknown branch or ref: {label}", is_error=True)
+        old_tip = _git(repo, "rev-parse", integrate_ref).stdout.strip()
 
         import tempfile
 
@@ -268,7 +274,7 @@ class BbMergeTool(BaseTool):
                 record = await _aio.to_thread(
                     run_post_merge_acceptance,
                     repo, item_id=args.item_id, mission=mission,
-                    integration_ref=pin, merge_id=merge_id, board_ref=args.board_ref,
+                    integration_ref=pin, merge_id=merge_id, board_ref=_BOARD_REF,
                 )
             except AcceptanceError as exc:
                 return ToolResult(

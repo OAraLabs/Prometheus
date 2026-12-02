@@ -73,11 +73,18 @@ def _git(repo: Path, *args: str, timeout: float = _GIT_TIMEOUT) -> subprocess.Co
 def board_ref_for(board_ref: str, mission: str) -> str:
     """The full board ref. A mission id is REQUIRED — the bare
     ``refs/blackboard`` would block every ``refs/blackboard/<mission>``
-    ref (git cannot hold both a ref and a directory of the same name)."""
+    ref (git cannot hold both a ref and a directory of the same name).
+    ``board_ref`` must stay under ``refs/blackboard`` so no caller can
+    redirect roadmap reads or board writes onto branch/tag namespaces."""
+    prefix = (board_ref or "").strip().rstrip("/")
+    if prefix != "refs/blackboard" and not prefix.startswith("refs/blackboard/"):
+        raise AcceptanceError(f"board_ref must be under refs/blackboard (got {board_ref!r})")
+    if ".." in prefix.split("/") or any(part.startswith(".") or not part for part in prefix.split("/")):
+        raise AcceptanceError(f"invalid board_ref (got {board_ref!r})")
     mission = (mission or "").strip()
     if not mission or "/" in mission or mission.startswith("."):
         raise AcceptanceError(f"mission id required (got {mission!r})")
-    return f"{board_ref}/{mission}"
+    return f"{prefix}/{mission}"
 
 
 def read_roadmap_item(repo: Path, *, mission: str, item_id: str,
@@ -185,9 +192,9 @@ def run_post_merge_acceptance(
                                  backend=sandbox_backend)
             try:
                 # This function is sync (scripts, tests, the merge tool's
-                # worker thread). asyncio.run refuses a running loop, so a
-                # caller already inside one gets the coroutine-based path
-                # via a fresh loop in a worker thread — never a nested run.
+                # worker thread). asyncio.run refuses a running loop, so if a
+                # caller invokes us directly from async code we fail loudly
+                # rather than deadlock or nest loops.
                 try:
                     asyncio.get_running_loop()
                 except RuntimeError:
