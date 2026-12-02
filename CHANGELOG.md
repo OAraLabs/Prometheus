@@ -4,6 +4,7 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+- Models: the owner can add a model name to a cloud provider's picker list from an app, instead of editing `slash_commands.<preset>.models` in `prometheus.yaml`. `POST /api/models/{preset}/choices` with `{"model": "<name>"}` saves it to the file (comments kept) and to the running config, and answers with the new picker key, which `POST /api/sessions/{id}/model` then accepts, now and after a restart. The first name added keeps the built-in names on the list. `DELETE /api/models/{preset}/choices/{model}` takes an added name off again. Both are owner only; a session still picks only from the list.
 - Profiles: a subagent started by a held run, or by a run whose profile limits its tools, now runs under that profile. Before, only its tool list was limited and its own run had no profile, so it could start a worker process (which has every tool) and skipped the held-run checks.
 
 ## 0.9.28 (2026-12-01)

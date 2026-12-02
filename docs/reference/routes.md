@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 159 paths
+## Daemon app — 161 paths
 
 | Path | Methods |
 |---|---|
@@ -88,6 +88,8 @@ one is the explanation.
 | `/api/model` | GET, PUT |
 | `/api/model/check-key` | POST |
 | `/api/models` | GET |
+| `/api/models/{preset}/choices` | POST |
+| `/api/models/{preset}/choices/{model:path}` | DELETE |
 | `/api/network` | GET, PUT |
 | `/api/packs` | GET |
 | `/api/pair/local` | POST |
