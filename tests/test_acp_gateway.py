@@ -282,14 +282,15 @@ async def test_another_devices_session_is_32002(world):
     ], start=1):
         resp = await rpc(ws_b, i, method, params)
         assert resp["error"]["code"] == -32002, (method, resp)
-    # An id that never existed: no oracle — -32002 for prompt/resume, and a
-    # silent success for delete (the SHOULD; success confirms nothing).
+    # An id that never existed: identical -32002 for prompt/resume/delete
+    # (ownership BEFORE existence — no existence oracle on delete).
     resp = await rpc(ws_b, 9, "session/prompt",
                      {"sessionId": "acp:does-not-exist", "prompt": [{"type": "text", "text": "x"}]})
     assert resp["error"]["code"] == -32002
     assert resp["error"]["data"] == {"sessionId": "acp:does-not-exist"}
     resp = await rpc(ws_b, 10, "session/delete", {"sessionId": "acp:does-not-exist"})
-    assert resp["result"] == {}
+    assert resp["error"]["code"] == -32002
+    assert resp["error"]["data"] == {"sessionId": "acp:does-not-exist"}
     await ws_a.close()
     await ws_b.close()
 
@@ -299,10 +300,12 @@ async def test_a_non_acp_session_id_is_32002(world):
     resp = await rpc(ws, 1, "session/prompt",
                      {"sessionId": "telegram:123", "prompt": [{"type": "text", "text": "x"}]})
     assert resp["error"]["code"] == -32002
-    # Delete of an off-namespace, never-existent id succeeds silently (the
-    # SHOULD): success confirms nothing, so there is no oracle either way.
     resp = await rpc(ws, 2, "session/delete", {"sessionId": "telegram:123"})
-    assert resp["result"] == {}
+    assert resp["error"]["code"] == -32002
+    assert resp["error"]["data"] == {"sessionId": "telegram:123"}
+    # Empty sessionId is -32602 (never silent success).
+    resp = await rpc(ws, 3, "session/delete", {"sessionId": ""})
+    assert resp["error"]["code"] == -32602
     await ws.close()
 
 
@@ -533,3 +536,44 @@ def test_no_daemon_module_imports_the_gateway_unconditionally():
                     if node.col_offset == 0:
                         offenders.append(f"{py.relative_to(src)}:{node.lineno}")
     assert offenders == [], f"top-level acp imports outside the package: {offenders}"
+
+
+async def test_acp_device_rejected_on_bridge_does_not_leak_ws_identity(world):
+    async with websockets.connect(f"ws://127.0.0.1:{world.port}/") as ws:
+        await ws.send(json.dumps({"type": "auth", "token": world.client_a["token"]}))
+        with pytest.raises(ConnectionClosed) as exc:
+            await asyncio.wait_for(ws.recv(), timeout=5.0)
+        assert close_code(exc.value) == WS_CLOSE_UNAUTHORIZED
+    await asyncio.sleep(0.05)
+    assert len(world.bridge._ws_identity) == 0
+
+
+def test_platform_allowed_refuses_operator_with_acp_platform():
+    from types import SimpleNamespace
+
+    from prometheus.acp.gateway import platform_allowed
+
+    assert platform_allowed(SimpleNamespace(platform="acp", is_operator=False)) is True
+    assert platform_allowed(SimpleNamespace(platform="acp", is_operator=True)) is False
+
+
+async def test_pre_initialize_probe_does_not_poison_idempotent_initialize(world):
+    ws = await connect(world, world.client_a["token"], initialize=False)
+    pre = await rpc(ws, 1, "_probe", {})
+    assert pre["error"]["code"] == -32601
+    init1 = await rpc(ws, 2, "initialize", INIT)
+    assert "result" in init1
+    # Immediate repeat after first initialize is still idempotent.
+    init2 = await rpc(ws, 3, "initialize", INIT)
+    assert "result" in init2
+    await ws.close()
+
+
+async def test_malformed_replay_from_does_not_mutate_workspace(world):
+    ws = await connect(world, world.client_a["token"])
+    sid = (await rpc(ws, 1, "session/new", {"cwd": "/tmp/orig"}))["result"]["sessionId"]
+    resp = await rpc(ws, 2, "session/resume",
+                     {"sessionId": sid, "cwd": "/tmp/changed", "replayFrom": {"type": "bogus"}})
+    assert resp["error"]["code"] == -32602
+    assert world.lcm.get_session_workspace(sid) == "/tmp/orig"
+    await ws.close()

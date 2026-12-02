@@ -77,7 +77,11 @@ def negotiate(params: dict[str, Any], *, agent_name: str, agent_version: str,
     try:
         types.InitializeRequest.model_validate(params)
     except ValidationError as exc:  # params are the system boundary
-        raise FrameError(INVALID_PARAMS, f"invalid initialize params: {exc}") from exc
+        summary = "; ".join(
+            f"{'.'.join(str(p) for p in e['loc']) or 'params'}: {e['msg']}"
+            for e in exc.errors()
+        )
+        raise FrameError(INVALID_PARAMS, f"invalid initialize params: {summary}") from exc
     return types.InitializeResponse(
         protocol_version=PROTOCOL_VERSION,
         info=types.Implementation(name=agent_name, version=agent_version),

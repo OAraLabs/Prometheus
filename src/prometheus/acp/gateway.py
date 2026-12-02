@@ -187,7 +187,8 @@ class AcpConnection:
                              agent_capabilities={"session": {"delete": {}}})
             self._initialized = True
             return resp.model_dump(by_alias=True, exclude_none=True)
-        self._saw_other_request = True
+        if self._initialized:
+            self._saw_other_request = True
         if req.method.startswith("_"):
             # Extensibility: an unknown _-prefixed method gets -32601 like
             # any unknown method, even before initialize (ACP-EXT-001 — the
@@ -232,19 +233,12 @@ class AcpConnection:
             await self._resume(req.id, params)
             return None
         if req.method == "session/delete":
-            if isinstance(params, dict) and isinstance(params.get("sessionId"), str):
-                sid = params["sessionId"]
-                if self._access.owns(self._scope, sid):
-                    return self._map.delete_session(params).model_dump(by_alias=True, exclude_none=True)
-                if not is_acp_session(sid) or not self._access.exists(sid):
-                    # Off-namespace or never-existent: delete succeeds
-                    # silently (the SHOULD, TCK ACP-DELETE-002) — success
-                    # confirms nothing. An EXISTING foreign session still
-                    # gets -32002: success there would confirm existence.
-                    from prometheus.acp import types
-
-                    return types.DeleteSessionResponse().model_dump(by_alias=True, exclude_none=True)
-                raise FrameError(-32002, f"session not found: {sid}", data={"sessionId": sid})
+            # Ownership BEFORE existence: never branch on SessionAccess.exists()
+            # for unowned ids — returning {} for nonexistent and -32002 for
+            # foreign sessions would be an existence oracle. Every unowned id
+            # (foreign, nonexistent, or off-namespace) gets the exact same
+            # -32002 without touching the store.
+            self._owned_or_404(params)
             return self._map.delete_session(params).model_dump(by_alias=True, exclude_none=True)
         if req.method == "session/prompt":
             self._owned_or_404(params)
@@ -314,7 +308,11 @@ class AcpConnection:
 
 
 def platform_allowed(identity: Any) -> bool:
-    """The /acp platform gate: ONLY registry platform ``acp``. The global
-    token and owner devices are refused too — an ACP client is a scoped
-    device with its own credential (D14), never the operator's."""
-    return getattr(identity, "platform", None) == ACP_PLATFORM
+    """The /acp platform gate: ONLY registry platform ``acp`` (and never an
+    operator/owner identity). The global token and owner devices are refused
+    too — an ACP client is a scoped device with its own credential (D14),
+    never the operator's."""
+    return (
+        getattr(identity, "platform", None) == ACP_PLATFORM
+        and not getattr(identity, "is_operator", False)
+    )

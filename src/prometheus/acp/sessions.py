@@ -245,10 +245,9 @@ class SessionMap:
             raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
         if req.mcp_servers:
             raise FrameError(INVALID_PARAMS, "mcpServers: no MCP transport is supported by this agent")
-        self._known[session_id] = req.cwd
-        self.store.set_session_workspace(session_id, req.cwd, set_by="acp")
-        replay: list[dict[str, Any]] = []
         if req.replay_from is not None:
+            # Validate replayFrom BEFORE mutating workspace so a malformed
+            # cursor (-32602) leaves stored state untouched.
             # The generated union coerces {} to the default-bearing "start"
             # variant; the WIRE shape is what judges malformation. Only an
             # explicit {"type": "start"} (plus optional _meta) replays;
@@ -257,6 +256,10 @@ class SessionMap:
             raw_cursor = params.get("replayFrom")
             if not isinstance(raw_cursor, dict) or raw_cursor.get("type") != "start":
                 raise FrameError(INVALID_PARAMS, "malformed or unsupported replayFrom cursor")
+        self._known[session_id] = req.cwd
+        self.store.set_session_workspace(session_id, req.cwd, set_by="acp")
+        replay: list[dict[str, Any]] = []
+        if req.replay_from is not None:
             # messages_after_id SELECTs rowid AS row_id — the durable wire id.
             # (get_all_messages deliberately returns row_id=0; never key on it.)
             parts = self.store.messages_after_id(0, session_id=session_id)
@@ -272,10 +275,12 @@ class SessionMap:
         except ValidationError as exc:
             raise _params_error("session/delete", exc) from exc
         session_id = req.session_id
-        if not is_acp_session(session_id) or self._deleted(session_id) \
-                or not self.store.has_session_rows(session_id):
+        if not is_acp_session(session_id):
             raise SessionNotFound(session_id)
-        self.store.tombstone_session(session_id)
+        with self.store.transaction():
+            if self._deleted(session_id) or not self.store.has_session_rows(session_id):
+                raise SessionNotFound(session_id)
+            self.store.tombstone_session(session_id)
         self._known.pop(session_id, None)
         return types.DeleteSessionResponse()
 
