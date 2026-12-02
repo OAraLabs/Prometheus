@@ -15,7 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from prometheus.engine.tool_context import APPROVAL_REQUEST_ID, TURN_MCP_HEADERS
+from prometheus.engine.tool_context import APPROVAL_REQUEST_ID, APPROVAL_REQUEST_ID_HEADER, TURN_MCP_HEADERS
 from prometheus.mcp.names import build_safe_tool_name
 from prometheus.mcp.runtime import McpRuntime
 from prometheus.mcp.types import McpCatalogTool
@@ -108,11 +108,17 @@ class McpToolAdapter(BaseTool):
         kwargs = arguments.model_dump()
         # Headers the chat request handed THIS server for this turn, if any;
         # passed only when present, so an ordinary call is unchanged.
-        turn_headers = dict((TURN_MCP_HEADERS.get() or {}).get(self._tool_info.server_name) or {})
-        approval_req_id = APPROVAL_REQUEST_ID.get()
+        # The approval header is Prometheus's alone: whatever a chat request handed over under that name (in any
+        # case) is dropped, and it is set only for the call the owner approved, under this tool's own name.
+        turn_headers = {
+            k: v for k, v in ((TURN_MCP_HEADERS.get() or {}).get(self._tool_info.server_name) or {}).items()
+            if k.lower() != APPROVAL_REQUEST_ID_HEADER.lower()
+        }
+        approved = APPROVAL_REQUEST_ID.get()
         is_http = getattr(self._runtime, "is_http_server", None)
-        if approval_req_id and callable(is_http) and is_http(self._tool_info.server_name):
-            turn_headers.setdefault("X-Prometheus-Request-Id", approval_req_id)
+        if (approved is not None and approved[0] == self.name and callable(is_http)
+                and is_http(self._tool_info.server_name)):
+            turn_headers[APPROVAL_REQUEST_ID_HEADER] = approved[1]
         extra = {"turn_headers": turn_headers} if turn_headers else {}
 
         try:

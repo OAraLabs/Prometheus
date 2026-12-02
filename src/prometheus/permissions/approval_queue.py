@@ -93,10 +93,12 @@ class PendingAction:
     #: The computer-use extent, when this is a desktop action. Third member of
     #: the structured-target family above; see permissions/computer_extent.py.
     grant_computer_action: "Any | None" = None
-    #: Exact single target id for a per-target tool grant (``kind="tool_target"``).
+    #: Exact single target id for a per-target tool grant (``kind="tool_target"``), read from the call's own
+    #: arguments (checker.tool_target_to_remember), and the digest of its other arguments the grant is held to.
     grant_tool_target: str | None = None
-    #: Optional structured card payload from an out-of-process Extension
-    #: (owner-only; omitted by ``serialize_pending(..., include_card=False)``).
+    grant_tool_args_digest: str = ""
+    #: The structured approval card Prometheus built for an Extension's MCP call (checker.build_approval_card;
+    #: the extension's own text inside it is marked untrusted). Owner only: scoped callers never see it.
     card: "dict[str, Any] | None" = None
     #: THE ARGUMENTS BEING APPROVED, redacted and truncated at the point of
     #: capture. Not decoration: for `type_text` the arguments ARE the decision,
@@ -279,12 +281,15 @@ def derive_grant(
         )
 
     if action.grant_tool_target:
-        if root or scope_widens(verb):
+        # Never for a critical request (the owner's lists, or anything else permissions/critical.py names), never
+        # widened, and only with the other arguments the owner saw.
+        if root or scope_widens(verb) or is_critical(action) or not action.grant_tool_args_digest:
             return None
         from prometheus.permissions.checker import TOOL_TARGET_KIND
         return Grant(
             kind=TOOL_TARGET_KIND,
             value=action.grant_tool_target,
+            args_digest=action.grant_tool_args_digest,
             tool_name=action.tool_name,
             request_id=action.request_id,
             granted_by=granted_by,
@@ -696,6 +701,7 @@ class ApprovalQueue:
         grant_tool_target: str | None = None,
         card: dict[str, Any] | None = None,
         arguments: dict[str, Any] | None = None,
+        grant_tool_args_digest: str = "",
         *,
         once_only: bool = False,
         worker_task_id: str | None = None,
@@ -755,6 +761,7 @@ class ApprovalQueue:
             grant_command=grant_command,
             grant_computer_action=grant_computer_action,
             grant_tool_target=grant_tool_target,
+            grant_tool_args_digest=grant_tool_args_digest,
             card=card,
             # Redacted and truncated HERE, once, at the point the request is
             # created — so every surface (Telegram, Beacon's card, the audit
@@ -866,7 +873,7 @@ class ApprovalQueue:
             self.pending.pop(request_id, None)
         if action._result == ApprovalResult.APPROVED:
             from prometheus.engine.tool_context import APPROVAL_REQUEST_ID
-            APPROVAL_REQUEST_ID.set(request_id)
+            APPROVAL_REQUEST_ID.set((action.tool_name, request_id))
         return action._result
 
     async def _withdraw_asker_gone(self, request_id: str) -> None:

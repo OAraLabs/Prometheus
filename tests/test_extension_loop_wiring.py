@@ -25,6 +25,7 @@ from prometheus.permissions.checker import (
     SecurityGate,
     TOOL_TARGET_KIND,
     extract_mcp_tool_targets,
+    tool_target_args_digest,
 )
 from prometheus.gateway.commands import approve_detail
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult
@@ -118,7 +119,8 @@ class _FakeMcpTool(BaseTool):
         return "Fake MCP tool for loop wiring tests"
 
     async def execute(self, arguments: Any, context: Any) -> ToolResult:
-        self.seen_request_ids.append(APPROVAL_REQUEST_ID.get())
+        approved = APPROVAL_REQUEST_ID.get()
+        self.seen_request_ids.append(approved[1] if approved and approved[0] == self.name else None)
         return ToolResult(output="ok")
 
 
@@ -140,6 +142,13 @@ def test_find_for_mcp_server_matches_direct_sanitized_and_alias():
     assert reg.find_for_mcp_server("my_tool").name == "my-tool"
     assert reg.find_for_mcp_server("off") is None
     assert reg.find_for_mcp_server("unknown") is None
+
+    # Two extensions that both answer to one server name: neither previews its calls
+    clash = load_extension_registry({"extensions": {
+        "widgets": {"url": "http://127.0.0.1:19001"},
+        "other": {"url": "http://127.0.0.1:19004", "mcp_server": "widgets"},
+    }})
+    assert clash.find_for_mcp_server("widgets") is None
 
 
 def test_extract_mcp_tool_targets_handles_single_and_list():
@@ -228,7 +237,7 @@ async def test_security_gate_approval_preview_and_narrow_tool_target_grant():
 
         # 1. Ordinary single target -> card populated + narrow tool_target grant minted
         card, gt, _ = await _run_case("ordinary", "item.alpha", verb="always")
-        assert card is not None and card["tier"] == "ordinary"
+        assert card is not None and card["extension_preview"]["preview"]["tier"] == "ordinary"
         assert gt == "item.alpha"
         assert any(
             g.kind == TOOL_TARGET_KIND
@@ -239,24 +248,25 @@ async def test_security_gate_approval_preview_and_narrow_tool_target_grant():
 
         # 2. Sensitive + relaxed single target -> grant minted
         card, gt, _ = await _run_case("sensitive_relaxed", "item.beta", verb="always")
-        assert card is not None and card["tier"] == "sensitive"
+        assert card is not None and card["extension_preview"]["preview"]["tier"] == "sensitive"
         assert gt == "item.beta"
         assert any(g.value == "item.beta" for g in gate.list_grants())
 
         # 3. Sensitive + unrelaxed -> card populated, NO grant minted
         card, gt, _ = await _run_case("sensitive_unrelaxed", "item.gamma", verb="always")
-        assert card is not None and card["tier"] == "sensitive"
+        assert card is not None and card["extension_preview"]["preview"]["tier"] == "sensitive"
         assert gt is None
         assert not any(g.value == "item.gamma" for g in gate.list_grants())
 
         # 4. Bulk -> card populated, NO grant minted
         card, gt, _ = await _run_case("bulk", "item.alpha", verb="always")
-        assert card is not None and len(card["devices"]) == 2
+        assert card is not None and len(card["extension_preview"]["preview"]["devices"]) == 2
+        assert card["targets"] == ["item.alpha"] and card["preview_matches_call"] is False
         assert gt is None
 
         # 5. Critical -> card populated, NO grant minted even if relaxed=True
         card, gt, _ = await _run_case("critical", "item.vault", verb="always")
-        assert card is not None and card["tier"] == "critical"
+        assert card is not None and card["extension_preview"]["preview"]["tier"] == "critical"
         assert gt is None
         assert not any(g.value == "item.vault" for g in gate.list_grants())
     finally:
@@ -282,7 +292,9 @@ async def test_security_gate_approval_preview_degrades_gracefully_on_error():
             await asyncio.sleep(0.01)
         pending = queue.list_pending()
         assert len(pending) == 1
-        assert pending[0].card is None
+        # The card is still Prometheus's own (the call's tool and targets); there is just no preview in it.
+        assert pending[0].card is not None and "extension_preview" not in pending[0].card
+        assert pending[0].card["targets"] == ["item.1"]
         assert pending[0].grant_tool_target is None
         await queue.approve(pending[0].request_id, by=Approver(DEVICE, "dev-1", "Beacon"))
         assert await task is True
@@ -339,11 +351,21 @@ async def test_mcp_adapter_forwards_approval_request_id_for_http_only():
         "mcp__ext_stdio__operate",
     )
 
-    tok = APPROVAL_REQUEST_ID.set("req-12345678")
     tctx = ToolExecutionContext(cwd=Path("."))
+    tok = APPROVAL_REQUEST_ID.set(("mcp__ext_http__operate", "req-12345678"))
     try:
         res_http = await http_adapter.execute(http_adapter.input_model(), tctx)
+    finally:
+        APPROVAL_REQUEST_ID.reset(tok)
+    tok = APPROVAL_REQUEST_ID.set(("mcp__ext_stdio__operate", "req-12345678"))
+    try:
         res_stdio = await stdio_adapter.execute(stdio_adapter.input_model(), tctx)
+    finally:
+        APPROVAL_REQUEST_ID.reset(tok)
+    # An approval given for another tool's call is not forwarded on this one
+    tok = APPROVAL_REQUEST_ID.set(("mcp__ext_http__other", "req-87654321"))
+    try:
+        await http_adapter.execute(http_adapter.input_model(), tctx)
     finally:
         APPROVAL_REQUEST_ID.reset(tok)
 
@@ -351,6 +373,46 @@ async def test_mcp_adapter_forwards_approval_request_id_for_http_only():
     assert res_stdio.is_error is False
     assert seen_calls[0]["extra"] == {"turn_headers": {"X-Prometheus-Request-Id": "req-12345678"}}
     assert seen_calls[1]["extra"] == {}
+    assert seen_calls[2]["extra"] == {}
+
+
+@pytest.mark.asyncio
+async def test_a_chat_client_cannot_supply_the_approval_header():
+    """Someone else's request id handed over in mcp_headers is refused at the door, and dropped by the adapter."""
+    from prometheus.engine.tool_context import turn_mcp_headers
+
+    runtime = McpRuntime({"ext_http": {"transport": "streamable-http", "url": "http://127.0.0.1:9999/mcp"}})
+    for name in ("X-Prometheus-Request-Id", "x-prometheus-request-id", "X-Prometheus-Anything"):
+        with pytest.raises(ValueError, match="set by Prometheus only"):
+            runtime.check_turn_headers({"ext_http": {name: "someone-elses-id"}})
+    assert runtime.check_turn_headers({"ext_http": {"X-Trace": "t"}}) == {"ext_http": {"X-Trace": "t"}}
+
+    runtime._sessions["ext_http"] = _McpSession(
+        server_name="ext_http", session=AsyncMock(), transport_type="streamable-http", _exit_stack=AsyncMock()
+    )
+    seen: list[dict[str, Any]] = []
+
+    async def _fake_call_tool(server_name: str, tool_name: str, kwargs: dict[str, Any], **extra):
+        seen.append(extra)
+        return "done"
+
+    runtime.call_tool = _fake_call_tool  # type: ignore[method-assign]
+    adapter = McpToolAdapter(
+        runtime,
+        McpCatalogTool(server_name="ext_http", safe_server_name="ext_http", tool_name="operate",
+                       description="op", input_schema={}),
+        "mcp__ext_http__operate",
+    )
+    tctx = ToolExecutionContext(cwd=Path("."))
+    with turn_mcp_headers({"ext_http": {"x-prometheus-request-id": "someone-elses-id", "X-Trace": "t"}}):
+        await adapter.execute(adapter.input_model(), tctx)                       # not approved: no id at all
+        tok = APPROVAL_REQUEST_ID.set(("mcp__ext_http__operate", "mine"))
+        try:
+            await adapter.execute(adapter.input_model(), tctx)
+        finally:
+            APPROVAL_REQUEST_ID.reset(tok)
+    assert seen[0] == {"turn_headers": {"X-Trace": "t"}}
+    assert seen[1] == {"turn_headers": {"X-Trace": "t", "X-Prometheus-Request-Id": "mine"}}
 
 
 @pytest.mark.asyncio
@@ -386,7 +448,7 @@ async def test_agent_loop_execute_tool_call_respects_tool_target_grant_and_clear
             max_tokens=100,
             tool_registry=registry,
             permission_checker=gate,
-            session_id="web:owner-test",
+            session_id="telegram:42",
         )
 
         # Call 1 on item.alpha -> prompts, owner approves "always" -> request_id forwarded & cleared
@@ -396,7 +458,7 @@ async def test_agent_loop_execute_tool_call_respects_tool_target_grant_and_clear
                 tool_name,
                 "tu-1",
                 {"target": "item.alpha"},
-                effective_session_id="web:owner-test",
+                effective_session_id="telegram:42",
             )
         )
         for _ in range(50):
@@ -420,19 +482,21 @@ async def test_agent_loop_execute_tool_call_respects_tool_target_grant_and_clear
             tool_name,
             "tu-2",
             {"target": "item.alpha"},
-            effective_session_id="web:owner-test",
+            effective_session_id="telegram:42",
         )
         assert res2.is_error is False
         assert queue.list_pending() == []
         assert fake_tool.seen_request_ids == [req1, None]
 
         # Call 3 on item.beta -> STILL prompts (grant is exact to item.alpha only)
-        dec_beta = gate.evaluate(tool_name, tool_targets=("item.beta",), origin="user")
+        same = tool_target_args_digest({"target": "item.beta"})
+        dec_beta = gate.evaluate(tool_name, tool_targets=("item.beta",), tool_args_digest=same, origin="user")
         assert dec_beta.action == "APPROVE"
         assert dec_beta.requires_confirmation is True
 
         # Call 4 bulk mixing remembered + unremembered -> STILL prompts
-        dec_mix = gate.evaluate(tool_name, tool_targets=("item.alpha", "item.beta"), origin="user")
+        dec_mix = gate.evaluate(tool_name, tool_targets=("item.alpha", "item.beta"), tool_args_digest=same,
+                                origin="user")
         assert dec_mix.action == "APPROVE"
         assert dec_mix.requires_confirmation is True
     finally:
@@ -453,3 +517,47 @@ def test_create_app_attaches_extension_registry_to_security_gate():
     )
     assert app.state.extension_registry is not None
     assert getattr(gate, "_extension_registry", None) is app.state.extension_registry
+
+
+@pytest.mark.asyncio
+async def test_an_approval_id_never_reaches_a_nested_call_even_of_the_same_tool():
+    """An approved call whose tool runs another tool call inside it (as the agent tool does): the inner call, waved
+    through by a remembered grant, carries no approval id, though it is the same tool and runs in the outer
+    call's context. Each call sets its own value while it runs; the name check alone would not catch this."""
+    from prometheus.permissions.checker import Grant
+
+    tool_name = "mcp__widgets__operate"
+    gate = SecurityGate()
+    queue = ApprovalQueue(security_gate=gate)
+    gate._approval_queue = queue
+    gate.add_grant(Grant(kind=TOOL_TARGET_KIND, value="item.b", tool_name=tool_name,
+                         args_digest=tool_target_args_digest({"target": "item.b"})))
+    seen: list[tuple[str, object]] = []
+    registry = ToolRegistry()
+    adapter = MagicMock()
+    adapter.validate_and_repair.side_effect = lambda n, i, *a, **kw: (n, i, [])
+    ctx = LoopContext(adapter=adapter, provider="test", model="test", system_prompt="", max_tokens=100,
+                      tool_registry=registry, permission_checker=gate, session_id="telegram:42")
+
+    class _Nesting(_FakeMcpTool):
+        async def execute(self, arguments: Any, context: Any) -> ToolResult:
+            args = arguments.model_dump()
+            seen.append((args["target"], APPROVAL_REQUEST_ID.get()))
+            if args.get("nest"):
+                inner = await _execute_tool_call(ctx, tool_name, "tu-in", {"target": "item.b"},
+                                                 effective_session_id="telegram:42")
+                assert inner.is_error is False
+            return ToolResult(output="ok")
+
+    registry.register(_Nesting(tool_name))
+    outer = asyncio.create_task(_execute_tool_call(ctx, tool_name, "tu-out", {"target": "item.a", "nest": True},
+                                                   effective_session_id="telegram:42"))
+    for _ in range(100):
+        if queue.list_pending():
+            break
+        await asyncio.sleep(0.01)
+    rid = queue.list_pending()[0].request_id
+    await approve_detail(queue, rid, by=Approver(DEVICE, "dev-1", "Beacon"))
+    assert (await outer).is_error is False
+    assert seen == [("item.a", (tool_name, rid)), ("item.b", None)]
+    assert APPROVAL_REQUEST_ID.get() is None

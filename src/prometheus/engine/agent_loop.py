@@ -5998,6 +5998,8 @@ async def _execute_tool_call(
     # The owner approved this call because the tool asked for it (BaseTool.requires_owner_approval): set below only
     # after a yes from the approval channel, and read by the tool through tool_context.OWNER_APPROVED.
     _owner_approved = False
+    # The approval request id the owner answered for THIS call, if any (engine/tool_context.APPROVAL_REQUEST_ID).
+    _approved_request_id: tuple[str, str] | None = None
     _owner_reason: str | None = None
     # Permission check (Sprint 4 + TRUST-CONTEXT)
     if context.permission_checker is not None:
@@ -6082,9 +6084,11 @@ async def _execute_tool_call(
             )
             _origin = "system"
         _tool_targets: tuple[str, ...] = ()
+        _tool_args_digest: str | None = None
         if tool_name.startswith("mcp__") and isinstance(tool_input, dict):
-            from prometheus.permissions.checker import extract_mcp_tool_targets
+            from prometheus.permissions.checker import extract_mcp_tool_targets, tool_target_args_digest
             _tool_targets = extract_mcp_tool_targets(tool_input)
+            _tool_args_digest = tool_target_args_digest(tool_input)
         try:
             decision = context.permission_checker.evaluate(
                 tool_name,
@@ -6096,7 +6100,8 @@ async def _execute_tool_call(
                 computer_action=_computer_action,
                 computer_unknown=_computer_unknown,
                 **({"workspace_roots": _run_roots} if _run_roots else {}),
-                **({"tool_targets": _tool_targets} if _tool_targets else {}),
+                **({"tool_targets": _tool_targets, "tool_args_digest": _tool_args_digest}
+                   if _tool_targets and _tool_args_digest else {}),
             )
         except TypeError:
             # Older permission_checker implementations don't accept origin.
@@ -6196,6 +6201,9 @@ async def _execute_tool_call(
                 # convention the evaluate() call above already uses: a
                 # third-party `permission_prompt` with the old two-arg shape
                 # keeps working and simply shows less.
+                from prometheus.engine.tool_context import APPROVAL_REQUEST_ID as _APPROVAL_ASKED
+
+                _APPROVAL_ASKED.set(None)
                 try:
                     confirmed = await _prompt(
                         tool_name, decision.reason, arguments=tool_input,
@@ -6212,6 +6220,10 @@ async def _execute_tool_call(
                         _LEGACY_PERMISSION_PROMPT_WARNED = True
                     confirmed = await _prompt(tool_name, decision.reason)
                 _owner_approved = bool(confirmed) and bool(_owner_reason)
+                _asked = _APPROVAL_ASKED.get()
+                _APPROVAL_ASKED.set(None)
+                if confirmed and _asked is not None and _asked[0] == tool_name:
+                    _approved_request_id = _asked
                 if not confirmed:
                     if context.telemetry is not None:
                         context.telemetry.record(
@@ -6286,6 +6298,7 @@ async def _execute_tool_call(
     _tool_ctx_token = _TOOL_EXECUTION.set(tool_name or "?")
     _owner_approved_token = _OWNER_APPROVED.set(_owner_approved)
     _approved_card_token = _APPROVED_CARD.set(_owner_reason if _owner_approved else None)
+    _approval_id_token = _APPROVAL_REQUEST_ID.set(_approved_request_id)
     try:
         result = await asyncio.wait_for(
             tool.execute(
@@ -6364,7 +6377,7 @@ async def _execute_tool_call(
         _TOOL_EXECUTION.reset(_tool_ctx_token)
         _OWNER_APPROVED.reset(_owner_approved_token)
         _APPROVED_CARD.reset(_approved_card_token)
-        _APPROVAL_REQUEST_ID.set(None)
+        _APPROVAL_REQUEST_ID.reset(_approval_id_token)
     _latency_ms = (time.monotonic() - _t0) * 1000.0
 
     # WEAVE-PRESS: when a user-initiated bash command fails with

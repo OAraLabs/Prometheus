@@ -4,6 +4,8 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 ## Unreleased
 
+- Extensions: generic pieces for an Extension that stands behind an MCP server (guide: docs/design/extension-hooks.md). `GET /api/extensions/{name}/v1/{subpath}` proxies an allowlisted read (operator only). An MCP call that needs approval can carry a card Prometheus builds from the call, with the Extension's description marked untrusted. Answering "always" can remember one target of one tool, exactly, with the same other arguments, never for a critical request. An approved HTTP MCP call carries `X-Prometheus-Request-Id`, and a chat request's `mcp_headers` may no longer set an `X-Prometheus-` header. `approval_resolved` gains `answered_on`; MCP servers accept `unattended_safe_tools`.
+
 ## 0.9.28 (2026-12-01)
 
 ### Security advisories

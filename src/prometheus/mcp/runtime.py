@@ -420,6 +420,11 @@ class McpRuntime:
                 out[name] = dict(check_header_map(headers, f"mcp_headers[{name!r}]"))
             except McpStoreError as exc:
                 raise ValueError(str(exc)) from None
+            reserved = sorted(k for k in out[name] if k.lower().startswith("x-prometheus-"))
+            if reserved:
+                # Prometheus's own headers (the approval request id) come from Prometheus, never from a chat client.
+                raise ValueError(f"mcp_headers[{name!r}] may not set {reserved[0]!r}: X-Prometheus- headers are "
+                                 "set by Prometheus only")
         return out
 
     # ------------------------------------------------------------------

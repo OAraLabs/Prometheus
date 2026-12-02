@@ -35,3 +35,23 @@ extensions:
 - Optional separate control listener:
   - `POST /v1/control/intent` → dry-run plan returning `intent_id`, `plan_sha256`, summary, `expires_at`
   - `POST /v1/control/confirm` → executes only when `intent_id` and `plan_sha256` match an unexpired, unconfirmed intent
+
+## Read proxy, approval cards and remembered targets
+
+An Extension can also stand behind an MCP server whose tools act on things (devices, records). Four generic pieces support that; none of them is specific to one integration.
+
+```yaml
+extensions:
+  devices:
+    url: http://127.0.0.1:18124
+    token_env: DEVICES_READ_TOKEN
+    mcp_server: devices          # the MCP server whose calls this Extension previews
+    read_paths: [/v1/items, "/v1/actions/{request_id}", /v1/approval-preview]
+```
+
+- **Read proxy.** `GET /api/extensions/{name}/v1/{subpath}` (operator only) proxies a read to `url` with the read token, and only for a path that matches `read_paths` (from config, or the Extension's own manifest; templates are `/v1/...` with `{name}` segments). Every segment of the path must be letters, digits, `.`, `_` or `-`, and not `.` or `..`. A path with an empty segment or a `%` left after the web layer's decoding is refused, not normalised, so the path sent is the path checked. The client's own headers are never forwarded, redirects are not followed, and proxy settings in the environment are ignored.
+- **Approval card.** When an MCP call needs approval and its server has an Extension that declares `/v1/approval-preview`, Prometheus asks the Extension to describe the call and attaches a card to the request: `tool` and `targets` from the call's own arguments, and the Extension's description under `extension_preview`, marked `untrusted` and labelled as the Extension's. `preview_matches_call` is false when the Extension describes other targets than the call names. The card is the owner's: scoped devices get the request without it (REST and WebSocket).
+- **Remembered targets (`kind: tool_target` grants).** Answering "always" can remember one target for one tool, exactly. The target is read from the call's arguments (`entity_id`, `target`, `resource_id` or their plurals; a call that uses more than one of these keys, nests them or pads them has no target and is always asked). It is remembered only when the Extension's preview lists exactly that target and calls it `ordinary` (or `sensitive` and `relaxed`), never for a wildcard (`all`, `*`), several targets, or a request the owner's critical lists (`push.critical_tools`) mark critical. The grant holds the tool, the target string (no case folding) and a digest of every other argument: a later call matches only with the same other arguments, only on the owner's own turn, and never for a tool on the owner's critical list.
+- **Approval request id.** An approved call to an HTTP MCP server carries `X-Prometheus-Request-Id`, the id of the request the owner answered, set by Prometheus for that call alone. A chat request's `mcp_headers` may not set any `X-Prometheus-` header.
+- **`unattended_safe_tools`** (an MCP server setting in Prometheus's own MCP server store, never read from an Extension or the server) names the tools a scheduled, unattended run may be offered; `filter_unattended_mcp_tools` applies it, fail closed. Nothing calls it yet: it is for scheduled runs to come.
+- **`answered_on`** on `approval_resolved` names the surface the answer came from (Telegram, a device's name), for an "Answered on ..." notice.

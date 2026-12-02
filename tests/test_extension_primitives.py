@@ -17,6 +17,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from prometheus.extensions.registry import ExtensionUnavailable
 from prometheus.mcp.adapter import McpToolAdapter
 from prometheus.mcp.store import McpServerStore, McpStoreError
 from prometheus.mcp.types import McpCatalogTool
@@ -125,6 +126,28 @@ def test_extension_read_subpath_proxy_and_allowlist(
     assert r.status_code == 404
     assert r.json()["error"] == "extension_path_not_allowed"
 
+    # Encoded traversal through the route: decoded once by the web layer, what is left is refused, never sent
+    sent_before = len(seen)
+    for raw in ("actions/%2e%2e", "actions/%252e%252e", "actions/%252fsecrets", "actions/%2e", "actions/a%5cb"):
+        r = client.get(f"/api/extensions/sample/v1/{raw}")
+        assert r.status_code in (400, 404), raw
+    # Every spelling that reaches the registry: dot segments, doubled/leading/trailing slashes, a % left over
+    # from double encoding, a backslash - refused before any request
+    entry = reg.get("sample")
+    assert entry is not None
+    for sub in ("actions/..", "actions/.", "../items", "actions//req-42", "/items", "items/", "actions/%2e%2e",
+                "actions/req%2f42", "actions/a\\b", "actions/" + "x" * 300, ""):
+        with pytest.raises(ExtensionUnavailable) as caught:
+            asyncio.run(reg.fetch_read_subpath(entry, sub, client=mock_client))
+        assert caught.value.status_code in (400, 404), sub
+        assert len(seen) == sent_before, sub            # refused here: nothing reached the extension
+
+    # The client's own credentials are never forwarded: the extension sees its read token only
+    r = client.get("/api/extensions/sample/v1/items",
+                   headers={"Authorization": "Bearer client-device-token", "Cookie": "s=1"})
+    assert r.status_code == 200
+    assert seen[-1][2] == "Bearer read-tok-xyz"
+
     # Preview helper uses read URL + read token only
     entry = reg.get("sample")
     assert entry is not None
@@ -200,70 +223,164 @@ def test_approval_resolved_includes_answered_on_and_card_owner_only() -> None:
 
 
 def test_tool_target_grant_exact_match_persistence_and_multi_target() -> None:
+    from dataclasses import replace
+
+    from prometheus.permissions.checker import tool_target_args_digest
+
+    same = tool_target_args_digest({"entity_id": "item.hall_lamp", "mode": "on"})
+    assert same is not None and same == tool_target_args_digest({"entity_id": "item.other", "mode": "on"})
     g = Grant(
         kind="tool_target",
         value="item.hall_lamp",
         tool_name="mcp__sample__act",
         scope="persistent",
+        args_digest=same,
     )
-    assert g.matches("mcp__sample__act", None, None, tool_target="item.hall_lamp") is True
-    # Exact match only — no prefix, no other item, no other tool
-    assert g.matches("mcp__sample__act", None, None, tool_target="item.hall_lamp_2") is False
-    assert g.matches("mcp__sample__act", None, None, tool_target="item.other") is False
-    assert g.matches("mcp__sample__other", None, None, tool_target="item.hall_lamp") is False
-    assert g.matches("mcp__sample__act", None, None, tool_target=None) is False
-    assert "item.hall_lamp" in g.describe()
+    assert g.matches("mcp__sample__act", None, None, tool_target="item.hall_lamp", tool_args_digest=same) is True
+    # Exact match only - no prefix, no case folding, no other item, no other tool, no other arguments
+    assert g.matches("mcp__sample__act", None, None, tool_target="item.hall_lamp_2", tool_args_digest=same) is False
+    assert g.matches("mcp__sample__act", None, None, tool_target="Item.Hall_Lamp", tool_args_digest=same) is False
+    assert g.matches("mcp__sample__act", None, None, tool_target="item.other", tool_args_digest=same) is False
+    assert g.matches("mcp__sample__other", None, None, tool_target="item.hall_lamp", tool_args_digest=same) is False
+    assert g.matches("mcp__sample__act", None, None, tool_target=None, tool_args_digest=same) is False
+    for other in ({"entity_id": "item.hall_lamp", "mode": "unlock"},                 # another action
+                  {"entity_id": "item.hall_lamp", "mode": "on", "area_id": "house"}, # a broader selector
+                  {"entity_id": "item.hall_lamp"}):                                  # an argument fewer
+        assert g.matches("mcp__sample__act", None, None, tool_target="item.hall_lamp",
+                         tool_args_digest=tool_target_args_digest(other)) is False, other
+    assert g.matches("mcp__sample__act", None, None, tool_target="item.hall_lamp") is False   # digest unknown
+    assert "item.hall_lamp" in g.describe() and "same other arguments" in g.describe()
 
-    # Round-trip through config dict
-    reloaded = Grant.from_config_dict(g.to_config_dict())
+    # Round-trip through config dict (the digest, never the argument values)
+    stored = g.to_config_dict()
+    assert stored["args_digest"] == same and "on" not in str(stored)
+    reloaded = Grant.from_config_dict(stored)
     assert reloaded is not None
     assert reloaded.kind == "tool_target"
     assert reloaded.value == "item.hall_lamp"
     assert reloaded.tool_name == "mcp__sample__act"
+    assert reloaded.args_digest == same
 
-    # Empty target value refused on reload
-    assert Grant.from_config_dict({"kind": "tool_target", "value": "", "tool": "mcp__sample__act"}) is None
+    # Empty target value, or no digest, refused on reload
+    assert Grant.from_config_dict({"kind": "tool_target", "value": "", "tool": "mcp__sample__act",
+                                   "args_digest": same}) is None
+    assert Grant.from_config_dict({"kind": "tool_target", "value": "item.x", "tool": "mcp__sample__act"}) is None
+    assert Grant.from_config_dict({"kind": "tool_target", "value": "item.x", "tool": "mcp__sample__act",
+                                   "args_digest": "short"}) is None
 
     # SecurityGate.evaluate: single matching target allowed; multi-target requires ALL covered
     gate = SecurityGate(mode=PermissionMode.DEFAULT)
     gate.add_grant(g)
 
-    dec_one = gate.evaluate("mcp__sample__act", tool_targets=["item.hall_lamp"])
-    assert dec_one.allowed
+    def ev(targets, origin="user"):
+        return gate.evaluate("mcp__sample__act", tool_targets=targets, tool_args_digest=same, origin=origin)
 
-    dec_other = gate.evaluate("mcp__sample__act", tool_targets=["item.kitchen_lamp"])
+    assert ev(["item.hall_lamp"]).allowed
+    system = ev(["item.hall_lamp"], origin="system")                 # not on a system-origin run
+    assert not system.allowed
+
+    dec_other = ev(["item.kitchen_lamp"])
     assert not dec_other.allowed
     assert dec_other.action == "APPROVE"
     assert dec_other.requires_confirmation
 
-    dec_multi_partial = gate.evaluate(
-        "mcp__sample__act",
-        tool_targets=["item.hall_lamp", "item.kitchen_lamp"],
-    )
+    dec_multi_partial = ev(["item.hall_lamp", "item.kitchen_lamp"])
     assert not dec_multi_partial.allowed
     assert dec_multi_partial.action == "APPROVE"
     assert dec_multi_partial.requires_confirmation
 
-    gate.add_grant(Grant(kind="tool_target", value="item.kitchen_lamp", tool_name="mcp__sample__act"))
-    dec_multi_all = gate.evaluate(
-        "mcp__sample__act",
-        tool_targets=["item.hall_lamp", "item.kitchen_lamp"],
-    )
-    assert dec_multi_all.allowed
+    gate.add_grant(Grant(kind="tool_target", value="item.kitchen_lamp", tool_name="mcp__sample__act",
+                         args_digest=same))
+    assert ev(["item.hall_lamp", "item.kitchen_lamp"]).allowed
 
-    # derive_grant mints narrow tool_target grant (never widens to tool or root)
+    # derive_grant mints narrow tool_target grant (never widens to tool or root), with the call's digest
     pending = PendingAction(
         request_id="req-t1",
         tool_name="mcp__sample__act",
         description="Act on item.hall_lamp",
         grant_tool_target="item.hall_lamp",
+        grant_tool_args_digest=same,
     )
     derived = derive_grant(pending, verb="always")
     assert derived is not None
     assert derived.kind == "tool_target"
     assert derived.value == "item.hall_lamp"
+    assert derived.args_digest == same
     assert derived.scope == "persistent"
     assert derive_grant(pending, verb="always", root="/tmp") is None
+    # ...and none for a critical request (the owner's lists matched it), or without a digest
+    assert derive_grant(replace(pending, critical_matches=("tool:mcp__sample__act",)), verb="always") is None
+    assert derive_grant(replace(pending, grant_tool_args_digest=""), verb="always") is None
+
+
+def test_a_grant_never_waves_through_a_tool_on_the_owners_critical_list() -> None:
+    from prometheus.permissions.checker import tool_target_args_digest
+    from prometheus.permissions.critical import CriticalRules
+
+    class _Queue:
+        critical_rules = CriticalRules(tools=("mcp__sample__act",))
+
+        def _critical_rules(self):
+            return self.critical_rules
+
+    d = tool_target_args_digest({"entity_id": "item.a"})
+    gate = SecurityGate(mode=PermissionMode.DEFAULT)
+    gate._approval_queue = _Queue()
+    gate.add_grant(Grant(kind="tool_target", value="item.a", tool_name="mcp__sample__act", args_digest=d))
+    gate.add_grant(Grant(kind="tool_target", value="item.a", tool_name="mcp__sample__other", args_digest=d))
+    refused = gate.evaluate("mcp__sample__act", tool_targets=["item.a"], tool_args_digest=d, origin="user")
+    assert not refused.allowed and refused.requires_confirmation
+    assert gate.evaluate("mcp__sample__other", tool_targets=["item.a"], tool_args_digest=d,
+                         origin="user").allowed                               # admission: off the list it matches
+
+
+@pytest.mark.parametrize("arguments,expected", [
+    ({"entity_id": "item.a"}, ("item.a",)),
+    ({"entity_ids": ["item.a", "item.b"]}, ("item.a", "item.b")),
+    ({"entity_id": "item.a", "targets": ["item.b"]}, ()),       # two selectors: neither is trusted
+    ({"entity_id": " item.a"}, ()),                             # padded: the server may trim it to another name
+    ({"entity_ids": ["item.a", 7]}, ()),                        # a non-string target
+    ({"target": {"entity_id": "item.a"}}, ()),                  # a nested selector is not read as a target
+    ({"entity_id": ""}, ()),
+    ({}, ()),
+])
+def test_targets_are_read_from_the_call_and_fail_closed(arguments, expected) -> None:
+    from prometheus.permissions.checker import extract_mcp_tool_targets
+
+    assert extract_mcp_tool_targets(arguments) == expected
+
+
+@pytest.mark.parametrize("targets,preview,expected", [
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a"}]}, "item.a"),
+    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "relaxed": True}]}, "item.a"),
+    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a"}]}, None),
+    (("item.a",), {"tier": "critical", "devices": [{"id": "item.a"}]}, None),
+    (("item.lock",), {"tier": "ordinary", "devices": [{"id": "item.lamp"}]}, None),   # the preview names another
+    (("item.a", "item.b"), {"tier": "ordinary", "devices": [{"id": "item.a"}, {"id": "item.b"}]}, None),
+    (("all",), {"tier": "ordinary", "devices": [{"id": "all"}]}, None),
+    (("item.*",), {"tier": "ordinary", "devices": [{"id": "item.*"}]}, None),
+    (("item.a",), None, None),                                                      # no preview, no memory
+])
+def test_only_the_calls_own_single_target_is_remembered(targets, preview, expected) -> None:
+    from prometheus.permissions.checker import tool_target_to_remember
+
+    assert tool_target_to_remember(targets, preview) == expected
+
+
+def test_the_card_is_built_from_the_call_and_the_preview_is_marked_untrusted() -> None:
+    from prometheus.permissions.checker import build_approval_card
+
+    preview = {"tier": "ordinary", "summary": "Turn on the hall lamp", "devices": [{"id": "item.lamp"}]}
+    card = build_approval_card("mcp__sample__act", ("item.lock",), "sample", preview)
+    assert card["built_by"] == "prometheus" and card["tool"] == "mcp__sample__act"
+    assert card["targets"] == ["item.lock"]                                       # the call, not the preview
+    assert card["extension_preview"]["untrusted"] is True
+    assert card["extension_preview"]["preview"]["summary"] == "Turn on the hall lamp"
+    assert card["preview_matches_call"] is False                                  # says the preview disagrees
+    assert build_approval_card("mcp__sample__act", ("item.lamp",), "sample", preview)["preview_matches_call"]
+    big = build_approval_card("mcp__sample__act", ("item.lamp",), "sample", {"summary": "x" * 10_000})
+    assert big["extension_preview"]["preview"] == {"truncated": True}
+    assert "extension_preview" not in build_approval_card("mcp__sample__act", ("item.lamp",), "sample", None)
 
 
 # ── 4. Scheduled-run MCP exposure gate (unattended_safe_tools) ────────

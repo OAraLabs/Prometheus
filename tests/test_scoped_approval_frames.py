@@ -224,3 +224,16 @@ def test_the_composite_queue_asks_each_queue():
     assert both.origin_of("aaaa0001") == ("web:one", False) and both.origin_of("bbbb0001") == ("web:two", False)
     assert both.origin_of("zzzz0001") is None
 
+
+
+@pytest.mark.asyncio
+async def test_an_extension_card_reaches_the_operator_only(w):
+    """The card on an Extension's approval (checker.build_approval_card) is the owner's, as on the REST list: the
+    device that owns the session still gets the request, without the card."""
+    op, a = connect(w, "op"), connect(w, "a")
+    action = raise_request(w, "cccc0001", session=w.sid_a)
+    action.card = {"built_by": "prometheus", "tool": "mcp__x__act", "targets": ["item.a"], "extension": "x"}
+    await announce(w, action)
+    assert op.ids("approval_pending") == ["cccc0001"] and a.ids("approval_pending") == ["cccc0001"]
+    assert op.frames[-1]["payload"]["card"]["targets"] == ["item.a"]
+    assert "card" not in a.frames[-1]["payload"]

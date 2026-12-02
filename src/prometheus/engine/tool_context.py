@@ -60,12 +60,17 @@ APPROVED_CARD: contextvars.ContextVar[str | None] = contextvars.ContextVar("prom
 TURN_MCP_HEADERS: contextvars.ContextVar[dict[str, dict[str, str]] | None] = contextvars.ContextVar(
     "prometheus_turn_mcp_headers", default=None)
 
-#: Request id of the approval that just sanctioned the current tool call. Set by
-#: ApprovalQueue.request_approval when APPROVED, read once by McpToolAdapter to
-#: forward ``X-Prometheus-Request-Id`` on HTTP MCP calls, and cleared when the
-#: tool call completes so it never leaks to another call.
-APPROVAL_REQUEST_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+#: ``(tool name, request id)`` of the approval the owner just gave. ApprovalQueue.request_approval sets it when
+#: a request is APPROVED; agent_loop._execute_tool_call takes it straight back (clearing it) and sets it again only
+#: while THAT call's tool runs, so a nested or later call never sees another call's approval (each call sets its
+#: own value, None when it was not approved). McpToolAdapter forwards it as ``X-Prometheus-Request-Id`` on an HTTP
+#: MCP call only when the name matches its own tool.
+APPROVAL_REQUEST_ID: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
     "prometheus_approval_request_id", default=None)
+
+#: The header an approved call carries to its MCP server. Prometheus alone sets it: a chat request's
+#: ``mcp_headers`` may not name it (or anything else starting ``X-Prometheus-``).
+APPROVAL_REQUEST_ID_HEADER = "X-Prometheus-Request-Id"
 
 
 @contextlib.contextmanager

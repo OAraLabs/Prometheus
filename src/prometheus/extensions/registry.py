@@ -28,7 +28,10 @@ MANIFEST_SAFE_KEYS = frozenset({
     "schema", "name", "version", "kind", "capabilities", "scopes", "api_version", "read_paths",
 })
 _READ_PATH_TEMPLATE_RE = re.compile(r"^/v1(?:/(?:[A-Za-z0-9._-]+|\{[A-Za-z0-9_]+\}))+$")
-_READ_SUBPATH_RE = re.compile(r"^[A-Za-z0-9._%/-]{1,256}$")
+#: One segment of a proxied read path, as the web layer hands it over (already percent-decoded once). No ``%``:
+#: a segment that still holds one was encoded twice, and the extension would decode it again (``%2e%2e`` to
+#: ``..``, ``%2f`` to ``/``) into a path the allowlist never saw.
+_READ_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 def sanitize_read_paths(raw: Any) -> list[str]:
@@ -182,23 +185,23 @@ class ExtensionRegistry:
         return [self._entries[k] for k in sorted(self._entries) if self._entries[k].enabled]
 
     def find_for_mcp_server(self, server_slug: str) -> ExtensionEntry | None:
-        """Find an enabled Extension matching a sanitized MCP tool server prefix."""
+        """The one enabled Extension whose name or ``mcp_server`` matches a sanitized MCP tool server prefix.
+
+        None when none does, and None when more than one does: the extension found here previews the call and can
+        enable a remembered grant for it, so an MCP server whose sanitized name collides with another
+        extension's must not be previewed by the wrong one.
+        """
         slug = (server_slug or "").strip().lower()
         if not slug:
             return None
-        direct = self._entries.get(slug)
-        if direct is not None and direct.enabled:
-            return direct
-        for entry in self.enabled_entries():
-            candidates = (entry.name, entry.mcp_server)
-            for cand in candidates:
-                if not cand:
-                    continue
-                norm = re.sub(r"[^a-z0-9_]", "_", cand.strip().lower())
-                norm = re.sub(r"_+", "_", norm).strip("_")
-                if norm == slug:
-                    return entry
-        return None
+
+        def _norm(cand: str) -> str:
+            norm = re.sub(r"[^a-z0-9_]", "_", cand.strip().lower())
+            return re.sub(r"_+", "_", norm).strip("_")
+
+        matches = [e for e in self.enabled_entries()
+                   if any(c and (c == slug or _norm(c) == slug) for c in (e.name, e.mcp_server))]
+        return matches[0] if len(matches) == 1 else None
 
     async def probe(
         self,
@@ -265,10 +268,13 @@ class ExtensionRegistry:
 
         Uses ``entry.url`` + ``entry.read_headers()`` ONLY; never touches ``control_url``.
         """
-        clean = (subpath or "").strip("/")
-        if not clean or ".." in clean or not _READ_SUBPATH_RE.match(clean):
+        segments = (subpath or "").split("/")
+        if (not subpath or len(subpath) > 256
+                or not all(_READ_SEGMENT_RE.match(s) and s not in (".", "..") for s in segments)):
+            # Empty segments (a leading, trailing or doubled slash), dot segments, ``%`` and anything outside
+            # the safe set are refused rather than normalised: the path sent is exactly the path checked.
             raise ExtensionUnavailable("invalid extension read path", status_code=400, code="bad_extension_path")
-        target_path = f"/v1/{clean}"
+        target_path = "/v1/" + "/".join(segments)
         allowed = await self._ensure_read_paths(entry, client=client)
         if not any(_matches_read_template(target_path, tmpl) for tmpl in allowed):
             raise ExtensionUnavailable(
@@ -277,7 +283,7 @@ class ExtensionRegistry:
                 code="extension_path_not_allowed",
             )
         owns = client is None
-        cli = client or httpx.AsyncClient(timeout=entry.timeout_s)
+        cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)  # no env proxy gets the read token
         try:
             try:
                 r = await cli.get(
@@ -317,7 +323,7 @@ class ExtensionRegistry:
         if "/v1/approval-preview" not in allowed:
             return None
         owns = client is None
-        cli = client or httpx.AsyncClient(timeout=entry.timeout_s)
+        cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         try:
             r = await cli.post(
                 f"{entry.url}/v1/approval-preview",
