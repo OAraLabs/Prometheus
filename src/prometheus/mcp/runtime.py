@@ -438,6 +438,11 @@ class McpRuntime:
         """Get all discovered tools across connected servers."""
         return self._catalog.tools if self._catalog else []
 
+    def is_http_server(self, server_name: str) -> bool:
+        """True if *server_name* is connected over streamable-http or sse."""
+        sess = self._sessions.get(server_name)
+        return sess is not None and sess.transport_type in ("streamable-http", "sse")
+
     async def call_tool(
         self,
         server_name: str,

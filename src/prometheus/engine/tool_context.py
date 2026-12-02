@@ -60,6 +60,13 @@ APPROVED_CARD: contextvars.ContextVar[str | None] = contextvars.ContextVar("prom
 TURN_MCP_HEADERS: contextvars.ContextVar[dict[str, dict[str, str]] | None] = contextvars.ContextVar(
     "prometheus_turn_mcp_headers", default=None)
 
+#: Request id of the approval that just sanctioned the current tool call. Set by
+#: ApprovalQueue.request_approval when APPROVED, read once by McpToolAdapter to
+#: forward ``X-Prometheus-Request-Id`` on HTTP MCP calls, and cleared when the
+#: tool call completes so it never leaks to another call.
+APPROVAL_REQUEST_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "prometheus_approval_request_id", default=None)
+
 
 @contextlib.contextmanager
 def turn_mcp_headers(headers: dict[str, dict[str, str]] | None) -> Iterator[None]:

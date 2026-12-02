@@ -693,6 +693,8 @@ class ApprovalQueue:
         grant_file_path: str | None = None,
         grant_command: str | None = None,
         grant_computer_action: Any | None = None,
+        grant_tool_target: str | None = None,
+        card: dict[str, Any] | None = None,
         arguments: dict[str, Any] | None = None,
         *,
         once_only: bool = False,
@@ -752,6 +754,8 @@ class ApprovalQueue:
             grant_file_path=grant_file_path,
             grant_command=grant_command,
             grant_computer_action=grant_computer_action,
+            grant_tool_target=grant_tool_target,
+            card=card,
             # Redacted and truncated HERE, once, at the point the request is
             # created — so every surface (Telegram, Beacon's card, the audit
             # row) renders the same already-safe mapping and none of them can
@@ -860,6 +864,9 @@ class ApprovalQueue:
             raise
         finally:
             self.pending.pop(request_id, None)
+        if action._result == ApprovalResult.APPROVED:
+            from prometheus.engine.tool_context import APPROVAL_REQUEST_ID
+            APPROVAL_REQUEST_ID.set(request_id)
         return action._result
 
     async def _withdraw_asker_gone(self, request_id: str) -> None:

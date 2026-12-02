@@ -7636,13 +7636,17 @@ def create_app(
     # Operator only (web/route_access.py); read and control URLs stay strictly separated.
     from prometheus.web.extension_routes import register_extension_routes
 
-    register_extension_routes(
+    ext_reg = register_extension_routes(
         app,
         config=config,
         telemetry_db_path=lambda: (
             Path(getattr(telemetry, "db_path", DEFAULT_DB_PATH)) if telemetry is not None else None
         ),
     )
+    app.state.extension_registry = ext_reg
+    _ext_gate = getattr(app.state.approval_queue, "_security_gate", None)
+    if _ext_gate is not None and hasattr(_ext_gate, "attach_extension_registry"):
+        _ext_gate.attach_extension_registry(ext_reg)
 
     # ── Static files (must be last — catch-all) ─────────────────────
 

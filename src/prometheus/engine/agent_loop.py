@@ -6081,6 +6081,10 @@ async def _execute_tool_call(
                 _session_snippet, type(exc).__name__, exc, exc_info=True,
             )
             _origin = "system"
+        _tool_targets: tuple[str, ...] = ()
+        if tool_name.startswith("mcp__") and isinstance(tool_input, dict):
+            from prometheus.permissions.checker import extract_mcp_tool_targets
+            _tool_targets = extract_mcp_tool_targets(tool_input)
         try:
             decision = context.permission_checker.evaluate(
                 tool_name,
@@ -6092,6 +6096,7 @@ async def _execute_tool_call(
                 computer_action=_computer_action,
                 computer_unknown=_computer_unknown,
                 **({"workspace_roots": _run_roots} if _run_roots else {}),
+                **({"tool_targets": _tool_targets} if _tool_targets else {}),
             )
         except TypeError:
             # Older permission_checker implementations don't accept origin.
@@ -6273,6 +6278,7 @@ async def _execute_tool_call(
     # desktop door refuses to start from inside one (W3; engine/tool_context).
     # Set BEFORE wait_for so the task it creates inherits it.
     from prometheus.engine.tool_context import (
+        APPROVAL_REQUEST_ID as _APPROVAL_REQUEST_ID,
         APPROVED_CARD as _APPROVED_CARD,
         OWNER_APPROVED as _OWNER_APPROVED,
         TOOL_EXECUTION as _TOOL_EXECUTION,
@@ -6358,6 +6364,7 @@ async def _execute_tool_call(
         _TOOL_EXECUTION.reset(_tool_ctx_token)
         _OWNER_APPROVED.reset(_owner_approved_token)
         _APPROVED_CARD.reset(_approved_card_token)
+        _APPROVAL_REQUEST_ID.set(None)
     _latency_ms = (time.monotonic() - _t0) * 1000.0
 
     # WEAVE-PRESS: when a user-initiated bash command fails with
