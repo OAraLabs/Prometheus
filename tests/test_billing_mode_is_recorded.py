@@ -328,7 +328,7 @@ def test_an_existing_database_gains_the_column_and_keeps_its_rows_null(tmp_path)
     assert row[1] is None, "a migrated row was given a billing mode nobody recorded"
 
 
-PRICED = "grok-4.5"  # (3.0, 15.0) per Mtok — a model the price table actually knows
+PRICED = "grok-4.5"  # (2.0, 6.0) per Mtok — a model the price table actually knows
 
 
 def test_only_the_metered_half_of_a_split_history_is_priced(tmp_path, monkeypatch):
@@ -355,14 +355,14 @@ def test_only_the_metered_half_of_a_split_history_is_priced(tmp_path, monkeypatc
     row = next(m for m in body["models"] if m["model"] == PRICED)
     seg = {b["billing"]: b for b in row["billing_breakdown"]}
 
-    # 1M in @ $3/Mtok + 0.1M out @ $15/Mtok = $3.00 + $1.50 = $4.50
-    assert seg["metered"]["cost_usd"] == 4.5, (
+    # 1M in @ $2/Mtok + 0.1M out @ $6/Mtok = $2.00 + $0.60 = $2.60
+    assert seg["metered"]["cost_usd"] == 2.6, (
         f"the metered half priced at {seg['metered']['cost_usd']} — if that is "
         f"~$453 the route priced the whole model, 100M flat-plan tokens included"
     )
     assert seg["subscription"]["cost_usd"] is None, "the flat-plan half was priced"
-    assert row["cost_usd"] == 4.5, "the model total must be the sum of its priced segments"
-    assert body["totals"]["cost_usd"] == 4.5
+    assert row["cost_usd"] == 2.6, "the model total must be the sum of its priced segments"
+    assert body["totals"]["cost_usd"] == 2.6
     assert body["totals"]["cost_covers_input_tokens"] == 1_000_000, (
         "coverage claimed the flat-plan tokens were covered by a dollar figure "
         "that never touched them"

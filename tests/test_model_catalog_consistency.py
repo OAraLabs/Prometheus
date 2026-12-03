@@ -126,12 +126,12 @@ class TestEverySelectableModelIsOfferedForAReason:
     ) -> None:
         """A single-entry preset makes the Models tab a provider switcher.
 
-        xai is the one documented exception: "grok-3" / "grok-4" /
+        xai was the one exception until 2026-12-02: "grok-3" / "grok-4" /
         "grok-4-latest" are all silently served as grok-4.3 on the SuperGrok
-        OAuth surface, so extra entries would list models the user does not
-        actually get.
+        OAuth surface. It now lists only the exact names a probe saw served as
+        themselves (grok-4.7, grok-4.5), so it is held like every other preset.
         """
-        single_by_design = {"xai"}
+        single_by_design: set[str] = set()
         choices = resolve_model_choices(key, {})
         if key in single_by_design:
             assert len(choices) == 1, (

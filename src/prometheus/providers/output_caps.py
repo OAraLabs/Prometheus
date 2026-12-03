@@ -85,7 +85,8 @@ MODEL_OUTPUT_LIMITS: dict[str, ModelOutputLimit] = {
     "qwen3.8-flash": ModelOutputLimit(16384, 131072),
     "qwen4-max": ModelOutputLimit(16384, 131072),  # 262,144 in thinking mode, on its own budget
     # xAI publishes no output maximum (500K context; 128,000 when omitted).
-    # Reasoning is outside the cap.
+    # Reasoning is outside the cap. grok-4.7: still none published (docs.x.ai, read 2026-12-02).
+    "grok-4.7": ModelOutputLimit(16384, None),
     "grok-4.5": ModelOutputLimit(16384, None),
     # Anthropic: Haiku 4.5 is 64K output and thinks only when asked.
     "claude-haiku-4-5": ModelOutputLimit(16384, 64000),

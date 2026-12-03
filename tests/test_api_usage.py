@@ -73,7 +73,8 @@ def test_metered_model_carries_a_real_cost(tmp_path):
     grok = next(m for m in body["models"] if m["model"] == "grok-4.5")
     assert grok["billing"] == "metered"
     # the endpoint rounds to 4dp deliberately (a cent is $0.01; 4dp keeps sub-cent models honest)
-    assert grok["cost_usd"] == round(6_017_769 * 3.0 / 1e6 + 65_930 * 15.0 / 1e6, 4)
+    # grok-4.5 is $2/$6 per Mtok (docs.x.ai, read 2026-12-02; was a $3/$15 placeholder)
+    assert grok["cost_usd"] == round(6_017_769 * 2.0 / 1e6 + 65_930 * 6.0 / 1e6, 4)
 
 
 def test_local_and_unknown_are_distinguished(tmp_path):
