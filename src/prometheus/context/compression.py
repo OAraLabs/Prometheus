@@ -295,6 +295,8 @@ class ContextCompressor:
             messages=[ConversationMessage.from_user_text(_SUMMARY_PROMPT.format(text=text))],
             system_prompt="You are a concise summarizer.",
             max_tokens=300,
+            suppress_tools=True,
+            tool_choice="none",
         )
 
         parts: list[str] = []

@@ -1649,6 +1649,7 @@ def main() -> None:
     # Onboarding Phase 0: the canonical setup/diagnostics surface.
     from prometheus.cli.doctor import add_doctor_subparser
     from prometheus.cli.gepa import add_gepa_subparser
+    from prometheus.cli.memory_repair import add_memory_repair_subparser
     from prometheus.cli.pair import add_pair_subparser
     from prometheus.cli.retention import add_retention_subparser
     from prometheus.cli.scrub import add_scrub_subparser
@@ -1664,6 +1665,7 @@ def main() -> None:
     add_install_service_subparser(subparsers)
     add_gepa_subparser(subparsers)
     add_scrub_subparser(subparsers)
+    add_memory_repair_subparser(subparsers)
     add_tailscale_subparser(subparsers)
 
     daemon_parser = subparsers.add_parser("daemon", help="Start always-on daemon")
@@ -2090,6 +2092,12 @@ def main() -> None:
     if args.command == "scrub":
         from prometheus.cli.scrub import run_scrub
         sys.exit(run_scrub(args))
+
+    # `oara memory-repair` — one-time archive/recompute/rewind repair for memory.db + wiki.
+    # Dry run unless --apply. No model, no config; stop the daemon to apply.
+    if args.command == "memory-repair":
+        from prometheus.cli.memory_repair import run_memory_repair
+        sys.exit(run_memory_repair(args))
 
     # Migration subcommand — runs pre-agent, no model needed
     if args.command == "retention":

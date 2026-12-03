@@ -962,6 +962,8 @@ class GEPAOptimizer:
             model=self._model,
             messages=[ConversationMessage.from_user_text(redact_secrets(prompt))],
             max_tokens=2048,
+            suppress_tools=True,
+            tool_choice="none",
         )
         text_parts: list[str] = []
         async for event in provider.stream_message(request):

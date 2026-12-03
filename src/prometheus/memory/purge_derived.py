@@ -340,6 +340,28 @@ def apply_retraction(
         "insight_pages_removed": len(plan.insight_pages_removed),
         "queries_to_review": list(plan.queries_to_review),
     }
+
+    # Always scrub quarantined/archived junk facts for the purged chat even if
+    # the chat left zero accepted rows in memories (plan.empty == True).
+    if plan.purged_ids:
+        from prometheus.memory.entity_validation import (
+            _default_junk_archive_path,
+            purge_archived_junk_facts,
+        )
+
+        candidates: list[Path] = []
+        db_path = getattr(memory_store, "_db_path", None)
+        if isinstance(db_path, Path) and str(db_path) != ":memory:":
+            candidates.append(db_path.with_name("memory-quarantine-archive.jsonl"))
+        default_arch = _default_junk_archive_path()
+        if all(c.resolve() != default_arch.resolve() for c in candidates):
+            candidates.append(default_arch)
+        scrubbed_junk = 0
+        for arch_path in candidates:
+            scrubbed_junk += purge_archived_junk_facts(plan.purged_ids, archive_path=arch_path)
+        if scrubbed_junk:
+            summary["quarantined_facts_removed"] = scrubbed_junk
+
     if plan.empty and not pending:
         return summary
 

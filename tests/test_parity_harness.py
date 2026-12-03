@@ -757,6 +757,43 @@ SHIPPED_TEXT = [
 ]
 
 
+def _shipped_tailscale_block() -> str:
+    """The `web.tailscale` block exactly as a recording carries it, built from the
+    SHIPPED template the way the harness builds a scenario's config (runner.build_config:
+    yaml.safe_load of config/prometheus.yaml.default, yaml.safe_dump sorted), then
+    JSON-escaped as it sits inside a trace's "config" string.
+
+    Exempted only in that form: off, no name, the template's ports. A recording host
+    that had its own tailnet name in the block would carry a different block, which
+    is not exempt and fails the scan below."""
+    import json
+
+    import yaml
+
+    base = yaml.safe_load((REPO / "config" / "prometheus.yaml.default").read_text(encoding="utf-8"))
+    block = base["web"]["tailscale"]
+    assert block.get("enabled") is False and not block.get("name"), (
+        "the shipped web.tailscale block is no longer off with no name; re-check this exemption"
+    )
+    dumped = yaml.safe_dump({"web": {"tailscale": block}}, sort_keys=True, default_flow_style=False)
+    lines = dumped.splitlines(keepends=True)
+    assert lines[0] == "web:\n"
+    return json.dumps("".join(lines[1:]))[1:-1]
+
+
+SHIPPED_CONFIG_TEXT = [_shipped_tailscale_block()]
+
+
+def test_the_tailscale_exemption_is_the_shipped_block_and_nothing_else():
+    (text,) = SHIPPED_CONFIG_TEXT
+    assert text.startswith("  tailscale:\\n    enabled: false\\n")
+    assert not any(rx.search(text) for label, rx in EXTRA if label != "tailnet name")
+    # A block naming a real tailnet host is NOT the shipped text and stays flagged.
+    leaked = text.replace("name: null", "name: some-host.tail0000.ts.net")
+    assert leaked != text
+    assert EXTRA[2][1].search(leaked.replace(text, ""))
+
+
 def test_every_shipped_text_exemption_is_verbatim_source_text():
     src = "\n".join(p.read_text(encoding="utf-8")
                     for p in (REPO / "src" / "prometheus").rglob("*.py"))
@@ -769,7 +806,7 @@ def test_every_shipped_text_exemption_is_verbatim_source_text():
 def test_committed_traces_carry_no_private_identifier(path):
     text = path.read_text(encoding="utf-8")
     scanned = text
-    for phrase in SHIPPED_TEXT:
+    for phrase in SHIPPED_TEXT + SHIPPED_CONFIG_TEXT:
         scanned = scanned.replace(phrase, "")
     hits = [(label, m.group(0)) for label, rx in EXTRA for m in rx.finditer(scanned)]
     checks, placeholder, allowlist = _hook_checks()

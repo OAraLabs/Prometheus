@@ -316,6 +316,8 @@ class ScoutEngine:
             model=self._model,
             messages=[ConversationMessage.from_user_text(prompt)],
             max_tokens=max_tokens,
+            suppress_tools=True,
+            tool_choice="none",
         )
         text_parts: list[str] = []
         async for event in self._provider.stream_message(request):  # type: ignore[union-attr]

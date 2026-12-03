@@ -18,7 +18,7 @@ from pathlib import Path
 import yaml
 
 from prometheus.config.paths import get_wiki_root
-from prometheus.memory.entity_validation import classify_entity, quarantine
+from prometheus.memory.entity_validation import classify_entity, classify_fact, quarantine
 from prometheus.memory.store import MemoryStore
 
 log = logging.getLogger(__name__)
@@ -282,12 +282,20 @@ class WikiCompiler:
                     log.info("WikiCompiler: pruned case-variant page %s", page.name)
 
     def _facts_for_entity(self, entity_name: str) -> list[dict]:
-        """All stored facts whose entity_name matches *entity_name* exactly
-        (case-insensitive). ``search_memories`` does a ``LIKE %name%`` match,
-        so the exact filter happens here."""
+        """All stored non-junk facts whose entity_name matches *entity_name*
+        exactly (case-insensitive). ``search_memories`` does a ``LIKE %name%``
+        match, so the exact filter happens here."""
         results = self._store.search_memories(entity=entity_name, limit=500)
         el = entity_name.lower()
-        return [r for r in results if (r.get("entity_name") or "").lower() == el]
+        return [
+            r for r in results
+            if (r.get("entity_name") or "").lower() == el
+            and classify_fact(
+                r.get("entity_name"),
+                r.get("fact"),
+                manual=bool(r.get("manual")),
+            ) is None
+        ]
 
     def _page_having_entities(self) -> dict[str, str]:
         """Map ``entity_name -> entity_type`` for entities that qualify for a
@@ -316,6 +324,10 @@ class WikiCompiler:
         order = 0
         for r in memories:
             name = r.get("entity_name") or "Unknown"
+            if "fact" in r and classify_fact(
+                name, r.get("fact"), manual=bool(r.get("manual"))
+            ) is not None:
+                continue
             key = name.casefold()
             if key not in agg:
                 agg[key] = {

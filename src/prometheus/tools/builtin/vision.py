@@ -125,6 +125,8 @@ class VisionTool(BaseTool):
                 messages=messages_payload,
                 system_prompt="You are analyzing an image. Be detailed and accurate.",
                 max_tokens=2000,
+                suppress_tools=True,
+                tool_choice="none",
             )
 
             # Through the envelope (WP-X.21 T11): the request passes unchanged,
