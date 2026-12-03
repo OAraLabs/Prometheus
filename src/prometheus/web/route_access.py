@@ -216,6 +216,10 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/model/check-key"),
     # /api/models
     ("GET", "/api/models"),
+    # a model name the owner adds to (or takes off) a cloud preset's picker list; saved to prometheus.yaml
+    # (web/model_choices.py). A session still picks only from the list; a phone never lengthens it.
+    ("POST", "/api/models/{preset}/choices"),
+    ("DELETE", "/api/models/{preset}/choices/{model:path}"),
     ("GET", "/v1/models"),
     # /api/workers/model — the operator's one choice for every spawned worker's
     # route (tasks/worker_settings.py); a phone does not set it.
@@ -326,6 +330,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/extensions"),
     ("GET", "/api/extensions/traces/export"),
     ("GET", "/api/extensions/{name}/status"),
+    ("GET", "/api/extensions/{name}/v1/{subpath:path}"),
     ("POST", "/api/extensions/{name}/control/intent"),
     ("POST", "/api/extensions/{name}/control/confirm"),
     # /api/telemetry

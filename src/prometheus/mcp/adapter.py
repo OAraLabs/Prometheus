@@ -15,7 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from prometheus.engine.tool_context import TURN_MCP_HEADERS
+from prometheus.engine.tool_context import APPROVAL_REQUEST_ID, APPROVAL_REQUEST_ID_HEADER, TURN_MCP_HEADERS
 from prometheus.mcp.names import build_safe_tool_name
 from prometheus.mcp.runtime import McpRuntime
 from prometheus.mcp.types import McpCatalogTool
@@ -108,7 +108,17 @@ class McpToolAdapter(BaseTool):
         kwargs = arguments.model_dump()
         # Headers the chat request handed THIS server for this turn, if any;
         # passed only when present, so an ordinary call is unchanged.
-        turn_headers = (TURN_MCP_HEADERS.get() or {}).get(self._tool_info.server_name)
+        # The approval header is Prometheus's alone: whatever a chat request handed over under that name (in any
+        # case) is dropped, and it is set only for the call the owner approved, under this tool's own name.
+        turn_headers = {
+            k: v for k, v in ((TURN_MCP_HEADERS.get() or {}).get(self._tool_info.server_name) or {}).items()
+            if k.lower() != APPROVAL_REQUEST_ID_HEADER.lower()
+        }
+        approved = APPROVAL_REQUEST_ID.get()
+        is_http = getattr(self._runtime, "is_http_server", None)
+        if (approved is not None and approved[0] == self.name and callable(is_http)
+                and is_http(self._tool_info.server_name)):
+            turn_headers[APPROVAL_REQUEST_ID_HEADER] = approved[1]
         extra = {"turn_headers": turn_headers} if turn_headers else {}
 
         try:
@@ -142,6 +152,41 @@ def register_server_tools(
         registry, runtime,
         [t for t in runtime.list_tools() if t.server_name == server_name],
     )
+
+
+def filter_unattended_mcp_tools(
+    tools: list[Any],
+    server_configs: dict[str, dict[str, Any]],
+    *,
+    unattended: bool,
+) -> list[Any]:
+    """Filter MCP tools for scheduled/unattended runs (fail closed).
+
+    When ``unattended`` is False, returns ``tools`` unchanged. When True,
+    non-MCP tools stay untouched, and each ``McpToolAdapter`` is kept ONLY if
+    its raw ``tool_name`` is explicitly listed in its server's
+    ``unattended_safe_tools`` list. Servers without the key expose zero tools
+    in unattended runs.
+    """
+    if not unattended:
+        return list(tools)
+    kept: list[Any] = []
+    dropped_by_server: dict[str, int] = {}
+    for tool in tools:
+        if not isinstance(tool, McpToolAdapter):
+            kept.append(tool)
+            continue
+        srv = tool._tool_info.server_name
+        raw_name = tool._tool_info.tool_name
+        cfg = server_configs.get(srv) or {}
+        safe = cfg.get("unattended_safe_tools")
+        if isinstance(safe, list) and raw_name in safe:
+            kept.append(tool)
+        else:
+            dropped_by_server[srv] = dropped_by_server.get(srv, 0) + 1
+    for srv, count in sorted(dropped_by_server.items()):
+        logger.info("Unattended run filtered %d MCP tool(s) from server %r", count, srv)
+    return kept
 
 
 def unregister_tools(registry: Any, names: list[str]) -> int:

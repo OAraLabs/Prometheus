@@ -5513,8 +5513,12 @@ def create_app(
         # the WS ``approval_pending`` signal returns the SAME dict, so the REST
         # list and the push frame cannot drift. Provenance of the fields lives
         # on the serializer's docstring, where it is actually used.
-        return [queue.serialize_pending(a) for a in queue.list_pending()
-                if mine is None or a.request_id in mine]
+        items = [queue.serialize_pending(a) for a in queue.list_pending()
+                 if mine is None or a.request_id in mine]
+        if mine is not None:
+            for item in items:
+                item.pop("card", None)
+        return items
 
     @app.post("/api/approvals/{request_id}/approve")
     async def approve_action(
@@ -5789,7 +5793,10 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "unknown request"})
         if (refusal := _not_mine(request, request_id)) is not None:
             return refusal
-        return queue.serialize_pending(pending)
+        item = queue.serialize_pending(pending)
+        if _scoped_pending(request) is not None:
+            item.pop("card", None)
+        return item
 
     @app.post("/api/approvals/{request_id}/deny")
     async def deny_action(request_id: str, request: Request):
@@ -6507,6 +6514,60 @@ def create_app(
             "default_key": _LOCAL_MODEL_KEY,
             "catalog_note": _CATALOG_NOTE,
         }
+
+    # ── A model name the owner adds to a cloud preset's picker list (web/model_choices.py) ──
+    # Operator only (route_access.OPERATOR_ONLY, and the handler says so too): a session still picks only from the
+    # list, and only the owner can lengthen it. Saved to slash_commands.<preset>.models AND the running config, so
+    # the answer's key is choosable at once and after a restart.
+
+    def _choice_answer(preset: str, model: str) -> dict:
+        # `models` is GET /api/models' `models`, built after the change: the picker redraws from this answer.
+        return {"key": f"{preset}{_MODEL_SEP}{model}", "models": _model_catalog()}
+
+    async def _choice_body(request: Request) -> Any:
+        try:
+            return await request.json()
+        except ValueError:
+            return None
+
+    @app.post("/api/models/{preset}/choices")
+    async def add_model_choice(preset: str, request: Request):
+        from prometheus.web import model_choices as mc
+        from prometheus.web.pairing_routes import operator_refusal
+
+        if (refusal := operator_refusal(request, bool(_api_token))) is not None:
+            return refusal
+        body = await _choice_body(request)
+        # From here to the write nothing awaits, so two adds cannot interleave their read and write of the file.
+        try:
+            model = mc.model_from_body(body)
+            models = mc.list_with(preset, model, config)
+            if models is not None:
+                mc.save_list(getattr(app.state, "config_path", None), preset, models)
+                mc.apply_running(config, preset, models)
+                logger.info("models: %s added to the %s picker list (saved to slash_commands.%s.models)",
+                            model, preset, preset)
+        except mc.ChoiceRefusal as refused:
+            return JSONResponse(status_code=refused.status, content=refused.as_json())
+        return _choice_answer(preset, model)
+
+    @app.delete("/api/models/{preset}/choices/{model:path}")
+    async def remove_model_choice(preset: str, model: str, request: Request):
+        from prometheus.web import model_choices as mc
+        from prometheus.web.pairing_routes import operator_refusal
+
+        if (refusal := operator_refusal(request, bool(_api_token))) is not None:
+            return refusal
+        try:
+            name = mc.clean_model(model)
+            models = mc.list_without(preset, name, config)
+            mc.save_list(getattr(app.state, "config_path", None), preset, models)
+            mc.apply_running(config, preset, models)
+            logger.info("models: %s taken off the %s picker list (saved to slash_commands.%s.models)",
+                        name, preset, preset)
+        except mc.ChoiceRefusal as refused:
+            return JSONResponse(status_code=refused.status, content=refused.as_json())
+        return _choice_answer(preset, name)
 
     # ── Worker model (Beacon Settings → Worker model) ────────────────
     # The one operator choice for spawned workers (tasks/worker_settings.py).
@@ -7575,13 +7636,17 @@ def create_app(
     # Operator only (web/route_access.py); read and control URLs stay strictly separated.
     from prometheus.web.extension_routes import register_extension_routes
 
-    register_extension_routes(
+    ext_reg = register_extension_routes(
         app,
         config=config,
         telemetry_db_path=lambda: (
             Path(getattr(telemetry, "db_path", DEFAULT_DB_PATH)) if telemetry is not None else None
         ),
     )
+    app.state.extension_registry = ext_reg
+    _ext_gate = getattr(app.state.approval_queue, "_security_gate", None)
+    if _ext_gate is not None and hasattr(_ext_gate, "attach_extension_registry"):
+        _ext_gate.attach_extension_registry(ext_reg)
 
     # ── Static files (must be last — catch-all) ─────────────────────
 

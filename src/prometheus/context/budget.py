@@ -46,6 +46,7 @@ FALLBACK_SOURCES = ("cloud_default", "config", "unknown")
 #: 2026-10-16): ``cloud_default_limit``'s 1,000,000 is twice grok-4.5's window
 #: (docs.x.ai: 500k) and four times kimi-k2.6's (Moonshot's model list: 256k).
 KNOWN_CLOUD_WINDOWS: dict[str, int] = {
+    "grok-4.7": 500_000,  # docs.x.ai model page, read 2026-12-02
     "grok-4.5": 500_000,
     "kimi-k2.6": 262_144,
 }

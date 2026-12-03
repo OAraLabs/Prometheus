@@ -1199,28 +1199,19 @@ class TestModelChoices:
                 f"list would give different models."
             )
 
-    def test_preset_without_choices_offers_just_its_default(self):
+    def test_preset_without_choices_offers_just_its_default(self, monkeypatch):
         """A preset with no PRESET_MODEL_CHOICES entry offers exactly one model.
 
-        Was ``resolve_model_choices("glm", {}) == ("glm-5.2",)`` (#533). That
-        spelling broke twice over: it made a data refresh a code change, and
-        when glm GAINED a choices list the assertion became false for a reason
-        that had nothing to do with the behaviour it was guarding. The rule is
-        about the ABSENCE of an entry, so it now finds a preset that actually
-        has none rather than naming one that happened to.
+        Was ``resolve_model_choices("glm", {}) == ("glm-5.2",)`` (#533), then a
+        search for a preset that had no entry. Since xai gained a list
+        (2026-12-02) every preset has one, so the rule is held on a preset whose
+        entry is removed for the test: the fallback still matters for a preset
+        added without a list.
         """
-        from prometheus.router.model_router import (
-            OVERRIDE_PRESETS,
-            PRESET_MODEL_CHOICES,
-            resolve_model_choices,
-        )
-        bare = [k for k in OVERRIDE_PRESETS if k not in PRESET_MODEL_CHOICES]
-        assert bare, (
-            "every preset now has a choices list, so this rule is untestable — "
-            "either that is intended (delete this test) or a preset lost its "
-            "single-model fallback."
-        )
-        for key in bare:
+        from prometheus.router import model_router
+        from prometheus.router.model_router import OVERRIDE_PRESETS, resolve_model_choices
+        for key in list(OVERRIDE_PRESETS):
+            monkeypatch.delitem(model_router.PRESET_MODEL_CHOICES, key, raising=False)
             assert resolve_model_choices(key, {}) == (OVERRIDE_PRESETS[key]["model"],)
 
     def test_unknown_preset_has_no_choices(self):
@@ -1295,7 +1286,13 @@ class TestModelChoices:
         from prometheus.router.model_router import resolve_model_target
         assert resolve_model_target("nope:some-model", {}) is None
 
-    def test_xai_stays_single_entry(self):
-        """grok-3/-4/-latest are silently served as 4.3 — don't offer them."""
+    def test_xai_lists_only_names_probed_as_themselves(self):
+        """grok-3/-4/-latest are silently served as 4.3, so they are not offered.
+
+        grok-4.7 and grok-4.5 were each served as themselves on the SuperGrok
+        OAuth surface (probed 2026-12-02).
+        """
         from prometheus.router.model_router import resolve_model_choices
-        assert resolve_model_choices("xai", {}) == ("grok-4.5",)
+        choices = resolve_model_choices("xai", {})
+        assert choices == ("grok-4.7", "grok-4.5")
+        assert not {"grok-3", "grok-4", "grok-4-latest"} & set(choices)

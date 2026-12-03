@@ -110,9 +110,26 @@ Check the GitHub issues. Good first contributions:
 1. Fork the repo
 2. Create a feature branch (`git checkout -b feature/my-feature`)
 3. Make your changes
-4. Run tests (`uv run pytest tests/ -v`)
-5. Commit with a clear message
-6. Push and open a PR
+4. Add a changelog fragment: a new file `changelog.d/<PR number>.md` (see below)
+5. Run tests (`uv run pytest tests/ -v`)
+6. Commit with a clear message
+7. Push and open a PR
+
+### Changelog: one fragment per pull request
+
+Don't edit `CHANGELOG.md`. Add a file to `changelog.d/` instead, so two open pull
+requests never edit the same lines and never conflict over the changelog.
+
+- Name it after the pull request: `changelog.d/1002.md`. Before the PR has a number,
+  use a short slug (`tensorfold-provider.md`); renaming it later is not needed.
+- Write one or more entries in the changelog's style. Each starts with `- `; a longer
+  entry continues on lines indented by two spaces. No headings.
+- `python scripts/changelog.py check` validates it; the test suite runs the same check
+  and fails if an entry is added under `## Unreleased` in `CHANGELOG.md`.
+- At release, the release pull request runs `python scripts/changelog.py release <version>`,
+  which writes the version's section from the fragments and deletes them.
+
+Details: [changelog.d/README.md](changelog.d/README.md).
 
 ## No real infrastructure identifiers in persisted content
 

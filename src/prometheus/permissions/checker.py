@@ -15,6 +15,8 @@ Integrates with the permission_checker slot in LoopContext.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -440,6 +442,143 @@ class PermissionDecision:
 # trusted-command allowlist — so a grant can NEVER resurrect a blocked call.
 # It only silences calls that would otherwise have gone to APPROVE.
 
+TOOL_TARGET_KIND = "tool_target"
+
+_MCP_TARGET_KEYS = (
+    "entity_id",
+    "entity_ids",
+    "target_id",
+    "target_ids",
+    "resource_id",
+    "resource_ids",
+    "target",
+    "targets",
+)
+
+
+#: Target spellings that name more than one thing. Never remembered, whatever an extension says about them.
+_WILDCARD_TARGETS = frozenset({"all", "none", "*"})
+_WILDCARD_CHARS = frozenset("*?[];|")
+#: Most bytes of an extension's preview carried on an approval card; a bigger one is replaced by a note.
+_CARD_PREVIEW_MAX = 4096
+
+
+def extract_mcp_tool_targets(arguments: dict[str, Any] | None) -> tuple[str, ...]:
+    """The target ids an MCP call names, read from its ACTUAL arguments, for exact per-target grants.
+
+    Fails closed, returning ``()`` (no ``tool_target`` grant can match, so the call is asked): targets under more
+    than one of the known keys (``entity_id`` and ``targets`` together could act on both, and a grant checked
+    against one would wave through the other), a value that is not a non-empty string or a list of them, or a
+    value with surrounding whitespace (the server may trim it to another target's name).
+    """
+    if not isinstance(arguments, dict):
+        return ()
+    present = [k for k in _MCP_TARGET_KEYS if arguments.get(k) not in (None, "", [], ())]
+    if len(present) != 1:
+        return ()
+    raw = arguments[present[0]]
+    if isinstance(raw, str):
+        vals: tuple[str, ...] = (raw,)
+    elif isinstance(raw, (list, tuple)) and raw and all(isinstance(x, str) for x in raw):
+        vals = tuple(raw)
+    else:
+        return ()
+    if any(not v or v != v.strip() for v in vals):
+        return ()
+    return vals
+
+
+def tool_target_args_digest(arguments: dict[str, Any] | None) -> str | None:
+    """A digest of everything in an MCP call EXCEPT its target, or None when the call has no single target key.
+
+    A ``tool_target`` grant holds it: a later call on the same target matches only with the same other
+    arguments, key for key and value for value, so a different action (``service: unlock``), a broader selector
+    (``area_id``) or a nested target cannot ride on a remembered approval. A digest, not the values: an argument
+    can be a code or a secret, and the grant is written to the config file.
+    """
+    if not extract_mcp_tool_targets(arguments):
+        return None
+    assert isinstance(arguments, dict)
+    key = next(k for k in _MCP_TARGET_KEYS if arguments.get(k) not in (None, "", [], ()))
+    rest = {k: v for k, v in arguments.items() if k != key}
+    # The target's key and shape are held too: ``entity_id`` and ``resource_ids`` may mean different things to the
+    # server, and a grant made on one must not answer for the other.
+    shape = {"key": key, "list": not isinstance(arguments[key], str), "rest": rest}
+    try:
+        canonical = json.dumps(shape, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _preview_target_ids(preview: dict[str, Any] | None) -> list[str] | None:
+    """The target ids an extension's preview lists, or None when it lists none readably."""
+    if not isinstance(preview, dict) or not isinstance(preview.get("devices"), list):
+        return None
+    ids = [d.get("id") for d in preview["devices"] if isinstance(d, dict)]
+    if not ids or len(ids) != len(preview["devices"]) or not all(isinstance(i, str) and i for i in ids):
+        return None
+    return ids
+
+
+def tool_target_to_remember(targets: tuple[str, ...], preview: dict[str, Any] | None) -> str | None:
+    """The one target a "remember" answer may cover, or None (approve once, remember nothing).
+
+    The target comes from the call's own arguments (``targets``). The extension's preview can only take the
+    choice away: it must list exactly that one target and call it ``ordinary`` (or ``sensitive`` and
+    ``relaxed``). A critical tier, a mismatch, a wildcard, several targets or no preview at all remembers nothing.
+    The owner's critical lists are checked again where the grant is built (``derive_grant``) and matched.
+    """
+    if len(targets) != 1:
+        return None
+    target = targets[0]
+    if (target.lower() in _WILDCARD_TARGETS or any(c in _WILDCARD_CHARS for c in target)
+            or "," in target or any(c.isspace() or not c.isprintable() for c in target)):
+        # A wildcard, or one string a server may split into several targets (``a,b``, ``a b``).
+        return None
+    if _preview_target_ids(preview) != [target]:
+        return None
+    assert isinstance(preview, dict)
+    tier = preview.get("tier")
+    if tier == "ordinary":
+        return target
+    if tier == "sensitive" and preview["devices"][0].get("relaxed") is True:
+        return target
+    return None
+
+
+def build_approval_card(
+    tool_name: str, targets: tuple[str, ...], extension: str, preview: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The structured approval card, built by Prometheus from the call itself.
+
+    ``tool`` and ``targets`` come from the call's own arguments (the full arguments ride on the request as
+    ``arguments``). Whatever the extension said goes under ``extension_preview``, marked untrusted: a client shows
+    it as the extension's description, never as the call. ``preview_matches_call`` is False when the targets the
+    extension describes are not the ones the call names, so a client can say so rather than show the preview.
+    """
+    card: dict[str, Any] = {
+        "built_by": "prometheus",
+        "tool": tool_name,
+        "targets": list(targets),
+        "extension": extension,
+    }
+    if preview is not None:
+        try:
+            body: Any = preview if len(json.dumps(preview, default=str)) <= _CARD_PREVIEW_MAX else {
+                "truncated": True}
+        except (TypeError, ValueError):
+            body = {"unreadable": True}
+        ids = _preview_target_ids(preview)
+        card["extension_preview"] = {
+            "untrusted": True,
+            "label": f"From the {extension} extension, not checked by Prometheus",
+            "preview": body,
+        }
+        card["preview_matches_call"] = bool(targets) and ids is not None and sorted(ids) == sorted(targets)
+    return card
+
+
 @dataclass
 class Grant:
     """One remembered approval.
@@ -479,6 +618,9 @@ class Grant:
     grant_id: str = ""      # stable handle, survives persistence
     created_at: float = 0.0  # unix seconds
     request_id: str = ""     # the approval request that produced this grant
+    #: A ``tool_target`` grant's digest of the approved call's other arguments (``tool_target_args_digest``): a
+    #: later call matches only with exactly the same ones.
+    args_digest: str = ""
     # THE INTENT, carried rather than re-derived. ``describe()`` used to
     # recover this with ``Path(value).is_dir()`` — a stat at RENDER time — so
     # the description was a function of mutable filesystem state instead of a
@@ -530,9 +672,22 @@ class Grant:
         file_path: str | None,
         command: str | None,
         computer_extent: str | None = None,
+        tool_target: str | None = None,
+        tool_args_digest: str | None = None,
     ) -> bool:
         if self.kind == "tool":
             return tool_name == self.tool_name
+        if self.kind == TOOL_TARGET_KIND:
+            # EXACT on all three: the tool (``mcp__<server>__<tool>``, so the extension too), the target string
+            # (no case folding, no prefix: ``Light.Kitchen`` is asked again), and every other argument.
+            return (
+                bool(self.value)
+                and bool(self.args_digest)
+                and tool_name == self.tool_name
+                and bool(tool_target)
+                and tool_target == self.value
+                and tool_args_digest == self.args_digest
+            )
         if self.kind == COMPUTER_ACTION_KIND:
             # EXACT match, not a prefix. Every other kind here is a prefix
             # because paths and commands nest — /a/b is "inside" /a in a way an
@@ -605,14 +760,21 @@ class Grant:
             # Same rule: written only when known.
             **({"granted_by": dict(self.granted_by)}
                if self.granted_by is not None else {}),
+            **({"args_digest": self.args_digest}
+               if self.kind == TOOL_TARGET_KIND else {}),
         }
 
     @classmethod
     def from_config_dict(cls, d: dict) -> Grant | None:
         kind = d.get("kind")
         if kind not in ("path_prefix", "command_prefix", "tool",
-                        COMPUTER_ACTION_KIND):
+                        COMPUTER_ACTION_KIND, TOOL_TARGET_KIND):
             return None
+        if kind == TOOL_TARGET_KIND:
+            digest = d.get("args_digest")
+            if (not str(d.get("value", "")).strip() or not str(d.get("tool", "")).strip()
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                return None
         if kind == COMPUTER_ACTION_KIND:
             # REFUSE a value that does not carry every term, rather than
             # padding one in. A three-term row predates the target term, so
@@ -667,6 +829,7 @@ class Grant:
                 {str(k): str(v) for k, v in d["granted_by"].items()}
                 if isinstance(d.get("granted_by"), dict) else None
             ),
+            args_digest=(str(d["args_digest"]) if kind == TOOL_TARGET_KIND else ""),
         )
 
     def describe(self) -> str:
@@ -683,6 +846,8 @@ class Grant:
         )
         if self.kind == "tool":
             what = f"EVERY use of {self.tool_name}, on any target"
+        elif self.kind == TOOL_TARGET_KIND:
+            what = f"{self.tool_name} on target {self.value!r}, exactly, with the same other arguments"
         elif self.kind == "path_prefix":
             # NO FILESYSTEM CALL. The wording comes from the intent recorded
             # when the grant was built, not from what the disk looks like when
@@ -1205,6 +1370,8 @@ class SecurityGate:
         path_is_write: bool | None = None,
         computer_action: ComputerExtent | None = None,
         computer_unknown: str | None = None,
+        tool_targets: "tuple[str, ...] | list[str] | None" = None,
+        tool_args_digest: str | None = None,
     ) -> PermissionDecision:
         """Evaluate whether a tool call is permitted.
 
@@ -1419,11 +1586,28 @@ class SecurityGate:
             # not assemble. For an ordinary tool nothing changes.
             matched = next(
                 (g for g in self._grants
-                 if (not is_computer or g.kind == COMPUTER_ACTION_KIND)
+                 if g.kind != TOOL_TARGET_KIND
+                 and (not is_computer or g.kind == COMPUTER_ACTION_KIND)
                  and g.matches(tool_name, file_path, command,
                                computer_action.value if computer_action else None)),
                 None,
             )
+            if (matched is None and not is_computer and is_user and tool_targets and tool_args_digest
+                    and tool_name not in self._owner_critical_tools()):
+                # Every target the call names must be covered, each by a grant for this exact tool and target with
+                # the same other arguments. Only on the owner's own turn: a system-origin run (a subagent, an
+                # unattended turn) is asked, as before these grants. A tool on the owner's critical list is never
+                # waved through by one, whatever was remembered before the list named it.
+                targets = [str(t) for t in tool_targets if str(t)]
+                covering = [
+                    next((g for g in self._grants
+                          if g.kind == TOOL_TARGET_KIND
+                          and g.matches(tool_name, None, None, tool_target=t, tool_args_digest=tool_args_digest)),
+                         None)
+                    for t in targets
+                ]
+                if targets and all(g is not None for g in covering):
+                    matched = covering[0]
             if matched is not None:
                 self._audit_log(
                     tool_name, AuditDecision.ALLOW,
@@ -1979,6 +2163,50 @@ class SecurityGate:
                 return f"Command matches deny list entry: {denied!r}"
         return ""
 
+    def _owner_critical_tools(self) -> tuple[str, ...]:
+        """The tools on the owner's critical list (``push.critical_tools``), as the approval queue reads them."""
+        try:
+            rules = self._approval_queue._critical_rules() if self._approval_queue is not None else None
+        except Exception:                                  # noqa: BLE001 - a queue without lists has none
+            rules = None
+        if rules is None:
+            from prometheus.permissions.critical import DEFAULT_CRITICAL_TOOLS
+
+            return tuple(DEFAULT_CRITICAL_TOOLS)
+        return tuple(getattr(rules, "tools", ()) or ())
+
+    def attach_extension_registry(self, registry: Any) -> None:
+        """Attach an ExtensionRegistry for read-only approval-preview enrichment."""
+        self._extension_registry = registry
+
+    async def _resolve_extension_preview(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """``(extension name, its preview)`` for an ``mcp__<ext>__<tool>`` call with a matching Extension.
+
+        ``(name, None)`` when the extension gave no usable preview, ``(None, None)`` when no extension matches.
+        Best effort, read-only, and never trusted: see ``build_approval_card`` and ``tool_target_to_remember``.
+        """
+        reg = getattr(self, "_extension_registry", None)
+        if reg is None or not tool_name.startswith("mcp__"):
+            return None, None
+        parts = tool_name.split("__", 2)
+        if len(parts) != 3:
+            return None, None
+        ext_name, raw_tool = parts[1], parts[2]
+        finder = getattr(reg, "find_for_mcp_server", None)
+        entry = finder(ext_name) if callable(finder) else reg.get(ext_name)
+        if entry is None or not entry.enabled:
+            return None, None
+        try:
+            preview = await reg.post_read_preview(entry, {"tool": raw_tool, "arguments": arguments or {}})
+        except Exception:                                  # noqa: BLE001 - a preview is never required
+            log.warning("extension %s: approval preview failed", entry.name, exc_info=True)
+            preview = None
+        return entry.name, (preview if isinstance(preview, dict) else None)
+
     async def request_approval(
         self,
         tool_name: str,
@@ -2009,15 +2237,29 @@ class SecurityGate:
         if queue is None:
             return False
         target = self.approve_target_for(reason)
+        ext_name, preview = await self._resolve_extension_preview(tool_name, arguments)
+        card: dict[str, Any] | None = None
+        grant_tool_target: str | None = None
+        if ext_name is not None:
+            targets = extract_mcp_tool_targets(arguments)
+            card = build_approval_card(tool_name, targets, ext_name, preview)
+            grant_tool_target = tool_target_to_remember(targets, preview)
         try:
             from prometheus.permissions.approval_queue import ApprovalResult
             try:
+                extra_kw: dict[str, Any] = {}
+                if grant_tool_target is not None:
+                    extra_kw["grant_tool_target"] = grant_tool_target
+                    extra_kw["grant_tool_args_digest"] = tool_target_args_digest(arguments) or ""
+                if card is not None:
+                    extra_kw["card"] = card
                 result = await queue.request_approval(
                     tool_name, reason,
                     grant_file_path=target.get("file_path"),
                     grant_command=target.get("command"),
                     grant_computer_action=target.get("computer_action"),
                     arguments=arguments,
+                    **extra_kw,
                 )
             except TypeError:
                 # A queue predating the computer-use extent / the arguments
