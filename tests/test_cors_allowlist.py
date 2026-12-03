@@ -104,3 +104,115 @@ def test_an_upload_only_devices_extension_origin_is_allowed_until_it_is_revoked(
                       ).headers.get("access-control-allow-origin") is None
     assert store.revoke(minted["id"])
     assert client.get("/api/skills", headers={"Origin": origin}).headers.get("access-control-allow-origin") is None
+
+
+# ── what the Beacon desktop finding requires: extension ids only, no `null`, no Origin = unchanged ──────────
+
+def _client_with_extension(tmp_path):
+    store = DeviceStore(tmp_path / "devices.db")
+    minted = store.mint_uploader("recorder", EXT_A)
+    app = create_app({"web": {"api_token": TOKEN}}, device_store=store)
+    return TestClient(app), store, minted
+
+
+def test_stock_install_has_no_allowed_page_at_all():
+    assert CorsPolicy.from_config({}).allows("http://localhost:3000") is False
+    assert CorsPolicy.from_config({"web": {"cors": {}}}).allows("https://x.test") is False
+
+
+def test_a_listed_extension_gets_its_origin_echoed_never_a_star(tmp_path):
+    client, _, _ = _client_with_extension(tmp_path)
+    origin = f"chrome-extension://{EXT_A}"
+    got = client.get("/api/hello", headers={"Origin": origin})
+    # a public route refuses a browser outright (unchanged); an authenticated one carries the echoed origin
+    assert got.status_code == 400
+    auth = client.get("/api/skills", headers={"Origin": origin, "Authorization": f"Bearer {TOKEN}"})
+    assert auth.headers["access-control-allow-origin"] == origin
+    assert "access-control-allow-origin" in auth.headers and auth.headers["access-control-allow-origin"] != "*"
+
+
+def test_an_unlisted_extension_and_an_unlisted_page_get_nothing(tmp_path):
+    client, _, _ = _client_with_extension(tmp_path)
+    for origin in (f"chrome-extension://{EXT_B}", "https://evil.example", "http://localhost:5173"):
+        got = client.get("/api/skills", headers={"Origin": origin, "Authorization": f"Bearer {TOKEN}"})
+        assert got.status_code == 200
+        assert got.headers.get("access-control-allow-origin") is None, origin
+
+
+@pytest.mark.parametrize("auth_on", [True, False])
+def test_null_origin_is_never_allowed(auth_on):
+    cfg = {"web": {"api_token": TOKEN if auth_on else "", "cors": {"allowed_origins": ["null"]}}}
+    client = TestClient(create_app(cfg))
+    headers = {"Origin": "null", **({"Authorization": f"Bearer {TOKEN}"} if auth_on else {})}
+    assert client.get("/api/skills", headers=headers).headers.get("access-control-allow-origin") is None
+    assert _preflight(client, "null").headers.get("access-control-allow-origin") is None
+
+
+@pytest.mark.parametrize("auth_on", [True, False])
+def test_a_request_with_no_origin_works_exactly_as_before(auth_on):
+    """Beacon's main process, iOS, the CLI and Telegram send no Origin: not a refusal, and no CORS header."""
+    cfg = {"web": {"api_token": TOKEN if auth_on else ""}}
+    client = TestClient(create_app(cfg))
+    headers = {"Authorization": f"Bearer {TOKEN}"} if auth_on else {}
+    got = client.get("/api/skills", headers=headers)
+    assert got.status_code == 200
+    assert "access-control-allow-origin" not in got.headers
+    assert client.get("/health").status_code == 200
+
+
+def test_preflight_for_a_listed_extension_with_auth_off_and_for_the_rest(tmp_path):
+    store = DeviceStore(tmp_path / "devices.db")
+    store.mint_uploader("recorder", EXT_A)
+    client = TestClient(create_app({"web": {"api_token": ""}}, device_store=store))
+    ok = _preflight(client, f"chrome-extension://{EXT_A}")
+    assert ok.status_code == 200
+    assert ok.headers["access-control-allow-origin"] == f"chrome-extension://{EXT_A}"
+    for origin in (f"chrome-extension://{EXT_B}", "null", "https://evil.example"):
+        bad = _preflight(client, origin)
+        assert bad.status_code == 400 and bad.headers.get("access-control-allow-origin") is None
+
+
+def test_with_auth_on_a_preflight_is_still_refused_before_this_layer():
+    """Unchanged: the bearer gate wraps the CORS layer, so a token-less preflight is a 401 with no CORS header."""
+    client = TestClient(create_app({"web": {"api_token": TOKEN}}))
+    pre = _preflight(client, "https://evil.example")
+    assert pre.status_code == 401 and pre.headers.get("access-control-allow-origin") is None
+
+
+def test_the_websocket_upgrade_has_no_origin_gate_so_nothing_here_changes_it(tmp_path):
+    """The bridge authenticates by the first-frame token and never refused on Origin; that stays true.
+
+    No Origin, `null`, an unlisted page and a listed extension all reach the same decision (the token's), and
+    an upload-only token is refused whatever the Origin.
+    """
+    websockets = pytest.importorskip("websockets")
+    import asyncio
+    import json
+
+    from websockets.exceptions import ConnectionClosed
+
+    from prometheus.web.ws_server import WS_CLOSE_UNAUTHORIZED, WebSocketBridge
+
+    async def roundtrip(port: int, token: str, origin: str | None):
+        extra = {"additional_headers": {"Origin": origin}} if origin is not None else {}
+        async with websockets.connect(f"ws://127.0.0.1:{port}", **extra) as ws:
+            await ws.send(json.dumps({"type": "auth", "token": token}))
+            try:
+                return ("connected", json.loads(await asyncio.wait_for(ws.recv(), timeout=5))["type"])
+            except ConnectionClosed as exc:
+                return ("closed", exc.rcvd.code if exc.rcvd else None)
+
+    async def run():
+        store = DeviceStore(tmp_path / "ws-devices.db")
+        uploader = store.mint_uploader("recorder", EXT_A)
+        bridge = WebSocketBridge(api_token=TOKEN, device_store=store)
+        await bridge.start(host="127.0.0.1", port=0)
+        port = bridge._server.sockets[0].getsockname()[1]
+        try:
+            for origin in (None, "null", "https://evil.example", f"chrome-extension://{EXT_A}"):
+                assert await roundtrip(port, TOKEN, origin) == ("connected", "connected"), origin
+                assert await roundtrip(port, uploader["token"], origin) == ("closed", WS_CLOSE_UNAUTHORIZED), origin
+        finally:
+            await bridge.stop()
+
+    asyncio.run(run())
