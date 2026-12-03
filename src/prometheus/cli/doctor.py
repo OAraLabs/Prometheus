@@ -52,6 +52,7 @@ from prometheus.infra.doctor import (
     always_loaded_case,
     check_pause,
     check_router,
+    check_video_ingest,
     yaml_error_summary,
 )
 from prometheus.web.bind import (
@@ -1863,12 +1864,14 @@ def run_extended_checks(
     """The Phase 0 onboarding checks (config check computed by the caller)."""
     reach, model = check_inference(config, timeout=timeout)
     router = check_router(config)
+    video_row = check_video_ingest(config)
     bind_row = check_web_bind(config)
     pairing_row = check_pairing_telegram(config)
     network_row = check_network_discovery(config)
     return [
         config_check,
         *([router] if router is not None else []),
+        *([video_row] if video_row is not None else []),
         check_dirs_writable(),
         reach,
         model,
