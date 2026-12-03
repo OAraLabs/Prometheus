@@ -72,11 +72,12 @@ APP_NAMES = {
     "lm_studio": "LM Studio",
     "llama_cpp": "llama.cpp",
     "vllm": "vLLM",
+    "tensorfold": "TensorFold",
     "openai_compatible": "an OpenAI-compatible app",
 }
 #: Providers setup may write for an app that answers only as OpenAI-compatible (every one of these is the same
 #: OpenAI-shaped client; the old wizard called every typed address llama_cpp).
-OPENAI_FAMILY = frozenset({"llama_cpp", "lm_studio", "vllm", "openai_compatible"})
+OPENAI_FAMILY = frozenset({"llama_cpp", "lm_studio", "vllm", "tensorfold", "openai_compatible"})
 
 #: The smallest window Prometheus can hold a conversation in (``MIN_WINDOW``): the computed floor for round 0 of a
 #: fresh install's first turn (``min_window_for``: round 0, plus the local reply cap of 4,096, plus 4,096 of
@@ -425,6 +426,23 @@ def _openai_models(place: _Place) -> list[dict[str, Any]] | None:
     return _list_of_dicts((_dict(reply.json) or {}).get("data")) if reply else None
 
 
+def _tensorfold(place: _Place, data: list[dict[str, Any]]) -> Found:
+    hv = place.ask("/health")
+    raw_version = (_dict(hv.json) or {}).get("version") if hv else None
+    version = raw_version[:40] if isinstance(raw_version, str) and raw_version else None
+    models = []
+    for d in data[:MAX_MODELS]:
+        mid = str(d.get("id") or "")
+        if not mid:
+            continue
+        caps = _dict(d.get("capabilities")) or {}
+        tg = caps.get("text_generation")
+        chat: bool | None = tg if isinstance(tg, bool) else None
+        window = _int(d.get("context_length")) or _int(d.get("max_model_len"))
+        models.append(_model(mid, loaded=True, chat=chat, window=window, source="served", needs_loading=False))
+    return Found("tensorfold", "tensorfold", place.base_url, version, place.first_ms or 0.0, models)
+
+
 def identify(place: _Place) -> Found | None:
     """What answers at *place*, by what it answers; None when nothing there is an app (``place.failure`` says why)."""
     ov = place.ask("/api/version")
@@ -460,6 +478,8 @@ def identify(place: _Place) -> Found | None:
         models = [_model(str(d["id"]), loaded=True, chat=None, window=_int(d.get("max_model_len")), source="served",
                          needs_loading=False) for d in data[:MAX_MODELS] if d.get("id")]
         return Found("vllm", "vllm", place.base_url, vllm_version[:40], place.first_ms or 0.0, models)
+    if any(d.get("owned_by") == "tensorfold" for d in data):
+        return _tensorfold(place, data)
     models = [_model(str(d["id"]), loaded=None, chat=None, window=None, source=None, needs_loading=False)
               for d in data[:MAX_MODELS] if d.get("id")]
     return Found("openai_compatible", "openai_compatible", place.base_url, None, place.first_ms or 0.0, models)

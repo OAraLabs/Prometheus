@@ -155,13 +155,14 @@ _OPENAI_COMPAT_PROVIDERS = {
 # which RAISES when no key is configured. Neither server needs a key.
 # openai_compatible: an app that answers only as OpenAI-compatible (setup's probe
 # could not say which app it is). Always configured with its own base_url.
-_LOCAL_OPENAI_COMPAT_PROVIDERS = {"lm_studio", "vllm", "openai_compatible"}
+_LOCAL_OPENAI_COMPAT_PROVIDERS = {"lm_studio", "vllm", "tensorfold", "openai_compatible"}
 
-# Endpoints for the pair above. Separate from CLOUD_DEFAULTS on purpose: that
-# dict is iterated as "the cloud catalogue" (web/server.py builds /api/models
-# from it), so putting a localhost server in it would advertise a cloud
-# provider that does not exist. The base URLs match what the setup detector
-# probes, so a detected server and a hand-written config resolve identically.
+# Endpoints for the local OpenAI-compatible servers above. Separate from
+# CLOUD_DEFAULTS on purpose: that dict is iterated as "the cloud catalogue"
+# (web/server.py builds /api/models from it), so putting a localhost server in
+# it would advertise a cloud provider that does not exist. The base URLs match
+# what the setup detector probes, so a detected server and a hand-written config
+# resolve identically.
 LOCAL_OPENAI_COMPAT_DEFAULTS: dict[str, dict[str, Any]] = {
     "lm_studio": {
         "base_url": "http://localhost:1234/v1",
@@ -170,6 +171,10 @@ LOCAL_OPENAI_COMPAT_DEFAULTS: dict[str, dict[str, Any]] = {
     "vllm": {
         "base_url": "http://localhost:8000/v1",
         "default_base_url_env": "VLLM_BASE_URL",
+    },
+    "tensorfold": {
+        "base_url": "http://localhost:8080/v1",
+        "default_base_url_env": "TENSORFOLD_BASE_URL",
     },
     "openai_compatible": {
         "base_url": "",
@@ -491,7 +496,10 @@ class ProviderRegistry:
         defaults = _provider_defaults(provider_name)
 
         if provider_name in _OPENAI_COMPAT_PROVIDERS | _LOCAL_OPENAI_COMPAT_PROVIDERS:
-            from prometheus.providers.openai_compat import OpenAICompatProvider
+            if provider_name == "tensorfold":
+                from prometheus.providers.tensorfold import TensorFoldProvider as compat_cls
+            else:
+                from prometheus.providers.openai_compat import OpenAICompatProvider as compat_cls
 
             if provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS:
                 api_key: "str | object" = _resolve_local_bearer(config, provider_name)
@@ -499,7 +507,7 @@ class ProviderRegistry:
                 api_key = _resolve_xai_credential(config)
             else:
                 api_key = _resolve_api_key(config, provider_name)
-            return OpenAICompatProvider(
+            return compat_cls(
                 # The preset's DECLARED vision flag, carried from the catalog. Absent
                 # means False — a preset that says nothing is text-only until proven
                 # otherwise, the same posture /api/models serves to clients.
@@ -588,7 +596,7 @@ class ProviderRegistry:
     def list_providers() -> list[str]:
         """Return all supported provider names."""
         return [
-            "llama_cpp", "ollama", "lm_studio", "vllm", "openai_compatible", "stub", "openai",
+            "llama_cpp", "ollama", "lm_studio", "vllm", "tensorfold", "openai_compatible", "stub", "openai",
             "anthropic", "gemini", "xai", "deepseek", "kimi", "glm", "mimo",
             "qwen", "openrouter",
         ]

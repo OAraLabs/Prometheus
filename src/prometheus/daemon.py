@@ -1049,8 +1049,8 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         report_at_startup(
             config, local_model=model_name, detected_limit=detected_ctx_size,
             registry=backend_registry,
-            # A local server (llama.cpp, Ollama) has a window to detect; a cloud primary has none.
-            local_server=(getattr(provider, "provider_name", "") in ("llama_cpp", "ollama")
+            # A local server (llama.cpp, Ollama, TensorFold) has a window to detect; a cloud primary has none.
+            local_server=(getattr(provider, "provider_name", "") in ("llama_cpp", "ollama", "tensorfold")
                           or hasattr(provider, "detect_context_size")),
         )
     except Exception:  # noqa: BLE001 — a report must never stop a boot
