@@ -5189,17 +5189,19 @@ def create_app(
                 content={"error": "video ingestion disabled "
                                   "(learning.video_ingest.enabled: false)"},
             )
-        vision_model_cfg = dict(vi_cfg.get("vision_model") or {})
-        if not vision_model_cfg.get("model"):
-            return JSONResponse(
-                status_code=503,
-                content={"error": "no vision model configured "
-                                  "(learning.video_ingest.vision_model)"},
-            )
+        # No vision_model block: the LOCAL default (the template's llama_cpp on localhost). A hosted one is
+        # the owner's explicit config, and is named in the response and the log: keyframes are screen pictures.
+        from prometheus.learning.video_ingest.destination import frames_destination, resolve_vision_model
+
+        vision_model_cfg = resolve_vision_model(cfg)
+        destination = frames_destination(vision_model_cfg)
 
         source = str(body.get("source", "")).strip()
         if not source:
             return JSONResponse(status_code=400, content={"error": "source is required"})
+        if destination.hosted:
+            _lr_log.warning("video ingestion of %s: keyframes will go to a HOSTED vision model: %s",
+                            source, destination.describe())
         force = bool(body.get("force", False))
 
         async def _run_ingestion() -> None:
@@ -5246,6 +5248,8 @@ def create_app(
         _video_ingest_tasks.add(task)
         task.add_done_callback(_video_ingest_tasks.discard)
         return {"status": "started", "source": source,
+                "frames_go_to": {"kind": destination.kind, "provider": destination.provider,
+                                 "model": destination.model, "host": destination.host},
                 "note": "a skill draft will appear in /api/learning/skill-drafts "
                         "when processing completes"}
 

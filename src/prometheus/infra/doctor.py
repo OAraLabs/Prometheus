@@ -176,6 +176,35 @@ def check_router(config: dict) -> DiagnosticCheck | None:
     )
 
 
+def check_video_ingest(config: dict | None) -> DiagnosticCheck | None:
+    """Video ingestion: where its keyframes go. None when it is off (nothing to say).
+
+    A keyframe is a picture of the recorded screen, so a HOSTED vision model is a warning, not a note: the same
+    text the boot WARNING carries (``learning/video_ingest/destination.py``), so the two cannot disagree.
+    """
+    from prometheus.learning.video_ingest.destination import (
+        frames_destination,
+        hosted_warning,
+        resolve_vision_model,
+        video_ingest_enabled,
+    )
+
+    if not video_ingest_enabled(config):
+        return None
+    warning = hosted_warning(config)
+    if warning is not None:
+        return DiagnosticCheck(
+            name="Video ingest", category="platform", status="warning", message=warning,
+            fix="Set learning.video_ingest.vision_model to a local server (provider llama_cpp, ollama, ...), "
+                "or set learning.video_ingest.enabled to false.",
+        )
+    dest = frames_destination(resolve_vision_model(config))
+    return DiagnosticCheck(
+        name="Video ingest", category="platform", status="ok",
+        message=f"keyframes stay local: {dest.describe()}",
+    )
+
+
 #: The row both doctors show for the advertised tool set (``oara doctor``'s
 #: extended check adds the count of tools actually offered to the same text).
 ADVERTISED_TOOLS_ROW = "Advertised tools"
@@ -326,6 +355,7 @@ class Doctor:
         checks.append(check_router(self.config))
         checks.append(check_always_loaded(self.config))
         checks.append(check_pause())
+        checks.append(check_video_ingest(self.config))
         checks.append(self._check_data_dir())
         checks.append(self._check_bootstrap_files())
         checks.append(self._check_dependencies())
