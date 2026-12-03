@@ -218,16 +218,25 @@ def _extract_action_record(
         by = bbox_raw.get("y") if bbox_raw.get("y") is not None else bbox_raw.get("top")
         bw = bbox_raw.get("width")
         bh = bbox_raw.get("height")
-        if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (bx, by, bw, bh)):
+        if (
+            isinstance(bx, (int, float))
+            and not isinstance(bx, bool)
+            and isinstance(by, (int, float))
+            and not isinstance(by, bool)
+            and isinstance(bw, (int, float))
+            and not isinstance(bw, bool)
+            and isinstance(bh, (int, float))
+            and not isinstance(bh, bool)
+        ):
             x1 = _norm_coord(bx, viewport_w)
             y1 = _norm_coord(by, viewport_h)
             x2 = _norm_coord(float(bx) + float(bw), viewport_w)
             y2 = _norm_coord(float(by) + float(bh), viewport_h)
-            if None not in (x1, y1, x2, y2):
-                dom_bbox = [x1, y1, x2, y2]  # type: ignore[list-item]
+            if x1 is not None and y1 is not None and x2 is not None and y2 is not None:
+                dom_bbox = [x1, y1, x2, y2]
                 if x_norm is None and y_norm is None:
-                    x_norm = round((x1 + x2) / 2.0, 2)  # type: ignore[operator]
-                    y_norm = round((y1 + y2) / 2.0, 2)  # type: ignore[operator]
+                    x_norm = round((x1 + x2) / 2.0, 2)
+                    y_norm = round((y1 + y2) / 2.0, 2)
     elif isinstance(bbox_raw, (list, tuple)) and len(bbox_raw) == 4:
         vals = [
             _norm_coord(bbox_raw[0], viewport_w),
@@ -336,7 +345,7 @@ def _build_steps(
 def build_cua_trace_from_live_recording(
     recording_id: str,
     actions: Sequence[Mapping[str, Any]],
-    screenshot_paths: Sequence[Path | str],
+    screenshot_paths: Sequence[Path | str] | Mapping[int, Path | str],
     metadata: Mapping[str, Any] | None,
     *,
     blobs_dir: Path,
@@ -345,13 +354,21 @@ def build_cua_trace_from_live_recording(
 ) -> list[CuaTraceStep]:
     """Build ``cua-trace/1`` steps from a ``LiveRecorderService`` upload."""
     meta = metadata or {}
-    vp = meta.get("viewport") if isinstance(meta.get("viewport"), Mapping) else {}
-    vw = float(vp["width"]) if isinstance(vp.get("width"), (int, float)) else None
-    vh = float(vp["height"]) if isinstance(vp.get("height"), (int, float)) else None
+    vp_raw = meta.get("viewport")
+    vp: Mapping[str, Any] = vp_raw if isinstance(vp_raw, Mapping) else {}
+    raw_w = vp.get("width")
+    raw_h = vp.get("height")
+    vw = float(raw_w) if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool) else None
+    vh = float(raw_h) if isinstance(raw_h, (int, float)) and not isinstance(raw_h, bool) else None
     goal = str(meta.get("title") or meta.get("goal") or meta.get("start_url") or recording_id).strip()
 
+    ordered_paths: list[Path | str] = (
+        [screenshot_paths[k] for k in sorted(screenshot_paths)]
+        if isinstance(screenshot_paths, Mapping)
+        else list(screenshot_paths)
+    )
     refs: list[ScreenshotRef | None] = [
-        store_screenshot(p, blobs_dir, base_dir=base_dir) for p in screenshot_paths
+        store_screenshot(p, blobs_dir, base_dir=base_dir) for p in ordered_paths
     ]
     return _build_steps(
         trace_id=recording_id,
