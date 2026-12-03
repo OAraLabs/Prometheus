@@ -20,13 +20,9 @@
 - Do not modify files in reference/
 - Stage files BY NAME. `git add tests/` once swept three unrelated untracked
   files into a provider PR.
-- **Changelog: add a fragment, never edit `CHANGELOG.md`.** Each PR adds
-  `changelog.d/<PR number>.md` (a slug before the number exists) with its
-  entries; `## Unreleased` keeps only its pointer line, and
-  `tests/test_changelog_fragments.py` fails a PR that adds an entry there.
-  The release PR runs `python scripts/changelog.py release <version>`. Why:
-  every PR editing the same Unreleased lines made each later merge conflict.
-  See CONTRIBUTING.md -> "Changelog: one fragment per pull request".
+- **Changelog: add `changelog.d/<PR number>.md`, never edit `CHANGELOG.md`**
+  (shared Unreleased lines made every later merge conflict). See
+  CONTRIBUTING.md -> "Changelog: one fragment per pull request".
 
 Every rule is here; runbooks, history, examples and reference are in [docs/project/](docs/project/README.md).
 
