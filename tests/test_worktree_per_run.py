@@ -204,3 +204,27 @@ def test_wip_reports_the_branch_actually_committed_to(source_repo, tmp_path):
     # the argument branch was never created
     assert subprocess.run(["git", "-C", str(source_repo), "rev-parse", "--verify", "-q",
                            "coding/expected-branch"], capture_output=True).returncode != 0
+
+
+def test_the_runner_ignores_true_in_this_release(capsys):
+    # Disabled in this release: the key ships false, and an owner's `true` is ignored with a
+    # warning so every run takes the full clone. Flip _WORKTREE_PER_RUN_AVAILABLE only with the
+    # cleanup / WIP-save fix.
+    from prometheus.__main__ import _WORKTREE_PER_RUN_AVAILABLE, _worktree_per_run_enabled
+
+    assert _WORKTREE_PER_RUN_AVAILABLE is False
+    assert _worktree_per_run_enabled({}) is False
+    assert _worktree_per_run_enabled({"worktree_per_run": False}) is False
+    assert capsys.readouterr().err == ""
+    assert _worktree_per_run_enabled({"worktree_per_run": True}) is False
+    assert "coding.worktree_per_run is disabled in this release" in capsys.readouterr().err
+
+
+def test_post_merge_acceptance_stays_unwired():
+    # The post-merge acceptance check (blackboard §7) ships with no caller: nothing in src runs
+    # it until the blackboard pieces land with their fixes.
+    src = Path(__file__).parent.parent / "src" / "prometheus"
+    callers = [p.relative_to(src).as_posix() for p in src.rglob("*.py")
+               if "run_post_merge_acceptance" in p.read_text(encoding="utf-8")]
+    callers.remove("coding/acceptance.py")
+    assert callers == []

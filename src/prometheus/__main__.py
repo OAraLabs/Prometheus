@@ -1164,6 +1164,24 @@ async def run_interactive(
 # Coding mode (SPRINT-coding-mode v2) — one sandboxed iterate-to-green run
 # ---------------------------------------------------------------------------
 
+# Worktree per run (coding.worktree_per_run) is DISABLED in this release: its cleanup and
+# uncommitted-work save are not safe yet, so a configured `true` is ignored (with a warning)
+# and the run takes the full-clone path. Flip this only together with that fix.
+_WORKTREE_PER_RUN_AVAILABLE = False
+
+
+def _worktree_per_run_enabled(coding_cfg: dict[str, Any]) -> bool:
+    """Whether this coding run uses a per-run git worktree. Always False in this release."""
+    if coding_cfg.get("worktree_per_run", False) is True and not _WORKTREE_PER_RUN_AVAILABLE:
+        print(
+            "warning: coding.worktree_per_run is disabled in this release and is ignored; "
+            "this run uses a full clone",
+            file=sys.stderr,
+        )
+        return False
+    return coding_cfg.get("worktree_per_run", False) is True
+
+
 def run_coding_task(args) -> int:
     """`oara code` — clone, run the session, print the JSON report.
 
@@ -1259,10 +1277,11 @@ def run_coding_task(args) -> int:
     sandbox_backend = str(coding_cfg.get("sandbox_type", "process"))
     # Worktree per run (experimental, blackboard protocol §5): the run gets
     # its own checkout of the source repo, removed when the run completes.
-    # Off (the shipped default) keeps the full-clone behavior exactly as it
-    # was. The branch still lives in the checkout either way; the report's
-    # sandbox_root names it, and the caller merges from there.
-    worktree_per_run = coding_cfg.get("worktree_per_run", False) is True
+    # Disabled in this release (see _worktree_per_run_enabled): every run
+    # takes the full clone, exactly the old behavior. The branch still lives
+    # in the checkout either way; the report's sandbox_root names it, and the
+    # caller merges from there.
+    worktree_per_run = _worktree_per_run_enabled(coding_cfg)
     # A worktree shares the source's refs; two runs on one source must not
     # share a checkout OR a branch name. The clone path already tolerates a
     # reused task id (its own clone, its own refs); the worktree path makes

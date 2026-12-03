@@ -1174,6 +1174,8 @@ coding:
   # handed a weaker sandbox than you asked for is the one failure mode you
   # would not notice. Pass allow_fallback=True only if you mean best-effort.
   sandbox_type: process
+  # DISABLED IN THIS RELEASE: `true` is ignored with a warning and every run
+  # uses a full clone. What follows describes the experimental feature.
   # Worktree per run (experimental, blackboard protocol §5): each coding run
   # gets its own git WORKTREE of the source repo instead of a full clone,
   # removed when the run completes (every exit path). Two runs on one repo
