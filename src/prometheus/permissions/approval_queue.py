@@ -93,6 +93,13 @@ class PendingAction:
     #: The computer-use extent, when this is a desktop action. Third member of
     #: the structured-target family above; see permissions/computer_extent.py.
     grant_computer_action: "Any | None" = None
+    #: Exact single target id for a per-target tool grant (``kind="tool_target"``), read from the call's own
+    #: arguments (checker.tool_target_to_remember), and the digest of its other arguments the grant is held to.
+    grant_tool_target: str | None = None
+    grant_tool_args_digest: str = ""
+    #: The structured approval card Prometheus built for an Extension's MCP call (checker.build_approval_card;
+    #: the extension's own text inside it is marked untrusted). Owner only: scoped callers never see it.
+    card: "dict[str, Any] | None" = None
     #: THE ARGUMENTS BEING APPROVED, redacted and truncated at the point of
     #: capture. Not decoration: for `type_text` the arguments ARE the decision,
     #: and approving a keystroke without seeing it is not consent. Kept as a
@@ -269,6 +276,23 @@ def derive_grant(
             granted_by=granted_by,
             # An app:verb:delivery extent covers exactly itself. There is no
             # wider version of it to opt into, so `… here` cannot widen it.
+            widened=False,
+            scope=stored_scope_for(verb),
+        )
+
+    if action.grant_tool_target:
+        # Never for a critical request (the owner's lists, or anything else permissions/critical.py names), never
+        # widened, and only with the other arguments the owner saw.
+        if root or scope_widens(verb) or is_critical(action) or not action.grant_tool_args_digest:
+            return None
+        from prometheus.permissions.checker import TOOL_TARGET_KIND
+        return Grant(
+            kind=TOOL_TARGET_KIND,
+            value=action.grant_tool_target,
+            args_digest=action.grant_tool_args_digest,
+            tool_name=action.tool_name,
+            request_id=action.request_id,
+            granted_by=granted_by,
             widened=False,
             scope=stored_scope_for(verb),
         )
@@ -534,7 +558,7 @@ class ApprovalQueue:
         (or it is older than the log). Outlives the pending entry."""
         return self._origins.get(request_id)
 
-    def serialize_pending(self, action: PendingAction) -> dict:
+    def serialize_pending(self, action: PendingAction, *, include_card: bool = True) -> dict:
         """The canonical wire shape of one pending request.
 
         THE one serializer. THREE consumers take this dict — they cannot
@@ -608,6 +632,9 @@ class ApprovalQueue:
             **({"worker_task_id": action.worker_task_id, "session_id": action.session_id,
                 "once_only": True}
                if action.worker_task_id is not None else {}),
+            # Owner-only structured card payload supplied by an Extension.
+            **({"card": action.card}
+               if include_card and action.card is not None else {}),
         }
 
     async def _emit(self, kind: str, payload: dict) -> None:
@@ -671,7 +698,10 @@ class ApprovalQueue:
         grant_file_path: str | None = None,
         grant_command: str | None = None,
         grant_computer_action: Any | None = None,
+        grant_tool_target: str | None = None,
+        card: dict[str, Any] | None = None,
         arguments: dict[str, Any] | None = None,
+        grant_tool_args_digest: str = "",
         *,
         once_only: bool = False,
         worker_task_id: str | None = None,
@@ -730,6 +760,9 @@ class ApprovalQueue:
             grant_file_path=grant_file_path,
             grant_command=grant_command,
             grant_computer_action=grant_computer_action,
+            grant_tool_target=grant_tool_target,
+            grant_tool_args_digest=grant_tool_args_digest,
+            card=card,
             # Redacted and truncated HERE, once, at the point the request is
             # created — so every surface (Telegram, Beacon's card, the audit
             # row) renders the same already-safe mapping and none of them can
@@ -838,6 +871,9 @@ class ApprovalQueue:
             raise
         finally:
             self.pending.pop(request_id, None)
+        if action._result == ApprovalResult.APPROVED:
+            from prometheus.engine.tool_context import APPROVAL_REQUEST_ID
+            APPROVAL_REQUEST_ID.set((action.tool_name, request_id))
         return action._result
 
     async def _withdraw_asker_gone(self, request_id: str) -> None:
@@ -1008,6 +1044,7 @@ class ApprovalQueue:
         await self._emit("approval_resolved", {
             "request_id": request_id, "resolution": "approved", "scope": scope,
             "approved_by": by.to_record(),
+            "answered_on": by.answered_on,
         })
         return True
 
@@ -1032,6 +1069,7 @@ class ApprovalQueue:
         await self._emit("approval_resolved", {
             "request_id": request_id, "resolution": "denied",
             "denied_by": by.to_record(),
+            "answered_on": by.answered_on,
         })
         return True
 
@@ -1188,8 +1226,8 @@ class ApprovalQueues:
     def _for(self, action: PendingAction) -> Any:
         return self.owner_of(action.request_id) or self._queues[0]
 
-    def serialize_pending(self, action: PendingAction) -> dict:
-        return self._for(action).serialize_pending(action)
+    def serialize_pending(self, action: PendingAction, *, include_card: bool = True) -> dict:
+        return self._for(action).serialize_pending(action, include_card=include_card)
 
     def expires_at(self, action: PendingAction) -> float:
         return self._for(action).expires_at(action)

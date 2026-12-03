@@ -2730,6 +2730,12 @@ class WebSocketBridge:
         if not self._clients:
             return
         raw = json.dumps(event)
+        # An approval card (an Extension's call, checker.build_approval_card) is the owner's, as on GET
+        # /api/approvals: a scoped socket gets the frame without it.
+        payload = event.get("payload")
+        raw_scoped = (json.dumps({**event, "payload": {k: v for k, v in payload.items() if k != "card"}})
+                      if event.get("type") == "approval_pending" and isinstance(payload, dict) and "card" in payload
+                      else raw)
         dead: list[Any] = []
         # SNAPSHOT. `await ws.send(...)` below yields to the event loop, and
         # `_handler` mutates this very set on both sides of a connection's
@@ -2748,8 +2754,14 @@ class WebSocketBridge:
         for ws in tuple(self._clients):
             if not self._wants(ws, event):
                 continue  # subscribed elsewhere — a skip, never a drop
+            frame = raw
+            if raw_scoped is not raw:
+                try:
+                    frame = raw if self._scope(ws).unrestricted else raw_scoped
+                except Exception:                          # noqa: BLE001 - unknown scope: the narrower frame
+                    frame = raw_scoped
             try:
-                await ws.send(raw)
+                await ws.send(frame)
             except Exception as exc:
                 dead.append(ws)
                 self._frames_dropped += 1

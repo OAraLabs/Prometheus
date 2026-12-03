@@ -29,10 +29,11 @@ _NO_STORE = {"Cache-Control": "no-store"}
 TRACE_EXPORT_MAX_LIMIT = 500
 
 
-def _err(status_code: int, code: str, message: str) -> JSONResponse:
+def _err(status_code: int, code: str, message: str, *, upstream_status: int | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
-        content={"error": code, "detail": message},
+        content={"error": code, "detail": message,
+                 **({"upstream_status": upstream_status} if upstream_status is not None else {})},
         headers=_NO_STORE,
     )
 
@@ -174,7 +175,24 @@ def register_extension_routes(
         try:
             data = await reg.fetch_status(entry, client=_get_client())
         except ExtensionUnavailable as exc:
-            return _err(exc.status_code, exc.code, str(exc))
+            return _err(exc.status_code, exc.code, str(exc), upstream_status=exc.upstream_status)
+        return JSONResponse(content=data, headers=_NO_STORE)
+
+    @app.get("/api/extensions/{name}/v1/{subpath:path}")
+    async def extension_read_subpath(name: str, subpath: str, request: Request) -> JSONResponse:
+        entry = reg.get(name)
+        if entry is None or not entry.enabled:
+            return _err(404, "extension_not_found", f"unknown or disabled extension {name!r}")
+        params = dict(request.query_params)
+        try:
+            data = await reg.fetch_read_subpath(
+                entry,
+                subpath,
+                query_params=params or None,
+                client=_get_client(),
+            )
+        except ExtensionUnavailable as exc:
+            return _err(exc.status_code, exc.code, str(exc), upstream_status=exc.upstream_status)
         return JSONResponse(content=data, headers=_NO_STORE)
 
     @app.post("/api/extensions/{name}/control/intent")
@@ -191,7 +209,7 @@ def register_extension_routes(
         try:
             status_code, resp = await reg.post_control(entry, "intent", body, client=_get_client())
         except ExtensionUnavailable as exc:
-            return _err(exc.status_code, exc.code, str(exc))
+            return _err(exc.status_code, exc.code, str(exc), upstream_status=exc.upstream_status)
         return JSONResponse(status_code=status_code, content=resp, headers=_NO_STORE)
 
     @app.post("/api/extensions/{name}/control/confirm")
@@ -210,7 +228,7 @@ def register_extension_routes(
         try:
             status_code, resp = await reg.post_control(entry, "confirm", body, client=_get_client())
         except ExtensionUnavailable as exc:
-            return _err(exc.status_code, exc.code, str(exc))
+            return _err(exc.status_code, exc.code, str(exc), upstream_status=exc.upstream_status)
         return JSONResponse(status_code=status_code, content=resp, headers=_NO_STORE)
 
     return reg
