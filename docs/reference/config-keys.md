@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **485** of
+Every key in `config/prometheus.yaml.default` — **490** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -273,6 +273,11 @@ none either — the key is documented so its absence is visible.
 | `learning.video_ingest.vision_model.provider` | `llama_cpp` |
 | `learning.video_ingest.vision_model.base_url` | `http://localhost:8080` |
 | `learning.video_ingest.vision_model.model` | `gemma-4` |
+| `learning.cua_trace` | *(section)* |
+| `learning.cua_trace.enabled` | `False` |
+| `learning.cua_trace.capture_screenshots` | `False` |
+| `learning.cua_trace.expiry_days` | `14` |
+| `learning.cua_trace.root_dir` | `` |
 | `trajectory_export` | *(section)* |
 | `trajectory_export.enabled` | `False` |
 | `trajectory_export.interval_seconds` | `86400` |
