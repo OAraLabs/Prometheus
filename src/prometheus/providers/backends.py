@@ -95,12 +95,12 @@ NAME_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 #: What ``api_key_env`` must look like: the NAME of an environment variable, never the key itself.
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
-#: Providers whose server can be started with a key (llama.cpp's ``--api-key``). Ollama has none of its own.
-KEYED_PROVIDERS = frozenset({"llama_cpp"})
+#: Providers whose server can be started with a key (llama.cpp and TensorFold's ``--api-key``). Ollama has none of its own.
+KEYED_PROVIDERS = frozenset({"llama_cpp", "tensorfold"})
 
 #: Provider names this registry knows how to probe. Anything else is refused
 #: at load: a "backend" the registry cannot ask is a URL, not a backend.
-LOCAL_PROVIDERS = frozenset({"llama_cpp", "ollama"})
+LOCAL_PROVIDERS = frozenset({"llama_cpp", "ollama", "tensorfold"})
 
 #: Names a backend may not take even when the grammar allows them: the cloud
 #: preset commands, their aliases, and the routing commands whose meaning
@@ -332,7 +332,11 @@ class BackendRegistry:
         model_cfg = config.get("model") or {}
         primary_provider = str(model_cfg.get("provider") or "llama_cpp")
         if primary_provider in LOCAL_PROVIDERS:
-            default_url = "http://localhost:8080" if primary_provider == "llama_cpp" else "http://localhost:11434"
+            default_url = (
+                "http://localhost:8080" if primary_provider == "llama_cpp"
+                else "http://localhost:8080/v1" if primary_provider == "tensorfold"
+                else "http://localhost:11434"
+            )
             specs.append(BackendSpec(
                 name=PRIMARY_NAME,
                 provider=primary_provider,
@@ -554,7 +558,13 @@ def get_registry() -> BackendRegistry | None:
 
 
 #: Local engines by the name a person knows them by, for a row's label ("llama.cpp · Qwen3.8-27B").
-ENGINE_NAMES = {"llama_cpp": "llama.cpp", "ollama": "Ollama", "lm_studio": "LM Studio", "vllm": "vLLM"}
+ENGINE_NAMES = {
+    "llama_cpp": "llama.cpp",
+    "ollama": "Ollama",
+    "lm_studio": "LM Studio",
+    "vllm": "vLLM",
+    "tensorfold": "TensorFold",
+}
 
 
 def _short_model(identity: str | None) -> str | None:
@@ -594,6 +604,8 @@ async def probe_backend(spec: BackendSpec, timeout_s: float) -> BackendStatus:
             await _probe_llama_cpp(client, spec, st)
         elif spec.provider == "ollama":
             await _probe_ollama(client, spec, st)
+        elif spec.provider == "tensorfold":
+            await _probe_tensorfold(client, spec, st)
         else:  # pragma: no cover - refused at validation
             st.error = f"no probe for provider {spec.provider!r}"
             return st
@@ -697,4 +709,48 @@ async def _probe_ollama(client: Any, spec: BackendSpec, st: BackendStatus) -> No
     st.n_ctx = loaded_ctx.get(target) if target else None
     # `ok` = the server answered. A missing model is reported in `error` but the
     # box is up — the distinction /backends needs to show.
+    st.ok = True
+
+
+async def _probe_tensorfold(client: Any, spec: BackendSpec, st: BackendStatus) -> None:
+    """Probe a TensorFold server via ``GET /v1/models``.
+
+    TensorFold serves ``id``, ``owned_by: "tensorfold"``, ``context_length`` /
+    ``max_model_len``, and ``capabilities`` (including ``vision``) on every
+    model entry. Both bare origins (``http://host:8080``) and ``/v1`` URLs
+    (``http://host:8080/v1``) are accepted via :func:`models_url`.
+    """
+    from prometheus.providers.openai_compat import models_url
+
+    models_resp = await client.get(models_url(spec.base_url))
+    models_resp.raise_for_status()
+    raw_data = (models_resp.json() or {}).get("data") or []
+    entries = [m for m in raw_data if isinstance(m, Mapping)]
+    ids = tuple(str(m.get("id") or "") for m in entries if m.get("id"))
+    st.available_models = ids
+    st.loaded_models = ids
+
+    target = spec.model or (ids[0] if ids else None)
+    st.model = target
+    entry: Mapping[str, Any] | None = None
+    if target:
+        for m in entries:
+            if str(m.get("id") or "") == target:
+                entry = m
+                break
+        if entry is None and ids:
+            st.error = f"configured model {target!r} is not served on this TensorFold server"
+    if entry is None and entries:
+        entry = entries[0]
+
+    if entry is not None:
+        raw_ctx = entry.get("context_length") or entry.get("max_model_len")
+        if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+            st.n_ctx = raw_ctx
+        caps = entry.get("capabilities")
+        if isinstance(caps, Mapping):
+            if "vision" in caps:
+                st.vision = bool(caps.get("vision"))
+            st.extra["capabilities"] = dict(caps)
+
     st.ok = True
