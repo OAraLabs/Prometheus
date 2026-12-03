@@ -28,7 +28,9 @@ from prometheus.permissions.checker import (
 )
 from prometheus.gateway.commands import approve_detail
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult
-from prometheus.web.server import create_app
+
+pytest.importorskip("fastapi")
+from prometheus.web.server import create_app  # noqa: E402
 
 
 class _PreviewServer:
