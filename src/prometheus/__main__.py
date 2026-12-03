@@ -110,10 +110,18 @@ def _llama_headers(model_cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def _detect_served_model(model_cfg: dict[str, Any]) -> str | None:
-    """The model the configured llama.cpp server reports at /v1/models, or None."""
+    """The model the configured local server (llama.cpp / TensorFold) reports at /v1/models, or None."""
     import httpx as _httpx
-    base_url = str(model_cfg.get("base_url", "http://localhost:8080"))
-    url = f"{base_url.rstrip('/')}/v1/models"
+    from prometheus.providers.openai_compat import models_url
+    from prometheus.providers.registry import resolve_model_base_url
+
+    if model_cfg.get("provider", "llama_cpp") == "llama_cpp":
+        base_url = str(model_cfg.get("base_url", "http://localhost:8080"))
+    else:
+        # TensorFold's own default (:8080/v1) and TENSORFOLD_BASE_URL live with the other local
+        # OpenAI-compatible servers in LOCAL_OPENAI_COMPAT_DEFAULTS; resolve them there.
+        base_url = resolve_model_base_url(model_cfg)
+    url = models_url(base_url)
     try:
         resp = _httpx.get(url, timeout=10.0, headers=_llama_headers(model_cfg))
         resp.raise_for_status()
@@ -1208,7 +1216,7 @@ def run_coding_task(args) -> int:
     # model ""). The name reaches the adapter, the session and every
     # telemetry row of the run. An unreachable server keeps the hint, as the
     # CLI does; Ollama serves the name it is asked for, so nothing to detect.
-    if model_cfg.get("provider", "llama_cpp") == "llama_cpp":
+    if model_cfg.get("provider", "llama_cpp") in ("llama_cpp", "tensorfold"):
         model_name = _detect_model_or_fallback(model_cfg, model_name)
         model_cfg["model"] = model_name
     # And the served template's verdict, read the way the interactive CLI reads
@@ -1249,6 +1257,17 @@ def run_coding_task(args) -> int:
     # threaded to this call is a setting that silently does nothing.
     coding_cfg = config.get("coding", {}) or {}
     sandbox_backend = str(coding_cfg.get("sandbox_type", "process"))
+    # Worktree per run (experimental, blackboard protocol §5): the run gets
+    # its own checkout of the source repo, removed when the run completes.
+    # Off (the shipped default) keeps the full-clone behavior exactly as it
+    # was. The branch still lives in the checkout either way; the report's
+    # sandbox_root names it, and the caller merges from there.
+    worktree_per_run = coding_cfg.get("worktree_per_run", False) is True
+    # A worktree shares the source's refs; two runs on one source must not
+    # share a checkout OR a branch name. The clone path already tolerates a
+    # reused task id (its own clone, its own refs); the worktree path makes
+    # the per-run branch unique the same way the sandbox instance id is.
+    branch_suffix = f"-{_uuid4().hex[:8]}" if worktree_per_run else ""
     # The model's commands in this run (code_run, and the acceptance command
     # that runs its code) go behind the bash tool's floors — the security
     # section of THIS config, not whatever a default path search finds.
@@ -1263,6 +1282,7 @@ def run_coding_task(args) -> int:
             task_id=sandbox_instance_id,
             network_isolation=bool(coding_cfg.get("network_isolation", False)),
             image=coding_cfg.get("docker_image") or None,
+            worktree=worktree_per_run,
         )
     except Exception as exc:
         # A requested-but-unavailable backend raises rather than degrading, so
@@ -1312,6 +1332,7 @@ def run_coding_task(args) -> int:
         # Telemetry v2: the run every episode's turn belongs to. The instance
         # id, not the task id, which a caller may reuse (audit Q2).
         coding_run_id=sandbox_instance_id,
+        branch_suffix=branch_suffix,
     )
     # A coding run must ALWAYS emit a JSON report and a verdict exit code —
     # an uncaught exception mid-run (a model-output edge case, a provider
@@ -1360,6 +1381,38 @@ def run_coding_task(args) -> int:
                 file=sys.stderr,
             )
             _tb2.print_exc()
+        # Worktree per run: remove the checkout when the run completes, on
+        # EVERY exit path (this finally is the same one that releases the
+        # sandbox). Uncommitted work is NEVER discarded: remove_run_worktree
+        # first commits any dirty state as a WIP commit on the branch the
+        # worktree is on (the run's branch; a failed/stopped/timed-out run
+        # may not have reached the session's artifact commit) and names the
+        # branch here; if it cannot save the work, the checkout is left in
+        # place. Never fatal: a cleanup failure must not replace the run's
+        # verdict.
+        if worktree_per_run:
+            from prometheus.coding.sandbox import remove_run_worktree
+            try:
+                removed, wip_branch = remove_run_worktree(args.repo, sandbox.root)
+                if wip_branch:
+                    print(
+                        f"note: uncommitted work preserved as a WIP commit on "
+                        f"branch {wip_branch} in the source repo",
+                        file=sys.stderr,
+                    )
+                if not removed:
+                    print(
+                        f"warning: run worktree left in place at {sandbox.root} "
+                        f"(cleanup refused or work could not be saved)",
+                        file=sys.stderr,
+                    )
+            except Exception:  # noqa: BLE001 — reported, never fatal
+                import traceback as _tb3
+                print(
+                    f"warning: worktree cleanup failed for task {task_id} at {sandbox.root}",
+                    file=sys.stderr,
+                )
+                _tb3.print_exc()
 
 
 # ---------------------------------------------------------------------------
@@ -2164,16 +2217,17 @@ def main() -> None:
     # Build components
     provider, model_name = create_provider(model_cfg)
 
-    # The model a llama.cpp server serves is the one it was started with —
-    # one per process. Read it; a different name asked for explicitly is
+    # The model a single-model local server (llama.cpp / TensorFold) serves is the one it
+    # was started with — one per process. Read it; a different name asked for explicitly is
     # REFUSED, never run under the asked-for name (it used to be overwritten
     # silently, so `--model qwen3.8-max` ran the local GGUF).
-    if model_cfg.get("provider", "llama_cpp") in ("llama_cpp",):
+    local_single_provider = model_cfg.get("provider", "llama_cpp")
+    if local_single_provider in ("llama_cpp", "tensorfold"):
         served = _detect_served_model(model_cfg)
         if explicit_model and served and served != explicit_model:
             print(
-                f"error: model {explicit_model!r} is not what the llama_cpp server serves "
-                f"({served!r}); llama.cpp serves one model per process, so the request "
+                f"error: model {explicit_model!r} is not what the {local_single_provider} server serves "
+                f"({served!r}); {local_single_provider} serves one model per process, so the request "
                 f"would run {served!r} under another name. Leave --model off to use the "
                 f"served model, or pass --route with a route that serves "
                 f"{explicit_model!r} (see GET /api/models).",

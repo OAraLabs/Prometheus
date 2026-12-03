@@ -200,7 +200,7 @@ context:
   # generous one: over-budgeting cloud fails LOUD (a 400 naming the real
   # limit) while under-budgeting fails SILENT (early compaction quietly
   # summarising context that did not need it).
-  # A model whose window its vendor documents (grok-4.5, kimi-k2.6:
+  # A model whose window its vendor documents (grok-4.7, kimi-k2.6:
   # context/budget.py KNOWN_CLOUD_WINDOWS) is budgeted at that window instead,
   # never above this value. Any other model on this default is named in one
   # WARNING, and /api/status says `fallback: true`.
@@ -941,7 +941,7 @@ router:
 # pre-4.6 aliases resolve server-side; 4.6+ IDs (claude-sonnet-5-5) are
 # already dateless pinned snapshots. For
 # OpenAI / Gemini / xAI use the model name the provider exposes
-# (e.g. gpt-5.6-luna, gemini-3.8-flash, grok-4.5).
+# (e.g. gpt-5.6-luna, gemini-3.8-flash, grok-4.7).
 #
 # COST NOTE: a model with no row in src/prometheus/telemetry/cost.py PRICING
 # still runs — it just cannot be priced, and /status will say so rather than
@@ -966,7 +966,7 @@ slash_commands:
   xai:
     provider: xai
     api_key_env: XAI_API_KEY
-    model: grok-4.5    # request EXPLICITLY: grok-3/grok-4 aliases serve grok-4.3
+    model: grok-4.7    # request EXPLICITLY: grok-3/grok-4 aliases serve grok-4.3
   # CLOUD EXPANSION (2026-07) — /deepseek /kimi /glm /mimo. Same rules as
   # above: the command only works once the key env var is in
   # ~/.config/prometheus/env and the daemon has been restarted.
@@ -1174,6 +1174,19 @@ coding:
   # handed a weaker sandbox than you asked for is the one failure mode you
   # would not notice. Pass allow_fallback=True only if you mean best-effort.
   sandbox_type: process
+  # Worktree per run (experimental, blackboard protocol §5): each coding run
+  # gets its own git WORKTREE of the source repo instead of a full clone,
+  # removed when the run completes (every exit path). Two runs on one repo
+  # no longer share a checkout; the per-run branch name gets a unique suffix
+  # because worktrees share the source's refs. The sandbox wrapper (process /
+  # bwrap / docker) is the same either way. Off: the full-clone behavior
+  # exactly as before. The worktree shares the source's OBJECT STORE — the
+  # isolation is the checkout, not the objects; choose docker/bwrap when the
+  # run must not reach the source's files at all. Removal NEVER discards
+  # uncommitted work: any dirty state at run end (a failed, stopped or
+  # timed-out run) is committed as a WIP commit on the run's branch and
+  # named on stderr; if it cannot be saved, the checkout is left in place.
+  worktree_per_run: false
   sandbox_dir: "~/.prometheus/coding/sandboxes/"
   max_task_duration_minutes: 120
   max_iterations: 50

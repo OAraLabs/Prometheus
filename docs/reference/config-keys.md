@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **484** of
+Every key in `config/prometheus.yaml.default` — **485** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -213,7 +213,7 @@ none either — the key is documented so its absence is visible.
 | `slash_commands.xai` | *(section)* |
 | `slash_commands.xai.provider` | `xai` |
 | `slash_commands.xai.api_key_env` | `XAI_API_KEY` |
-| `slash_commands.xai.model` | `grok-4.5` |
+| `slash_commands.xai.model` | `grok-4.7` |
 | `slash_commands.deepseek` | *(section)* |
 | `slash_commands.deepseek.provider` | `deepseek` |
 | `slash_commands.deepseek.api_key_env` | `DEEPSEEK_API_KEY` |
@@ -286,6 +286,7 @@ none either — the key is documented so its absence is visible.
 | `coding` | *(section)* |
 | `coding.enabled` | `False` |
 | `coding.sandbox_type` | `process` |
+| `coding.worktree_per_run` | `False` |
 | `coding.sandbox_dir` | `~/.prometheus/coding/sandboxes/` |
 | `coding.max_task_duration_minutes` | `120` |
 | `coding.max_iterations` | `50` |

@@ -10,7 +10,8 @@ Prometheus talks to any inference server over HTTP; localhost or remote, it does
 
 - **llama.cpp** (`provider: llama_cpp`, default port 8080) — the first-class backend. This is the only backend that gets **GBNF grammar enforcement**: when the server isn't parsing the model's tool calls natively (adapter tier `full`, or a round that forces a tool), Prometheus sends a grammar, so tool calls are constrained while the model is still generating. Models the server parses natively (tier `light`) send their tools in the request and get no Prometheus grammar. Controlled by `model.grammar_enforcement: true` (the default). The loaded model is auto-detected from the server at startup — swap the GGUF, restart, done. A llama-server started with `--api-key` works too: put the key in the env file and name its variable in `model.api_key_env` (or a backend's `api_key_env`); it is sent as a bearer token on every request, and never logged. Without one, no `Authorization` header is sent.
 - **Ollama** (`provider: ollama`, default port 11434) — fully supported. A fallback model, Ollama or any other, is set under `model.fallback`.
-- **LM Studio, vLLM, LiteLLM, Together, …** — anything that serves the OpenAI-compatible chat API works: use `provider: openai` with a `base_url` pointing at it. `oara setup` probes the standard ports for all four local servers (llama.cpp :8080, Ollama :11434, LM Studio :1234, vLLM :8000) and writes the config for whichever it finds.
+- **TensorFold** (`provider: tensorfold`, default port 8080) — native Zig inference engine for Apple Silicon (Metal) and NVIDIA CUDA. Speaks the OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`), reports `owned_by: "tensorfold"` plus its served `context_length` and `capabilities` so setup and `backends:` disambiguate it cleanly from `llama-server` on `:8080`. Supports optional `--api-key` / `TENSORFOLD_API_KEY` via `api_key_env` and `TENSORFOLD_BASE_URL` overrides.
+- **LM Studio, vLLM, LiteLLM, Together, …** — anything that serves the OpenAI-compatible chat API works: use `provider: lm_studio`, `provider: vllm`, or `provider: openai_compatible` with a `base_url` pointing at it. `oara setup` probes the standard ports for local servers (llama.cpp or TensorFold :8080, Ollama :11434, LM Studio :1234, vLLM :8000) and writes the config for whichever it finds.
 
 ### Multi-machine setups
 
@@ -52,11 +53,11 @@ backend_probe:
   timeout_s: 5.0   # per backend
 ```
 
-What a probe records, per backend: the served model (llama.cpp `/props` + `/v1/models`; ollama `/api/tags`, `/api/ps`, `/api/show`), the **reported** context window, **detected** vision, latency, and `changed_at` — set when a box starts serving a different model than it did last time, so a llama-server restarted onto another GGUF is known at the next read rather than the next daemon restart. A failed probe keeps the last good facts visible and flips `ok` with the error; a backend nothing has asked yet says `probed: false`, which is different from down.
+What a probe records, per backend: the served model (llama.cpp `/props` + `/v1/models`; ollama `/api/tags`, `/api/ps`, `/api/show`; TensorFold `/v1/models`), the **reported** context window, **detected** vision, latency, and `changed_at` — set when a box starts serving a different model than it did last time, so a llama-server restarted onto another GGUF is known at the next read rather than the next daemon restart. A failed probe keeps the last good facts visible and flips `ok` with the error; a backend nothing has asked yet says `probed: false`, which is different from down.
 
 Where it shows: `/backends` on every chat surface and in Beacon (`refresh` forces a re-probe), `GET /api/backends` (`?refresh=1`), `POST /api/backends/{name}/probe`, and the `backends` block on `/api/status` — cache only there, so a status call never waits on a dead box.
 
-Names become slash commands, so they follow Telegram's grammar (`[a-z0-9_]{1,32}`) and may not collide with a cloud preset or a built-in command. A bad entry is refused with its reason — logged at boot and listed by `/backends` — and the rest still load. Only `llama_cpp` and `ollama` are backends; cloud providers are slash-command presets.
+Names become slash commands, so they follow Telegram's grammar (`[a-z0-9_]{1,32}`) and may not collide with a cloud preset or a built-in command. A bad entry is refused with its reason — logged at boot and listed by `/backends` — and the rest still load. Only `llama_cpp`, `ollama`, and `tensorfold` are backends; cloud providers are slash-command presets.
 
 One thing the registry deliberately does not do: it never changes what a box serves. llama-server is one model per process, and swapping it is a restart of that box's service, outside Prometheus. `/4090` points a chat at the box; what the box serves is the box's business, and the registry reports it.
 
@@ -93,7 +94,7 @@ Every cloud provider except Anthropic rides the same OpenAI-compatible wire form
 | OpenAI | `openai` | `OPENAI_API_KEY` | `gpt-5.6-luna` |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-4-5-20251001` |
 | Google Gemini | `gemini` | `GEMINI_API_KEY` | `gemini-3.5-flash-lite` |
-| xAI (Grok) | `xai` | `XAI_API_KEY` *or* SuperGrok OAuth | `grok-4.5` |
+| xAI (Grok) | `xai` | `XAI_API_KEY` *or* SuperGrok OAuth | `grok-4.7` |
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | Kimi (Moonshot) | `kimi` | `MOONSHOT_API_KEY` | `kimi-k2.6` |
 | GLM (Z.ai / Zhipu) | `glm` | `ZAI_API_KEY` | `glm-5.3` |
@@ -109,7 +110,7 @@ Every cloud provider except Anthropic rides the same OpenAI-compatible wire form
 
 The defaults live in `src/prometheus/providers/registry.py` (`CLOUD_DEFAULTS`) and carry some hard-won footnotes:
 
-- **xAI** — `grok-4.5` is requested *explicitly* because the `grok-3` / `grok-4` / `grok-latest` aliases currently serve grok-4.3.
+- **xAI** — `grok-4.7` is requested *explicitly* because the `grok-3` / `grok-4` / `grok-latest` aliases currently serve grok-4.3.
 - **DeepSeek** — the legacy `deepseek-chat` / `deepseek-reasoner` aliases are deprecated as of 2026-07-24; the defaults use V4 names. The reasoning flagship is `deepseek-v4-pro` if you want to pin it.
 - **Kimi** — the default base URL is the international endpoint (`api.moonshot.ai`). A separate CN endpoint (`api.moonshot.cn`) exists with *separate keys*; set `base_url` in config if your key is CN-issued.
 - **Qwen** — the default is Alibaba's international **pay-as-you-go** endpoint (`dashscope-intl.aliyuncs.com/compatible-mode/v1`), which takes an ordinary `sk-` Model Studio key. Alibaba also sells subscription plans (Token Plan, Coding Plan) on *different hosts with different keys* — per their docs the key/base-URL pairs "are completely isolated and must be used in matching pairs", and plan keys are limited to **interactive use in programming tools and agents**, explicitly not automated scripts, application backends, or other non-interactive callers. Point `slash_commands.qwen.base_url` at a plan endpoint only if your usage fits that scope; unattended paths (cron, briefings, evals, autonomous loops) do not. `QWEN_API_KEY` is deliberately separate from `DASHSCOPE_API_KEY`, which is the WAN image backend on another host.
@@ -162,7 +163,7 @@ slash_commands:
   xai:
     provider: xai
     api_key_env: XAI_API_KEY
-    model: grok-4.5             # request explicitly — grok-3/grok-4 aliases serve grok-4.3
+    model: grok-4.7             # request explicitly — grok-3/grok-4 aliases serve grok-4.3
   deepseek:
     provider: deepseek
     api_key_env: DEEPSEEK_API_KEY
@@ -247,9 +248,9 @@ A leading token is read as a model **only** when it exactly matches one of the l
 
 The same list flattens into `GET /api/models`, so Beacon's model picker shows one entry per model with no Beacon change. The default keeps the bare preset key (`qwen`); alternates get `qwen:<model>`.
 
-Built-in lists ship for every preset except xAI, and are deliberately short — only names verified against provider docs, because a wrong name is a runtime 404 that looks like a Prometheus bug. **Your `models:` list replaces the built-in one entirely**, so a provider shipping something new is a config edit and a restart, never a release. Each list holds what the provider's own model-list page carried when it was last refreshed (2026-09-21). A model in the list without a price row still runs — `/status` reports its tokens as unpriced rather than as $0.00.
+Built-in lists ship for every preset, and are deliberately short — only names verified against provider docs, because a wrong name is a runtime 404 that looks like a Prometheus bug. **Your `models:` list replaces the built-in one entirely**, so a provider shipping something new is a config edit and a restart, never a release. Each list holds what the provider's own model-list page carried when it was last refreshed (2026-09-21). A model in the list without a price row still runs — `/status` reports its tokens as unpriced rather than as $0.00.
 
-xAI is intentionally single-entry: `grok-3` / `grok-4` / `grok-4-latest` are all silently served as grok-4.3, so offering them would be offering models you do not actually get.
+xAI lists only exact names a probe saw served as themselves: `grok-4.7` (the default) and `grok-4.5` (both checked 2026-12-02 on the SuperGrok OAuth surface). `grok-3` / `grok-4` / `grok-4-latest` are all silently served as grok-4.3, so offering them would be offering models you do not actually get.
 
 Discovery-by-API was considered and rejected: xAI returns 403 on `GET /v1/models` for standard SuperGrok subscribers even though chat completions work, so enumeration cannot be relied on across providers. The list is configured, not enumerated.
 
