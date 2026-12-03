@@ -862,7 +862,7 @@
      "rows": [
       [
        "desktop:parity-compact",
-       "Memory Game First Word",
+       "Memory Game Amber",
        "<time>"
       ]
      ]
@@ -1345,12 +1345,12 @@
        "context_compaction_noop",
        {
         "$json": {
-         "calibration": 1.114,
-         "over_by": 6837,
+         "calibration": 1.113,
+         "over_by": 6829,
          "session_id": "desktop:parity-compact",
          "span_messages": 2,
          "threshold": 655,
-         "tokens_before": 7492,
+         "tokens_before": 7484,
          "tokens_before_estimated": 6726,
          "trigger": "threshold"
         }
@@ -1365,9 +1365,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6837,
+         "over_by": 6829,
          "session_id": "desktop:parity-compact",
-         "tokens": 7492
+         "tokens": 7484
         }
        },
        "context_compactor",
@@ -1380,9 +1380,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6853,
+         "over_by": 6833,
          "session_id": "desktop:parity-compact",
-         "tokens": 7508
+         "tokens": 7488
         }
        },
        "context_compactor",
@@ -1395,12 +1395,12 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.114,
+         "calibration": 1.113,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
          "duration_ms": "<ms>",
-         "over_by": 6853,
+         "over_by": 6833,
          "session_id": "desktop:parity-compact",
          "span_messages": 4,
          "summarizer_input_omitted": 0,
@@ -1408,8 +1408,8 @@
          "target": 458,
          "threshold": 655,
          "threshold_source": "global pct",
-         "tokens_after": 7508,
-         "tokens_before": 7522,
+         "tokens_after": 7488,
+         "tokens_before": 7514,
          "tokens_before_estimated": 6753,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
@@ -1425,9 +1425,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6849,
+         "over_by": 6833,
          "session_id": "desktop:parity-compact",
-         "tokens": 7504
+         "tokens": 7488
         }
        },
        "context_compactor",
@@ -1445,7 +1445,7 @@
          "chunks": 1,
          "converged": false,
          "duration_ms": "<ms>",
-         "over_by": 6849,
+         "over_by": 6833,
          "session_id": "desktop:parity-compact",
          "span_messages": 6,
          "summarizer_input_omitted": 0,
@@ -1453,8 +1453,8 @@
          "target": 458,
          "threshold": 655,
          "threshold_source": "global pct",
-         "tokens_after": 7504,
-         "tokens_before": 7551,
+         "tokens_after": 7488,
+         "tokens_before": 7547,
          "tokens_before_estimated": 6782,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
@@ -2169,13 +2169,13 @@
          "stop_reason": "stop"
         }
        },
-       7462,
+       7454,
        3,
        0,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5454,
+       5410,
        null,
        "<node>",
        "local",
@@ -2185,33 +2185,6 @@
       ],
       [
        "<uuid:37>",
-       "<time>",
-       "session_titles",
-       "generate",
-       "<ms>",
-       "success",
-       {
-        "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-         "stop_reason": "stop"
-        }
-       },
-       82,
-       5,
-       null,
-       "desktop:parity-compact",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       0,
-       78,
-       null,
-       "<node>",
-       "local",
-       null,
-       "llama_cpp",
-       null
-      ],
-      [
-       "<uuid:38>",
        "<time>",
        "agent_loop",
        "tool_advertisement",
@@ -2243,6 +2216,33 @@
        null
       ],
       [
+       "<uuid:38>",
+       "<time>",
+       "session_titles",
+       "generate",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       82,
+       4,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       15,
+       null,
+       "<node>",
+       "local",
+       null,
+       "llama_cpp",
+       null
+      ],
+      [
        "<uuid:10>",
        "<time>",
        "agent_loop",
@@ -2255,13 +2255,13 @@
          "stop_reason": "stop"
         }
        },
-       7492,
+       7484,
        3,
        0,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7464,
+       7456,
        null,
        "<node>",
        "local",
@@ -2315,11 +2315,11 @@
           "session_id": "desktop:parity-compact",
           "span_messages": 4
          },
-         "output_chars": 125
+         "output_chars": 81
         }
        },
        129,
-       35,
+       27,
        null,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -2345,13 +2345,13 @@
          "stop_reason": "stop"
         }
        },
-       7506,
+       7490,
        3,
        0,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5451,
+       5410,
        null,
        "<node>",
        "local",
@@ -2405,11 +2405,11 @@
           "session_id": "desktop:parity-compact",
           "span_messages": 6
          },
-         "output_chars": 115
+         "output_chars": 68
         }
        },
        150,
-       34,
+       20,
        null,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -2435,13 +2435,13 @@
          "stop_reason": "stop"
         }
        },
-       7505,
+       7483,
        8,
        0,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5458,
+       5442,
        null,
        "<node>",
        "local",
@@ -2583,7 +2583,7 @@
        "<time>",
        "<time>",
        1,
-       7462,
+       7454,
        3,
        {
         "$json": [
@@ -2611,7 +2611,7 @@
        "<time>",
        "<time>",
        1,
-       7492,
+       7484,
        3,
        {
         "$json": [
@@ -2639,7 +2639,7 @@
        "<time>",
        "<time>",
        1,
-       7506,
+       7490,
        3,
        {
         "$json": [
@@ -2667,7 +2667,7 @@
        "<time>",
        "<time>",
        1,
-       7505,
+       7483,
        8,
        {
         "$json": [
