@@ -48,7 +48,9 @@ def _oara(monkeypatch, *argv: str) -> int:
 def _every_store(tmp_path: Path, telemetry: Path) -> list[str]:
     missing = tmp_path / "absent"
     return ["--telemetry", str(telemetry), "--training", str(missing / "training.db"),
-            "--trajectories", str(missing / "trajectories"), "--lcm", str(missing / "lcm.db"),
+            "--trajectories", str(missing / "trajectories"),
+            "--cua-traces", str(missing / "cua_traces"),
+            "--lcm", str(missing / "lcm.db"),
             "--memory", str(missing / "memory.db")]
 
 

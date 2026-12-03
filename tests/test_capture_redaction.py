@@ -214,9 +214,10 @@ def test_scrub_missing_stores_are_said_not_skipped_silently(tmp_path, monkeypatc
     monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(data))
     r = _run(["--telemetry", str(tmp_path / "no.db"), "--training", str(tmp_path / "no2.db"), "--trajectories", str(tmp_path / "none")], tmp_path)
     assert r.returncode == 0
-    # three named stores, plus what the scrub covers by default: both LCM files
-    # (the data-dir lcm.db and the legacy config-root one) and memory.db
-    assert r.stdout.count("not found (skipped") == 6
+    # three named stores, plus what the scrub covers by default: cua_traces/,
+    # both LCM files (the data-dir lcm.db and the legacy config-root one) and memory.db
+    assert r.stdout.count("not found (skipped") == 7
+    assert f"{data / 'cua_traces'}: not found" in r.stdout
     assert f"{data / 'lcm.db'}: not found" in r.stdout
     assert f"{cfg / 'lcm.db'}: not found" in r.stdout
     assert f"{cfg / 'memory.db'}: not found" in r.stdout

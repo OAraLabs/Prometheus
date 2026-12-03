@@ -5087,10 +5087,13 @@ def create_app(
                 telemetry=getattr(app.state, "telemetry", None),
             )
 
+        from prometheus.learning.cua_trace import CuaTraceConfig
+
         service = LiveRecorderService(
             creator,
             step_verifier=verifier,
             skill_registry=getattr(app.state, "skill_registry", None),
+            cua_trace_config=CuaTraceConfig.from_config(cfg),
         )
         _live_recorder_cache["service"] = service
         return service
@@ -5203,10 +5206,14 @@ def create_app(
         force = bool(body.get("force", False))
 
         async def _run_ingestion() -> None:
+            from prometheus.learning.cua_trace import CuaTraceConfig
             from prometheus.learning.video_ingest.pipeline import ingest_video_to_skill
 
             outcome = await ingest_video_to_skill(
-                source, vision_model_cfg=vision_model_cfg, force=force,
+                source,
+                vision_model_cfg=vision_model_cfg,
+                force=force,
+                cua_trace_config=CuaTraceConfig.from_config(cfg),
             )
             if outcome.get("status") != "ok":
                 _lr_log.warning(
