@@ -33,8 +33,8 @@ GLOBAL = "test" + secrets.token_hex(8)  # NOT the real secret
 LOGGER = "prometheus.web.ws_server"
 
 
-async def _bridge(store=None) -> tuple[WebSocketBridge, int]:
-    bridge = WebSocketBridge(api_token=GLOBAL, device_store=store)
+async def _bridge(store=None, *, config=None) -> tuple[WebSocketBridge, int]:
+    bridge = WebSocketBridge(api_token=GLOBAL, device_store=store, config=config)
     await bridge.start(host="127.0.0.1", port=0)
     return bridge, bridge._server.sockets[0].getsockname()[1]
 
@@ -87,7 +87,8 @@ async def test_a_revoked_device_is_named_and_no_token_material_is_logged(tmp_pat
     minted = store.mint("Kitchen Mac", "macos")
     token = minted["token"]
     store.revoke(minted["id"])
-    bridge, port = await _bridge(store)
+    # the dev UI's origin is one the owner listed (web.cors), so the handshake reaches the auth frame
+    bridge, port = await _bridge(store, config={"web": {"cors": {"allowed_origins": ["http://localhost:5173"]}}})
     try:
         with caplog.at_level(logging.DEBUG):
             await _attempt(port, json.dumps({"type": "auth", "token": token}),
