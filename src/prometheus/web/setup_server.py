@@ -488,7 +488,9 @@ def _apply_configure(
     model = str(body.get("model") or "").strip()
     api_key = str(body.get("api_key") or "").strip()
     is_cloud = provider in _CLOUD_FAST_PROVIDERS
-    local_providers = sorted({spec["provider"] for spec in KNOWN_LOCAL_SERVERS} | {"openai_compatible"})
+    local_providers = sorted(
+        {spec["provider"] for spec in KNOWN_LOCAL_SERVERS} | {"tensorfold", "openai_compatible"}
+    )
     if provider and not is_cloud and provider not in local_providers:
         return refuse(
             "unsupported_provider",

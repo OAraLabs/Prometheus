@@ -176,7 +176,9 @@ class TestProviderRegistry:
         # OpenRouter (2026-10): +openrouter → 15.
         # Setup's probe (2026-10): +openai_compatible → 16, a local app that answers only as OpenAI-compatible.
         assert "openai_compatible" in providers
-        assert len(providers) == 16
+        # TensorFold (2026-12): +tensorfold → 17, native local inference engine (Metal / CUDA).
+        assert "tensorfold" in providers
+        assert len(providers) == 17
 
     def test_qwen_is_openai_compat_not_local_adapter(self):
         """A provider NAMED qwen must not fall through to QwenFormatter.

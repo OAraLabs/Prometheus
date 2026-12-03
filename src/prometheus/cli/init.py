@@ -123,6 +123,8 @@ def detect_local_servers(
 
         # Parse model list from whichever JSON shape this server returns.
         models: list[str] | None = None
+        name = spec["name"]
+        provider = spec["provider"]
         try:
             data = json.loads(body)
             if isinstance(data, dict):
@@ -132,10 +134,21 @@ def detect_local_servers(
                         for m in data["models"][:20]
                     ]
                 elif isinstance(data.get("data"), list):  # OpenAI-compat
+                    entries = data["data"][:20]
                     models = [
-                        str(m.get("id") or m)
-                        for m in data["data"][:20]
+                        str(m.get("id") or m) if isinstance(m, dict) else str(m)
+                        for m in entries
                     ]
+                    # TensorFold shares llama.cpp's :8080 default port and identifies
+                    # itself with owned_by == "tensorfold" in /v1/models. Disambiguate
+                    # without an extra round-trip so llama-server keeps llama_cpp and
+                    # TensorFold never gets llama.cpp-only /props or GBNF grammar calls.
+                    if provider == "llama_cpp" and any(
+                        isinstance(m, dict) and m.get("owned_by") == "tensorfold"
+                        for m in entries
+                    ):
+                        name = "TensorFold"
+                        provider = "tensorfold"
         except (json.JSONDecodeError, TypeError):
             pass
 
@@ -144,9 +157,9 @@ def detect_local_servers(
             continue
 
         found.append(DetectedServer(
-            name=spec["name"],
+            name=name,
             url=spec["url"],
-            provider=spec["provider"],
+            provider=provider,
             models=models,
             response_ms=elapsed_ms,
         ))

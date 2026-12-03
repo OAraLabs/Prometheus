@@ -110,10 +110,18 @@ def _llama_headers(model_cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def _detect_served_model(model_cfg: dict[str, Any]) -> str | None:
-    """The model the configured llama.cpp server reports at /v1/models, or None."""
+    """The model the configured local server (llama.cpp / TensorFold) reports at /v1/models, or None."""
     import httpx as _httpx
-    base_url = str(model_cfg.get("base_url", "http://localhost:8080"))
-    url = f"{base_url.rstrip('/')}/v1/models"
+    from prometheus.providers.openai_compat import models_url
+    from prometheus.providers.registry import resolve_model_base_url
+
+    if model_cfg.get("provider", "llama_cpp") == "llama_cpp":
+        base_url = str(model_cfg.get("base_url", "http://localhost:8080"))
+    else:
+        # TensorFold's own default (:8080/v1) and TENSORFOLD_BASE_URL live with the other local
+        # OpenAI-compatible servers in LOCAL_OPENAI_COMPAT_DEFAULTS; resolve them there.
+        base_url = resolve_model_base_url(model_cfg)
+    url = models_url(base_url)
     try:
         resp = _httpx.get(url, timeout=10.0, headers=_llama_headers(model_cfg))
         resp.raise_for_status()
@@ -1208,7 +1216,7 @@ def run_coding_task(args) -> int:
     # model ""). The name reaches the adapter, the session and every
     # telemetry row of the run. An unreachable server keeps the hint, as the
     # CLI does; Ollama serves the name it is asked for, so nothing to detect.
-    if model_cfg.get("provider", "llama_cpp") == "llama_cpp":
+    if model_cfg.get("provider", "llama_cpp") in ("llama_cpp", "tensorfold"):
         model_name = _detect_model_or_fallback(model_cfg, model_name)
         model_cfg["model"] = model_name
     # And the served template's verdict, read the way the interactive CLI reads
@@ -2209,16 +2217,17 @@ def main() -> None:
     # Build components
     provider, model_name = create_provider(model_cfg)
 
-    # The model a llama.cpp server serves is the one it was started with —
-    # one per process. Read it; a different name asked for explicitly is
+    # The model a single-model local server (llama.cpp / TensorFold) serves is the one it
+    # was started with — one per process. Read it; a different name asked for explicitly is
     # REFUSED, never run under the asked-for name (it used to be overwritten
     # silently, so `--model qwen3.8-max` ran the local GGUF).
-    if model_cfg.get("provider", "llama_cpp") in ("llama_cpp",):
+    local_single_provider = model_cfg.get("provider", "llama_cpp")
+    if local_single_provider in ("llama_cpp", "tensorfold"):
         served = _detect_served_model(model_cfg)
         if explicit_model and served and served != explicit_model:
             print(
-                f"error: model {explicit_model!r} is not what the llama_cpp server serves "
-                f"({served!r}); llama.cpp serves one model per process, so the request "
+                f"error: model {explicit_model!r} is not what the {local_single_provider} server serves "
+                f"({served!r}); {local_single_provider} serves one model per process, so the request "
                 f"would run {served!r} under another name. Leave --model off to use the "
                 f"served model, or pass --route with a route that serves "
                 f"{explicit_model!r} (see GET /api/models).",

@@ -20,7 +20,7 @@ This page takes you from nothing to a running Prometheus daemon with Beacon conn
   24.04 — the likeliest self-hoster baseline — ships **3.12.3**, eleven releases behind
   that 3.12 leg, so a distro interpreter is close to what is tested but not identical to
   it. **3.13 is admitted by `requires-python` and tested**, and any of the three is fine.
-- **An inference backend** — llama.cpp or Ollama running with any model loaded (LM Studio and vLLM also work), *or* a cloud API key (OpenAI, Anthropic, Gemini, xAI, DeepSeek, Kimi, GLM, MiMo, OpenRouter). The setup wizard probes for local servers and never writes a config it knows is broken.
+- **An inference backend** — llama.cpp, Ollama, or TensorFold running with any model loaded (LM Studio and vLLM also work), *or* a cloud API key (OpenAI, Anthropic, Gemini, xAI, DeepSeek, Kimi, GLM, MiMo, OpenRouter). The setup wizard probes for local servers and never writes a config it knows is broken.
 - **Optional:** a Telegram bot token from [@BotFather](https://t.me/BotFather) if you want the Telegram gateway. The CLI and Beacon work without any gateway.
 
 No GPU? Point Prometheus at a cloud provider and you still get the whole daemon — memory, wiki, security gate, coding runs, all of it.
@@ -91,7 +91,7 @@ oara setup
 
 > The command is `oara`. `prometheus …` still works as an alias during the deprecation window; the package, the import path, `~/.prometheus`, and the `prometheus.service` unit name are unchanged.
 
-The wizard detects your inference server (llama.cpp on `:8080`, Ollama on `:11434`, LM Studio on `:1234`, vLLM on `:8000`), generates your agent's identity (`SOUL.md`), writes a working config with the web API enabled, and smoke-tests the loop with one real round-trip. If no server is running it offers a remote URL, a cloud provider, or copy-paste install instructions. With no prompts allowed (`--noninteractive`) and no server found, exactly one cloud key in your environment or env file picks that provider; several keys is refused with a `--provider` hint, none exits 2 with install instructions. A key found only in your shell is copied into the env file so `oara daemon` has it too.
+The wizard detects your inference server (llama.cpp or TensorFold on `:8080`, Ollama on `:11434`, LM Studio on `:1234`, vLLM on `:8000`), generates your agent's identity (`SOUL.md`), writes a working config with the web API enabled, and smoke-tests the loop with one real round-trip. If no server is running it offers a remote URL, a cloud provider, or copy-paste install instructions. With no prompts allowed (`--noninteractive`) and no server found, exactly one cloud key in your environment or env file picks that provider; several keys is refused with a `--provider` hint, none exits 2 with install instructions. A key found only in your shell is copied into the env file so `oara daemon` has it too.
 
 Variants:
 
