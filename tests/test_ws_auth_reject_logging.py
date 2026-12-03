@@ -87,20 +87,19 @@ async def test_a_revoked_device_is_named_and_no_token_material_is_logged(tmp_pat
     minted = store.mint("Kitchen Mac", "macos")
     token = minted["token"]
     store.revoke(minted["id"])
-    # the dev UI's origin is one the owner listed (web.cors), so the handshake reaches the auth frame
-    bridge, port = await _bridge(store, config={"web": {"cors": {"allowed_origins": ["http://localhost:5173"]}}})
+    bridge, port = await _bridge(store)
     try:
         with caplog.at_level(logging.DEBUG):
             await _attempt(port, json.dumps({"type": "auth", "token": token}),
                            user_agent_header="Beacon/0.4.3 (macOS)",
-                           origin="http://localhost:5173")
+                           origin="http://localhost:8005")   # the dashboard the daemon serves
     finally:
         await bridge.stop()
 
     [line] = _rejections(caplog)
     assert "(revoked device)" in line
     assert minted["id"] in line and "Kitchen Mac" in line
-    assert "Beacon/0.4.3" in line and "localhost:5173" in line
+    assert "Beacon/0.4.3" in line and "localhost:8005" in line
     # Every record the DAEMON side wrote, at any level — including the
     # websockets library's own DEBUG frame log, which used to carry the auth
     # frame verbatim. (websockets.client is this test's client, not the daemon.)

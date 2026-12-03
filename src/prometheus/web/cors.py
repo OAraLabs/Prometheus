@@ -59,6 +59,44 @@ def normalise_origin(value: object) -> str | None:
     return f"{parts.scheme.lower()}://{host}" + (f":{port}" if port is not None else "")
 
 
+def own_ui_origin(origin: str, config: Mapping[str, Any] | None, *, local_ip: str | None = None) -> bool:
+    """Is *origin* a page the daemon itself serves (the shipped dashboard on ``web.api_port``)?
+
+    For the WebSocket handshake only: the dashboard opens ``ws://<its own host>:8010`` and the browser sends the
+    page's origin, so that origin must be let in without anyone listing it. It is exactly
+
+    * ``http://<own name>:<web.api_port>``, ``https://<own name>:<web.tls_api_port>`` where *own name* is one the
+      daemon answers to (``web/identity_challenge.is_own_name``: loopback names and addresses in both forms
+      including ``[::1]``, the address the socket arrived on, this machine's names, ``web.identity_hosts``), and
+    * the ``tailscale serve`` page, ``https://<web.tailscale name>`` on its REST port.
+
+    A different port on the same host is another program's page and is refused, as is any other host. Never
+    ``null``.
+    """
+    normalised = normalise_origin(origin)
+    if normalised is None or normalised != origin:
+        return False
+    parts = urlsplit(origin)
+    host, port = parts.hostname or "", parts.port
+    web = (config or {}).get("web") or {}
+    web = web if isinstance(web, Mapping) else {}
+
+    def _port(key: str, default: int) -> int:
+        value = web.get(key, default)
+        return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+    from prometheus.web.identity_challenge import identity_hosts, is_own_name
+    from prometheus.web.tailscale_serve import serve_settings
+
+    serve = serve_settings(config)
+    if serve is not None and parts.scheme == "https" and origin == f"https://{serve.origin(serve.rest_port)}":
+        return True
+    wanted = {"http": _port("api_port", 8005), "https": _port("tls_api_port", 8006)}.get(parts.scheme)
+    if wanted is None or port != wanted:
+        return False
+    return is_own_name(host, local_ip=local_ip, extra_hosts=identity_hosts(config))
+
+
 class CorsPolicy:
     """The allow-list: configured origins and extension ids, plus the registry's live extension ids."""
 

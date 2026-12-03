@@ -110,6 +110,25 @@ class LiveRecorderService:
         """
         recording_id = f"rec-{int(time.time())}-{abs(hash(str(metadata))) % 10000:04d}"
         rec_dir = self._recordings_dir / recording_id
+        try:
+            result = await self._process_upload(events, metadata, screenshots, recording_id, rec_dir)
+        except BaseException:
+            # Whatever failed (the step verifier, a provider, a cancelled request): no draft exists, so the
+            # archive of this upload does not stay behind.
+            self._discard(rec_dir)
+            raise
+        if result.get("status") != "draft":
+            self._discard(rec_dir)      # rejected or failed: nothing would ever read it, and it can be ~32 MB
+        return result
+
+    async def _process_upload(
+        self,
+        events: list[dict[str, Any]],
+        metadata: dict[str, Any],
+        screenshots: list[bytes] | None,
+        recording_id: str,
+        rec_dir: Path,
+    ) -> dict[str, Any]:
         screenshots = screenshots or []
 
         norm_meta = _normalize_metadata(metadata, event_count=len(events))
@@ -117,13 +136,11 @@ class LiveRecorderService:
 
         processed = process_events(events, screenshots=screenshot_paths)
         if not processed.get("success"):
-            self._discard(rec_dir)
             return {"status": "error", "error": processed.get("error", "event processing failed"),
                     "recording_id": recording_id}
 
         actions_data = events_to_actions(processed)
         if not actions_data.get("success"):
-            self._discard(rec_dir)
             return {"status": "error", "error": actions_data.get("error", "action mapping failed"),
                     "recording_id": recording_id}
 
@@ -137,7 +154,6 @@ class LiveRecorderService:
         if gate.overall == "fail":
             log.info("Live recorder: quality gate rejected recording %s (%d/%d checks failed)",
                      recording_id, gate.failed, gate.total)
-            self._discard(rec_dir)
             return {
                 "status": "rejected",
                 "reason": "quality_gate",
@@ -154,7 +170,6 @@ class LiveRecorderService:
             if result.overall_quality == "poor" and result.critical_count > 0:
                 log.info("Live recorder: step verifier rejected recording %s (%d critical issues)",
                          recording_id, result.critical_count)
-                self._discard(rec_dir)
                 return {
                     "status": "rejected",
                     "reason": "step_verifier",
@@ -169,7 +184,6 @@ class LiveRecorderService:
         # A recording is staged, never served: nothing here writes skills/auto/ or touches the registry.
         # The scanner and the name check run now, so a recording the write path would refuse is refused here.
         if not self._skill_creator.screen_content(draft.content, trigger=trigger):
-            self._discard(rec_dir)
             return {
                 "status": "error",
                 "error": "skill persistence rejected the generated content",

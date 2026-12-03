@@ -271,3 +271,79 @@ def test_websocket_origin_rule_with_auth_off(tmp_path):
             await bridge.stop()
 
     asyncio.run(run())
+
+
+# ── the page the daemon itself serves (the dashboard) must still reach its WebSocket ─────────────────────
+
+def _roundtrip_for(tmp_path, config, token=TOKEN):
+    websockets = pytest.importorskip("websockets")
+    import asyncio
+
+    from websockets.exceptions import ConnectionClosed
+
+    from prometheus.web.ws_server import WS_CLOSE_ORIGIN_REFUSED, WebSocketBridge
+
+    roundtrip = _ws_roundtrip_factory(websockets, ConnectionClosed)
+
+    def run(origins: list[str]) -> dict[str, tuple]:
+        async def go():
+            bridge = WebSocketBridge(api_token=token, config=config)
+            await bridge.start(host="127.0.0.1", port=0)
+            port = bridge._server.sockets[0].getsockname()[1]
+            try:
+                return {o: await roundtrip(port, token or None, o) for o in origins}
+            finally:
+                await bridge.stop()
+
+        return asyncio.run(go())
+
+    return run, ("connected", "connected"), ("closed", WS_CLOSE_ORIGIN_REFUSED)
+
+
+def test_the_dashboard_the_daemon_serves_connects_with_auth_on_and_off(tmp_path):
+    import socket
+
+    for token in (TOKEN, ""):
+        run, ok, refused = _roundtrip_for(tmp_path, {}, token)
+        own = ["http://localhost:8005", "http://127.0.0.1:8005", "http://[::1]:8005", "https://localhost:8006"]
+        machine = socket.gethostname().strip().lower().rstrip(".")
+        if machine:
+            own.append(f"http://{machine.partition('.')[0]}:8005")
+        got = run(own)
+        assert all(v == ok for v in got.values()), got
+
+
+def test_another_port_another_host_or_null_is_refused_even_next_door(tmp_path):
+    run, ok, refused = _roundtrip_for(tmp_path, {})
+    bad = ["http://localhost:8006", "http://localhost:3000", "http://localhost:5173", "http://localhost:80",
+           "http://localhost", "https://localhost:8005", "http://evil.example:8005", "http://localhost.evil.example:8005",
+           "http://127.0.0.1.evil.example:8005", "http://localhost:8005.evil", "null", "", "http://8.8.8.8:8005",
+           "http://localhost:8005/x", f"chrome-extension://{EXT_A}"]
+    got = run(bad)
+    assert all(v == refused for v in got.values()), got
+
+
+def test_the_configured_ui_port_is_the_own_one(tmp_path):
+    run, ok, refused = _roundtrip_for(tmp_path, {"web": {"api_port": 9005, "tls_api_port": 9006}})
+    got = run(["http://localhost:9005", "https://127.0.0.1:9006", "http://localhost:8005", "https://localhost:8006"])
+    assert got["http://localhost:9005"] == ok and got["https://127.0.0.1:9006"] == ok
+    assert got["http://localhost:8005"] == refused and got["https://localhost:8006"] == refused
+
+
+def test_listed_identity_host_and_the_serve_name_are_own_names(tmp_path):
+    cfg = {"web": {"api_token": TOKEN, "identity_hosts": ["dash.home.example"],
+                   "tailscale": {"enabled": True, "name": "box.tail1234.ts.net"}}}
+    run, ok, refused = _roundtrip_for(tmp_path, cfg)
+    got = run(["http://dash.home.example:8005", "https://box.tail1234.ts.net", "https://box.tail1234.ts.net:8443",
+               "http://other.home.example:8005", "https://other.tail1234.ts.net"])
+    assert got["http://dash.home.example:8005"] == ok
+    assert got["https://box.tail1234.ts.net"] == ok                 # the Serve page on its REST port (443)
+    assert got["https://box.tail1234.ts.net:8443"] == refused       # the WS port is not a page
+    assert got["http://other.home.example:8005"] == refused
+    assert got["https://other.tail1234.ts.net"] == refused
+
+
+def test_own_ui_origin_is_for_the_websocket_only_never_for_rest_cors(tmp_path):
+    client = TestClient(create_app({"web": {"api_token": ""}}))
+    got = client.get("/api/skills", headers={"Origin": "http://localhost:8005"})
+    assert got.headers.get("access-control-allow-origin") is None

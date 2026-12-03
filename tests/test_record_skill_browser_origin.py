@@ -143,3 +143,50 @@ def test_an_upload_only_caller_is_not_told_the_internal_error(tmp_path: Path, mo
     assert mine.status_code == 502 and mine.json() == {"error": "processing failed"}
     owner = _upload(client, headers={"Authorization": f"Bearer {TOKEN}"})
     assert owner.status_code == 502 and "secret internals" in owner.json()["error"]
+
+
+def test_simultaneous_uploads_cannot_overshoot_the_cap(tmp_path: Path, monkeypatch):
+    import asyncio
+
+    import httpx
+
+    from prometheus.learning.live_recorder.service import LiveRecorderService
+
+    async def slow(self, events, metadata, screenshots=None):  # noqa: ANN001
+        await asyncio.sleep(0.3)                       # in flight long enough for the others to arrive
+        return {"status": "error", "error": "stand-in"}
+
+    monkeypatch.setattr(LiveRecorderService, "handle_upload", slow)
+    auto = tmp_path / "auto"
+    auto.mkdir()
+    cfg = {"web": {"api_token": ""}, "learning": {"live_recorder": {"verify_steps": False,
+                                                                     "max_pending_drafts": 2}}}
+    app = create_app(cfg, skill_creator=SkillCreator(MagicMock(), auto_dir=auto))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as c:
+            data = {"events": json.dumps(_events()), "metadata": json.dumps(_metadata())}
+            return await asyncio.gather(*[c.post(UPLOAD, data=data) for _ in range(6)])
+
+    codes = sorted(r.status_code for r in asyncio.run(run()))
+    assert codes == [429, 429, 429, 429, 502, 502]
+
+
+def test_an_exception_while_processing_leaves_no_archive(tmp_path: Path):
+    import asyncio
+
+    from prometheus.learning.live_recorder.service import LiveRecorderService
+    from prometheus.learning.skill_drafts import SkillDraftStore
+
+    class Verifier:
+        async def verify(self, *a, **k):  # noqa: ANN002, ANN003
+            raise RuntimeError("provider down")
+
+    auto = tmp_path / "auto"
+    auto.mkdir()
+    service = LiveRecorderService(SkillCreator(MagicMock(), auto_dir=auto), step_verifier=Verifier(),
+                                  recordings_dir=tmp_path / "recordings",
+                                  draft_store=SkillDraftStore(tmp_path / "drafts"))
+    with pytest.raises(RuntimeError, match="provider down"):
+        asyncio.run(service.handle_upload(_events(), _metadata(), [b"\xff\xd8jpeg"]))
+    assert list((tmp_path / "recordings").glob("*")) == []

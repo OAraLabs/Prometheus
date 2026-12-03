@@ -5219,6 +5219,7 @@ def create_app(
     _MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
     _MAX_SCREENSHOTS = 100
     _live_recorder_cache: dict[str, Any] = {}
+    _uploads_in_flight = [0]   # recordings being processed now: they count against max_pending_drafts
 
     def _live_recorder_service():
         """Build (once) the LiveRecorderService from daemon state + config."""
@@ -5292,16 +5293,27 @@ def create_app(
                 status_code=503,
                 content={"error": "live recorder disabled (learning.live_recorder.enabled: false)"},
             )
-        # Drafts wait for the owner; a leaked upload credential must not be able to fill the disk with them.
+        # Drafts wait for the owner; a leaked upload credential must not be able to fill the disk with them. The
+        # slot is reserved here, before any await, so simultaneous uploads count each other: waiting drafts plus
+        # uploads still being processed may not pass the cap.
         max_pending = lr_cfg.get("max_pending_drafts", 25)
-        if isinstance(max_pending, int) and not isinstance(max_pending, bool) and max_pending > 0:
+        capped = isinstance(max_pending, int) and not isinstance(max_pending, bool) and max_pending > 0
+        if capped:
             waiting = [d for d in _skill_draft_store().list() if d.get("source") == "record_a_skill"]
-            if len(waiting) >= max_pending:
+            if len(waiting) + _uploads_in_flight[0] >= max_pending:
                 return JSONResponse(status_code=429, content={
                     "error": "too_many_drafts",
-                    "detail": f"{len(waiting)} recordings are waiting for the owner; accept or reject some "
-                              f"before uploading more (learning.live_recorder.max_pending_drafts: {max_pending})"})
+                    "detail": f"{len(waiting)} recordings are waiting for the owner "
+                              f"({_uploads_in_flight[0]} more arriving); accept or reject some before uploading "
+                              f"more (learning.live_recorder.max_pending_drafts: {max_pending})"})
+            _uploads_in_flight[0] += 1
+        try:
+            return await _live_upload_body(request)
+        finally:
+            if capped:
+                _uploads_in_flight[0] -= 1
 
+    async def _live_upload_body(request: Request):
         try:
             form = await request.form()
         except Exception as exc:  # noqa: BLE001 — malformed multipart, missing python-multipart

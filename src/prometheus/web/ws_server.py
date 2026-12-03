@@ -865,6 +865,17 @@ class WebSocketBridge:
                 server.close()
                 await server.wait_closed()
 
+    def _is_own_ui_origin(self, websocket: Any, origin: str) -> bool:
+        from prometheus.web.cors import own_ui_origin
+
+        local_ip = None
+        try:
+            addr = getattr(websocket, "local_address", None)
+            local_ip = str(addr[0]) if addr else None
+        except Exception:  # noqa: BLE001
+            local_ip = None
+        return own_ui_origin(origin, self.config, local_ip=local_ip)
+
     def _cors_policy(self) -> Any:
         """The web.cors allow-list, built once from this bridge's config (the REST layer's rule, the same module)."""
         policy = getattr(self, "_cors", None)
@@ -890,9 +901,13 @@ class WebSocketBridge:
         # first frame to stop it): a handshake that carries an Origin is let through only when web.cors allows that
         # origin. No Origin (Beacon's main process, iOS, the CLI, the `prometheus acp` editor shim) is unchanged;
         # `null` and an unlisted page are refused. An extension origin is never allowed here: its one route is the
-        # REST upload.
+        # REST upload. The page the daemon itself serves (the dashboard on web.api_port) is let in without being
+        # listed (web/cors.own_ui_origin).
         origin = _handshake_origin(websocket)
-        if origin is not None and not self._cors_policy().allows(origin, "/ws"):
+        if origin is not None and not (
+            self._cors_policy().allows(origin, "/ws")
+            or self._is_own_ui_origin(websocket, origin)
+        ):
             logger.warning("refused a WebSocket handshake from a web page: Origin %r is not in web.cors",
                            origin[:100])
             try:
