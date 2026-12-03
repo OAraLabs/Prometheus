@@ -155,7 +155,7 @@ class TestOptInAndStoragePolicy:
 
         # Explicit literal True enables opt-in
         cfg_on = CuaTraceConfig.from_config(
-            {"learning": {"cua_trace": {"enabled": True, "capture_screenshots": True, "retention_days": 7}}}
+            {"learning": {"cua_trace": {"enabled": True, "capture_screenshots": True, "expiry_days": 7}}}
         )
         assert cfg_on.enabled is True
         assert cfg_on.capture_screenshots is True

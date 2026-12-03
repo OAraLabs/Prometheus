@@ -99,7 +99,7 @@ class CuaTraceConfig:
         enabled = raw.get("enabled") is True
         capture_screenshots = enabled and (raw.get("capture_screenshots") is True)
 
-        ret_raw = raw.get("retention_days", DEFAULT_RETENTION_DAYS)
+        ret_raw = raw.get("expiry_days", DEFAULT_RETENTION_DAYS)
         if isinstance(ret_raw, bool) or not isinstance(ret_raw, (int, float)):
             retention_days = DEFAULT_RETENTION_DAYS
         else:
