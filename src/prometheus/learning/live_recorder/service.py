@@ -134,6 +134,23 @@ class LiveRecorderService:
         actions = actions_data["actions"]
         parameters = actions_data["parameters"]
         self._write_json(rec_dir / "actions.json", {"actions": actions, "parameters": parameters})
+        try:
+            from prometheus.learning.cua_trace import (
+                build_cua_trace_from_live_recording,
+                write_cua_trace_jsonl,
+            )
+
+            cua_steps = build_cua_trace_from_live_recording(
+                recording_id,
+                actions,
+                screenshot_paths,
+                norm_meta,
+                blobs_dir=rec_dir / "blobs",
+                base_dir=rec_dir,
+            )
+            write_cua_trace_jsonl(cua_steps, rec_dir / "cua_trace.jsonl")
+        except Exception as exc:  # noqa: BLE001 — archive enrichment must never break skill creation
+            log.debug("Live recorder: cua-trace/1 export skipped for %s: %s", recording_id, exc)
 
         # Deterministic quality gate — authoritative
         gate = gate_actions(actions, parameters)
