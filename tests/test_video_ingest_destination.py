@@ -12,18 +12,20 @@ import logging
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi.testclient import TestClient
 
-from prometheus.infra.doctor import check_video_ingest
-from prometheus.learning.skill_creator import SkillCreator
-from prometheus.learning.video_ingest.destination import (
+pytest.importorskip("fastapi")
+from fastapi.testclient import TestClient  # noqa: E402
+
+from prometheus.infra.doctor import check_video_ingest  # noqa: E402
+from prometheus.learning.skill_creator import SkillCreator  # noqa: E402
+from prometheus.learning.video_ingest.destination import (  # noqa: E402
     DEFAULT_VISION_MODEL,
     frames_destination,
     hosted_warning,
     resolve_vision_model,
     warn_if_hosted,
 )
-from prometheus.web.server import create_app
+from prometheus.web.server import create_app  # noqa: E402
 
 
 # An address inside Tailscale's CGNAT range, taken from the range itself rather than written out.
