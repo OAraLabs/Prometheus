@@ -232,6 +232,7 @@ class Approved:
     request: PairRequest
     device_id: str
     name: str
+    scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -241,16 +242,26 @@ class SweepResult:
     purged: int = 0
 
 
-def mint_paired_device(devices: DeviceStore, name: str, platform: str) -> dict:
-    """The ONE place an approval creates a device: an ordinary, scoped one.
+def mint_paired_device(
+    devices: DeviceStore,
+    name: str,
+    platform: str,
+    *,
+    scope: str | None = None,
+    decided_by: str = "pairing",
+) -> dict:
+    """The ONE place an approval creates a device: an ordinary scoped device, or a narrower single-purpose one.
 
-    ``DeviceStore.mint_in_transaction`` has no tier parameter and writes no ``owner_devices`` row, and this
-    passes no scope, no approver flag and no permission, because the request has no field to ask for any.
-    Not ``mint_owner`` and not ``api_token.issue_owner_credential``: the owner tier comes only from the person
-    at the machine (same-Mac pairing, Will 2026-10-08; an owner code from ``oara pair --owner``, 2026-10-11),
-    never from an approval, so Alex's Mac approved from Will's sees only its own conversations.
+    ``DeviceStore.mint_in_transaction`` has no tier parameter and writes no ``owner_devices`` row, and an
+    optional *scope* can only NARROW the device further (e.g. ``learning_upload``). Not ``mint_owner`` and
+    not ``api_token.issue_owner_credential``: the owner tier comes only from the person at the machine
+    (same-Mac pairing, Will 2026-10-08; an owner code from ``oara pair --owner``, 2026-10-11), never from an
+    approval, so Alex's Mac approved from Will's sees only its own conversations.
     """
-    return devices.mint_in_transaction(name, registry_platform(platform))
+    plat = registry_platform(platform)
+    if scope is not None:
+        return devices.mint_scoped_in_transaction(name, plat, scope=scope, by=decided_by)
+    return devices.mint_in_transaction(name, plat)
 
 
 # ── the store ────────────────────────────────────────────────────────────────
@@ -451,11 +462,21 @@ class PairRequestStore:
 
     # -- deciding ---------------------------------------------------------
 
-    def approve(self, request_id: str, *, name: str | None, decided_by: str) -> Approved:
-        """Mint an ordinary scoped device for a pending request and seal its token to the requester.
+    def approve(
+        self,
+        request_id: str,
+        *,
+        name: str | None,
+        decided_by: str,
+        scope: str | None = None,
+    ) -> Approved:
+        """Mint an ordinary (or narrower) scoped device for a pending request and seal its token to the requester.
 
         One transaction: the state change, the device row and the sealed blob commit together or not at all.
         """
+        from prometheus.config.device_store import normalize_device_scope
+
+        canonical_scope = normalize_device_scope(scope)
         now = self._clock()
         with self._write() as conn:
             changed = conn.execute(
@@ -466,11 +487,16 @@ class PairRequestStore:
                 raise self._why_not(self._row(conn, request_id), now)
             row = self._need(conn, request_id)
             device_name = name if name is not None else row["device_name"]
-            minted = mint_paired_device(self._devices, device_name, row["platform"])
+            minted = mint_paired_device(
+                self._devices, device_name, row["platform"], scope=canonical_scope, decided_by=decided_by)
+            sealed_payload: dict[str, Any] = {
+                "token": minted["token"], "device_id": minted["id"], "name": device_name}
+            if canonical_scope is not None:
+                sealed_payload["scope"] = canonical_scope
             sealed = pair_seal.seal_token(
                 requester_public_key=pair_seal.b64url_decode(row["public_key"]),
                 request_id=row["id"],
-                payload={"token": minted["token"], "device_id": minted["id"], "name": device_name},
+                payload=sealed_payload,
             )
             conn.execute(
                 "UPDATE pair_requests SET device_id = ?, approved_name = ?, sealed = ?, delivery_deadline = ?"
@@ -479,8 +505,9 @@ class PairRequestStore:
                  now + DELIVERY_WINDOW_SECONDS, row["id"]))
             row = self._need(conn, request_id)
         req = _request(row, now)
-        self._audit("approved", req, by=decided_by, device=minted["id"], enrolled_as=repr(device_name))
-        return Approved(req, minted["id"], device_name)
+        self._audit("approved", req, by=decided_by, device=minted["id"], enrolled_as=repr(device_name),
+                    scope=canonical_scope)
+        return Approved(req, minted["id"], device_name, scope=canonical_scope)
 
     def deny(self, request_id: str, *, decided_by: str) -> PairRequest:
         now = self._clock()

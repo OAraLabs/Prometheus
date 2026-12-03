@@ -533,7 +533,13 @@ def create_app(
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
             if not identity.is_operator and not is_scoped_allowed(
                     request.method, path,
-                    marked=lambda: bool(_devices_or_create().computer_allowed(identity.id))):
+                    marked=lambda: bool(_devices_or_create().computer_allowed(identity.id)),
+                    scope=identity.scope):
+                if identity.scope is not None:
+                    return JSONResponse(status_code=403, content={
+                        "error": "scope_denied",
+                        "scope": identity.scope,
+                        "detail": f"this device is restricted to scope {identity.scope!r} and may not call {request.method} {path}"})
                 return JSONResponse(status_code=403, content={
                     "error": "operator_only",
                     "detail": "this device may chat and manage its own sessions and device; "
@@ -641,6 +647,15 @@ def create_app(
         owner = body.get("owner", False)
         if not isinstance(owner, bool):
             return JSONResponse(status_code=400, content={"error": "owner must be true or false"})
+        raw_scope = body.get("scope")
+        try:
+            from prometheus.config.device_store import normalize_device_scope
+            scope = normalize_device_scope(raw_scope)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        if owner and scope is not None:
+            return JSONResponse(status_code=400, content={
+                "error": "owner devices cannot carry a narrow scope"})
         # The response is the ONLY copy of the plaintext token that will ever
         # exist — the store keeps a SHA-256.
         if owner:
@@ -665,6 +680,8 @@ def create_app(
                 replaces=api_token_module.SAME_MAC_OWNER_SOURCES)
             minted["revoked_previous"] = len(minted["revoked_previous"])
             return minted
+        if scope is not None:
+            return _devices_or_create().mint_scoped(name, platform, scope=scope, by="global-token")
         return _devices_or_create().mint(name, platform)
 
     @app.get("/api/devices")
@@ -675,6 +692,7 @@ def create_app(
         _marked = _store.computer_device_ids()
         _owners = _store.owner_sources(include_revoked=True)  # a tombstone keeps its history
         _held = _store.device_profiles()
+        _scopes = _store.device_scopes(include_revoked=True)
         # An operator (the global token or an owner device) sees every device. A SCOPED device sees itself:
         # a client still finds its own row (is_self, its id, its push state), and learns nothing about who
         # else is enrolled (names, platforms, last seen, the owner flag), which an approved device is
@@ -698,6 +716,8 @@ def create_app(
             "owner_source": _owners.get(d.id),
             # The profile the operator holds this device to (every run under its sessions), or None.
             "profile": _held.get(d.id),
+            # Narrow single-purpose scope (e.g. "learning_upload"), or None for ordinary/owner devices.
+            "scope": _scopes.get(d.id),
         } for d in _store.list_devices() if _everyone or d.id == self_id]
 
     def _may_manage_push(request: Request, device_id: str):

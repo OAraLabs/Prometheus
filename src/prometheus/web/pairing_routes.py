@@ -191,7 +191,7 @@ class PairingRuntime:
         return [_pending_payload(req, ttl) for req in reversed(self.store().pending())]
 
     async def approve(self, request_id: str, *, name: str | None = None, typed_code: str | None = None,
-                      via: str = "beacon", decided_by: str) -> Approved:
+                      via: str = "beacon", decided_by: str, scope: str | None = None) -> Approved:
         """THE approval, for every channel: REST, Telegram and the terminal all come here.
 
         Raises ``UnknownRequest``, ``CodeMismatch``, ``NotPending`` or ``RequestExpired``; on success the
@@ -203,7 +203,7 @@ class PairingRuntime:
             raise UnknownRequest(request_id)
         if typed_code is not None and not hmac.compare_digest(typed_code, req.match_code):
             raise CodeMismatch(request_id)
-        approved = store.approve(request_id, name=name, decided_by=decided_by)
+        approved = store.approve(request_id, name=name, decided_by=decided_by, scope=scope)
         await self.notifier.emit("resolved", _resolved(approved.request.id, APPROVED, via, self.clock()))
         return approved
 
@@ -624,7 +624,7 @@ def register_pairing_routes(
             raw = await _read_limited(request)
         except _TooLarge:
             return _json(413, {"error": "too_large"})
-        body = parse_decision(raw, frozenset({"name", "match_code"}))
+        body = parse_decision(raw, frozenset({"name", "match_code", "scope"}))
         if isinstance(body, JSONResponse):
             return body
         name = None
@@ -635,15 +635,29 @@ def register_pairing_routes(
         typed = body.get("match_code")
         if "match_code" in body and not (isinstance(typed, str) and _MATCH_CODE_RE.fullmatch(typed)):
             return _json(400, {"error": "invalid_request", "fields": ["match_code"]})
+        scope = None
+        if "scope" in body:
+            from prometheus.config.device_store import normalize_device_scope
+            try:
+                scope = normalize_device_scope(body["scope"])
+            except ValueError:
+                return _json(400, {"error": "invalid_request", "fields": ["scope"]})
+            if scope is None:
+                return _json(400, {"error": "invalid_request", "fields": ["scope"]})
         via = _via(request)
         try:
             approved = await runtime.approve(
-                request_id, name=name, typed_code=typed, via=via, decided_by=_decider(request, via))
+                request_id, name=name, typed_code=typed, via=via, decided_by=_decider(request, via), scope=scope)
         except (UnknownRequest, CodeMismatch, RequestExpired, NotPending) as exc:
             return refusal_for(exc)
-        return _json(200, {"request_id": approved.request.id, "status": APPROVED,
-                           "device_id": approved.device_id, "name": approved.name,
-                           "platform": approved.request.platform})
+        payload: dict[str, Any] = {
+            "request_id": approved.request.id, "status": APPROVED,
+            "device_id": approved.device_id, "name": approved.name,
+            "platform": approved.request.platform,
+        }
+        if approved.scope is not None:
+            payload["scope"] = approved.scope
+        return _json(200, payload)
 
     @app.post("/api/pair/requests/{request_id}/deny")
     async def deny_request(request_id: str, request: Request):

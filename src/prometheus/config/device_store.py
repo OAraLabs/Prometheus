@@ -28,6 +28,30 @@ logger = logging.getLogger(__name__)
 # not turn every request into a write.
 LAST_SEEN_THROTTLE_SECONDS = 60.0
 
+#: Narrow device scopes that restrict a device token to a single purpose instead
+#: of ordinary chat/session access (see web/route_access.py).
+SCOPE_LEARNING_UPLOAD = "learning_upload"
+VALID_DEVICE_SCOPES: frozenset[str] = frozenset({SCOPE_LEARNING_UPLOAD})
+
+
+def normalize_device_scope(value: object) -> str | None:
+    """Normalize a requested narrow device scope (accepting kebab-case CLI input).
+
+    Returns ``None`` when *value* is ``None`` or blank, the canonical scope name
+    when valid, or raises :class:`ValueError` on an unknown scope.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("scope must be a string")
+    cleaned = value.strip().lower().replace("-", "_")
+    if not cleaned:
+        return None
+    if cleaned not in VALID_DEVICE_SCOPES:
+        allowed = ", ".join(sorted(VALID_DEVICE_SCOPES))
+        raise ValueError(f"unknown device scope {value!r}; allowed: {allowed}")
+    return cleaned
+
 
 def registry_platform(value: object) -> str:
     """The platform the device registry keeps for a device: ``ios``, ``macos`` or ``other``.
@@ -558,6 +582,9 @@ class DeviceStore:
             # door is a runner of its own that no profile reaches.
             raise ValueError(f"device {device_id} is held to profile {self.device_profile(device_id)!r}, and a "
                              f"held device cannot be marked for computer use")
+        if on and self.device_scope(device_id):
+            raise ValueError(f"device {device_id} is limited to scope {self.device_scope(device_id)!r}, and a "
+                             f"narrowly scoped device cannot be marked for computer use")
         if not on:
             if self._has_computer_table():
                 self._conn.execute(
@@ -674,6 +701,9 @@ class DeviceStore:
         if on and self.device_profile(device_id):
             raise ValueError(f"device {device_id} is held to profile {self.device_profile(device_id)!r}, and a "
                              f"held device cannot be marked as a person's")
+        if on and self.device_scope(device_id):
+            raise ValueError(f"device {device_id} is limited to scope {self.device_scope(device_id)!r}, and a "
+                             f"narrowly scoped device cannot be marked as a person's")
         if not on:
             if self._has_person_table():
                 self._conn.execute("DELETE FROM person_devices WHERE device_id = ?", (device_id,))
@@ -945,6 +975,95 @@ class DeviceStore:
                 raise
             return {}
         return {r["device_id"]: r["marked_by"] for r in rows}
+
+    # ------------------------------------------------------------------
+    # Narrow device SCOPES (e.g. learning_upload for the browser recorder)
+    # ------------------------------------------------------------------
+    #
+    # A narrowly scoped device is STRICTLY MORE RESTRICTED than an ordinary
+    # scoped phone: it is denied chat, sessions, approvals, WebSockets, and
+    # operator routes, and may call only the routes listed for its scope in
+    # web/route_access.py. Its own table is created lazily on first mint so
+    # untouched devices.db schemas and parity fixtures stay unchanged.
+
+    def _ensure_scopes_table(self) -> None:
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS device_scopes (
+              device_id  TEXT PRIMARY KEY,
+              scope      TEXT NOT NULL,
+              granted_at REAL NOT NULL,
+              granted_by TEXT NOT NULL
+            )
+        """)
+
+    def mint_scoped(self, name: str, platform: str, *, scope: str, by: str) -> dict:
+        """Atomically enrol a device restricted to a single narrow *scope*."""
+        canonical = normalize_device_scope(scope)
+        if canonical is None:
+            raise ValueError("scope is required for mint_scoped")
+        if not by:
+            raise ValueError("a scoped device must say who granted it (by=)")
+        self._ensure_scopes_table()
+        try:
+            minted = self._new_device(name, platform)
+            self._conn.execute(
+                "INSERT INTO device_scopes (device_id, scope, granted_at, granted_by)"
+                " VALUES (?, ?, ?, ?)",
+                (minted["id"], canonical, minted["created_at"], by),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        minted["scope"] = canonical
+        return minted
+
+    def mint_scoped_in_transaction(self, name: str, platform: str, *, scope: str, by: str) -> dict:
+        """Enrol a narrowly scoped device inside a transaction the CALLER owns and commits."""
+        canonical = normalize_device_scope(scope)
+        if canonical is None:
+            raise ValueError("scope is required for mint_scoped_in_transaction")
+        if not by:
+            raise ValueError("a scoped device must say who granted it (by=)")
+        self._ensure_scopes_table()
+        minted = self._new_device(name, platform)
+        self._conn.execute(
+            "INSERT INTO device_scopes (device_id, scope, granted_at, granted_by)"
+            " VALUES (?, ?, ?, ?)",
+            (minted["id"], canonical, minted["created_at"], by),
+        )
+        minted["scope"] = canonical
+        return minted
+
+    def device_scope(self, device_id: str) -> str | None:
+        """The narrow scope for a LIVE device, or None (ordinary or owner device)."""
+        if not device_id:
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT s.scope FROM device_scopes s JOIN api_devices d ON d.id = s.device_id"
+                " WHERE s.device_id = ? AND d.revoked_at IS NULL",
+                (device_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:  # runs on authenticated device requests
+            if "no such table" not in str(exc):
+                raise
+            return None
+        return str(row["scope"]) if row is not None else None
+
+    def device_scopes(self, *, include_revoked: bool = False) -> dict[str, str]:
+        """{device id: narrow scope} for every scoped device."""
+        live = "" if include_revoked else " WHERE d.revoked_at IS NULL"
+        try:
+            rows = self._conn.execute(
+                "SELECT s.device_id, s.scope FROM device_scopes s JOIN api_devices d"
+                f" ON d.id = s.device_id{live}",
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            return {}
+        return {r["device_id"]: str(r["scope"]) for r in rows}
 
     # ------------------------------------------------------------------
 

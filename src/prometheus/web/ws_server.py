@@ -388,6 +388,8 @@ class WebSocketBridge:
 
         identity = verify_token(token, self._api_token, self._device_store)
         if identity is not None:
+            if identity.scope is not None:
+                return None, f"scoped device ({identity.scope}) cannot open websocket", None
             return identity, "", None
         revoked = None
         lookup_revoked = getattr(self._device_store, "lookup_revoked", None)

@@ -54,12 +54,18 @@ def add_pair_subparser(subparsers: argparse._SubParsersAction) -> None:
     pair = subparsers.add_parser("pair", help="List, approve or deny devices asking to join this Prometheus")
     pair.add_argument("--owner", action="store_true",
                       help="print a one-time code that makes a Beacon (on this computer or another) your own (owner) device")
+    pair.add_argument("--scope", dest="pair_scope",
+                      help="pair a single-purpose scoped device on this terminal (currently: learning-upload)")
+    pair.add_argument("--name", dest="pair_name",
+                      help="name for the scoped device minted with --scope (default: OAra Skill Recorder)")
     sub = pair.add_subparsers(dest="pair_action")
     sub.add_parser("list", help="Show the devices waiting for a decision")
     approve = sub.add_parser("approve", help="Let a waiting device join (it gets its own scoped token)")
     approve.add_argument("request", help="the request id, or a unique prefix of at least 6 characters")
     approve.add_argument("--name", help="enrol it under this name instead of the one it typed")
     approve.add_argument("--code", help="the 4-digit code shown on the new device; approve only if it matches")
+    approve.add_argument("--scope", dest="approve_scope",
+                         help="narrow the approved device to a single scope (currently: learning-upload)")
     deny = sub.add_parser("deny", help="Refuse a waiting device")
     deny.add_argument("request", help="the request id, or a unique prefix of at least 6 characters")
 
@@ -121,23 +127,58 @@ def run_pair_command(
     """
     action = getattr(args, "pair_action", None)
     owner = bool(getattr(args, "owner", False))
-    if owner and action is not None:
-        out("Usage: oara pair --owner  (on its own), or oara pair <list|approve <id>|deny <id>>")
+    pair_scope_raw = getattr(args, "pair_scope", None)
+    pair_name = getattr(args, "pair_name", None)
+    if owner and (action is not None or pair_scope_raw is not None):
+        out("Usage: oara pair --owner  (on its own), oara pair --scope learning-upload [--name NAME], "
+            "or oara pair <list|approve <id>|deny <id>>")
         return 2
-    if owner and not (sys.stdout.isatty() if interactive is None else interactive):
+    if pair_scope_raw is not None and action is not None:
+        out("Usage: oara pair --scope learning-upload [--name NAME] (on its own), "
+            "or oara pair approve <id> --scope learning-upload")
+        return 2
+    if pair_name is not None and pair_scope_raw is None:
+        out("Usage: --name before a subcommand is used with --scope (e.g. oara pair --scope learning-upload --name NAME)")
+        return 2
+    is_tty = sys.stdout.isatty() if interactive is None else interactive
+    if owner and not is_tty:
         # Before any request, so no code exists at all. An accident guard (asking the agent to run it, a pipe into a
         # log), not a wall: a process set on it can fake a terminal, and the shell floors are what stop that.
         out("oara pair --owner shows its code only on a terminal, so the code cannot end up in a transcript or a "
             "log. Run it yourself in a terminal on the machine Prometheus runs on (over ssh: ssh -t <host> oara "
             "pair --owner).")
         return 1
-    if not owner and action not in ("list", "approve", "deny"):
-        out("Usage: oara pair <list|approve <id>|deny <id>>, or oara pair --owner")
+    canonical_pair_scope: str | None = None
+    if pair_scope_raw is not None:
+        from prometheus.config.device_store import normalize_device_scope
+        try:
+            canonical_pair_scope = normalize_device_scope(pair_scope_raw)
+        except ValueError as exc:
+            out(str(exc))
+            return 2
+        if canonical_pair_scope is None:
+            out("Give a device scope (currently: learning-upload).")
+            return 2
+        if not is_tty:
+            out("oara pair --scope prints a device token once on a terminal so it cannot end up in a transcript or "
+                "log. Run it yourself in a terminal on the machine Prometheus runs on.")
+            return 1
+    if not owner and canonical_pair_scope is None and action not in ("list", "approve", "deny"):
+        out("Usage: oara pair <list|approve <id>|deny <id>>, oara pair --owner, or oara pair --scope learning-upload")
         return 2
     prefix = getattr(args, "request", None)
     if action in ("approve", "deny") and len(prefix or "") < MIN_PREFIX:
         out(f"Give at least {MIN_PREFIX} characters of the request id (see: oara pair list).")
         return 1
+    if action == "approve" and getattr(args, "approve_scope", None) is not None:
+        from prometheus.config.device_store import normalize_device_scope
+        try:
+            if normalize_device_scope(getattr(args, "approve_scope", None)) is None:
+                out("Give a device scope (currently: learning-upload).")
+                return 2
+        except ValueError as exc:
+            out(str(exc))
+            return 2
     token, _source = resolve_api_token(config)
     if not token:
         out("There is no web API token, so this daemon has no way to pair a new device: no web API token is set "
@@ -151,6 +192,8 @@ def run_pair_command(
     try:
         if owner:
             return _owner_code(client, headers, out, sleep)
+        if canonical_pair_scope is not None:
+            return _scoped_device(client, headers, out, scope=canonical_pair_scope, name=pair_name)
         return _run(str(action), args, client, headers, out)     # one of list, approve, deny (checked above)
     except httpx.TransportError:
         out(f"Could not reach the daemon at {base_url}. Is it running? (start it with: oara daemon)\n"
@@ -220,7 +263,12 @@ def _decide(action: str, args: argparse.Namespace, target: dict[str, Any], clien
             headers: dict[str, str], out: Callable[[str], None]) -> int:
     body: dict[str, str] | None = None
     if action == "approve":
-        body = {k: v for k, v in (("name", args.name), ("match_code", args.code)) if v}
+        raw_scope = getattr(args, "approve_scope", None)
+        canonical_scope = None
+        if raw_scope is not None:
+            from prometheus.config.device_store import normalize_device_scope
+            canonical_scope = normalize_device_scope(raw_scope)
+        body = {k: v for k, v in (("name", args.name), ("match_code", args.code), ("scope", canonical_scope)) if v}
     response = client.post(f"/api/pair/requests/{target['request_id']}/{action}", headers=headers, json=body or None)
     return _report(action, target, response, out)
 
@@ -230,8 +278,12 @@ def _report(action: str, target: dict[str, Any], response: Any, out: Callable[[s
     if status == 200:
         if action == "approve":
             body = response.json()
+            if body.get("scope") == "learning_upload":
+                scope_desc = "scoped to learning upload only (POST /api/learning/live-upload)"
+            else:
+                scope_desc = "scoped to its own conversations"
             out(f"Approved {body['name']!r}. It is now a device on this Prometheus (id {body['device_id'][:8]}), "
-                "scoped to its own conversations. Its token went to the device, sealed; nothing is shown here.")
+                f"{scope_desc}. Its token went to the device, sealed; nothing is shown here.")
         else:
             name = target.get("device_name")
             out(f"Denied {name!r}." if name else "Denied that device.")
@@ -372,3 +424,43 @@ def _owner_refused(response: Any, out: Callable[[str], None]) -> int:
     else:
         out(f"The daemon answered {status}{f' ({error})' if error else ''}.")
     return 1
+
+
+# ── oara pair --scope <scope> ────────────────────────────────────────────────
+
+def _scoped_device(
+    client: Any,
+    headers: dict[str, str],
+    out: Callable[[str], None],
+    *,
+    scope: str,
+    name: str | None,
+) -> int:
+    device_name = (name or "").strip() or "OAra Skill Recorder"
+    response = client.post(
+        "/api/devices",
+        headers=headers,
+        json={"name": device_name, "platform": "other", "scope": scope},
+    )
+    if response.status_code != 201:
+        if response.status_code == 401:
+            out("The daemon rejected the API token. Check it with: oara token show")
+        else:
+            try:
+                err = (response.json() or {}).get("error")
+            except ValueError:
+                err = None
+            out(f"The daemon answered {response.status_code}{f' ({err})' if err else ''}.")
+        return 1
+    body = response.json()
+    device_id = str(body.get("id") or "")
+    device_token = str(body.get("token") or "")
+    out(f"Paired scoped device {device_name!r} (id {device_id[:8]}, scope: {scope}).")
+    out("")
+    out(f"Device token (shown ONCE — paste into OAra Skill Recorder Settings):")
+    out(f"  {device_token}")
+    out("")
+    out("Allowed routes: POST /api/learning/live-upload, GET /api/devices (self), DELETE /api/devices/<self>.")
+    out("Denied: chat, sessions, approvals, WebSockets, config, and all operator routes.")
+    out(f"Revoke anytime in Beacon's Devices list, or: DELETE /api/devices/{device_id}")
+    return 0

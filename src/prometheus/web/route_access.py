@@ -54,6 +54,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from prometheus.config.device_store import SCOPE_LEARNING_UPLOAD
 from prometheus.web.public_routes import _matches
 
 #: Open by design and not under the bearer prefixes at all (the dashboard page and the health probe).
@@ -122,6 +123,15 @@ MARKED_DEVICE_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("PUT", "/api/sessions/{session_id}/computer"),
     ("DELETE", "/api/sessions/{session_id}/computer"),
     ("PUT", "/api/devices/{device_id}/computer"),          # a person marks; a device un-marks only itself
+})
+
+#: Narrow allowlist for a device explicitly paired with ``scope="learning_upload"`` (e.g. the Chrome
+#: Skill Recorder extension). Strictly narrower than :data:`SCOPED_ALLOWED`: no chat, no sessions, no
+#: approvals, no WebSockets, no operator routes. Only live-upload + self-inspect/self-revoke.
+LEARNING_UPLOAD_ALLOWED: frozenset[tuple[str, str]] = frozenset({
+    ("POST", "/api/learning/live-upload"),
+    ("GET", "/api/devices"),                              # lists itself only (connection & scope check)
+    ("DELETE", "/api/devices/{device_id}"),               # signs itself out (another id is 403)
 })
 
 #: The slash commands a scoped device may type. A message that is a command is not a conversation turn and runs
@@ -362,12 +372,26 @@ _OPERATOR_ONLY_LITERALS: frozenset[tuple[str, str]] = frozenset(
     (m, p) for m, p in OPERATOR_ONLY if "{" not in p)
 
 
-def is_scoped_allowed(method: str, path: str, *, marked: Callable[[], bool] | None = None) -> bool:
+def is_scoped_allowed(
+    method: str,
+    path: str,
+    *,
+    marked: Callable[[], bool] | None = None,
+    scope: str | None = None,
+) -> bool:
     """May a scoped device call *method* *path*? *path* is the ROUTED path (``scope["path"]``), never the URL.
+
+    When *scope* is set (a narrowly scoped device such as ``learning_upload``), ONLY that scope's explicit
+    allowlist is checked — it never inherits :data:`SCOPED_ALLOWED` or :data:`MARKED_DEVICE_ALLOWED`, and
+    an unknown scope fails closed.
 
     *marked* answers "has an operator marked THIS device for computer use?"; it is called only for a route in
     :data:`MARKED_DEVICE_ALLOWED`, so the common request never touches the registry for it. A failing answer is no.
     """
+    if scope is not None:
+        if scope == SCOPE_LEARNING_UPLOAD:
+            return _listed(LEARNING_UPLOAD_ALLOWED, method, path)
+        return False
     # A route NAMED operator-only wins over a placeholder pattern that also matches its path: ``{request_id}`` is
     # any one segment, so ``GET /api/approvals/{request_id}`` also matches ``GET /api/approvals/grants``, and the
     # handler that runs is not what decides this. Only literal paths are checked here (a pattern in both tables is

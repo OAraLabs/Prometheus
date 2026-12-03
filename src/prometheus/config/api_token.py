@@ -541,6 +541,9 @@ class DeviceIdentity:
     #: The person's own device (``DeviceStore.mint_owner``). Set by :func:`verify_token` from the
     #: registry — never from anything the caller presented.
     owner: bool = False
+    #: Narrow purpose scope (e.g. ``"learning_upload"``). When set, the device is strictly
+    #: more restricted than an ordinary scoped phone (see ``web/route_access.py``).
+    scope: str | None = None
 
     @property
     def is_global(self) -> bool:
@@ -552,7 +555,7 @@ class DeviceIdentity:
         (``web/session_scope.scope_for``), for managing devices, and as an approver (pairing
         approval asks THIS). It is not root: enrolling a device and defining an MCP server test
         ``is_global`` and stay the master token's alone."""
-        return self.is_global or self.owner
+        return self.is_global or (self.owner and self.scope is None)
 
 
 GLOBAL_IDENTITY = DeviceIdentity(id="global", name="global", platform="")
@@ -584,6 +587,9 @@ def verify_token(presented: str, global_token: str, store=None) -> DeviceIdentit
         if row is not None:
             store.touch(row.id)
             is_owner = getattr(store, "is_owner", None)  # a registry without tiers has no owners
+            device_scope = getattr(store, "device_scope", None)
+            scope = device_scope(row.id) if callable(device_scope) else None
             return DeviceIdentity(id=row.id, name=row.name, platform=row.platform,
-                                  owner=bool(is_owner(row.id)) if callable(is_owner) else False)
+                                  owner=bool(is_owner(row.id)) if callable(is_owner) else False,
+                                  scope=scope)
     return None

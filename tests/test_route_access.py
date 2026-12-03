@@ -88,6 +88,13 @@ EXPECTED_MARKED_DEVICE_ALLOWED = {
     ("PUT", "/api/devices/{device_id}/computer"),
 }
 
+#: What a device narrowly scoped to ``learning_upload`` (browser skill recorder) may do — and nothing else.
+EXPECTED_LEARNING_UPLOAD_ALLOWED = {
+    ("POST", "/api/learning/live-upload"),
+    ("GET", "/api/devices"),
+    ("DELETE", "/api/devices/{device_id}"),
+}
+
 
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
@@ -142,6 +149,32 @@ def test_nothing_unknown_is_allowed():
 def test_the_allowlist_is_exactly_what_this_file_says():
     assert route_access.SCOPED_ALLOWED == EXPECTED_SCOPED_ALLOWED
     assert route_access.MARKED_DEVICE_ALLOWED == EXPECTED_MARKED_DEVICE_ALLOWED
+    assert route_access.LEARNING_UPLOAD_ALLOWED == EXPECTED_LEARNING_UPLOAD_ALLOWED
+
+
+def test_learning_upload_scope_is_strictly_limited_to_its_three_routes():
+    for method, pattern in route_access.LEARNING_UPLOAD_ALLOWED:
+        assert route_access.is_scoped_allowed(method, _filled(pattern), scope="learning_upload") is True
+    # Denied ordinary scoped routes, marked routes, and operator routes alike
+    for method, path in (
+        ("POST", "/api/chat"),
+        ("POST", "/api/chat/send"),
+        ("GET", "/api/sessions"),
+        ("GET", "/api/approvals"),
+        ("GET", "/api/status"),
+        ("GET", "/api/config"),
+        ("POST", "/api/learning/video-ingest"),
+        ("GET", "/api/learning/skill-drafts"),
+        ("POST", "/api/computer/tasks"),
+        ("POST", "/api/cron"),
+        ("POST", "/v1/chat/completions"),
+    ):
+        assert route_access.is_scoped_allowed(
+            method, path, marked=lambda: True, scope="learning_upload"
+        ) is False, (method, path)
+    # Unknown scope fails closed everywhere
+    assert route_access.is_scoped_allowed("POST", "/api/learning/live-upload", scope="unknown") is False
+    assert route_access.is_scoped_allowed("GET", "/api/devices", scope="unknown") is False
 
 
 # ── the marked tier ──────────────────────────────────────────────────────────
