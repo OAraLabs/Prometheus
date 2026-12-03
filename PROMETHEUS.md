@@ -20,6 +20,9 @@
 - Do not modify files in reference/
 - Stage files BY NAME. `git add tests/` once swept three unrelated untracked
   files into a provider PR.
+- **Changelog: add `changelog.d/<PR number>.md`, never edit `CHANGELOG.md`**
+  (shared Unreleased lines made every later merge conflict). See
+  CONTRIBUTING.md -> "Changelog: one fragment per pull request".
 
 Every rule is here; runbooks, history, examples and reference are in [docs/project/](docs/project/README.md).
 
