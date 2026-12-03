@@ -36,9 +36,9 @@ CLOUD_DEFAULTS: dict[str, dict[str, Any]] = {
     },
     "xai": {
         "base_url": "https://api.x.ai/v1",
-        # Explicit grok-4.5 — aliases (grok-3/grok-4/-latest) serve grok-4.3
-        # on the OAuth surface (probed 2026-07-10); see OVERRIDE_PRESETS.
-        "model": "grok-4.5",
+        # Explicit grok-4.7 — aliases (grok-3/grok-4/-latest) serve grok-4.3 on the OAuth surface (probed 2026-07-10
+        # and 2026-12-02); grok-4.7 was served as itself (2026-12-02). See OVERRIDE_PRESETS.
+        "model": "grok-4.7",
         "default_env": "XAI_API_KEY",
         "default_base_url_env": "XAI_BASE_URL",
     },

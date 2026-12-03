@@ -213,7 +213,7 @@ none either — the key is documented so its absence is visible.
 | `slash_commands.xai` | *(section)* |
 | `slash_commands.xai.provider` | `xai` |
 | `slash_commands.xai.api_key_env` | `XAI_API_KEY` |
-| `slash_commands.xai.model` | `grok-4.5` |
+| `slash_commands.xai.model` | `grok-4.7` |
 | `slash_commands.deepseek` | *(section)* |
 | `slash_commands.deepseek.provider` | `deepseek` |
 | `slash_commands.deepseek.api_key_env` | `DEEPSEEK_API_KEY` |

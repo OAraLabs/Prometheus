@@ -87,12 +87,12 @@ PRICING: dict[str, tuple[float, float]] = {
     # xAI (not re-verified — docs.x.ai no longer lists grok-3)
     "grok-3": (3.00, 15.00),
     "grok-3-mini": (0.30, 0.50),
-    # grok-4.x — carried over from the grok-3 flagship rate as a PLACEHOLDER
-    # (docs.x.ai pricing unreachable from this box; under the SuperGrok
-    # subscription the marginal cost is $0 anyway — this only affects the
-    # telemetry cost column for API-key usage). Verify at first keyed use.
-    "grok-4.3": (3.00, 15.00),
-    "grok-4.5": (3.00, 15.00),
+    # grok-4.x — verified 2026-12-02 from the docs.x.ai model pages (they redirect to docs.grok.com): the rate under
+    # 200K prompt tokens; the 200K-and-above rate is in LONG_PROMPT_PRICING. Under the SuperGrok subscription the
+    # marginal cost is $0 anyway — this is the telemetry cost column for API-key usage. Was a $3/$15 placeholder.
+    "grok-4.3": (1.25, 2.50),
+    "grok-4.5": (2.00, 6.00),
+    "grok-4.7": (2.00, 6.00),
     # ── DeepSeek — verified 2026-09-21 from api-docs.deepseek.com/quick_start/pricing
     #
     # DeepSeek prices on two axes this table has no column for: cache hit/miss,
@@ -181,6 +181,11 @@ METERED_GATEWAY_MARKERS: tuple[str, ...] = ("openrouter.ai",)
 # (CostTracker.record); a total over many calls (the /api/usage rollup) can only use the PRICING rate.
 LONG_PROMPT_PRICING: dict[str, tuple[int, tuple[float, float]]] = {
     "claude-haiku-5-5": (100_000, (0.50, 2.50)),
+    # xAI: a prompt of 200K tokens AND ABOVE is billed at the higher rate (docs.x.ai model pages, read 2026-12-02);
+    # the threshold here is "more than", so 199,999.
+    "grok-4.3": (199_999, (2.50, 5.00)),
+    "grok-4.5": (199_999, (4.00, 12.00)),
+    "grok-4.7": (199_999, (4.00, 12.00)),
 }
 
 

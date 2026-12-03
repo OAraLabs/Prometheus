@@ -75,13 +75,13 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
         ("gemini-3.8-flash", "Best quality", "$0.75/$3.75 per 1M tokens"),
     ],
     "xai": [
-        # Single-entry ON PURPOSE, matching PRESET_MODEL_CHOICES: the alias
-        # names ("grok-3", "grok-4", "grok-4-latest") are silently served as
-        # grok-4.3 on the SuperGrok OAuth surface, so offering them would be
-        # offering models the user does not actually get. grok-3-mini was
-        # removed here in #533 for that reason — it was the one entry that
-        # contradicted the policy, and the Models tab could not select it.
-        ("grok-4.5", "Flagship", "$3/$15 per 1M tokens (est.)"),
+        # Exact names only, matching PRESET_MODEL_CHOICES: the alias names ("grok-3", "grok-4", "grok-4-latest") are
+        # silently served as grok-4.3 on the SuperGrok OAuth surface (probed 2026-07-10 and 2026-12-02), so offering
+        # them would be offering models the user does not actually get. grok-3-mini was removed in #533 for that
+        # reason. Both names below were served as themselves (probed 2026-12-02). Prices: docs.x.ai model pages,
+        # read 2026-12-02 (under 200K prompt tokens; $4/$12 from 200K).
+        ("grok-4.7", "Flagship", "$2/$6 per 1M tokens"),
+        ("grok-4.5", "Previous flagship", "$2/$6 per 1M tokens"),
     ],
     # -- CLOUD EXPANSION (2026-07), prices refreshed 2026-09-21 --
     "deepseek": [
