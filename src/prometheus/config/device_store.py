@@ -31,7 +31,7 @@ LAST_SEEN_THROTTLE_SECONDS = 60.0
 
 
 #: A Chrome extension id: 32 letters, a to p.
-EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+EXTENSION_ID_RE = re.compile(r"[a-p]{32}")
 
 
 def registry_platform(value: object) -> str:
@@ -741,7 +741,7 @@ class DeviceStore:
         ValueError for an id that is not a Chrome extension id (32 letters a-p). The returned token is the only
         copy that will ever exist.
         """
-        if not isinstance(extension_id, str) or not EXTENSION_ID_RE.match(extension_id):
+        if not isinstance(extension_id, str) or not EXTENSION_ID_RE.fullmatch(extension_id):
             raise ValueError("extension_id must be a Chrome extension id: 32 lowercase letters a to p")
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS upload_only_devices (

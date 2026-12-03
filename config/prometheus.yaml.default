@@ -1103,10 +1103,15 @@ learning:
   # Live recorder — "record a skill" from browser demonstration traces.
   # The extension uploads DOM events + screenshots to
   # POST /api/learning/live-upload; a deterministic pipeline (no model)
-  # synthesizes a SKILL.md, gated by structural quality checks, persisted
-  # through SkillCreator into skills/auto/.
+  # synthesizes a SKILL.md, gated by structural quality checks, and STAGED
+  # as a draft in skills/drafts/: the owner accepts it (skill-drafts routes)
+  # and only then does it reach skills/auto/ and the agent.
   live_recorder:
     enabled: true
+    # How many recordings may wait for the owner at once. Past it an upload
+    # is answered 429 until some are accepted or rejected, so a leaked upload
+    # credential cannot fill the disk with drafts.
+    max_pending_drafts: 25
     # Second-pass model review of extracted steps (advisory; blocks only on
     # "poor" quality with critical issues). Skipped gracefully when the
     # model provider is unavailable.

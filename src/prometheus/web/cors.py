@@ -7,8 +7,9 @@ drive the daemon on loopback. Now an origin is allowed only when it is
 
 * one the owner listed in ``web.cors.allowed_origins`` (an exact ``scheme://host[:port]``), or
 * a browser extension the owner registered: an id in ``web.cors.extension_ids`` or the id of a live upload-only
-  device (``DeviceStore.mint_uploader``), as ``chrome-extension://<id>``. The registry is asked on every request,
-  so revoking the device drops its origin at once.
+  device (``DeviceStore.mint_uploader``), as ``chrome-extension://<id>``, and for the recording upload route ONLY
+  (:data:`EXTENSION_PATHS`): an extension is no web-UI origin. The registry is asked on every request, so
+  revoking the device drops its origin at once.
 
 Everything else gets no CORS header at all. ``*`` and ``null`` are refused wherever they appear: a wildcard in the
 list is dropped with a boot WARNING (``CorsPolicy.problems``), never honoured. Native clients (Beacon's
@@ -18,6 +19,7 @@ main process, iOS) send no Origin and are not subject to CORS.
 from __future__ import annotations
 
 import re
+import contextvars
 from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,8 +29,11 @@ from starlette.middleware.cors import CORSMiddleware
 #: The origins a stock install allows with no configuration.
 DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = ()
 
-_EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+_EXTENSION_ID_RE = re.compile(r"[a-p]{32}")
 _EXTENSION_SCHEME = "chrome-extension://"
+
+#: The only routes a registered extension's origin is allowed on: the recording upload.
+EXTENSION_PATHS: frozenset[str] = frozenset({"/api/learning/live-upload"})
 
 
 def normalise_origin(value: object) -> str | None:
@@ -90,18 +95,22 @@ class CorsPolicy:
         ids: set[str] = set()
         for raw in section.get("extension_ids") or []:
             text = str(raw).strip().lower()
-            if _EXTENSION_ID_RE.match(text):
+            if _EXTENSION_ID_RE.fullmatch(text):
                 ids.add(text)
             else:
                 problems.append(f"extension_ids entry {raw!r} is not a Chrome extension id (32 letters a to p): ignored")
         return cls(tuple(origins), frozenset(ids), registered_extension_ids, tuple(problems))
 
-    def allows(self, origin: str) -> bool:
+    def allows(self, origin: str, path: str | None = None) -> bool:
+        """May a page at *origin* read the answer for *path*? A registered extension only on :data:`EXTENSION_PATHS`;
+        with no path given an extension origin is never allowed."""
         if not isinstance(origin, str) or not origin:
             return False
         if origin.startswith(_EXTENSION_SCHEME):
+            if path not in EXTENSION_PATHS:
+                return False
             ext_id = origin[len(_EXTENSION_SCHEME):]
-            if not _EXTENSION_ID_RE.match(ext_id):
+            if not _EXTENSION_ID_RE.fullmatch(ext_id):
                 return False
             if ext_id in self._extension_ids:
                 return True
@@ -115,13 +124,23 @@ class CorsPolicy:
         return normalised is not None and normalised == origin and normalised in self._origins
 
 
+_request_path: contextvars.ContextVar[str] = contextvars.ContextVar("cors_request_path", default="")
+
+
 class AllowlistCORSMiddleware(CORSMiddleware):
-    """Starlette's CORS layer with the origin decision handed to a :class:`CorsPolicy` (asked per request)."""
+    """Starlette's CORS layer with the origin decision handed to a :class:`CorsPolicy` (asked per request, per route)."""
 
     def __init__(self, app: Any, policy: CorsPolicy) -> None:
         # allow_origins stays empty: the wildcard is never turned on, and is_allowed_origin below decides.
         super().__init__(app, allow_origins=(), allow_methods=("*",), allow_headers=("*",))
         self._policy = policy
 
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        token = _request_path.set(str(scope.get("path") or "") if scope.get("type") == "http" else "")
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            _request_path.reset(token)
+
     def is_allowed_origin(self, origin: str) -> bool:
-        return self._policy.allows(origin)
+        return self._policy.allows(origin, _request_path.get())

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -116,11 +117,13 @@ class LiveRecorderService:
 
         processed = process_events(events, screenshots=screenshot_paths)
         if not processed.get("success"):
+            self._discard(rec_dir)
             return {"status": "error", "error": processed.get("error", "event processing failed"),
                     "recording_id": recording_id}
 
         actions_data = events_to_actions(processed)
         if not actions_data.get("success"):
+            self._discard(rec_dir)
             return {"status": "error", "error": actions_data.get("error", "action mapping failed"),
                     "recording_id": recording_id}
 
@@ -134,6 +137,7 @@ class LiveRecorderService:
         if gate.overall == "fail":
             log.info("Live recorder: quality gate rejected recording %s (%d/%d checks failed)",
                      recording_id, gate.failed, gate.total)
+            self._discard(rec_dir)
             return {
                 "status": "rejected",
                 "reason": "quality_gate",
@@ -150,6 +154,7 @@ class LiveRecorderService:
             if result.overall_quality == "poor" and result.critical_count > 0:
                 log.info("Live recorder: step verifier rejected recording %s (%d critical issues)",
                          recording_id, result.critical_count)
+                self._discard(rec_dir)
                 return {
                     "status": "rejected",
                     "reason": "step_verifier",
@@ -164,6 +169,7 @@ class LiveRecorderService:
         # A recording is staged, never served: nothing here writes skills/auto/ or touches the registry.
         # The scanner and the name check run now, so a recording the write path would refuse is refused here.
         if not self._skill_creator.screen_content(draft.content, trigger=trigger):
+            self._discard(rec_dir)
             return {
                 "status": "error",
                 "error": "skill persistence rejected the generated content",
@@ -226,6 +232,22 @@ class LiveRecorderService:
         except OSError:
             log.warning("Live recorder: failed to archive recording to %s", rec_dir, exc_info=True)
         return screenshot_paths
+
+    @staticmethod
+    def _discard(rec_dir: Path) -> None:
+        """Remove the archive of an upload that produced no draft.
+
+        A rejected or failed recording is not kept: nothing would ever read it, and it can be ~32 MB (a leaked
+        upload credential could otherwise fill the disk with rejected uploads). A recording that became a draft
+        keeps its archive as provenance.
+        """
+        try:
+            shutil.rmtree(rec_dir)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Live recorder: could not remove the archive of a rejected upload %s", rec_dir,
+                        exc_info=True)
 
     @staticmethod
     def _write_json(path: Path, data: Any) -> None:

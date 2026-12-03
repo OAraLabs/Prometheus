@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **521** of
+Every key in `config/prometheus.yaml.default` — **522** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -266,6 +266,7 @@ none either — the key is documented so its absence is visible.
 | `learning.gepa_model` | `default` |
 | `learning.live_recorder` | *(section)* |
 | `learning.live_recorder.enabled` | `True` |
+| `learning.live_recorder.max_pending_drafts` | `25` |
 | `learning.live_recorder.verify_steps` | `True` |
 | `learning.video_ingest` | *(section)* |
 | `learning.video_ingest.enabled` | `False` |
