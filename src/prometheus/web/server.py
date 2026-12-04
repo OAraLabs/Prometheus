@@ -5520,6 +5520,64 @@ def create_app(
                 item.pop("card", None)
         return items
 
+    @app.get("/api/summary/today")
+    async def today_glance(request: Request) -> dict:
+        """The Today glance — a read-only counts-and-titles summary for small surfaces (the G2 HUD).
+
+        Deliberately NARROWER than /api/approvals and /api/tasks: no arguments, no commands, no cwd,
+        no output, no extents, no card — nothing actionable and nothing secret-shaped. Titles are
+        truncated to 80 chars. A scoped device sees only ITS OWN sessions' items (the same
+        ownership rule as /api/approvals); the operator sees daemon-wide counts. Zero actions:
+        answering an approval or stopping a task stays on the existing, guarded routes.
+        """
+        from prometheus.tasks.manager import get_task_manager
+
+        scope = _scope(request)
+        queue = app.state.approval_queue
+        pending: list[dict] = []
+        if queue:
+            mine = _scoped_pending(request)
+            for a in queue.list_pending():
+                if mine is not None and a.request_id not in mine:
+                    continue
+                pending.append({
+                    "request_id": a.request_id,
+                    "tool_name": a.tool_name,
+                    "title": (a.description or "")[:80],
+                    "created_at": a.created_at,
+                })
+
+        tasks: list[dict] = []
+        counts: dict[str, int] = {}
+        mgr = get_task_manager()
+        if mgr is not None:
+            try:
+                everything = mgr.list_tasks()
+            except Exception:  # noqa: BLE001 - an unreadable store reads as empty, loudly logged
+                logger.warning("today glance: task list unreadable", exc_info=True)
+                everything = []
+            for rec in everything:
+                if not scope.unrestricted:
+                    sid = getattr(rec, "session_id", None)
+                    if not sid or not _access.owns(scope, sid):
+                        continue
+                key = getattr(rec, "status", "") or "unknown"
+                counts[key] = counts.get(key, 0) + 1
+                if key in ("completed", "failed", "killed"):
+                    tasks.append(rec)
+        tasks.sort(key=lambda r: (getattr(r, "ended_at", None) or getattr(r, "created_at", 0) or 0),
+                   reverse=True)
+        recent = [{
+            "id": getattr(r, "id", ""),
+            "status": getattr(r, "status", ""),
+            "title": (getattr(r, "description", "") or "")[:80],
+            "ended_at": getattr(r, "ended_at", None),
+        } for r in tasks[:5]]
+        return {
+            "approvals": {"pending_count": len(pending), "pending": pending[:5]},
+            "tasks": {"counts": counts, "recent": recent},
+        }
+
     @app.post("/api/approvals/{request_id}/approve")
     async def approve_action(
         request_id: str, request: Request, body: dict | None = None,
@@ -5908,14 +5966,16 @@ def create_app(
         # included. An unmarked scoped device and the operator are unchanged. A mark that cannot be read runs nothing.
         _voice_held = None
         if _scoped:
-            from prometheus.permissions.origins import capability_profile, origin_for_identity
+            from prometheus.permissions.origins import framed_profile, origin_for_identity
             try:
                 _origin = origin_for_identity(_identity, marked_origin=_devices_or_create().device_origin(_identity.id))
             except Exception:  # noqa: BLE001 - unreadable mark: never run the turn without its hold
                 logger.warning("api/chat: a device's voice origin could not be read; nothing was run", exc_info=True)
                 return JSONResponse(status_code=503, content={"error": "unavailable",
                                                               "detail": "this device's settings could not be read"})
-            _voice_held = capability_profile(_origin) if _origin else None
+            # framed_profile: the same held set plus the origin's DEFAULT output framing (no client hint
+            # on the typed route) — a marked voice node's answers are shaped for its surface on every route.
+            _voice_held = framed_profile(_origin) if _origin else None
         session.add_user_message(content, **({"author": SCOPED_DEVICE_AUTHOR} if _scoped else {}))
         # pre_len AFTER the user append — the index in result.messages where
         # the loop's new content starts, same as every gateway adapter. The

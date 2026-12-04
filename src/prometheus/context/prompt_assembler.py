@@ -146,6 +146,11 @@ def held_system_prompt(profile: object, client_instructions: str = "") -> str:
                 sections.append(f"<!-- Bootstrap: profiles/{filename} -->\n{content}")
     if not sections:
         sections.append(HELD_DEFAULT_INSTRUCTIONS)
+    # The origin's output framing (permissions/origins.py): a WORDING rule for the surface the answer
+    # lands on, in the system layer — never a prefix on the person's message, never a capability.
+    framing = str(getattr(profile, "output_framing", "") or "").strip()
+    if framing:
+        sections.append(framing)
     if client_instructions.strip():
         sections.append(client_instructions.strip())
     return "\n\n".join(sections)

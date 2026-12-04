@@ -26,6 +26,12 @@ Additive by construction: nothing here reshapes an existing request or
 response body. The envelope is a NEW route's NEW body; the speech routes,
 the bridge contract and the chat routes are untouched.
 
+``output_mode`` (optional, ``hud`` | ``tts``) is a RENDERING hint from the
+front end: how the answer should be worded for the surface it lands on
+(a glasses HUD vs spoken earbuds). It never touches origin, capability or
+consent — a voice_box asking for ``hud`` is still a voice_box. Absent means
+the origin's own default (``permissions/origins.py``).
+
 Source: novel code for Prometheus, 2026-11-24.
 """
 
@@ -36,6 +42,12 @@ import math
 import re
 import struct
 from dataclasses import dataclass
+
+#: The output shapes a voice front end may ask for. A RENDERING hint, never a
+#: capability: it changes how the answer is worded, never what the turn may
+#: touch. ``hud`` = a small text display (glasses): a few scannable lines.
+#: ``tts`` = the answer will be SPOKEN (earbuds, a voice box): short sentences.
+OUTPUT_MODES = ("hud", "tts")
 
 #: The events a front end may send. One vocabulary for wake boxes and PTT nodes.
 EVENTS = ("wake", "ptt_start", "ptt_end")
@@ -68,6 +80,7 @@ class VoiceEvent:
     sample_rate: int
     audio: bytes          # raw samples, decoded; b"" for ptt_start
     ts: float | None      # the node's clock, descriptive only
+    output_mode: str | None = None   # "hud" | "tts" — a rendering hint, never a capability
 
 
 def parse_envelope(body: object) -> VoiceEvent:
@@ -90,6 +103,10 @@ def parse_envelope(body: object) -> VoiceEvent:
     ts = body.get("ts")
     if ts is not None and (not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts)):
         raise EnvelopeRefused("bad_ts", "ts is a finite number of seconds")
+
+    output_mode = body.get("output_mode")
+    if output_mode is not None and output_mode not in OUTPUT_MODES:
+        raise EnvelopeRefused("bad_output_mode", f"output_mode is one of {', '.join(OUTPUT_MODES)}")
 
     audio_format = body.get("audio_format", "pcm16")
     if audio_format not in FORMATS:
@@ -118,7 +135,8 @@ def parse_envelope(body: object) -> VoiceEvent:
         if len(audio) % unit:
             raise EnvelopeRefused("bad_audio", f"audio length is not a whole number of {audio_format} samples")
     return VoiceEvent(event=event, node_id=node_id, audio_format=audio_format,
-                      sample_rate=sample_rate, audio=audio, ts=float(ts) if ts is not None else None)
+                      sample_rate=sample_rate, audio=audio, ts=float(ts) if ts is not None else None,
+                      output_mode=output_mode)
 
 
 def to_pcm16(raw: bytes, fmt: str) -> bytes:

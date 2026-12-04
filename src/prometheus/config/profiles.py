@@ -44,6 +44,11 @@ class AgentProfile:
     # list the owner's persona and instructions (``assistant`` its AGENTS.md); a profile that merely did not say,
     # or a builtin, must not hand them to a restricted caller.
     bootstrap_declared: bool = False
+    # A rendering rule for the SYSTEM prompt of a held run (a voice origin's output framing,
+    # permissions/origins.py). Wording only — how the answer is shaped for the surface it lands on
+    # (a glasses HUD, spoken earbuds). Never a capability: it is appended by held_system_prompt and
+    # touches neither the tool set nor any consent. "" for profiles that carry no framing.
+    output_framing: str = ""
 
 
 # ------------------------------------------------------------------

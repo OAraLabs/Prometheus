@@ -207,3 +207,36 @@ async def test_an_unmarked_devices_chat_turn_is_unchanged(world):
         r = await c.post("/api/chat/send", json={"session_id": sid, "message": "hello"})
     assert r.status_code == 200
     assert seen and "origin" not in seen[0]
+
+
+async def test_output_mode_rides_the_dispatch_and_the_answer(world):
+    """The rendering hint reaches the bridge and the response — wording, never capability."""
+    world.devices.set_origin(world.ptt_device["id"], "glasses", by="test")
+    async with world.client(world.ptt_device["token"]) as c:
+        r = await c.post("/api/speech/event", json={
+            "event": "wake", "node_id": "g2", "audio_base64": pcm16_b64(), "output_mode": "tts"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["output_mode"] == "tts"
+    assert body["origin"] == "glasses"           # the hint did not touch the origin
+    d = world.dispatched[0]
+    assert d["origin"] == "glasses" and d["output_mode"] == "tts"
+
+
+async def test_no_hint_means_no_output_mode_key(world):
+    async with world.client(world.box_device["token"]) as c:
+        r = await c.post("/api/speech/event", json={
+            "event": "wake", "node_id": "kitchen-1", "audio_base64": pcm16_b64()})
+    assert r.status_code == 200
+    assert "output_mode" not in r.json()
+    assert "output_mode" not in world.dispatched[0]
+
+
+async def test_a_bad_output_mode_is_refused_by_name(world):
+    async with world.client(world.box_device["token"]) as c:
+        r = await c.post("/api/speech/event", json={
+            "event": "wake", "node_id": "kitchen-1", "audio_base64": pcm16_b64(),
+            "output_mode": "markdown"})
+    assert r.status_code == 400
+    assert r.json()["error"] == "bad_output_mode"
+    assert not world.dispatched

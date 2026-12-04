@@ -1353,7 +1353,7 @@ class WebSocketBridge:
     async def dispatch_user_message(
         self, session_id: str, content: str, client_msg_id: str | None = None, mode: str = "agent",
         tool_choice: object | None = None, blocks: list[Any] | None = None, operator: bool = True,
-        origin: str | None = None,
+        origin: str | None = None, output_mode: str | None = None,
     ) -> None:
         """Public dispatch entry point — kicks off the same flow as a WS-borne
         ``send_message`` command.
@@ -1377,11 +1377,14 @@ class WebSocketBridge:
         # ``blocks`` rides only when present — duck-typed handler fakes predate it.
         # ``origin`` likewise: the credential-derived voice origin (permissions/origins.py),
         # set by the route from the authenticated identity, never by the caller's body.
+        # ``output_mode`` is the envelope's RENDERING hint (hud | tts): wording only, validated
+        # by speech/envelope.py; it rides with the origin and never without one.
         await self._handle_send_message(
             session_id, content, client_msg_id=client_msg_id, mode=mode,
             tool_choice=tool_choice, **({"blocks": blocks} if blocks else {}),
             **({} if operator else {"operator": False}),
             **({"origin": origin} if origin else {}),
+            **({"output_mode": output_mode} if origin and output_mode else {}),
         )
 
     async def resolve_references(self, session_id: str, refs: list[Any]) -> list[Any]:
@@ -1577,7 +1580,7 @@ class WebSocketBridge:
     async def _handle_send_message(
         self, session_id: str, content: str, client_msg_id: str | None = None, mode: str = "agent",
         tool_choice: object | None = None, blocks: list[Any] | None = None, operator: bool = True,
-        origin: str | None = None,
+        origin: str | None = None, output_mode: str | None = None,
     ) -> None:
         """Process a user message — add to session and run agent loop if context available.
 
@@ -1745,7 +1748,8 @@ class WebSocketBridge:
         if self.loop_context:
             asyncio.create_task(self._run_agent(session_id, session, mode=mode, tool_choice=tool_choice,
                                                 **({} if operator else {"operator": False}),
-                                                **({"origin": origin} if origin else {})))
+                                                **({"origin": origin} if origin else {}),
+                                                **({"output_mode": output_mode} if origin and output_mode else {})))
 
     async def _broadcast_command_reply(
         self,
@@ -1863,6 +1867,7 @@ class WebSocketBridge:
     async def _run_agent(
         self, session_id: str, session: Any, mode: str = "agent", tool_choice: object | None = None,
         raise_on_error: bool = False, operator: bool = True, origin: str | None = None,
+        output_mode: str | None = None,
     ) -> tuple[str, Any]:
         """Run the agent loop and stream results over WebSocket. `mode` ('agent'|'chat')
         is threaded as a per-call run_loop arg — NEVER stored on the shared loop_context —
@@ -1947,6 +1952,7 @@ class WebSocketBridge:
                         session_id, session, mode=mode, tool_choice=tool_choice,
                         raise_on_error=raise_on_error, msg_id=msg_id,
                         progress=progress, operator=operator, origin=origin,
+                        output_mode=output_mode,
                     )
                 finally:
                     COMPACTION_REPORTER.reset(reporter)
@@ -1978,7 +1984,8 @@ class WebSocketBridge:
                 "payload": {"state": "idle", "session_id": session_id},
             })
 
-    def _turn_context(self, session_id: str, operator: bool, origin: str | None = None) -> Any:
+    def _turn_context(self, session_id: str, operator: bool, origin: str | None = None,
+                      output_mode: str | None = None) -> Any:
         """The loop context a turn runs on.
 
         The shared context's session id is the literal ``"web"``, which the permission gate reads as the owner at
@@ -1992,14 +1999,16 @@ class WebSocketBridge:
         A credential-derived VOICE origin (permissions/origins.py) additionally holds the run to its capability
         profile: the resolver the loop already reads returns the origin's held profile for this session, so the
         advertised schema AND the call path are cut to it, with no fallback that widens it. The origin rides the
-        per-run copy only — never the shared context, never a request body.
+        per-run copy only — never the shared context, never a request body. ``output_mode`` (the envelope's
+        rendering hint) attaches the origin's output FRAMING to that copy — wording in the system prompt, never
+        a capability change.
         """
         if self.loop_context is None:
             return self.loop_context
         if origin:
-            from prometheus.permissions.origins import capability_profile
+            from prometheus.permissions.origins import framed_profile
 
-            profile = capability_profile(origin)
+            profile = framed_profile(origin, output_mode)
             if profile is not None:
                 return dataclasses.replace(
                     self.loop_context, session_id=session_id,
@@ -2013,6 +2022,7 @@ class WebSocketBridge:
         self, session_id: str, session: Any, *, mode: str,
         tool_choice: object | None, raise_on_error: bool,
         msg_id: str, progress: dict, operator: bool = True, origin: str | None = None,
+        output_mode: str | None = None,
     ) -> tuple[str, Any]:
         """Serialized core of :meth:`_run_agent` (holds the session's turn
         lock — same split as the telegram gateway's ``_run_agent_turn`` /
@@ -2038,7 +2048,7 @@ class WebSocketBridge:
             messages = session.get_messages()
             original_len = len(messages)
             async for event, _usage in run_loop(
-                self._turn_context(session_id, operator, origin), messages, mode=mode, session_id=session_id,
+                self._turn_context(session_id, operator, origin, output_mode), messages, mode=mode, session_id=session_id,
                 tool_choice=tool_choice, surface="beacon",
             ):
                 if _usage is not None:

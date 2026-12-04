@@ -39,9 +39,10 @@ Source: novel code for Prometheus, 2026-11-24.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from prometheus.config.profiles import AgentProfile
+from prometheus.speech.envelope import OUTPUT_MODES
 
 #: The origins a credential may resolve to. ``terminal`` is the operator's.
 ORIGINS = ("terminal", "voice_box", "android_ptt", "glasses", "ios_ptt")
@@ -142,3 +143,66 @@ def capability_profile(origin: str) -> AgentProfile | None:
     """
     profile = _CAPABILITY_SETS.get(origin)
     return replace(profile) if profile is not None else None
+
+
+# ── Output framing: how the answer is WORDED for the surface it lands on ─────
+#
+# A rendering rule in the SYSTEM prompt layer, keyed off the credential-derived
+# origin — never a prefix on the person's message (the transcript is the
+# person's words; formatting instructions do not belong in them). It changes
+# wording only: the capability set above is untouched by any of this, and the
+# client's ``output_mode`` hint picks between wording styles, never between
+# capability sets.
+
+#: The default rendering for each origin when the front end hints nothing.
+#: Glasses default to the HUD (the display is the surface); everything else
+#: that speaks defaults to spoken sentences.
+_DEFAULT_OUTPUT_MODE = {
+    "voice_box": "tts",
+    "android_ptt": "tts",
+    "glasses": "hud",
+    "ios_ptt": "tts",
+}
+
+_FRAMING = {
+    "hud": (
+        "Your reply is shown on a tiny heads-up display in the person's glasses: "
+        "at most 4-5 short lines they can scan in a glance. Plain text only — no markdown, "
+        "no code blocks, no tables, no long lists. Lead with the answer. If the full answer "
+        "does not fit, give the gist and end with \"open Beacon for detail\"."
+    ),
+    "tts": (
+        "Your reply will be SPOKEN aloud. Write short spoken sentences: plain words, "
+        "no markdown, no code, no lists, no URLs or file paths read out character by character. "
+        "Lead with the answer in one sentence; add at most two more if they matter. "
+        "If more detail exists, say it is available in Beacon."
+    ),
+}
+
+
+def output_framing(origin: str | None, output_mode: str | None = None) -> str:
+    """The system-layer wording rule for a voice turn, or "" for no voice origin.
+
+    *output_mode* is the front end's RENDERING hint from the envelope
+    (``speech/envelope.py`` validates the vocabulary). An unknown or absent
+    hint falls back to the origin's default — a hint never widens anything,
+    so a bad value is a wording fallback, not an error the turn dies on.
+    ``terminal`` gets no framing: the owner's surfaces render full answers.
+    """
+    if origin not in _DEFAULT_OUTPUT_MODE:
+        return ""
+    mode = output_mode if output_mode in OUTPUT_MODES else _DEFAULT_OUTPUT_MODE[origin]
+    return _FRAMING[mode]
+
+
+def framed_profile(origin: str, output_mode: str | None = None) -> AgentProfile | None:
+    """The origin's held capability profile with its output framing attached.
+
+    Same capability set, same held enforcement — only ``output_framing`` (read
+    by ``context/prompt_assembler.held_system_prompt``) rides along, on the
+    per-run COPY. The shared sets are never mutated.
+    """
+    profile = capability_profile(origin)
+    if profile is None:
+        return None
+    return replace(profile, output_framing=output_framing(origin, output_mode))
