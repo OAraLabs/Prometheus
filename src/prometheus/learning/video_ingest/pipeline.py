@@ -19,7 +19,10 @@ import asyncio
 import logging
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from prometheus.learning.cua_trace import CuaTraceConfig
 
 from prometheus.learning.live_recorder.quality_gate import gate_actions
 from prometheus.learning.live_recorder.synthesizer import build_skill_content
@@ -64,6 +67,7 @@ async def ingest_video_to_skill(
     fps: float = 2.0,
     transcribe_audio: bool = True,
     force: bool = False,
+    cua_trace_config: CuaTraceConfig | None = None,
 ) -> dict[str, Any]:
     """Run the full video-ingestion pipeline on a recording.
 
@@ -211,6 +215,34 @@ async def ingest_video_to_skill(
         }
         draft = build_skill_content(funnel_actions, funnel_parameters, metadata)
 
+        cua_trace_path: str | None = None
+        if cua_trace_config is not None and cua_trace_config.enabled is True:
+            try:
+                from prometheus.learning.cua_trace import (
+                    build_cua_trace_from_video_ingest,
+                    prune_expired_cua_traces,
+                    write_cua_trace_jsonl,
+                )
+
+                cua_root = cua_trace_config.resolved_root_dir()
+                cua_steps = build_cua_trace_from_video_ingest(
+                    session_dir.name,
+                    funnel_actions,
+                    keyframes,
+                    metadata,
+                    base_dir=session_dir,
+                    capture_screenshots=cua_trace_config.capture_screenshots,
+                )
+                trace_file = cua_root / f"{session_dir.name}.jsonl"
+                write_cua_trace_jsonl(cua_steps, trace_file)
+                prune_expired_cua_traces(
+                    cua_root,
+                    retention_days=cua_trace_config.retention_days,
+                )
+                cua_trace_path = str(trace_file)
+            except Exception as exc:  # noqa: BLE001 — trace export must not break draft synthesis
+                log.debug("Video ingestion: cua-trace/1 export skipped: %s", exc)
+
         log.info(
             "Video ingestion: synthesized draft '%s' (%d steps, %d parameters)",
             draft.name, draft.step_count, draft.parameter_count,
@@ -227,6 +259,7 @@ async def ingest_video_to_skill(
             },
             "quality_gate": gate.to_dict(),
             "session_dir": str(session_dir),
+            "cua_trace_path": cua_trace_path,
             "digest_stats": digest_stats,
         }
 
