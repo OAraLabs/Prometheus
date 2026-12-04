@@ -148,18 +148,22 @@ def register_voice_event_route(app: Any, *, config: dict[str, Any], devices: Any
 
         run_id = _uuid.uuid4().hex
         # The transcript is the person's message. A leading slash in a transcript is NOT a command: the
-        # marker leads, the same shape the voice-upload path uses.
+        # marker leads, the same shape the voice-upload path uses. Formatting is NOT taught here: the
+        # output framing rides the system prompt, keyed off the origin (permissions/origins.py).
         message = f"[Voice event: {event.event} from {event.node_id}]\n{text}"
         await bridge.dispatch_user_message(
             session_id, message, client_msg_id=None, mode="agent",
             operator=bool(identity is None or identity.is_operator),
             origin=origin,
+            **({"output_mode": event.output_mode} if event.output_mode else {}),
         )
         answer: dict[str, Any] = {
             "status": "dispatched", "node_id": event.node_id, "origin": origin,
             "session_id": session_id, "run_id": run_id, "transcript": text,
             "level_rms": round(level, 1), "silence_floor_rms": SILENCE_RMS_FLOOR,
         }
+        if event.output_mode:
+            answer["output_mode"] = event.output_mode
         if event.ts is not None:
             # Descriptive only: the node's clock against the daemon's, for the TTFA baseline.
             answer["node_ts"] = event.ts

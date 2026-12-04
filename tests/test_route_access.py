@@ -55,6 +55,7 @@ EXPECTED_SCOPED_ALLOWED = {
     ("GET", "/api/sessions/{session_id}/toolsets"),   # tool groups its next run is offered (2026-11-30, R1)
     ("GET", "/api/events/recent"),
     ("GET", "/api/activity/recent"),
+    ("GET", "/api/summary/today"),   # read-only Today glance (2026-12-03, G2 HUD): counts + titles, own sessions only
     ("POST", "/api/search"),
     # chat projects: only those its own sessions are in, as id and name (the handlers filter)
     ("GET", "/api/chat-projects"),

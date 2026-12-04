@@ -89,6 +89,7 @@ SCOPED_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/sessions/{session_id}/toolsets"),      # which tool groups its next run is offered (read-only)
     ("GET", "/api/events/recent"),
     ("GET", "/api/activity/recent"),                      # session-filtered for a scoped caller, like events
+    ("GET", "/api/summary/today"),                        # read-only Today glance: counts + truncated titles, own sessions only
     ("POST", "/api/search"),
     # chat projects: only those its own sessions are in, as id and name (the handlers filter)
     ("GET", "/api/chat-projects"),
