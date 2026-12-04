@@ -1603,6 +1603,19 @@ computer_use:
   # text is ever stored — the text is a character count.
   action_log:
     keep_per_session: 200
+  # Specialist local VLM candidate chooser & coordinate grounder (opt-in).
+  # Strictly on-prem by default (refuses public IPs, DNS-to-public, redirects);
+  # never bypasses ComputerUseLoop or SecurityGate approvals.
+  vlm_grounder:
+    enabled: false
+    base_url: "http://127.0.0.1:8080/v1"
+    model: ""
+    api_key_env: ""
+    timeout_s: 8.0
+    allow_remote: false
+    fallback_to_rule: true
+    min_confidence: 0.0
+    max_tokens: 128
   # Cockpit level 2 (v1.1 PR 6b): a thumbnail of the APPROVED WINDOW after
   # each executed step, for a person watching from a phone. It never reaches
   # a model, a chat, a push, a log or telemetry, and it is never stored by
