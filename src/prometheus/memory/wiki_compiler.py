@@ -19,6 +19,7 @@ import yaml
 
 from prometheus.config.paths import get_wiki_root
 from prometheus.memory.entity_validation import classify_entity, classify_fact, quarantine
+from prometheus.memory.session_kind import bot_id_from_session, is_bot_session
 from prometheus.memory.store import MemoryStore
 
 log = logging.getLogger(__name__)
@@ -65,16 +66,48 @@ class WikiCompiler:
         self,
         store: MemoryStore,
         wiki_root: Path | None = None,
+        *,
+        allow_bot_id: str | None = None,
     ) -> None:
         self._store = store
         self._wiki = (
             Path(wiki_root) if wiki_root else get_wiki_root()
+        )
+        self._allow_bot_id = (
+            allow_bot_id.strip()
+            if isinstance(allow_bot_id, str) and allow_bot_id.strip()
+            else None
         )
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def _fact_allowed(self, fact: dict) -> bool:
+        """Bot isolation guard (WP-X.48 / B-2).
+
+        The main wiki compiler (``allow_bot_id is None``) refuses any fact tagged
+        with a ``bot_id`` or sourced from a ``bot:*`` session. A bot-scoped wiki
+        compiler accepts only facts belonging to that exact bot (or untagged facts
+        stored in that bot's own dedicated store).
+        """
+        fact_bot = fact.get("bot_id")
+        if isinstance(fact_bot, str):
+            fact_bot = fact_bot.strip() or None
+        else:
+            fact_bot = None
+        source_session = fact.get("session_id") or fact.get("source_session")
+        source_session_str = source_session if isinstance(source_session, str) else None
+        if self._allow_bot_id is None:
+            if fact_bot is not None or is_bot_session(source_session_str):
+                return False
+            return True
+        if fact_bot is not None and fact_bot != self._allow_bot_id:
+            return False
+        if is_bot_session(source_session_str) and bot_id_from_session(source_session_str) != self._allow_bot_id:
+            return False
+        return True
 
     def compile(self, new_facts: list[dict]) -> None:
         """Compile *new_facts* into wiki pages.
@@ -84,9 +117,18 @@ class WikiCompiler:
         """
         if not new_facts:
             return
+        filtered = [f for f in new_facts if self._fact_allowed(f)]
+        dropped = len(new_facts) - len(filtered)
+        if dropped:
+            log.warning(
+                "WikiCompiler: skipped %d bot-scoped fact(s) to preserve memory isolation",
+                dropped,
+            )
+        if not filtered:
+            return
 
         with self._lock:
-            self._compile_locked(new_facts)
+            self._compile_locked(filtered)
 
     # ------------------------------------------------------------------
     # Internals
