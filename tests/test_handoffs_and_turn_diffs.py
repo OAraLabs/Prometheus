@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
+
+pytest.importorskip("fastapi")
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
 from prometheus.checkpoints.store import CheckpointRefused, FileCheckpointStore as CheckpointStore
 from prometheus.engine import pause

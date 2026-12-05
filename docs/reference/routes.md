@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 162 paths
+## Daemon app — 169 paths
 
 | Path | Methods |
 |---|---|
@@ -71,6 +71,12 @@ one is the explanation.
 | `/api/extensions/{name}/v1/{subpath:path}` | GET |
 | `/api/files` | GET |
 | `/api/files/read` | GET |
+| `/api/handoffs` | GET, POST |
+| `/api/handoffs/agents` | GET |
+| `/api/handoffs/egress/{project_id}` | GET, PUT |
+| `/api/handoffs/{handoff_id}` | GET |
+| `/api/handoffs/{handoff_id}/cancel` | POST |
+| `/api/handoffs/{handoff_id}/send` | POST |
 | `/api/hello` | GET |
 | `/api/identity/challenge` | POST |
 | `/api/integrations/computer` | GET |
@@ -127,6 +133,7 @@ one is the explanation.
 | `/api/sessions/{session_id}/checkpoints` | GET |
 | `/api/sessions/{session_id}/checkpoints/{checkpoint_id}` | GET |
 | `/api/sessions/{session_id}/checkpoints/{checkpoint_id}/restore` | POST |
+| `/api/sessions/{session_id}/checkpoints/{checkpoint_id}/unified-diff` | GET |
 | `/api/sessions/{session_id}/computer` | DELETE, GET, PUT |
 | `/api/sessions/{session_id}/fork` | GET, POST |
 | `/api/sessions/{session_id}/git` | GET |
