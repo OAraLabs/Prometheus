@@ -2652,6 +2652,31 @@ def create_app(
         diff = await _asyncio.to_thread(store.diff, checkpoint_id)
         return {**rec.summary(), "files_detail": rec.files_detail, "skipped_detail": rec.skipped_detail, "diff": diff}
 
+    @app.get("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/unified-diff")
+    async def get_session_checkpoint_unified_diff(
+        session_id: str,
+        checkpoint_id: str,
+        to: str | None = None,
+    ):
+        """Per-file unified diff from *checkpoint_id* to checkpoint *to* (or the live tree)."""
+        store = _checkpoints()
+        if store is None:
+            return JSONResponse({"error": "file checkpoints are not enabled on this daemon"}, status_code=503)
+        rec = store.get(checkpoint_id)
+        if rec is None or rec.session_id != session_id:
+            return JSONResponse({"error": f"no checkpoint {checkpoint_id!r} on session {session_id!r}"}, status_code=404)
+        if to is not None:
+            rec_to = store.get(to)
+            if rec_to is None or rec_to.session_id != session_id:
+                return JSONResponse({"error": f"no checkpoint {to!r} on session {session_id!r}"}, status_code=404)
+        import asyncio as _asyncio
+        from prometheus.checkpoints.store import CheckpointRefused
+
+        try:
+            return await _asyncio.to_thread(store.unified_diff, checkpoint_id, to)
+        except CheckpointRefused as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/restore")
     async def restore_session_checkpoint(session_id: str, checkpoint_id: str, request: Request):
         """Body: ``{"confirm": "<checkpoint_id>", "dry_run": false}``. Puts the
@@ -7537,6 +7562,16 @@ def create_app(
 
     # ── Pause everything (Beacon iOS Piece 17; web/pause_routes.py) ─────────
     register_pause_routes(app, devices=_devices_or_create)
+
+    # ── Outside-agent handoffs & per-project egress policy (Track 2, operator-only) ──
+    from prometheus.config.paths import get_data_dir as _get_data_dir
+    from prometheus.web.handoffs_routes import register_handoffs_routes
+
+    register_handoffs_routes(
+        app,
+        config_provider=lambda: config,
+        data_dir=_get_data_dir(),
+    )
 
     # ── OpenAI-compatible surface (item 2, 2026-09-01) ─────────────────────
     # Registered BEFORE the static catch-all below, like every route.
