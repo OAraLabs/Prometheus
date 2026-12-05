@@ -181,24 +181,36 @@ class CodingSession:
     # ------------------------------------------------------------------
 
     async def _git(self, *args: str, check: bool = True) -> str:
-        """Run git in the sandbox. RAISES on a non-zero exit unless check=False.
+        """Run git for session plumbing. RAISES on a non-zero exit unless check=False.
 
-        ⚠ THIS USED TO RETURN `result.output` AND DISCARD `result.exit_code`.
-
-        A failed `git checkout -b` — the branch already exists, a dirty tree,
-        a detached HEAD — returned its error text as an ordinary string and the
-        run continued on whatever branch the repo happened to be on, while
-        `self._branch` went on naming the branch that was never created. The
-        report then described work that did not land where it said.
-
-        Reproduced: with `checkout -q -b` exiting 128, `_prepare_branch()`
-        returned normally and the session still reported
-        `branch='coding/t1'`.
-
-        `check=False` is for the calls where a non-zero exit is information
-        rather than failure — `diff --stat` over an empty range, for instance.
-        Each such call site states why.
+        For a full clone (``.git`` directory inside the sandbox), runs inside
+        ``self._sandbox.run(...)`` exactly as before. For a linked worktree
+        (``.git`` pointer file referencing the source repo's common git dir),
+        runs git directly on the host against ``self._sandbox.root`` so that
+        confined sandboxes (bwrap/docker/write-floored process) never need
+        write access to ``<source>/.git`` (which holds hooks and config).
         """
+        from prometheus.coding.worktrees import is_linked_worktree
+
+        if is_linked_worktree(self._sandbox.root):
+            import subprocess as _subprocess
+
+            argv = ["git", "-C", str(self._sandbox.root), *args]
+            proc = await asyncio.to_thread(
+                _subprocess.run,
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            combined = (proc.stdout or "") + (proc.stderr or "")
+            if check and proc.returncode != 0:
+                raise CodingGitError(
+                    f"git {' '.join(args)} failed (exit {proc.returncode}): "
+                    f"{combined.strip()[:400]}"
+                )
+            return proc.stdout or ""
+
         cmd = "git " + " ".join(args)
         result = await self._sandbox.run(cmd, timeout_seconds=60)
         if check and result.exit_code != 0:
@@ -209,15 +221,32 @@ class CodingSession:
         return result.output
 
     async def _prepare_branch(self) -> None:
+        from prometheus.coding.worktrees import is_linked_worktree
+
+        if is_linked_worktree(self._sandbox.root):
+            current = (await self._git("symbolic-ref", "--quiet", "--short", "HEAD", check=False)).strip()
+            if current == self._branch:
+                return
         await self._git("checkout", "-q", "-b", self._branch)
 
     async def _commit_artifact(self, status: str) -> str:
+        from prometheus.coding.worktrees import is_linked_worktree
+
         await self._git("add", "-A")
-        await self._git(
-            *_GIT_IDENTITY,
-            "commit", "-q", "--allow-empty",
-            "-m", f"'coding task {self._task.task_id}: {status}'",
-        )
+        if is_linked_worktree(self._sandbox.root):
+            await self._git(
+                "-c", "user.name=prometheus-coding",
+                "-c", "user.email=coding@prometheus.invalid",
+                "-c", "commit.gpgsign=false",
+                "commit", "--no-verify", "-q", "--allow-empty",
+                "-m", f"coding task {self._task.task_id}: {status}",
+            )
+        else:
+            await self._git(
+                *_GIT_IDENTITY,
+                "commit", "-q", "--allow-empty",
+                "-m", f"'coding task {self._task.task_id}: {status}'",
+            )
         # A diff over a range that does not exist yet (first commit, empty
         # repo) exits non-zero and that is not a failure — the artifact
         # summary is best-effort reporting, not a control.

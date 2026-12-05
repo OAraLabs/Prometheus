@@ -1174,21 +1174,17 @@ coding:
   # handed a weaker sandbox than you asked for is the one failure mode you
   # would not notice. Pass allow_fallback=True only if you mean best-effort.
   sandbox_type: process
-  # DISABLED IN THIS RELEASE: `true` is ignored with a warning and every run
-  # uses a full clone. What follows describes the experimental feature.
-  # Worktree per run (experimental, blackboard protocol §5): each coding run
-  # gets its own git WORKTREE of the source repo instead of a full clone,
-  # removed when the run completes (every exit path). Two runs on one repo
-  # no longer share a checkout; the per-run branch name gets a unique suffix
-  # because worktrees share the source's refs. The sandbox wrapper (process /
-  # bwrap / docker) is the same either way. Off: the full-clone behavior
-  # exactly as before. The worktree shares the source's OBJECT STORE — the
-  # isolation is the checkout, not the objects; choose docker/bwrap when the
-  # run must not reach the source's files at all. Removal NEVER discards
-  # uncommitted work: any dirty state at run end (a failed, stopped or
-  # timed-out run) is committed as a WIP commit on the run's branch and
-  # named on stderr; if it cannot be saved, the checkout is left in place.
+  # Worktree per run (blackboard protocol §5, opt-in — ships false): each coding
+  # run gets its own git WORKTREE of the source repo instead of a full clone,
+  # removed when the run completes (every exit path). Two runs on one repo no
+  # longer share a checkout; the per-run branch name gets a unique suffix
+  # because worktrees share the source's refs. Off: the full-clone behavior
+  # exactly as before. Removal fails closed on git errors, preserves any dirty
+  # state or orphaned detached commits on a branch before removing, and leaves
+  # the checkout in place if anything (e.g. a dirty submodule) cannot be saved.
   worktree_per_run: false
+  worktree_max_count: 16        # cap on active managed worktrees in sandbox_dir
+  worktree_max_disk_mb: 4096    # cap on total managed worktree disk usage (MB)
   sandbox_dir: "~/.prometheus/coding/sandboxes/"
   max_task_duration_minutes: 120
   max_iterations: 50
