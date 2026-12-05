@@ -1875,4 +1875,6 @@ acp:
   #     claude-code:
   #       command: ["claude-code-acp"]
   #       description: "Claude Code over ACP"
+  #       env: ["CLAUDE_CODE_OAUTH_TOKEN"]   # names only (never values, never PROMETHEUS_*)
+  #       state_dirs: ["~/.claude"]          # agent's own writable state dirs
   clients: {}

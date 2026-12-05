@@ -5,6 +5,19 @@ operator named in ``acp.clients`` (prometheus.yaml), never a string from a
 model, a transcript or a request body. The registry ships EMPTY; each
 outside agent is an explicit operator grant, like a paired device.
 
+Each entry may also declare:
+
+* ``env`` — NAMES of environment variables copied from the daemon's
+  environment into the confined agent process (e.g.
+  ``CLAUDE_CODE_OAUTH_TOKEN``). Never values in config; ``PROMETHEUS_*``
+  names are refused at load time so daemon tokens and internals can never
+  be forwarded to an outside agent.
+* ``state_dirs`` — the agent's own config/state directories that must stay
+  writable inside the write floor (e.g. ``~/.claude``, ``~/.codex``).
+  Dangerous roots (``/``, ``$HOME``, ``~/.prometheus``, ``~/.ssh``,
+  ``~/.gnupg``, ``~/.config/prometheus``, or the daemon config/data dirs)
+  are refused at load time.
+
 Claude Code is the first intended entry (``claude-code-acp`` or the
 vendor's ACP adapter); the registry does not hardcode it — the operator
 names the command, and the entry says what the agent IS.
@@ -14,9 +27,18 @@ Source: novel code for Prometheus, 2026-11-25.
 
 from __future__ import annotations
 
+import logging
+import re
 import shlex
 from dataclasses import dataclass
-from typing import Any, Mapping
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from prometheus.config.paths import config_dir_path, data_dir_path
+
+log = logging.getLogger(__name__)
+
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class UnknownAgent(Exception):
@@ -32,23 +54,111 @@ class OutsideAgent:
     """One allowlisted outside agent.
 
     ``command`` is the argv the driver launches (a list, never a shell
-    string). The driver evaluates every ask through the SAME gate as
-    Prometheus's own tool calls (D13): a gate ALLOW is answered directly
-    (audited, naming the agent); a gate APPROVE goes to the owner's queue,
-    approve-once. Registering an agent here is the operator's grant to
-    LAUNCH it — never a grant to skip the gate.
+    string). ``env`` names additional environment variables copied from the
+    daemon's environment (never values, never ``PROMETHEUS_*``).
+    ``state_dirs`` names the agent's own writable state directories added to
+    the write floor alongside the worktree.
+
+    The driver evaluates every ask through the SAME gate as Prometheus's own
+    tool calls (D13): a gate ALLOW is answered directly (audited, naming the
+    agent); a gate APPROVE goes to the owner's queue, approve-once.
+    Registering an agent here is the operator's grant to LAUNCH it — never a
+    grant to skip the gate or escape the confinement floors.
     """
 
     name: str
     command: tuple[str, ...]
     description: str = ""
+    env: tuple[str, ...] = ()
+    state_dirs: tuple[str, ...] = ()
+
+
+def _forbidden_state_roots() -> tuple[Path, ...]:
+    """Directories an outside agent must NEVER be granted write access to."""
+    home = Path.home().resolve()
+    roots = [
+        home / ".prometheus",
+        home / ".ssh",
+        home / ".gnupg",
+        home / ".config" / "prometheus",
+        config_dir_path().expanduser().resolve(),
+        data_dir_path().expanduser().resolve(),
+    ]
+    dedup: list[Path] = []
+    for root in roots:
+        if root not in dedup:
+            dedup.append(root)
+    return tuple(dedup)
+
+
+def validate_env_names(raw: Any) -> tuple[tuple[str, ...] | None, str | None]:
+    """Validate an ``env`` sequence of variable NAMES.
+
+    Returns ``(tuple_of_names, None)`` on success or ``(None, reason)`` on
+    refusal. Never includes variable values in any error string.
+    """
+    if raw is None:
+        return (), None
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        return None, "env must be a list of environment variable names"
+    seen: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            return None, "env entries must be non-empty strings"
+        if not _ENV_NAME_RE.fullmatch(item):
+            return None, f"invalid env variable name {item!r}"
+        if item.upper().startswith("PROMETHEUS_"):
+            return None, f"env variable {item!r} is forbidden (PROMETHEUS_* cannot be forwarded)"
+        if item not in seen:
+            seen.append(item)
+    return tuple(seen), None
+
+
+def validate_state_dirs(raw: Any) -> tuple[tuple[str, ...] | None, str | None]:
+    """Validate a ``state_dirs`` sequence of writable agent state directories.
+
+    Refuses ``/``, ``$HOME``, anything resolving into ``~/.prometheus``,
+    ``~/.ssh``, ``~/.gnupg``, ``~/.config/prometheus``, or the daemon
+    config/data directories, and any ancestor that encompasses those
+    directories. Returns ``(resolved_paths, None)`` or ``(None, reason)``.
+    """
+    if raw is None:
+        return (), None
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        return None, "state_dirs must be a list of directory paths"
+    home = Path.home().resolve()
+    fs_root = Path("/")
+    forbidden = _forbidden_state_roots()
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+            return None, "state_dirs entries must be non-empty path strings"
+        expanded = Path(item).expanduser()
+        if not expanded.is_absolute():
+            return None, f"state_dir {item!r} must be an absolute or ~-prefixed path"
+        resolved = expanded.resolve(strict=False)
+        if resolved == fs_root:
+            return None, f"state_dir {item!r} resolves to filesystem root '/'"
+        if resolved == home:
+            return None, f"state_dir {item!r} resolves to $HOME"
+        for bad in forbidden:
+            if resolved == bad or resolved.is_relative_to(bad):
+                return None, f"state_dir {item!r} resolves into forbidden directory {bad}"
+            if bad.is_relative_to(resolved):
+                return None, f"state_dir {item!r} encompasses forbidden directory {bad}"
+        resolved_str = str(resolved)
+        if resolved_str not in out:
+            out.append(resolved_str)
+    return tuple(out), None
 
 
 def registry_from_config(config: Mapping[str, Any] | None) -> dict[str, OutsideAgent]:
-    """Read ``acp.clients`` — a mapping of name -> {command, description?}.
+    """Read ``acp.clients`` — a mapping of
+    ``name -> {command, description?, env?, state_dirs?}``.
 
     ``command`` may be a list (preferred) or a string (shlex-split, never
-    shell-executed). A malformed entry is skipped with nothing registered
+    shell-executed). A malformed entry — including any forbidden ``env`` name
+    or forbidden ``state_dirs`` path — is skipped with nothing registered
     under its name: fail closed, an operator typo must not half-register.
     """
     section = (config or {}).get("acp")
@@ -71,10 +181,20 @@ def registry_from_config(config: Mapping[str, Any] | None) -> dict[str, OutsideA
             continue
         if not all(isinstance(c, str) and c for c in command):
             continue
+        env_names, env_err = validate_env_names(entry.get("env"))
+        if env_err is not None or env_names is None:
+            log.warning("acp.clients.%s skipped: %s", name, env_err)
+            continue
+        state_dirs, state_err = validate_state_dirs(entry.get("state_dirs"))
+        if state_err is not None or state_dirs is None:
+            log.warning("acp.clients.%s skipped: %s", name, state_err)
+            continue
         out[name] = OutsideAgent(
             name=name,
             command=tuple(command),
             description=str(entry.get("description", "") or ""),
+            env=env_names,
+            state_dirs=state_dirs,
         )
     return out
 

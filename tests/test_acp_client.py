@@ -292,3 +292,412 @@ def test_shipped_template_keeps_the_registry_empty_and_acp_off():
     cfg = yaml.safe_load(template.read_text())
     assert acp_enabled(cfg) is False
     assert registry_from_config(cfg) == {}
+
+
+# ── F1 confinement: registry, cwd, floors, env allowlist, group kill, pause ──
+
+FAKE_AGENT = Path(__file__).parent / "acp_fixtures" / "fake_agent.py"
+
+
+def _host_has_read_floor() -> bool:
+    from prometheus.permissions import confinement as C
+
+    C.reset_cache()
+    mech = C.read_floor_mechanism()
+    if mech == C.MECHANISM_SEATBELT:
+        ok, _ = C.seatbelt_preflight(force=True)
+        C.reset_cache()
+        return ok
+    if mech == C.MECHANISM_APPARMOR:
+        ok, _ = C.preflight(force=True)
+        C.reset_cache()
+        return ok
+    return False
+
+
+def _host_has_write_floor() -> bool:
+    from prometheus.permissions import confinement as C
+
+    ok, _ = C.write_preflight(force=True)
+    C.reset_write_cache()
+    return ok
+
+
+needs_read_floor = pytest.mark.skipif(
+    not _host_has_read_floor(),
+    reason="host has no active read floor (neither Seatbelt nor loaded AppArmor profile)",
+)
+needs_write_floor = pytest.mark.skipif(
+    not _host_has_write_floor(),
+    reason="bubblewrap write floor unavailable on this host (bwrap missing or userns refused)",
+)
+
+
+def _ensure_unit_read_floor(monkeypatch) -> None:
+    """Use the REAL host floor when available; on hosts without AppArmor/Seatbelt,
+    stub only the floor check so non-floor confinement tests (env canary, group
+    kill, pause) still execute cleanly in CI."""
+    if _host_has_read_floor():
+        return
+    import shlex
+    from prometheus.acp.client import driver as drv
+    from prometheus.permissions import confinement as C
+
+    def _passthrough(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
+        argv = [*shell, command]
+        return argv, C.FloorResult(tuple(argv), C.WRITE_MODE_OFF, read_floor=C.READ_ACTIVE)
+
+    monkeypatch.setattr(drv, "floored_argv", _passthrough)
+
+
+async def _prompt_json(driver: OutsideAgentDriver, text: str, chunks: list[str]) -> dict:
+    import json
+
+    before = len(chunks)
+    await driver.prompt(text)
+    for _ in range(50):
+        if len(chunks) > before:
+            return json.loads(chunks[-1])
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"no agent_message_chunk received for {text!r}")
+
+
+def _pid_alive(pid: int) -> bool:
+    import os
+
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def test_registry_parses_valid_env_and_state_dirs(tmp_path):
+    state_dir = tmp_path / "agent-state"
+    r = registry_from_config({"acp": {"clients": {
+        "claude": {
+            "command": ["claude-code-acp"],
+            "env": ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"],
+            "state_dirs": [str(state_dir), "~/.claude"],
+        },
+    }}})
+    assert "claude" in r
+    assert r["claude"].env == ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL")
+    assert str(state_dir.resolve()) in r["claude"].state_dirs
+    assert str((Path.home() / ".claude").resolve()) in r["claude"].state_dirs
+
+
+@pytest.mark.parametrize("bad_env", [
+    ["PROMETHEUS_API_TOKEN"],
+    ["PROMETHEUS_X"],
+    ["prometheus_secret"],
+    ["GOOD_VAR", "PROMETHEUS_LEAK"],
+    ["BAD=VALUE"],
+    ["NOT VALID"],
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    [""],
+])
+def test_registry_refuses_forbidden_or_malformed_env_names(bad_env):
+    r = registry_from_config({"acp": {"clients": {
+        "agent": {"command": ["true"], "env": bad_env},
+    }}})
+    assert r == {}
+
+
+def test_registry_refuses_forbidden_state_dirs(tmp_path):
+    from prometheus.config.paths import data_dir_path
+
+    link_to_prom = tmp_path / "sneaky-link"
+    link_to_prom.symlink_to(Path.home() / ".prometheus")
+    bad_dirs = [
+        "/",
+        "~",
+        str(Path.home()),
+        "~/.prometheus",
+        "~/.prometheus/data",
+        "~/.ssh",
+        "~/.ssh/sub",
+        "~/.gnupg",
+        "~/.config/prometheus",
+        str(data_dir_path()),
+        str(link_to_prom),
+        "relative/path",
+        "",
+    ]
+    for bad in bad_dirs:
+        r = registry_from_config({"acp": {"clients": {
+            "agent": {"command": ["true"], "state_dirs": [bad]},
+        }}})
+        assert r == {}, f"expected state_dir {bad!r} to be refused"
+
+
+@pytest.mark.asyncio
+async def test_driver_refuses_missing_or_dangerous_cwd(tmp_path):
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    plain_file = tmp_path / "not-a-dir.txt"
+    plain_file.write_text("hi\n")
+    prom_dir = Path.home() / ".prometheus"
+    prom_dir.mkdir(parents=True, exist_ok=True)
+    link_to_prom = tmp_path / "link-prom"
+    link_to_prom.symlink_to(prom_dir)
+
+    bad_cwds: list[Path | str | None] = [
+        None,
+        "",
+        tmp_path / "does-not-exist",
+        plain_file,
+        Path("/"),
+        Path.home(),
+        prom_dir,
+        link_to_prom,
+    ]
+    for bad in bad_cwds:
+        with pytest.raises(DriverRefused):
+            await OutsideAgentDriver(agent, cwd=bad).start()
+
+
+@pytest.mark.asyncio
+async def test_canary_env_never_reaches_agent_while_declared_env_does(tmp_path, monkeypatch, caplog):
+    _ensure_unit_read_floor(monkeypatch)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("PROMETHEUS_API_TOKEN", "canary-1")
+    monkeypatch.setenv("SOME_PROVIDER_KEY", "canary-2")
+    monkeypatch.setenv("F1_ALLOWED_VAR", "expected-value")
+    monkeypatch.delenv("F1_MISSING_VAR", raising=False)
+
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    agent = OutsideAgent(
+        name="fake",
+        command=(sys.executable, str(FAKE_AGENT)),
+        env=("F1_ALLOWED_VAR", "F1_MISSING_VAR"),
+    )
+    driver = OutsideAgentDriver(agent, observer=observe, cwd=ws)
+    try:
+        with caplog.at_level("WARNING"):
+            await driver.start()
+        report = await _prompt_json(driver, "env", chunks)
+    finally:
+        await driver.close()
+
+    child_env = report["env"]
+    assert "PROMETHEUS_API_TOKEN" not in child_env
+    assert "SOME_PROVIDER_KEY" not in child_env
+    assert "canary-1" not in str(child_env)
+    assert "canary-2" not in str(child_env)
+    assert child_env.get("F1_ALLOWED_VAR") == "expected-value"
+    assert "PROMETHEUS_PAUSE_FILE" in child_env
+    assert "F1_MISSING_VAR" in caplog.text
+    assert "expected-value" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_read_floor_unavailable_refuses_and_never_spawns(tmp_path, monkeypatch):
+    from prometheus.acp.client import driver as drv
+    from prometheus.permissions import confinement as C
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    spawned = False
+
+    async def _fail_spawn(*_a, **_kw):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("subprocess must not start when read floor is unavailable")
+
+    def _no_read_floor(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
+        argv = [*shell, command]
+        return argv, C.FloorResult(tuple(argv), C.WRITE_MODE_OFF, read_floor=C.READ_UNAVAILABLE)
+
+    monkeypatch.setattr(drv, "floored_argv", _no_read_floor)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
+
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    with pytest.raises(DriverRefused, match="read floor|READ floor"):
+        await OutsideAgentDriver(agent, cwd=ws).start()
+    assert spawned is False
+
+
+@pytest.mark.asyncio
+async def test_shell_floor_refused_maps_to_driver_refused_and_never_spawns(tmp_path, monkeypatch):
+    from prometheus.acp.client import driver as drv
+    from prometheus.security.shell_floor import ShellFloorRefused
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    spawned = False
+
+    async def _fail_spawn(*_a, **_kw):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("subprocess must not start when ShellFloorRefused is raised")
+
+    def _refuse(*_a, **_kw):
+        raise ShellFloorRefused("floor required but missing", "refused")
+
+    monkeypatch.setattr(drv, "floored_argv", _refuse)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
+
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    with pytest.raises(DriverRefused, match="floor required"):
+        await OutsideAgentDriver(agent, cwd=ws).start()
+    assert spawned is False
+
+
+@needs_read_floor
+@pytest.mark.asyncio
+async def test_read_floor_blocks_prometheus_secrets(tmp_path, monkeypatch):
+    from prometheus.permissions import confinement as C
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # On macOS Seatbelt reads $HOME at profile build time; use an isolated fake home so we
+    # never touch the real ~/.config/prometheus/env or ~/.prometheus/data/devices.db.
+    if C.read_floor_mechanism() == C.MECHANISM_SEATBELT:
+        fake_home = tmp_path.resolve() / "home"
+        env_file = fake_home / ".config" / "prometheus" / "env"
+        env_file.parent.mkdir(parents=True)
+        env_file.write_text("PROMETHEUS_API_TOKEN=seatbelt-canary\n")
+        node_key = fake_home / ".prometheus" / "node" / "node.key"
+        node_key.parent.mkdir(parents=True)
+        node_key.write_text("node-key-canary\n")
+        mcp_store = fake_home / ".prometheus" / "data" / "mcp_servers.json"
+        mcp_store.parent.mkdir(parents=True)
+        mcp_store.write_text('{"servers": {"secret": true}}\n')
+        ssh_key = fake_home / ".ssh" / "id_ed25519"
+        ssh_key.parent.mkdir(parents=True)
+        ssh_key.write_text("ssh-canary\n")
+        monkeypatch.setenv("HOME", str(fake_home))
+        C.reset_cache()
+        targets = (env_file, node_key, mcp_store, ssh_key)
+    else:
+        # AppArmor profile denies ~/.config/prometheus/env under the real home.
+        env_file = Path.home() / ".config" / "prometheus" / "env"
+        if not env_file.exists():
+            pytest.skip("~/.config/prometheus/env not present for AppArmor read test")
+        targets = (env_file,)
+
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    driver = OutsideAgentDriver(agent, observer=observe, cwd=ws)
+    try:
+        await driver.start()
+        for target in targets:
+            res = await _prompt_json(driver, f"read:{target}", chunks)
+            assert res["ok"] is False, f"read floor allowed reading {target}"
+    finally:
+        await driver.close()
+        C.reset_cache()
+
+
+@needs_write_floor
+@pytest.mark.asyncio
+async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "agent-state"
+    state_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    agent = OutsideAgent(
+        name="fake",
+        command=(sys.executable, str(FAKE_AGENT)),
+        state_dirs=(str(state_dir),),
+    )
+    driver = OutsideAgentDriver(agent, observer=observe, cwd=ws)
+    try:
+        await driver.start()
+        in_ws = await _prompt_json(driver, f"write:{ws / 'ok.txt'}", chunks)
+        in_state = await _prompt_json(driver, f"write:{state_dir / 'state.json'}", chunks)
+        out_res = await _prompt_json(driver, f"write:{outside_dir / 'escaped.txt'}", chunks)
+    finally:
+        await driver.close()
+
+    assert in_ws["ok"] is True
+    assert in_state["ok"] is True
+    assert out_res["ok"] is False
+    assert not (outside_dir / "escaped.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_close_kills_entire_process_group_including_children(tmp_path, monkeypatch):
+    _ensure_unit_read_floor(monkeypatch)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    driver = OutsideAgentDriver(agent, observer=observe, cwd=ws)
+    await driver.start()
+    info = await _prompt_json(driver, "spawn_child", chunks)
+    child_pid = int(info["child_pid"])
+    assert _pid_alive(child_pid), "spawned child should be alive before close()"
+
+    await driver.close()
+    assert not _pid_alive(child_pid), f"child pid {child_pid} survived driver.close()"
+
+
+@pytest.mark.asyncio
+async def test_pause_everything_refuses_new_driver_and_stops_live_driver_and_children(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from prometheus.engine import pause
+    from prometheus.web.pause_routes import pause_everything
+
+    _ensure_unit_read_floor(monkeypatch)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    state = pause.PauseState(path=tmp_path / "pause.json")
+    pause.install(state)
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    driver = OutsideAgentDriver(agent, observer=observe, cwd=ws)
+    try:
+        await driver.start()
+        info = await _prompt_json(driver, "spawn_child", chunks)
+        child_pid = int(info["child_pid"])
+        assert _pid_alive(child_pid)
+
+        fake_app = SimpleNamespace(state=SimpleNamespace(
+            approval_queue=None, ws_bridge=None, computer_runner=None, task_manager=None,
+        ))
+        res = await pause_everything(fake_app, by="owner", reason="emergency stop")
+        assert res["paused"] is True
+        assert res["stopped"]["outside_agents"] == 1
+        assert not _pid_alive(child_pid), f"child pid {child_pid} survived Pause Everything"
+
+        # Starting a new driver while paused is refused.
+        with pytest.raises(DriverRefused, match="paused"):
+            await OutsideAgentDriver(agent, cwd=ws).start()
+    finally:
+        await driver.close()
+        pause.install(None)
+

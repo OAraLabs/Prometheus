@@ -30,8 +30,8 @@ the approval rule for ACP-borne ANSWERS is `docs/design/acp-approval-channel.md`
 | Module | What it owns |
 |---|---|
 | `connection.py` | The client half of the NDJSON connection: requests out (ids matched), notifications to an observer, the agent's own requests answered through a handler. No permission handler → every ask answered `cancelled` (fail closed). |
-| `registry.py` | `acp.clients` → named argv entries. A malformed entry never half-registers. A command string is shlex-split, never shell-executed. |
-| `driver.py` | One driven session: initialize (v2 only; any other answer closes the connection), session/new, prompt, cancel. Permission routing below. |
+| `registry.py` | `acp.clients` → named argv entries plus optional `env` (variable names only, never `PROMETHEUS_*`) and `state_dirs` (writable agent state dirs, refusing `/`, `$HOME`, `~/.prometheus`, `~/.ssh`, `~/.gnupg`, `~/.config/prometheus`, and daemon config/data dirs). A malformed entry never half-registers. A command string is shlex-split, never shell-executed. |
+| `driver.py` | One driven session: required validated `cwd`, launched behind `floored_argv` (`exec`) with the read floor REQUIRED, strict `_ENV_ALLOWLIST` + pause file + declared `agent.env`, `start_new_session=True` process-group termination, Pause Everything hook, initialize (v2 only), session/new, prompt, cancel. Permission routing below. |
 
 ## 2. Permission routing (the approval rule, applied)
 
