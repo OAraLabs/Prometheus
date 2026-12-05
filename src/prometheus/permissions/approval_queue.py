@@ -243,8 +243,14 @@ def derive_grant(
     """
     from pathlib import Path as _Path
 
+    from prometheus.engine.tool_context import RUN_BOT_ID
+    from prometheus.memory.session_kind import bot_id_from_session
     from prometheus.permissions.checker import Grant, is_single_invocation
     from prometheus.permissions.computer_extent import COMPUTER_ACTION_KIND
+
+    grant_bot_id = bot_id_from_session(action.session_id) or (
+        RUN_BOT_ID.get() if action.session_id is None else None
+    )
 
     extent = action.grant_computer_action
     if extent is not None:
@@ -278,6 +284,7 @@ def derive_grant(
             # wider version of it to opt into, so `… here` cannot widen it.
             widened=False,
             scope=stored_scope_for(verb),
+            bot_id=grant_bot_id,
         )
 
     if action.grant_tool_target:
@@ -295,6 +302,7 @@ def derive_grant(
             granted_by=granted_by,
             widened=False,
             scope=stored_scope_for(verb),
+            bot_id=grant_bot_id,
         )
 
     if root:
@@ -307,6 +315,7 @@ def derive_grant(
             # A root IS a subtree by construction — that is what a root means.
             widened=True,
             scope=stored_scope_for(verb),
+            bot_id=grant_bot_id,
         )
     if action.grant_file_path:
         # ⚠ resolve() RAISES on a symlink loop (RuntimeError) and can raise
@@ -343,6 +352,7 @@ def derive_grant(
             # approved. Recorded here, read there, never re-derived.
             widened=bool(widen),
             scope=stored_scope_for(verb),
+            bot_id=grant_bot_id,
         )
     if action.grant_command and is_single_invocation(action.grant_command):
         # A chained or substituting command is not offered: Grant.matches refuses it, so "always" would promise a
@@ -355,6 +365,7 @@ def derive_grant(
             request_id=action.request_id,
             granted_by=granted_by,
             scope=stored_scope_for(verb),
+            bot_id=grant_bot_id,
         )
     # SPRINT-CONSENT Phase 1 — RULE 4 PRODUCES NO GRANT.
     #
@@ -539,12 +550,21 @@ class ApprovalQueue:
             self._finished.popitem(last=False)
 
     def _critical_rules(self) -> Any:
-        """The owner's critical lists (``push.critical_*``); the launcher sets them, the defaults otherwise."""
+        """The owner's critical lists (``push.critical_*``); the launcher sets them, the defaults otherwise.
+
+        When a bot run is active with ``extra_critical`` (``RUN_EXTRA_CRITICAL``), those rules are merged
+        additively onto the daemon's base rules — a bot manifest may add critical actions, never remove them.
+        """
         rules = getattr(self, "critical_rules", None)
         if rules is None:
             from prometheus.permissions.critical import CriticalRules
 
             rules = CriticalRules()
+        from prometheus.engine.tool_context import RUN_EXTRA_CRITICAL
+
+        extra = RUN_EXTRA_CRITICAL.get()
+        if extra is not None and hasattr(rules, "merge_additive"):
+            return rules.merge_additive(extra)
         return rules
 
     def finished(self, request_id: str) -> tuple[str, str] | None:

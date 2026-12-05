@@ -664,6 +664,10 @@ class Grant:
     # written with yaml.dump and re-read with safe_load. None on grants made
     # before this existed, and on grants built outside an approval.
     granted_by: dict[str, str] | None = None
+    # Per-bot isolation (WP-X.48 / B-1): when set, this grant applies ONLY to
+    # runs of the named bot, never to another bot or owner chats. Conversely,
+    # an unscoped daemon grant (``bot_id=None``) NEVER applies to a bot run.
+    bot_id: str | None = None
 
     def __post_init__(self) -> None:
         # Generated here rather than at the call site so EVERY construction
@@ -770,6 +774,8 @@ class Grant:
                if self.granted_by is not None else {}),
             **({"args_digest": self.args_digest}
                if self.kind == TOOL_TARGET_KIND else {}),
+            **({"bot_id": self.bot_id}
+               if self.bot_id else {}),
         }
 
     @classmethod
@@ -838,6 +844,11 @@ class Grant:
                 if isinstance(d.get("granted_by"), dict) else None
             ),
             args_digest=(str(d["args_digest"]) if kind == TOOL_TARGET_KIND else ""),
+            bot_id=(
+                str(d["bot_id"]).strip()
+                if isinstance(d.get("bot_id"), str) and str(d["bot_id"]).strip()
+                else None
+            ),
         )
 
     def describe(self) -> str:
@@ -911,7 +922,8 @@ class Grant:
                 ).describe()
         else:  # pragma: no cover - kind is validated at construction
             what = f"{self.kind} {self.value}"
-        return f"{what} — {duration}"
+        bot_tag = f" [bot:{self.bot_id}]" if self.bot_id else ""
+        return f"{what}{bot_tag} — {duration}"
 
 
 
@@ -1586,7 +1598,15 @@ class SecurityGate:
         # Remembered approvals. Same position as the trusted allowlist: after
         # every DENY-tier check, before the APPROVE tier — a grant can silence
         # a prompt, never resurrect a block.
+        #
+        # Per-bot isolation (WP-X.48 / B-1): a bot run ONLY matches grants
+        # scoped to that exact bot_id (never unscoped daemon grants, never
+        # another bot's grants), and an owner run (current_bot is None) ONLY
+        # matches unscoped grants (never a bot's grants).
         if self._grants:
+            from prometheus.engine.tool_context import active_bot_id as _active_bot_id
+
+            current_bot = _active_bot_id()
             # ⚠ ONLY AN EXACT `computer_action` GRANT MAY SILENCE A DESKTOP
             # ACTION (D18). A legacy `tool` grant naming a computer tool —
             # `security.grants` still loads `kind: tool` rows — matched EVERY
@@ -1594,7 +1614,8 @@ class SecurityGate:
             # not assemble. For an ordinary tool nothing changes.
             matched = next(
                 (g for g in self._grants
-                 if g.kind != TOOL_TARGET_KIND
+                 if g.bot_id == current_bot
+                 and g.kind != TOOL_TARGET_KIND
                  and (not is_computer or g.kind == COMPUTER_ACTION_KIND)
                  and g.matches(tool_name, file_path, command,
                                computer_action.value if computer_action else None)),
@@ -1609,7 +1630,8 @@ class SecurityGate:
                 targets = [str(t) for t in tool_targets if str(t)]
                 covering = [
                     next((g for g in self._grants
-                          if g.kind == TOOL_TARGET_KIND
+                          if g.bot_id == current_bot
+                          and g.kind == TOOL_TARGET_KIND
                           and g.matches(tool_name, None, None, tool_target=t, tool_args_digest=tool_args_digest)),
                          None)
                     for t in targets
@@ -1923,8 +1945,8 @@ class SecurityGate:
         operator may already have been shown it, and revocation names it.
         """
         for existing in self._grants:
-            if (existing.kind, existing.value, existing.tool_name) == (
-                grant.kind, grant.value, grant.tool_name
+            if (existing.kind, existing.value, existing.tool_name, existing.bot_id) == (
+                grant.kind, grant.value, grant.tool_name, grant.bot_id
             ):
                 if existing.scope != "persistent" and grant.scope == "persistent":
                     # THE ONE PERMITTED MUTATION of scope after

@@ -33,6 +33,16 @@ class SessionsSendTool(BaseTool):
     async def execute(
         self, arguments: SessionsSendInput, context: ToolExecutionContext
     ) -> ToolResult:
+        from prometheus.engine.tool_context import active_bot_id
+        from prometheus.memory.session_kind import is_bot_session
+
+        # v1 bot-to-bot messaging rule (WP-X.48 / B-6): a bot run may never message
+        # another bot session directly (bot messages carry no owner authority).
+        if active_bot_id() is not None and is_bot_session(arguments.task_id):
+            return ToolResult(
+                output="sessions_send refused: bot-to-bot messaging is disabled in v1.",
+                is_error=True,
+            )
         manager = get_task_manager()
         try:
             await manager.write_to_task(arguments.task_id, arguments.message)

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from typing import Iterator
+from typing import Any, Iterator
 
 #: The name of the tool whose ``execute`` is running, or None.
 TOOL_EXECUTION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -146,4 +146,44 @@ def tool_execution(tool_name: str) -> Iterator[None]:
 #: The LSP diagnostics hook reads THIS rather than resolving the tool's argument again (security/safe_fs.py,
 #: GHSA-wgcv-xw9m-9q9q): a second resolution, against the daemon's cwd, could follow a link swapped in since.
 DECIDED_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar("prometheus_decided_path", default=None)
+
+#: The bot id executing the current run (``None`` for owner / non-bot runs). Read by ``SecurityGate`` to isolate
+#: remembered grants per bot and by ``sessions_send`` to enforce the v1 no-bot-to-bot messaging rule.
+RUN_BOT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("prometheus_run_bot_id", default=None)
+
+#: Additive-only ``CriticalRules`` extras declared by the active bot manifest (``extra_critical``), or ``None``.
+#: Read by ``ApprovalQueue._critical_rules()`` and merged additively onto the daemon's base rules.
+RUN_EXTRA_CRITICAL: contextvars.ContextVar[Any] = contextvars.ContextVar("prometheus_run_extra_critical", default=None)
+
+
+def active_bot_id() -> str | None:
+    """Return the active bot id for the current run context, or ``None`` for non-bot runs.
+
+    Checks ``RUN_BOT_ID`` first, then falls back to parsing ``RUN_SESSION`` (``bot:<bot_id>:<suffix>``)
+    so bot sessions running through the ordinary agent loop inherit bot-scoped grant isolation automatically.
+    """
+    explicit = RUN_BOT_ID.get()
+    if explicit:
+        return explicit
+    from prometheus.memory.session_kind import bot_id_from_session
+
+    return bot_id_from_session(RUN_SESSION.get())
+
+
+@contextlib.contextmanager
+def bot_run_context(bot_id: str, extra_critical: Any = None) -> Iterator[None]:
+    """Scope the enclosed block to *bot_id* and optional additive *extra_critical* rules."""
+    bot_tok = RUN_BOT_ID.set(bot_id)
+    crit_tok = RUN_EXTRA_CRITICAL.set(extra_critical)
+    try:
+        yield
+    finally:
+        try:
+            RUN_BOT_ID.reset(bot_tok)
+        except ValueError:
+            RUN_BOT_ID.set(None)
+        try:
+            RUN_EXTRA_CRITICAL.reset(crit_tok)
+        except ValueError:
+            RUN_EXTRA_CRITICAL.set(None)
 
