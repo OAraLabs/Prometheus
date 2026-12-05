@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **485** of
+Every key in `config/prometheus.yaml.default` — **492** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -457,6 +457,13 @@ none either — the key is documented so its absence is visible.
 | `mcp` | *(section)* |
 | `mcp.rest_management` | `True` |
 | `hooks` | `{}` *(open map)* |
+| `pillars` | *(section)* |
+| `pillars.shadow` | *(section)* |
+| `pillars.shadow.enabled` | `False` |
+| `pillars.shadow.command` | `[]` |
+| `pillars.shadow.pillar` | `instinct` |
+| `pillars.shadow.timeout_s` | `2.0` |
+| `pillars.shadow.max_queue` | `256` |
 | `blackboard` | *(section)* |
 | `blackboard.run_events` | *(section)* |
 | `blackboard.run_events.enabled` | `False` |
