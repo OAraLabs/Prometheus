@@ -1100,6 +1100,13 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # Sprint 4 A3: also exposed to gateway/commands.py for the /health command.
     telemetry = build_daemon_telemetry(config)
 
+    # Pillars shadow seam (hooks/1.0, observe-only). None unless the operator
+    # set pillars.shadow.enabled: true — the usual case, and then nothing is
+    # built: no thread, no subprocess, no hook_calls table.
+    from prometheus.pillars.shadow import build_shadow_seam
+
+    shadow_seam = build_shadow_seam(config)
+
     # Cost tracker for cloud providers
     cost_tracker = None
     if ProviderRegistry.is_cloud(model_config.get("provider", "")):
@@ -2946,6 +2953,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 tool_metadata=agent_loop._tool_metadata,
                 permission_checker=security_gate,
                 hook_executor=hook_executor,
+                shadow_seam=shadow_seam,
                 adapter=adapter,
                 telemetry=telemetry,
                 model_router=model_router,
@@ -3314,6 +3322,12 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         await mcp_runtime.close()
 
     computer.close()
+
+    if shadow_seam is not None:
+        try:
+            shadow_seam.close()
+        except Exception:
+            logger.warning("pillars.shadow: error closing the seam", exc_info=True)
 
     if telegram:
         await telegram.stop()

@@ -685,6 +685,10 @@ class LoopContext:
     tool_registry: object | None = None       # ToolRegistry — wired in Sprint 2
     permission_checker: object | None = None  # PermissionChecker — wired in Sprint 4
     hook_executor: object | None = None       # HookExecutor — wired in Sprint 2
+    # Pillars shadow seam (hooks/1.0, observe-only): a ShadowSeam or None.
+    # None is the default everywhere and the ONLY state a daemon without
+    # pillars.shadow.enabled: true ever sees.
+    shadow_seam: object | None = None
     adapter: object | None = None             # ModelAdapter — wired in Sprint 3
     telemetry: object | None = None           # ToolCallTelemetry — wired in Sprint 3
     cwd: Path = field(default_factory=Path.cwd)
@@ -1802,6 +1806,21 @@ async def run_loop(
             writer=_v2_writer,
         )
     _turn_token = _RUN_TURN.set(turn_record)
+    # Pillars shadow seam: per-turn fact accumulator (ContextVar). Off => one
+    # falsy check, no import, nothing else on the hot path.
+    _shadow_seam_outer = getattr(context, "shadow_seam", None)
+    _shadow_calls_token = None
+    if _shadow_seam_outer is not None:
+        from prometheus.pillars import shadow as _shadow
+
+        _start_msg = messages[0] if messages else None
+        _shadow_trigger = str(getattr(_start_msg, "provenance", "user") or "user")
+        _shadow_goal_empty = (
+            False if ephemeral else (not bool(_human_message_from(messages).strip()))
+        )
+        _shadow_calls_token = _shadow.begin_turn(
+            True, trigger=_shadow_trigger, goal_empty=_shadow_goal_empty
+        )
     # the gate reads the run's messages to warn when an upload it asks about came from content the agent read
     from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MESSAGES_VAR
     _messages_token = _RUN_MESSAGES_VAR.set(messages)
@@ -1836,6 +1855,10 @@ async def run_loop(
             except Exception:
                 log.warning("telemetry v2: turn end not recorded", exc_info=True)
         _RUN_TURN.reset(_turn_token)
+        if _shadow_calls_token is not None:
+            from prometheus.pillars import shadow as _shadow_reset
+
+            _shadow_reset.reset_turn(_shadow_calls_token)
         _RUN_MESSAGES_VAR.reset(_messages_token)
         _RUN_PATHS.reset(_paths_token)
         _ROUND_SERVING.reset(_serving_token)
@@ -2435,6 +2458,19 @@ async def _run_loop(
         except Exception:
             log.debug("degenerate-output telemetry write failed", exc_info=True)
 
+    # Pillars shadow seam (observe-only). Resolved once per run: with the seam
+    # off this is a single getattr and two constants that are never read.
+    _shadow_seam = getattr(context, "shadow_seam", None)
+    _sh_table_id = "auto"
+    _sh_tool_names: tuple[str, ...] = ()
+    if _shadow_seam is not None and tools_enabled and tool_schema:
+        if _v2_tool_set is not None:
+            _sh_table_id = str(_v2_tool_set.get("tool_set_hash") or "auto")
+        _sh_tool_names = tuple(
+            str(s.get("name") or (s.get("function") or {}).get("name") or "")
+            for s in tool_schema
+        )
+
     for turn in range(context.max_turns):
         if turn > 0:
             # A pause between rounds ends the turn here (in this process the pause also cancels it; a child
@@ -2559,6 +2595,33 @@ async def _run_loop(
         round_tool_choice = effective_tool_choice
         if _force_directive is not None and _force_spent:
             round_tool_choice = "auto"
+
+        # PILLARS SHADOW SEAM (observe-only, hooks/1.0 §6.3): consult the
+        # pillar where the directive is `auto` and RECORD what it says. The
+        # answer is never read back: `round_tool_choice` is never touched.
+        if _shadow_seam is not None and round_tool_choice == "auto":
+            from prometheus.pillars import shadow as _shadow
+
+            _sh_state = _shadow.turn_state()
+            if _sh_state is not None:
+                try:
+                    _sh_req = _shadow.tool_choice_request(
+                        table_id=_sh_table_id,
+                        tool_names=_sh_tool_names,
+                        round_index=turn,
+                        calls=_sh_state["calls"],
+                        trigger=_sh_state["trigger"],
+                        goal_empty=_sh_state["goal_empty"],
+                    )
+                    _shadow_seam.enqueue(_sh_req, {
+                        "event": "before_model_call",
+                        "hook": "shadow/tool_choice",
+                        "session_id": None if ephemeral else recorded_session_id,
+                        "turn_id": turn_record.turn_id if turn_record is not None else None,
+                        "round_index": turn,
+                    })
+                except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+                    log.warning("pillars.shadow: could not enqueue a consult", exc_info=True)
 
         # LOCAL {tool:X}/required ENFORCEMENT VIA GRAMMAR (follow-up 2): the live
         # llama-server build silently ignores OpenAI-shape function-forcing on the
@@ -6384,6 +6447,16 @@ async def _execute_tool_call(
                 **_v2_call(tool_name, tool_use_id, success=False,
                            repair_log=repair_log, raw_call=_raw_call),
             )
+        if getattr(context, "shadow_seam", None) is not None:
+            try:
+                from prometheus.pillars import shadow as _shadow_note
+
+                _shadow_note.note_call(
+                    tool=tool_name, ok=False, exit_nonzero=None,
+                    result_chars=0, truncated=False,
+                )
+            except Exception:  # noqa: BLE001
+                log.debug("pillars.shadow: could not note a timeout", exc_info=True)
         return ToolResultBlock(
             tool_use_id=tool_use_id,
             content=(
@@ -6445,6 +6518,22 @@ async def _execute_tool_call(
         content=final_output,
         is_error=result.is_error,
     )
+
+    if getattr(context, "shadow_seam", None) is not None:
+        try:
+            from prometheus.pillars import shadow as _shadow_note
+
+            _meta = getattr(result, "metadata", None) or {}
+            _rc = _meta.get("returncode")
+            _shadow_note.note_call(
+                tool=tool_name,
+                ok=not result.is_error,
+                exit_nonzero=None if _rc is None else (int(_rc) != 0),
+                result_chars=len(final_output),
+                truncated=final_output != augmented_output,
+            )
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.debug("pillars.shadow: could not note a call", exc_info=True)
 
     # Sprint 3 / Golden Trace Capture: record telemetry with raw + parsed output.
     # The round's SERVING provider, not the context's: a local fallback's call
