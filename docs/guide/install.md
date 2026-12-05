@@ -186,7 +186,7 @@ The exit code is nonzero when anything is broken, so it also works in scripts an
 
 ## Install Beacon
 
-Beacon is the native desktop cockpit (macOS / Linux). It is free to use but not open source, and it is in beta. Every release publishes its builds — a `.dmg` for macOS (Apple silicon), an `.AppImage` and a `.deb` for Linux — from the [releases page](https://github.com/OAraLabs/beacon/releases/latest), which is what [oara.ai/beacon](https://oara.ai/beacon) reads. Once you have a build, the notes below apply:
+Beacon is the native desktop cockpit (macOS / Linux). It is MIT-licensed and in beta. Every release publishes its builds — a `.dmg` for macOS (Apple silicon), an `.AppImage` and a `.deb` for Linux — from the [releases page](https://github.com/OAraLabs/beacon/releases/latest), which is what [oara.ai/beacon](https://oara.ai/beacon) reads. Once you have a build, the notes below apply:
 
 - **macOS (Apple Silicon)** — download `Beacon-<version>-arm64.dmg` and drag Beacon to Applications. The published macOS app and disk image are **signed, notarized and stapled** with an Apple Developer ID, so Gatekeeper opens them without a warning. (The Linux builds are not signed.)
 
