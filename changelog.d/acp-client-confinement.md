@@ -1,0 +1,1 @@
+- ACP client: confine driven outside agents behind the shell floors with a required read floor, strict environment allowlist (coding sandbox allowlist plus explicit non-`PROMETHEUS_*` `env` names), validated `state_dirs`, required `cwd`, process-group termination, and Pause Everything shutdown.
