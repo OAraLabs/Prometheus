@@ -27,6 +27,7 @@ import logging
 import math
 import os
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -316,3 +317,33 @@ def untrack(task: Any) -> None:
 
 def running_turn_tasks() -> list[asyncio.Task[Any]]:
     return [t for t in _turn_tasks if not t.done()]
+
+
+# ── registered stop hooks (optional live subsystems, zero import coupling) ───
+
+_on_pause_callbacks: set[Callable[[], Awaitable[None]]] = set()
+
+
+def register_on_pause(callback: Callable[[], Awaitable[None]]) -> Callable[[], None]:
+    """Register an async stop hook invoked by ``pause_everything`` (e.g. a live
+    outside-agent driver). Returns an idempotent unregister callable. Keeps
+    ``engine/pause.py`` decoupled from optional subsystems."""
+    _on_pause_callbacks.add(callback)
+    return lambda: _on_pause_callbacks.discard(callback)
+
+
+def pause_callbacks() -> list[Callable[[], Awaitable[None]]]:
+    return list(_on_pause_callbacks)
+
+
+async def run_pause_callbacks() -> int:
+    """Invoke every registered pause stop hook; failures are logged and never
+    prevent remaining hooks from running. Returns the number invoked cleanly."""
+    stopped = 0
+    for cb in pause_callbacks():
+        try:
+            await cb()
+            stopped += 1
+        except Exception:                                      # noqa: BLE001 - keep stopping the rest
+            logger.warning("pause: stop callback failed", exc_info=True)
+    return stopped
