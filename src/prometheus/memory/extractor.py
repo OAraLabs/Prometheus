@@ -121,6 +121,8 @@ def _supports_exclude_tombstoned(fn: object) -> bool:
 from prometheus.memory.session_kind import (  # noqa: E402,F401
     MACHINE_SESSION_IDS as _MACHINE_SESSION_IDS,
     MACHINE_SESSION_PREFIXES as _MACHINE_SESSION_PREFIXES,
+    bot_id_from_session as _bot_id_from_session,
+    is_bot_session as _is_bot_session,
     is_machine_session as _is_machine_session,
 )
 
@@ -227,6 +229,7 @@ class MemoryExtractor:
         signal_bus: object | None = None,
         telemetry: object | None = None,
         lcm_conversation_store: object | None = None,
+        allow_bot_id: str | None = None,
     ) -> None:
         from prometheus.learning.llm_envelope import LLMCallEnvelope
 
@@ -237,6 +240,7 @@ class MemoryExtractor:
         self._max_parse_failures = max(1, int(max_parse_failures))
         self._post_extract_callback = post_extract_callback
         self._signal_bus = signal_bus
+        self._allow_bot_id = allow_bot_id.strip() if isinstance(allow_bot_id, str) and allow_bot_id.strip() else None
         self._last_run: float = 0.0
         # Progress is now a DURABLE, PER-SCOPE ROWID cursor in ``memory.db``
         # (``extractor_cursors``), not an in-memory timestamp. The float this
@@ -356,12 +360,20 @@ class MemoryExtractor:
                 "not mined into memory", skipped,
             )
 
-        # HYGIENE: drop machine-harness sessions (evals/bakeoff, coding mode,
-        # gym, smoke, "system"). Their fixture chatter is not knowledge about
-        # the user — see _MACHINE_SESSION_PREFIXES.
+        # HYGIENE + BOT ISOLATION (WP-X.48 / B-2):
+        # 1. Drop machine-harness sessions (evals/bakeoff, coding mode, gym,
+        #    smoke, "system").
+        # 2. Main extractor (allow_bot_id is None) NEVER mines bot:* sessions
+        #    into main shared memory/wiki. A bot's own isolated extractor
+        #    (allow_bot_id set) ONLY mines sessions belonging to that exact bot.
         conversational_parts = [
             (part, words) for part, words in owner_parts
             if not _is_machine_session(part.session_id)
+            and (
+                not _is_bot_session(part.session_id)
+                if self._allow_bot_id is None
+                else _bot_id_from_session(part.session_id) == self._allow_bot_id
+            )
         ]
         machine_skipped = len(owner_parts) - len(conversational_parts)
         if machine_skipped:
