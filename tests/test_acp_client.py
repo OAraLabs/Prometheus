@@ -602,6 +602,7 @@ async def test_read_floor_blocks_prometheus_secrets(tmp_path, monkeypatch):
         C.reset_cache()
 
 
+@needs_read_floor
 @needs_write_floor
 @pytest.mark.asyncio
 async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside(tmp_path):
