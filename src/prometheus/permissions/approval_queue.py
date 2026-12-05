@@ -1252,6 +1252,12 @@ class ApprovalQueues:
                 return found
         return None
 
+    async def withdraw(self, request_id: str, *, why: str) -> bool:
+        owner = self.owner_of(request_id)
+        if owner is None:
+            return False
+        return await owner.withdraw(request_id, why=why)
+
     async def withdraw_worker(self, worker_task_id: str, *, why: str) -> list[str]:
         withdrawn: list[str] = []
         for q in self._queues:

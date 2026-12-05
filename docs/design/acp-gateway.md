@@ -159,18 +159,19 @@ off for free: `DeviceStore.revoke` → the registry listener closes its
 sockets (4401), the next auth answers refused, and the per-request
 liveness check stops any in-flight frame.
 
-## 5. Recorded decisions for A4-3 (Will's reviewer, 2026-11-26 — binding)
+## 5. Approval routing & disconnect rules (A4-3, binding)
 
-Recorded here so the gateway's shape already respects them; BUILT in A4-3,
-not here:
+Implemented in `src/prometheus/acp/gateway.py` and wired through `WebSocketBridge`:
 
 - **(c) Approval outcomes + turn fate on disconnect.** Client selects
-  reject → `queue.deny`. Client silent (socket alive) → the gateway stops
-  waiting on the client and the request STAYS PENDING in Beacon (the
-  queue's own timeout applies); silence is never a denial. Socket death →
-  CANCEL the session's turn and WITHDRAW its ordinary pending requests
-  (never deny). Critical requests are never denied by silence or
-  disconnect. Turn fate on disconnect: cancelled, never headless.
+  `allow_once` → `queue.approve(..., scope="once")` (once-only, zero grants).
+  Client selects `reject_once` → `queue.deny`. Client silent (socket alive) or
+  returns `cancelled` → the gateway stops waiting on the client and the request
+  STAYS PENDING in Beacon (the queue's own timeout applies); silence is never
+  a denial. Socket death → CANCEL all active turns for the connection and
+  WITHDRAW its ordinary pending requests (never deny). Critical requests are
+  never denied by silence or disconnect. Turn fate on disconnect: cancelled,
+  never headless.
 - **(d) Ownership assert before approve.** Before calling
   `ApprovalQueue.approve()`, the gateway ASSERTS the action's session is
   owned by the connected client (`SessionAccess` on `action.session_id`)
@@ -182,21 +183,26 @@ Also standing from D13/#959: critical requests are offered to an ACP
 client with reject-only options and stay pending for a person in Beacon;
 an ACP approval is once-only and never creates a grant.
 
-## 6. What A4-1 does NOT do (honest gaps)
+## 6. Turns, streaming, cancel (A4-2) and remaining gaps
 
-- **No turns.** `session/prompt` inserts and acknowledges; nothing runs,
-  nothing streams. A4-2 wires `run_loop`, StreamEvent→update mapping,
-  idle `stopReason`, per-session FIFO and `usage_update`.
-- **No permission routing.** No `session/request_permission` is ever
-  sent; permission methods answer `-32601`. A4-3 builds it per §5.
-- **`session/cancel` is an accepted no-op** (no turns exist to cancel).
-- **`session/close` answers `-32601`**; capabilities advertise only what
-  is wired (`session.delete`).
-- **No plan updates, no child sessions** (the loop emits no plan event;
-  the pin's child-session API needs its own mapping PR — plan §f).
-- **No Keychain backend** for the credential (0600 file for v1).
-- **No discovery** in the shim: an editor config is an explicit owner act
-  (`--daemon`), like typing an address for a piece.
+- **Turns & streaming (wired in A4-2):** `session/prompt` inserts idempotently
+  and enqueues on a per-session FIFO worker when `session_mgr` and `loop_context`
+  are wired. Stream events map to ACP v2 `state_update` (`running`, `requires_action`,
+  `idle` with `stopReason`), `agent_message_chunk`, `tool_call_update`, and
+  `usage_update`. Idempotent retries return the original `messageId` without
+  running a second turn.
+- **`session/cancel` (wired in A4-2):** cancels the active turn, clears queued
+  prompts for the owned session, emits `state_update(idle, stopReason="cancelled")`,
+  and withdraws ordinary pending approvals. Pause Everything cancels active ACP
+  turns and refuses new ones while paused.
+- **Remaining gaps:**
+  - **`session/close` answers `-32601`**; capabilities advertise only what
+    is wired (`session.delete`).
+  - **No plan updates, no child sessions** (the loop emits no plan event;
+    the pin's child-session API needs its own mapping PR — plan §f).
+  - **No Keychain backend** for the credential (0600 file for v1).
+  - **No discovery** in the shim: an editor config is an explicit owner act
+    (`--daemon`), like typing an address for a piece.
 
 ## 7. Tests
 

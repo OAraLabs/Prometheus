@@ -90,12 +90,15 @@ class PromptInsertion:
 
     Per the schema, PromptResponse acknowledges insertion, not completion.
     Processing is reported through state updates; this record is the durable
-    half of that contract.
+    half of that contract. ``duplicate`` is True when an idempotencyKey retry
+    returned an existing row (so the caller does not enqueue a second turn).
     """
 
     session_id: str
     message_id: str
     idempotency_key: str | None = None
+    text: str = ""
+    duplicate: bool = False
 
 
 @dataclass
@@ -202,11 +205,13 @@ class SessionMap:
                 stored = self.store.get_message_client_ids(session_id)
                 for row_id, cid in stored.items():
                     if cid == f"{_CLAIM_PREFIX}{key}":
-                        return PromptInsertion(session_id, str(row_id), key)
+                        return PromptInsertion(
+                            session_id, str(row_id), key, text=text, duplicate=True,
+                        )
             row_id = self._insert_user_row(session_id, text)
             if key is not None:
                 self.store.set_message_client_id(session_id, row_id, f"{_CLAIM_PREFIX}{key}")
-        return PromptInsertion(session_id, str(row_id), key)
+        return PromptInsertion(session_id, str(row_id), key, text=text, duplicate=False)
 
     def _insert_user_row(self, session_id: str, text: str) -> int:
         """One user row through the store's own insert (ids, redaction, FTS)."""
