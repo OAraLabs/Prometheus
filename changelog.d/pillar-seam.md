@@ -1,0 +1,1 @@
+- Pillars: port the observe-only local pillar seam (`prometheus.pillars.shadow`, `SubprocessTransport` over stdio NDJSON with crash-loop guard, lazy `hook_calls` telemetry table with `applied = 0`, 7 `pillars.shadow.*` config keys defaulting OFF, and zero-cost observe-only wiring in `daemon.py` and `agent_loop.py`).
