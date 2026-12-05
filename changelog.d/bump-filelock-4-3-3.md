@@ -1,0 +1,1 @@
+- Dependencies: upgrade locked `filelock` from `4.2.4` to `4.3.3` to clear newly published `pip-audit` advisories in `CI/quality`.
