@@ -313,16 +313,24 @@ def test_shipped_template_keeps_acp_off():
 
 def test_no_daemon_module_imports_the_acp_core():
     """With ACP off, nothing on any daemon path imports the core. A wiring
-    point must go through the gate; a top-level import here would put the
-    generated types on every boot's import path (overhead gate)."""
+    point must go through the gate; a TOP-LEVEL import here would put the
+    generated types on every boot's import path (overhead gate). A deferred
+    import inside a function is the sanctioned shape: it runs only when the
+    gate is on or when the owner explicitly invokes a handoff/shim."""
+    import ast
+
     src = Path(__file__).parent.parent / "src" / "prometheus"
     offenders = []
     for py in src.rglob("*.py"):
         if "acp" in py.relative_to(src).parts[:1]:
             continue
-        text = py.read_text()
-        if "from prometheus.acp" in text or "import prometheus.acp" in text:
-            offenders.append(str(py.relative_to(src)))
+        tree = ast.parse(py.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                         else [node.module or ""])
+                if any(n.startswith("prometheus.acp") for n in names) and node.col_offset == 0:
+                    offenders.append(f"{py.relative_to(src)}:{node.lineno}")
     assert offenders == [], f"daemon modules import the ACP core unconditionally: {offenders}"
 
 

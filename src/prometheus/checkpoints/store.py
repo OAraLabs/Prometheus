@@ -407,6 +407,260 @@ class FileCheckpointStore:
         return {"workspace_missing": False, "changed": sorted(changed), "deleted": sorted(deleted),
                 "added": sorted(added), "unchanged": unchanged, "uncaptured": sorted(skipped)}
 
+    def _read_blob(self, sha: str) -> bytes | None:
+        bp = self._blob_path(sha)
+        if not bp.is_file():
+            return None
+        try:
+            return bp.read_bytes()
+        except OSError:
+            return None
+
+    def _read_live_bytes(self, workspace: Path, rel: str, max_bytes: int) -> tuple[bytes | None, bool]:
+        """Read *rel* under *workspace* safely (no symlink escape). Returns (bytes, truncated)."""
+        parts = _parts(rel)
+        if not parts:
+            return None, False
+        parent_fd: int | None = None
+        ws_fd: int | None = None
+        try:
+            ws_fd = os.open(workspace, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            parent_fd = _open_parent(ws_fd, parts[:-1], create=False)
+            fd = self._open_regular(parent_fd, parts[-1])
+            if fd is None:
+                return None, False
+            try:
+                st = os.fstat(fd)
+                if st.st_size > max_bytes:
+                    return os.read(fd, max_bytes), True
+                return self._read_fd(fd), False
+            finally:
+                os.close(fd)
+        except OSError:
+            return None, False
+        finally:
+            if parent_fd is not None and parent_fd != ws_fd:
+                os.close(parent_fd)
+            if ws_fd is not None:
+                os.close(ws_fd)
+
+    @staticmethod
+    def _is_binary(data: bytes) -> bool:
+        return b"\x00" in data[:8192]
+
+    @staticmethod
+    def _git_diff_fallback(workspace: Path) -> str | None:
+        """Read-only git diff fallback when checkpoint caps skipped files."""
+        import subprocess
+
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(workspace), "diff", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if res.returncode == 0:
+                return res.stdout
+        except Exception:
+            pass
+        return None
+
+    def unified_diff(
+        self,
+        from_cid: str,
+        to_cid: str | None = None,
+        *,
+        max_bytes_per_file: int = 200_000,
+        context_lines: int = 3,
+    ) -> dict[str, Any]:
+        """Compute per-file unified diffs between checkpoint *from_cid* and
+        either checkpoint *to_cid* (turn N vs turn N+1) or the live workspace
+        tree when *to_cid* is ``None``.
+
+        When the checkpoint hit file/size caps (``skipped > 0``) and *to_cid*
+        is ``None``, includes a read-only ``git diff`` fallback and marks
+        ``source = "git_diff_fallback"`` so the UI never hides uncaptured edits.
+        """
+        import difflib
+
+        rec_from = self.get(from_cid)
+        if rec_from is None:
+            raise KeyError(from_cid)
+
+        rec_to: CheckpointRecord | None = None
+        if to_cid is not None:
+            rec_to = self.get(to_cid)
+            if rec_to is None:
+                raise KeyError(to_cid)
+            if rec_to.session_id != rec_from.session_id:
+                raise CheckpointRefused(
+                    f"checkpoint {to_cid!r} does not belong to session {rec_from.session_id!r}"
+                )
+
+        from_map = {f["rel_path"]: f for f in rec_from.files_detail}
+        uncaptured = sorted({s["rel_path"] for s in rec_from.skipped_detail})
+
+        files_out: list[dict[str, Any]] = []
+        ws = Path(rec_from.workspace)
+
+        if rec_to is not None:
+            to_map = {f["rel_path"]: f for f in rec_to.files_detail}
+            uncaptured = sorted(
+                set(uncaptured) | {s["rel_path"] for s in rec_to.skipped_detail}
+            )
+            all_paths = sorted(set(from_map) | set(to_map))
+            for rel in all_paths:
+                a_meta = from_map.get(rel)
+                b_meta = to_map.get(rel)
+                if a_meta and b_meta and a_meta["sha256"] == b_meta["sha256"]:
+                    continue
+                a_bytes = self._read_blob(a_meta["sha256"]) if a_meta else b""
+                b_bytes = self._read_blob(b_meta["sha256"]) if b_meta else b""
+                if a_bytes is None:
+                    a_bytes = b""
+                if b_bytes is None:
+                    b_bytes = b""
+                status = (
+                    "added"
+                    if a_meta is None
+                    else ("deleted" if b_meta is None else "modified")
+                )
+                files_out.append(
+                    self._format_file_diff(
+                        rel, status, a_bytes, b_bytes,
+                        max_bytes=max_bytes_per_file,
+                        context_lines=context_lines,
+                        difflib_mod=difflib,
+                    )
+                )
+            return {
+                "from_checkpoint": from_cid,
+                "to_checkpoint": to_cid,
+                "source": "checkpoints",
+                "fallback_reason": "checkpoint_caps_exceeded" if uncaptured else None,
+                "uncaptured": uncaptured,
+                "files": files_out,
+            }
+
+        # Live workspace diff against rec_from
+        if not ws.is_dir():
+            return {
+                "from_checkpoint": from_cid,
+                "to_checkpoint": None,
+                "source": "checkpoints",
+                "workspace_missing": True,
+                "fallback_reason": None,
+                "uncaptured": uncaptured,
+                "files": [],
+            }
+
+        live_diff = self.diff(from_cid)
+        changed_set = set(live_diff["changed"])
+        added_set = set(live_diff["added"])
+        deleted_set = set(live_diff["deleted"])
+        for rel in sorted(changed_set | added_set | deleted_set):
+            if rel in added_set:
+                a_bytes = b""
+                b_raw, trunc = self._read_live_bytes(ws, rel, max_bytes_per_file)
+                b_bytes = b_raw or b""
+                status = "added"
+            elif rel in deleted_set:
+                a_meta = from_map[rel]
+                a_bytes = self._read_blob(a_meta["sha256"]) or b""
+                b_bytes = b""
+                trunc = False
+                status = "deleted"
+            else:
+                a_meta = from_map[rel]
+                a_bytes = self._read_blob(a_meta["sha256"]) or b""
+                b_raw, trunc = self._read_live_bytes(ws, rel, max_bytes_per_file)
+                b_bytes = b_raw or b""
+                status = "modified"
+            files_out.append(
+                self._format_file_diff(
+                    rel, status, a_bytes, b_bytes,
+                    max_bytes=max_bytes_per_file,
+                    context_lines=context_lines,
+                    difflib_mod=difflib,
+                    already_truncated=trunc,
+                )
+            )
+
+        git_fallback: str | None = None
+        source = "checkpoints"
+        fallback_reason: str | None = None
+        if uncaptured:
+            fallback_reason = "checkpoint_caps_exceeded"
+            git_fallback = self._git_diff_fallback(ws)
+            if git_fallback is not None:
+                source = "git_diff_fallback"
+
+        result: dict[str, Any] = {
+            "from_checkpoint": from_cid,
+            "to_checkpoint": None,
+            "source": source,
+            "workspace_missing": False,
+            "fallback_reason": fallback_reason,
+            "uncaptured": uncaptured,
+            "files": files_out,
+        }
+        if git_fallback is not None:
+            result["git_diff"] = git_fallback
+        return result
+
+    def _format_file_diff(
+        self,
+        rel: str,
+        status: str,
+        a_bytes: bytes,
+        b_bytes: bytes,
+        *,
+        max_bytes: int,
+        context_lines: int,
+        difflib_mod: Any,
+        already_truncated: bool = False,
+    ) -> dict[str, Any]:
+        truncated = already_truncated
+        if len(a_bytes) > max_bytes:
+            a_bytes = a_bytes[:max_bytes]
+            truncated = True
+        if len(b_bytes) > max_bytes:
+            b_bytes = b_bytes[:max_bytes]
+            truncated = True
+        if self._is_binary(a_bytes) or self._is_binary(b_bytes):
+            return {
+                "path": rel,
+                "status": status,
+                "binary": True,
+                "truncated": truncated,
+                "additions": 0,
+                "deletions": 0,
+                "hunks": "",
+            }
+        a_lines = a_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+        b_lines = b_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+        diff_lines = list(
+            difflib_mod.unified_diff(
+                a_lines,
+                b_lines,
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+                n=context_lines,
+            )
+        )
+        additions = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+        deletions = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+        return {
+            "path": rel,
+            "status": status,
+            "binary": False,
+            "truncated": truncated,
+            "additions": additions,
+            "deletions": deletions,
+            "hunks": "".join(diff_lines),
+        }
+
     # --------------------------------------------------------------- restore
 
     def _check_workspace(self, rec: CheckpointRecord, workspace: str | Path) -> Path:

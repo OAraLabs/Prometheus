@@ -1,0 +1,631 @@
+"""Owner-controlled handoffs to confined outside coding agents (Track 2).
+
+Security and architectural invariants:
+1. **Per-project egress gate (default OFF):** nothing leaves the machine in a
+   handoff unless the owner explicitly opted that project in. Projects marked
+   restricted (or matching configured restricted project ids/paths) can NEVER
+   enable external egress.
+2. **Server-side brief compiler & preview-before-send:** briefs are compiled
+   strictly from owner-selected structured sources (goal, acceptance criteria,
+   optional ``PROMETHEUS.md``, explicit relative files inside ``cwd``, explicit
+   wiki excerpts). Never raw chat logs, memory dumps, or secrets. The owner
+   sees the compiled brief and confirms its exact ``brief_sha256`` before any
+   outside agent is launched.
+3. **Confined execution (F1):** outside agents launch ONLY through
+   :class:`~prometheus.acp.client.driver.OutsideAgentDriver` (shell floors,
+   read floor required, strict env allowlist, isolated process group).
+4. **D22 separation:** handoff creation explicitly refuses ``item_id`` so the
+   advisory mission dispatch contract stays strictly separate from manual
+   owner handoffs.
+5. **Pause Everything:** refuses new drafts/sends while paused and cancels
+   active outside-agent drivers on Pause.
+6. **Zero daemon boot import overhead:** all ``prometheus.acp.*`` imports are
+   deferred until a handoff method is actually invoked.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from prometheus.engine import pause
+
+log = logging.getLogger(__name__)
+
+_SECRET_FILENAMES = frozenset({
+    ".env",
+    ".env.local",
+    ".env.production",
+    ".env.development",
+    "id_rsa",
+    "id_ed25519",
+    "credentials.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "mcp_servers.json",
+})
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks")
+_SECRET_VALUE_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+    r"PROMETHEUS_API_TOKEN\s*=\s*\S+)"
+)
+_MAX_BRIEF_FILE_BYTES = 128_000
+_MAX_BRIEF_TOTAL_CHARS = 200_000
+
+
+class HandoffError(RuntimeError):
+    """Base error for handoff validation and lifecycle failures."""
+
+    status_code: int = 400
+
+
+class EgressForbidden(HandoffError):
+    """External handoff egress is disabled or permanently forbidden for this project."""
+
+    status_code: int = 403
+
+
+class HandoffConflict(HandoffError):
+    """Invalid handoff state transition (e.g. already sent, cancelled, or paused)."""
+
+    status_code: int = 409
+
+
+class HandoffNotFound(HandoffError):
+    """Unknown handoff id."""
+
+    status_code: int = 404
+
+
+@dataclass(frozen=True)
+class ProjectEgressState:
+    project_id: str
+    allow_external: bool
+    restricted: bool
+    reason: str = ""
+    updated_at: float = 0.0
+
+
+class EgressPolicy:
+    """Per-project external egress policy (default OFF, restricted permanently blocked)."""
+
+    def __init__(
+        self,
+        store_path: str | Path,
+        *,
+        restricted_projects: tuple[str, ...] = (),
+        restricted_paths: tuple[str, ...] = (),
+    ) -> None:
+        self._path = Path(store_path)
+        self._restricted_projects = frozenset(p.strip().lower() for p in restricted_projects if p.strip())
+        self._restricted_paths: tuple[Path, ...] = tuple(
+            Path(p).expanduser().resolve() for p in restricted_paths if p and str(p).strip()
+        )
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        if not self._path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            log.warning("corrupt handoff egress store at %s; treating all projects as OFF", self._path)
+            return {}
+
+    def _save(self, data: dict[str, dict[str, Any]]) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, self._path)
+
+    def is_restricted(self, project_id: str, cwd: str | Path | None = None) -> tuple[bool, str]:
+        pid = (project_id or "").strip().lower()
+        if pid and pid in self._restricted_projects:
+            return True, f"project {project_id!r} is restricted and may never leave this machine"
+        data = self._load()
+        entry = data.get(project_id)
+        if isinstance(entry, dict) and entry.get("restricted") is True:
+            return True, str(entry.get("reason") or f"project {project_id!r} is permanently restricted")
+        if cwd is not None and self._restricted_paths:
+            try:
+                resolved = Path(cwd).expanduser().resolve()
+                for root in self._restricted_paths:
+                    if resolved == root or root in resolved.parents:
+                        return True, f"workspace {resolved} is inside a restricted root and may never leave this machine"
+            except OSError:
+                return True, "workspace path could not be resolved"
+        return False, ""
+
+    def get(self, project_id: str, *, cwd: str | Path | None = None) -> ProjectEgressState:
+        restricted, reason = self.is_restricted(project_id, cwd)
+        if restricted:
+            return ProjectEgressState(
+                project_id=project_id,
+                allow_external=False,
+                restricted=True,
+                reason=reason,
+            )
+        entry = self._load().get(project_id)
+        if not isinstance(entry, dict):
+            return ProjectEgressState(
+                project_id=project_id,
+                allow_external=False,
+                restricted=False,
+                reason="external handoff egress is off by default",
+            )
+        return ProjectEgressState(
+            project_id=project_id,
+            allow_external=entry.get("allow_external") is True,
+            restricted=False,
+            reason=str(entry.get("reason") or ""),
+            updated_at=float(entry.get("updated_at") or 0.0),
+        )
+
+    def set_policy(
+        self,
+        project_id: str,
+        *,
+        allow_external: bool,
+        restricted: bool = False,
+        reason: str = "",
+    ) -> ProjectEgressState:
+        if not project_id or not project_id.strip():
+            raise HandoffError("project_id is required")
+        already_restricted, existing_reason = self.is_restricted(project_id)
+        if already_restricted and allow_external:
+            raise EgressForbidden(existing_reason)
+        if restricted and allow_external:
+            raise EgressForbidden("restricted projects may never enable external egress")
+
+        data = self._load()
+        now = time.time()
+        effective_restricted = already_restricted or restricted
+        data[project_id] = {
+            "allow_external": False if effective_restricted else bool(allow_external),
+            "restricted": effective_restricted,
+            "reason": reason or existing_reason,
+            "updated_at": now,
+        }
+        self._save(data)
+        return self.get(project_id)
+
+    def check_allowed(self, project_id: str, cwd: str | Path | None = None) -> None:
+        state = self.get(project_id, cwd=cwd)
+        if state.restricted:
+            raise EgressForbidden(state.reason)
+        if not state.allow_external:
+            raise EgressForbidden(
+                f"external handoff egress is OFF for project {project_id!r}; "
+                "enable it explicitly on the project before sending to an outside agent"
+            )
+
+
+@dataclass(frozen=True)
+class CompiledBrief:
+    text: str
+    sha256: str
+    char_count: int
+    sources: list[dict[str, Any]]
+
+
+def _assert_safe_brief_file(cwd: Path, rel_path: str) -> Path:
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise HandoffError("file path must be a non-empty relative path")
+    p = Path(rel_path)
+    if p.is_absolute() or ".." in p.parts:
+        raise HandoffError(f"brief file path must stay relative inside cwd: {rel_path!r}")
+    candidate = cwd / p
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise HandoffError(f"brief file does not exist: {rel_path!r}") from exc
+    if resolved != cwd and cwd not in resolved.parents:
+        raise HandoffError(f"brief file escapes workspace cwd via symlink: {rel_path!r}")
+    if not resolved.is_file():
+        raise HandoffError(f"brief path is not a regular file: {rel_path!r}")
+    name_low = resolved.name.lower()
+    if name_low in _SECRET_FILENAMES or any(name_low.endswith(s) for s in _SECRET_SUFFIXES):
+        raise HandoffError(f"refusing to include sensitive/credential file in handoff brief: {rel_path!r}")
+    from prometheus.permissions.checker import own_state_entries
+    from prometheus.security.path_guard import denying_entry
+
+    denied = denying_entry(resolved, (*own_state_entries(), "~/.ssh", "~/.gnupg"))
+    if denied is not None:
+        raise HandoffError(f"refusing to include protected path in handoff brief: {rel_path!r}")
+    return resolved
+
+
+def compile_brief(
+    cwd: str | Path,
+    *,
+    goal: str,
+    acceptance_criteria: list[str] | None = None,
+    include_prometheus_md: bool = True,
+    files: list[str] | None = None,
+    wiki_excerpts: list[dict[str, str]] | None = None,
+) -> CompiledBrief:
+    """Compile a structured handoff brief server-side from explicit sources only."""
+    if not isinstance(goal, str) or not goal.strip():
+        raise HandoffError("brief goal is required")
+    resolved_cwd = Path(cwd).expanduser().resolve()
+    if not resolved_cwd.is_dir():
+        raise HandoffError(f"handoff cwd does not exist or is not a directory: {cwd!r}")
+
+    sections: list[str] = [f"# Handoff Goal\n\n{goal.strip()}"]
+    sources: list[dict[str, Any]] = [{"kind": "goal", "chars": len(goal.strip())}]
+
+    if acceptance_criteria:
+        cleaned = [str(c).strip() for c in acceptance_criteria if str(c).strip()]
+        if cleaned:
+            bullets = "\n".join(f"- {c}" for c in cleaned)
+            sections.append(f"## Acceptance Criteria\n\n{bullets}")
+            sources.append({"kind": "acceptance_criteria", "count": len(cleaned)})
+
+    if include_prometheus_md:
+        prom_md = resolved_cwd / "PROMETHEUS.md"
+        if prom_md.is_file() and not prom_md.is_symlink():
+            raw = prom_md.read_bytes()[:_MAX_BRIEF_FILE_BYTES].decode("utf-8", errors="replace")
+            if _SECRET_VALUE_RE.search(raw):
+                raise HandoffError("PROMETHEUS.md appears to contain a secret token; refusing to include")
+            sections.append(f"## Repository Instructions (PROMETHEUS.md)\n\n{raw.strip()}")
+            sources.append({"kind": "prometheus_md", "path": "PROMETHEUS.md", "chars": len(raw)})
+
+    if files:
+        file_blocks: list[str] = []
+        for rel in files:
+            fpath = _assert_safe_brief_file(resolved_cwd, rel)
+            raw_bytes = fpath.read_bytes()
+            if b"\x00" in raw_bytes[:8192]:
+                raise HandoffError(f"refusing to embed binary file in brief: {rel!r}")
+            truncated = len(raw_bytes) > _MAX_BRIEF_FILE_BYTES
+            text = raw_bytes[:_MAX_BRIEF_FILE_BYTES].decode("utf-8", errors="replace")
+            if _SECRET_VALUE_RE.search(text):
+                raise HandoffError(f"file {rel!r} appears to contain a secret token; refusing to include")
+            header = f"### `{rel}`" + (" (truncated)" if truncated else "")
+            file_blocks.append(f"{header}\n\n```\n{text}\n```")
+            sources.append({"kind": "file", "path": rel, "chars": len(text), "truncated": truncated})
+        if file_blocks:
+            sections.append("## Selected Files\n\n" + "\n\n".join(file_blocks))
+
+    if wiki_excerpts:
+        excerpt_blocks: list[str] = []
+        for item in wiki_excerpts:
+            if not isinstance(item, dict):
+                raise HandoffError("each wiki excerpt must be an object with title and excerpt")
+            title = str(item.get("title") or "").strip()
+            excerpt = str(item.get("excerpt") or "").strip()
+            if not title or not excerpt:
+                raise HandoffError("wiki excerpt requires non-empty title and excerpt")
+            if _SECRET_VALUE_RE.search(excerpt):
+                raise HandoffError(f"wiki excerpt {title!r} appears to contain a secret token; refusing")
+            excerpt_blocks.append(f"### {title}\n\n{excerpt}")
+            sources.append({"kind": "wiki_excerpt", "title": title, "chars": len(excerpt)})
+        if excerpt_blocks:
+            sections.append("## Selected Wiki Excerpts\n\n" + "\n\n".join(excerpt_blocks))
+
+    compiled = "\n\n---\n\n".join(sections) + "\n"
+    if len(compiled) > _MAX_BRIEF_TOTAL_CHARS:
+        raise HandoffError(
+            f"compiled brief exceeds maximum size ({len(compiled)} > {_MAX_BRIEF_TOTAL_CHARS} chars)"
+        )
+    digest = hashlib.sha256(compiled.encode("utf-8")).hexdigest()
+    return CompiledBrief(text=compiled, sha256=digest, char_count=len(compiled), sources=sources)
+
+
+@dataclass
+class HandoffRecord:
+    id: str
+    agent: str
+    project_id: str
+    cwd: str
+    isolation: str
+    status: str  # preview | running | completed | cancelled | failed
+    brief_preview: str
+    brief_sha256: str
+    sources: list[dict[str, Any]]
+    delegation_chain: list[str]
+    created_at: float
+    sent_at: float | None = None
+    ended_at: float | None = None
+    actor: str = ""
+    session_id: str | None = None
+    error: str | None = None
+    events: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class HandoffManager:
+    """Manages owner-only handoffs to confined outside ACP agents."""
+
+    def __init__(
+        self,
+        *,
+        config_provider: Callable[[], dict[str, Any]],
+        egress_policy: EgressPolicy,
+        audit_path: str | Path | None = None,
+        driver_factory: Callable[[Any], Any] | None = None,
+        checkpoint_store: Any | None = None,
+    ) -> None:
+        self._config_provider = config_provider
+        self._egress = egress_policy
+        self._audit_path = Path(audit_path) if audit_path else None
+        self._driver_factory = driver_factory
+        self._checkpoint_store = checkpoint_store
+        self._handoffs: dict[str, HandoffRecord] = {}
+        self._drivers: dict[str, Any] = {}
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._pause_unsub: Callable[[], None] | None = None
+
+    @property
+    def egress_policy(self) -> EgressPolicy:
+        return self._egress
+
+    def _sync_pause_hook(self) -> None:
+        """Keep a Pause Everything callback registered ONLY while at least one
+        handoff driver is live so idle managers never inflate Pause counts."""
+        if self._drivers and self._pause_unsub is None:
+            if hasattr(pause, "register_on_pause"):
+                self._pause_unsub = pause.register_on_pause(self._on_pause)
+        elif not self._drivers and self._pause_unsub is not None:
+            self._pause_unsub()
+            self._pause_unsub = None
+
+    def close(self) -> None:
+        if self._pause_unsub is not None:
+            self._pause_unsub()
+            self._pause_unsub = None
+
+    async def _on_pause(self) -> None:
+        for hid in list(self._handoffs):
+            rec = self._handoffs.get(hid)
+            if rec and rec.status == "running":
+                rec.status = "cancelled"
+                rec.ended_at = time.time()
+                rec.error = "cancelled by Pause Everything"
+        for task in list(self._tasks.values()):
+            if not task.done():
+                task.cancel()
+        for drv in list(self._drivers.values()):
+            close_fn = getattr(drv, "close", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception:
+                    log.debug("outside agent driver close failed on pause", exc_info=True)
+
+    def _load_agents(self) -> dict[str, Any]:
+        from prometheus.acp.client.registry import registry_from_config
+
+        cfg = self._config_provider() or {}
+        return registry_from_config(cfg)
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        """List configured ``acp.clients`` entries and binary readiness without launching them."""
+        agents = self._load_agents()
+        out: list[dict[str, Any]] = []
+        for name, spec in sorted(agents.items()):
+            cmd0 = spec.command[0] if spec.command else ""
+            executable = shutil.which(cmd0) if cmd0 else None
+            out.append({
+                "name": name,
+                "command": list(spec.command),
+                "available": executable is not None,
+                "executable": executable,
+                "env_names": list(getattr(spec, "env", ())),
+                "state_dirs": list(getattr(spec, "state_dirs", ())),
+            })
+        return out
+
+    def list_handoffs(self) -> list[dict[str, Any]]:
+        return [
+            r.to_dict()
+            for r in sorted(self._handoffs.values(), key=lambda x: x.created_at, reverse=True)
+        ]
+
+    def get_handoff(self, handoff_id: str) -> HandoffRecord:
+        rec = self._handoffs.get(handoff_id)
+        if rec is None:
+            raise HandoffNotFound(f"unknown handoff: {handoff_id!r}")
+        return rec
+
+    def create_draft(self, body: dict[str, Any]) -> HandoffRecord:
+        """Validate egress + agent + brief sources and return a preview draft (nothing sent)."""
+        if "item_id" in body and body["item_id"] is not None:
+            raise HandoffError(
+                "item_id is not accepted on /api/handoffs (advisory mission dispatch uses its own route)"
+            )
+        if pause.current() is not None:
+            raise HandoffConflict("daemon is paused; resume before creating a handoff")
+
+        agent_name = str(body.get("agent") or "").strip()
+        project_id = str(body.get("project_id") or "").strip()
+        cwd = str(body.get("cwd") or "").strip()
+        isolation = str(body.get("isolation") or "worktree").strip()
+        if not agent_name:
+            raise HandoffError("agent is required")
+        if not project_id:
+            raise HandoffError("project_id is required")
+        if not cwd:
+            raise HandoffError("cwd is required")
+        if isolation not in ("worktree", "workspace"):
+            raise HandoffError("isolation must be 'worktree' or 'workspace'")
+
+        # Check egress policy BEFORE compiling or preparing anything.
+        self._egress.check_allowed(project_id, cwd=cwd)
+
+        agents = self._load_agents()
+        if agent_name not in agents:
+            raise HandoffError(f"unknown outside agent {agent_name!r} (not in acp.clients)")
+
+        brief_spec = body.get("brief")
+        if not isinstance(brief_spec, dict):
+            raise HandoffError("brief object is required")
+        compiled = compile_brief(
+            cwd,
+            goal=str(brief_spec.get("goal") or ""),
+            acceptance_criteria=brief_spec.get("acceptance_criteria"),
+            include_prometheus_md=bool(brief_spec.get("include_prometheus_md", True)),
+            files=brief_spec.get("files"),
+            wiki_excerpts=brief_spec.get("wiki_excerpts"),
+        )
+
+        hid = f"ho-{uuid.uuid4().hex[:10]}"
+        rec = HandoffRecord(
+            id=hid,
+            agent=agent_name,
+            project_id=project_id,
+            cwd=str(Path(cwd).expanduser().resolve()),
+            isolation=isolation,
+            status="preview",
+            brief_preview=compiled.text,
+            brief_sha256=compiled.sha256,
+            sources=compiled.sources,
+            delegation_chain=["owner", "prometheus", f"acp:{agent_name}"],
+            created_at=time.time(),
+        )
+        self._handoffs[hid] = rec
+        return rec
+
+    def _record_audit(self, rec: HandoffRecord, event: str) -> None:
+        if self._audit_path is None:
+            return
+        try:
+            self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+            row = {
+                "timestamp": time.time(),
+                "event": event,
+                "handoff_id": rec.id,
+                "agent": rec.agent,
+                "project_id": rec.project_id,
+                "cwd": rec.cwd,
+                "brief_sha256": rec.brief_sha256,
+                "sources": rec.sources,
+                "delegation_chain": rec.delegation_chain,
+                "actor": rec.actor,
+            }
+            with self._audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except Exception:
+            log.warning("failed to write handoff audit row for %s", rec.id, exc_info=True)
+
+    async def confirm_and_send(
+        self,
+        handoff_id: str,
+        *,
+        brief_sha256: str,
+        actor: str = "owner",
+    ) -> HandoffRecord:
+        """Confirm the owner-seen brief digest and launch the confined outside agent."""
+        rec = self.get_handoff(handoff_id)
+        if rec.status != "preview":
+            raise HandoffConflict(f"handoff {handoff_id!r} is in state {rec.status!r}, not 'preview'")
+        if not brief_sha256 or brief_sha256 != rec.brief_sha256:
+            raise HandoffError(
+                "brief_sha256 confirmation does not match the previewed brief; "
+                "review the preview and pass its exact brief_sha256"
+            )
+        if pause.current() is not None:
+            raise HandoffConflict("daemon is paused; resume before sending a handoff")
+
+        # Re-verify egress at send time (owner may have revoked it since preview).
+        self._egress.check_allowed(rec.project_id, cwd=rec.cwd)
+
+        agents = self._load_agents()
+        spec = agents.get(rec.agent)
+        if spec is None:
+            raise HandoffError(f"outside agent {rec.agent!r} is no longer configured")
+
+        if self._driver_factory is not None:
+            driver = self._driver_factory(spec)
+        else:
+            from prometheus.acp.client.driver import OutsideAgentDriver
+
+            driver = OutsideAgentDriver(spec)
+
+        rec.status = "running"
+        rec.sent_at = time.time()
+        rec.actor = actor
+        self._drivers[rec.id] = driver
+        self._sync_pause_hook()
+        self._record_audit(rec, "handoff_sent")
+
+        # Checkpoint before outside agent edits if CheckpointStore is wired.
+        if self._checkpoint_store is not None:
+            try:
+                self._checkpoint_store.create(f"handoff:{rec.id}", rec.cwd, label="handoff-start")
+            except Exception:
+                log.debug("handoff start checkpoint skipped for %s", rec.id, exc_info=True)
+
+        async def _run() -> None:
+            try:
+                await driver.start(cwd=rec.cwd)
+                if hasattr(driver, "new_session"):
+                    sid = await driver.new_session(cwd=rec.cwd)
+                    rec.session_id = str(sid) if sid is not None else None
+                if hasattr(driver, "prompt") and rec.session_id:
+                    await driver.prompt(rec.session_id, rec.brief_preview)
+                if self._checkpoint_store is not None:
+                    try:
+                        self._checkpoint_store.create(
+                            f"handoff:{rec.id}", rec.cwd, label="handoff-complete",
+                        )
+                    except Exception:
+                        log.debug("handoff completion checkpoint skipped for %s", rec.id, exc_info=True)
+                if rec.status == "running":
+                    rec.status = "completed"
+                    rec.ended_at = time.time()
+                    self._record_audit(rec, "handoff_completed")
+            except asyncio.CancelledError:
+                rec.status = "cancelled"
+                rec.ended_at = time.time()
+                self._record_audit(rec, "handoff_cancelled")
+                raise
+            except Exception as exc:
+                rec.status = "failed"
+                rec.error = str(exc)
+                rec.ended_at = time.time()
+                self._record_audit(rec, "handoff_failed")
+            finally:
+                try:
+                    await driver.close()
+                except Exception:
+                    log.debug("outside agent driver close failed for %s", rec.id, exc_info=True)
+                self._drivers.pop(rec.id, None)
+                self._tasks.pop(rec.id, None)
+                self._sync_pause_hook()
+
+        self._tasks[rec.id] = asyncio.create_task(_run(), name=f"handoff-{rec.id}")
+        return rec
+
+    async def cancel(self, handoff_id: str) -> HandoffRecord:
+        """Cancel a preview or running handoff and stop the outside agent's process group."""
+        rec = self.get_handoff(handoff_id)
+        if rec.status in ("completed", "cancelled", "failed"):
+            return rec
+        rec.status = "cancelled"
+        rec.ended_at = time.time()
+        task = self._tasks.pop(handoff_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        driver = self._drivers.pop(handoff_id, None)
+        self._sync_pause_hook()
+        if driver is not None:
+            try:
+                await driver.close()
+            except Exception:
+                log.debug("driver close failed during cancel for %s", handoff_id, exc_info=True)
+        self._record_audit(rec, "handoff_cancelled")
+        return rec

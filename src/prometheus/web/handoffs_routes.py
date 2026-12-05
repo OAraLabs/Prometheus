@@ -1,0 +1,182 @@
+"""Owner-only REST routes for outside-agent handoffs and per-project egress policy.
+
+Every route here is classified ``OPERATOR_ONLY`` in ``web/route_access.py``:
+scoped devices and advisory pillars are refused 403 by the default-deny gate.
+
+Routes:
+- ``GET  /api/handoffs/agents``           — list configured ``acp.clients`` & readiness
+- ``GET  /api/handoffs``                  — list handoff drafts & runs
+- ``POST /api/handoffs``                  — create draft & return server-compiled brief preview
+- ``GET  /api/handoffs/{handoff_id}``     — inspect handoff state, brief preview & delegation chain
+- ``POST /api/handoffs/{handoff_id}/send``— confirm ``brief_sha256`` and launch confined agent
+- ``POST /api/handoffs/{handoff_id}/cancel`` — cancel handoff and stop outside-agent process group
+- ``GET  /api/handoffs/egress/{project_id}`` — inspect project external egress policy
+- ``PUT  /api/handoffs/egress/{project_id}`` — opt a project in/out (restricted projects refused 403)
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Callable
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from prometheus.handoffs.manager import (
+    EgressPolicy,
+    HandoffError,
+    HandoffManager,
+)
+
+log = logging.getLogger(__name__)
+
+
+def _actor_label(request: Request) -> str:
+    ident = getattr(request.state, "device_identity", None)
+    if ident is None:
+        return "owner"
+    name = getattr(ident, "name", None) or getattr(ident, "id", None) or "owner"
+    return str(name)
+
+
+def register_handoffs_routes(
+    app: FastAPI,
+    *,
+    config_provider: Callable[[], dict[str, Any]],
+    data_dir: str | Path,
+) -> None:
+    """Register owner-only ``/api/handoffs*`` routes on *app*."""
+
+    def _manager() -> HandoffManager:
+        existing = getattr(app.state, "handoff_manager", None)
+        if isinstance(existing, HandoffManager):
+            return existing
+        cfg = config_provider() or {}
+        raw_hcfg = cfg.get("handoffs")
+        hcfg: dict[str, Any] = raw_hcfg if isinstance(raw_hcfg, dict) else {}
+        restricted_projects = tuple(hcfg.get("restricted_projects") or ())
+        restricted_paths = tuple(hcfg.get("restricted_paths") or ())
+        base = Path(data_dir)
+        policy = EgressPolicy(
+            base / "handoff_egress.json",
+            restricted_projects=restricted_projects,
+            restricted_paths=restricted_paths,
+        )
+        mgr = HandoffManager(
+            config_provider=config_provider,
+            egress_policy=policy,
+            audit_path=base / "handoff_audit.jsonl",
+            checkpoint_store=getattr(app.state, "checkpoint_store", None),
+        )
+        app.state.handoff_manager = mgr
+        return mgr
+
+    def _err(exc: HandoffError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": type(exc).__name__, "detail": str(exc)},
+        )
+
+    @app.get("/api/handoffs/agents")
+    async def list_handoff_agents() -> Any:
+        mgr = _manager()
+        try:
+            return {"agents": mgr.list_agents()}
+        except HandoffError as exc:
+            return _err(exc)
+
+    @app.get("/api/handoffs/egress/{project_id}")
+    async def get_handoff_egress(project_id: str) -> Any:
+        mgr = _manager()
+        state = mgr.egress_policy.get(project_id)
+        return asdict(state)
+
+    @app.put("/api/handoffs/egress/{project_id}")
+    async def set_handoff_egress(project_id: str, request: Request) -> Any:
+        mgr = _manager()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        if not isinstance(body, dict) or "allow_external" not in body:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "allow_external boolean is required"},
+            )
+        allow = body["allow_external"]
+        if not isinstance(allow, bool):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "allow_external must be a boolean"},
+            )
+        restricted = bool(body.get("restricted", False))
+        reason = str(body.get("reason") or "")
+        try:
+            state = mgr.egress_policy.set_policy(
+                project_id,
+                allow_external=allow,
+                restricted=restricted,
+                reason=reason,
+            )
+            return asdict(state)
+        except HandoffError as exc:
+            return _err(exc)
+
+    @app.get("/api/handoffs")
+    async def list_handoffs() -> Any:
+        mgr = _manager()
+        return {"handoffs": mgr.list_handoffs()}
+
+    @app.post("/api/handoffs")
+    async def create_handoff_draft(request: Request) -> Any:
+        mgr = _manager()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
+        try:
+            rec = mgr.create_draft(body)
+            return JSONResponse(status_code=201, content=rec.to_dict())
+        except HandoffError as exc:
+            return _err(exc)
+
+    @app.get("/api/handoffs/{handoff_id}")
+    async def get_handoff(handoff_id: str) -> Any:
+        mgr = _manager()
+        try:
+            return mgr.get_handoff(handoff_id).to_dict()
+        except HandoffError as exc:
+            return _err(exc)
+
+    @app.post("/api/handoffs/{handoff_id}/send")
+    async def send_handoff(handoff_id: str, request: Request) -> Any:
+        mgr = _manager()
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
+        digest = str(body.get("brief_sha256") or "")
+        try:
+            rec = await mgr.confirm_and_send(
+                handoff_id,
+                brief_sha256=digest,
+                actor=_actor_label(request),
+            )
+            return rec.to_dict()
+        except HandoffError as exc:
+            return _err(exc)
+
+    @app.post("/api/handoffs/{handoff_id}/cancel")
+    async def cancel_handoff(handoff_id: str) -> Any:
+        mgr = _manager()
+        try:
+            rec = await mgr.cancel(handoff_id)
+            return rec.to_dict()
+        except HandoffError as exc:
+            return _err(exc)
