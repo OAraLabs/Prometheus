@@ -180,29 +180,45 @@ class CodingSession:
     # Git plumbing (inside the sandbox, repo-local identity, never pushes)
     # ------------------------------------------------------------------
 
+    def _uses_host_worktree_git(self) -> bool:
+        """True when session git plumbing must run hardened on the host.
+
+        Only applies to real :class:`Sandbox` instances rooted in a linked
+        worktree (``.git`` pointer file); lightweight test doubles that do not
+        subclass :class:`Sandbox` keep going through ``self._sandbox.run``.
+        """
+        from prometheus.coding.worktrees import is_linked_worktree
+
+        return isinstance(self._sandbox, Sandbox) and is_linked_worktree(self._sandbox.root)
+
     async def _git(self, *args: str, check: bool = True) -> str:
         """Run git for session plumbing. RAISES on a non-zero exit unless check=False.
 
         For a full clone (``.git`` directory inside the sandbox), runs inside
         ``self._sandbox.run(...)`` exactly as before. For a linked worktree
         (``.git`` pointer file referencing the source repo's common git dir),
-        runs git directly on the host against ``self._sandbox.root`` so that
-        confined sandboxes (bwrap/docker/write-floored process) never need
-        write access to ``<source>/.git`` (which holds hooks and config).
+        runs git via :func:`prometheus.security.git_hardened.run_hardened_git`
+        on the host against ``self._sandbox.root`` so that confined sandboxes
+        (bwrap/docker/write-floored process) never need write access to
+        ``<source>/.git`` (which holds hooks and config).
         """
-        from prometheus.coding.worktrees import is_linked_worktree
-
-        if is_linked_worktree(self._sandbox.root):
-            import subprocess as _subprocess
-
-            argv = ["git", "-C", str(self._sandbox.root), *args]
-            proc = await asyncio.to_thread(
-                _subprocess.run,
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=60,
+        if self._uses_host_worktree_git():
+            from prometheus.security.git_hardened import (
+                HardenedGitError,
+                run_hardened_git,
             )
+
+            try:
+                proc = await asyncio.to_thread(
+                    run_hardened_git,
+                    self._sandbox.root,
+                    *args,
+                    timeout=60.0,
+                )
+            except HardenedGitError as exc:
+                raise CodingGitError(
+                    f"git {' '.join(args)} failed: {exc}"
+                ) from exc
             combined = (proc.stdout or "") + (proc.stderr or "")
             if check and proc.returncode != 0:
                 raise CodingGitError(
@@ -221,24 +237,20 @@ class CodingSession:
         return result.output
 
     async def _prepare_branch(self) -> None:
-        from prometheus.coding.worktrees import is_linked_worktree
-
-        if is_linked_worktree(self._sandbox.root):
+        if self._uses_host_worktree_git():
             current = (await self._git("symbolic-ref", "--quiet", "--short", "HEAD", check=False)).strip()
             if current == self._branch:
                 return
         await self._git("checkout", "-q", "-b", self._branch)
 
     async def _commit_artifact(self, status: str) -> str:
-        from prometheus.coding.worktrees import is_linked_worktree
-
         await self._git("add", "-A")
-        if is_linked_worktree(self._sandbox.root):
+        if self._uses_host_worktree_git():
             await self._git(
                 "-c", "user.name=prometheus-coding",
                 "-c", "user.email=coding@prometheus.invalid",
                 "-c", "commit.gpgsign=false",
-                "commit", "--no-verify", "-q", "--allow-empty",
+                "commit", "--no-verify", "--no-gpg-sign", "-q", "--allow-empty",
                 "-m", f"coding task {self._task.task_id}: {status}",
             )
         else:

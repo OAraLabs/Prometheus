@@ -43,6 +43,8 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
+from prometheus.security.git_hardened import HardenedGitError, run_hardened_git
+
 log = logging.getLogger(__name__)
 
 WorktreeKind = Literal["run", "thread"]
@@ -55,6 +57,27 @@ _MANIFEST_FILENAME = ".worktree-manifest.json"
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _THREAD_DISPOSITIONS: frozenset[str] = frozenset({"archive", "merge", "forget"})
 _RUN_DISPOSITIONS: frozenset[str] = frozenset({"run_end", "forget"})
+
+
+def _git(
+    cwd: Path,
+    *args: str,
+    timeout: float = 60,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run git against a worktree or source repo through the shared hardened runner."""
+    proc = run_hardened_git(
+        cwd,
+        *args,
+        timeout=timeout,
+        author_name="prometheus-coding",
+        author_email="coding@prometheus.invalid",
+    )
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode, ["git", "-C", str(cwd), *args], proc.stdout, proc.stderr
+        )
+    return proc
 
 
 class WorktreeCapExceeded(RuntimeError):
@@ -82,12 +105,7 @@ def is_linked_worktree(path: str | Path) -> bool:
 def _source_common_git_dir(source: Path) -> Path | None:
     """Resolve *source*'s common ``.git`` directory, or None if not a git repo."""
     try:
-        res = subprocess.run(
-            ["git", "-C", str(source), "rev-parse", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        res = _git(source, "rev-parse", "--git-common-dir", timeout=30)
     except Exception:
         return None
     if res.returncode != 0 or not res.stdout.strip():
@@ -148,36 +166,30 @@ def is_linked_worktree_of(source_repo: str | Path, worktree_path: str | Path) ->
 
 
 def _branch_exists(repo: Path, branch_name: str) -> bool:
-    res = subprocess.run(
-        ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    res = _git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}", timeout=30)
     return res.returncode == 0
 
 
 def _pick_unique_wip_branch(source: Path, preferred: str | None, dirname: str) -> str:
     """Choose a branch name that does not already exist in *source*."""
-    candidate = preferred or f"coding/wip-{dirname}"
+    safe_dir = re.sub(r"[^A-Za-z0-9._-]+", "-", dirname).strip(".-") or "worktree"
+    clean_pref = (preferred or "").strip()
+    if clean_pref and not clean_pref.startswith("-") and ".." not in clean_pref:
+        candidate = clean_pref
+    else:
+        candidate = f"coding/wip-{safe_dir}"
     if not _branch_exists(source, candidate):
         return candidate
     for _ in range(16):
-        alt = f"coding/wip-{dirname}-{uuid4().hex[:6]}"
+        alt = f"coding/wip-{safe_dir}-{uuid4().hex[:6]}"
         if not _branch_exists(source, alt):
             return alt
-    return f"coding/wip-{dirname}-{uuid4().hex}"
+    return f"coding/wip-{safe_dir}-{uuid4().hex}"
 
 
 def _head_reachable_from_any_branch(source: Path, head_sha: str) -> bool:
     """Return True when at least one local branch contains *head_sha*."""
-    res = subprocess.run(
-        ["git", "-C", str(source), "branch", "--contains", head_sha],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
+    res = _git(source, "branch", "--contains", head_sha, timeout=30, check=True)
     return bool(res.stdout.strip())
 
 
@@ -216,12 +228,7 @@ def remove_run_worktree(
 
     if not path.exists():
         try:
-            subprocess.run(
-                ["git", "-C", str(source), "worktree", "prune"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            _git(source, "worktree", "prune", timeout=30)
         except Exception:
             log.debug("best-effort worktree prune failed for %s", source, exc_info=True)
         return True, None
@@ -236,18 +243,12 @@ def remove_run_worktree(
 
     wip_branch: str | None = None
     try:
-        status = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(path),
-                "status",
-                "--porcelain=v1",
-                "--untracked-files=all",
-                "--ignore-submodules=none",
-            ],
-            capture_output=True,
-            text=True,
+        status = _git(
+            path,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
             timeout=60,
         )
         if status.returncode != 0:
@@ -259,12 +260,7 @@ def remove_run_worktree(
             )
             return False, None
 
-        head = subprocess.run(
-            ["git", "-C", str(path), "symbolic-ref", "--quiet", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        head = _git(path, "symbolic-ref", "--quiet", "--short", "HEAD", timeout=30)
         on_branch = head.stdout.strip() if head.returncode == 0 else ""
 
         if status.stdout.strip():
@@ -273,49 +269,21 @@ def remove_run_worktree(
                 wip_branch = on_branch
             else:
                 wip_branch = _pick_unique_wip_branch(source, branch, path.name)
-                subprocess.run(
-                    ["git", "-C", str(path), "checkout", "-q", "-b", wip_branch],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=True,
-                )
-            subprocess.run(
-                ["git", "-C", str(path), "add", "-A"],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=True,
-            )
+                _git(path, "checkout", "-q", "-b", wip_branch, timeout=30, check=True)
+            _git(path, "add", "-A", timeout=60, check=True)
             # Only commit if staging actually produced index changes; otherwise
             # the post-commit status check below catches unstageable dirty state
             # (for example, uncommitted edits inside a submodule).
-            staged = subprocess.run(
-                ["git", "-C", str(path), "diff", "--cached", "--quiet"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            staged = _git(path, "diff", "--cached", "--quiet", timeout=30)
             if staged.returncode == 1:
-                subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(path),
-                        "-c",
-                        "user.name=prometheus-coding",
-                        "-c",
-                        "user.email=coding@prometheus.invalid",
-                        "-c",
-                        "commit.gpgsign=false",
-                        "commit",
-                        "--no-verify",
-                        "-q",
-                        "-m",
-                        "WIP: uncommitted work preserved at run end (worktree cleanup)",
-                    ],
-                    capture_output=True,
-                    text=True,
+                _git(
+                    path,
+                    "commit",
+                    "--no-verify",
+                    "--no-gpg-sign",
+                    "-q",
+                    "-m",
+                    "WIP: uncommitted work preserved at run end (worktree cleanup)",
                     timeout=60,
                     check=True,
                 )
@@ -328,18 +296,12 @@ def remove_run_worktree(
                 return False, None
 
             # Verify nothing dirty (such as a modified submodule) remains unsaved.
-            verify = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(path),
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                    "--ignore-submodules=none",
-                ],
-                capture_output=True,
-                text=True,
+            verify = _git(
+                path,
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
                 timeout=60,
             )
             if verify.returncode != 0 or verify.stdout.strip():
@@ -352,24 +314,12 @@ def remove_run_worktree(
         elif not on_branch:
             # Clean tree on detached HEAD: anchor orphaned commits onto a branch
             # before removing the checkout so they cannot be garbage-collected.
-            head_rev = subprocess.run(
-                ["git", "-C", str(path), "rev-parse", "--verify", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
+            head_rev = _git(path, "rev-parse", "--verify", "HEAD", timeout=30, check=True)
             head_sha = head_rev.stdout.strip()
             if head_sha and not _head_reachable_from_any_branch(source, head_sha):
                 wip_branch = _pick_unique_wip_branch(source, branch, path.name)
-                subprocess.run(
-                    ["git", "-C", str(source), "branch", wip_branch, head_sha],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=True,
-                )
-    except Exception:
+                _git(source, "branch", wip_branch, head_sha, timeout=30, check=True)
+    except (Exception, HardenedGitError):
         log.warning(
             "WIP preservation failed for %s — worktree left in place",
             path,
@@ -378,32 +328,21 @@ def remove_run_worktree(
         return False, None
 
     try:
-        subprocess.run(
-            ["git", "-C", str(source), "worktree", "remove", "--force", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        subprocess.run(
-            ["git", "-C", str(source), "worktree", "prune"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        _git(source, "worktree", "remove", "--force", str(path), timeout=60)
     except Exception:
         log.warning("worktree removal failed for %s", path, exc_info=True)
+    finally:
+        try:
+            _git(source, "worktree", "prune", timeout=30)
+        except Exception:
+            log.debug("best-effort worktree prune failed for %s", source, exc_info=True)
 
     if path.exists():
         # Safe backstop: we already verified `path` is a linked worktree of
         # `source` and that all dirty work / detached commits are saved.
         try:
             shutil.rmtree(path)
-            subprocess.run(
-                ["git", "-C", str(source), "worktree", "prune"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            _git(source, "worktree", "prune", timeout=30)
         except Exception:
             log.warning("worktree directory removal failed for %s", path, exc_info=True)
 
@@ -569,15 +508,15 @@ class WorktreeManager:
         self._check_caps()
         self._base_dir.mkdir(parents=True, exist_ok=True)
 
-        cmd = ["git", "-C", str(self._source), "worktree", "add"]
+        git_args = ["worktree", "add"]
         if branch:
-            cmd.extend(["-b", branch, str(dest)])
+            git_args.extend(["-b", branch, str(dest)])
         else:
-            cmd.extend(["--detach", str(dest)])
+            git_args.extend(["--detach", str(dest)])
         if start_point:
-            cmd.append(start_point)
+            git_args.append(start_point)
 
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        _git(self._source, *git_args, timeout=120, check=True)
 
         record = WorktreeRecord(
             path=str(dest),
@@ -683,12 +622,7 @@ class WorktreeManager:
         missing paths.
         """
         try:
-            subprocess.run(
-                ["git", "-C", str(self._source), "worktree", "prune"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            _git(self._source, "worktree", "prune", timeout=30)
         except Exception:
             log.debug("worktree prune failed during reconcile", exc_info=True)
 

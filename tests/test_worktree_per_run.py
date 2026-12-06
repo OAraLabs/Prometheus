@@ -340,18 +340,16 @@ def test_coding_session_git_plumbing_on_linked_worktree_bypasses_sandbox_shell(s
 
     box = clone_repo_for_sandbox(source_repo, tmp_path / "sandboxes", name="sess_wt", worktree=True)
 
-    class _NoShellSandbox:
-        root = box.root
-        backend = "process"
-        task_id = "t-wt"
+    from prometheus.coding.sandbox import ProcessSandbox
 
+    class _NoShellSandbox(ProcessSandbox):
         async def run(self, *_args, **_kwargs):
             raise AssertionError("linked-worktree git plumbing must not call sandbox.run()")
 
     session = CodingSession(
         provider=object(),  # type: ignore[arg-type]
         model="fake",
-        sandbox=_NoShellSandbox(),  # type: ignore[arg-type]
+        sandbox=_NoShellSandbox(root=box.root),
         task=CodingTask(task_id="t-wt", description="test", acceptance_command="true"),
         branch_suffix="-abc12345",
     )
