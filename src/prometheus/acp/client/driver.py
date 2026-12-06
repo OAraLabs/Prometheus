@@ -55,13 +55,13 @@ from prometheus.acp import types
 from prometheus.acp.client.connection import AcpClientConnection
 from prometheus.acp.client.registry import (
     OutsideAgent,
+    _forbidden_state_roots,
     validate_env_names,
     validate_state_dirs,
 )
 from prometheus.acp.framing import UNSUPPORTED_PROTOCOL_VERSION, FrameError
 from prometheus.acp.negotiation import PROTOCOL_VERSION
 from prometheus.coding.sandbox import _ENV_ALLOWLIST
-from prometheus.config.paths import config_dir_path, data_dir_path
 from prometheus.engine import pause as _pause
 from prometheus.memory.session_kind import is_machine_session
 from prometheus.permissions import confinement as _CONFINE
@@ -79,6 +79,7 @@ UpdateObserver = Callable[[str, dict[str, Any]], Awaitable[None]]
 _live_drivers: set["OutsideAgentDriver"] = set()
 
 _GROUP_TERM_GRACE_SECONDS = 5.0
+_PAUSE_CANCEL_TIMEOUT_SECONDS = 1.0
 
 
 class DriverRefused(Exception):
@@ -86,13 +87,21 @@ class DriverRefused(Exception):
 
 
 def _validate_cwd(cwd: Path | str | None) -> Path:
-    """Validate and resolve the required worktree/workspace directory."""
+    """Validate and resolve the required worktree/workspace directory.
+
+    Must be an explicit absolute (or ``~``-prefixed) existing directory that
+    neither equals, resides inside, nor encompasses ``/``, ``$HOME``, or any
+    forbidden sensitive/Prometheus root (``~/.prometheus``, ``~/.ssh``,
+    ``~/.gnupg``, ``~/.config/prometheus``, or the daemon config/data/node dirs).
+    """
     if cwd is None or (isinstance(cwd, str) and not cwd.strip()):
         raise DriverRefused("cwd is required to launch an outside agent")
     raw = str(cwd)
     if "\x00" in raw:
         raise DriverRefused("cwd contains NUL byte")
     path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise DriverRefused(f"cwd must be an absolute or ~-prefixed path: {raw!r}")
     if not path.exists():
         raise DriverRefused(f"cwd does not exist: {path}")
     if not path.is_dir():
@@ -103,14 +112,11 @@ def _validate_cwd(cwd: Path | str | None) -> Path:
         raise DriverRefused("cwd must not be '/'")
     if resolved == home:
         raise DriverRefused("cwd must not be $HOME")
-    forbidden_roots = (
-        home / ".prometheus",
-        config_dir_path().expanduser().resolve(),
-        data_dir_path().expanduser().resolve(),
-    )
-    for bad in forbidden_roots:
+    for bad in _forbidden_state_roots():
         if resolved == bad or resolved.is_relative_to(bad):
-            raise DriverRefused(f"cwd must not resolve into Prometheus state ({bad})")
+            raise DriverRefused(f"cwd must not resolve into sensitive/Prometheus directory ({bad})")
+        if bad.is_relative_to(resolved):
+            raise DriverRefused(f"cwd must not encompass sensitive/Prometheus directory ({bad})")
     return resolved
 
 
@@ -208,6 +214,7 @@ class OutsideAgentDriver:
         self._proc: asyncio.subprocess.Process | None = None
         self._pgid: int | None = None
         self._unregister_pause: Callable[[], None] | None = None
+        self._close_lock = asyncio.Lock()
 
     @property
     def session_id(self) -> str | None:
@@ -218,10 +225,14 @@ class OutsideAgentDriver:
         open a session. Returns the ACP sessionId. ``session_id`` names the
         PROMETHEUS conversation this drive belongs to (for the machine-session
         refusal), not the ACP session's id."""
+        if self._proc is not None or self._conn is not None:
+            raise DriverRefused("driver is already started")
         if session_id is not None and is_machine_session(session_id):
             raise DriverRefused("a driven outside agent never runs in a machine/benchmark session")
         if _pause.current() is not None:
             raise DriverRefused("Prometheus is paused; refusing to launch outside agent")
+        if not self._agent.command or not all(isinstance(c, str) and c for c in self._agent.command):
+            raise DriverRefused(f"outside agent {self._agent.name!r} has an empty or invalid command")
 
         resolved_cwd = _validate_cwd(self._cwd)
 
@@ -233,13 +244,16 @@ class OutsideAgentDriver:
             raise DriverRefused(f"outside agent {self._agent.name!r} has invalid state_dirs: {state_err}")
 
         base_floor = current_shell_floor()
+        # Outside agents send what they read to a third-party provider, so never inherit
+        # ``security.bash_allow_ssh: true`` — ~/.ssh always stays unreadable to them.
         floor = dataclasses.replace(
             base_floor,
             write_allow=(*base_floor.write_allow, *state_dirs),
+            allow_ssh=False,
         )
         try:
             argv, floors = floored_argv(
-                "exec " + shlex.join(self._agent.command),
+                "exec -- " + shlex.join(self._agent.command),
                 cwd=resolved_cwd,
                 workspaces=(resolved_cwd,),
                 shell=("/bin/sh", "-c"),
@@ -298,6 +312,8 @@ class OutsideAgentDriver:
             raise
 
     async def prompt(self, text: str, *, idempotency_key: str | None = None) -> Any:
+        if _pause.current() is not None:
+            raise DriverRefused("Prometheus is paused; refusing to prompt outside agent")
         if self._conn is None or self._session_id is None:
             raise DriverRefused("driver not started")
         params: dict[str, Any] = {
@@ -313,49 +329,51 @@ class OutsideAgentDriver:
             await self._conn.notify("session/cancel", {"sessionId": self._session_id})
 
     async def _stop_for_pause(self) -> None:
-        """Pause Everything stop hook: cancel the ACP session, then close the process group."""
+        """Pause Everything stop hook: bounded best-effort cancel, then close the process group."""
         try:
-            await self.cancel()
+            await asyncio.wait_for(self.cancel(), timeout=_PAUSE_CANCEL_TIMEOUT_SECONDS)
         except Exception:  # noqa: BLE001 - best-effort cancel before hard close
-            log.debug("acp driver: cancel during pause failed", exc_info=True)
+            log.debug("acp driver: cancel during pause failed or timed out", exc_info=True)
         await self.close()
 
     async def close(self) -> None:
-        _live_drivers.discard(self)
-        if self._unregister_pause is not None:
-            self._unregister_pause()
-            self._unregister_pause = None
-        if self._conn is not None:
-            await self._conn.close()
+        async with self._close_lock:
+            _live_drivers.discard(self)
+            if self._unregister_pause is not None:
+                self._unregister_pause()
+                self._unregister_pause = None
+            conn = self._conn
             self._conn = None
-        self._session_id = None
-        proc = self._proc
-        pgid = self._pgid
-        self._proc = None
-        self._pgid = None
-        if proc is not None and pgid is not None:
-            deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
-            _kill_process_group(pgid, signal.SIGTERM)
-            if proc.returncode is None:
-                remaining = max(0.0, deadline - time.monotonic())
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=remaining)
-                except asyncio.TimeoutError:
-                    pass
-            # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
-            while _group_alive(pgid) and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
-            if _group_alive(pgid) or proc.returncode is None:
-                _kill_process_group(pgid, signal.SIGKILL)
+            self._session_id = None
+            if conn is not None:
+                await conn.close()
+            proc = self._proc
+            pgid = self._pgid
+            self._proc = None
+            self._pgid = None
+            if proc is not None and pgid is not None:
+                deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
+                _kill_process_group(pgid, signal.SIGTERM)
                 if proc.returncode is None:
+                    remaining = max(0.0, deadline - time.monotonic())
                     try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        await asyncio.wait_for(proc.wait(), timeout=remaining)
                     except asyncio.TimeoutError:
                         pass
-                # Brief reap poll so child PIDs are gone when close() returns.
-                kill_deadline = time.monotonic() + 1.0
-                while _group_alive(pgid) and time.monotonic() < kill_deadline:
-                    await asyncio.sleep(0.02)
+                # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
+                while _group_alive(pgid) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                if _group_alive(pgid) or proc.returncode is None:
+                    _kill_process_group(pgid, signal.SIGKILL)
+                    if proc.returncode is None:
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    # Brief reap poll so child PIDs are gone when close() returns.
+                    kill_deadline = time.monotonic() + 1.0
+                    while _group_alive(pgid) and time.monotonic() < kill_deadline:
+                        await asyncio.sleep(0.02)
 
     async def _on_notification(self, method: str, params: dict[str, Any] | None) -> None:
         if method == "session/update" and self._observer is not None and params is not None:
@@ -388,6 +406,8 @@ class OutsideAgentDriver:
                 return {"outcome": {"outcome": "selected", "optionId": _option_id(reject)}}
             return {"outcome": {"outcome": "cancelled"}}
 
+        if _pause.current() is not None:
+            return _refuse()
         if self._gate is None:
             return _refuse()
         tool_name, command = _subject_tool_and_command(req)

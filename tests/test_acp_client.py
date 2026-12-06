@@ -433,23 +433,45 @@ def test_registry_refuses_forbidden_state_dirs(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_driver_refuses_missing_or_dangerous_cwd(tmp_path):
+async def test_driver_refuses_missing_or_dangerous_cwd(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("PROMETHEUS_DATA_DIR", raising=False)
+    monkeypatch.delenv("PROMETHEUS_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("PROMETHEUS_NODE_DIR", raising=False)
+
     agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
     plain_file = tmp_path / "not-a-dir.txt"
     plain_file.write_text("hi\n")
-    prom_dir = Path.home() / ".prometheus"
-    prom_dir.mkdir(parents=True, exist_ok=True)
+    prom_dir = fake_home / ".prometheus"
+    prom_dir.mkdir(parents=True)
+    ssh_dir = fake_home / ".ssh"
+    ssh_dir.mkdir()
+    gnupg_dir = fake_home / ".gnupg"
+    gnupg_dir.mkdir()
+    cfg_dir = fake_home / ".config"
+    prom_cfg_dir = cfg_dir / "prometheus"
+    prom_cfg_dir.mkdir(parents=True)
     link_to_prom = tmp_path / "link-prom"
     link_to_prom.symlink_to(prom_dir)
 
     bad_cwds: list[Path | str | None] = [
         None,
         "",
+        Path(""),
+        ".",
+        "relative/subdir",
         tmp_path / "does-not-exist",
         plain_file,
         Path("/"),
-        Path.home(),
+        fake_home,
+        fake_home.parent,   # encompasses $HOME and all forbidden dirs
         prom_dir,
+        ssh_dir,
+        gnupg_dir,
+        prom_cfg_dir,
+        cfg_dir,            # encompasses ~/.config/prometheus
         link_to_prom,
     ]
     for bad in bad_cwds:
@@ -604,13 +626,19 @@ async def test_read_floor_blocks_prometheus_secrets(tmp_path, monkeypatch):
 @needs_read_floor
 @needs_write_floor
 @pytest.mark.asyncio
-async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside(tmp_path):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    state_dir = tmp_path / "agent-state"
-    state_dir.mkdir()
-    outside_dir = tmp_path / "outside"
-    outside_dir.mkdir()
+async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside():
+    import shutil
+    import uuid
+
+    # Place ws, state_dir, and outside_dir outside /tmp and /var/tmp (which bwrap always
+    # mounts read-write as SCRATCH_DIRS) so the write floor truly gates state_dir and outside_dir.
+    probe_root = Path.home() / f".acp-write-floor-test-{uuid.uuid4().hex}"
+    ws = probe_root / "ws"
+    state_dir = probe_root / "agent-state"
+    outside_dir = probe_root / "outside"
+    ws.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
 
     chunks: list[str] = []
 
@@ -629,13 +657,13 @@ async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside(tmp
         in_ws = await _prompt_json(driver, f"write:{ws / 'ok.txt'}", chunks)
         in_state = await _prompt_json(driver, f"write:{state_dir / 'state.json'}", chunks)
         out_res = await _prompt_json(driver, f"write:{outside_dir / 'escaped.txt'}", chunks)
+        assert in_ws["ok"] is True
+        assert in_state["ok"] is True
+        assert out_res["ok"] is False
+        assert not (outside_dir / "escaped.txt").exists()
     finally:
         await driver.close()
-
-    assert in_ws["ok"] is True
-    assert in_state["ok"] is True
-    assert out_res["ok"] is False
-    assert not (outside_dir / "escaped.txt").exists()
+        shutil.rmtree(probe_root, ignore_errors=True)
 
 
 @pytest.mark.asyncio
@@ -700,4 +728,119 @@ async def test_pause_everything_refuses_new_driver_and_stops_live_driver_and_chi
     finally:
         await driver.close()
         pause.install(None)
+
+
+@pytest.mark.asyncio
+async def test_stop_for_pause_bounds_hung_cancel_and_still_closes(tmp_path, monkeypatch):
+    from prometheus.acp.client import driver as drv
+
+    _ensure_unit_read_floor(monkeypatch)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    driver = OutsideAgentDriver(agent, cwd=ws)
+    monkeypatch.setattr(drv, "_PAUSE_CANCEL_TIMEOUT_SECONDS", 0.05)
+
+    await driver.start()
+    try:
+        async def _hang_cancel() -> None:
+            await asyncio.sleep(30)
+
+        monkeypatch.setattr(driver, "cancel", _hang_cancel)
+        await asyncio.wait_for(driver._stop_for_pause(), timeout=2.0)
+        assert driver._proc is None
+        assert driver._conn is None
+    finally:
+        await driver.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_close_serializes_and_closes_conn_once(tmp_path, monkeypatch):
+    _ensure_unit_read_floor(monkeypatch)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    driver = OutsideAgentDriver(agent, cwd=ws)
+    await driver.start()
+
+    close_calls = 0
+    real_conn = driver._conn
+    assert real_conn is not None
+    orig_close = real_conn.close
+
+    async def _counting_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        await asyncio.sleep(0.05)
+        await orig_close()
+
+    monkeypatch.setattr(real_conn, "close", _counting_close)
+    await asyncio.gather(driver.close(), driver.close())
+    assert close_calls == 1
+    assert driver._proc is None
+
+
+@pytest.mark.asyncio
+async def test_pause_callbacks_continue_when_one_raises():
+    from prometheus.engine import pause
+
+    ran: list[str] = []
+
+    async def _bad() -> None:
+        ran.append("bad")
+        raise RuntimeError("boom")
+
+    async def _good() -> None:
+        ran.append("good")
+
+    unreg_bad = pause.register_on_pause(_bad)
+    unreg_good = pause.register_on_pause(_good)
+    try:
+        stopped = await pause.run_pause_callbacks()
+        assert "bad" in ran
+        assert "good" in ran
+        assert stopped >= 1
+    finally:
+        unreg_bad()
+        unreg_good()
+
+
+@pytest.mark.asyncio
+async def test_driver_hardening_double_start_empty_command_and_no_ssh_inheritance(tmp_path, monkeypatch):
+    from prometheus.acp.client import driver as drv
+    from prometheus.permissions import confinement as C
+    from prometheus.security.shell_floor import ShellFloor
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # Empty command refused even when OutsideAgent is constructed directly.
+    with pytest.raises(DriverRefused, match="empty or invalid command"):
+        await OutsideAgentDriver(OutsideAgent(name="empty", command=()), cwd=ws).start()
+
+    # Outside agents never inherit allow_ssh=True from security.bash_allow_ssh.
+    captured_floors: list[ShellFloor] = []
+
+    def _capture_floor(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
+        assert floor is not None
+        captured_floors.append(floor)
+        assert command.startswith("exec -- ")
+        argv = [*shell, command]
+        return argv, C.FloorResult(tuple(argv), C.WRITE_MODE_OFF, read_floor=C.READ_ACTIVE)
+
+    monkeypatch.setattr(drv, "current_shell_floor", lambda: ShellFloor(allow_ssh=True))
+    monkeypatch.setattr(drv, "floored_argv", _capture_floor)
+
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    driver = OutsideAgentDriver(agent, cwd=ws)
+    try:
+        await driver.start()
+        assert len(captured_floors) == 1
+        assert captured_floors[0].allow_ssh is False
+        # Double start refused without orphaning the live process.
+        with pytest.raises(DriverRefused, match="already started"):
+            await driver.start()
+    finally:
+        await driver.close()
+
 

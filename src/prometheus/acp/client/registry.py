@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from prometheus.config.paths import config_dir_path, data_dir_path
+from prometheus.config.paths import config_dir_path, data_dir_path, node_dir_path
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +83,7 @@ def _forbidden_state_roots() -> tuple[Path, ...]:
         home / ".config" / "prometheus",
         config_dir_path().expanduser().resolve(),
         data_dir_path().expanduser().resolve(),
+        node_dir_path().expanduser().resolve(),
     ]
     dedup: list[Path] = []
     for root in roots:
