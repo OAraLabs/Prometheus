@@ -1882,3 +1882,8 @@ acp:
   #       env: ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"]
   #       state_dirs: ["~/.prometheus-agents/claude-code"]
   clients: {}
+  # Additional host directories or files hidden from confined outside agents
+  # (always hidden: ~/.prometheus, ~/.ssh, ~/.gnupg, ~/.config/prometheus,
+  # daemon config/data/node dirs, ~/.config/*/*env, MCP store, xAI OAuth).
+  # Entries must be absolute or ~-prefixed paths (never / or $HOME).
+  private_paths: []

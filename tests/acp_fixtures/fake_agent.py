@@ -38,14 +38,64 @@ def _handle_prompt(text: str) -> dict:
             return {"ok": True}
         except OSError as exc:
             return {"ok": False, "error": type(exc).__name__, "errno": exc.errno}
-    if text == "spawn_child":
-        # Deliberately stays in the same process group (no start_new_session) so group kill must reap it.
-        child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+    if text.startswith("scan_proc:"):
+        rest = text[len("scan_proc:") :]
+        daemon_pid_str, _, canary = rest.partition(":")
+        direct_ok = False
+        direct_found = False
+        try:
+            raw = Path(f"/proc/{daemon_pid_str}/environ").read_bytes()
+            direct_ok = True
+            direct_found = canary.encode("utf-8") in raw
+        except OSError:
+            pass
+        found_canary = direct_found
+        scanned: list[str] = []
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                scanned.append(entry.name)
+                try:
+                    raw = (entry / "environ").read_bytes()
+                    if canary.encode("utf-8") in raw:
+                        found_canary = True
+                except OSError:
+                    continue
+        return {
+            "direct_ok": direct_ok,
+            "found_canary": found_canary,
+            "scanned_pids": scanned,
+        }
+    if text == "spawn_child" or text.startswith("spawn_child:"):
+        lockfile = text[len("spawn_child:") :] if text.startswith("spawn_child:") else ""
+        if lockfile:
+            # Acquire an exclusive flock on lockfile inside the child so the host test can
+            # verify liveness/death even across --unshare-pid boundaries.
+            helper = (
+                "import fcntl, sys, time; "
+                "f = open(sys.argv[1], 'w'); "
+                "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                "print('LOCKED', flush=True); "
+                "time.sleep(60)"
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", helper, lockfile],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            assert child.stdout is not None
+            child.stdout.readline()
+        else:
+            # Deliberately stays in the same process group (no start_new_session) so group kill must reap it.
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         _CHILDREN.append(child)
         return {"pid": os.getpid(), "pgid": os.getpgrp(), "child_pid": child.pid}
     return {"echo": text}

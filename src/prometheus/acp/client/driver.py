@@ -43,12 +43,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import glob as _glob
 import logging
 import os
 import shlex
 import signal
+import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -57,12 +59,15 @@ from prometheus.acp.client.connection import AcpClientConnection
 from prometheus.acp.client.registry import (
     OutsideAgent,
     _forbidden_state_roots,
+    current_acp_private_paths,
     validate_env_names,
+    validate_private_paths,
     validate_state_dirs,
 )
 from prometheus.acp.framing import UNSUPPORTED_PROTOCOL_VERSION, FrameError
 from prometheus.acp.negotiation import PROTOCOL_VERSION
 from prometheus.coding.sandbox import _ENV_ALLOWLIST
+from prometheus.config.paths import config_dir_path, data_dir_path
 from prometheus.engine import pause as _pause
 from prometheus.memory.session_kind import is_machine_session
 from prometheus.permissions import confinement as _CONFINE
@@ -87,13 +92,14 @@ class DriverRefused(Exception):
     """The driver will not run this request (machine session, paused, bad cwd, floor unavailable, …)."""
 
 
-def _validate_cwd(cwd: Path | str | None) -> Path:
+def _validate_cwd(cwd: Path | str | None, *, private_paths: Sequence[Path] = ()) -> Path:
     """Validate and resolve the required worktree/workspace directory.
 
     Must be an explicit absolute (or ``~``-prefixed) existing directory that
     neither equals, resides inside, nor encompasses ``/``, ``$HOME``, or any
     forbidden sensitive/Prometheus root (``~/.prometheus``, ``~/.ssh``,
-    ``~/.gnupg``, ``~/.config/prometheus``, or the daemon config/data/node dirs).
+    ``~/.gnupg``, ``~/.config/prometheus``, or the daemon config/data/node dirs)
+    or any configured ``acp.private_paths`` entry.
     """
     if cwd is None or (isinstance(cwd, str) and not cwd.strip()):
         raise DriverRefused("cwd is required to launch an outside agent")
@@ -113,7 +119,7 @@ def _validate_cwd(cwd: Path | str | None) -> Path:
         raise DriverRefused("cwd must not be '/'")
     if resolved == home:
         raise DriverRefused("cwd must not be $HOME")
-    for bad in _forbidden_state_roots():
+    for bad in (*_forbidden_state_roots(), *private_paths):
         if resolved == bad or resolved.is_relative_to(bad):
             raise DriverRefused(f"cwd must not resolve into sensitive/Prometheus directory ({bad})")
         if bad.is_relative_to(resolved):
@@ -121,29 +127,60 @@ def _validate_cwd(cwd: Path | str | None) -> Path:
     return resolved
 
 
+def _outside_agent_hidden_targets(
+    private_paths: Sequence[Path],
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Collect directories (``--tmpfs``) and individual secret files (``--ro-bind /dev/null``)
+    hidden from a Linux outside agent after writable binds are mounted."""
+    home = Path.home().resolve()
+    cfg_dir = config_dir_path().expanduser().resolve()
+    data_dir = data_dir_path().expanduser().resolve()
+
+    hidden_dirs: list[Path] = []
+    for root in (*_forbidden_state_roots(), *private_paths):
+        if root not in hidden_dirs:
+            hidden_dirs.append(root)
+
+    file_patterns = (
+        str(home / ".config" / "*" / "*env"),
+        str(data_dir / "mcp_servers.json*"),
+        str(home / ".prometheus" / "xai_oauth.json*"),
+        str(cfg_dir / "xai_oauth.json*"),
+    )
+    hidden_files: list[Path] = []
+    for pattern in file_patterns:
+        for match in sorted(_glob.glob(pattern)):
+            p = Path(match)
+            if p.is_file() and p not in hidden_files:
+                hidden_files.append(p)
+    return tuple(hidden_dirs), tuple(hidden_files)
+
+
 def _read_floor_refusal_message(state: str) -> str:
     """Operator-facing refusal naming the one-line fix, matching shell_floor.announce."""
-    mech = _CONFINE.read_floor_mechanism()
     if state == _CONFINE.MODE_OFF:
         return (
             "refusing to launch outside agent: the shell READ floor is off "
             "(security.bash_confinement: off). Set security.bash_confinement to "
             "'auto' or 'required' so ~/.prometheus, ~/.ssh, ~/.gnupg and env files stay unreadable."
         )
+    if sys.platform.startswith("linux"):
+        return (
+            f"refusing to launch outside agent: the Linux bubblewrap outside-agent floor is not active "
+            f"(state={state!r}). Install bubblewrap (sudo apt install bubblewrap) and permit unprivileged "
+            f"user namespaces (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0) so "
+            f"~/.prometheus, ~/.ssh, ~/.gnupg, env files, and daemon /proc stay hidden."
+        )
+    mech = _CONFINE.read_floor_mechanism()
     if mech == _CONFINE.MECHANISM_SEATBELT:
         return (
             f"refusing to launch outside agent: the Seatbelt read floor (sandbox-exec) is not active "
             f"(state={state!r}). sandbox-exec ships with macOS; verify /usr/bin/sandbox-exec works "
             f"and security.bash_confinement is not off."
         )
-    if mech == _CONFINE.MECHANISM_APPARMOR:
-        return (
-            f"refusing to launch outside agent: the AppArmor read floor ({_CONFINE.PROFILE}) is not active "
-            f"(state={state!r}). Fix: sudo apparmor_parser -r -W /etc/apparmor.d/{_CONFINE.PROFILE}"
-        )
     return (
         f"refusing to launch outside agent: the shell READ floor is unsupported on this host "
-        f"(state={state!r}; neither AppArmor nor sandbox-exec is available)."
+        f"(state={state!r}; neither bubblewrap nor sandbox-exec is available)."
     )
 
 
@@ -220,12 +257,14 @@ class OutsideAgentDriver:
         approval_queue: Any = None,
         observer: UpdateObserver | None = None,
         cwd: Path | str | None = None,
+        private_paths: Sequence[str | Path] | None = None,
     ) -> None:
         self._agent = agent
         self._gate = gate
         self._queue = approval_queue
         self._observer = observer
         self._cwd = cwd
+        self._private_paths = private_paths
         self._conn: AcpClientConnection | None = None
         self._session_id: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
@@ -253,7 +292,17 @@ class OutsideAgentDriver:
         if self._agent.command[0].startswith("-"):
             raise DriverRefused(f"outside agent {self._agent.name!r} command[0] must not start with '-'")
 
-        resolved_cwd = _validate_cwd(self._cwd)
+        raw_private = (
+            [str(p) for p in self._private_paths]
+            if self._private_paths is not None
+            else list(current_acp_private_paths())
+        )
+        validated_private, private_err = validate_private_paths(raw_private)
+        if private_err is not None or validated_private is None:
+            raise DriverRefused(f"invalid acp.private_paths: {private_err}")
+        private_path_objs = tuple(Path(p) for p in validated_private)
+
+        resolved_cwd = _validate_cwd(self._cwd, private_paths=private_path_objs)
 
         env_names, env_err = validate_env_names(self._agent.env)
         if env_err is not None or env_names is None:
@@ -263,24 +312,49 @@ class OutsideAgentDriver:
             raise DriverRefused(f"outside agent {self._agent.name!r} has invalid state_dirs: {state_err}")
 
         base_floor = current_shell_floor()
-        # Outside agents send what they read to a third-party provider, so never inherit
-        # ``security.bash_allow_ssh: true`` — ~/.ssh always stays unreadable to them.
-        floor = dataclasses.replace(
-            base_floor,
-            write_allow=(*base_floor.write_allow, *state_dirs),
-            allow_ssh=False,
-        )
-        try:
-            argv, floors = floored_argv(
-                "exec " + shlex.join(self._agent.command),
-                cwd=resolved_cwd,
-                workspaces=(resolved_cwd,),
-                shell=("/bin/sh", "-c"),
-                floor=floor,
+        exec_line = "exec " + shlex.join(self._agent.command)
+        if sys.platform.startswith("linux"):
+            # On Linux, outside agents use a dedicated bubblewrap namespace for BOTH
+            # read hiding (--tmpfs / --ro-bind /dev/null), write confinement (--ro-bind / /),
+            # and PID isolation (--unshare-pid).
+            writable = _CONFINE.writable_roots(
+                (resolved_cwd,),
+                (*base_floor.write_allow, *state_dirs),
             )
-        except ShellFloorRefused as exc:
-            raise DriverRefused(f"shell floor refused outside agent launch: {exc}") from exc
+            hidden_dirs, hidden_files = _outside_agent_hidden_targets(private_path_objs)
+            floors = _CONFINE.apply_outside_agent_floor(
+                ("/bin/sh", "-c", exec_line),
+                read_mode=base_floor.read_mode,
+                write_mode=base_floor.write_mode,
+                writable=writable,
+                hidden_dirs=hidden_dirs,
+                hidden_files=hidden_files,
+                cwd=resolved_cwd,
+            )
+            argv = list(floors.argv)
+        else:
+            # Outside agents send what they read to a third-party provider, so never inherit
+            # ``security.bash_allow_ssh: true`` — ~/.ssh always stays unreadable to them.
+            floor = dataclasses.replace(
+                base_floor,
+                write_allow=(*base_floor.write_allow, *state_dirs),
+                allow_ssh=False,
+            )
+            try:
+                argv, floors = floored_argv(
+                    exec_line,
+                    cwd=resolved_cwd,
+                    workspaces=(resolved_cwd,),
+                    shell=("/bin/sh", "-c"),
+                    floor=floor,
+                )
+            except ShellFloorRefused as exc:
+                raise DriverRefused(f"shell floor refused outside agent launch: {exc}") from exc
 
+        if floors.read_floor == _CONFINE.MODE_OFF:
+            raise DriverRefused(_read_floor_refusal_message(floors.read_floor))
+        if floors.write_floor == _CONFINE.WRITE_MODE_OFF:
+            raise DriverRefused(_write_floor_refusal_message(floors.write_floor))
         if floors.read_floor != _CONFINE.READ_ACTIVE:
             raise DriverRefused(_read_floor_refusal_message(floors.read_floor))
         if floors.write_floor != _CONFINE.STATE_ACTIVE:

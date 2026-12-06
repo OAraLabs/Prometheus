@@ -210,3 +210,80 @@ def resolve(registry: Mapping[str, OutsideAgent], name: str) -> OutsideAgent:
     if agent is None:
         raise UnknownAgent(name)
     return agent
+
+
+def validate_private_paths(raw: Any) -> tuple[tuple[str, ...] | None, str | None]:
+    """Validate ``acp.private_paths`` — operator-declared paths hidden from outside agents.
+
+    Each entry must be an explicit absolute or ``~``-prefixed path (never ``/``
+    or ``$HOME`` itself). Returns ``(resolved_paths, None)`` or ``(None, reason)``.
+    """
+    if raw is None:
+        return (), None
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        return None, "acp.private_paths must be a list of paths"
+    home = Path.home().resolve()
+    fs_root = Path("/")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or "\x00" in item:
+            return None, "acp.private_paths entries must be non-empty path strings"
+        expanded = Path(item).expanduser()
+        if not expanded.is_absolute():
+            return None, f"private_path {item!r} must be an absolute or ~-prefixed path"
+        resolved = expanded.resolve(strict=False)
+        if resolved == fs_root:
+            return None, f"private_path {item!r} resolves to filesystem root '/'"
+        if resolved == home:
+            return None, f"private_path {item!r} resolves to $HOME"
+        resolved_str = str(resolved)
+        if resolved_str not in out:
+            out.append(resolved_str)
+    return tuple(out), None
+
+
+def private_paths_from_config(config: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Read ``acp.private_paths`` (default ``[]``). Invalid lists log and fail closed."""
+    section = (config or {}).get("acp")
+    if not isinstance(section, Mapping):
+        return ()
+    raw = section.get("private_paths", [])
+    paths, err = validate_private_paths(raw)
+    if err is not None or paths is None:
+        log.warning("acp.private_paths ignored (invalid): %s", err)
+        return ()
+    return paths
+
+
+_configured_private_paths: tuple[str, ...] | None = None
+
+
+def set_acp_private_paths(paths: Sequence[str | Path] | None) -> None:
+    """Install the daemon's ``acp.private_paths`` (or ``None`` to fall back to config)."""
+    global _configured_private_paths
+    if paths is None:
+        _configured_private_paths = None
+        return
+    validated, err = validate_private_paths([str(p) for p in paths])
+    if err is not None or validated is None:
+        raise ValueError(err or "invalid acp.private_paths")
+    _configured_private_paths = validated
+
+
+def current_acp_private_paths() -> tuple[str, ...]:
+    """Return the active ``acp.private_paths`` from daemon state or loaded config."""
+    if _configured_private_paths is not None:
+        return _configured_private_paths
+    try:
+        from prometheus.config.load import load_config_file
+        from prometheus.config.resolve import resolve_config_path
+
+        loaded = load_config_file(
+            resolve_config_path(),
+            subsystem="acp_private_paths",
+            substituting="the shipped acp.private_paths default (empty list)",
+            explicit=False,
+        )
+    except Exception:  # noqa: BLE001 - fall back to default empty list when config is absent
+        return ()
+    return private_paths_from_config({"acp": loaded.section("acp")})
