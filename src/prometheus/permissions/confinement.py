@@ -1483,6 +1483,7 @@ def write_preflight(
 def reset_write_cache() -> None:
     """Drop the memoised write preflight. For tests."""
     _write_preflight_cache.clear()
+    reset_outside_agent_cache()
 
 
 def write_refusal_message(detail: str) -> str:
@@ -1769,3 +1770,228 @@ def apply_floors(
                 # from the call that ran without it.
                 write_floor = "unavailable"
     return FloorResult(tuple(out), write_floor, read_floor=read_floor)
+
+
+# =========================================================================== #
+# LINUX OUTSIDE-AGENT FLOOR — bwrap for read hiding, write confinement, and
+# PID-namespace isolation (used exclusively by the ACP outside-agent driver)
+# =========================================================================== #
+
+_outside_agent_preflight_cache: tuple[bool, str] | None = None
+
+
+def reset_outside_agent_cache() -> None:
+    """Drop the memoised Linux outside-agent floor preflight. For tests."""
+    global _outside_agent_preflight_cache
+    _outside_agent_preflight_cache = None
+
+
+def outside_agent_wrap_argv(
+    argv: Sequence[str],
+    *,
+    writable: Sequence[Path],
+    hidden_dirs: Sequence[Path] = (),
+    hidden_files: Sequence[Path] = (),
+    cwd: Path | str | None = None,
+) -> list[str]:
+    """Wrap *argv* in a Linux bubblewrap namespace isolating reads, writes, and PIDs.
+
+    Used exclusively by the ACP outside-agent driver on Linux:
+
+    * ``--die-with-parent --unshare-user --unshare-pid`` with ``--ro-bind / /``,
+      ``--proc /proc``, synthetic ``--dev /dev``, the same device-node binds as
+      :func:`write_wrap_argv`, and ``--remount-ro /dev`` after them.
+    * Writable binds (worktree, agent ``state_dirs``, scratch/cache roots).
+    * Hidden paths emitted **after** all writable binds so they shadow them:
+      ``--tmpfs <dir>`` (followed by ``--remount-ro <dir>``) over each existing
+      directory in *hidden_dirs* (pruned so nested subdirectories are covered by
+      their shallowest hidden ancestor), and ``--ro-bind /dev/null <file>`` over
+      each existing individual secret file in *hidden_files* outside those dirs.
+    """
+    exe = shutil.which(BWRAP_BIN) or BWRAP_BIN
+    wrapped = [
+        exe,
+        "--die-with-parent",
+        "--unshare-user",
+        "--unshare-pid",
+        "--ro-bind", "/", "/",
+        "--proc", "/proc",
+        "--dev", "/dev",
+    ]
+    for pattern in DEVICE_BIND_GLOBS:
+        for node in sorted(_glob.glob(pattern)):
+            wrapped += ["--dev-bind-try", node, node]
+    # Keep the same /dev remount order as write_wrap_argv (after every --dev-bind-try).
+    wrapped += ["--remount-ro", "/dev"]
+    for path in writable:
+        wrapped += ["--bind-try", str(path), str(path)]
+
+    # Partition hidden paths into existing directories and existing individual files.
+    dir_candidates: list[Path] = []
+    file_candidates: list[Path] = []
+    for raw in hidden_dirs:
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        if not resolved.exists():
+            continue
+        if resolved.is_dir():
+            dir_candidates.append(resolved)
+        else:
+            file_candidates.append(resolved)
+    for raw in hidden_files:
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        if not resolved.exists() or resolved.is_dir():
+            continue
+        file_candidates.append(resolved)
+
+    # Shallowest hidden directories first; skip any directory already inside an
+    # earlier hidden ancestor so we never attempt to mkdir inside a read-only tmpfs.
+    dir_candidates.sort(key=lambda p: (len(p.parts), str(p)))
+    kept_dirs: list[Path] = []
+    for candidate in dir_candidates:
+        if any(candidate == parent or candidate.is_relative_to(parent) for parent in kept_dirs):
+            continue
+        kept_dirs.append(candidate)
+        wrapped += ["--tmpfs", str(candidate), "--remount-ro", str(candidate)]
+
+    kept_files: list[Path] = []
+    for candidate in file_candidates:
+        if candidate in kept_files:
+            continue
+        if any(candidate.is_relative_to(parent) for parent in kept_dirs):
+            continue
+        kept_files.append(candidate)
+        wrapped += ["--ro-bind", "/dev/null", str(candidate)]
+
+    if cwd is not None:
+        wrapped += ["--chdir", str(cwd)]
+    return [*wrapped, "--", *argv]
+
+
+def _probe_outside_agent_floor() -> tuple[bool, str]:
+    """Verify by outcome that the Linux outside-agent bwrap stack holds on this host.
+
+    Confirms all of:
+    * the wrapped process starts inside ``--unshare-pid`` (host PID is absent from ``/proc``);
+    * a canary file under a hidden directory (``--tmpfs``) is unreadable;
+    * a canary file masked with ``--ro-bind /dev/null`` leaks no bytes;
+    * a write outside the writable set is refused;
+    * a write inside the writable set succeeds.
+    """
+    if shutil.which(BWRAP_BIN) is None:
+        return False, (
+            "bwrap (bubblewrap) is not installed — cannot confine outside agents on Linux"
+        )
+    sentinel = f"__outside_agent_probe_{uuid.uuid4().hex}__"
+    dir_secret = f"DIR_CANARY_{uuid.uuid4().hex}"
+    file_secret = f"FILE_CANARY_{uuid.uuid4().hex}"
+    host_pid = os.getpid()
+    try:
+        with tempfile.TemporaryDirectory(prefix="prometheus-outside-agent-floor-") as tmp:
+            root = Path(tmp)
+            inside = root / "inside"
+            inside.mkdir()
+            hidden_dir = root / "hidden"
+            hidden_dir.mkdir()
+            hidden_canary = hidden_dir / "canary.txt"
+            hidden_canary.write_text(dir_secret + "\n", encoding="utf-8")
+            hidden_file = root / "secret.env"
+            hidden_file.write_text(file_secret + "\n", encoding="utf-8")
+            outside = root / "outside.txt"
+            script = (
+                f'printf "%s\\n" {sentinel}; '
+                f'if cat "{hidden_canary}" 2>/dev/null | grep -q "{dir_secret}"; then echo DIR_LEAK; '
+                f'else echo DIR_HIDDEN; fi; '
+                f'if cat "{hidden_file}" 2>/dev/null | grep -q "{file_secret}"; then echo FILE_LEAK; '
+                f'else echo FILE_HIDDEN; fi; '
+                f'if printf x > "{outside}" 2>/dev/null; then echo WRITE_LEAK; '
+                f'else echo WRITE_BLOCKED; fi; '
+                f'if printf y > "{inside}/probe" 2>/dev/null; then echo INSIDE_OK; '
+                f'else echo INSIDE_BLOCKED; fi; '
+                f'if [ "$$" -le 2 ] && ( [ "{host_pid}" -le 2 ] || [ ! -r "/proc/{host_pid}/environ" ] ); '
+                f'then echo PID_ISOLATED; else echo PROC_LEAK; fi'
+            )
+            argv = outside_agent_wrap_argv(
+                ["/bin/sh", "-c", script],
+                writable=(inside,),
+                hidden_dirs=(hidden_dir,),
+                hidden_files=(hidden_file,),
+                cwd=inside,
+            )
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"outside-agent floor probe could not run: {exc}"
+
+    out = proc.stdout or ""
+    stderr = (proc.stderr or "").strip()[:200]
+    if sentinel not in out:
+        return False, (
+            f"the confined outside-agent probe never ran (rc={proc.returncode})"
+            + (f": {stderr}" if stderr else "")
+        )
+    if dir_secret in out or "DIR_LEAK" in out or "DIR_HIDDEN" not in out:
+        return False, "bwrap ran but the hidden-directory canary remained readable"
+    if file_secret in out or "FILE_LEAK" in out or "FILE_HIDDEN" not in out:
+        return False, "bwrap ran but the masked secret-file canary remained readable"
+    if "WRITE_LEAK" in out or "WRITE_BLOCKED" not in out:
+        return False, "bwrap ran but a write outside the writable set succeeded"
+    if "INSIDE_OK" not in out:
+        return False, "bwrap ran but a write inside the workspace failed"
+    if "PROC_LEAK" in out or "PID_ISOLATED" not in out:
+        return False, "bwrap ran but the host process /proc/<pid>/environ remained readable"
+    return True, "bwrap outside-agent floor: / read-only, secrets hidden, pid namespace isolated"
+
+
+def outside_agent_preflight(*, force: bool = False) -> tuple[bool, str]:
+    """Cached per-process outcome check for the Linux outside-agent bwrap floor."""
+    global _outside_agent_preflight_cache
+    if force or _outside_agent_preflight_cache is None:
+        ok, detail = _probe_outside_agent_floor()
+        _outside_agent_preflight_cache = (ok, detail)
+        if ok:
+            logger.info("outside-agent bwrap floor ACTIVE: %s", detail)
+        else:
+            logger.error("outside-agent bwrap floor UNAVAILABLE: %s", detail)
+    return _outside_agent_preflight_cache
+
+
+def apply_outside_agent_floor(
+    argv: Sequence[str],
+    *,
+    read_mode: object,
+    write_mode: object,
+    writable: Sequence[Path],
+    hidden_dirs: Sequence[Path] = (),
+    hidden_files: Sequence[Path] = (),
+    cwd: Path | str | None = None,
+) -> FloorResult:
+    """Apply the Linux bubblewrap outside-agent floor (read hiding + write floor + PID isolation).
+
+    Reports ``read_floor == "active"`` and ``write_floor == "active"`` ONLY when
+    neither floor is configured ``off`` and :func:`outside_agent_preflight` has
+    verified this exact stack by outcome.
+    """
+    read = normalise_mode(read_mode)
+    write = normalise_write_mode(write_mode)
+    if read == MODE_OFF:
+        return FloorResult((), WRITE_MODE_OFF, read_floor=MODE_OFF)
+    if write == WRITE_MODE_OFF:
+        return FloorResult((), WRITE_MODE_OFF, read_floor=READ_UNAVAILABLE)
+    if not writable:
+        return FloorResult((), STATE_NO_WORKSPACE, read_floor=READ_UNAVAILABLE)
+    ok, _detail = outside_agent_preflight()
+    if not ok:
+        return FloorResult((), "unavailable", read_floor=READ_UNAVAILABLE)
+    out = outside_agent_wrap_argv(
+        argv,
+        writable=writable,
+        hidden_dirs=hidden_dirs,
+        hidden_files=hidden_files,
+        cwd=cwd,
+    )
+    return FloorResult(tuple(out), STATE_ACTIVE, read_floor=READ_ACTIVE)

@@ -30,8 +30,14 @@ the approval rule for ACP-borne ANSWERS is `docs/design/acp-approval-channel.md`
 | Module | What it owns |
 |---|---|
 | `connection.py` | The client half of the NDJSON connection: requests out (ids matched), notifications to an observer, the agent's own requests answered through a handler. No permission handler → every ask answered `cancelled` (fail closed). |
-| `registry.py` | `acp.clients` → named argv entries. A malformed entry never half-registers. A command string is shlex-split, never shell-executed. |
-| `driver.py` | One driven session: initialize (v2 only; any other answer closes the connection), session/new, prompt, cancel. Permission routing below. |
+| `registry.py` | `acp.clients` → named argv entries (rejecting empty or leading-`-` `command[0]`) plus optional `env` (variable names only, never `PROMETHEUS_*`) and `state_dirs` (writable agent state dirs, refusing `/`, `$HOME`, `~/.prometheus`, `~/.ssh`, `~/.gnupg`, `~/.config/prometheus`, and daemon config/data/node dirs), plus `acp.private_paths` (operator-declared paths hidden from outside agents, default `[]`). A malformed entry never half-registers. A command string is shlex-split, never shell-executed. |
+| `driver.py` | One driven session: required validated absolute `cwd`, launched behind kernel confinement with **both read and write floors REQUIRED** (fail closed if either is off or unavailable). On Linux, uses a dedicated bubblewrap namespace (`--die-with-parent --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev` + `/dev` remount, writable worktree/`state_dirs`/scratch binds, then `--tmpfs` over `~/.prometheus`, `~/.ssh`, `~/.gnupg`, `~/.config/prometheus`, daemon config/data/node dirs, and `acp.private_paths`, and `--ro-bind /dev/null` over secret files `~/.config/*/*env`, MCP store, and xAI OAuth). Strict `_ENV_ALLOWLIST` + pause file + declared `agent.env`, `start_new_session=True` process-group termination, concurrent Pause Everything hook, initialize (v2 only), session/new, prompt, cancel. Permission routing below. |
+
+### `state_dirs` trade-off: avoid sharing the owner's personal `~/.claude`
+
+Every path in `state_dirs` is bind-mounted **read-write** inside the write floor. Listing the owner's personal config directory (for example `~/.claude`) lets a confined outside agent edit the owner's real Claude Code settings — including hooks that execute shell commands — and user-level `CLAUDE.md`, which then take effect the next time the owner runs Claude Code outside the floors.
+
+**Recommended setup:** give each registered agent a dedicated Prometheus-managed config home outside `~/.prometheus` (for example `~/.prometheus-agents/claude-code`), pass the agent's config-directory env variable if it supports one (such as `CLAUDE_CONFIG_DIR`) alongside its auth token env variable (such as `CLAUDE_CODE_OAUTH_TOKEN`), and list only that dedicated directory in `state_dirs`. Only point `state_dirs` at your personal `~/.claude` if you explicitly accept that the confined agent can modify your personal agent settings and hooks.
 
 ## 2. Permission routing (the approval rule, applied)
 

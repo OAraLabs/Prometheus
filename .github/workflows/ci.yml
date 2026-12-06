@@ -309,6 +309,8 @@ jobs:
         # set, the test errors here rather than being quietly satisfied.
         run: |
           mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+          printf '# placeholder for CI. Exists so the confinement floor test has a real file to hide.\n' > "$HOME/.ssh/ci_placeholder_key"
+          chmod 600 "$HOME/.ssh/ci_placeholder_key"
           mkdir -p "$HOME/.gnupg" && chmod 700 "$HOME/.gnupg"
           # Matches the profile's `deny @{HOME}/.config/*/*env` pattern. The
           # CONTENT is deliberately inert: this file exists to be refused, not
@@ -320,8 +322,9 @@ jobs:
           # Matches the profile's `deny @{HOME}/.prometheus/data/devices.db* wl` rule: a real, EMPTY SQLite
           # database (no devices, no tokens), so the tests can show writes refused and reads kept.
           mkdir -p "$HOME/.prometheus/data" "$HOME/.prometheus/skills"
-          # Matches the trusted-state rules: an inert placeholder identity file the tests must be refused on.
+          # Matches the trusted-state rules: inert placeholder identity/memory files the tests must be refused on.
           printf '# placeholder for CI. Exists so the trusted-state floor test has a real file to be refused on.\n' > "$HOME/.prometheus/AGENTS.md"
+          printf '# placeholder for CI. Exists so the outside-agent floor test has a real MEMORY.md to hide.\n' > "$HOME/.prometheus/MEMORY.md"
           python3 -c "import sqlite3; c = sqlite3.connect('$HOME/.prometheus/data/devices.db'); c.execute('create table ci_placeholder (x)'); c.commit()"
           # Matches the profile's `deny @{HOME}/.prometheus/data/cron_{jobs.json,history.jsonl,undelivered.jsonl,scheduler.pid}* wl`
           # rule: an inert, empty schedule (no jobs), so the tests can show writes, links and side files refused and reads kept.
@@ -364,6 +367,10 @@ jobs:
             tests/test_model_shell_floor.py \
             tests/test_bash_confinement_auto.py \
             tests/test_bwrap_sandbox.py \
+            tests/test_acp_client.py::test_outside_agent_floor_hides_secrets_and_private_paths \
+            tests/test_acp_client.py::test_outside_agent_floor_blocks_proc_environ_scan \
+            tests/test_acp_client.py::test_write_floor_allows_worktree_and_state_dir_but_refuses_outside \
+            tests/test_acp_client.py::test_outside_agent_close_and_pause_kill_tree_under_unshare_pid \
             -q -rs --no-header | tee /tmp/floors.txt
           if grep -qE "[0-9]+ skipped" /tmp/floors.txt; then
             echo "::error::A security-floor test SKIPPED. That is the condition this job exists to end."

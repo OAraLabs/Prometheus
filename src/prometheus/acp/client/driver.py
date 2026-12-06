@@ -1,4 +1,4 @@
-"""Driving one outside agent over ACP — prompts out, permissions through the gate.
+"""Driving one outside agent over ACP — confined, allowlisted, gated.
 
 The driver's shape: initialize (v2 only), session/new, session/prompt,
 session/cancel; the agent's ``session/update`` notifications stream to an
@@ -8,7 +8,7 @@ own calls get (D13 as written):
 
 - a gate ALLOW (a grant covers it, an allowlisted read, …) answers the
   agent's ``allow_once`` option DIRECTLY, no queue — audited like any
-  gate-allowed call, with a row naming the outside agent it answered;
+  gate-allowed call, with a row naming the outside agent;
 - a gate APPROVE (needs confirmation) goes to the owner's approval queue,
   approve-once; anything the gate escalates goes to Beacon through the
   queue, never answered here;
@@ -17,6 +17,21 @@ own calls get (D13 as written):
   MUST NOT proceed;
 - the driver never answers with an ``allow_always`` option: a driven
   agent's consent is per-call, like a spawned worker's.
+
+Confinement (F1):
+- ``cwd`` is required (no fallback to the daemon's own working directory) and
+  must be an existing directory outside ``/``, ``$HOME``, and ``~/.prometheus``.
+- The agent launches behind the shell floors (``floored_argv`` with ``exec``)
+  with ``cwd`` as its workspace plus its declared ``state_dirs``.
+- **Both the read floor and the write floor are REQUIRED** for outside agents:
+  an outside agent ships what it reads to its provider and can modify files
+  autonomously, so if either host floor is off or inactive the driver refuses
+  to start.
+- Environment is the coding sandbox's strict allowlist (``_ENV_ALLOWLIST``)
+  plus the pause file path plus only the variable NAMES declared on
+  ``agent.env`` (never ``PROMETHEUS_*``).
+- Runs in its own process group (``start_new_session=True``); ``close()`` and
+  Pause Everything stop the entire group (SIGTERM, 5 s grace, SIGKILL).
 
 Hard-disabled for machine/benchmark sessions: a driven agent is a real
 conversation with real side effects, never fixture material.
@@ -27,25 +42,202 @@ Source: novel code for Prometheus, 2026-11-25.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import glob as _glob
 import logging
-from collections.abc import Awaitable, Callable
+import os
+import shlex
+import signal
+import sys
+import time
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from prometheus.acp import types
 from prometheus.acp.client.connection import AcpClientConnection
-from prometheus.acp.client.registry import OutsideAgent
+from prometheus.acp.client.registry import (
+    OutsideAgent,
+    _forbidden_state_roots,
+    current_acp_private_paths,
+    validate_env_names,
+    validate_private_paths,
+    validate_state_dirs,
+)
 from prometheus.acp.framing import UNSUPPORTED_PROTOCOL_VERSION, FrameError
 from prometheus.acp.negotiation import PROTOCOL_VERSION
+from prometheus.coding.sandbox import _ENV_ALLOWLIST
+from prometheus.config.paths import config_dir_path, data_dir_path
+from prometheus.engine import pause as _pause
 from prometheus.memory.session_kind import is_machine_session
+from prometheus.permissions import confinement as _CONFINE
+from prometheus.security.shell_floor import (
+    ShellFloorRefused,
+    current_shell_floor,
+    floored_argv,
+)
 
 log = logging.getLogger(__name__)
 
 UpdateObserver = Callable[[str, dict[str, Any]], Awaitable[None]]
 
+#: Live drivers registered for inspection and Pause Everything shutdown.
+_live_drivers: set["OutsideAgentDriver"] = set()
+
+_GROUP_TERM_GRACE_SECONDS = 5.0
+_PAUSE_CANCEL_TIMEOUT_SECONDS = 1.0
+
 
 class DriverRefused(Exception):
-    """The driver will not run this request (machine session, no gate, …)."""
+    """The driver will not run this request (machine session, paused, bad cwd, floor unavailable, …)."""
+
+
+def _validate_cwd(cwd: Path | str | None, *, private_paths: Sequence[Path] = ()) -> Path:
+    """Validate and resolve the required worktree/workspace directory.
+
+    Must be an explicit absolute (or ``~``-prefixed) existing directory that
+    neither equals, resides inside, nor encompasses ``/``, ``$HOME``, or any
+    forbidden sensitive/Prometheus root (``~/.prometheus``, ``~/.ssh``,
+    ``~/.gnupg``, ``~/.config/prometheus``, or the daemon config/data/node dirs)
+    or any configured ``acp.private_paths`` entry.
+    """
+    if cwd is None or (isinstance(cwd, str) and not cwd.strip()):
+        raise DriverRefused("cwd is required to launch an outside agent")
+    raw = str(cwd)
+    if "\x00" in raw:
+        raise DriverRefused("cwd contains NUL byte")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise DriverRefused(f"cwd must be an absolute or ~-prefixed path: {raw!r}")
+    if not path.exists():
+        raise DriverRefused(f"cwd does not exist: {path}")
+    if not path.is_dir():
+        raise DriverRefused(f"cwd is not a directory: {path}")
+    resolved = path.resolve()
+    home = Path.home().resolve()
+    if resolved == Path("/"):
+        raise DriverRefused("cwd must not be '/'")
+    if resolved == home:
+        raise DriverRefused("cwd must not be $HOME")
+    for bad in (*_forbidden_state_roots(), *private_paths):
+        if resolved == bad or resolved.is_relative_to(bad):
+            raise DriverRefused(f"cwd must not resolve into sensitive/Prometheus directory ({bad})")
+        if bad.is_relative_to(resolved):
+            raise DriverRefused(f"cwd must not encompass sensitive/Prometheus directory ({bad})")
+    return resolved
+
+
+def _outside_agent_hidden_targets(
+    private_paths: Sequence[Path],
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Collect directories (``--tmpfs``) and individual secret files (``--ro-bind /dev/null``)
+    hidden from a Linux outside agent after writable binds are mounted."""
+    home = Path.home().resolve()
+    cfg_dir = config_dir_path().expanduser().resolve()
+    data_dir = data_dir_path().expanduser().resolve()
+
+    hidden_dirs: list[Path] = []
+    for root in (*_forbidden_state_roots(), *private_paths):
+        if root not in hidden_dirs:
+            hidden_dirs.append(root)
+
+    file_patterns = (
+        str(home / ".config" / "*" / "*env"),
+        str(data_dir / "mcp_servers.json*"),
+        str(home / ".prometheus" / "xai_oauth.json*"),
+        str(cfg_dir / "xai_oauth.json*"),
+    )
+    hidden_files: list[Path] = []
+    for pattern in file_patterns:
+        for match in sorted(_glob.glob(pattern, include_hidden=True)):
+            p = Path(match)
+            if p.is_file() and p not in hidden_files:
+                hidden_files.append(p)
+    return tuple(hidden_dirs), tuple(hidden_files)
+
+
+def _read_floor_refusal_message(state: str) -> str:
+    """Operator-facing refusal naming the one-line fix, matching shell_floor.announce."""
+    if state == _CONFINE.MODE_OFF:
+        return (
+            "refusing to launch outside agent: the shell READ floor is off "
+            "(security.bash_confinement: off). Set security.bash_confinement to "
+            "'auto' or 'required' so ~/.prometheus, ~/.ssh, ~/.gnupg and env files stay unreadable."
+        )
+    if sys.platform.startswith("linux"):
+        return (
+            f"refusing to launch outside agent: the Linux bubblewrap outside-agent floor is not active "
+            f"(state={state!r}). Install bubblewrap (sudo apt install bubblewrap) and permit unprivileged "
+            f"user namespaces (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0) so "
+            f"~/.prometheus, ~/.ssh, ~/.gnupg, env files, and daemon /proc stay hidden."
+        )
+    mech = _CONFINE.read_floor_mechanism()
+    if mech == _CONFINE.MECHANISM_SEATBELT:
+        return (
+            f"refusing to launch outside agent: the Seatbelt read floor (sandbox-exec) is not active "
+            f"(state={state!r}). sandbox-exec ships with macOS; verify /usr/bin/sandbox-exec works "
+            f"and security.bash_confinement is not off."
+        )
+    return (
+        f"refusing to launch outside agent: the shell READ floor is unsupported on this host "
+        f"(state={state!r}; neither bubblewrap nor sandbox-exec is available)."
+    )
+
+
+def _write_floor_refusal_message(state: str) -> str:
+    """Operator-facing refusal naming the one-line fix when the write floor is inactive."""
+    if state == _CONFINE.WRITE_MODE_OFF:
+        return (
+            "refusing to launch outside agent: the shell WRITE floor is off "
+            "(security.bash_write_confinement: off). Set security.bash_write_confinement to "
+            "'auto' or 'required' so the agent can only write inside its worktree and state_dirs."
+        )
+    return (
+        f"refusing to launch outside agent: the shell WRITE floor (bubblewrap / bwrap) is not active "
+        f"(state={state!r}). Install bubblewrap (sudo apt install bubblewrap) and permit unprivileged "
+        f"user namespaces (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0) so the agent "
+        f"cannot write outside its worktree and declared state_dirs."
+    )
+
+
+def _build_confined_env(agent: OutsideAgent, env_names: tuple[str, ...]) -> dict[str, str]:
+    """Strict allowlist env (coding sandbox's _ENV_ALLOWLIST) + pause path + declared names."""
+    env = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
+    env.update(_pause.child_env_entry())
+    for name in env_names:
+        if name in os.environ:
+            env[name] = os.environ[name]
+        else:
+            log.warning(
+                "acp driver: configured env variable %r for outside agent %r is not set "
+                "in daemon environment; starting without it",
+                name,
+                agent.name,
+            )
+    return env
+
+
+def _kill_process_group(pgid: int, sig: signal.Signals) -> bool:
+    """Send *sig* to process group *pgid*. Returns True if the group existed."""
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        log.warning("acp driver: permission error signalling process group %d with %s", pgid, sig.name)
+        return False
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether any process still exists in process group *pgid*."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 class OutsideAgentDriver:
@@ -64,57 +256,161 @@ class OutsideAgentDriver:
         gate: Any = None,
         approval_queue: Any = None,
         observer: UpdateObserver | None = None,
-        cwd: Path | None = None,
+        cwd: Path | str | None = None,
+        private_paths: Sequence[str | Path] | None = None,
     ) -> None:
         self._agent = agent
         self._gate = gate
         self._queue = approval_queue
         self._observer = observer
-        self._cwd = cwd or Path.cwd()
+        self._cwd = cwd
+        self._private_paths = private_paths
         self._conn: AcpClientConnection | None = None
         self._session_id: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
+        self._pgid: int | None = None
+        self._unregister_pause: Callable[[], None] | None = None
+        self._close_lock = asyncio.Lock()
 
     @property
     def session_id(self) -> str | None:
         return self._session_id
 
     async def start(self, *, session_id: str | None = None) -> str:
-        """Launch the agent, initialize (v2 only), open a session. Returns
-        the ACP sessionId. ``session_id`` names the PROMETHEUS conversation
-        this drive belongs to (for the machine-session refusal), not the
-        ACP session's id."""
+        """Launch the agent behind the shell floors, initialize (v2 only),
+        open a session. Returns the ACP sessionId. ``session_id`` names the
+        PROMETHEUS conversation this drive belongs to (for the machine-session
+        refusal), not the ACP session's id."""
+        if self._proc is not None or self._conn is not None:
+            raise DriverRefused("driver is already started")
         if session_id is not None and is_machine_session(session_id):
             raise DriverRefused("a driven outside agent never runs in a machine/benchmark session")
+        if _pause.current() is not None:
+            raise DriverRefused("Prometheus is paused; refusing to launch outside agent")
+        if not self._agent.command or not all(isinstance(c, str) and c for c in self._agent.command):
+            raise DriverRefused(f"outside agent {self._agent.name!r} has an empty or invalid command")
+        if self._agent.command[0].startswith("-"):
+            raise DriverRefused(f"outside agent {self._agent.name!r} command[0] must not start with '-'")
+
+        if self._private_paths is not None:
+            raw_private = [str(p) for p in self._private_paths]
+        else:
+            try:
+                raw_private = list(current_acp_private_paths())
+            except ValueError as exc:
+                raise DriverRefused(f"invalid acp.private_paths in config: {exc}") from exc
+        validated_private, private_err = validate_private_paths(raw_private)
+        if private_err is not None or validated_private is None:
+            raise DriverRefused(f"invalid acp.private_paths: {private_err}")
+        private_path_objs = tuple(Path(p) for p in validated_private)
+
+        resolved_cwd = _validate_cwd(self._cwd, private_paths=private_path_objs)
+
+        env_names, env_err = validate_env_names(self._agent.env)
+        if env_err is not None or env_names is None:
+            raise DriverRefused(f"outside agent {self._agent.name!r} has invalid env config: {env_err}")
+        state_dirs, state_err = validate_state_dirs(self._agent.state_dirs)
+        if state_err is not None or state_dirs is None:
+            raise DriverRefused(f"outside agent {self._agent.name!r} has invalid state_dirs: {state_err}")
+
+        base_floor = current_shell_floor()
+        exec_line = "exec " + shlex.join(self._agent.command)
+        if sys.platform.startswith("linux"):
+            # On Linux, outside agents use a dedicated bubblewrap namespace for BOTH
+            # read hiding (--tmpfs / --ro-bind /dev/null), write confinement (--ro-bind / /),
+            # and PID isolation (--unshare-pid).
+            writable = _CONFINE.writable_roots(
+                (resolved_cwd,),
+                (*base_floor.write_allow, *state_dirs),
+            )
+            hidden_dirs, hidden_files = _outside_agent_hidden_targets(private_path_objs)
+            floors = _CONFINE.apply_outside_agent_floor(
+                ("/bin/sh", "-c", exec_line),
+                read_mode=base_floor.read_mode,
+                write_mode=base_floor.write_mode,
+                writable=writable,
+                hidden_dirs=hidden_dirs,
+                hidden_files=hidden_files,
+                cwd=resolved_cwd,
+            )
+            argv = list(floors.argv)
+        else:
+            # Outside agents send what they read to a third-party provider, so never inherit
+            # ``security.bash_allow_ssh: true`` — ~/.ssh always stays unreadable to them.
+            floor = dataclasses.replace(
+                base_floor,
+                write_allow=(*base_floor.write_allow, *state_dirs),
+                allow_ssh=False,
+            )
+            try:
+                argv, floors = floored_argv(
+                    exec_line,
+                    cwd=resolved_cwd,
+                    workspaces=(resolved_cwd,),
+                    shell=("/bin/sh", "-c"),
+                    floor=floor,
+                )
+            except ShellFloorRefused as exc:
+                raise DriverRefused(f"shell floor refused outside agent launch: {exc}") from exc
+
+        if floors.read_floor == _CONFINE.MODE_OFF:
+            raise DriverRefused(_read_floor_refusal_message(floors.read_floor))
+        if floors.write_floor == _CONFINE.WRITE_MODE_OFF:
+            raise DriverRefused(_write_floor_refusal_message(floors.write_floor))
+        if floors.read_floor != _CONFINE.READ_ACTIVE:
+            raise DriverRefused(_read_floor_refusal_message(floors.read_floor))
+        if floors.write_floor != _CONFINE.STATE_ACTIVE:
+            raise DriverRefused(_write_floor_refusal_message(floors.write_floor))
+
+        env = _build_confined_env(self._agent, env_names)
+
         self._proc = await asyncio.create_subprocess_exec(
-            *self._agent.command,
+            *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            cwd=str(self._cwd),
+            cwd=str(resolved_cwd),
+            env=env,
+            start_new_session=True,
         )
-        assert self._proc.stdin is not None and self._proc.stdout is not None
-        self._conn = AcpClientConnection(
-            self._proc.stdout, self._proc.stdin,
-            permission_handler=self._answer_permission,
-            notification_handler=self._on_notification,
-        )
-        await self._conn.start()
-        result = await self._conn.request("initialize", {
-            "protocolVersion": PROTOCOL_VERSION,
-            "info": {"name": "prometheus", "version": "0"},
-            "capabilities": {},
-        })
-        resp = types.InitializeResponse.model_validate(result)
-        if resp.protocol_version != PROTOCOL_VERSION:
+        self._pgid = self._proc.pid
+        _live_drivers.add(self)
+        self._unregister_pause = _pause.register_on_pause(self._stop_for_pause)
+
+        # Re-check after spawn so a pause racing with create_subprocess_exec never leaves a live agent.
+        if _pause.current() is not None:
             await self.close()
-            raise FrameError(UNSUPPORTED_PROTOCOL_VERSION,
-                             f"agent answered protocol version {resp.protocol_version}; this client speaks v2 only")
-        new = await self._conn.request("session/new", {"cwd": str(self._cwd)})
-        self._session_id = types.NewSessionResponse.model_validate(new).session_id
-        return self._session_id
+            raise DriverRefused("Prometheus was paused while launching outside agent")
+
+        try:
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+            self._conn = AcpClientConnection(
+                self._proc.stdout, self._proc.stdin,
+                permission_handler=self._answer_permission,
+                notification_handler=self._on_notification,
+            )
+            await self._conn.start()
+            result = await self._conn.request("initialize", {
+                "protocolVersion": PROTOCOL_VERSION,
+                "info": {"name": "prometheus", "version": "0"},
+                "capabilities": {},
+            })
+            resp = types.InitializeResponse.model_validate(result)
+            if resp.protocol_version != PROTOCOL_VERSION:
+                raise FrameError(
+                    UNSUPPORTED_PROTOCOL_VERSION,
+                    f"agent answered protocol version {resp.protocol_version}; this client speaks v2 only",
+                )
+            new = await self._conn.request("session/new", {"cwd": str(resolved_cwd)})
+            self._session_id = types.NewSessionResponse.model_validate(new).session_id
+            return self._session_id
+        except BaseException:
+            await self.close()
+            raise
 
     async def prompt(self, text: str, *, idempotency_key: str | None = None) -> Any:
+        if _pause.current() is not None:
+            raise DriverRefused("Prometheus is paused; refusing to prompt outside agent")
         if self._conn is None or self._session_id is None:
             raise DriverRefused("driver not started")
         params: dict[str, Any] = {
@@ -129,20 +425,52 @@ class OutsideAgentDriver:
         if self._conn is not None and self._session_id is not None:
             await self._conn.notify("session/cancel", {"sessionId": self._session_id})
 
+    async def _stop_for_pause(self) -> None:
+        """Pause Everything stop hook: bounded best-effort cancel, then close the process group."""
+        try:
+            await asyncio.wait_for(self.cancel(), timeout=_PAUSE_CANCEL_TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001 - best-effort cancel before hard close
+            log.debug("acp driver: cancel during pause failed or timed out", exc_info=True)
+        await self.close()
+
     async def close(self) -> None:
-        if self._conn is not None:
-            await self._conn.close()
+        async with self._close_lock:
+            _live_drivers.discard(self)
+            if self._unregister_pause is not None:
+                self._unregister_pause()
+                self._unregister_pause = None
+            conn = self._conn
             self._conn = None
-        if self._proc is not None:
-            try:
-                self._proc.terminate()
-                await asyncio.wait_for(self._proc.wait(), timeout=5.0)
-            except (ProcessLookupError, asyncio.TimeoutError):
-                try:
-                    self._proc.kill()
-                except ProcessLookupError:
-                    pass
+            self._session_id = None
+            if conn is not None:
+                await conn.close()
+            proc = self._proc
+            pgid = self._pgid
             self._proc = None
+            self._pgid = None
+            if proc is not None and pgid is not None:
+                deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
+                _kill_process_group(pgid, signal.SIGTERM)
+                if proc.returncode is None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        pass
+                # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
+                while _group_alive(pgid) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                if _group_alive(pgid) or proc.returncode is None:
+                    _kill_process_group(pgid, signal.SIGKILL)
+                    if proc.returncode is None:
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    # Brief reap poll so child PIDs are gone when close() returns.
+                    kill_deadline = time.monotonic() + 1.0
+                    while _group_alive(pgid) and time.monotonic() < kill_deadline:
+                        await asyncio.sleep(0.02)
 
     async def _on_notification(self, method: str, params: dict[str, Any] | None) -> None:
         if method == "session/update" and self._observer is not None and params is not None:
@@ -175,6 +503,8 @@ class OutsideAgentDriver:
                 return {"outcome": {"outcome": "selected", "optionId": _option_id(reject)}}
             return {"outcome": {"outcome": "cancelled"}}
 
+        if _pause.current() is not None:
+            return _refuse()
         if self._gate is None:
             return _refuse()
         tool_name, command = _subject_tool_and_command(req)
