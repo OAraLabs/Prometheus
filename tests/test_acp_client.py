@@ -339,7 +339,6 @@ def _ensure_unit_read_floor(monkeypatch) -> None:
     kill, pause) still execute cleanly in CI."""
     if _host_has_read_floor():
         return
-    import shlex
     from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
 
