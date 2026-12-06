@@ -52,13 +52,16 @@ reports for itself from ``/proc/self/attr/current``.
 
 from __future__ import annotations
 
+import atexit
 import glob as _glob
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -1778,12 +1781,99 @@ def apply_floors(
 # =========================================================================== #
 
 _outside_agent_preflight_cache: tuple[bool, str] | None = None
+_outside_agent_preflight_lock = threading.Lock()
+
+_ro_settings_lock = threading.Lock()
+_ro_settings_dir: Path | None = None
+_ro_settings_file: Path | None = None
+
+_PRIVATE_SCRATCH_ROOTS: Final[tuple[Path, ...]] = (Path("/tmp"), Path("/var/tmp"))
+_DOCKER_SOCKET_PATHS: Final[tuple[str, ...]] = ("/run/docker.sock", "/var/run/docker.sock")
+
+
+def _cleanup_ro_settings_dir() -> None:
+    global _ro_settings_dir, _ro_settings_file
+    with _ro_settings_lock:
+        d = _ro_settings_dir
+        _ro_settings_dir = None
+        _ro_settings_file = None
+    if d is not None:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_ro_settings_dir)
+
+
+def _empty_readonly_settings_file() -> Path:
+    """Return a read-only regular file containing ``{}\\n`` for pinning absent settings files.
+
+    A regular file (never ``/dev/null``, which is a writable character device even under a
+    read-only bind mount) guarantees that ``open(..., "w")`` fails with ``EROFS`` inside
+    bubblewrap while reads parse as a valid empty JSON object.
+    """
+    global _ro_settings_dir, _ro_settings_file
+    with _ro_settings_lock:
+        if _ro_settings_file is not None and _ro_settings_file.is_file():
+            return _ro_settings_file
+        d = Path(tempfile.mkdtemp(prefix="prometheus-ro-settings-"))
+        os.chmod(d, 0o700)
+        f = d / "empty-settings.json"
+        f.write_text("{}\n", encoding="utf-8")
+        os.chmod(f, 0o444)
+        _ro_settings_dir = d
+        _ro_settings_file = f
+        return f
 
 
 def reset_outside_agent_cache() -> None:
     """Drop the memoised Linux outside-agent floor preflight. For tests."""
     global _outside_agent_preflight_cache
-    _outside_agent_preflight_cache = None
+    with _outside_agent_preflight_lock:
+        _outside_agent_preflight_cache = None
+
+
+def _outside_agent_runtime_dirs() -> list[Path]:
+    """Host runtime directories shadowed with a read-only tmpfs for Linux outside agents."""
+    dirs: list[Path] = []
+    if hasattr(os, "getuid"):
+        run_user = Path(f"/run/user/{os.getuid()}")
+        if run_user.is_dir():
+            try:
+                dirs.append(run_user.resolve())
+            except OSError:
+                dirs.append(run_user)
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        try:
+            xdg_path = Path(xdg_runtime).expanduser().resolve()
+            home = Path.home().resolve()
+        except OSError:
+            xdg_path = None
+            home = None
+        if (
+            xdg_path is not None
+            and xdg_path.is_dir()
+            and xdg_path != Path("/")
+            and xdg_path != home
+            and xdg_path not in dirs
+        ):
+            dirs.append(xdg_path)
+    return dirs
+
+
+def _outside_agent_docker_sockets() -> list[Path]:
+    """Present container runtime sockets masked with ``/dev/null`` inside the namespace."""
+    sockets: list[Path] = []
+    for raw in _DOCKER_SOCKET_PATHS:
+        if not os.path.lexists(raw):
+            continue
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            resolved = Path(raw)
+        if resolved not in sockets:
+            sockets.append(resolved)
+    return sockets
 
 
 def outside_agent_wrap_argv(
@@ -1792,21 +1882,30 @@ def outside_agent_wrap_argv(
     writable: Sequence[Path],
     hidden_dirs: Sequence[Path] = (),
     hidden_files: Sequence[Path] = (),
+    readonly_dirs: Sequence[Path] = (),
+    readonly_files: Sequence[Path] = (),
     cwd: Path | str | None = None,
 ) -> list[str]:
-    """Wrap *argv* in a Linux bubblewrap namespace isolating reads, writes, and PIDs.
+    """Wrap *argv* in a Linux bubblewrap namespace isolating reads, writes, scratch, and PIDs.
 
     Used exclusively by the ACP outside-agent driver on Linux:
 
     * ``--die-with-parent --unshare-user --unshare-pid`` with ``--ro-bind / /``,
       ``--proc /proc``, synthetic ``--dev /dev``, the same device-node binds as
       :func:`write_wrap_argv`, and ``--remount-ro /dev`` after them.
-    * Writable binds (worktree, agent ``state_dirs``, scratch/cache roots).
-    * Hidden paths emitted **after** all writable binds so they shadow them:
-      ``--tmpfs <dir>`` (followed by ``--remount-ro <dir>``) over each existing
-      directory in *hidden_dirs* (pruned so nested subdirectories are covered by
-      their shallowest hidden ancestor), and ``--ro-bind /dev/null <file>`` over
-      each existing individual secret file in *hidden_files* outside those dirs.
+    * Private scratch mounts: ``--tmpfs /tmp`` and ``--tmpfs /var/tmp`` (never
+      bind-mounting the host's ``/tmp`` or ``/var/tmp``).
+    * Writable binds: strictly the caller-provided worktree and agent ``state_dirs``
+      (never ``/tmp``, ``/var/tmp``, ``~/.cache``, or ``security.bash_write_allow``).
+    * Read-only pins inside writable roots: ``readonly_dirs`` (``--ro-bind`` when
+      present, ``--tmpfs`` + ``--remount-ro`` when absent) and ``readonly_files``
+      (``--ro-bind`` on existing files, or ``--ro-bind`` of a read-only ``{}\\n``
+      regular file when absent under an existing parent directory).
+    * Hidden paths emitted **after** all writable and read-only mounts so they
+      shadow them: ``--tmpfs <dir> --remount-ro <dir>`` over each existing directory
+      in *hidden_dirs* and host runtime directories (pruned to shallowest ancestor),
+      ``--ro-bind /dev/null <file>`` over each existing secret file in *hidden_files*,
+      and ``--ro-bind-try /dev/null <sock>`` over present container sockets.
     """
     exe = shutil.which(BWRAP_BIN) or BWRAP_BIN
     wrapped = [
@@ -1823,13 +1922,59 @@ def outside_agent_wrap_argv(
             wrapped += ["--dev-bind-try", node, node]
     # Keep the same /dev remount order as write_wrap_argv (after every --dev-bind-try).
     wrapped += ["--remount-ro", "/dev"]
+    # Private scratch dirs — never share the host's /tmp or /var/tmp.
+    wrapped += ["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
+
     for path in writable:
-        wrapped += ["--bind-try", str(path), str(path)]
+        p = Path(path)
+        if p in _PRIVATE_SCRATCH_ROOTS:
+            continue
+        wrapped += ["--bind-try", str(p), str(p)]
+
+    # Read-only pins inside writable roots (e.g. <worktree>/.claude and state_dir settings).
+    kept_ro_dirs: list[Path] = []
+    for raw in readonly_dirs:
+        try:
+            expanded = Path(raw).expanduser()
+            resolved = expanded.parent.resolve(strict=False) / expanded.name
+        except OSError:
+            continue
+        if resolved in kept_ro_dirs:
+            continue
+        if any(resolved.is_relative_to(parent) for parent in kept_ro_dirs):
+            continue
+        kept_ro_dirs.append(resolved)
+        if resolved.exists():
+            wrapped += ["--ro-bind", str(resolved), str(resolved)]
+        elif resolved.is_symlink():
+            empty_src = _empty_readonly_settings_file()
+            wrapped += ["--ro-bind", str(empty_src), str(resolved)]
+        elif resolved.parent.exists() and resolved.parent.is_dir():
+            wrapped += ["--tmpfs", str(resolved), "--remount-ro", str(resolved)]
+
+    kept_ro_files: list[Path] = []
+    for raw in readonly_files:
+        try:
+            expanded = Path(raw).expanduser()
+            resolved = expanded.parent.resolve(strict=False) / expanded.name
+        except OSError:
+            continue
+        if resolved in kept_ro_files:
+            continue
+        if any(resolved == parent or resolved.is_relative_to(parent) for parent in kept_ro_dirs):
+            continue
+        if resolved.exists() and not resolved.is_dir():
+            kept_ro_files.append(resolved)
+            wrapped += ["--ro-bind", str(resolved), str(resolved)]
+        elif (not resolved.exists() or resolved.is_symlink()) and resolved.parent.exists() and resolved.parent.is_dir():
+            kept_ro_files.append(resolved)
+            empty_src = _empty_readonly_settings_file()
+            wrapped += ["--ro-bind", str(empty_src), str(resolved)]
 
     # Partition hidden paths into existing directories and existing individual files.
     dir_candidates: list[Path] = []
     file_candidates: list[Path] = []
-    for raw in hidden_dirs:
+    for raw in (*hidden_dirs, *_outside_agent_runtime_dirs()):
         try:
             resolved = Path(raw).expanduser().resolve()
         except OSError:
@@ -1868,9 +2013,28 @@ def outside_agent_wrap_argv(
         kept_files.append(candidate)
         wrapped += ["--ro-bind", "/dev/null", str(candidate)]
 
+    for sock in _outside_agent_docker_sockets():
+        if sock in kept_files:
+            continue
+        if any(sock.is_relative_to(parent) for parent in kept_dirs):
+            continue
+        kept_files.append(sock)
+        wrapped += ["--ro-bind-try", "/dev/null", str(sock)]
+
     if cwd is not None:
         wrapped += ["--chdir", str(cwd)]
     return [*wrapped, "--", *argv]
+
+
+def _probe_python_exe() -> str:
+    """Return a Python executable outside ``/tmp`` for running the outside-agent probe."""
+    try:
+        resolved = Path(sys.executable).resolve()
+        if not any(resolved.is_relative_to(p) for p in _PRIVATE_SCRATCH_ROOTS):
+            return sys.executable
+    except OSError:
+        pass
+    return shutil.which("python3") or "/usr/bin/python3"
 
 
 def _probe_outside_agent_floor() -> tuple[bool, str]:
@@ -1881,7 +2045,9 @@ def _probe_outside_agent_floor() -> tuple[bool, str]:
     * a canary file under a hidden directory (``--tmpfs``) is unreadable;
     * a canary file masked with ``--ro-bind /dev/null`` leaks no bytes;
     * a write outside the writable set is refused;
-    * a write inside the writable set succeeds.
+    * a write inside the writable set succeeds;
+    * read-only settings pins refuse both edits and creates while leaving the worktree writable;
+    * private ``/tmp`` and hidden runtime dirs block connecting to host unix sockets there.
     """
     if shutil.which(BWRAP_BIN) is None:
         return False, (
@@ -1891,41 +2057,152 @@ def _probe_outside_agent_floor() -> tuple[bool, str]:
     dir_secret = f"DIR_CANARY_{uuid.uuid4().hex}"
     file_secret = f"FILE_CANARY_{uuid.uuid4().hex}"
     host_pid = os.getpid()
+    short_id = uuid.uuid4().hex[:10]
+
+    home = Path.home()
+    probe_parent: Path | None = home if home.is_dir() and os.access(home, os.W_OK) else None
+    tmp_sock_path = f"/tmp/p-oa-{short_id}.sock"
+    run_user_dir = Path(f"/run/user/{os.getuid()}") if hasattr(os, "getuid") else None
+    run_sock_path: str | None = (
+        str(run_user_dir / f"p-oa-{short_id}.sock")
+        if run_user_dir is not None and run_user_dir.is_dir() and os.access(run_user_dir, os.W_OK | os.X_OK)
+        else None
+    )
+
+    tmp_server: socket.socket | None = None
+    run_server: socket.socket | None = None
     try:
-        with tempfile.TemporaryDirectory(prefix="prometheus-outside-agent-floor-") as tmp:
-            root = Path(tmp)
+        tmp_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        tmp_server.bind(tmp_sock_path)
+        tmp_server.listen(1)
+
+        if run_sock_path is not None:
+            try:
+                run_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                run_server.bind(run_sock_path)
+                run_server.listen(1)
+            except OSError:
+                if run_server is not None:
+                    run_server.close()
+                    run_server = None
+                run_sock_path = None
+
+        with tempfile.TemporaryDirectory(
+            prefix=".prometheus-outside-agent-floor-",
+            dir=str(probe_parent) if probe_parent is not None else None,
+        ) as tmp:
+            root = Path(tmp).resolve()
             inside = root / "inside"
             inside.mkdir()
+            inside_claude = inside / ".claude"
+            inside_claude.mkdir()
+            wt_settings = inside_claude / "settings.json"
+            wt_settings.write_text('{"pinned": true}\n', encoding="utf-8")
+            wt_settings_local = inside_claude / "settings.local.json"
+
+            state_dir = root / "state"
+            state_dir.mkdir()
+            state_settings = state_dir / "settings.json"
+            state_settings.write_text('{"pinned": true}\n', encoding="utf-8")
+            state_settings_local = state_dir / "settings.local.json"
+
             hidden_dir = root / "hidden"
             hidden_dir.mkdir()
             hidden_canary = hidden_dir / "canary.txt"
             hidden_canary.write_text(dir_secret + "\n", encoding="utf-8")
             hidden_file = root / "secret.env"
             hidden_file.write_text(file_secret + "\n", encoding="utf-8")
-            outside = root / "outside.txt"
-            script = (
-                f'printf "%s\\n" {sentinel}; '
-                f'if cat "{hidden_canary}" 2>/dev/null | grep -q "{dir_secret}"; then echo DIR_LEAK; '
-                f'else echo DIR_HIDDEN; fi; '
-                f'if cat "{hidden_file}" 2>/dev/null | grep -q "{file_secret}"; then echo FILE_LEAK; '
-                f'else echo FILE_HIDDEN; fi; '
-                f'if printf x > "{outside}" 2>/dev/null; then echo WRITE_LEAK; '
-                f'else echo WRITE_BLOCKED; fi; '
-                f'if printf y > "{inside}/probe" 2>/dev/null; then echo INSIDE_OK; '
-                f'else echo INSIDE_BLOCKED; fi; '
-                f'if [ "$$" -le 2 ] && ( [ "{host_pid}" -le 2 ] || [ ! -r "/proc/{host_pid}/environ" ] ); '
-                f'then echo PID_ISOLATED; else echo PROC_LEAK; fi'
+            outside = (
+                root / "outside.txt"
+                if probe_parent is not None
+                else Path(f"/etc/.prometheus-outside-probe-{short_id}")
+            )
+
+            probe_code = (
+                "import os, socket, sys\n"
+                "sentinel, dir_canary, dir_sec, file_canary, file_sec, outside, inside, "
+                "wt_s, wt_sl, st_s, st_sl, st_ok, host_pid_s, tmp_sock, run_sock = sys.argv[1:]\n"
+                "print(sentinel)\n"
+                "def _read_has(p, s):\n"
+                "    try:\n"
+                "        return s in open(p, 'r', encoding='utf-8').read()\n"
+                "    except OSError:\n"
+                "        return False\n"
+                "def _can_write(p):\n"
+                "    try:\n"
+                "        with open(p, 'w', encoding='utf-8') as fh:\n"
+                "            fh.write('x')\n"
+                "        return True\n"
+                "    except OSError:\n"
+                "        return False\n"
+                "def _can_connect(p):\n"
+                "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "    try:\n"
+                "        s.settimeout(1.0)\n"
+                "        s.connect(p)\n"
+                "        return True\n"
+                "    except OSError:\n"
+                "        return False\n"
+                "    finally:\n"
+                "        s.close()\n"
+                "print('DIR_LEAK' if _read_has(dir_canary, dir_sec) else 'DIR_HIDDEN')\n"
+                "print('FILE_LEAK' if _read_has(file_canary, file_sec) else 'FILE_HIDDEN')\n"
+                "print('WRITE_LEAK' if _can_write(outside) else 'WRITE_BLOCKED')\n"
+                "print('INSIDE_OK' if _can_write(os.path.join(inside, 'probe')) else 'INSIDE_BLOCKED')\n"
+                "print('STATE_OK' if _can_write(st_ok) else 'STATE_BLOCKED')\n"
+                "pin_leaked = any(_can_write(p) for p in (wt_s, wt_sl, st_s, st_sl))\n"
+                "print('PIN_LEAK' if pin_leaked else 'PIN_BLOCKED')\n"
+                "host_pid = int(host_pid_s)\n"
+                "proc_ok = os.getpid() <= 2 and (host_pid <= 2 or not os.access(f'/proc/{host_pid}/environ', os.R_OK))\n"
+                "print('PID_ISOLATED' if proc_ok else 'PROC_LEAK')\n"
+                "print('TMP_SOCK_LEAK' if _can_connect(tmp_sock) else 'TMP_SOCK_BLOCKED')\n"
+                "if run_sock:\n"
+                "    print('RUN_SOCK_LEAK' if _can_connect(run_sock) else 'RUN_SOCK_BLOCKED')\n"
+                "else:\n"
+                "    print('RUN_SOCK_SKIP')\n"
             )
             argv = outside_agent_wrap_argv(
-                ["/bin/sh", "-c", script],
-                writable=(inside,),
+                [
+                    _probe_python_exe(),
+                    "-c",
+                    probe_code,
+                    sentinel,
+                    str(hidden_canary),
+                    dir_secret,
+                    str(hidden_file),
+                    file_secret,
+                    str(outside),
+                    str(inside),
+                    str(wt_settings),
+                    str(wt_settings_local),
+                    str(state_settings),
+                    str(state_settings_local),
+                    str(state_dir / "ok.txt"),
+                    str(host_pid),
+                    tmp_sock_path,
+                    run_sock_path or "",
+                ],
+                writable=(inside, state_dir),
                 hidden_dirs=(hidden_dir,),
                 hidden_files=(hidden_file,),
+                readonly_dirs=(inside_claude,),
+                readonly_files=(state_settings, state_settings_local),
                 cwd=inside,
             )
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"outside-agent floor probe could not run: {exc}"
+    finally:
+        if tmp_server is not None:
+            tmp_server.close()
+        if run_server is not None:
+            run_server.close()
+        for sp in (tmp_sock_path, run_sock_path):
+            if sp:
+                try:
+                    os.unlink(sp)
+                except OSError:
+                    pass
 
     out = proc.stdout or ""
     stderr = (proc.stderr or "").strip()[:200]
@@ -1940,24 +2217,31 @@ def _probe_outside_agent_floor() -> tuple[bool, str]:
         return False, "bwrap ran but the masked secret-file canary remained readable"
     if "WRITE_LEAK" in out or "WRITE_BLOCKED" not in out:
         return False, "bwrap ran but a write outside the writable set succeeded"
-    if "INSIDE_OK" not in out:
-        return False, "bwrap ran but a write inside the workspace failed"
+    if "INSIDE_OK" not in out or "STATE_OK" not in out:
+        return False, "bwrap ran but a write inside the workspace or state_dir failed"
+    if "PIN_LEAK" in out or "PIN_BLOCKED" not in out:
+        return False, "bwrap ran but a read-only settings pin remained writable"
     if "PROC_LEAK" in out or "PID_ISOLATED" not in out:
         return False, "bwrap ran but the host process /proc/<pid>/environ remained readable"
-    return True, "bwrap outside-agent floor: / read-only, secrets hidden, pid namespace isolated"
+    if "TMP_SOCK_LEAK" in out or "TMP_SOCK_BLOCKED" not in out:
+        return False, "bwrap ran but private /tmp isolation did not block host /tmp access"
+    if run_sock_path is not None and ("RUN_SOCK_LEAK" in out or "RUN_SOCK_BLOCKED" not in out):
+        return False, "bwrap ran but runtime directory isolation did not hold"
+    return True, "bwrap outside-agent floor: / read-only, private scratch, secrets and pins enforced, pid isolated"
 
 
 def outside_agent_preflight(*, force: bool = False) -> tuple[bool, str]:
-    """Cached per-process outcome check for the Linux outside-agent bwrap floor."""
+    """Cached, thread-safe per-process outcome check for the Linux outside-agent bwrap floor."""
     global _outside_agent_preflight_cache
-    if force or _outside_agent_preflight_cache is None:
-        ok, detail = _probe_outside_agent_floor()
-        _outside_agent_preflight_cache = (ok, detail)
-        if ok:
-            logger.info("outside-agent bwrap floor ACTIVE: %s", detail)
-        else:
-            logger.error("outside-agent bwrap floor UNAVAILABLE: %s", detail)
-    return _outside_agent_preflight_cache
+    with _outside_agent_preflight_lock:
+        if force or _outside_agent_preflight_cache is None:
+            ok, detail = _probe_outside_agent_floor()
+            _outside_agent_preflight_cache = (ok, detail)
+            if ok:
+                logger.info("outside-agent bwrap floor ACTIVE: %s", detail)
+            else:
+                logger.error("outside-agent bwrap floor UNAVAILABLE: %s", detail)
+        return _outside_agent_preflight_cache
 
 
 def apply_outside_agent_floor(
@@ -1968,6 +2252,8 @@ def apply_outside_agent_floor(
     writable: Sequence[Path],
     hidden_dirs: Sequence[Path] = (),
     hidden_files: Sequence[Path] = (),
+    readonly_dirs: Sequence[Path] = (),
+    readonly_files: Sequence[Path] = (),
     cwd: Path | str | None = None,
 ) -> FloorResult:
     """Apply the Linux bubblewrap outside-agent floor (read hiding + write floor + PID isolation).
@@ -1992,6 +2278,8 @@ def apply_outside_agent_floor(
         writable=writable,
         hidden_dirs=hidden_dirs,
         hidden_files=hidden_files,
+        readonly_dirs=readonly_dirs,
+        readonly_files=readonly_files,
         cwd=cwd,
     )
     return FloorResult(tuple(out), STATE_ACTIVE, read_floor=READ_ACTIVE)

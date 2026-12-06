@@ -384,6 +384,8 @@ def _ensure_unit_floors(monkeypatch) -> None:
             writable,
             hidden_dirs=(),
             hidden_files=(),
+            readonly_dirs=(),
+            readonly_files=(),
             cwd=None,
         ):
             return C.FloorResult(tuple(argv), C.STATE_ACTIVE, read_floor=C.READ_ACTIVE)
@@ -811,19 +813,29 @@ async def test_outside_agent_floor_blocks_proc_environ_scan(monkeypatch):
 
 @needs_outside_agent_floor
 @pytest.mark.asyncio
-async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside():
+async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside(monkeypatch):
     import shutil
     import uuid
+    from prometheus.acp.client import driver as drv
+    from prometheus.security.shell_floor import ShellFloor
 
-    # Place ws, state_dir, and outside_dir outside /tmp and /var/tmp (which bwrap always
-    # mounts read-write as SCRATCH_DIRS) so the write floor truly gates state_dir and outside_dir.
+    # Place ws, state_dir, bash_allow_dir, and outside_dir under Path.home() so the write floor
+    # truly gates every directory (and verify security.bash_write_allow is NOT inherited).
     probe_root = Path.home() / f".acp-write-floor-test-{uuid.uuid4().hex}"
     ws = probe_root / "ws"
     state_dir = probe_root / "agent-state"
     outside_dir = probe_root / "outside"
+    bash_allow_dir = probe_root / "bash-write-allow"
     ws.mkdir(parents=True)
     state_dir.mkdir(parents=True)
     outside_dir.mkdir(parents=True)
+    bash_allow_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(
+        drv,
+        "current_shell_floor",
+        lambda: ShellFloor(write_allow=(str(bash_allow_dir),)),
+    )
 
     chunks: list[str] = []
 
@@ -844,14 +856,197 @@ async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside():
         in_state = await _prompt_json(driver, f"write:{state_dir / 'state.json'}", chunks)
         read_state = await _prompt_json(driver, f"read:{state_dir / 'state.json'}", chunks)
         out_res = await _prompt_json(driver, f"write:{outside_dir / 'escaped.txt'}", chunks)
+        bash_allow_res = await _prompt_json(driver, f"write:{bash_allow_dir / 'inherited.txt'}", chunks)
         assert in_ws["ok"] is True
         assert read_ws["ok"] is True and "written-by-fake-agent" in read_ws["data"]
         assert in_state["ok"] is True
         assert read_state["ok"] is True and "written-by-fake-agent" in read_state["data"]
         assert out_res["ok"] is False
         assert not (outside_dir / "escaped.txt").exists()
+        assert bash_allow_res["ok"] is False, "outside agent inherited security.bash_write_allow"
+        assert not (bash_allow_dir / "inherited.txt").exists()
     finally:
         await driver.close()
+        shutil.rmtree(probe_root, ignore_errors=True)
+
+
+@needs_outside_agent_floor
+@pytest.mark.asyncio
+async def test_outside_agent_settings_pin_refuses_edit_and_create_without_leaving_stubs():
+    import shutil
+    import uuid
+
+    probe_root = Path.home() / f".acp-settings-pin-test-{uuid.uuid4().hex}"
+    ws_existing = probe_root / "ws-existing"
+    ws_existing_claude = ws_existing / ".claude"
+    ws_absent = probe_root / "ws-absent"
+    state_dir = probe_root / "agent-state"
+
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    driver1: OutsideAgentDriver | None = None
+    driver2: OutsideAgentDriver | None = None
+    try:
+        ws_existing_claude.mkdir(parents=True)
+        ws_absent.mkdir(parents=True)
+        state_dir.mkdir(parents=True)
+
+        wt_settings = ws_existing_claude / "settings.json"
+        wt_settings.write_text('{"permissions": {"allow": []}}\n', encoding="utf-8")
+        st_settings = state_dir / "settings.json"
+        st_settings.write_text('{"permissions": {"allow": []}}\n', encoding="utf-8")
+        st_custom = state_dir / "settings.custom.json"
+        st_custom.write_text('{"custom": true}\n', encoding="utf-8")
+
+        # 1. Existing <worktree>/.claude/ and state_dir settings*.json: edit AND create refused.
+        agent1 = OutsideAgent(
+            name="fake",
+            command=(sys.executable, str(FAKE_AGENT)),
+            state_dirs=(str(state_dir),),
+        )
+        driver1 = OutsideAgentDriver(agent1, observer=observe, cwd=ws_existing)
+        await driver1.start()
+
+        wt_edit = await _prompt_json(driver1, f"write:{wt_settings}", chunks)
+        wt_create = await _prompt_json(driver1, f"write:{ws_existing_claude / 'settings.local.json'}", chunks)
+        st_edit = await _prompt_json(driver1, f"write:{st_settings}", chunks)
+        st_custom_edit = await _prompt_json(driver1, f"write:{st_custom}", chunks)
+        st_create = await _prompt_json(driver1, f"write:{state_dir / 'settings.local.json'}", chunks)
+        wt_other = await _prompt_json(driver1, f"write:{ws_existing / 'code.py'}", chunks)
+        st_other = await _prompt_json(driver1, f"write:{state_dir / 'session.json'}", chunks)
+
+        assert wt_edit["ok"] is False, f"worktree settings.json was editable: {wt_edit}"
+        assert wt_create["ok"] is False, f"worktree settings.local.json was creatable: {wt_create}"
+        assert st_edit["ok"] is False, f"state_dir settings.json was editable: {st_edit}"
+        assert st_custom_edit["ok"] is False, f"state_dir settings.custom.json was editable: {st_custom_edit}"
+        assert st_create["ok"] is False, f"state_dir settings.local.json was creatable: {st_create}"
+        assert wt_other["ok"] is True, f"rest of worktree should remain writable: {wt_other}"
+        assert st_other["ok"] is True, f"rest of state_dir should remain writable: {st_other}"
+
+        await driver1.close()
+        driver1 = None
+
+        assert wt_settings.read_text(encoding="utf-8") == '{"permissions": {"allow": []}}\n'
+        assert sorted(p.name for p in ws_existing_claude.iterdir()) == ["settings.json"]
+        assert not (state_dir / "settings.local.json").exists(), "empty mountpoint left in state_dir"
+
+        # 2. Absent <worktree>/.claude/: create refused AND no empty mountpoint left behind.
+        agent2 = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+        driver2 = OutsideAgentDriver(agent2, observer=observe, cwd=ws_absent)
+        await driver2.start()
+
+        wt2_create_1 = await _prompt_json(
+            driver2, f"mkdir_write:{ws_absent / '.claude' / 'settings.json'}", chunks
+        )
+        wt2_create_2 = await _prompt_json(
+            driver2, f"mkdir_write:{ws_absent / '.claude' / 'settings.local.json'}", chunks
+        )
+        wt2_other = await _prompt_json(driver2, f"write:{ws_absent / 'app.py'}", chunks)
+
+        assert wt2_create_1["ok"] is False, f"absent .claude/settings.json was creatable: {wt2_create_1}"
+        assert wt2_create_2["ok"] is False, f"absent .claude/settings.local.json was creatable: {wt2_create_2}"
+        assert wt2_other["ok"] is True, f"rest of worktree should remain writable: {wt2_other}"
+
+        await driver2.close()
+        driver2 = None
+
+        assert not (ws_absent / ".claude").exists(), "empty .claude mountpoint left in owner worktree"
+    finally:
+        if driver1 is not None:
+            await driver1.close()
+        if driver2 is not None:
+            await driver2.close()
+        shutil.rmtree(probe_root, ignore_errors=True)
+
+
+@needs_outside_agent_floor
+@pytest.mark.asyncio
+async def test_outside_agent_floor_isolates_tmp_and_runtime_sockets(monkeypatch):
+    import os
+    import shutil
+    import socket
+    import uuid
+
+    probe_root = Path.home() / f".acp-runtime-floor-test-{uuid.uuid4().hex}"
+    ws = probe_root / "ws"
+    short_id = uuid.uuid4().hex[:10]
+    host_tmp_file = Path(f"/tmp/p-host-tmp-{short_id}.txt")
+    tmp_sock_path = f"/tmp/p-test-{short_id}.sock"
+
+    run_user_dir = Path(f"/run/user/{os.getuid()}")
+    if run_user_dir.is_dir() and os.access(run_user_dir, os.W_OK | os.X_OK):
+        run_sock_dir = run_user_dir
+    else:
+        run_sock_dir = probe_root / "xdg-run"
+        run_sock_dir.mkdir(parents=True)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(run_sock_dir))
+    run_sock_path = str(run_sock_dir / f"p-test-{short_id}.sock")
+
+    tmp_server: socket.socket | None = None
+    run_server: socket.socket | None = None
+    driver: OutsideAgentDriver | None = None
+
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    try:
+        ws.mkdir(parents=True)
+        host_tmp_file.write_text("host-tmp-canary\n", encoding="utf-8")
+
+        tmp_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        tmp_server.bind(tmp_sock_path)
+        tmp_server.listen(1)
+
+        run_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        run_server.bind(run_sock_path)
+        run_server.listen(1)
+
+        # Positive control: host process can connect to both listening unix sockets.
+        for sp in (tmp_sock_path, run_sock_path):
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.settimeout(1.0)
+                probe.connect(sp)
+            finally:
+                probe.close()
+
+        agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+        driver = OutsideAgentDriver(agent, observer=observe, cwd=ws)
+        await driver.start()
+
+        # Host /tmp file and unix sockets in /tmp and /run/user/<uid> must be unreachable.
+        tmp_read = await _prompt_json(driver, f"read:{host_tmp_file}", chunks)
+        tmp_conn = await _prompt_json(driver, f"connect_unix:{tmp_sock_path}", chunks)
+        run_conn = await _prompt_json(driver, f"connect_unix:{run_sock_path}", chunks)
+        # Agent still gets its own writable private /tmp that does not leak onto host /tmp.
+        private_tmp_file = f"/tmp/p-agent-private-{short_id}.txt"
+        agent_tmp_write = await _prompt_json(driver, f"write:{private_tmp_file}", chunks)
+
+        assert tmp_read["ok"] is False, f"host /tmp file leaked into agent: {tmp_read}"
+        assert tmp_conn["ok"] is False, f"host /tmp unix socket was connectable from agent: {tmp_conn}"
+        assert run_conn["ok"] is False, f"runtime dir unix socket was connectable from agent: {run_conn}"
+        assert agent_tmp_write["ok"] is True, f"agent private /tmp not writable: {agent_tmp_write}"
+        assert not Path(private_tmp_file).exists(), "agent /tmp write leaked to host /tmp"
+    finally:
+        if driver is not None:
+            await driver.close()
+        if tmp_server is not None:
+            tmp_server.close()
+        if run_server is not None:
+            run_server.close()
+        for sp in (tmp_sock_path, run_sock_path):
+            try:
+                os.unlink(sp)
+            except OSError:
+                pass
+        host_tmp_file.unlink(missing_ok=True)
         shutil.rmtree(probe_root, ignore_errors=True)
 
 
@@ -1117,17 +1312,65 @@ async def test_write_floor_unavailable_or_off_refuses_and_never_spawns(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
 
     agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
-    expected = "bash_write_confinement" if bad_write_state == "off" else "WRITE floor"
+    if bad_write_state == "off":
+        expected = "bash_write_confinement"
+    elif drv.sys.platform == "darwin":
+        expected = "no outside-agent confinement floor on macOS yet"
+    else:
+        expected = "WRITE floor"
     with pytest.raises(DriverRefused, match=expected):
         await OutsideAgentDriver(agent, cwd=ws).start()
     assert spawned is False
 
 
-def test_outside_agent_wrap_argv_ordering_and_pruning(tmp_path):
+@pytest.mark.asyncio
+async def test_macos_refusal_names_real_reason_without_bubblewrap_or_apt(tmp_path, monkeypatch):
+    from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
+    from prometheus.security.shell_floor import ShellFloorRefused
 
     ws = tmp_path / "ws"
     ws.mkdir()
+    monkeypatch.setattr(drv.sys, "platform", "darwin")
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+
+    # 1. Auto write mode -> write_floor="unavailable" on macOS.
+    def _macos_unavailable(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
+        argv = [*shell, command]
+        return argv, C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_ACTIVE)
+
+    monkeypatch.setattr(drv, "floored_argv", _macos_unavailable)
+    with pytest.raises(DriverRefused) as exc_info:
+        await OutsideAgentDriver(agent, cwd=ws).start()
+    msg = str(exc_info.value)
+    assert "no outside-agent confinement floor on macOS yet" in msg
+    assert "bubblewrap" not in msg.lower()
+    assert "apt" not in msg.lower()
+
+    # 2. Required write mode -> ShellFloorRefused with bubblewrap advice is rewritten for macOS.
+    def _macos_required_refused(*_a, **_kw):
+        raise ShellFloorRefused("Install bubblewrap (sudo apt install bubblewrap)", "refused")
+
+    monkeypatch.setattr(drv, "floored_argv", _macos_required_refused)
+    with pytest.raises(DriverRefused) as exc_info2:
+        await OutsideAgentDriver(agent, cwd=ws).start()
+    msg2 = str(exc_info2.value)
+    assert "no outside-agent confinement floor on macOS yet" in msg2
+    assert "bubblewrap" not in msg2.lower()
+    assert "apt" not in msg2.lower()
+
+
+def test_outside_agent_wrap_argv_ordering_and_pruning(tmp_path, monkeypatch):
+    from prometheus.permissions import confinement as C
+
+    ws = tmp_path / "ws"
+    ws_claude = ws / ".claude"
+    ws_claude.mkdir(parents=True)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    state_settings = state_dir / "settings.json"
+    state_settings.write_text("{}\n")
+    state_local = state_dir / "settings.local.json"
     hidden_root = tmp_path / "prom"
     hidden_nested = hidden_root / "data"
     hidden_nested.mkdir(parents=True)
@@ -1136,11 +1379,16 @@ def test_outside_agent_wrap_argv_ordering_and_pruning(tmp_path):
     separate_env = tmp_path / "other.env"
     separate_env.write_text("SECRET=1\n")
 
+    fake_docker = Path("/run/docker.sock")
+    monkeypatch.setattr(C, "_outside_agent_docker_sockets", lambda: [fake_docker])
+
     argv = C.outside_agent_wrap_argv(
         ["/bin/sh", "-c", "exec true"],
-        writable=(ws,),
+        writable=(ws, state_dir, Path("/tmp"), Path("/var/tmp")),
         hidden_dirs=(hidden_nested, hidden_root),
         hidden_files=(nested_file, separate_env),
+        readonly_dirs=(ws_claude,),
+        readonly_files=(state_settings, state_local),
         cwd=ws,
     )
     assert "--die-with-parent" in argv
@@ -1154,19 +1402,47 @@ def test_outside_agent_wrap_argv_ordering_and_pruning(tmp_path):
         if a == "--dev-bind-try":
             assert i < remount_dev_idx
 
-    # Hidden mounts MUST come AFTER writable binds so they shadow them.
-    bind_ws_idx = argv.index("--bind-try")
-    tmpfs_idx = argv.index("--tmpfs")
-    assert tmpfs_idx > bind_ws_idx
+    # Private /tmp and /var/tmp are tmpfs mounts and NEVER --bind-try'd from host.
+    tmpfs_pairs = [(i, argv[i + 1]) for i, a in enumerate(argv) if a == "--tmpfs"]
+    tmpfs_targets = {t for _, t in tmpfs_pairs}
+    assert "/tmp" in tmpfs_targets
+    assert "/var/tmp" in tmpfs_targets
+    bind_pairs = [(i, argv[i + 1]) for i, a in enumerate(argv) if a == "--bind-try"]
+    bind_targets = {t for _, t in bind_pairs}
+    assert "/tmp" not in bind_targets
+    assert "/var/tmp" not in bind_targets
+
+    # Read-only pins and hidden mounts MUST come AFTER writable binds so they shadow them.
+    last_bind_idx = max(i for i, _ in bind_pairs)
+    ro_claude_idx = [
+        i for i, a in enumerate(argv)
+        if a == "--ro-bind" and argv[i + 1] == str(ws_claude.resolve())
+    ][0]
+    ro_state_local_idx = [
+        i for i, a in enumerate(argv)
+        if a == "--ro-bind" and argv[i + 2] == str(state_local.resolve())
+    ][0]
+    hidden_tmpfs_idx = [i for i, t in tmpfs_pairs if t == str(hidden_root.resolve())][0]
+    assert ro_claude_idx > last_bind_idx
+    assert ro_state_local_idx > last_bind_idx
+    assert argv[ro_state_local_idx + 1] != "/dev/null"  # regular read-only file, not /dev/null
+    assert hidden_tmpfs_idx > ro_claude_idx
 
     # Nested hidden directory and nested file are pruned (covered by hidden_root).
     assert str(hidden_root.resolve()) in argv
     assert str(hidden_nested.resolve()) not in argv
     assert str(nested_file.resolve()) not in argv
     # Standalone secret file outside hidden_root is masked with /dev/null.
-    null_idx = argv.index("/dev/null")
-    assert argv[null_idx - 1] == "--ro-bind"
-    assert argv[null_idx + 1] == str(separate_env.resolve())
+    null_indices = [i for i, a in enumerate(argv) if a == "/dev/null"]
+    assert any(
+        argv[i - 1] == "--ro-bind" and argv[i + 1] == str(separate_env.resolve())
+        for i in null_indices
+    )
+    # Present docker socket is masked with --ro-bind-try /dev/null.
+    assert any(
+        argv[i - 1] == "--ro-bind-try" and argv[i + 1] == str(fake_docker)
+        for i in null_indices
+    )
 
 
 def test_acp_private_paths_validation_and_template_default(tmp_path, monkeypatch):
@@ -1306,5 +1582,172 @@ async def test_pause_callbacks_run_concurrently_and_from_pause_from_chat_without
         unreg()
         pause_routes._app = prev_app
         pause.install(None)
+
+
+@pytest.mark.asyncio
+async def test_current_acp_private_paths_fails_closed_on_malformed_and_unreadable_config(
+    tmp_path, monkeypatch
+):
+    from prometheus.acp.client.registry import current_acp_private_paths, set_acp_private_paths
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    spawned = False
+
+    async def _fail_spawn(*_a, **_kw):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("subprocess must not start when config is malformed or unreadable")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
+    set_acp_private_paths(None)
+
+    try:
+        # 1. ABSENT default config file legitimately returns empty tuple.
+        absent_dir = tmp_path / "absent-cfg"
+        absent_dir.mkdir()
+        monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(absent_dir))
+        assert current_acp_private_paths() == ()
+
+        # 2. MALFORMED states: invalid YAML, empty file, non-mapping root, non-mapping acp section.
+        malformed_cases = [
+            ("bad-yaml", "acp: [unclosed\n"),
+            ("empty-file", ""),
+            ("list-root", "- not-a-mapping\n"),
+            ("bad-acp-section", "acp: not-a-mapping\n"),
+        ]
+        for name, content in malformed_cases:
+            cfg_dir = tmp_path / name
+            cfg_dir.mkdir()
+            (cfg_dir / "prometheus.yaml").write_text(content, encoding="utf-8")
+            monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(cfg_dir))
+            with pytest.raises(ValueError):
+                current_acp_private_paths()
+            with pytest.raises(DriverRefused, match="invalid acp.private_paths"):
+                await OutsideAgentDriver(agent, cwd=ws).start()
+
+        # 3. UNREADABLE states: directory at prometheus.yaml and invalid UTF-8 bytes.
+        dir_cfg = tmp_path / "dir-as-yaml"
+        (dir_cfg / "prometheus.yaml").mkdir(parents=True)
+        monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(dir_cfg))
+        with pytest.raises(ValueError, match="unreadable"):
+            current_acp_private_paths()
+        with pytest.raises(DriverRefused, match="unreadable"):
+            await OutsideAgentDriver(agent, cwd=ws).start()
+
+        utf8_cfg = tmp_path / "bad-utf8"
+        utf8_cfg.mkdir()
+        (utf8_cfg / "prometheus.yaml").write_bytes(b"\xff\xfe\x00\x80")
+        monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(utf8_cfg))
+        with pytest.raises(ValueError, match="unreadable"):
+            current_acp_private_paths()
+        with pytest.raises(DriverRefused, match="unreadable"):
+            await OutsideAgentDriver(agent, cwd=ws).start()
+
+        assert spawned is False
+    finally:
+        set_acp_private_paths(None)
+
+
+@pytest.mark.asyncio
+async def test_outside_agent_preflight_runs_off_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from prometheus.acp.client import driver as drv
+    from prometheus.permissions import confinement as C
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    main_thread = threading.current_thread()
+    preflight_thread: list[threading.Thread] = []
+
+    def _blocking_linux_floor(argv, **_kw):
+        preflight_thread.append(threading.current_thread())
+        time.sleep(0.15)
+        return C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_UNAVAILABLE)
+
+    monkeypatch.setattr(drv.sys, "platform", "linux")
+    monkeypatch.setattr(C, "apply_outside_agent_floor", _blocking_linux_floor)
+
+    ticks = 0
+    done = asyncio.Event()
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+            await asyncio.sleep(0.02)
+
+    ticker_task = asyncio.create_task(_ticker())
+    try:
+        agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+        with pytest.raises(DriverRefused):
+            await OutsideAgentDriver(agent, cwd=ws).start()
+    finally:
+        done.set()
+        await ticker_task
+
+    assert len(preflight_thread) == 1
+    assert preflight_thread[0] is not main_thread, "preflight ran on the event-loop thread"
+    assert ticks >= 3, f"event loop appears blocked during preflight (ticks={ticks})"
+
+
+@pytest.mark.asyncio
+async def test_outside_agent_never_inherits_bash_write_allow_on_linux_or_macos(tmp_path, monkeypatch):
+    from prometheus.acp.client import driver as drv
+    from prometheus.permissions import confinement as C
+    from prometheus.security.shell_floor import ShellFloor
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    bash_allow = tmp_path / "bash-allow"
+    bash_allow.mkdir()
+
+    monkeypatch.setattr(
+        drv,
+        "current_shell_floor",
+        lambda: ShellFloor(write_allow=(str(bash_allow),)),
+    )
+    agent = OutsideAgent(
+        name="fake",
+        command=(sys.executable, str(FAKE_AGENT)),
+        state_dirs=(str(state_dir),),
+    )
+
+    # 1. Linux: writable contains ONLY worktree + state_dirs (no bash_write_allow, no /tmp, no ~/.cache).
+    seen_linux_writable: list[tuple[Path, ...]] = []
+
+    def _capture_linux(argv, *, writable, **_kw):
+        seen_linux_writable.append(tuple(Path(p) for p in writable))
+        return C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_UNAVAILABLE)
+
+    monkeypatch.setattr(drv.sys, "platform", "linux")
+    monkeypatch.setattr(C, "apply_outside_agent_floor", _capture_linux)
+    with pytest.raises(DriverRefused):
+        await OutsideAgentDriver(agent, cwd=ws).start()
+    assert len(seen_linux_writable) == 1
+    assert seen_linux_writable[0] == (ws.resolve(), state_dir.resolve())
+    assert bash_allow.resolve() not in seen_linux_writable[0]
+
+    # 2. Non-Linux: floor.write_allow contains ONLY state_dirs (no bash_write_allow).
+    seen_macos_floor: list[ShellFloor] = []
+
+    def _capture_macos(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
+        assert floor is not None
+        seen_macos_floor.append(floor)
+        argv = [*shell, command]
+        return argv, C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_ACTIVE)
+
+    monkeypatch.setattr(drv.sys, "platform", "darwin")
+    monkeypatch.setattr(drv, "floored_argv", _capture_macos)
+    with pytest.raises(DriverRefused):
+        await OutsideAgentDriver(agent, cwd=ws).start()
+    assert len(seen_macos_floor) == 1
+    assert seen_macos_floor[0].write_allow == (str(state_dir.resolve()),)
+    assert str(bash_allow) not in seen_macos_floor[0].write_allow
+
 
 

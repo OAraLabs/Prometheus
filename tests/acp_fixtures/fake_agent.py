@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -38,6 +39,25 @@ def _handle_prompt(text: str) -> dict:
             return {"ok": True}
         except OSError as exc:
             return {"ok": False, "error": type(exc).__name__, "errno": exc.errno}
+    if text.startswith("mkdir_write:"):
+        target = Path(text[len("mkdir_write:") :])
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("written-by-fake-agent\n", encoding="utf-8")
+            return {"ok": True}
+        except OSError as exc:
+            return {"ok": False, "error": type(exc).__name__, "errno": exc.errno}
+    if text.startswith("connect_unix:"):
+        sock_path = text[len("connect_unix:") :]
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(1.0)
+            s.connect(sock_path)
+            return {"ok": True}
+        except OSError as exc:
+            return {"ok": False, "error": type(exc).__name__, "errno": exc.errno}
+        finally:
+            s.close()
     if text.startswith("scan_proc:"):
         rest = text[len("scan_proc:") :]
         daemon_pid_str, _, canary = rest.partition(":")

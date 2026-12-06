@@ -276,18 +276,30 @@ def set_acp_private_paths(paths: Sequence[str | Path] | None) -> None:
 def current_acp_private_paths() -> tuple[str, ...]:
     """Return the active ``acp.private_paths`` from daemon state or loaded config.
 
-    Raises :class:`ValueError` if ``acp.private_paths`` in config is malformed
-    so callers fail closed instead of launching without private-path hiding.
+    Raises :class:`ValueError` if the config file is unreadable/malformed or if
+    ``acp.private_paths`` in config is invalid so callers fail closed instead of
+    launching with the default empty list.
     """
     if _configured_private_paths is not None:
         return _configured_private_paths
     from prometheus.config.defaults import resolve_config_path
-    from prometheus.config.load import load_config_file
+    from prometheus.config.load import ERROR_STATES, load_config_file
 
     loaded = load_config_file(
         resolve_config_path(),
         subsystem="acp_private_paths",
-        substituting="the shipped acp.private_paths default (empty list)",
+        substituting="refusing outside-agent launch (config unreadable or malformed)",
         explicit=False,
     )
+    if loaded.state in ERROR_STATES:
+        raise ValueError(
+            f"config file {loaded.path} is {loaded.state} "
+            f"({loaded.detail or 'cannot verify acp.private_paths'})"
+        )
+    if loaded.ok:
+        raw_acp = loaded.data.get("acp")
+        if raw_acp is not None and not isinstance(raw_acp, Mapping):
+            raise ValueError(
+                f"acp section in {loaded.path} must be a mapping, got {type(raw_acp).__name__}"
+            )
     return private_paths_from_config({"acp": loaded.section("acp")})
