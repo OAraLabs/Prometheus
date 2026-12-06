@@ -1913,8 +1913,8 @@ def _probe_outside_agent_floor() -> tuple[bool, str]:
                 f'else echo WRITE_BLOCKED; fi; '
                 f'if printf y > "{inside}/probe" 2>/dev/null; then echo INSIDE_OK; '
                 f'else echo INSIDE_BLOCKED; fi; '
-                f'if [ -r "/proc/{host_pid}/environ" ]; then echo PROC_LEAK; '
-                f'else echo PID_ISOLATED; fi'
+                f'if [ "$$" -le 2 ] && ( [ "{host_pid}" -le 2 ] || [ ! -r "/proc/{host_pid}/environ" ] ); '
+                f'then echo PID_ISOLATED; else echo PROC_LEAK; fi'
             )
             argv = outside_agent_wrap_argv(
                 ["/bin/sh", "-c", script],

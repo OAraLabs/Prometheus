@@ -243,15 +243,18 @@ def validate_private_paths(raw: Any) -> tuple[tuple[str, ...] | None, str | None
 
 
 def private_paths_from_config(config: Mapping[str, Any] | None) -> tuple[str, ...]:
-    """Read ``acp.private_paths`` (default ``[]``). Invalid lists log and fail closed."""
+    """Read and validate ``acp.private_paths`` (default ``[]``).
+
+    Raises :class:`ValueError` on malformed config (fail closed so a typo
+    never silently drops the operator's hidden paths).
+    """
     section = (config or {}).get("acp")
     if not isinstance(section, Mapping):
         return ()
     raw = section.get("private_paths", [])
     paths, err = validate_private_paths(raw)
     if err is not None or paths is None:
-        log.warning("acp.private_paths ignored (invalid): %s", err)
-        return ()
+        raise ValueError(err or "invalid acp.private_paths")
     return paths
 
 
@@ -271,19 +274,20 @@ def set_acp_private_paths(paths: Sequence[str | Path] | None) -> None:
 
 
 def current_acp_private_paths() -> tuple[str, ...]:
-    """Return the active ``acp.private_paths`` from daemon state or loaded config."""
+    """Return the active ``acp.private_paths`` from daemon state or loaded config.
+
+    Raises :class:`ValueError` if ``acp.private_paths`` in config is malformed
+    so callers fail closed instead of launching without private-path hiding.
+    """
     if _configured_private_paths is not None:
         return _configured_private_paths
-    try:
-        from prometheus.config.load import load_config_file
-        from prometheus.config.resolve import resolve_config_path
+    from prometheus.config.defaults import resolve_config_path
+    from prometheus.config.load import load_config_file
 
-        loaded = load_config_file(
-            resolve_config_path(),
-            subsystem="acp_private_paths",
-            substituting="the shipped acp.private_paths default (empty list)",
-            explicit=False,
-        )
-    except Exception:  # noqa: BLE001 - fall back to default empty list when config is absent
-        return ()
+    loaded = load_config_file(
+        resolve_config_path(),
+        subsystem="acp_private_paths",
+        substituting="the shipped acp.private_paths default (empty list)",
+        explicit=False,
+    )
     return private_paths_from_config({"acp": loaded.section("acp")})

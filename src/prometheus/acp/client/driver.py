@@ -149,7 +149,7 @@ def _outside_agent_hidden_targets(
     )
     hidden_files: list[Path] = []
     for pattern in file_patterns:
-        for match in sorted(_glob.glob(pattern)):
+        for match in sorted(_glob.glob(pattern, include_hidden=True)):
             p = Path(match)
             if p.is_file() and p not in hidden_files:
                 hidden_files.append(p)
@@ -292,11 +292,13 @@ class OutsideAgentDriver:
         if self._agent.command[0].startswith("-"):
             raise DriverRefused(f"outside agent {self._agent.name!r} command[0] must not start with '-'")
 
-        raw_private = (
-            [str(p) for p in self._private_paths]
-            if self._private_paths is not None
-            else list(current_acp_private_paths())
-        )
+        if self._private_paths is not None:
+            raw_private = [str(p) for p in self._private_paths]
+        else:
+            try:
+                raw_private = list(current_acp_private_paths())
+            except ValueError as exc:
+                raise DriverRefused(f"invalid acp.private_paths in config: {exc}") from exc
         validated_private, private_err = validate_private_paths(raw_private)
         if private_err is not None or validated_private is None:
             raise DriverRefused(f"invalid acp.private_paths: {private_err}")

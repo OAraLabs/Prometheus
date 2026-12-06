@@ -699,11 +699,14 @@ async def test_outside_agent_floor_hides_secrets_and_private_paths():
     private_secret = private_dir / "secret.txt"
     private_secret.write_text("private-path-canary-secret\n", encoding="utf-8")
 
-    # Individual secret file matching ~/.config/*/*env outside ~/.config/prometheus.
+    # Individual secret files matching ~/.config/*/*env (including dotfiles like .env)
+    # outside ~/.config/prometheus.
     other_cfg_dir = Path.home() / ".config" / f"acp-probe-{uuid.uuid4().hex}"
     other_cfg_dir.mkdir(parents=True, exist_ok=True)
     other_env_file = other_cfg_dir / "service.env"
     other_env_file.write_text("OTHER_ENV_CANARY=do-not-leak\n", encoding="utf-8")
+    dot_env_file = other_cfg_dir / ".env"
+    dot_env_file.write_text("DOT_ENV_CANARY=do-not-leak\n", encoding="utf-8")
 
     env_file = Path.home() / ".config" / "prometheus" / "env"
     memory_file = Path.home() / ".prometheus" / "MEMORY.md"
@@ -731,11 +734,12 @@ async def test_outside_agent_floor_hides_secrets_and_private_paths():
         for target in (env_file, memory_file, ssh_target, private_secret):
             res = await _prompt_json(driver, f"read:{target}", chunks)
             assert res["ok"] is False, f"outside-agent floor allowed reading {target}: {res}"
-        # Individual secret file matched by ~/.config/*/*env is masked with /dev/null (0 bytes).
-        masked = await _prompt_json(driver, f"read:{other_env_file}", chunks)
-        assert not masked["ok"] or masked.get("data", "") == "", (
-            f"outside-agent floor leaked {other_env_file}: {masked}"
-        )
+        # Individual secret files matched by ~/.config/*/*env (incl. .env) are masked with /dev/null (0 bytes).
+        for secret_file in (other_env_file, dot_env_file):
+            masked = await _prompt_json(driver, f"read:{secret_file}", chunks)
+            assert not masked["ok"] or masked.get("data", "") == "", (
+                f"outside-agent floor leaked {secret_file}: {masked}"
+            )
     finally:
         await driver.close()
         shutil.rmtree(probe_root, ignore_errors=True)
@@ -1133,9 +1137,15 @@ def test_outside_agent_wrap_argv_ordering_and_pruning(tmp_path):
     assert argv[null_idx + 1] == str(separate_env.resolve())
 
 
-def test_acp_private_paths_validation_and_template_default(tmp_path):
+def test_acp_private_paths_validation_and_template_default(tmp_path, monkeypatch):
     import yaml
-    from prometheus.acp.client.registry import private_paths_from_config, validate_private_paths
+    from prometheus.acp.client.driver import _outside_agent_hidden_targets
+    from prometheus.acp.client.registry import (
+        current_acp_private_paths,
+        private_paths_from_config,
+        set_acp_private_paths,
+        validate_private_paths,
+    )
 
     template = Path(__file__).parent.parent / "config" / "prometheus.yaml.default"
     cfg = yaml.safe_load(template.read_text())
@@ -1150,6 +1160,50 @@ def test_acp_private_paths_validation_and_template_default(tmp_path):
     for bad in ("/", "~", "relative/path", ""):
         paths, err = validate_private_paths([bad])
         assert paths is None and err is not None
+        with pytest.raises(ValueError):
+            private_paths_from_config({"acp": {"private_paths": [bad]}})
+
+    # Verify current_acp_private_paths() loads acp.private_paths from a real prometheus.yaml.
+    cfg_dir = tmp_path / "prom-cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "prometheus.yaml").write_text(
+        f"acp:\n  private_paths:\n    - {priv}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(cfg_dir))
+    set_acp_private_paths(None)
+    assert current_acp_private_paths() == (str(priv.resolve()),)
+
+    # Verify _outside_agent_hidden_targets matches dotfile .env under ~/.config/*/.
+    fake_home = tmp_path / "home"
+    dot_env = fake_home / ".config" / "myapp" / ".env"
+    dot_env.parent.mkdir(parents=True)
+    dot_env.write_text("SECRET=1\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    _, hidden_files = _outside_agent_hidden_targets(())
+    assert dot_env.resolve() in {p.resolve() for p in hidden_files}
+
+
+@pytest.mark.asyncio
+async def test_malformed_acp_private_paths_in_config_fails_closed(tmp_path, monkeypatch):
+    from prometheus.acp.client.registry import set_acp_private_paths
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    valid_priv = tmp_path / "vault"
+    valid_priv.mkdir()
+    cfg_dir = tmp_path / "bad-cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "prometheus.yaml").write_text(
+        f"acp:\n  private_paths:\n    - {valid_priv}\n    - relative/typo\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(cfg_dir))
+    set_acp_private_paths(None)
+
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    with pytest.raises(DriverRefused, match="invalid acp.private_paths"):
+        await OutsideAgentDriver(agent, cwd=ws).start()
 
 
 @pytest.mark.asyncio
