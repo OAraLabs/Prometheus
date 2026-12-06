@@ -77,6 +77,15 @@ is true (e.g. `gemma-4` with an mmproj). The pipeline refuses to run a
 text-only model unless forced. As open VLMs improve, quality improves by
 editing config — not code.
 
+**Keyframes stay on your machine by default.** A keyframe is a picture of
+the recorded screen. With no `vision_model` set, video ingestion uses the
+local model the template names (`llama_cpp` at `http://localhost:8080`). If
+you point it at a hosted model (a cloud provider, or a server outside your
+own network), every keyframe is uploaded to it, and Prometheus says so: a
+WARNING at boot, a `Video ingest` row in `oara doctor`, the destination named
+in the `POST /api/learning/video-ingest` answer (`frames_go_to`), and a
+WARNING line from `oara ingest-video`.
+
 Vision output is *interpretation, not ground truth* (SkillForge's real
 corpus accuracy was 56%, dominated by hallucinated steps), so
 vision-derived skills **never** auto-persist. They land in

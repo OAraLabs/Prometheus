@@ -52,11 +52,23 @@ def test_video_ingest_disabled_by_default(tmp_path: Path):
     assert "disabled" in resp.json()["error"]
 
 
-def test_video_ingest_requires_model(tmp_path: Path):
+def test_video_ingest_without_a_vision_model_uses_the_local_default(tmp_path: Path, monkeypatch):
+    """No vision_model block: the template's LOCAL model, never a 503 and never a hosted one."""
+    seen = {}
+
+    async def fake_pipeline(source, *, vision_model_cfg, force=False, **kwargs):
+        seen["cfg"] = vision_model_cfg
+        return {"status": "error", "error": "stop here"}
+
+    monkeypatch.setattr(
+        "prometheus.learning.video_ingest.pipeline.ingest_video_to_skill", fake_pipeline)
     app = _make_app(tmp_path, model="")
-    resp = TestClient(app).post("/api/learning/video-ingest", json={"source": "x.mp4"})
-    assert resp.status_code == 503
-    assert "vision model" in resp.json()["error"]
+    with TestClient(app) as client:
+        resp = client.post("/api/learning/video-ingest", json={"source": "x.mp4"})
+    assert resp.status_code == 200
+    assert resp.json()["frames_go_to"]["kind"] == "local"
+    assert seen["cfg"]["provider"] == "llama_cpp"
+    assert seen["cfg"]["base_url"].startswith("http://localhost")
 
 
 def test_video_ingest_requires_source(tmp_path: Path):

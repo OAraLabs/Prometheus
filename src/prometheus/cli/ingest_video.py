@@ -22,8 +22,9 @@ async def _run_ingest(args, config: dict) -> int:
     from prometheus.learning.skill_drafts import SkillDraftStore
     from prometheus.learning.video_ingest.pipeline import ingest_video_to_skill
 
-    vi_cfg = (config.get("learning", {}) or {}).get("video_ingest", {}) or {}
-    vision_model_cfg = dict(vi_cfg.get("vision_model") or {})
+    from prometheus.learning.video_ingest.destination import frames_destination, resolve_vision_model
+
+    vision_model_cfg = resolve_vision_model(config)
     if args.model:
         vision_model_cfg["model"] = args.model
     if args.base_url:
@@ -38,6 +39,11 @@ async def _run_ingest(args, config: dict) -> int:
 
     print(f"Ingesting {args.source} with {vision_model_cfg.get('provider', 'llama_cpp')}"
           f"/{vision_model_cfg['model']} ...")
+    destination = frames_destination(vision_model_cfg)
+    if destination.hosted:
+        print(f"WARNING: keyframes (pictures of the recorded screen) will be sent to a HOSTED vision "
+              f"model: {destination.describe()}. For a local one, pass --provider llama_cpp --base-url "
+              f"http://localhost:8080, or set learning.video_ingest.vision_model.")
 
     outcome = await ingest_video_to_skill(
         args.source,
