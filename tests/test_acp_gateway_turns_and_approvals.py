@@ -356,12 +356,19 @@ async def test_session_cancel_stops_active_turn_and_clears_queued_prompts(tmp_pa
 
 @pytest.mark.asyncio
 async def test_pause_everything_refuses_new_acp_turns(tmp_path: Path):
-    ran = False
+    ran: list[str] = []
 
     async def runner(session_id: str, prompt_text: str):
-        nonlocal ran
-        ran = True
-        yield (AssistantTextDelta(text="should not run"), None)
+        ran.append(prompt_text)
+        yield (AssistantTextDelta(text="resumed ok"), None)
+        yield (
+            AssistantTurnComplete(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text="resumed ok")]),
+                usage=None,
+                stop_reason=None,
+            ),
+            None,
+        )
 
     state = pause.PauseState(tmp_path / "pause.json")
     prev = pause.installed()
@@ -372,19 +379,375 @@ async def test_pause_everything_refuses_new_acp_turns(tmp_path: Path):
         ws = await _connect_and_init(world, world.client_a["token"])
         sid = (await _rpc(ws, 1, "session/new", {"cwd": str(tmp_path)}))[0]["result"]["sessionId"]
 
-        _, pre = await _rpc(ws, 2, "session/prompt", {
-            "sessionId": sid, "prompt": [{"type": "text", "text": "hello"}],
+        # While paused, session/prompt refuses BEFORE durable insert and does
+        # not poison the client's idempotencyKey.
+        resp, _ = await _rpc(ws, 2, "session/prompt", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "hello"}],
+            "idempotencyKey": "k-paused-retry",
         })
-        frames = pre + await _collect_until_idle(ws)
-        last = frames[-1]["params"]["update"]
-        assert last["state"] == "idle"
-        assert last["stopReason"] == "error"
-        assert "paused" in last["error"]["message"].lower()
-        assert ran is False
+        assert "error" in resp
+        assert "paused" in resp["error"]["message"].lower()
+        assert ran == []
+        assert world.store.get_all_messages(sid) == []
+
+        # After resume, retrying with the SAME idempotencyKey runs cleanly.
+        state.resume(by="owner")
+        resp2, pre2 = await _rpc(ws, 3, "session/prompt", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "hello"}],
+            "idempotencyKey": "k-paused-retry",
+        })
+        assert "result" in resp2
+        frames = pre2 + await _collect_until_idle(ws)
+        assert frames[-1]["params"]["update"]["stopReason"] == "end_turn"
+        assert ran == ["hello"]
         await ws.close()
     finally:
         await world.bridge.stop()
         pause.install(prev)
+
+
+@pytest.mark.asyncio
+async def test_pause_everything_cancels_active_acp_turn_and_withdraws_pending_approvals(tmp_path: Path):
+    """Pause Everything cancels an in-flight ACP turn (even while blocked on an
+    approval), drains queued prompts, and withdraws its pending approval."""
+    turn_started = asyncio.Event()
+    turn_cancelled = asyncio.Event()
+    ran_prompts: list[str] = []
+    req_holder: list[str] = []
+
+    async def runner(session_id: str, prompt_text: str):
+        ran_prompts.append(prompt_text)
+        turn_started.set()
+        try:
+            await world.queue.request_approval(
+                tool_name="write_file",
+                description="Write while pausing",
+                session_id=session_id,
+            )
+            yield (AssistantTextDelta(text="should never run"), None)
+        except asyncio.CancelledError:
+            turn_cancelled.set()
+            raise
+
+    state = pause.PauseState(tmp_path / "pause.json")
+    prev = pause.installed()
+    pause.install(state)
+    world = await _make_world(tmp_path, turn_runner=runner)
+    try:
+        ws = await _connect_and_init(world, world.client_a["token"])
+        sid = (await _rpc(ws, 1, "session/new", {"cwd": str(tmp_path)}))[0]["result"]["sessionId"]
+
+        await _rpc(ws, 2, "session/prompt", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "first"}],
+        })
+        await asyncio.wait_for(turn_started.wait(), timeout=3.0)
+        # Queue a second prompt while turn 1 is blocked on approval.
+        await _rpc(ws, 3, "session/prompt", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "queued-second"}],
+        })
+        await asyncio.sleep(0.1)
+        assert len(world.queue.pending) == 1
+        req_holder.append(next(iter(world.queue.pending)))
+
+        # Trigger Pause Everything (same mechanism pause_routes uses).
+        state.pause(by="owner", reason="emergency")
+        for task in pause.running_turn_tasks():
+            task.cancel()
+        await pause.run_pause_callbacks()
+
+        await asyncio.wait_for(turn_cancelled.wait(), timeout=3.0)
+        await asyncio.sleep(0.1)
+        assert ran_prompts == ["first"]
+        assert world.queue.pending == {}
+        finished = world.queue.finished(req_holder[0])
+        assert finished is not None and finished[0] == "withdrawn"
+        await ws.close()
+    finally:
+        await world.bridge.stop()
+        pause.install(prev)
+
+
+@pytest.mark.asyncio
+async def test_session_delete_mid_turn_awaits_teardown_and_stays_tombstoned(tmp_path: Path):
+    """Deleting a session mid-turn must await turn teardown before writing the
+    tombstone so late cleanup writes can never resurrect the deleted session."""
+    turn_started = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+
+    async def runner(session_id: str, prompt_text: str):
+        turn_started.set()
+        try:
+            await asyncio.sleep(30.0)
+            yield (AssistantTextDelta(text="never"), None)
+        finally:
+            # Simulate ws_server's persist_loop_result writing late rows on cancel.
+            await asyncio.sleep(0.05)
+            import time as _time
+            from prometheus.memory.lcm_types import MessagePart
+
+            world.store.insert_message(
+                MessagePart(
+                    session_id=session_id,
+                    role="assistant",
+                    content="late-cleanup-row",
+                    timestamp=_time.time(),
+                    provenance="assistant",
+                    is_trusted=True,
+                ),
+                append=True,
+            )
+            cleanup_finished.set()
+
+    world = await _make_world(tmp_path, turn_runner=runner)
+    try:
+        ws = await _connect_and_init(world, world.client_a["token"])
+        sid = (await _rpc(ws, 1, "session/new", {"cwd": str(tmp_path)}))[0]["result"]["sessionId"]
+        await _rpc(ws, 2, "session/prompt", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "long"}],
+        })
+        await asyncio.wait_for(turn_started.wait(), timeout=3.0)
+
+        del_resp, _ = await _rpc(ws, 3, "session/delete", {"sessionId": sid})
+        assert "result" in del_resp
+        assert cleanup_finished.is_set(), "session/delete returned before turn teardown finished"
+        # Tombstone must hold: resuming the deleted session returns -32002.
+        res_resp, _ = await _rpc(ws, 4, "session/resume", {"sessionId": sid, "cwd": str(tmp_path)})
+        assert res_resp["error"]["code"] == -32002
+        await ws.close()
+    finally:
+        await world.bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_session_cancel_followed_immediately_by_new_prompt_runs_second_prompt(tmp_path: Path):
+    """Sending session/prompt immediately after session/cancel must NOT lose
+    the second prompt to the cancelled worker's cleanup."""
+    first_started = asyncio.Event()
+    ran: list[str] = []
+
+    async def runner(session_id: str, prompt_text: str):
+        ran.append(prompt_text)
+        if prompt_text == "first":
+            first_started.set()
+            await asyncio.sleep(30.0)
+        yield (AssistantTextDelta(text=f"reply:{prompt_text}"), None)
+        yield (
+            AssistantTurnComplete(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text=f"reply:{prompt_text}")]),
+                usage=None,
+                stop_reason=None,
+            ),
+            None,
+        )
+
+    world = await _make_world(tmp_path, turn_runner=runner)
+    try:
+        ws = await _connect_and_init(world, world.client_a["token"])
+        sid = (await _rpc(ws, 1, "session/new", {"cwd": str(tmp_path)}))[0]["result"]["sessionId"]
+        await _rpc(ws, 2, "session/prompt", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "first"}],
+        })
+        await asyncio.wait_for(first_started.wait(), timeout=3.0)
+
+        # Send cancel notification immediately followed by a brand-new prompt.
+        await ws.send(json.dumps({
+            "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid},
+        }))
+        resp2, pre2 = await _rpc(ws, 3, "session/prompt", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "second"}],
+        })
+        assert "result" in resp2
+
+        # Collect updates until we see the second prompt complete cleanly.
+        collected = list(pre2)
+        deadline = asyncio.get_running_loop().time() + 5.0
+        saw_second_reply = False
+        while asyncio.get_running_loop().time() < deadline:
+            for f in collected:
+                u = (f.get("params") or {}).get("update") or {}
+                if u.get("sessionUpdate") == "agent_message_chunk":
+                    if "reply:second" in ((u.get("content") or {}).get("text") or ""):
+                        saw_second_reply = True
+                if saw_second_reply and u.get("sessionUpdate") == "state_update" and u.get("state") == "idle":
+                    break
+            else:
+                collected.append(json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0)))
+                continue
+            break
+        assert saw_second_reply is True
+        assert ran == ["first", "second"]
+        await ws.close()
+    finally:
+        await world.bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_requires_action_recovers_to_running_after_editor_and_beacon_approval(tmp_path: Path):
+    """After an editor allow_once OR Beacon approval following silence, the
+    session transitions requires_action -> running -> idle; on cancel, no
+    spurious running update is emitted before idle(cancelled)."""
+    async def runner(session_id: str, prompt_text: str):
+        res = await world.queue.request_approval(
+            tool_name="write_file",
+            description=f"Approve {prompt_text}",
+            session_id=session_id,
+        )
+        yield (AssistantTextDelta(text=f"result:{res.value}"), None)
+        yield (
+            AssistantTurnComplete(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text=f"result:{res.value}")]),
+                usage=None,
+                stop_reason=None,
+            ),
+            None,
+        )
+
+    world = await _make_world(tmp_path, turn_runner=runner, permission_timeout=0.15)
+    try:
+        ws = await _connect_and_init(world, world.client_a["token"])
+        sid = (await _rpc(ws, 1, "session/new", {"cwd": str(tmp_path)}))[0]["result"]["sessionId"]
+
+        # Case 1: Editor answers allow_once -> requires_action -> running -> idle.
+        _, pre = await _rpc(ws, 2, "session/prompt", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "editor-allow"}],
+        })
+        frames = list(pre)
+        perm_req = None
+        for _ in range(10):
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            if msg.get("method") == "session/request_permission":
+                perm_req = msg
+                break
+            frames.append(msg)
+        assert perm_req is not None
+        await ws.send(json.dumps({
+            "jsonrpc": "2.0",
+            "id": perm_req["id"],
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+        }))
+        frames += await _collect_until_idle(ws)
+        states = [
+            f["params"]["update"]["state"]
+            for f in frames
+            if f.get("method") == "session/update"
+            and f["params"]["update"].get("sessionUpdate") == "state_update"
+        ]
+        assert states == ["running", "requires_action", "running", "idle"], states
+
+        # Case 2: Editor stays silent past timeout; Beacon approves later -> running -> idle.
+        _, pre2 = await _rpc(ws, 3, "session/prompt", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "beacon-after-silence"}],
+        })
+        frames2 = list(pre2)
+        for _ in range(10):
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            if msg.get("method") == "session/request_permission":
+                break
+            frames2.append(msg)
+        await asyncio.sleep(0.25)  # past 0.15s permission timeout
+        req_id = next(iter(world.queue.pending))
+        assert await world.queue.approve(
+            req_id,
+            by=Approver(kind="device-token", id="beacon-1", name="Beacon"),
+            scope="once",
+        ) is True
+        frames2 += await _collect_until_idle(ws)
+        states2 = [
+            f["params"]["update"]["state"]
+            for f in frames2
+            if f.get("method") == "session/update"
+            and f["params"]["update"].get("sessionUpdate") == "state_update"
+        ]
+        assert states2 == ["running", "requires_action", "running", "idle"], states2
+
+        # Case 3: session/cancel while pending -> NO spurious "running" before idle(cancelled).
+        _, pre3 = await _rpc(ws, 4, "session/prompt", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "cancel-while-pending"}],
+        })
+        frames3 = list(pre3)
+        for _ in range(10):
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            if msg.get("method") == "session/request_permission":
+                break
+            frames3.append(msg)
+        await ws.send(json.dumps({
+            "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid},
+        }))
+        frames3 += await _collect_until_idle(ws)
+        states3 = [
+            (f["params"]["update"]["state"], f["params"]["update"].get("stopReason"))
+            for f in frames3
+            if f.get("method") == "session/update"
+            and f["params"]["update"].get("sessionUpdate") == "state_update"
+        ]
+        assert states3 == [("running", None), ("requires_action", None), ("idle", "cancelled")], states3
+        await ws.close()
+    finally:
+        await world.bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_forged_allow_always_and_cross_client_spoof_and_queues_withdraw(tmp_path: Path):
+    """Forged allow_always, cross-client spoofed JSON-RPC permission replies,
+    and ApprovalQueues.withdraw delegation."""
+    from prometheus.permissions.approval_queue import ApprovalQueues
+
+    world = await _make_world(tmp_path)
+    try:
+        ws_a = await _connect_and_init(world, world.client_a["token"])
+        ws_b = await _connect_and_init(world, world.client_b["token"])
+        sid_a = (await _rpc(ws_a, 1, "session/new", {"cwd": str(tmp_path)}))[0]["result"]["sessionId"]
+
+        approval_task = asyncio.create_task(
+            world.queue.request_approval(
+                tool_name="write_file",
+                description="Ordinary write for spoof test",
+                session_id=sid_a,
+                grant_file_path=str(tmp_path / "f.txt"),
+            )
+        )
+        perm_req = None
+        for _ in range(5):
+            msg = json.loads(await asyncio.wait_for(ws_a.recv(), timeout=3.0))
+            if msg.get("method") == "session/request_permission":
+                perm_req = msg
+                break
+        assert perm_req is not None
+
+        # Client B attempts to spoof a JSON-RPC response using Client A's rpc id.
+        await ws_b.send(json.dumps({
+            "jsonrpc": "2.0",
+            "id": perm_req["id"],
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+        }))
+        await asyncio.sleep(0.1)
+        assert not approval_task.done()
+
+        # Client A attempts to forge allow_always -> ignored (stays pending, zero grants).
+        await ws_a.send(json.dumps({
+            "jsonrpc": "2.0",
+            "id": perm_req["id"],
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow_always"}},
+        }))
+        await asyncio.sleep(0.1)
+        assert not approval_task.done()
+        assert world.gate._grants == []
+
+        # ApprovalQueues.withdraw delegates to the owning queue and returns False for unknown ids.
+        queues = ApprovalQueues(world.queue)
+        req_id = next(iter(world.queue.pending))
+        assert await queues.withdraw("unknown-id", why="test") is False
+        assert await queues.withdraw(req_id, why="test-withdraw") is True
+        assert await asyncio.wait_for(approval_task, timeout=3.0) is ApprovalResult.DENIED
+        finished = world.queue.finished(req_id)
+        assert finished is not None and finished[0] == "withdrawn"
+
+        await ws_a.close()
+        await ws_b.close()
+    finally:
+        await world.bridge.stop()
 
 
 # ---------------------------------------------------------------------------

@@ -221,7 +221,16 @@ class AcpConnection:
         self._pending_perm_rpcs: dict[framing.RequestId, asyncio.Future[Response]] = {}
         self._active_perm_tasks: dict[str, asyncio.Task[None]] = {}
         self._perm_sessions: dict[str, str] = {}
+        #: Sessions created, resumed, prompted, or prompted-for-permission on
+        #: THIS socket so multi-window disconnect only withdraws approvals for
+        #: sessions this socket actually touched.
+        self._touched_sessions: set[str] = set()
         self._closing = False
+        self._unregister_pause: Callable[[], None] | None = None
+        if self._turn_runner is not None:
+            from prometheus.engine import pause
+
+            self._unregister_pause = pause.register_on_pause(self._on_pause_everything)
 
     # -- entry points --------------------------------------------------------
 
@@ -263,6 +272,12 @@ class AcpConnection:
         if self._closing:
             return
         self._closing = True
+        if self._unregister_pause is not None:
+            try:
+                self._unregister_pause()
+            except Exception:
+                pass
+            self._unregister_pause = None
 
         # Clear queued prompts so no new turn can start during teardown.
         self._pending_prompts.clear()
@@ -294,9 +309,41 @@ class AcpConnection:
         self._active_perm_tasks.clear()
         self._perm_sessions.clear()
 
-        # Withdraw ordinary pending approvals belonging to this connection's
-        # sessions (never deny; leave critical requests untouched for Beacon).
-        await self._withdraw_owned_ordinary_pending(why="acp client disconnected")
+        # Withdraw ordinary pending approvals belonging to sessions touched on
+        # this socket (never deny; leave critical requests untouched for Beacon
+        # and leave another editor window's untouched sessions alone).
+        touched = set(self._touched_sessions)
+        if touched:
+            await self._withdraw_owned_ordinary_pending(
+                why="acp client disconnected",
+                sessions=touched,
+            )
+
+    async def _on_pause_everything(self) -> None:
+        """Pause Everything callback: drain queued prompts, cancel active turns,
+        and withdraw ordinary pending approvals for sessions on this socket."""
+        if self._closing:
+            return
+        self._pending_prompts.clear()
+        to_wait: list[asyncio.Task[Any]] = []
+        for sid in list(self._active_turns.keys()):
+            task = self._active_turns.pop(sid, None)
+            if task is not None and not task.done():
+                task.cancel()
+                to_wait.append(task)
+        for sid in list(self._session_workers.keys()):
+            worker = self._session_workers.pop(sid, None)
+            if worker is not None and not worker.done():
+                worker.cancel()
+                to_wait.append(worker)
+        if to_wait:
+            await asyncio.gather(*to_wait, return_exceptions=True)
+        touched = set(self._touched_sessions)
+        if touched:
+            await self._withdraw_owned_ordinary_pending(
+                why="daemon paused",
+                sessions=touched,
+            )
 
     # -- requests ------------------------------------------------------------
 
@@ -363,6 +410,7 @@ class AcpConnection:
             if not self._access.mint(self._scope, sid):
                 raise FrameError(INTERNAL_ERROR, "could not claim the new session")
             new = self._map.new_session({"cwd": new_req.cwd}, session_id=sid)
+            self._touched_sessions.add(sid)
             return new.model_dump(by_alias=True, exclude_none=True)
         if req.method == "session/list":
             listed = self._map.list_sessions(params)
@@ -385,10 +433,18 @@ class AcpConnection:
             self._owned_or_404(params)
             sid = params["sessionId"]
             await self._cancel_session(sid, why="acp session deleted")
+            self._touched_sessions.discard(sid)
             return self._map.delete_session(params).model_dump(by_alias=True, exclude_none=True)
         if req.method == "session/prompt":
             self._owned_or_404(params)
+            from prometheus.engine import pause
+
+            # Refuse BEFORE durable insert so a paused daemon neither mutates
+            # LCM history nor poisons the client's idempotencyKey.
+            if pause.current() is not None:
+                raise FrameError(INTERNAL_ERROR, "daemon is paused; resume before running turns")
             ins = self._map.insert_prompt(params)
+            self._touched_sessions.add(ins.session_id)
             if self._turn_runner is not None and not ins.duplicate and not self._closing:
                 self._enqueue_turn(ins.session_id, ins.text, ins.message_id)
             return {"messageId": ins.message_id}
@@ -401,6 +457,7 @@ class AcpConnection:
         sid = params.get("sessionId")
         resp, replay = self._map.resume_session(params)
         assert isinstance(sid, str)  # resume_session validated it
+        self._touched_sessions.add(sid)
         replaying = bool(params.get("replayFrom") is not None)
         if replaying:
             self._replaying.setdefault(sid, [])
@@ -464,9 +521,10 @@ class AcpConnection:
                 try:
                     await turn_task
                 except asyncio.CancelledError:
-                    # Explicit session/cancel or disconnect cancelled this turn;
-                    # drain any remaining queued prompts for the session.
-                    self._pending_prompts.pop(session_id, None)
+                    # _cancel_session / _on_pause_everything / close() already
+                    # drained pre-cancel queued prompts before cancelling this
+                    # worker. Do NOT pop _pending_prompts[session_id] here, so
+                    # a new session/prompt queued after cancel is never lost.
                     return
                 finally:
                     if self._active_turns.get(session_id) is turn_task:
@@ -475,39 +533,47 @@ class AcpConnection:
             current = asyncio.current_task()
             if self._session_workers.get(session_id) is current:
                 self._session_workers.pop(session_id, None)
-            if not self._pending_prompts.get(session_id):
-                self._pending_prompts.pop(session_id, None)
+                if not self._pending_prompts.get(session_id):
+                    self._pending_prompts.pop(session_id, None)
 
     async def _run_single_turn(self, session_id: str, prompt_text: str) -> None:
         assert self._turn_runner is not None
         from prometheus.engine import pause
 
-        if pause.current() is not None:
-            await self.live_update(session_id, {
-                "sessionUpdate": "state_update",
-                "state": "idle",
-                "stopReason": "error",
-                "error": {
-                    "code": INTERNAL_ERROR,
-                    "message": "daemon is paused; resume before running turns",
-                },
-            })
-            return
-
-        msg_id = f"acp-msg-{uuid.uuid4().hex[:12]}"
-        accumulated = ""
-        round_start = 0
-        stop_reason = "end_turn"
-        last_usage: Any = None
-        seen_tool_calls: dict[str, str] = {}
-
-        await self.live_update(session_id, {
-            "sessionUpdate": "state_update",
-            "state": "running",
-        })
-
+        # Register BEFORE checking pause.current() and BEFORE any await so
+        # pause_everything() cannot miss this task in the window between check
+        # and registration.
         tracked_task = pause.track_current_task_as_turn()
         try:
+            if pause.current() is not None:
+                self._pending_prompts.pop(session_id, None)
+                await self._withdraw_owned_ordinary_pending(
+                    why="daemon paused",
+                    session_id=session_id,
+                )
+                await self.live_update(session_id, {
+                    "sessionUpdate": "state_update",
+                    "state": "idle",
+                    "stopReason": "error",
+                    "error": {
+                        "code": INTERNAL_ERROR,
+                        "message": "daemon is paused; resume before running turns",
+                    },
+                })
+                return
+
+            msg_id = f"acp-msg-{uuid.uuid4().hex[:12]}"
+            accumulated = ""
+            round_start = 0
+            stop_reason = "end_turn"
+            last_usage: Any = None
+            seen_tool_calls: dict[str, str] = {}
+
+            await self.live_update(session_id, {
+                "sessionUpdate": "state_update",
+                "state": "running",
+            })
+
             async for item in self._turn_runner(session_id, prompt_text):
                 if isinstance(item, tuple) and len(item) == 2:
                     event, usage = item
@@ -622,7 +688,7 @@ class AcpConnection:
                 except Exception:
                     pass
             raise
-        except Exception as exc:
+        except Exception:
             logger.exception("ACP gateway: turn failed for %s", session_id)
             await self._withdraw_owned_ordinary_pending(
                 why="acp turn failed",
@@ -634,7 +700,7 @@ class AcpConnection:
                         "sessionUpdate": "state_update",
                         "state": "idle",
                         "stopReason": "error",
-                        "error": {"code": INTERNAL_ERROR, "message": str(exc)},
+                        "error": {"code": INTERNAL_ERROR, "message": "internal error"},
                     })
                 except Exception:
                     pass
@@ -643,19 +709,34 @@ class AcpConnection:
                 pause.untrack(tracked_task)
 
     async def _cancel_session(self, session_id: str, *, why: str) -> None:
+        """Cancel any active turn/worker for *session_id* and await full
+        teardown before returning, so neither ``session/delete`` (LCM tombstone)
+        nor an immediate follow-up ``session/prompt`` can race with cleanup."""
         self._pending_prompts.pop(session_id, None)
-        task = self._active_turns.get(session_id)
-        if task is not None and not task.done():
-            task.cancel()
-        else:
-            await self._withdraw_owned_ordinary_pending(why=why, session_id=session_id)
+        to_wait: list[asyncio.Task[Any]] = []
+        turn_task = self._active_turns.pop(session_id, None)
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+            to_wait.append(turn_task)
+        worker = self._session_workers.pop(session_id, None)
+        if worker is not None and not worker.done():
+            worker.cancel()
+            to_wait.append(worker)
+        if to_wait:
+            await asyncio.gather(*to_wait, return_exceptions=True)
+        await self._withdraw_owned_ordinary_pending(why=why, session_id=session_id)
 
     # -- A4-3: approval routing & disconnect withdrawal ----------------------
 
     async def on_approval_pending(self, action_or_payload: Any) -> None:
         """Route a pending ``ApprovalQueue`` action to this ACP client if it
         belongs to a session owned by this connection."""
-        if self._closing or self._approval_queue is None or not self._live():
+        if (
+            self._closing
+            or not self._initialized
+            or self._approval_queue is None
+            or not self._live()
+        ):
             return
         action = self._resolve_pending_action(action_or_payload)
         if action is None:
@@ -669,6 +750,7 @@ class AcpConnection:
         if not isinstance(req_id, str) or req_id in self._active_perm_tasks:
             return
 
+        self._touched_sessions.add(sid)
         self._perm_sessions[req_id] = sid
         task = asyncio.create_task(
             self._request_permission(action, sid),
@@ -679,16 +761,19 @@ class AcpConnection:
     async def on_approval_resolved(self, request_id: str, resolution: str = "") -> None:
         """Stop waiting on an ACP permission prompt once the request resolves
         elsewhere (e.g., approved/denied in Beacon, expired, or withdrawn)."""
-        _ = resolution
         task = self._active_perm_tasks.pop(request_id, None)
         sid = self._perm_sessions.pop(request_id, None)
-        if task is not None and not task.done():
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
             task.cancel()
+        turn_task = self._active_turns.get(sid) if sid is not None else None
         if (
             not self._closing
+            and resolution in ("approved", "denied")
             and sid is not None
-            and sid in self._active_turns
-            and not self._active_turns[sid].done()
+            and turn_task is not None
+            and not turn_task.done()
+            and not turn_task.cancelling()
         ):
             try:
                 await self.live_update(sid, {
@@ -774,19 +859,20 @@ class AcpConnection:
             resp = await asyncio.wait_for(fut, timeout=self._permission_timeout_seconds)
         except asyncio.TimeoutError:
             # §5(c): Client silent while socket is alive → stop waiting on the
-            # client and leave the request PENDING in Beacon. Silence is never
-            # a denial.
+            # client and leave the request PENDING in Beacon (keep _perm_sessions
+            # mapped so when Beacon resolves it, on_approval_resolved restores
+            # state="running"). Silence is never a denial.
             logger.info("ACP client silent on permission %s; leaving pending in Beacon", req_id)
             return
         except asyncio.CancelledError:
             return
         except Exception:
+            self._perm_sessions.pop(req_id, None)
             logger.debug("ACP permission prompt %s failed to send", req_id, exc_info=True)
             return
         finally:
             self._pending_perm_rpcs.pop(rpc_id, None)
             self._active_perm_tasks.pop(req_id, None)
-            self._perm_sessions.pop(req_id, None)
 
         if resp.error is not None or not isinstance(resp.result, dict):
             return
@@ -826,6 +912,14 @@ class AcpConnection:
         )
 
         if option_id == "allow_once":
+            # D13: defense-in-depth critical guard in the gateway (ApprovalQueue
+            # also enforces this unconditionally for by.kind == ACP).
+            if is_critical(live_action):
+                logger.warning(
+                    "ACP client attempted to approve critical request %s; leaving pending for Beacon",
+                    req_id,
+                )
+                return
             # Once-only, zero grants. ApprovalQueue.approve remains the ONE
             # enforcement site that refuses critical requests and lasting scopes.
             await self._approval_queue.approve(req_id, by=by, scope="once")
@@ -839,6 +933,7 @@ class AcpConnection:
         *,
         why: str,
         session_id: str | None = None,
+        sessions: set[str] | None = None,
     ) -> list[str]:
         """Withdraw ordinary pending approvals for owned sessions (never deny;
         critical requests are NEVER denied or withdrawn by disconnect)."""
@@ -860,6 +955,8 @@ class AcpConnection:
             if not isinstance(sid, str) or not is_acp_session(sid):
                 continue
             if session_id is not None and sid != session_id:
+                continue
+            if sessions is not None and sid not in sessions:
                 continue
             if not self._access.owns(self._scope, sid):
                 continue
