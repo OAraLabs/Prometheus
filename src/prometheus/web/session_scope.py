@@ -34,10 +34,12 @@ from typing import Any
 from prometheus.memory.session_kind import MACHINE_SESSION_IDS
 
 #: Namespaces the daemon writes into on its own account: the gateway adapters
-#: (``gateway.config.Platform``) and the managed coding runs (``coding:<task id>``).
+#: (``gateway.config.Platform``), the managed coding runs (``coding:<task id>``)
+#: and the ACP agent gateway (``acp:<uuid>``, minted by acp/gateway.py — not a
+#: messaging Platform, so it is named here directly).
 #: A device cannot claim an id here, even one that does not exist yet.
 #: ``tests/test_device_session_scoping_rest.py`` pins this to ``Platform``.
-DAEMON_GATEWAYS = frozenset({"telegram", "slack", "discord", "cli", "api", "coding"})
+DAEMON_GATEWAYS = frozenset({"telegram", "slack", "discord", "cli", "api", "coding", "acp"})
 
 
 @dataclass(frozen=True)
@@ -180,6 +182,12 @@ class SessionAccess:
         if names_a_present_person(session_id):
             return False
         return not self._exists(session_id)
+
+    def exists(self, session_id: str) -> bool:
+        """Does a session with this id exist anywhere (memory or durable rows)? The same
+        existence test :meth:`admit` uses — exposed for callers that must distinguish
+        "never existed" from "exists but not yours" WITHOUT claiming anything."""
+        return bool(self._exists(session_id))
 
     def owned_ids(self, scope: Scope) -> set[str] | None:
         """Every session id *scope* may see, or None for the operator (no restriction)."""

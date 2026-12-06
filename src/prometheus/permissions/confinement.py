@@ -775,6 +775,10 @@ TRUSTED_DIRS: Final[tuple[str, ...]] = ("skills", "profiles")
 #: daemon reads them itself, unconfined, and nothing a shell or a file tool does needs them.
 NODE_DIR_NAME: Final[str] = "node"
 
+#: The ACP editor-shim credential directory (cli/acp.py: ``<config dir>/acp-client``): per-(daemon, name) paired
+#: device tokens stored as 0600 JSON files. Floored for READS and writes, like the pairing secret and node keys.
+ACP_CLIENT_DIR_NAME: Final[str] = "acp-client"
+
 #: Launch configuration in the data directory: what the daemon RUNS or binds a conversation to. A shell must not
 #: write any of it; the daemon (unconfined) still does.
 #: - ``mcp_servers.json`` (mcp/store.py): MCP servers the daemon starts at boot, outside the floor, and their own
@@ -926,6 +930,16 @@ def _node_dirs(home: str) -> list[str]:
     return dirs
 
 
+def _acp_client_dirs(home: str) -> list[str]:
+    """The ACP editor-shim credential directories to deny, real paths: the default under *home*, and the one
+    under ``PROMETHEUS_CONFIG_DIR`` when moved."""
+    dirs = [os.path.realpath(os.path.join(home, ".prometheus", ACP_CLIENT_DIR_NAME))]
+    wired = os.path.realpath(os.path.join(os.path.expanduser(str(config_dir_path())), ACP_CLIENT_DIR_NAME))
+    if wired not in dirs:
+        dirs.append(wired)
+    return dirs
+
+
 def _parents_below(path: str, home: str) -> list[str]:
     """Every directory above *path*, nearest first, stopping BEFORE *home* when *path* is under it (a user cannot
     rename their own home: its parent is root's) and before ``/`` otherwise."""
@@ -986,6 +1000,9 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
     for directory in nodes:
         # The node directory itself is a denied subpath (renaming it is writing it); the folders above it too.
         parents += [p for p in _parents_below(directory, real_home) if p not in parents]
+    acp_client_dirs = _acp_client_dirs(real_home)
+    for directory in acp_client_dirs:
+        parents += [p for p in _parents_below(directory, real_home) if p not in parents]
     for path in trusted_files:
         # Each file's folders too, for the same reason as the registry's.
         parents += [p for p in _parents_below(path, real_home) if p not in parents]
@@ -1001,6 +1018,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + ("" if allow_ssh else f'  (subpath "{base}/.ssh")\n') +
         f'  (subpath "{base}/.gnupg")\n'
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in pairing)
+        + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in acp_client_dirs)
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in nodes)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_MCP_STORE_REGEX})\n' for d in data_dirs)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_XAI_OAUTH_REGEX})\n' for d in config_dirs)

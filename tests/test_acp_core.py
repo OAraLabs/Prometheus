@@ -213,6 +213,39 @@ def test_malformed_initialize_is_invalid_params():
     assert ei.value.code == -32602
 
 
+def test_an_offer_above_every_version_selects_our_highest():
+    # 65535 is in-range: our highest (2), never an echo, never -32022 (ACP-INIT-003).
+    resp = negotiate(_init_params(65535), agent_name="p", agent_version="0")
+    assert resp.protocol_version == 2
+
+
+def test_a_v1_shaped_request_is_a_version_refusal_not_invalid_params():
+    # protocolVersion 1 is well-formed; the missing v2 `info` must not turn
+    # the answer into -32602 (ACP-INIT-202).
+    with pytest.raises(FrameError) as ei:
+        negotiate({"protocolVersion": 1, "clientCapabilities": {}}, agent_name="p", agent_version="0")
+    assert ei.value.code == UNSUPPORTED_PROTOCOL_VERSION
+
+
+def test_the_32022_error_carries_requested_and_supported():
+    with pytest.raises(FrameError) as ei:
+        negotiate(_init_params(0), agent_name="p", agent_version="0")
+    assert ei.value.data == {"requested": 0, "supported": [2]}
+
+
+@pytest.mark.parametrize("version", [None, "2", True, -1, 65536, 2.5])
+def test_a_malformed_protocol_version_is_32602(version):
+    with pytest.raises(FrameError) as ei:
+        negotiate({**_init_params(2), "protocolVersion": version}, agent_name="p", agent_version="0")
+    assert ei.value.code == -32602
+
+
+def test_a_newer_peer_with_unparseable_capabilities_still_gets_a_result():
+    # What we cannot parse under our own version we ignore (ACP-INIT-214).
+    resp = negotiate({**_init_params(65535), "capabilities": 42}, agent_name="p", agent_version="0")
+    assert resp.protocol_version == 2
+
+
 # ── session map over a real store ────────────────────────────────────────────
 
 
@@ -311,19 +344,132 @@ def test_shipped_template_keeps_acp_off():
     assert acp_enabled(cfg) is False
 
 
+def _is_type_checking_guard(test: object) -> bool:
+    """True for ``if TYPE_CHECKING:`` or ``if typing.TYPE_CHECKING:``."""
+    import ast
+
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if (
+        isinstance(test, ast.Attribute)
+        and test.attr == "TYPE_CHECKING"
+        and isinstance(test.value, ast.Name)
+        and test.value.id == "typing"
+    ):
+        return True
+    return False
+
+
+def _is_acp_import(node: object, package: tuple[str, ...]) -> bool:
+    import ast
+
+    if isinstance(node, ast.Import):
+        return any(
+            alias.name == "prometheus.acp" or alias.name.startswith("prometheus.acp.")
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom):
+        if node.level > 0:
+            up = node.level - 1
+            base = package if up == 0 else package[:-up] if up < len(package) else ()
+            mod = ".".join((*base, node.module)) if node.module else ".".join(base)
+        else:
+            mod = node.module or ""
+        if mod == "prometheus.acp" or mod.startswith("prometheus.acp."):
+            return True
+        if mod == "prometheus" and any(alias.name == "acp" for alias in node.names):
+            return True
+    return False
+
+
+def _find_eager_acp_imports(
+    source: str,
+    *,
+    package: tuple[str, ...] = ("prometheus",),
+) -> list[int]:
+    """Return line numbers of every ``prometheus.acp`` import executed at module
+    import time (i.e. not inside a function body and not inside an
+    ``if TYPE_CHECKING:`` branch). Module-level imports nested under ``try:``,
+    ``if:``, ``with:``, ``for:``, ``class:``, or the ``else:`` of
+    ``if TYPE_CHECKING:`` are all flagged."""
+    import ast
+
+    tree = ast.parse(source)
+    offenders: list[int] = []
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            # Only the TYPE_CHECKING true-branch is skipped at runtime; else runs eagerly.
+            for stmt in node.orelse:
+                _visit(stmt)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if _is_acp_import(node, package):
+                offenders.append(node.lineno)
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(tree)
+    return offenders
+
+
 def test_no_daemon_module_imports_the_acp_core():
     """With ACP off, nothing on any daemon path imports the core. A wiring
-    point must go through the gate; a top-level import here would put the
-    generated types on every boot's import path (overhead gate)."""
+    point must go through the gate; ANY import outside a function body (except
+    under ``if TYPE_CHECKING:``) would put the generated types on every boot's
+    import path (overhead gate) — including imports nested inside module-level
+    ``try:`` or ``if:`` blocks. A deferred import inside a function is the
+    sanctioned shape: it runs only when the gate is on (web/ws_server.py's
+    /acp handler) or when the owner explicitly launches the shim (cli/acp.py)."""
     src = Path(__file__).parent.parent / "src" / "prometheus"
     offenders = []
-    for py in src.rglob("*.py"):
-        if "acp" in py.relative_to(src).parts[:1]:
+    for py in sorted(src.rglob("*.py")):
+        rel = py.relative_to(src)
+        if "acp" in rel.parts[:1]:
             continue
-        text = py.read_text()
-        if "from prometheus.acp" in text or "import prometheus.acp" in text:
-            offenders.append(str(py.relative_to(src)))
-    assert offenders == [], f"daemon modules import the ACP core unconditionally: {offenders}"
+        package = ("prometheus", *rel.parts[:-1])
+        for lineno in _find_eager_acp_imports(py.read_text(encoding="utf-8"), package=package):
+            offenders.append(f"{rel}:{lineno}")
+    assert offenders == [], f"daemon modules import the ACP core eagerly: {offenders}"
+
+
+def test_acp_overhead_guard_catches_conditional_module_level_imports():
+    """The AST guard flags module-level imports inside try/if/class/else and
+    relative imports, while allowing function-local and TYPE_CHECKING imports."""
+    caught_cases = [
+        ("import prometheus.acp\n", ("prometheus",)),
+        ("from prometheus.acp.gateway import AcpConnection\n", ("prometheus",)),
+        ("from prometheus import acp\n", ("prometheus",)),
+        ("try:\n    import prometheus.acp\nexcept Exception:\n    pass\n", ("prometheus",)),
+        (
+            "try:\n    pass\nexcept ImportError:\n    from prometheus.acp import framing\n",
+            ("prometheus",),
+        ),
+        ("if True:\n    from prometheus.acp.agent_gate import acp_agent_enabled\n", ("prometheus",)),
+        (
+            "if TYPE_CHECKING:\n    pass\nelse:\n    import prometheus.acp\n",
+            ("prometheus",),
+        ),
+        ("class C:\n    from prometheus.acp import types\n", ("prometheus",)),
+        ("from .acp import framing\n", ("prometheus",)),
+        ("from ..acp import gateway\n", ("prometheus", "web")),
+        ("from .. import acp\n", ("prometheus", "web")),
+    ]
+    for snippet, pkg in caught_cases:
+        assert _find_eager_acp_imports(snippet, package=pkg), f"missed eager import: {snippet!r}"
+
+    allowed_cases = [
+        "if TYPE_CHECKING:\n    from prometheus.acp.gateway import AcpConnection\n",
+        "if typing.TYPE_CHECKING:\n    import prometheus.acp\n",
+        "def handler():\n    from prometheus.acp.gateway import AcpConnection\n",
+        "async def handler():\n    import prometheus.acp\n",
+        "class C:\n    def method(self):\n        from prometheus.acp import framing\n",
+    ]
+    for snippet in allowed_cases:
+        assert _find_eager_acp_imports(snippet) == [], f"false positive on: {snippet!r}"
 
 
 # ── review fixes: key-length boundary, atomicity, rowid survival ────────────
@@ -590,3 +736,109 @@ def test_leading_whitespace_and_case_are_part_of_the_key(store):
                                  "idempotencyKey": key}).message_id)
     assert len(ids) == 4
     assert len(store.get_all_messages(sid)) == 4
+
+
+# ── TCK-driven edge rules (run2 findings, 2026-11-27) ────────────────────────
+
+
+def test_relative_cwd_is_refused_on_new_list_and_resume(store):
+    m = SessionMap(store)
+    for call in (
+        lambda: m.new_session({"cwd": "relative/dir"}),
+        lambda: m.list_sessions({"cwd": "relative/dir"}),
+    ):
+        with pytest.raises(FrameError) as ei:
+            call()
+        assert ei.value.code == -32602
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    with pytest.raises(FrameError) as ei:
+        m.resume_session({"sessionId": sid, "cwd": "relative/dir"})
+    assert ei.value.code == -32602
+
+
+def test_list_cwd_filter_matches_only_the_same_directory(store):
+    m = SessionMap(store)
+    a = m.new_session({"cwd": "/tmp/here"}).session_id
+    b = m.new_session({"cwd": "/tmp/here/sub"}).session_id
+    # The durable index lists sessions with message rows; give both one.
+    for sid in (a, b):
+        m.insert_prompt({"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]})
+    listed = m.list_sessions({"cwd": "/tmp/here/"}).sessions  # trailing sep normalizes
+    assert [s.session_id for s in listed] == [a]
+    assert m.list_sessions({"cwd": "/tmp/nowhere"}).sessions == []
+
+
+def test_list_never_issued_cursor_is_invalid_params(store):
+    m = SessionMap(store)
+    m.new_session({"cwd": "/tmp"})
+    with pytest.raises(FrameError) as ei:
+        m.list_sessions({"cursor": "_tck-never-issued"})
+    assert ei.value.code == -32602
+
+
+def test_malformed_replay_from_is_invalid_params(store):
+    m = SessionMap(store)
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    m.insert_prompt({"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]})
+    for malformed in ({}, {"type": 5}, "start"):
+        with pytest.raises(FrameError) as ei:
+            m.resume_session({"sessionId": sid, "cwd": "/tmp", "replayFrom": malformed})
+        assert ei.value.code == -32602, malformed
+
+
+def test_deleted_session_stays_gone_for_resume_and_delete(store):
+    m = SessionMap(store)
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    m.insert_prompt({"sessionId": sid, "prompt": [{"type": "text", "text": "x"}]})
+    m.delete_session({"sessionId": sid})
+    for call in (
+        lambda: m.resume_session({"sessionId": sid, "cwd": "/tmp"}),
+        lambda: m.delete_session({"sessionId": sid}),
+    ):
+        with pytest.raises(FrameError) as ei:
+            call()
+        assert ei.value.code == -32002
+        assert ei.value.data == {"sessionId": sid}
+
+
+def test_not_found_errors_carry_session_id_data(store):
+    m = SessionMap(store)
+    with pytest.raises(FrameError) as ei:
+        m.insert_prompt({"sessionId": "acp:never", "prompt": [{"type": "text", "text": "x"}]})
+    assert ei.value.code == -32002
+    assert ei.value.data == {"sessionId": "acp:never"}
+
+
+def test_params_error_messages_are_single_line(store):
+    m = SessionMap(store)
+    with pytest.raises(FrameError) as ei:
+        m.new_session({})  # missing cwd — pydantic's rendering is multi-line
+    assert ei.value.code == -32602
+    assert "\n" not in ei.value.message
+
+
+def test_never_prompted_session_delete_then_resume_is_not_found(store):
+    """TCK ACP-DELETE-205's exact shape: new -> delete -> resume, no prompt
+    in between. The workspace binding makes the session exist; only the
+    tombstone row marks it deleted."""
+    m = SessionMap(store)
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    m.delete_session({"sessionId": sid})
+    with pytest.raises(FrameError) as ei:
+        m.resume_session({"sessionId": sid, "cwd": "/tmp"})
+    assert ei.value.code == -32002
+    assert ei.value.data == {"sessionId": sid}
+
+
+def test_mcp_servers_are_refused_no_transport_supported(store):
+    """TCK ACP-MCP-203: an unadvertised transport is -32602, never silently
+    accepted. A4-1 supports none, so any non-empty list is refused."""
+    m = SessionMap(store)
+    with pytest.raises(FrameError) as ei:
+        m.new_session({"cwd": "/tmp", "mcpServers": [{"type": "sse", "name": "x", "url": "http://127.0.0.1:1", "headers": []}]})
+    assert ei.value.code == -32602
+    sid = m.new_session({"cwd": "/tmp"}).session_id
+    with pytest.raises(FrameError) as ei:
+        m.resume_session({"sessionId": sid, "cwd": "/tmp",
+                          "mcpServers": [{"type": "_x", "name": "y"}]})
+    assert ei.value.code == -32602
