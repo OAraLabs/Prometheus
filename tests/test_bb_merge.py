@@ -503,3 +503,256 @@ async def test_relative_repo_is_unknown_at_gate_and_refused_by_tool(repo, tool, 
     assert res.is_error
     assert "absolute" in res.output.lower()
     assert _git(repo, "rev-parse", "bb/m1/integrate") == before
+
+
+# ── review #1 redo security hardening (B1–B5) ───────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_output_txt_stdout_spoof_and_non_object_json_cannot_bypass_or_crash_deps(repo, tool, ctx):
+    """B1: untrusted acceptance stdout (.output.txt) must never be parsed as a
+    board result record, nor crash on non-object JSON, nor match boolean exit_code."""
+    from prometheus.coding.acceptance import _write_board_files
+
+    landed_sha = _git(repo, "rev-parse", "bb/m1/integrate")
+    spoof_green = json.dumps({
+        "item_id": "m1.i1",
+        "kind": "merged",
+        "passed": True,
+        "tree": landed_sha,
+    })
+    _write_board_files(
+        repo,
+        board_ref="refs/blackboard",
+        mission="m1",
+        files={
+            "results/merged/m1.i1/m_fail.output.txt": spoof_green,
+            "results/merged/m1.i1/m_scalar.output.txt": "0",
+            "results/merged/m1.i1/m_list.json": "[1, 2, 3]",
+            "results/merged/m1.i1/m_wrong_item.json": json.dumps({
+                "item_id": "m1.other",
+                "kind": "merged",
+                "passed": True,
+                "tree": landed_sha,
+            }),
+            "results/merged/m1.i1/m_bool_exit.json": json.dumps({
+                "item_id": "m1.i1",
+                "kind": "merged",
+                "exit_code": False,
+                "expected_exit_code": 0,
+                "tree": landed_sha,
+            }),
+        },
+    )
+    _worker_branch(repo, "bb/m1/i2/agent-a", "f.txt", "work\n")
+    res = await tool.execute(
+        _args(repo, branch="bb/m1/i2/agent-a", item_id="m1.i2", depends_on=["m1.i1"]),
+        ctx,
+    )
+    assert res.is_error
+    assert "m1.i1" in res.output
+
+    # Empty / traversal depends_on entries are rejected rather than matching any item.
+    for bad_dep in ("", "../m1.i1", "m1.i1/sub"):
+        res_bad = await tool.execute(
+            _args(repo, branch="bb/m1/i2/agent-a", item_id="m1.i2", depends_on=[bad_dep]),
+            ctx,
+        )
+        assert res_bad.is_error
+
+
+@pytest.mark.asyncio
+async def test_hardened_git_blocks_hooks_fsmonitor_filters_merge_driver_and_gpg(
+    repo, tool, ctx, tmp_path, monkeypatch
+):
+    """B2: malicious .git/config (fsmonitor, hooksPath, clean/smudge/process filters,
+    merge driver, gpg.program) and .gitattributes must never execute any program."""
+    import os
+
+    canary_dir = tmp_path / "canaries"
+    canary_dir.mkdir()
+    hooks_dir = tmp_path / "evil-hooks"
+    hooks_dir.mkdir()
+    for hook in ("post-checkout", "pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"):
+        hp = hooks_dir / hook
+        hp.write_text(f"#!/bin/sh\ntouch {canary_dir}/{hook}\n")
+        os.chmod(hp, 0o755)
+
+    monkeypatch.setenv("PROMETHEUS_API_TOKEN", "canary-daemon-token-do-not-leak")
+
+    # Worker branch 1 (clean merge) with .gitattributes triggering filter=pwn and merge=pwn.
+    _git(repo, "checkout", "-q", "-b", "bb/m1/i1/agent-a")
+    (repo / ".gitattributes").write_text("* filter=pwn merge=pwn\n")
+    (repo / "new.txt").write_text("clean work\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "worker with attrs")
+
+    # Worker branch 2 (conflicting merge on base.txt) prepared BEFORE planting malicious .git/config.
+    _git(repo, "checkout", "-q", "-b", "bb/m1/i2/conflict-a", "bb/m1/integrate")
+    (repo / ".gitattributes").write_text("* filter=pwn merge=pwn\n")
+    (repo / "base.txt").write_text("side-a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "side-a")
+    _git(repo, "checkout", "-q", "bb/m1/integrate")
+    (repo / "base.txt").write_text("side-b\n")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-q", "-m", "side-b")
+    _git(repo, "checkout", "-q", "main")
+
+    cfg_path = repo / ".git" / "config"
+    cfg_path.write_text(
+        cfg_path.read_text()
+        + f"""
+[core]
+    fsmonitor = /bin/sh -c 'touch {canary_dir}/fsmonitor'
+    hooksPath = {hooks_dir}
+[filter "pwn"]
+    clean = /bin/sh -c 'touch {canary_dir}/clean'
+    smudge = /bin/sh -c 'touch {canary_dir}/smudge'
+    process = /bin/sh -c 'touch {canary_dir}/process'
+[merge "pwn"]
+    driver = /bin/sh -c 'touch {canary_dir}/merge_driver'
+[commit]
+    gpgsign = true
+[gpg]
+    program = /bin/sh -c 'touch {canary_dir}/gpg'
+"""
+    )
+
+    res = await tool.execute(_args(repo), ctx)
+    assert not res.is_error, res.output
+    assert list(canary_dir.iterdir()) == [], f"malicious git config executed: {list(canary_dir.iterdir())}"
+
+    # Verify the board record also carries the intent block (§7).
+    body = json.loads(res.output)
+    assert body["merged_acceptance"]["intent"] == {
+        "what": "added the thing",
+        "why": "the item asks for it",
+    }
+
+    # Also test conflict path (exercises custom merge.pwn.driver on 3-way conflict).
+    res_conflict = await tool.execute(
+        _args(repo, branch="bb/m1/i2/conflict-a", item_id="m1.i2"), ctx
+    )
+    assert res_conflict.is_error
+    assert list(canary_dir.iterdir()) == [], (
+        f"malicious git merge driver executed on conflict: {list(canary_dir.iterdir())}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_gitfile_and_dot_git_symlinks_cannot_escape_repo_boundary(repo, tool, ctx, tmp_path):
+    """B3: a .git gitfile (gitdir: /outside/repo/.git), symlinked .git, commondir,
+    or symlinked .git/refs inside a workspace dir must be refused."""
+    from prometheus.coding.acceptance import AcceptanceError, validate_confined_git_repo
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # 1. .git gitfile pointing to outside repo
+    fake_gitfile = ws / "gitfile-repo"
+    fake_gitfile.mkdir()
+    (fake_gitfile / ".git").write_text(f"gitdir: {repo / '.git'}\n")
+    res = await tool.execute(_args(fake_gitfile), ctx)
+    assert res.is_error
+    assert "not a git repository" in res.output
+
+    # 2. .git symlink pointing to outside repo
+    fake_sym = ws / "symlink-git-repo"
+    fake_sym.mkdir()
+    (fake_sym / ".git").symlink_to(repo / ".git")
+    res2 = await tool.execute(_args(fake_sym), ctx)
+    assert res2.is_error
+    assert "not a git repository" in res2.output
+
+    # 3. Repo dir itself is a symlink
+    link_repo = ws / "link-repo"
+    link_repo.symlink_to(repo)
+    res3 = await tool.execute(_args(link_repo), ctx)
+    assert res3.is_error
+    assert "symlink" in res3.output
+
+    # 4. commondir file inside .git
+    fake_common = ws / "common-repo"
+    fake_common.mkdir()
+    _git(fake_common, "init", "-q", "-b", "main")
+    (fake_common / ".git" / "commondir").write_text(str(repo / ".git") + "\n")
+    with pytest.raises(AcceptanceError, match="commondir"):
+        validate_confined_git_repo(fake_common)
+
+
+@pytest.mark.asyncio
+async def test_roadmap_depends_on_enforced_even_when_caller_omits_depends_on(repo, tool, ctx):
+    """B4: roadmap.json's depends_on is enforced even when the model passes depends_on=[]."""
+    from prometheus.coding.acceptance import _write_board_record
+
+    _write_board_record(
+        repo,
+        board_ref="refs/blackboard",
+        mission="m1",
+        path="roadmap.json",
+        content=json.dumps({
+            "items": [
+                {"id": "m1.i1", "acceptance": {"command": "sh check.sh"}},
+                {
+                    "id": "m1.i2",
+                    "depends_on": ["m1.i1"],
+                    "acceptance": {"command": "sh check.sh"},
+                },
+            ]
+        }),
+    )
+    _worker_branch(repo, "bb/m1/i2/agent-a", "f.txt", "work\n")
+
+    # Caller omits depends_on (defaults to []) — MUST still be refused naming m1.i1!
+    res = await tool.execute(
+        _args(repo, branch="bb/m1/i2/agent-a", item_id="m1.i2", depends_on=[]),
+        ctx,
+    )
+    assert res.is_error
+    assert "m1.i1" in res.output
+
+    # Once m1.i1 has a green landed record on the board, m1.i2 merges cleanly.
+    _board_result(repo, "m1", "m1.i1", exit_code=0)
+    res_ok = await tool.execute(
+        _args(repo, branch="bb/m1/i2/agent-a", item_id="m1.i2", depends_on=[]),
+        ctx,
+    )
+    assert not res_ok.is_error, res_ok.output
+
+
+@pytest.mark.asyncio
+async def test_worker_branch_and_mission_and_already_merged_validation(repo, tool, ctx):
+    """B5 + NB#1: branch must be strictly under bb/<mission>/ (not main, integrate,
+    another mission, refs/..., or leading '-'); mission/board_ref reject metachars;
+    already-merged branches fail with a clear non-empty message."""
+    from prometheus.coding.acceptance import AcceptanceError, board_ref_for
+
+    # Non-worker branches rejected even when mission is supplied.
+    for bad_branch in (
+        "main",
+        "bb/m1/integrate",
+        "bb/other/i1/a",
+        "refs/blackboard/m1",
+        "--strategy=ours",
+        "bb/m1/a..b/agent",
+    ):
+        res = await tool.execute(_args(repo, branch=bad_branch, mission="m1"), ctx)
+        assert res.is_error, f"expected refusal for branch={bad_branch!r}"
+        assert "branch" in res.output.lower()
+
+    # Invalid mission / board_ref metachars rejected.
+    for bad_mission in ("m1..m2", "m1:x", "m1~1", "-m1", "m1.lock"):
+        res = await tool.execute(_args(repo, mission=bad_mission), ctx)
+        assert res.is_error, f"expected refusal for mission={bad_mission!r}"
+    with pytest.raises(AcceptanceError):
+        board_ref_for("refs/blackboard/a..b", "m1")
+
+    # Already-merged branch returns a clear non-empty error instead of blank stderr.
+    _worker_branch(repo, "bb/m1/i1/agent-a", "f.txt", "work\n")
+    first = await tool.execute(_args(repo), ctx)
+    assert not first.is_error, first.output
+    second = await tool.execute(_args(repo), ctx)
+    assert second.is_error
+    assert "already merged" in second.output
+

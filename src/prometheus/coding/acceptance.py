@@ -40,6 +40,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 import subprocess
 import time
 import uuid
@@ -58,16 +60,215 @@ _OUTPUT_CAP = 64_000
 #: read and our update-ref.
 _CAS_RETRIES = 5
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_BAD_REF_CHARS = frozenset("~^:?*[\\ \t\r\n\x00\x7f")
+_DYNAMIC_DANGEROUS_CONFIG_RE = (
+    r"^(filter\.|merge\.[^.]+\.driver|diff\.[^.]+\.(textconv|command|external)"
+    r"|gpg\.[^.]+\.program|credential(\.[^.]+)?\.helper)"
+)
+_HARDENED_GIT_SWITCHES: tuple[str, ...] = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "commit.gpgsign=false",
+    "-c", "tag.gpgsign=false",
+    "-c", "gpg.program=/usr/bin/false",
+    "-c", "core.sshCommand=/usr/bin/false",
+    "-c", "core.editor=/usr/bin/false",
+    "-c", "core.pager=cat",
+    "-c", "core.askPass=/usr/bin/false",
+    "-c", "diff.external=",
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "gc.auto=0",
+    "-c", "maintenance.auto=false",
+    "-c", "safe.bareRepository=explicit",
+    "-c", "protocol.file.allow=never",
+    "-c", "submodule.recurse=false",
+    "--no-optional-locks",
+    "--no-pager",
+)
+_cached_git_bin: str | None = None
+
 
 class AcceptanceError(Exception):
     """The check could not run (not a repo, unknown ref, board write failed)."""
 
 
-def _git(repo: Path, *args: str, timeout: float = _GIT_TIMEOUT) -> subprocess.CompletedProcess:
+def _hardened_git_bin() -> str:
+    """Resolve git by absolute path in fixed system folders (never ambient daemon PATH)."""
+    global _cached_git_bin
+    if _cached_git_bin and os.path.isfile(_cached_git_bin) and os.access(_cached_git_bin, os.X_OK):
+        return _cached_git_bin
+    from prometheus.security.git_read import _find_git
+
+    found = _find_git()
+    if not found:
+        raise AcceptanceError("git executable not found in standard system directories")
+    _cached_git_bin = found
+    return found
+
+
+def _hardened_git_env() -> dict[str, str]:
+    """Minimal scrubbed git environment — no daemon secrets, tokens, or ambient GIT_* overrides."""
+    from prometheus.security.git_read import GIT_PATH
+
+    return {
+        "PATH": GIT_PATH,
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_PAGER": "cat",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Prometheus Blackboard",
+        "GIT_AUTHOR_EMAIL": "blackboard@local",
+        "GIT_COMMITTER_NAME": "Prometheus Blackboard",
+        "GIT_COMMITTER_EMAIL": "blackboard@local",
+    }
+
+
+def _repo_config_neutralize_switches(repo: Path) -> list[str]:
+    """Inspect repo-local git config (pure config parse) and neutralize any custom
+    filters, merge drivers, diff helpers, gpg programs, or credential helpers."""
+    git_bin = _hardened_git_bin()
+    env = _hardened_git_env()
+    try:
+        proc = subprocess.run(
+            [
+                git_bin,
+                "-C",
+                str(repo),
+                "--no-optional-locks",
+                "config",
+                "--local",
+                "--name-only",
+                "--get-regexp",
+                _DYNAMIC_DANGEROUS_CONFIG_RE,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    switches: list[str] = []
+    seen: set[str] = set()
+    filter_names: set[str] = set()
+    for line in proc.stdout.splitlines():
+        key = line.strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        switches += ["-c", f"{key}="]
+        if key.startswith("filter.") and key.count(".") >= 2:
+            filter_names.add(key.split(".", 2)[1])
+    for fn in sorted(filter_names):
+        switches += ["-c", f"filter.{fn}.required=false"]
+    return switches
+
+
+def run_hardened_git(
+    cwd: Path,
+    *args: str,
+    input_text: str | None = None,
+    timeout: float = _GIT_TIMEOUT,
+    neutralize_repo: Path | None = None,
+) -> subprocess.CompletedProcess:
+    """Execute git with absolute binary path, scrubbed env, and neutralized hooks/fsmonitor/filters."""
+    git_bin = _hardened_git_bin()
+    env = _hardened_git_env()
+    dynamic = _repo_config_neutralize_switches(neutralize_repo or cwd)
     return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True, text=True, timeout=timeout,
+        [git_bin, "-C", str(cwd), *_HARDENED_GIT_SWITCHES, *dynamic, *args],
+        input=input_text,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
     )
+
+
+def _git(
+    repo: Path,
+    *args: str,
+    timeout: float = _GIT_TIMEOUT,
+    neutralize_repo: Path | None = None,
+) -> subprocess.CompletedProcess:
+    return run_hardened_git(repo, *args, timeout=timeout, neutralize_repo=neutralize_repo)
+
+
+def validate_mission_id(mission: str) -> str:
+    """Validate a single-segment mission identifier (safe in git refs and board paths)."""
+    m = (mission or "").strip()
+    if not m or not _SAFE_ID_RE.fullmatch(m) or ".." in m or m.endswith((".lock", ".")):
+        raise AcceptanceError(f"mission id required (got {mission!r})")
+    return m
+
+
+def validate_item_id(item_id: str) -> str:
+    """Validate a single-segment roadmap item identifier."""
+    item = (item_id or "").strip()
+    if not item or not _SAFE_ID_RE.fullmatch(item) or ".." in item or item.endswith("."):
+        raise AcceptanceError(f"invalid item_id (got {item_id!r})")
+    return item
+
+
+def validate_confined_git_repo(repo_input: str | Path) -> Path:
+    """Verify *repo_input* is a self-contained local git repository directory.
+
+    Rejects symlinked repo roots, ``.git`` gitfiles (``gitdir: /outside/...``),
+    symlinked ``.git`` / ``refs`` / ``objects`` / ``config`` / ``HEAD`` / ``worktrees``,
+    ``commondir`` / ``alternates`` pointers, and any ``rev-parse`` mismatch where
+    ``git-dir`` or ``git-common-dir`` escapes ``repo/.git``.
+    """
+    raw = Path(repo_input).expanduser()
+    if raw.is_symlink():
+        raise AcceptanceError(f"not a git repository (symlink refused): {raw}")
+    repo = raw.resolve()
+    if not repo.is_dir():
+        raise AcceptanceError(f"not a git repository: {repo}")
+    dot_git = repo / ".git"
+    if dot_git.is_symlink() or not dot_git.is_dir():
+        raise AcceptanceError(f"not a git repository (self-contained .git directory required): {repo}")
+    if (dot_git / "commondir").exists() or (dot_git / "commondir").is_symlink():
+        raise AcceptanceError(f"not a git repository (commondir refused): {repo}")
+    alternates = dot_git / "objects" / "info" / "alternates"
+    if alternates.exists() or alternates.is_symlink():
+        raise AcceptanceError(f"not a git repository (alternates refused): {repo}")
+    for child in ("HEAD", "config", "refs", "objects", "worktrees", "index", "info"):
+        p = dot_git / child
+        if p.is_symlink():
+            raise AcceptanceError(f"not a git repository (symlink inside .git refused): {p}")
+    try:
+        probe = run_hardened_git(
+            repo,
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AcceptanceError(f"cannot inspect git repository {repo}: {exc}") from exc
+    if probe.returncode != 0:
+        raise AcceptanceError(f"not a git repository: {repo}")
+    lines = [ln.strip() for ln in probe.stdout.splitlines() if ln.strip()]
+    if len(lines) != 3:
+        raise AcceptanceError(f"not a git repository: {repo}")
+    toplevel, git_dir, common_dir = (Path(ln).resolve() for ln in lines)
+    if toplevel != repo or git_dir != dot_git or common_dir != dot_git:
+        raise AcceptanceError(
+            f"not a git repository (git metadata must reside strictly inside {dot_git}): {repo}"
+        )
+    return repo
 
 
 def board_ref_for(board_ref: str, mission: str) -> str:
@@ -79,12 +280,18 @@ def board_ref_for(board_ref: str, mission: str) -> str:
     prefix = (board_ref or "").strip().rstrip("/")
     if prefix != "refs/blackboard" and not prefix.startswith("refs/blackboard/"):
         raise AcceptanceError(f"board_ref must be under refs/blackboard (got {board_ref!r})")
-    if ".." in prefix.split("/") or any(part.startswith(".") or not part for part in prefix.split("/")):
+    if (
+        ".." in prefix
+        or "@{" in prefix
+        or any(ch in _BAD_REF_CHARS or ord(ch) < 32 for ch in prefix)
+        or any(
+            not part or part.startswith(".") or part.endswith((".lock", "."))
+            for part in prefix.split("/")
+        )
+    ):
         raise AcceptanceError(f"invalid board_ref (got {board_ref!r})")
-    mission = (mission or "").strip()
-    if not mission or "/" in mission or mission.startswith("."):
-        raise AcceptanceError(f"mission id required (got {mission!r})")
-    return f"{prefix}/{mission}"
+    clean_mission = validate_mission_id(mission)
+    return f"{prefix}/{clean_mission}"
 
 
 def read_roadmap_item(repo: Path, *, mission: str, item_id: str,
@@ -122,6 +329,7 @@ def run_post_merge_acceptance(
     board_ref: str = "refs/blackboard",
     timeout_seconds: float = _ACCEPT_TIMEOUT,
     sandbox_backend: str | None = None,
+    intent: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run the item's acceptance command on the integration ref's tip; record it.
 
@@ -137,11 +345,18 @@ def run_post_merge_acceptance(
     floor — nothing runs unfloored); a non-zero exit is a RESULT
     (passed=False), never an exception.
     """
-    repo = Path(repo).expanduser().resolve()
-    if not (repo / ".git").exists():
-        raise AcceptanceError(f"not a git repository: {repo}")
-    board_ref_for(board_ref, mission)  # mission id required, before anything runs
-    item = read_roadmap_item(repo, mission=mission, item_id=item_id, board_ref=board_ref)
+    repo = validate_confined_git_repo(repo)
+    clean_mission = validate_mission_id(mission)
+    clean_item_id = validate_item_id(item_id)
+    board_ref_for(board_ref, clean_mission)  # mission id required, before anything runs
+    clean_int_ref = (integration_ref or "").strip()
+    if (
+        not clean_int_ref
+        or clean_int_ref.startswith("-")
+        or any(ch in _BAD_REF_CHARS or ord(ch) < 32 for ch in clean_int_ref)
+    ):
+        raise AcceptanceError(f"invalid integration ref: {integration_ref!r}")
+    item = read_roadmap_item(repo, mission=clean_mission, item_id=clean_item_id, board_ref=board_ref)
     acceptance = item.get("acceptance")
     if isinstance(acceptance, dict):
         command = acceptance.get("command")
@@ -153,12 +368,14 @@ def run_post_merge_acceptance(
         command = None
         expected_exit_code = 0
     if not isinstance(command, str) or not command.strip():
-        raise AcceptanceError(f"item {item_id!r} has no acceptance command on the roadmap")
+        raise AcceptanceError(f"item {clean_item_id!r} has no acceptance command on the roadmap")
 
-    tip = _git(repo, "rev-parse", "--verify", "--quiet", integration_ref + "^{commit}")
+    tip = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", clean_int_ref + "^{commit}")
     if tip.returncode != 0:
         raise AcceptanceError(f"unknown integration ref: {integration_ref}")
     tree_sha = tip.stdout.strip()
+    if not _HEX40_RE.fullmatch(tree_sha):
+        raise AcceptanceError(f"unknown integration ref: {integration_ref}")
     merge_id = merge_id or uuid.uuid4().hex[:10]
 
     import tempfile
@@ -186,6 +403,10 @@ def run_post_merge_acceptance(
         checkout = Path(tmp) / "tree"
         add = _git(repo, "worktree", "add", "--detach", str(checkout), tree_sha)
         if add.returncode != 0:
+            try:
+                _git(repo, "worktree", "prune", timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
             raise AcceptanceError(f"cannot check out {integration_ref}: {add.stderr.strip()}")
         try:
             box = create_sandbox(checkout, task_id=f"bb-accept-{merge_id}",
@@ -220,18 +441,25 @@ def run_post_merge_acceptance(
             if result.timed_out:
                 output = f"acceptance timed out after {timeout_seconds}s\n" + output
         finally:
-            _git(repo, "worktree", "remove", "--force", str(checkout))
-            _git(repo, "worktree", "prune")
+            try:
+                _git(repo, "worktree", "remove", "--force", str(checkout), timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                try:
+                    _git(repo, "worktree", "prune", timeout=30)
+                except (OSError, subprocess.SubprocessError):
+                    pass
     ended = time.time()
 
     passed = exit_code is not None and exit_code == expected_exit_code
-    record_path = f"results/merged/{item_id}/{merge_id}.json"
+    record_path = f"results/merged/{clean_item_id}/{merge_id}.json"
     # The output lives IN the board tree next to the record — a referenced
     # blob. A bare hash-object blob nothing references is pruned by git gc.
-    output_path = f"results/merged/{item_id}/{merge_id}.output.txt"
+    output_path = f"results/merged/{clean_item_id}/{merge_id}.output.txt"
 
-    record = {
-        "item_id": item_id,
+    record: dict[str, Any] = {
+        "item_id": clean_item_id,
         "kind": "merged",
         "merge_id": merge_id,
         "tree": tree_sha,
@@ -244,10 +472,24 @@ def run_post_merge_acceptance(
         "started_at": started,
         "ended_at": ended,
     }
-    _write_board_files(repo, board_ref=board_ref, mission=mission,
+    if intent is not None:
+        record["intent"] = intent
+    _write_board_files(repo, board_ref=board_ref, mission=clean_mission,
                        files={record_path: json.dumps(record, indent=2),
                               output_path: output[-_OUTPUT_CAP:]})
     return record
+
+
+def _git_plumbing(repo: Path, *args: str, input_text: str | None = None) -> str:
+    """Run one hardened git plumbing command, raising AcceptanceError on any failure/timeout."""
+    try:
+        proc = run_hardened_git(repo, *args, input_text=input_text, timeout=_GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AcceptanceError(f"git {' '.join(args[:2])} failed: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise AcceptanceError(f"git {' '.join(args[:2])} failed: {detail}")
+    return proc.stdout
 
 
 def _write_board_files(repo: Path, *, board_ref: str, mission: str,
@@ -265,10 +507,9 @@ def _write_board_files(repo: Path, *, board_ref: str, mission: str,
     ref = board_ref_for(board_ref, mission)
     blobs: dict[str, str] = {}
     for path, content in files.items():
-        blobs[path] = subprocess.run(
-            ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
-            input=content, capture_output=True, text=True, check=True,
-        ).stdout.strip()
+        blobs[path] = _git_plumbing(
+            repo, "hash-object", "-w", "--stdin", input_text=content
+        ).strip()
 
     def mktree(entries: dict[str, str]) -> str:
         dirs: dict[str, dict] = {}
@@ -282,33 +523,27 @@ def _write_board_files(repo: Path, *, board_ref: str, mission: str,
         lines = [f"100644 blob {sha}\t{p}\n" for p, sha in sorted(plain.items())]
         for d, sub in sorted(dirs.items()):
             lines.append(f"040000 tree {mktree(sub)}\t{d}\n")
-        return subprocess.run(
-            ["git", "-C", str(repo), "mktree", "-z"],
-            input="".join(line[:-1] + "\0" for line in lines),
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
+        return _git_plumbing(
+            repo, "mktree", "-z", input_text="".join(line[:-1] + "\0" for line in lines)
+        ).strip()
 
     for attempt in range(_CAS_RETRIES):
-        parent = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+        parent = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref)
         old = parent.stdout.strip() if parent.returncode == 0 else ""
         entries: dict[str, str] = {}
         if old:
-            listing = subprocess.run(
-                ["git", "-C", str(repo), "ls-tree", "-r", "-z", old],
-                capture_output=True, text=True, check=True,
-            )
-            for entry in listing.stdout.split("\0"):
+            listing = _git_plumbing(repo, "ls-tree", "-r", "-z", old)
+            for entry in listing.split("\0"):
                 if not entry:
                     continue
                 meta, p = entry.split("\t", 1)
                 entries[p] = meta.split()[2]
         entries.update(blobs)
         tree = mktree(entries)
-        args = ["git", "-C", str(repo), "commit-tree", tree, "-m",
-                f"board: {', '.join(sorted(files))}"]
+        args = ["commit-tree", tree, "-m", f"board: {', '.join(sorted(files))}"]
         if old:
             args += ["-p", old]
-        commit = subprocess.run(args, capture_output=True, text=True, check=True).stdout.strip()
+        commit = _git_plumbing(repo, *args).strip()
         # compare-and-swap: the ref must still be where we read it
         upd = _git(repo, "update-ref", ref, commit, old or "0" * 40)
         if upd.returncode == 0:
