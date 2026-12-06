@@ -97,13 +97,19 @@ _app: Any = None
 
 
 async def pause_from_chat(*, by: str, reason: str) -> dict:
-    """The owner's ``/pause``: the same pause as ``PUT /api/pause`` when the web app is up; the state alone (which
-    every gate reads) when it is not."""
+    """The owner's ``/pause``: the same pause as ``PUT /api/pause`` when the web app is up; when it is not,
+    records the pause state (which every gate reads) and still runs registered pause stop hooks."""
     if _app is not None:
         return await pause_everything(_app, by=by, reason=reason)
     state = _state()
     info, _new = state.pause(by=by, reason=reason)
-    return {"paused": True, **info.to_dict(), "persisted": state.persisted, "stopped": None}
+    outside_agents = await pause.run_pause_callbacks()
+    return {
+        "paused": True,
+        **info.to_dict(),
+        "persisted": state.persisted,
+        "stopped": {"outside_agents": outside_agents} if outside_agents else None,
+    }
 
 
 async def resume_from_chat(*, by: str) -> pause.PauseInfo | None:

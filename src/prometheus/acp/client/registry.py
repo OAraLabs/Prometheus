@@ -12,11 +12,13 @@ Each entry may also declare:
   ``CLAUDE_CODE_OAUTH_TOKEN``). Never values in config; ``PROMETHEUS_*``
   names are refused at load time so daemon tokens and internals can never
   be forwarded to an outside agent.
-* ``state_dirs`` — the agent's own config/state directories that must stay
-  writable inside the write floor (e.g. ``~/.claude``, ``~/.codex``).
-  Dangerous roots (``/``, ``$HOME``, ``~/.prometheus``, ``~/.ssh``,
-  ``~/.gnupg``, ``~/.config/prometheus``, or the daemon config/data dirs)
-  are refused at load time.
+* ``state_dirs`` — the agent's own writable config/state directories added to
+  the write floor alongside the worktree. Prefer a dedicated per-agent config
+  home (for example ``~/.prometheus-agents/claude-code`` pointed to via
+  ``CLAUDE_CONFIG_DIR``) rather than the owner's personal ``~/.claude``; see
+  ``docs/design/acp-client.md``. Dangerous roots (``/``, ``$HOME``,
+  ``~/.prometheus``, ``~/.ssh``, ``~/.gnupg``, ``~/.config/prometheus``, or
+  the daemon config/data/node dirs) are refused at load time.
 
 Claude Code is the first intended entry (``claude-code-acp`` or the
 vendor's ACP adapter); the registry does not hardcode it — the operator

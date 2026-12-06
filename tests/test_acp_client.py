@@ -93,7 +93,8 @@ async def test_initialize_new_prompt_roundtrip_against_the_real_fixture():
 
 @needs_tck
 @pytest.mark.asyncio
-async def test_driver_streams_updates_and_refuses_without_a_gate():
+async def test_driver_streams_updates_and_refuses_without_a_gate(monkeypatch):
+    _ensure_unit_floors(monkeypatch)
     agent = OutsideAgent(name="fixture", command=(sys.executable, str(TCK_AGENT)))
     seen: list = []
 
@@ -333,18 +334,18 @@ needs_write_floor = pytest.mark.skipif(
 )
 
 
-def _ensure_unit_read_floor(monkeypatch) -> None:
-    """Use the REAL host floor when available; on hosts without AppArmor/Seatbelt,
-    stub only the floor check so non-floor confinement tests (env canary, group
-    kill, pause) still execute cleanly in CI."""
-    if _host_has_read_floor():
+def _ensure_unit_floors(monkeypatch) -> None:
+    """Use the REAL host floors when both read & write floors are available; on hosts
+    missing AppArmor/Seatbelt or bubblewrap, stub only the floor result so non-floor
+    confinement tests (env canary, group kill, pause) still execute cleanly."""
+    if _host_has_read_floor() and _host_has_write_floor():
         return
     from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
 
     def _passthrough(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
         argv = [*shell, command]
-        return argv, C.FloorResult(tuple(argv), C.WRITE_MODE_OFF, read_floor=C.READ_ACTIVE)
+        return argv, C.FloorResult(tuple(argv), C.STATE_ACTIVE, read_floor=C.READ_ACTIVE)
 
     monkeypatch.setattr(drv, "floored_argv", _passthrough)
 
@@ -481,7 +482,7 @@ async def test_driver_refuses_missing_or_dangerous_cwd(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_canary_env_never_reaches_agent_while_declared_env_does(tmp_path, monkeypatch, caplog):
-    _ensure_unit_read_floor(monkeypatch)
+    _ensure_unit_floors(monkeypatch)
     ws = tmp_path / "ws"
     ws.mkdir()
     monkeypatch.setenv("PROMETHEUS_API_TOKEN", "canary-1")
@@ -582,6 +583,8 @@ async def test_read_floor_blocks_prometheus_secrets(tmp_path, monkeypatch):
     # On macOS Seatbelt reads $HOME at profile build time; use an isolated fake home so we
     # never touch the real ~/.config/prometheus/env or ~/.prometheus/data/devices.db.
     if C.read_floor_mechanism() == C.MECHANISM_SEATBELT:
+        from prometheus.acp.client import driver as drv
+
         fake_home = tmp_path.resolve() / "home"
         env_file = fake_home / ".config" / "prometheus" / "env"
         env_file.parent.mkdir(parents=True)
@@ -598,6 +601,19 @@ async def test_read_floor_blocks_prometheus_secrets(tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(fake_home))
         C.reset_cache()
         targets = (env_file, node_key, mcp_store, ssh_key)
+
+        # macOS has Seatbelt read confinement but no bwrap write floor; keep the REAL
+        # Seatbelt argv and read_floor while acknowledging write_floor so this test
+        # continues exercising live macOS Seatbelt read-denial rules.
+        real_floored_argv = drv.floored_argv
+
+        def _seatbelt_only_write_ack(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
+            argv, res = real_floored_argv(command, cwd=cwd, workspaces=workspaces, shell=shell, floor=floor)
+            if res.read_floor == C.READ_ACTIVE and res.write_floor != C.STATE_ACTIVE:
+                res = C.FloorResult(res.argv, C.STATE_ACTIVE, refusal=res.refusal, read_floor=res.read_floor)
+            return argv, res
+
+        monkeypatch.setattr(drv, "floored_argv", _seatbelt_only_write_ack)
     else:
         # AppArmor profile denies ~/.config/prometheus/env under the real home.
         env_file = Path.home() / ".config" / "prometheus" / "env"
@@ -668,7 +684,7 @@ async def test_write_floor_allows_worktree_and_state_dir_but_refuses_outside():
 
 @pytest.mark.asyncio
 async def test_close_kills_entire_process_group_including_children(tmp_path, monkeypatch):
-    _ensure_unit_read_floor(monkeypatch)
+    _ensure_unit_floors(monkeypatch)
     ws = tmp_path / "ws"
     ws.mkdir()
     chunks: list[str] = []
@@ -694,7 +710,7 @@ async def test_pause_everything_refuses_new_driver_and_stops_live_driver_and_chi
     from prometheus.engine import pause
     from prometheus.web.pause_routes import pause_everything
 
-    _ensure_unit_read_floor(monkeypatch)
+    _ensure_unit_floors(monkeypatch)
     ws = tmp_path / "ws"
     ws.mkdir()
 
@@ -734,7 +750,7 @@ async def test_pause_everything_refuses_new_driver_and_stops_live_driver_and_chi
 async def test_stop_for_pause_bounds_hung_cancel_and_still_closes(tmp_path, monkeypatch):
     from prometheus.acp.client import driver as drv
 
-    _ensure_unit_read_floor(monkeypatch)
+    _ensure_unit_floors(monkeypatch)
     ws = tmp_path / "ws"
     ws.mkdir()
     agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
@@ -756,7 +772,7 @@ async def test_stop_for_pause_bounds_hung_cancel_and_still_closes(tmp_path, monk
 
 @pytest.mark.asyncio
 async def test_concurrent_close_serializes_and_closes_conn_once(tmp_path, monkeypatch):
-    _ensure_unit_read_floor(monkeypatch)
+    _ensure_unit_floors(monkeypatch)
     ws = tmp_path / "ws"
     ws.mkdir()
     agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
@@ -829,7 +845,7 @@ async def test_driver_hardening_double_start_empty_command_and_no_ssh_inheritanc
         captured_floors.append(floor)
         assert command.startswith("exec ") and not command.startswith("exec -- ")
         argv = [*shell, command]
-        return argv, C.FloorResult(tuple(argv), C.WRITE_MODE_OFF, read_floor=C.READ_ACTIVE)
+        return argv, C.FloorResult(tuple(argv), C.STATE_ACTIVE, read_floor=C.READ_ACTIVE)
 
     monkeypatch.setattr(drv, "current_shell_floor", lambda: ShellFloor(allow_ssh=True))
     monkeypatch.setattr(drv, "floored_argv", _capture_floor)
@@ -845,5 +861,105 @@ async def test_driver_hardening_double_start_empty_command_and_no_ssh_inheritanc
             await driver.start()
     finally:
         await driver.close()
+
+
+@pytest.mark.parametrize("bad_write_state", ["unavailable", "off"])
+@pytest.mark.asyncio
+async def test_write_floor_unavailable_or_off_refuses_and_never_spawns(
+    tmp_path, monkeypatch, bad_write_state
+):
+    from prometheus.acp.client import driver as drv
+    from prometheus.permissions import confinement as C
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    spawned = False
+
+    async def _fail_spawn(*_a, **_kw):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("subprocess must not start when write floor is inactive")
+
+    def _no_write_floor(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
+        argv = [*shell, command]
+        return argv, C.FloorResult(tuple(argv), bad_write_state, read_floor=C.READ_ACTIVE)
+
+    monkeypatch.setattr(drv, "floored_argv", _no_write_floor)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
+
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    with pytest.raises(DriverRefused, match="WRITE floor"):
+        await OutsideAgentDriver(agent, cwd=ws).start()
+    assert spawned is False
+
+
+@pytest.mark.asyncio
+async def test_launch_line_runs_under_dash_when_present(tmp_path):
+    import shlex
+    import shutil
+
+    dash = shutil.which("dash")
+    if not dash:
+        pytest.skip("dash not installed on this host")
+
+    cmd = "exec " + shlex.join((sys.executable, "-c", "print('dash-exec-ok')"))
+    proc = await asyncio.create_subprocess_exec(
+        dash, "-c", cmd,
+        cwd=str(tmp_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+    assert proc.returncode == 0, f"dash failed: {stderr.decode()}"
+    assert stdout.decode().strip() == "dash-exec-ok"
+
+
+@pytest.mark.asyncio
+async def test_pause_callbacks_run_concurrently_and_from_pause_from_chat_without_app(tmp_path):
+    import time
+    from prometheus.engine import pause
+    from prometheus.web import pause_routes
+
+    async def _slow_hook() -> None:
+        await asyncio.sleep(0.15)
+
+    h1 = _slow_hook
+    async def h2() -> None:
+        await asyncio.sleep(0.15)
+
+    u1 = pause.register_on_pause(h1)
+    u2 = pause.register_on_pause(h2)
+    try:
+        t0 = time.monotonic()
+        stopped = await pause.run_pause_callbacks()
+        elapsed = time.monotonic() - t0
+        assert stopped >= 2
+        # Serial execution would take >= 0.30s; concurrent gather completes in ~0.15s.
+        assert elapsed < 0.28, f"callbacks appear to have run serially ({elapsed:.3f}s)"
+    finally:
+        u1()
+        u2()
+
+    # pause_from_chat must also invoke run_pause_callbacks when the web app is not up (_app is None).
+    called = False
+
+    async def _chat_hook() -> None:
+        nonlocal called
+        called = True
+
+    state = pause.PauseState(path=tmp_path / "pause_chat.json")
+    pause.install(state)
+    prev_app = pause_routes._app
+    pause_routes._app = None
+    unreg = pause.register_on_pause(_chat_hook)
+    try:
+        res = await pause_routes.pause_from_chat(by="owner", reason="chat stop")
+        assert res["paused"] is True
+        assert called is True
+        assert res["stopped"] == {"outside_agents": 1}
+    finally:
+        unreg()
+        pause_routes._app = prev_app
+        pause.install(None)
 
 

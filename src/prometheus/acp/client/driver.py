@@ -23,9 +23,10 @@ Confinement (F1):
   must be an existing directory outside ``/``, ``$HOME``, and ``~/.prometheus``.
 - The agent launches behind the shell floors (``floored_argv`` with ``exec``)
   with ``cwd`` as its workspace plus its declared ``state_dirs``.
-- The **read floor is REQUIRED** for outside agents: an outside agent ships
-  what it reads to its provider, so if the host read floor is not active the
-  driver refuses to start.
+- **Both the read floor and the write floor are REQUIRED** for outside agents:
+  an outside agent ships what it reads to its provider and can modify files
+  autonomously, so if either host floor is off or inactive the driver refuses
+  to start.
 - Environment is the coding sandbox's strict allowlist (``_ENV_ALLOWLIST``)
   plus the pause file path plus only the variable NAMES declared on
   ``agent.env`` (never ``PROMETHEUS_*``).
@@ -143,6 +144,22 @@ def _read_floor_refusal_message(state: str) -> str:
     return (
         f"refusing to launch outside agent: the shell READ floor is unsupported on this host "
         f"(state={state!r}; neither AppArmor nor sandbox-exec is available)."
+    )
+
+
+def _write_floor_refusal_message(state: str) -> str:
+    """Operator-facing refusal naming the one-line fix when the write floor is inactive."""
+    if state == _CONFINE.WRITE_MODE_OFF:
+        return (
+            "refusing to launch outside agent: the shell WRITE floor is off "
+            "(security.bash_write_floor: off). Set security.bash_write_floor to "
+            "'auto' or 'required' so the agent can only write inside its worktree and state_dirs."
+        )
+    return (
+        f"refusing to launch outside agent: the shell WRITE floor (bubblewrap / bwrap) is not active "
+        f"(state={state!r}). Install bubblewrap (sudo apt install bubblewrap) and permit unprivileged "
+        f"user namespaces (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0) so the agent "
+        f"cannot write outside its worktree and declared state_dirs."
     )
 
 
@@ -266,6 +283,8 @@ class OutsideAgentDriver:
 
         if floors.read_floor != _CONFINE.READ_ACTIVE:
             raise DriverRefused(_read_floor_refusal_message(floors.read_floor))
+        if floors.write_floor != _CONFINE.STATE_ACTIVE:
+            raise DriverRefused(_write_floor_refusal_message(floors.write_floor))
 
         env = _build_confined_env(self._agent, env_names)
 

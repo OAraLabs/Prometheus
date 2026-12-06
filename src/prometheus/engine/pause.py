@@ -337,13 +337,18 @@ def pause_callbacks() -> list[Callable[[], Awaitable[None]]]:
 
 
 async def run_pause_callbacks() -> int:
-    """Invoke every registered pause stop hook; failures are logged and never
-    prevent remaining hooks from running. Returns the number invoked cleanly."""
+    """Invoke every registered pause stop hook concurrently; failures are logged
+    and never prevent remaining hooks from running. Returns the number invoked cleanly."""
+    callbacks = pause_callbacks()
+    if not callbacks:
+        return 0
+    results = await asyncio.gather(*(cb() for cb in callbacks), return_exceptions=True)
     stopped = 0
-    for cb in pause_callbacks():
-        try:
-            await cb()
+    for res in results:
+        if isinstance(res, Exception):
+            logger.warning("pause: stop callback failed", exc_info=res)
+        elif isinstance(res, BaseException):
+            raise res
+        else:
             stopped += 1
-        except Exception:                                      # noqa: BLE001 - keep stopping the rest
-            logger.warning("pause: stop callback failed", exc_info=True)
     return stopped

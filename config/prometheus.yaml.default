@@ -1875,6 +1875,10 @@ acp:
   #     claude-code:
   #       command: ["claude-code-acp"]
   #       description: "Claude Code over ACP"
-  #       env: ["CLAUDE_CODE_OAUTH_TOKEN"]   # names only (never values, never PROMETHEUS_*)
-  #       state_dirs: ["~/.claude"]          # agent's own writable state dirs
+  #       # Pass variable NAMES only (never values, never PROMETHEUS_*).
+  #       # Prefer a dedicated per-agent config home (e.g. CLAUDE_CONFIG_DIR)
+  #       # with token sign-in rather than exposing your real ~/.claude (see
+  #       # docs/design/acp-client.md for the settings/hooks trade-off).
+  #       env: ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"]
+  #       state_dirs: ["~/.prometheus-agents/claude-code"]
   clients: {}

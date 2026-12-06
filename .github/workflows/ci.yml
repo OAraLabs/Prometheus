@@ -364,6 +364,8 @@ jobs:
             tests/test_model_shell_floor.py \
             tests/test_bash_confinement_auto.py \
             tests/test_bwrap_sandbox.py \
+            tests/test_acp_client.py::test_read_floor_blocks_prometheus_secrets \
+            tests/test_acp_client.py::test_write_floor_allows_worktree_and_state_dir_but_refuses_outside \
             -q -rs --no-header | tee /tmp/floors.txt
           if grep -qE "[0-9]+ skipped" /tmp/floors.txt; then
             echo "::error::A security-floor test SKIPPED. That is the condition this job exists to end."
