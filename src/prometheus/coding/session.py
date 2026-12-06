@@ -24,6 +24,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -143,6 +144,7 @@ class CodingSession:
         training_config: dict[str, Any] | None = None,
         coding_run_id: str | None = None,
         branch_suffix: str = "",
+        worktree_source_repo: str | Path | None = None,
     ) -> None:
         self._provider = provider
         self._model = model
@@ -170,6 +172,14 @@ class CodingSession:
         # on one source must not share a branch name. The clone path passes
         # nothing and keeps the historical coding/<task_id> exactly.
         self._branch = f"coding/{task.task_id}{branch_suffix}"
+        # Explicit linked-worktree provenance set at session construction time
+        # (before any untrusted agent code runs). Never inferred dynamically from
+        # an agent-writable `.git` file inside the sandbox.
+        self._worktree_source_repo: Path | None = (
+            Path(worktree_source_repo).resolve()
+            if worktree_source_repo is not None
+            else None
+        )
         # Telemetry v2 (WP-X.54 T-3, ruling 5): each episode is one turn, and
         # every one of them carries this run's id. The runner passes the
         # sandbox instance id; a caller that passes none still gets an id
@@ -180,25 +190,60 @@ class CodingSession:
     # Git plumbing (inside the sandbox, repo-local identity, never pushes)
     # ------------------------------------------------------------------
 
+    def _uses_host_worktree_git(self) -> bool:
+        """True iff this session was explicitly constructed for a linked worktree."""
+        return getattr(self, "_worktree_source_repo", None) is not None
+
     async def _git(self, *args: str, check: bool = True) -> str:
-        """Run git in the sandbox. RAISES on a non-zero exit unless check=False.
+        """Run git for session plumbing. RAISES on a non-zero exit unless check=False.
 
-        ⚠ THIS USED TO RETURN `result.output` AND DISCARD `result.exit_code`.
-
-        A failed `git checkout -b` — the branch already exists, a dirty tree,
-        a detached HEAD — returned its error text as an ordinary string and the
-        run continued on whatever branch the repo happened to be on, while
-        `self._branch` went on naming the branch that was never created. The
-        report then described work that did not land where it said.
-
-        Reproduced: with `checkout -q -b` exiting 128, `_prepare_branch()`
-        returned normally and the session still reported
-        `branch='coding/t1'`.
-
-        `check=False` is for the calls where a non-zero exit is information
-        rather than failure — `diff --stat` over an empty range, for instance.
-        Each such call site states why.
+        For a full clone (the default), runs inside ``self._sandbox.run(...)``
+        exactly as before — even if an agent overwrites ``.git`` inside the
+        sandbox. When explicitly constructed with ``worktree_source_repo`` for
+        a linked worktree, re-validates bidirectional worktree ownership on
+        every call and runs :func:`prometheus.security.git_hardened.run_hardened_git`
+        with explicit ``--git-dir`` and ``--work-tree`` so confined sandboxes
+        never need write access to ``<source>/.git`` and tampered ``.git`` files
+        or ``core.worktree`` cannot redirect host git.
         """
+        worktree_source: Path | None = getattr(self, "_worktree_source_repo", None)
+        if worktree_source is not None:
+            from prometheus.coding.worktrees import validated_worktree_gitdir
+            from prometheus.security.git_hardened import (
+                HardenedGitError,
+                run_hardened_git,
+            )
+
+            gitdir = validated_worktree_gitdir(worktree_source, self._sandbox.root)
+            if gitdir is None:
+                raise CodingGitError(
+                    f"refusing host git: {self._sandbox.root} is not a verified "
+                    f"linked worktree of {worktree_source}"
+                )
+            wt_root = Path(self._sandbox.root).resolve()
+            try:
+                proc = await asyncio.to_thread(
+                    run_hardened_git,
+                    wt_root,
+                    *args,
+                    timeout=60.0,
+                    git_dir=gitdir,
+                    work_tree=wt_root,
+                    author_name="prometheus-coding",
+                    author_email="coding@prometheus.invalid",
+                )
+            except HardenedGitError as exc:
+                raise CodingGitError(
+                    f"git {' '.join(args)} failed: {exc}"
+                ) from exc
+            combined = (proc.stdout or "") + (proc.stderr or "")
+            if check and proc.returncode != 0:
+                raise CodingGitError(
+                    f"git {' '.join(args)} failed (exit {proc.returncode}): "
+                    f"{combined.strip()[:400]}"
+                )
+            return proc.stdout or ""
+
         cmd = "git " + " ".join(args)
         result = await self._sandbox.run(cmd, timeout_seconds=60)
         if check and result.exit_code != 0:
@@ -209,19 +254,31 @@ class CodingSession:
         return result.output
 
     async def _prepare_branch(self) -> None:
+        if self._uses_host_worktree_git():
+            current = (await self._git("symbolic-ref", "--quiet", "--short", "HEAD", check=False)).strip()
+            if current == self._branch:
+                return
         await self._git("checkout", "-q", "-b", self._branch)
 
     async def _commit_artifact(self, status: str) -> str:
         await self._git("add", "-A")
-        await self._git(
-            *_GIT_IDENTITY,
-            "commit", "-q", "--allow-empty",
-            "-m", f"'coding task {self._task.task_id}: {status}'",
-        )
+        if self._uses_host_worktree_git():
+            await self._git(
+                "commit", "--no-verify", "--no-gpg-sign", "-q", "--allow-empty",
+                "-m", f"coding task {self._task.task_id}: {status}",
+            )
+        else:
+            await self._git(
+                *_GIT_IDENTITY,
+                "commit", "-q", "--allow-empty",
+                "-m", f"'coding task {self._task.task_id}: {status}'",
+            )
         # A diff over a range that does not exist yet (first commit, empty
         # repo) exits non-zero and that is not a failure — the artifact
         # summary is best-effort reporting, not a control.
-        return await self._git("diff", "--stat", "HEAD~1..HEAD", check=False)
+        return await self._git(
+            "diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD~1..HEAD", check=False
+        )
 
     # ------------------------------------------------------------------
     # Ground truth

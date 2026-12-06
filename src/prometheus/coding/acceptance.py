@@ -40,7 +40,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import subprocess
 import time
@@ -48,9 +47,21 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from prometheus.security.git_hardened import (
+    DEFAULT_GIT_TIMEOUT as _GIT_TIMEOUT,
+)
+from prometheus.security.git_hardened import (
+    HardenedGitError,
+)
+from prometheus.security.git_hardened import (
+    run_hardened_git as _run_hardened_git,
+)
+from prometheus.security.git_hardened import (
+    validate_confined_git_repo as _validate_confined_git_repo,
+)
+
 log = logging.getLogger(__name__)
 
-_GIT_TIMEOUT = 120
 #: Acceptance commands get the same wall budget a coding run's acceptance
 #: gets by default (coding/session.py acceptance_timeout_seconds).
 _ACCEPT_TIMEOUT = 240.0
@@ -63,135 +74,10 @@ _CAS_RETRIES = 5
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _BAD_REF_CHARS = frozenset("~^:?*[\\ \t\r\n\x00\x7f")
-_DYNAMIC_DANGEROUS_CONFIG_RE = (
-    r"^(filter\.|merge\..+\.driver|diff\..+\.(textconv|command|external)"
-    r"|gpg\..+\.program|credential(\..+)?\.helper)"
-)
-_GIT_DIR_WALK_LIMIT = 50_000
-_HARDENED_GIT_SWITCHES: tuple[str, ...] = (
-    "-c", "core.fsmonitor=false",
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "commit.gpgsign=false",
-    "-c", "tag.gpgsign=false",
-    "-c", "gpg.program=/usr/bin/false",
-    "-c", "core.sshCommand=/usr/bin/false",
-    "-c", "core.editor=/usr/bin/false",
-    "-c", "core.pager=cat",
-    "-c", "core.askPass=/usr/bin/false",
-    "-c", "diff.external=",
-    "-c", "core.attributesFile=/dev/null",
-    "-c", "gc.auto=0",
-    "-c", "maintenance.auto=false",
-    "-c", "safe.bareRepository=explicit",
-    "-c", "protocol.file.allow=never",
-    "-c", "submodule.recurse=false",
-    "--no-optional-locks",
-    "--no-pager",
-)
-_cached_git_bin: str | None = None
 
 
 class AcceptanceError(Exception):
     """The check could not run (not a repo, unknown ref, board write failed)."""
-
-
-def _hardened_git_bin() -> str:
-    """Resolve git by absolute path in fixed system folders (never ambient daemon PATH)."""
-    global _cached_git_bin
-    if _cached_git_bin and os.path.isfile(_cached_git_bin) and os.access(_cached_git_bin, os.X_OK):
-        return _cached_git_bin
-    from prometheus.security.git_read import _find_git
-
-    found = _find_git()
-    if not found:
-        raise AcceptanceError("git executable not found in standard system directories")
-    _cached_git_bin = found
-    return found
-
-
-def _hardened_git_env() -> dict[str, str]:
-    """Minimal scrubbed git environment — no daemon secrets, tokens, or ambient GIT_* overrides."""
-    from prometheus.security.git_read import GIT_PATH
-
-    return {
-        "PATH": GIT_PATH,
-        "LANG": "C",
-        "LC_ALL": "C",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_OPTIONAL_LOCKS": "0",
-        "GIT_PAGER": "cat",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_ATTR_NOSYSTEM": "1",
-        "GIT_AUTHOR_NAME": "Prometheus Blackboard",
-        "GIT_AUTHOR_EMAIL": "blackboard@local",
-        "GIT_COMMITTER_NAME": "Prometheus Blackboard",
-        "GIT_COMMITTER_EMAIL": "blackboard@local",
-    }
-
-
-def _repo_config_neutralize_env(repo: Path) -> dict[str, str]:
-    """Inspect repo/worktree git config (pure config parse) and build ``GIT_CONFIG_*``
-    env overrides neutralizing every custom filter, merge driver, diff helper, gpg
-    program, or credential helper — including dotted and ``=`` subsection names.
-
-    Fails closed (:class:`AcceptanceError`) if config inspection errors instead of
-    running git unneutralized.
-    """
-    git_bin = _hardened_git_bin()
-    env = _hardened_git_env()
-    try:
-        proc = subprocess.run(
-            [
-                git_bin,
-                "-C",
-                str(repo),
-                "--no-optional-locks",
-                "config",
-                "-z",
-                "--name-only",
-                "--get-regexp",
-                _DYNAMIC_DANGEROUS_CONFIG_RE,
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise AcceptanceError(f"cannot inspect git config for {repo}: {exc}") from exc
-    if proc.returncode == 1:
-        return {}
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        raise AcceptanceError(f"git config inspection failed for {repo}: {detail}")
-    pairs: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    filter_prefixes: set[str] = set()
-    for raw_key in proc.stdout.split("\0"):
-        key = raw_key.strip()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        if key.startswith("filter.") and key.endswith(".required"):
-            pairs.append((key, "false"))
-        else:
-            pairs.append((key, ""))
-        if key.startswith("filter.") and key.count(".") >= 2:
-            filter_prefixes.add(key.rsplit(".", 1)[0])
-    for prefix in sorted(filter_prefixes):
-        req_key = f"{prefix}.required"
-        if req_key not in seen:
-            seen.add(req_key)
-            pairs.append((req_key, "false"))
-    if not pairs:
-        return {}
-    overrides: dict[str, str] = {"GIT_CONFIG_COUNT": str(len(pairs))}
-    for idx, (k, v) in enumerate(pairs):
-        overrides[f"GIT_CONFIG_KEY_{idx}"] = k
-        overrides[f"GIT_CONFIG_VALUE_{idx}"] = v
-    return overrides
 
 
 def run_hardened_git(
@@ -201,19 +87,20 @@ def run_hardened_git(
     timeout: float = _GIT_TIMEOUT,
     neutralize_repo: Path | None = None,
 ) -> subprocess.CompletedProcess:
-    """Execute git with absolute binary path, scrubbed env, and neutralized hooks/fsmonitor/filters."""
-    git_bin = _hardened_git_bin()
-    env = _hardened_git_env()
-    env.update(_repo_config_neutralize_env(neutralize_repo or cwd))
-    return subprocess.run(
-        [git_bin, "-C", str(cwd), *_HARDENED_GIT_SWITCHES, *args],
-        input=input_text,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    """Delegate to :func:`prometheus.security.git_hardened.run_hardened_git`,
+    wrapping :class:`HardenedGitError` as :class:`AcceptanceError`."""
+    try:
+        return _run_hardened_git(
+            cwd,
+            *args,
+            input_text=input_text,
+            timeout=timeout,
+            neutralize_repo=neutralize_repo,
+            author_name="Prometheus Blackboard",
+            author_email="blackboard@local",
+        )
+    except HardenedGitError as exc:
+        raise AcceptanceError(str(exc)) from exc
 
 
 def _git(
@@ -242,65 +129,12 @@ def validate_item_id(item_id: str) -> str:
 
 
 def validate_confined_git_repo(repo_input: str | Path) -> Path:
-    """Verify *repo_input* is a self-contained local git repository directory.
-
-    Rejects symlinked repo roots, ``.git`` gitfiles (``gitdir: /outside/...``),
-    symlinked ``.git`` / ``refs`` / ``objects`` / ``config`` / ``HEAD`` / ``worktrees``,
-    ``commondir`` / ``alternates`` pointers, and any ``rev-parse`` mismatch where
-    ``git-dir`` or ``git-common-dir`` escapes ``repo/.git``.
-    """
-    raw = Path(repo_input).expanduser()
-    if raw.is_symlink():
-        raise AcceptanceError(f"not a git repository (symlink refused): {raw}")
-    repo = raw.resolve()
-    if not repo.is_dir():
-        raise AcceptanceError(f"not a git repository: {repo}")
-    dot_git = repo / ".git"
-    if dot_git.is_symlink() or not dot_git.is_dir():
-        raise AcceptanceError(f"not a git repository (self-contained .git directory required): {repo}")
-    if (dot_git / "commondir").exists() or (dot_git / "commondir").is_symlink():
-        raise AcceptanceError(f"not a git repository (commondir refused): {repo}")
-    alternates = dot_git / "objects" / "info" / "alternates"
-    if alternates.exists() or alternates.is_symlink():
-        raise AcceptanceError(f"not a git repository (alternates refused): {repo}")
-    # Recursively reject any symlink anywhere inside .git (packed-refs, refs/*,
-    # objects/info/*, worktrees/*, info/*, HEAD, config, index, etc.), bounded so
-    # an adversarial huge tree fails closed rather than hanging.
-    visited = 0
-    for root, dirs, files in os.walk(dot_git, followlinks=False):
-        root_path = Path(root)
-        for name in (*dirs, *files):
-            visited += 1
-            if visited > _GIT_DIR_WALK_LIMIT:
-                raise AcceptanceError(
-                    f"not a git repository (.git entry count exceeds {_GIT_DIR_WALK_LIMIT}): {repo}"
-                )
-            entry = root_path / name
-            if entry.is_symlink():
-                raise AcceptanceError(f"not a git repository (symlink inside .git refused): {entry}")
+    """Delegate to :func:`prometheus.security.git_hardened.validate_confined_git_repo`,
+    wrapping :class:`HardenedGitError` as :class:`AcceptanceError`."""
     try:
-        probe = run_hardened_git(
-            repo,
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--git-dir",
-            "--git-common-dir",
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise AcceptanceError(f"cannot inspect git repository {repo}: {exc}") from exc
-    if probe.returncode != 0:
-        raise AcceptanceError(f"not a git repository: {repo}")
-    lines = [ln.strip() for ln in probe.stdout.splitlines() if ln.strip()]
-    if len(lines) != 3:
-        raise AcceptanceError(f"not a git repository: {repo}")
-    toplevel, git_dir, common_dir = (Path(ln).resolve() for ln in lines)
-    if toplevel != repo or git_dir != dot_git or common_dir != dot_git:
-        raise AcceptanceError(
-            f"not a git repository (git metadata must reside strictly inside {dot_git}): {repo}"
-        )
-    return repo
+        return _validate_confined_git_repo(repo_input)
+    except HardenedGitError as exc:
+        raise AcceptanceError(str(exc)) from exc
 
 
 def board_ref_for(board_ref: str, mission: str) -> str:

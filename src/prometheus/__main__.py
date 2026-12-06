@@ -1164,14 +1164,15 @@ async def run_interactive(
 # Coding mode (SPRINT-coding-mode v2) — one sandboxed iterate-to-green run
 # ---------------------------------------------------------------------------
 
-# Worktree per run (coding.worktree_per_run) is DISABLED in this release: its cleanup and
-# uncommitted-work save are not safe yet, so a configured `true` is ignored (with a warning)
-# and the run takes the full-clone path. Flip this only together with that fix.
-_WORKTREE_PER_RUN_AVAILABLE = False
+# Worktree per run (coding.worktree_per_run): enabled when explicitly set to
+# `true` in config (still ships `false` by default). Cleanup, WIP preservation,
+# detached-commit preservation, linked-worktree git plumbing, and count/disk
+# caps are enforced by prometheus.coding.worktrees.
+_WORKTREE_PER_RUN_AVAILABLE = True
 
 
 def _worktree_per_run_enabled(coding_cfg: dict[str, Any]) -> bool:
-    """Whether this coding run uses a per-run git worktree. Always False in this release."""
+    """Whether this coding run uses a per-run git worktree."""
     if coding_cfg.get("worktree_per_run", False) is True and not _WORKTREE_PER_RUN_AVAILABLE:
         print(
             "warning: coding.worktree_per_run is disabled in this release and is ignored; "
@@ -1275,18 +1276,17 @@ def run_coding_task(args) -> int:
     # threaded to this call is a setting that silently does nothing.
     coding_cfg = config.get("coding", {}) or {}
     sandbox_backend = str(coding_cfg.get("sandbox_type", "process"))
-    # Worktree per run (experimental, blackboard protocol §5): the run gets
-    # its own checkout of the source repo, removed when the run completes.
-    # Disabled in this release (see _worktree_per_run_enabled): every run
-    # takes the full clone, exactly the old behavior. The branch still lives
-    # in the checkout either way; the report's sandbox_root names it, and the
-    # caller merges from there.
+    # Worktree per run (blackboard protocol §5, opt-in): the run gets its own
+    # linked worktree of the source repo, removed when the run completes (after
+    # preserving any uncommitted work or detached commits). Off (the shipped
+    # default) keeps the full-clone behavior exactly as before.
     worktree_per_run = _worktree_per_run_enabled(coding_cfg)
     # A worktree shares the source's refs; two runs on one source must not
     # share a checkout OR a branch name. The clone path already tolerates a
     # reused task id (its own clone, its own refs); the worktree path makes
     # the per-run branch unique the same way the sandbox instance id is.
     branch_suffix = f"-{_uuid4().hex[:8]}" if worktree_per_run else ""
+    run_branch = f"coding/{task_id}{branch_suffix}"
     # The model's commands in this run (code_run, and the acceptance command
     # that runs its code) go behind the bash tool's floors — the security
     # section of THIS config, not whatever a default path search finds.
@@ -1302,6 +1302,9 @@ def run_coding_task(args) -> int:
             network_isolation=bool(coding_cfg.get("network_isolation", False)),
             image=coding_cfg.get("docker_image") or None,
             worktree=worktree_per_run,
+            worktree_kind="run",
+            max_worktrees=int(coding_cfg.get("worktree_max_count", 16)),
+            max_worktree_disk_mb=int(coding_cfg.get("worktree_max_disk_mb", 4096)),
         )
     except Exception as exc:
         # A requested-but-unavailable backend raises rather than degrading, so
@@ -1352,6 +1355,7 @@ def run_coding_task(args) -> int:
         # id, not the task id, which a caller may reuse (audit Q2).
         coding_run_id=sandbox_instance_id,
         branch_suffix=branch_suffix,
+        worktree_source_repo=Path(args.repo).resolve() if worktree_per_run else None,
     )
     # A coding run must ALWAYS emit a JSON report and a verdict exit code —
     # an uncaught exception mid-run (a model-output edge case, a provider
@@ -1410,9 +1414,14 @@ def run_coding_task(args) -> int:
         # place. Never fatal: a cleanup failure must not replace the run's
         # verdict.
         if worktree_per_run:
-            from prometheus.coding.sandbox import remove_run_worktree
+            from prometheus.coding.worktrees import WorktreeManager
             try:
-                removed, wip_branch = remove_run_worktree(args.repo, sandbox.root)
+                mgr = WorktreeManager(args.repo, sandbox_parent)
+                removed, wip_branch = mgr.dispose(
+                    sandbox.root,
+                    disposition="run_end",
+                    branch=run_branch,
+                )
                 if wip_branch:
                     print(
                         f"note: uncommitted work preserved as a WIP commit on "

@@ -48,7 +48,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Literal
 
 from prometheus.security.path_guard import denying_entry
 
@@ -634,6 +634,10 @@ def clone_repo_for_sandbox(
     image: str | None = None,
     allow_fallback: bool = False,
     worktree: bool = False,
+    worktree_kind: Literal["run", "thread"] = "run",
+    branch: str | None = None,
+    max_worktrees: int | None = None,
+    max_worktree_disk_mb: int | None = None,
 ) -> Sandbox:
     """Create the dedicated run checkout and return a sandbox rooted in it.
 
@@ -641,13 +645,11 @@ def clone_repo_for_sandbox(
     savings) into ``dest_parent/name``. The clone shares nothing writable
     with the source; the coding run's branch lives here.
 
-    ``worktree=True`` (experimental, ``coding.worktree_per_run``): a
-    ``git worktree add --detach`` of the source instead — the run gets its
-    own checkout and branch, removed when the run completes (the caller
-    pairs it with :func:`remove_run_worktree`). The worktree shares the
-    source's object store and refs; the isolation is the checkout, not the
-    objects. Two runs in one repo no longer share a working tree. The
-    sandbox wrapper (cwd jail / bwrap / docker) is the same either way.
+    ``worktree=True`` (``coding.worktree_per_run`` or persistent ``thread``
+    worktrees): delegates to :class:`~prometheus.coding.worktrees.WorktreeManager`,
+    enforcing count and disk caps before creating a linked worktree of the
+    source. The run gets its own checkout and branch, disposed through
+    :func:`remove_run_worktree` / ``WorktreeManager.dispose``.
 
     *backend* selects which sandbox wraps the checkout — see
     :func:`create_sandbox`. It defaults to ``"process"`` so existing callers
@@ -663,12 +665,29 @@ def clone_repo_for_sandbox(
     if dest.exists():
         raise ValueError(f"sandbox clone target already exists: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    worktree_mgr = None
     if worktree:
-        subprocess.run(
-            ["git", "-C", str(source), "worktree", "add", "--detach", str(dest)],
-            check=True,
-            capture_output=True,
-            text=True,
+        from prometheus.coding.worktrees import (
+            DEFAULT_MAX_WORKTREE_DISK_MB,
+            DEFAULT_MAX_WORKTREES,
+            WorktreeManager,
+        )
+
+        worktree_mgr = WorktreeManager(
+            source,
+            dest_parent,
+            max_count=DEFAULT_MAX_WORKTREES if max_worktrees is None else max_worktrees,
+            max_disk_mb=(
+                DEFAULT_MAX_WORKTREE_DISK_MB
+                if max_worktree_disk_mb is None
+                else max_worktree_disk_mb
+            ),
+        )
+        worktree_mgr.create(
+            kind=worktree_kind,
+            owner_id=task_id or name,
+            name=name,
+            branch=branch,
         )
     else:
         subprocess.run(
@@ -677,15 +696,23 @@ def clone_repo_for_sandbox(
             capture_output=True,
             text=True,
         )
-    return create_sandbox(
-        dest,
-        task_id=task_id or name,
-        backend=backend,
-        denied_paths=tuple(denied_paths),
-        network_isolation=network_isolation,
-        image=image,
-        allow_fallback=allow_fallback,
-    )
+    try:
+        return create_sandbox(
+            dest,
+            task_id=task_id or name,
+            backend=backend,
+            denied_paths=tuple(denied_paths),
+            network_isolation=network_isolation,
+            image=image,
+            allow_fallback=allow_fallback,
+        )
+    except Exception:
+        if worktree_mgr is not None:
+            try:
+                worktree_mgr.dispose(dest, disposition="forget")
+            except Exception:
+                log.warning("failed to clean up worktree %s after sandbox init error", dest, exc_info=True)
+        raise
 
 
 def remove_run_worktree(
@@ -694,104 +721,13 @@ def remove_run_worktree(
     *,
     branch: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Remove a run worktree created by ``clone_repo_for_sandbox(worktree=True)``.
+    """Remove a linked worktree after guaranteeing no work can be lost.
 
-    Returns ``(removed, wip_branch)``. **Uncommitted work is never
-    discarded** (charter: deleting data that can't be regenerated is a hard
-    stop): before removing, any dirty state — tracked edits, staged changes,
-    untracked files — is committed as a WIP commit on the run's branch
-    (``branch``, the report's branch; a detached worktree gets
-    ``coding/wip-<dirname>`` created for it). ``wip_branch`` names the branch
-    carrying that commit so the caller can name it in the report; ``None``
-    when the tree was clean. If the WIP commit cannot be made, the worktree
-    is LEFT IN PLACE (``removed=False``) — never ``--force`` away work that
-    could not be saved.
-
-    ``git worktree remove --force`` from the source repo (safe now: nothing
-    uncommitted remains), then ``prune`` so a half-removed entry never
-    lingers in the source's worktree list. Never raises: a cleanup failure
-    is reported by the caller and must not replace the run's verdict (the
-    same rule as ``Sandbox.close()``). Only ever called on a path THIS
-    module created under the sandbox parent — never on an operator's
-    checkout.
+    Delegates to :func:`prometheus.coding.worktrees.remove_run_worktree`.
     """
-    import shutil
-    import subprocess
+    from prometheus.coding.worktrees import remove_run_worktree as _remove_run_worktree
 
-    source = Path(source_repo).resolve()
-    path = Path(worktree_path).resolve()
-    wip_branch: str | None = None
-    if path.exists():
-        try:
-            status = subprocess.run(
-                ["git", "-C", str(path), "status", "--porcelain"],
-                capture_output=True, text=True, timeout=60,
-            )
-            if status.returncode == 0 and status.stdout.strip():
-                # Dirty: save everything to a branch in the SOURCE's refs
-                # before any removal. The run's branch when the caller
-                # names it; otherwise a WIP branch off the detached HEAD.
-                head = subprocess.run(
-                    ["git", "-C", str(path), "symbolic-ref", "--quiet", "--short", "HEAD"],
-                    capture_output=True, text=True, timeout=30,
-                )
-                on_branch = head.stdout.strip() if head.returncode == 0 else ""
-                # Report the branch ACTUALLY committed to (review #2 nit):
-                # when the worktree sits on a branch, the WIP commit lands
-                # there — even if it differs from the caller's `branch`
-                # argument. `branch` is only the fallback name for a
-                # detached worktree's new WIP branch.
-                wip_branch = on_branch or branch or f"coding/wip-{path.name}"
-                if not on_branch:
-                    subprocess.run(
-                        ["git", "-C", str(path), "checkout", "-q", "-b", wip_branch],
-                        capture_output=True, text=True, timeout=30, check=True,
-                    )
-                subprocess.run(
-                    ["git", "-C", str(path), "add", "-A"],
-                    capture_output=True, text=True, timeout=60, check=True,
-                )
-                subprocess.run(
-                    ["git", "-C", str(path),
-                     "-c", "user.name=prometheus-coding",
-                     "-c", "user.email=coding@prometheus.invalid",
-                     "commit", "-q", "-m",
-                     "WIP: uncommitted work preserved at run end (worktree cleanup)"],
-                    capture_output=True, text=True, timeout=60, check=True,
-                )
-        except Exception:
-            # The work could not be saved. Leave the checkout in place;
-            # destroying it would lose data that can't be regenerated.
-            log.warning(
-                "WIP preservation failed for %s — worktree left in place", path,
-                exc_info=True,
-            )
-            return False, None
-    try:
-        subprocess.run(
-            ["git", "-C", str(source), "worktree", "remove", "--force", str(path)],
-            capture_output=True, text=True, timeout=60,
-        )
-        subprocess.run(
-            ["git", "-C", str(source), "worktree", "prune"],
-            capture_output=True, text=True, timeout=30,
-        )
-    except Exception:
-        log.warning("worktree removal failed for %s", path, exc_info=True)
-    if path.exists():
-        # The git command refused (a dirty lock, a moved source). The path
-        # is one this module created under the sandbox parent and any
-        # uncommitted work is already on a branch; removing the directory
-        # directly is the backstop, and prune clears the entry.
-        try:
-            shutil.rmtree(path)
-            subprocess.run(
-                ["git", "-C", str(source), "worktree", "prune"],
-                capture_output=True, text=True, timeout=30,
-            )
-        except Exception:
-            log.warning("worktree directory removal failed for %s", path, exc_info=True)
-    return not path.exists(), wip_branch
+    return _remove_run_worktree(source_repo, worktree_path, branch=branch)
 
 
 # ---------------------------------------------------------------------------
