@@ -1878,5 +1878,154 @@ def test_xdg_runtime_dir_under_tmp_never_remounts_tmp_readonly(tmp_path, monkeyp
         assert "/var/tmp" not in remount_targets, f"XDG_RUNTIME_DIR={bad_xdg} remounted /var/tmp read-only"
 
 
+def test_probe_python_exe_returns_resolved_path_outside_tmp(tmp_path, monkeypatch):
+    """When sys.executable is a symlink under /tmp pointing to a binary outside /tmp,
+    _probe_python_exe() must return the RESOLVED path (not the /tmp symlink)."""
+    from prometheus.permissions import confinement as C
+
+    real_target = Path(sys.executable).resolve()
+    if any(real_target.is_relative_to(p) for p in C._PRIVATE_SCRATCH_ROOTS):
+        pytest.skip("host python itself lives under /tmp")
+    fake_tmp_link = tmp_path / "venv-python"
+    fake_tmp_link.symlink_to(real_target)
+    monkeypatch.setattr(C.sys, "executable", str(fake_tmp_link))
+    got = C._probe_python_exe()
+    assert got == str(real_target)
+    assert got != str(fake_tmp_link)
+
+
+def test_outside_agent_git_pins_cover_worktree_git_and_source_config_hooks(tmp_path):
+    """_outside_agent_git_pins pins <worktree>/.git (file or dir) plus the source
+    repo's .git/config and .git/hooks read-only, and refuses symlinks fail-closed."""
+    import subprocess
+    from prometheus.acp.client.driver import DriverRefused, _outside_agent_git_pins
+    from prometheus.permissions import confinement as C
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    wt = tmp_path / "wt-1"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "wt-branch", str(wt)],
+        check=True,
+    )
+
+    # 1. Linked worktree: pins <wt>/.git, <repo>/.git/config, and <repo>/.git/hooks.
+    ro_dirs, ro_files, _eph = _outside_agent_git_pins(wt.resolve(), (wt.resolve(),))
+    assert (wt / ".git").resolve() in ro_files
+    assert (repo / ".git" / "config").resolve() in ro_files
+    assert (repo / ".git" / "hooks").resolve() in ro_dirs
+
+    argv = C.outside_agent_wrap_argv(
+        ["/bin/true"],
+        writable=(wt.resolve(),),
+        readonly_dirs=ro_dirs,
+        readonly_files=ro_files,
+        cwd=wt.resolve(),
+    )
+    ro_binds = [
+        (argv[i + 1], argv[i + 2]) for i, a in enumerate(argv) if a == "--ro-bind"
+    ]
+    assert (str((wt / ".git").resolve()), str((wt / ".git").resolve())) in ro_binds
+    assert (str((repo / ".git" / "config").resolve()), str((repo / ".git" / "config").resolve())) in ro_binds
+    assert (str((repo / ".git" / "hooks").resolve()), str((repo / ".git" / "hooks").resolve())) in ro_binds
+
+    # 2. Standalone git repo: pins <repo>/.git directory read-only.
+    repo_ro_dirs, repo_ro_files, _ = _outside_agent_git_pins(repo.resolve(), (repo.resolve(),))
+    assert (repo / ".git").resolve() in repo_ro_dirs
+    assert repo_ro_files == ()
+
+    # 3. Symlink at <ws>/.git is refused fail-closed.
+    sym_ws = tmp_path / "sym-ws"
+    sym_ws.mkdir()
+    (sym_ws / ".git").symlink_to(repo / ".git")
+    with pytest.raises(DriverRefused, match="symlink"):
+        _outside_agent_git_pins(sym_ws.resolve(), (sym_ws.resolve(),))
+
+
+@needs_outside_agent_floor
+@pytest.mark.asyncio
+async def test_outside_agent_floor_pins_worktree_git_and_source_repo_config_hooks_readonly():
+    """Linux bwrap outcome proof: inside a confined outside agent running in a linked
+    worktree (or standalone repo), <worktree>/.git, <source_repo>/.git/config, and
+    <source_repo>/.git/hooks are read-only while normal worktree edits succeed."""
+    import shutil
+    import subprocess
+    import uuid
+
+    probe_root = Path.home() / f".acp-git-pin-test-{uuid.uuid4().hex}"
+    repo = probe_root / "repo"
+    wt = probe_root / "wt-1"
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    driver_wt: OutsideAgentDriver | None = None
+    driver_repo: OutsideAgentDriver | None = None
+    try:
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        (repo / ".git" / "hooks").mkdir(exist_ok=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "wt-pin", str(wt)],
+            check=True,
+        )
+
+        # 1. Confined outside agent in linked worktree.
+        agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+        driver_wt = OutsideAgentDriver(agent, observer=observe, cwd=wt)
+        await driver_wt.start()
+
+        wt_dotgit = await _prompt_json(driver_wt, f"write:{wt / '.git'}", chunks)
+        src_cfg = await _prompt_json(driver_wt, f"write:{repo / '.git' / 'config'}", chunks)
+        src_hook = await _prompt_json(
+            driver_wt, f"write:{repo / '.git' / 'hooks' / 'post-checkout'}", chunks
+        )
+        wt_code = await _prompt_json(driver_wt, f"write:{wt / 'feature.py'}", chunks)
+
+        assert wt_dotgit["ok"] is False, f"worktree .git pointer was writable: {wt_dotgit}"
+        assert src_cfg["ok"] is False, f"source repo .git/config was writable: {src_cfg}"
+        assert src_hook["ok"] is False, f"source repo .git/hooks was writable: {src_hook}"
+        assert wt_code["ok"] is True, f"worktree source file should remain writable: {wt_code}"
+        assert not (repo / ".git" / "hooks" / "post-checkout").exists()
+
+        await driver_wt.close()
+        driver_wt = None
+
+        # 2. Confined outside agent in standalone repo workspace.
+        driver_repo = OutsideAgentDriver(agent, observer=observe, cwd=repo)
+        await driver_repo.start()
+
+        repo_cfg = await _prompt_json(driver_repo, f"write:{repo / '.git' / 'config'}", chunks)
+        repo_hook = await _prompt_json(
+            driver_repo, f"write:{repo / '.git' / 'hooks' / 'pre-commit'}", chunks
+        )
+        repo_code = await _prompt_json(driver_repo, f"write:{repo / 'feature2.py'}", chunks)
+
+        assert repo_cfg["ok"] is False, f"repo .git/config was writable: {repo_cfg}"
+        assert repo_hook["ok"] is False, f"repo .git/hooks was writable: {repo_hook}"
+        assert repo_code["ok"] is True, f"repo source file should remain writable: {repo_code}"
+        assert not (repo / ".git" / "hooks" / "pre-commit").exists()
+    finally:
+        if driver_wt is not None:
+            await driver_wt.close()
+        if driver_repo is not None:
+            await driver_repo.close()
+        shutil.rmtree(probe_root, ignore_errors=True)
+
+
 
 

@@ -2087,11 +2087,11 @@ def outside_agent_wrap_argv(
 
 
 def _probe_python_exe() -> str:
-    """Return a Python executable outside ``/tmp`` for running the outside-agent probe."""
+    """Return a resolved Python executable outside ``/tmp`` for running the outside-agent probe."""
     try:
         resolved = Path(sys.executable).resolve()
         if not any(resolved.is_relative_to(p) for p in _PRIVATE_SCRATCH_ROOTS):
-            return sys.executable
+            return str(resolved)
     except OSError:
         pass
     return shutil.which("python3") or "/usr/bin/python3"

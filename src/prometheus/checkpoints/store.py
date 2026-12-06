@@ -450,14 +450,16 @@ class FileCheckpointStore:
 
     @staticmethod
     def _git_diff_fallback(workspace: Path) -> str | None:
-        """Read-only git diff fallback when checkpoint caps skipped files."""
-        import subprocess
+        """Read-only git diff fallback via the hardened git runner when checkpoint caps skipped files."""
+        from prometheus.security.git_hardened import run_hardened_git
 
         try:
-            res = subprocess.run(
-                ["git", "-C", str(workspace), "diff", "HEAD"],
-                capture_output=True,
-                text=True,
+            res = run_hardened_git(
+                workspace,
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
                 timeout=30,
             )
             if res.returncode == 0:

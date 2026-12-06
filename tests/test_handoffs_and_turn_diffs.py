@@ -193,31 +193,52 @@ def test_compile_brief_structured_sources_and_secret_path_refusals(tmp_path: Pat
 
 
 class _FakeOutsideDriver:
-    def __init__(self, spec: Any, gate: asyncio.Event | None = None) -> None:
+    def __init__(
+        self,
+        spec: Any,
+        *,
+        cwd: str | None = None,
+        gate: asyncio.Event | None = None,
+        on_prompt: Any | None = None,
+        timeline: list[str] | None = None,
+    ) -> None:
         self.spec = spec
+        self.cwd = cwd
         self.gate = gate
+        self.on_prompt = on_prompt
+        self.timeline = timeline if timeline is not None else []
         self.started_cwd: str | None = None
         self.prompted: list[str] = []
         self.closed = False
 
-    async def start(self, *, cwd: str) -> None:
-        self.started_cwd = cwd
+    async def start(self, *, session_id: str | None = None) -> str:
+        self.started_cwd = self.cwd
+        self.timeline.append("driver.start")
+        return f"ext-sess-{session_id or '1'}"
 
-    async def new_session(self, *, cwd: str) -> str:
-        return "ext-sess-1"
-
-    async def prompt(self, session_id: str, text: str) -> None:
+    async def prompt(self, text: str) -> None:
         self.prompted.append(text)
+        self.timeline.append("driver.prompt")
+        if self.on_prompt is not None:
+            self.on_prompt(self.cwd, text)
         if self.gate is not None:
             await self.gate.wait()
 
     async def close(self) -> None:
+        if not self.closed:
+            self.timeline.append("driver.close")
         self.closed = True
 
 
-def _make_handoff_app(tmp_path: Path, driver_box: list[_FakeOutsideDriver], gate: asyncio.Event | None = None) -> FastAPI:
+def _make_handoff_app(
+    tmp_path: Path,
+    driver_box: list[_FakeOutsideDriver],
+    gate: asyncio.Event | None = None,
+    *,
+    security_config: dict[str, Any] | None = None,
+) -> FastAPI:
     app = FastAPI()
-    cfg = {
+    cfg: dict[str, Any] = {
         "acp": {
             "clients": {
                 "claude-code": {
@@ -229,13 +250,15 @@ def _make_handoff_app(tmp_path: Path, driver_box: list[_FakeOutsideDriver], gate
         },
         "handoffs": {"restricted_projects": ["restricted-proj"]},
     }
+    if security_config is not None:
+        cfg["security"] = security_config
     policy = EgressPolicy(
         tmp_path / "egress.json",
         restricted_projects=("restricted-proj",),
     )
 
-    def factory(spec: Any) -> _FakeOutsideDriver:
-        drv = _FakeOutsideDriver(spec, gate=gate)
+    def factory(spec: Any, *, cwd: str | None = None) -> _FakeOutsideDriver:
+        drv = _FakeOutsideDriver(spec, cwd=cwd, gate=gate)
         driver_box.append(drv)
         return drv
 
@@ -340,7 +363,9 @@ async def test_handoff_cancel_and_pause_stop_running_driver(tmp_path: Path):
     mgr = HandoffManager(
         config_provider=lambda: cfg,
         egress_policy=policy,
-        driver_factory=lambda spec: (drivers.append(_FakeOutsideDriver(spec, gate=gate)) or drivers[-1]),
+        driver_factory=lambda spec, cwd=None: (
+            drivers.append(_FakeOutsideDriver(spec, cwd=cwd, gate=gate)) or drivers[-1]
+        ),
     )
     try:
         draft = mgr.create_draft({
@@ -372,5 +397,216 @@ async def test_handoff_cancel_and_pause_stop_running_driver(tmp_path: Path):
                 })
         finally:
             pause.install(prev)
+    finally:
+        mgr.close()
+
+
+def test_checkpoint_unified_diff_git_fallback_neutralizes_planted_git_config_canaries(tmp_path: Path):
+    """FileCheckpointStore._git_diff_fallback runs via run_hardened_git so planted
+    repo-local git config hooks/filters/fsmonitor/diff-drivers never execute."""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    canary_dir = tmp_path / "canaries"
+    canary_dir.mkdir()
+    subprocess.run(["git", "-C", str(ws), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(ws), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(ws), "config", "user.name", "T"], check=True)
+    (ws / ".gitattributes").write_text("*.txt diff=evil filter=evil\n", encoding="utf-8")
+    (ws / "big.txt").write_text("a" * 500 + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(ws), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(ws), "commit", "-q", "-m", "init"], check=True)
+
+    # Plant dangerous repo-local git config keys that would drop canary files if run unhardened.
+    for key, name in (
+        ("core.fsmonitor", "fsmonitor"),
+        ("diff.external", "diff-external"),
+        ("diff.evil.textconv", "textconv"),
+        ("diff.evil.command", "diff-cmd"),
+        ("filter.evil.clean", "filter-clean"),
+    ):
+        canary = canary_dir / name
+        subprocess.run(
+            ["git", "-C", str(ws), "config", key, f"sh -c 'touch {canary}'"],
+            check=True,
+        )
+
+    store = CheckpointStore(tmp_path / "cp", config={"max_file_bytes": 100})
+    c1 = store.create("web:s1", ws, label="turn-1")
+    (ws / "big.txt").write_text("b" * 500 + "\n", encoding="utf-8")
+
+    diff = store.unified_diff(c1.id)
+    assert diff["source"] == "git_diff_fallback"
+    assert "big.txt" in diff["git_diff"]
+    assert list(canary_dir.iterdir()) == [], (
+        f"checkpoint git diff fallback executed planted git config: {list(canary_dir.iterdir())}"
+    )
+
+
+def test_handoff_validates_cwd_via_validate_workspace_path(tmp_path: Path):
+    """POST /api/handoffs runs cwd through validate_workspace_path (refusing /, ~/.ssh, denied_paths)."""
+    denied_dir = tmp_path / "forbidden"
+    denied_dir.mkdir()
+    drivers: list[_FakeOutsideDriver] = []
+    app = _make_handoff_app(
+        tmp_path,
+        drivers,
+        security_config={"denied_paths": [str(denied_dir), "/*/.ssh"]},
+    )
+    client = TestClient(app)
+    assert client.put("/api/handoffs/egress/p1", json={"allow_external": True}).status_code == 200
+
+    for bad_cwd in ("/", "~/.ssh", str(Path.home() / ".ssh"), str(denied_dir)):
+        r = client.post("/api/handoffs", json={
+            "agent": "claude-code",
+            "project_id": "p1",
+            "cwd": bad_cwd,
+            "brief": {"goal": "should fail"},
+        })
+        assert r.status_code == 400, (bad_cwd, r.status_code, r.text)
+    assert drivers == []
+
+
+@pytest.mark.asyncio
+async def test_handoff_worktree_stops_driver_before_daemon_git_and_preserves_wip_and_ignored_files(
+    tmp_path: Path, monkeypatch
+):
+    """In worktree isolation:
+    1. The outside agent's process group (driver.close) is stopped STRICTLY BEFORE
+       any post-run checkpoint or daemon-side git disposal runs in its worktree.
+    2. Planted git-config canaries in the repo never execute during handoff worktree disposal.
+    3. Tracked edits are preserved on the handoff WIP branch; disposable ignored files do
+       not block cleanup, while non-disposable ignored files keep the worktree intact.
+    """
+    from prometheus.coding.worktrees import WorktreeManager
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    canary_dir = tmp_path / "canaries"
+    canary_dir.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / ".gitignore").write_text("notes/\n*.pyc\n", encoding="utf-8")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    for key, name in (
+        ("core.fsmonitor", "fsmonitor"),
+        ("trailer.evil.cmd", "trailer"),
+        ("core.alternateRefsCommand", "altrefs"),
+    ):
+        canary = canary_dir / name
+        subprocess.run(
+            ["git", "-C", str(repo), "config", key, f"sh -c 'touch {canary}'"],
+            check=True,
+        )
+
+    timeline: list[str] = []
+    cp_store = CheckpointStore(tmp_path / "cp")
+    orig_cp_create = cp_store.create
+
+    def tracked_cp_create(session_id: str, workspace: str | Path, label: str = ""):
+        timeline.append(f"checkpoint:{label}")
+        return orig_cp_create(session_id, workspace, label=label)
+
+    monkeypatch.setattr(cp_store, "create", tracked_cp_create)
+
+    orig_dispose = WorktreeManager.dispose
+
+    def tracked_dispose(self, path_or_owner, *, disposition, branch=None):
+        timeline.append("worktree.dispose")
+        return orig_dispose(self, path_or_owner, disposition=disposition, branch=branch)
+
+    monkeypatch.setattr(WorktreeManager, "dispose", tracked_dispose)
+
+    cfg = {
+        "acp": {
+            "clients": {
+                "claude-code": {"command": ["claude"], "env": [], "state_dirs": []},
+            }
+        }
+    }
+    policy = EgressPolicy(tmp_path / "egress.json")
+    policy.set_policy("p1", allow_external=True)
+
+    # Run 1: tracked edit + disposable *.pyc -> driver closes BEFORE checkpoint & dispose;
+    # worktree removed, WIP branch saved, zero canaries.
+    def _edit_run1(wt_cwd: str | None, _text: str) -> None:
+        assert wt_cwd is not None
+        (Path(wt_cwd) / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (Path(wt_cwd) / "cache.pyc").write_text("pyc\n", encoding="utf-8")
+
+    mgr = HandoffManager(
+        config_provider=lambda: cfg,
+        egress_policy=policy,
+        checkpoint_store=cp_store,
+        worktree_base_dir=tmp_path / "handoff-wts",
+        driver_factory=lambda spec, cwd=None: _FakeOutsideDriver(
+            spec, cwd=cwd, on_prompt=_edit_run1, timeline=timeline
+        ),
+    )
+    try:
+        d1 = mgr.create_draft({
+            "agent": "claude-code",
+            "project_id": "p1",
+            "cwd": str(repo),
+            "isolation": "worktree",
+            "brief": {"goal": "Update app.py"},
+        })
+        await mgr.confirm_and_send(d1.id, brief_sha256=d1.brief_sha256, actor="owner")
+        task1 = mgr._tasks.get(d1.id)
+        if task1 is not None:
+            await task1
+
+        rec1 = mgr.get_handoff(d1.id)
+        assert rec1.status == "completed"
+        assert rec1.worktree_path is not None
+        assert rec1.worktree_preserved is False
+        assert not Path(rec1.worktree_path).exists()
+        assert rec1.wip_branch == f"handoff/{d1.id}"
+        saved = subprocess.run(
+            ["git", "-C", str(repo), "show", f"{rec1.wip_branch}:app.py"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        assert saved == "x = 2\n"
+        assert list(canary_dir.iterdir()) == []
+        # Strict ordering: driver.close BEFORE post-run checkpoint AND BEFORE worktree.dispose.
+        assert timeline.index("driver.close") < timeline.index("checkpoint:handoff-complete")
+        assert timeline.index("driver.close") < timeline.index("worktree.dispose")
+
+        # Run 2: tracked edit + non-disposable ignored notes/plan.md -> driver closes first,
+        # WIP branch saved AND worktree kept intact with notes/plan.md preserved.
+        timeline.clear()
+
+        def _edit_run2(wt_cwd: str | None, _text: str) -> None:
+            assert wt_cwd is not None
+            (Path(wt_cwd) / "app.py").write_text("x = 3\n", encoding="utf-8")
+            (Path(wt_cwd) / "notes").mkdir(exist_ok=True)
+            (Path(wt_cwd) / "notes" / "plan.md").write_text("design notes\n", encoding="utf-8")
+
+        mgr._driver_factory = lambda spec, cwd=None: _FakeOutsideDriver(
+            spec, cwd=cwd, on_prompt=_edit_run2, timeline=timeline
+        )
+        d2 = mgr.create_draft({
+            "agent": "claude-code",
+            "project_id": "p1",
+            "cwd": str(repo),
+            "isolation": "worktree",
+            "brief": {"goal": "Update app.py and write notes"},
+        })
+        await mgr.confirm_and_send(d2.id, brief_sha256=d2.brief_sha256, actor="owner")
+        task2 = mgr._tasks.get(d2.id)
+        if task2 is not None:
+            await task2
+
+        rec2 = mgr.get_handoff(d2.id)
+        assert rec2.status == "completed"
+        assert rec2.worktree_path is not None
+        assert rec2.worktree_preserved is True
+        assert (Path(rec2.worktree_path) / "notes" / "plan.md").read_text(encoding="utf-8") == "design notes\n"
+        assert rec2.wip_branch == f"handoff/{d2.id}"
+        assert timeline.index("driver.close") < timeline.index("worktree.dispose")
+        assert list(canary_dir.iterdir()) == []
     finally:
         mgr.close()

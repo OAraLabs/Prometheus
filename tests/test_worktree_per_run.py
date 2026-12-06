@@ -619,3 +619,71 @@ def test_post_merge_acceptance_stays_unwired():
                if "run_post_merge_acceptance" in p.read_text(encoding="utf-8")]
     callers.remove("coding/acceptance.py")
     assert callers == ["tools/builtin/bb_merge.py"]
+
+
+def test_remove_run_worktree_preserves_non_disposable_ignored_files_and_removes_disposable(
+    source_repo, tmp_path, caplog
+):
+    """Non-disposable git-ignored files (e.g. notes/plan.md) must not be silently
+    deleted on worktree removal: tracked edits are still saved onto the WIP branch,
+    while the worktree is kept in place and reported. Known disposable build/cache
+    artifacts (node_modules, __pycache__, .venv, .pytest_cache, dist, build, target,
+    *.pyc) do not block removal."""
+    import logging
+
+    (source_repo / ".gitignore").write_text(
+        "notes/\n*.local\nnode_modules/\n__pycache__/\n.venv/\n.pytest_cache/\n"
+        "dist/\nbuild/\ntarget/\n*.pyc\n",
+        encoding="utf-8",
+    )
+    _git(source_repo, "add", ".gitignore")
+    _git(source_repo, "commit", "-q", "-m", "add gitignore")
+
+    # 1. Planted non-disposable ignored file (directory-ignored notes/plan.md)
+    #    alongside a tracked edit: tracked edit saved on WIP branch AND worktree kept.
+    wt1 = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="ignored-keep", worktree=True)
+    (wt1.root / "file.txt").write_text("tracked edit\n", encoding="utf-8")
+    (wt1.root / "notes").mkdir()
+    (wt1.root / "notes" / "plan.md").write_text("important plan\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="prometheus.coding.worktrees"):
+        removed, wip = remove_run_worktree(source_repo, wt1.root, branch="coding/wip-ignored-1")
+    assert removed is False
+    assert wip == "coding/wip-ignored-1"
+    assert _git(source_repo, "show", "coding/wip-ignored-1:file.txt") == "tracked edit"
+    assert (wt1.root / "notes" / "plan.md").read_text(encoding="utf-8") == "important plan\n"
+    assert any("notes" in rec.message for rec in caplog.records)
+
+    # 2. Pattern-ignored non-disposable file (*.local) also keeps worktree in place.
+    wt2 = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="ignored-pat", worktree=True)
+    (wt2.root / "scratch.local").write_text("keep me\n", encoding="utf-8")
+    removed2, _wip2 = remove_run_worktree(source_repo, wt2.root, branch="coding/wip-ignored-2")
+    assert removed2 is False
+    assert (wt2.root / "scratch.local").read_text(encoding="utf-8") == "keep me\n"
+
+    # 3. Only known-disposable ignored caches/build dirs and *.pyc files:
+    #    removal succeeds cleanly without leaving the worktree behind.
+    wt3 = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="ignored-disp", worktree=True)
+    for rel in (
+        "node_modules/pkg/index.js",
+        "pkg/__pycache__/mod.cpython-312.pyc",
+        ".venv/bin/python",
+        ".pytest_cache/v/cache/lastfailed",
+        "dist/app.js",
+        "build/out.o",
+        "target/debug/bin",
+        "loose.pyc",
+    ):
+        p = wt3.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("cache\n", encoding="utf-8")
+    removed3, wip3 = remove_run_worktree(source_repo, wt3.root, branch="coding/wip-disp")
+    assert removed3 is True
+    assert wip3 is None
+    assert not wt3.root.exists()
+
+    # Clean up the preserved test worktrees once their non-disposable files are gone.
+    (wt1.root / "notes" / "plan.md").unlink()
+    (wt1.root / "notes").rmdir()
+    assert remove_run_worktree(source_repo, wt1.root)[0] is True
+    (wt2.root / "scratch.local").unlink()
+    assert remove_run_worktree(source_repo, wt2.root)[0] is True

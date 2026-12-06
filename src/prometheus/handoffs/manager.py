@@ -339,6 +339,9 @@ class HandoffRecord:
     ended_at: float | None = None
     actor: str = ""
     session_id: str | None = None
+    worktree_path: str | None = None
+    wip_branch: str | None = None
+    worktree_preserved: bool = False
     error: str | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
 
@@ -355,17 +358,24 @@ class HandoffManager:
         config_provider: Callable[[], dict[str, Any]],
         egress_policy: EgressPolicy,
         audit_path: str | Path | None = None,
-        driver_factory: Callable[[Any], Any] | None = None,
+        driver_factory: Callable[..., Any] | None = None,
         checkpoint_store: Any | None = None,
+        gate: Any | None = None,
+        approval_queue: Any | None = None,
+        worktree_base_dir: str | Path | None = None,
     ) -> None:
         self._config_provider = config_provider
         self._egress = egress_policy
         self._audit_path = Path(audit_path) if audit_path else None
         self._driver_factory = driver_factory
         self._checkpoint_store = checkpoint_store
+        self._gate = gate
+        self._approval_queue = approval_queue
+        self._worktree_base_dir = Path(worktree_base_dir) if worktree_base_dir else None
         self._handoffs: dict[str, HandoffRecord] = {}
         self._drivers: dict[str, Any] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._worktree_disposers: dict[str, Callable[[], Any]] = {}
         self._pause_unsub: Callable[[], None] | None = None
 
     @property
@@ -452,18 +462,45 @@ class HandoffManager:
         agent_name = str(body.get("agent") or "").strip()
         project_id = str(body.get("project_id") or "").strip()
         cwd = str(body.get("cwd") or "").strip()
-        isolation = str(body.get("isolation") or "worktree").strip()
+        raw_isolation = body.get("isolation")
         if not agent_name:
             raise HandoffError("agent is required")
         if not project_id:
             raise HandoffError("project_id is required")
         if not cwd:
             raise HandoffError("cwd is required")
+
+        # Validate workspace path through the shared workspace boundary validator
+        # ("one function, every surface": refuses /, ~/.ssh, denied_paths, non-dirs).
+        from prometheus.context.workspace import validate_workspace_path
+
+        cfg = self._config_provider() or {}
+        resolved_cwd, cwd_why = validate_workspace_path(cwd, cfg.get("security"))
+        if resolved_cwd is None:
+            raise HandoffError(f"invalid handoff cwd: {cwd_why}")
+
+        has_git = (resolved_cwd / ".git").exists() or (resolved_cwd / ".git").is_symlink()
+        if raw_isolation is None or str(raw_isolation).strip() == "":
+            isolation = "worktree" if has_git else "workspace"
+        else:
+            isolation = str(raw_isolation).strip()
         if isolation not in ("worktree", "workspace"):
             raise HandoffError("isolation must be 'worktree' or 'workspace'")
+        if isolation == "worktree":
+            if not has_git:
+                raise HandoffError("isolation='worktree' requires a git repository")
+            from prometheus.security.git_hardened import (
+                HardenedGitError,
+                validate_confined_git_repo,
+            )
+
+            try:
+                validate_confined_git_repo(resolved_cwd)
+            except HardenedGitError as exc:
+                raise HandoffError(f"invalid git repository for worktree handoff: {exc}") from exc
 
         # Check egress policy BEFORE compiling or preparing anything.
-        self._egress.check_allowed(project_id, cwd=cwd)
+        self._egress.check_allowed(project_id, cwd=resolved_cwd)
 
         agents = self._load_agents()
         if agent_name not in agents:
@@ -473,7 +510,7 @@ class HandoffManager:
         if not isinstance(brief_spec, dict):
             raise HandoffError("brief object is required")
         compiled = compile_brief(
-            cwd,
+            resolved_cwd,
             goal=str(brief_spec.get("goal") or ""),
             acceptance_criteria=brief_spec.get("acceptance_criteria"),
             include_prometheus_md=bool(brief_spec.get("include_prometheus_md", True)),
@@ -486,7 +523,7 @@ class HandoffManager:
             id=hid,
             agent=agent_name,
             project_id=project_id,
-            cwd=str(Path(cwd).expanduser().resolve()),
+            cwd=str(resolved_cwd),
             isolation=isolation,
             status="preview",
             brief_preview=compiled.text,
@@ -547,12 +584,67 @@ class HandoffManager:
         if spec is None:
             raise HandoffError(f"outside agent {rec.agent!r} is no longer configured")
 
-        if self._driver_factory is not None:
-            driver = self._driver_factory(spec)
-        else:
-            from prometheus.acp.client.driver import OutsideAgentDriver
+        effective_cwd = rec.cwd
+        wt_mgr: Any | None = None
+        if rec.isolation == "worktree":
+            from prometheus.coding.worktrees import WorktreeCapExceeded, WorktreeManager
+            from prometheus.security.git_hardened import (
+                HardenedGitError,
+                validate_confined_git_repo,
+            )
 
-            driver = OutsideAgentDriver(spec)
+            try:
+                source_repo = validate_confined_git_repo(rec.cwd)
+            except HardenedGitError as exc:
+                raise HandoffError(f"invalid git repository for worktree handoff: {exc}") from exc
+            wt_base = (
+                self._worktree_base_dir
+                if self._worktree_base_dir is not None
+                else source_repo.parent / ".prometheus-handoff-worktrees"
+            )
+            wt_mgr = WorktreeManager(source_repo, wt_base)
+            try:
+                wt_rec = await asyncio.to_thread(
+                    wt_mgr.create,
+                    kind="run",
+                    owner_id=rec.id,
+                    name=rec.id,
+                    branch=f"handoff/{rec.id}",
+                )
+            except WorktreeCapExceeded as exc:
+                raise HandoffConflict(str(exc)) from exc
+            except Exception as exc:
+                raise HandoffError(f"failed to create handoff worktree: {exc}") from exc
+            effective_cwd = wt_rec.path
+            rec.worktree_path = effective_cwd
+
+        try:
+            if self._driver_factory is not None:
+                import inspect
+
+                params = inspect.signature(self._driver_factory).parameters
+                if "cwd" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    driver = self._driver_factory(spec, cwd=effective_cwd)
+                else:
+                    driver = self._driver_factory(spec)
+            else:
+                from prometheus.acp.client.driver import OutsideAgentDriver
+
+                driver = OutsideAgentDriver(
+                    spec,
+                    gate=self._gate,
+                    approval_queue=self._approval_queue,
+                    cwd=effective_cwd,
+                )
+        except Exception:
+            if wt_mgr is not None:
+                try:
+                    await asyncio.to_thread(wt_mgr.dispose, rec.id, disposition="run_end")
+                except Exception:
+                    log.debug("failed to clean up worktree after driver init error", exc_info=True)
+            raise
 
         rec.status = "running"
         rec.sent_at = time.time()
@@ -564,48 +656,101 @@ class HandoffManager:
         # Checkpoint before outside agent edits if CheckpointStore is wired.
         if self._checkpoint_store is not None:
             try:
-                self._checkpoint_store.create(f"handoff:{rec.id}", rec.cwd, label="handoff-start")
+                await asyncio.to_thread(
+                    self._checkpoint_store.create,
+                    f"handoff:{rec.id}",
+                    effective_cwd,
+                    label="handoff-start",
+                )
             except Exception:
                 log.debug("handoff start checkpoint skipped for %s", rec.id, exc_info=True)
 
+        driver_closed = False
+        driver_close_lock = asyncio.Lock()
+        worktree_disposed = False
+
+        async def _close_driver() -> None:
+            nonlocal driver_closed
+            async with driver_close_lock:
+                if driver_closed:
+                    return
+                try:
+                    close_fn = getattr(driver, "close", None)
+                    if callable(close_fn):
+                        await close_fn()
+                except Exception:
+                    log.debug("outside agent driver close failed for %s", rec.id, exc_info=True)
+                finally:
+                    driver_closed = True
+
+        async def _dispose_worktree() -> None:
+            nonlocal worktree_disposed
+            if wt_mgr is None or worktree_disposed:
+                return
+            worktree_disposed = True
+            # Always stop the outside agent's process group BEFORE any daemon-side
+            # git operation runs inside its worktree.
+            await _close_driver()
+            try:
+                removed, wip_branch = await asyncio.to_thread(
+                    wt_mgr.dispose,
+                    rec.id,
+                    disposition="run_end",
+                )
+                rec.wip_branch = wip_branch
+                rec.worktree_preserved = not removed
+            except Exception:
+                log.warning("handoff worktree disposal failed for %s", rec.id, exc_info=True)
+                rec.worktree_preserved = True
+
         async def _run() -> None:
             try:
-                await driver.start(cwd=rec.cwd)
-                if hasattr(driver, "new_session"):
-                    sid = await driver.new_session(cwd=rec.cwd)
-                    rec.session_id = str(sid) if sid is not None else None
+                sid = await driver.start(session_id=f"handoff:{rec.id}")
+                rec.session_id = str(sid) if sid is not None else None
                 if hasattr(driver, "prompt") and rec.session_id:
-                    await driver.prompt(rec.session_id, rec.brief_preview)
+                    await driver.prompt(rec.brief_preview)
+                # Stop the outside agent's process group BEFORE any post-run
+                # checkpointing or daemon-side git inspection in its worktree.
+                await _close_driver()
                 if self._checkpoint_store is not None:
                     try:
-                        self._checkpoint_store.create(
-                            f"handoff:{rec.id}", rec.cwd, label="handoff-complete",
+                        await asyncio.to_thread(
+                            self._checkpoint_store.create,
+                            f"handoff:{rec.id}",
+                            effective_cwd,
+                            label="handoff-complete",
                         )
                     except Exception:
                         log.debug("handoff completion checkpoint skipped for %s", rec.id, exc_info=True)
+                await _dispose_worktree()
                 if rec.status == "running":
                     rec.status = "completed"
                     rec.ended_at = time.time()
                     self._record_audit(rec, "handoff_completed")
             except asyncio.CancelledError:
+                await _close_driver()
+                await _dispose_worktree()
                 rec.status = "cancelled"
                 rec.ended_at = time.time()
                 self._record_audit(rec, "handoff_cancelled")
                 raise
             except Exception as exc:
+                await _close_driver()
+                await _dispose_worktree()
                 rec.status = "failed"
                 rec.error = str(exc)
                 rec.ended_at = time.time()
                 self._record_audit(rec, "handoff_failed")
             finally:
-                try:
-                    await driver.close()
-                except Exception:
-                    log.debug("outside agent driver close failed for %s", rec.id, exc_info=True)
+                await _close_driver()
+                await _dispose_worktree()
                 self._drivers.pop(rec.id, None)
                 self._tasks.pop(rec.id, None)
+                self._worktree_disposers.pop(rec.id, None)
                 self._sync_pause_hook()
 
+        if wt_mgr is not None:
+            self._worktree_disposers[rec.id] = _dispose_worktree
         self._tasks[rec.id] = asyncio.create_task(_run(), name=f"handoff-{rec.id}")
         return rec
 
@@ -627,5 +772,11 @@ class HandoffManager:
                 await driver.close()
             except Exception:
                 log.debug("driver close failed during cancel for %s", handoff_id, exc_info=True)
+        disposer = self._worktree_disposers.pop(handoff_id, None)
+        if disposer is not None:
+            try:
+                await disposer()
+            except Exception:
+                log.debug("worktree disposal failed during cancel for %s", handoff_id, exc_info=True)
         self._record_audit(rec, "handoff_cancelled")
         return rec

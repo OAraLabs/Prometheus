@@ -64,11 +64,17 @@ def register_handoffs_routes(
             restricted_projects=restricted_projects,
             restricted_paths=restricted_paths,
         )
+        approval_q = getattr(app.state, "approval_queue", None)
+        gate = getattr(app.state, "security_gate", None) or getattr(
+            approval_q, "_security_gate", None
+        )
         mgr = HandoffManager(
             config_provider=config_provider,
             egress_policy=policy,
             audit_path=base / "handoff_audit.jsonl",
             checkpoint_store=getattr(app.state, "checkpoint_store", None),
+            gate=gate,
+            approval_queue=approval_q,
         )
         app.state.handoff_manager = mgr
         return mgr

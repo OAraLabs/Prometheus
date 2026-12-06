@@ -60,6 +60,15 @@ _MANIFEST_LOCK_FILENAME = ".worktree-manifest.lock"
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _THREAD_DISPOSITIONS: frozenset[str] = frozenset({"archive", "merge", "forget"})
 _RUN_DISPOSITIONS: frozenset[str] = frozenset({"run_end", "forget"})
+_DISPOSABLE_IGNORED_DIRS: frozenset[str] = frozenset({
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+    "dist",
+    "build",
+    "target",
+})
 
 
 def _git(
@@ -319,6 +328,44 @@ def _has_nested_git_dir(root: Path) -> bool:
     return False
 
 
+def _is_disposable_ignored_path(rel_path: str) -> bool:
+    """Return True only when an ignored worktree path is a known disposable build/cache artifact."""
+    cleaned = rel_path.rstrip("/")
+    if not cleaned:
+        return False
+    parts = Path(cleaned).parts
+    if any(part in _DISPOSABLE_IGNORED_DIRS for part in parts):
+        return True
+    if not rel_path.endswith("/") and cleaned.endswith(".pyc"):
+        return True
+    return False
+
+
+def _non_disposable_ignored_paths(raw_z_output: str) -> list[str]:
+    """Parse ``git status --porcelain=v1 -z --ignored=matching`` and return every
+    ignored path outside the known-disposable set.
+
+    Fails closed (returns a sentinel entry) on malformed porcelain records.
+    """
+    tokens = raw_z_output.split("\0")
+    kept: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        entry = tokens[i]
+        if not entry:
+            i += 1
+            continue
+        if len(entry) < 4 or entry[2] != " ":
+            return ["<malformed-status-record>"]
+        xy = entry[:2]
+        rel = entry[3:]
+        if xy == "!!" and not _is_disposable_ignored_path(rel):
+            kept.append(rel)
+        i += 2 if ("R" in xy or "C" in xy) else 1
+    return kept
+
+
 def remove_run_worktree(
     source_repo: str | Path,
     worktree_path: str | Path,
@@ -565,6 +612,53 @@ def remove_run_worktree(
             "worktree %s contains a nested .git directory whose object store lives "
             "inside the worktree — leaving checkout in place so nested commits are not lost",
             path,
+        )
+        return False, wip_branch
+
+    # Check for git-ignored files outside the known-disposable cache/build set
+    # (git add -A / WIP commit skips ignored files, so deleting the worktree
+    # would otherwise silently destroy them).
+    try:
+        ignored_proc = _git(
+            path,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=all",
+            timeout=60,
+            git_dir=gitdir,
+            work_tree=path,
+        )
+    except Exception:
+        log.warning(
+            "git status --ignored failed for %s — leaving worktree in place",
+            path,
+            exc_info=True,
+        )
+        return False, wip_branch
+    if ignored_proc.returncode != 0:
+        log.warning(
+            "git status --ignored failed (exit %s) in %s — leaving worktree in place: %s",
+            ignored_proc.returncode,
+            path,
+            (ignored_proc.stderr or "").strip()[:300],
+        )
+        return False, wip_branch
+    preserved_ignored = _non_disposable_ignored_paths(ignored_proc.stdout)
+    if preserved_ignored:
+        sample = ", ".join(preserved_ignored[:10])
+        more = (
+            f" (+{len(preserved_ignored) - 10} more)"
+            if len(preserved_ignored) > 10
+            else ""
+        )
+        log.warning(
+            "worktree %s contains non-disposable git-ignored files (%s%s) — "
+            "leaving checkout in place so ignored files are not lost",
+            path,
+            sample,
+            more,
         )
         return False, wip_branch
 
