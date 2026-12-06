@@ -344,8 +344,8 @@ def compile_brief(
 
     if acceptance_criteria:
         cleaned = [str(c).strip() for c in acceptance_criteria if str(c).strip()]
-        for item in cleaned:
-            if _SECRET_VALUE_RE.search(item):
+        for crit in cleaned:
+            if _SECRET_VALUE_RE.search(crit):
                 raise HandoffError("acceptance criterion appears to contain a secret token; refusing")
         if cleaned:
             bullets = "\n".join(f"- {c}" for c in cleaned)
