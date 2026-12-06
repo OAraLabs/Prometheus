@@ -156,6 +156,93 @@ def _outside_agent_hidden_targets(
     return tuple(hidden_dirs), tuple(hidden_files)
 
 
+def _outside_agent_settings_pins(
+    resolved_cwd: Path,
+    state_dirs: Sequence[str],
+) -> tuple[tuple[Path, ...], tuple[Path, ...], list[Path], list[Path]]:
+    """Collect read-only permission settings pins for a Linux outside agent.
+
+    * ``<worktree>/.claude`` is pinned as a directory (``--ro-bind`` when present,
+      read-only empty ``--tmpfs`` when absent) so the agent can neither edit
+      existing settings nor create ``settings*.json`` without leaving empty
+      mount-point files behind in the owner's worktree.
+    * Each existing ``state_dir`` has every existing ``settings*.json`` pinned
+      read-only plus ``settings.json`` and ``settings.local.json`` pinned
+      read-only even when absent so the agent cannot pre-approve its own tools.
+
+    Returns ``(readonly_dirs, readonly_files, ephemeral_dirs, ephemeral_files)``
+    where the ephemeral lists track mountpoints that did not exist before launch
+    so ``close()`` can remove empty mountpoint stubs once the namespace exits.
+    """
+    readonly_dirs: list[Path] = []
+    readonly_files: list[Path] = []
+    ephemeral_dirs: list[Path] = []
+    ephemeral_files: list[Path] = []
+
+    wt_claude = resolved_cwd / ".claude"
+    if wt_claude.is_symlink():
+        raise DriverRefused(
+            f"refusing to launch outside agent: permission settings directory {wt_claude} "
+            "is a symlink and cannot be pinned read-only"
+        )
+    readonly_dirs.append(wt_claude)
+    if not wt_claude.exists():
+        ephemeral_dirs.append(wt_claude)
+
+    for sd_str in state_dirs:
+        sd = Path(sd_str)
+        if not sd.exists():
+            if sd.is_relative_to(resolved_cwd):
+                raise DriverRefused(
+                    f"refusing to launch outside agent: state_dir {sd} inside worktree must "
+                    "exist before launch so its permission settings can be pinned read-only"
+                )
+            continue
+        if not sd.is_dir():
+            continue
+        for entry in sorted(sd.iterdir(), key=lambda p: p.name):
+            if not (entry.name.startswith("settings") and entry.name.endswith(".json")):
+                continue
+            if entry.is_symlink():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: permission settings path {entry} "
+                    "is a symlink and cannot be pinned read-only"
+                )
+            if entry.is_dir():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: permission settings path {entry} "
+                    "is a directory and cannot be pinned read-only"
+                )
+            if entry not in readonly_files:
+                readonly_files.append(entry)
+        for name in ("settings.json", "settings.local.json"):
+            target = sd / name
+            if target.is_symlink():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: permission settings path {target} "
+                    "is a symlink and cannot be pinned read-only"
+                )
+            if target.is_dir():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: permission settings path {target} "
+                    "is a directory and cannot be pinned read-only"
+                )
+            if target not in readonly_files:
+                readonly_files.append(target)
+                if not target.exists():
+                    ephemeral_files.append(target)
+        sd_claude = sd / ".claude"
+        if sd_claude.is_symlink():
+            raise DriverRefused(
+                f"refusing to launch outside agent: permission settings directory {sd_claude} "
+                "is a symlink and cannot be pinned read-only"
+            )
+        if sd_claude.exists() and sd_claude.is_dir() and sd_claude not in readonly_dirs:
+            readonly_dirs.append(sd_claude)
+
+    return tuple(readonly_dirs), tuple(readonly_files), ephemeral_dirs, ephemeral_files
+
+
 def _read_floor_refusal_message(state: str) -> str:
     """Operator-facing refusal naming the one-line fix, matching shell_floor.announce."""
     if state == _CONFINE.MODE_OFF:
@@ -171,26 +258,43 @@ def _read_floor_refusal_message(state: str) -> str:
             f"user namespaces (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0) so "
             f"~/.prometheus, ~/.ssh, ~/.gnupg, env files, and daemon /proc stay hidden."
         )
-    mech = _CONFINE.read_floor_mechanism()
-    if mech == _CONFINE.MECHANISM_SEATBELT:
+    if sys.platform == "darwin":
+        mech = _CONFINE.read_floor_mechanism()
+        if mech == _CONFINE.MECHANISM_SEATBELT:
+            return (
+                f"refusing to launch outside agent: the Seatbelt read floor (sandbox-exec) is not active "
+                f"(state={state!r}). sandbox-exec ships with macOS; verify /usr/bin/sandbox-exec works "
+                f"and security.bash_confinement is not off."
+            )
         return (
-            f"refusing to launch outside agent: the Seatbelt read floor (sandbox-exec) is not active "
-            f"(state={state!r}). sandbox-exec ships with macOS; verify /usr/bin/sandbox-exec works "
-            f"and security.bash_confinement is not off."
+            "refusing to launch outside agent: there is no outside-agent confinement floor on macOS yet "
+            f"(read floor state={state!r})."
         )
     return (
         f"refusing to launch outside agent: the shell READ floor is unsupported on this host "
-        f"(state={state!r}; neither bubblewrap nor sandbox-exec is available)."
+        f"(state={state!r}; no supported confinement mechanism is available)."
     )
 
 
 def _write_floor_refusal_message(state: str) -> str:
-    """Operator-facing refusal naming the one-line fix when the write floor is inactive."""
+    """Operator-facing refusal naming the real reason when the write floor is inactive."""
     if state == _CONFINE.WRITE_MODE_OFF:
+        if sys.platform == "darwin":
+            return (
+                "refusing to launch outside agent: the shell WRITE floor is off "
+                "(security.bash_write_confinement: off), and there is no outside-agent "
+                "confinement floor on macOS yet."
+            )
         return (
             "refusing to launch outside agent: the shell WRITE floor is off "
             "(security.bash_write_confinement: off). Set security.bash_write_confinement to "
             "'auto' or 'required' so the agent can only write inside its worktree and state_dirs."
+        )
+    if sys.platform == "darwin":
+        return (
+            "refusing to launch outside agent: there is no outside-agent confinement floor on macOS yet "
+            f"(write floor state={state!r}). Outside agents require both a read floor and a write floor "
+            "and cannot run on macOS until a macOS outside-agent floor is implemented."
         )
     return (
         f"refusing to launch outside agent: the shell WRITE floor (bubblewrap / bwrap) is not active "
@@ -203,6 +307,10 @@ def _write_floor_refusal_message(state: str) -> str:
 def _build_confined_env(agent: OutsideAgent, env_names: tuple[str, ...]) -> dict[str, str]:
     """Strict allowlist env (coding sandbox's _ENV_ALLOWLIST) + pause path + declared names."""
     env = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
+    if sys.platform.startswith("linux"):
+        # Point TMPDIR at the private --tmpfs /tmp inside the bubblewrap namespace so
+        # a host TMPDIR subdirectory never dangles inside the confined agent.
+        env["TMPDIR"] = "/tmp"
     env.update(_pause.child_env_entry())
     for name in env_names:
         if name in os.environ:
@@ -271,6 +379,8 @@ class OutsideAgentDriver:
         self._pgid: int | None = None
         self._unregister_pause: Callable[[], None] | None = None
         self._close_lock = asyncio.Lock()
+        self._ephemeral_mountpoint_dirs: list[Path] = []
+        self._ephemeral_mountpoint_files: list[Path] = []
 
     @property
     def session_id(self) -> str | None:
@@ -315,35 +425,49 @@ class OutsideAgentDriver:
 
         base_floor = current_shell_floor()
         exec_line = "exec " + shlex.join(self._agent.command)
+        ephemeral_dirs: list[Path] = []
+        ephemeral_files: list[Path] = []
         if sys.platform.startswith("linux"):
             # On Linux, outside agents use a dedicated bubblewrap namespace for BOTH
             # read hiding (--tmpfs / --ro-bind /dev/null), write confinement (--ro-bind / /),
-            # and PID isolation (--unshare-pid).
-            writable = _CONFINE.writable_roots(
-                (resolved_cwd,),
-                (*base_floor.write_allow, *state_dirs),
-            )
+            # private scratch (/tmp, /var/tmp), read-only settings pins, and PID isolation.
+            # Outside agents never inherit security.bash_write_allow or host ~/.cache.
+            writable_list: list[Path] = [resolved_cwd]
+            for sd_str in state_dirs:
+                sd_path = Path(sd_str)
+                if sd_path not in writable_list:
+                    writable_list.append(sd_path)
+            writable = tuple(writable_list)
             hidden_dirs, hidden_files = _outside_agent_hidden_targets(private_path_objs)
-            floors = _CONFINE.apply_outside_agent_floor(
+            readonly_dirs, readonly_files, ephemeral_dirs, ephemeral_files = (
+                _outside_agent_settings_pins(resolved_cwd, state_dirs)
+            )
+            # Run preflight + floor wrapping off the event loop so first-launch probe
+            # subprocesses never stall the asyncio loop.
+            floors = await asyncio.to_thread(
+                _CONFINE.apply_outside_agent_floor,
                 ("/bin/sh", "-c", exec_line),
                 read_mode=base_floor.read_mode,
                 write_mode=base_floor.write_mode,
                 writable=writable,
                 hidden_dirs=hidden_dirs,
                 hidden_files=hidden_files,
+                readonly_dirs=readonly_dirs,
+                readonly_files=readonly_files,
                 cwd=resolved_cwd,
             )
             argv = list(floors.argv)
         else:
             # Outside agents send what they read to a third-party provider, so never inherit
-            # ``security.bash_allow_ssh: true`` — ~/.ssh always stays unreadable to them.
+            # ``security.bash_allow_ssh: true`` or ``security.bash_write_allow``.
             floor = dataclasses.replace(
                 base_floor,
-                write_allow=(*base_floor.write_allow, *state_dirs),
+                write_allow=state_dirs,
                 allow_ssh=False,
             )
             try:
-                argv, floors = floored_argv(
+                argv, floors = await asyncio.to_thread(
+                    floored_argv,
                     exec_line,
                     cwd=resolved_cwd,
                     workspaces=(resolved_cwd,),
@@ -351,6 +475,10 @@ class OutsideAgentDriver:
                     floor=floor,
                 )
             except ShellFloorRefused as exc:
+                if sys.platform == "darwin":
+                    if exc.write_floor == "not-reached":
+                        raise DriverRefused(_read_floor_refusal_message("refused")) from exc
+                    raise DriverRefused(_write_floor_refusal_message("refused")) from exc
                 raise DriverRefused(f"shell floor refused outside agent launch: {exc}") from exc
 
         if floors.read_floor == _CONFINE.MODE_OFF:
@@ -363,16 +491,22 @@ class OutsideAgentDriver:
             raise DriverRefused(_write_floor_refusal_message(floors.write_floor))
 
         env = _build_confined_env(self._agent, env_names)
+        self._ephemeral_mountpoint_dirs = ephemeral_dirs
+        self._ephemeral_mountpoint_files = ephemeral_files
 
-        self._proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            cwd=str(resolved_cwd),
-            env=env,
-            start_new_session=True,
-        )
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                cwd=str(resolved_cwd),
+                env=env,
+                start_new_session=True,
+            )
+        except BaseException:
+            self._cleanup_ephemeral_mountpoints()
+            raise
         self._pgid = self._proc.pid
         _live_drivers.add(self)
         self._unregister_pause = _pause.register_on_pause(self._stop_for_pause)
@@ -471,6 +605,23 @@ class OutsideAgentDriver:
                     kill_deadline = time.monotonic() + 1.0
                     while _group_alive(pgid) and time.monotonic() < kill_deadline:
                         await asyncio.sleep(0.02)
+            self._cleanup_ephemeral_mountpoints()
+
+    def _cleanup_ephemeral_mountpoints(self) -> None:
+        """Remove empty mountpoint stubs created by bwrap for paths that were absent before launch."""
+        for path in self._ephemeral_mountpoint_files:
+            try:
+                if path.is_file() and not path.is_symlink() and path.stat().st_size == 0:
+                    path.unlink()
+            except OSError:
+                pass
+        self._ephemeral_mountpoint_files = []
+        for path in self._ephemeral_mountpoint_dirs:
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+        self._ephemeral_mountpoint_dirs = []
 
     async def _on_notification(self, method: str, params: dict[str, Any] | None) -> None:
         if method == "session/update" and self._observer is not None and params is not None:
