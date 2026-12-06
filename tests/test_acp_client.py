@@ -814,9 +814,12 @@ async def test_driver_hardening_double_start_empty_command_and_no_ssh_inheritanc
     ws = tmp_path / "ws"
     ws.mkdir()
 
-    # Empty command refused even when OutsideAgent is constructed directly.
+    # Empty or leading-dash command refused even when OutsideAgent is constructed directly.
     with pytest.raises(DriverRefused, match="empty or invalid command"):
         await OutsideAgentDriver(OutsideAgent(name="empty", command=()), cwd=ws).start()
+    with pytest.raises(DriverRefused, match="must not start with '-'"):
+        await OutsideAgentDriver(OutsideAgent(name="dash", command=("-l", "true")), cwd=ws).start()
+    assert registry_from_config({"acp": {"clients": {"dash": {"command": ["-l", "true"]}}}}) == {}
 
     # Outside agents never inherit allow_ssh=True from security.bash_allow_ssh.
     captured_floors: list[ShellFloor] = []
@@ -824,7 +827,7 @@ async def test_driver_hardening_double_start_empty_command_and_no_ssh_inheritanc
     def _capture_floor(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
         assert floor is not None
         captured_floors.append(floor)
-        assert command.startswith("exec -- ")
+        assert command.startswith("exec ") and not command.startswith("exec -- ")
         argv = [*shell, command]
         return argv, C.FloorResult(tuple(argv), C.WRITE_MODE_OFF, read_floor=C.READ_ACTIVE)
 

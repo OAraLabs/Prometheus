@@ -233,6 +233,8 @@ class OutsideAgentDriver:
             raise DriverRefused("Prometheus is paused; refusing to launch outside agent")
         if not self._agent.command or not all(isinstance(c, str) and c for c in self._agent.command):
             raise DriverRefused(f"outside agent {self._agent.name!r} has an empty or invalid command")
+        if self._agent.command[0].startswith("-"):
+            raise DriverRefused(f"outside agent {self._agent.name!r} command[0] must not start with '-'")
 
         resolved_cwd = _validate_cwd(self._cwd)
 
@@ -253,7 +255,7 @@ class OutsideAgentDriver:
         )
         try:
             argv, floors = floored_argv(
-                "exec -- " + shlex.join(self._agent.command),
+                "exec " + shlex.join(self._agent.command),
                 cwd=resolved_cwd,
                 workspaces=(resolved_cwd,),
                 shell=("/bin/sh", "-c"),

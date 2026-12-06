@@ -182,6 +182,9 @@ def registry_from_config(config: Mapping[str, Any] | None) -> dict[str, OutsideA
             continue
         if not all(isinstance(c, str) and c for c in command):
             continue
+        if command[0].startswith("-"):
+            log.warning("acp.clients.%s skipped: command[0] must not start with '-'", name)
+            continue
         env_names, env_err = validate_env_names(entry.get("env"))
         if env_err is not None or env_names is None:
             log.warning("acp.clients.%s skipped: %s", name, env_err)
