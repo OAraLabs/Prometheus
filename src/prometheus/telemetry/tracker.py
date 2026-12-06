@@ -1239,6 +1239,8 @@ class ToolCallTelemetry:
         from prometheus.security.log_redaction import redact_capture
         error_detail = redact_capture(error_detail)
         raw_model_output = redact_capture(raw_model_output)
+        acting_agent = redact_capture(acting_agent)
+        delegated_by = redact_capture(delegated_by)
         # A JSON string: redacted value by value, or a token right after an
         # escaped newline is missed (X.37, redact_json_text).
         parsed_tool_call = redact_json_text(parsed_tool_call)

@@ -86,10 +86,6 @@ _n = {
     ("telemetry.db", "tool_calls", "turn_id"): TURN,
     ("telemetry.db", "tool_calls", "tool_use_id"): "tool-call id the model server or daemon mints",
     ("telemetry.db", "tool_calls", "repair_kind"): ENUM,
-    ("telemetry.db", "tool_calls", "acting_agent"): (
-        "agent/subagent identity stamped by the harness (agent:<name> or subagent:<id>), never a secret"),
-    ("telemetry.db", "tool_calls", "delegated_by"): (
-        "grantor identity stamped by the harness (owner or parent agent identity), never a secret"),
     ("telemetry.db", "silent_failures", "id"): ROW_ID,
     ("telemetry.db", "silent_failures", "subsystem"): NAME,
     ("telemetry.db", "silent_failures", "operation"): NAME,
