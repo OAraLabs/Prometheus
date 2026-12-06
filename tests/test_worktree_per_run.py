@@ -221,10 +221,10 @@ def test_the_runner_ignores_true_in_this_release(capsys):
 
 
 def test_post_merge_acceptance_stays_unwired():
-    # The post-merge acceptance check (blackboard §7) ships with no caller: nothing in src runs
-    # it until the blackboard pieces land with their fixes.
+    # The post-merge acceptance check (blackboard §7) is called ONLY by bb_merge
+    # (gated off by default behind blackboard.merge_tool.enabled: false).
     src = Path(__file__).parent.parent / "src" / "prometheus"
     callers = [p.relative_to(src).as_posix() for p in src.rglob("*.py")
                if "run_post_merge_acceptance" in p.read_text(encoding="utf-8")]
     callers.remove("coding/acceptance.py")
-    assert callers == []
+    assert callers == ["tools/builtin/bb_merge.py"]
