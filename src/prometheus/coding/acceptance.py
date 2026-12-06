@@ -64,9 +64,10 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _BAD_REF_CHARS = frozenset("~^:?*[\\ \t\r\n\x00\x7f")
 _DYNAMIC_DANGEROUS_CONFIG_RE = (
-    r"^(filter\.|merge\.[^.]+\.driver|diff\.[^.]+\.(textconv|command|external)"
-    r"|gpg\.[^.]+\.program|credential(\.[^.]+)?\.helper)"
+    r"^(filter\.|merge\..+\.driver|diff\..+\.(textconv|command|external)"
+    r"|gpg\..+\.program|credential(\..+)?\.helper)"
 )
+_GIT_DIR_WALK_LIMIT = 50_000
 _HARDENED_GIT_SWITCHES: tuple[str, ...] = (
     "-c", "core.fsmonitor=false",
     "-c", "core.hooksPath=/dev/null",
@@ -129,9 +130,14 @@ def _hardened_git_env() -> dict[str, str]:
     }
 
 
-def _repo_config_neutralize_switches(repo: Path) -> list[str]:
-    """Inspect repo-local git config (pure config parse) and neutralize any custom
-    filters, merge drivers, diff helpers, gpg programs, or credential helpers."""
+def _repo_config_neutralize_env(repo: Path) -> dict[str, str]:
+    """Inspect repo/worktree git config (pure config parse) and build ``GIT_CONFIG_*``
+    env overrides neutralizing every custom filter, merge driver, diff helper, gpg
+    program, or credential helper — including dotted and ``=`` subsection names.
+
+    Fails closed (:class:`AcceptanceError`) if config inspection errors instead of
+    running git unneutralized.
+    """
     git_bin = _hardened_git_bin()
     env = _hardened_git_env()
     try:
@@ -142,7 +148,7 @@ def _repo_config_neutralize_switches(repo: Path) -> list[str]:
                 str(repo),
                 "--no-optional-locks",
                 "config",
-                "--local",
+                "-z",
                 "--name-only",
                 "--get-regexp",
                 _DYNAMIC_DANGEROUS_CONFIG_RE,
@@ -153,24 +159,39 @@ def _repo_config_neutralize_switches(repo: Path) -> list[str]:
             timeout=15,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return []
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AcceptanceError(f"cannot inspect git config for {repo}: {exc}") from exc
+    if proc.returncode == 1:
+        return {}
     if proc.returncode != 0:
-        return []
-    switches: list[str] = []
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise AcceptanceError(f"git config inspection failed for {repo}: {detail}")
+    pairs: list[tuple[str, str]] = []
     seen: set[str] = set()
-    filter_names: set[str] = set()
-    for line in proc.stdout.splitlines():
-        key = line.strip()
+    filter_prefixes: set[str] = set()
+    for raw_key in proc.stdout.split("\0"):
+        key = raw_key.strip()
         if not key or key in seen:
             continue
         seen.add(key)
-        switches += ["-c", f"{key}="]
+        if key.startswith("filter.") and key.endswith(".required"):
+            pairs.append((key, "false"))
+        else:
+            pairs.append((key, ""))
         if key.startswith("filter.") and key.count(".") >= 2:
-            filter_names.add(key.split(".", 2)[1])
-    for fn in sorted(filter_names):
-        switches += ["-c", f"filter.{fn}.required=false"]
-    return switches
+            filter_prefixes.add(key.rsplit(".", 1)[0])
+    for prefix in sorted(filter_prefixes):
+        req_key = f"{prefix}.required"
+        if req_key not in seen:
+            seen.add(req_key)
+            pairs.append((req_key, "false"))
+    if not pairs:
+        return {}
+    overrides: dict[str, str] = {"GIT_CONFIG_COUNT": str(len(pairs))}
+    for idx, (k, v) in enumerate(pairs):
+        overrides[f"GIT_CONFIG_KEY_{idx}"] = k
+        overrides[f"GIT_CONFIG_VALUE_{idx}"] = v
+    return overrides
 
 
 def run_hardened_git(
@@ -183,9 +204,9 @@ def run_hardened_git(
     """Execute git with absolute binary path, scrubbed env, and neutralized hooks/fsmonitor/filters."""
     git_bin = _hardened_git_bin()
     env = _hardened_git_env()
-    dynamic = _repo_config_neutralize_switches(neutralize_repo or cwd)
+    env.update(_repo_config_neutralize_env(neutralize_repo or cwd))
     return subprocess.run(
-        [git_bin, "-C", str(cwd), *_HARDENED_GIT_SWITCHES, *dynamic, *args],
+        [git_bin, "-C", str(cwd), *_HARDENED_GIT_SWITCHES, *args],
         input=input_text,
         env=env,
         capture_output=True,
@@ -242,10 +263,21 @@ def validate_confined_git_repo(repo_input: str | Path) -> Path:
     alternates = dot_git / "objects" / "info" / "alternates"
     if alternates.exists() or alternates.is_symlink():
         raise AcceptanceError(f"not a git repository (alternates refused): {repo}")
-    for child in ("HEAD", "config", "refs", "objects", "worktrees", "index", "info"):
-        p = dot_git / child
-        if p.is_symlink():
-            raise AcceptanceError(f"not a git repository (symlink inside .git refused): {p}")
+    # Recursively reject any symlink anywhere inside .git (packed-refs, refs/*,
+    # objects/info/*, worktrees/*, info/*, HEAD, config, index, etc.), bounded so
+    # an adversarial huge tree fails closed rather than hanging.
+    visited = 0
+    for root, dirs, files in os.walk(dot_git, followlinks=False):
+        root_path = Path(root)
+        for name in (*dirs, *files):
+            visited += 1
+            if visited > _GIT_DIR_WALK_LIMIT:
+                raise AcceptanceError(
+                    f"not a git repository (.git entry count exceeds {_GIT_DIR_WALK_LIMIT}): {repo}"
+                )
+            entry = root_path / name
+            if entry.is_symlink():
+                raise AcceptanceError(f"not a git repository (symlink inside .git refused): {entry}")
     try:
         probe = run_hardened_git(
             repo,
@@ -376,7 +408,7 @@ def run_post_merge_acceptance(
     tree_sha = tip.stdout.strip()
     if not _HEX40_RE.fullmatch(tree_sha):
         raise AcceptanceError(f"unknown integration ref: {integration_ref}")
-    merge_id = merge_id or uuid.uuid4().hex[:10]
+    merge_id = validate_item_id(merge_id) if merge_id is not None else uuid.uuid4().hex[:10]
 
     import tempfile
 

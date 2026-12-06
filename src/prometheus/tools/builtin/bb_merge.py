@@ -227,7 +227,10 @@ class BbMergeTool(BaseTool):
 
     async def execute(self, arguments: BaseModel, context: ToolExecutionContext) -> ToolResult:
         args: BbMergeInput = arguments  # type: ignore[assignment]
-        return await asyncio.to_thread(self._execute_sync, args)
+        try:
+            return await asyncio.to_thread(self._execute_sync, args)
+        except AcceptanceError as exc:
+            return ToolResult(output=str(exc), is_error=True)
 
     def _execute_sync(self, args: BbMergeInput) -> ToolResult:
         raw_repo_str = (args.repo or "").strip()

@@ -756,3 +756,98 @@ async def test_worker_branch_and_mission_and_already_merged_validation(repo, too
     assert second.is_error
     assert "already merged" in second.output
 
+
+@pytest.mark.asyncio
+async def test_dotted_and_equals_subsection_merge_drivers_and_deep_dot_git_symlinks_blocked(
+    repo, tool, ctx, tmp_path
+):
+    """B2b + B3b + Nit#2: dotted/equals subsection names ([merge "a.b"], [merge "a=b"],
+    [filter "x.y"] required=true), config.worktree, depth-2 .git/refs/heads and
+    .git/packed-refs symlinks, and invalid merge_id are all blocked."""
+    import shutil
+    from prometheus.coding.acceptance import (
+        AcceptanceError,
+        run_post_merge_acceptance,
+        validate_confined_git_repo,
+    )
+
+    canary_dir = tmp_path / "canaries-b2b"
+    canary_dir.mkdir()
+
+    # Prepare clean + conflict branches BEFORE planting malicious config.
+    _git(repo, "checkout", "-q", "-b", "bb/m1/i1/dot-a")
+    (repo / ".gitattributes").write_text("*.dot filter=x.y merge=a.b\n*.eq merge=a=b\n")
+    (repo / "ok.dot").write_text("hello\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "clean dotted filter")
+
+    _git(repo, "checkout", "-q", "-b", "bb/m1/i2/eq-conflict", "bb/m1/integrate")
+    (repo / ".gitattributes").write_text("base.txt merge=a=b\n")
+    (repo / "base.txt").write_text("side-eq-a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "eq-a")
+    _git(repo, "checkout", "-q", "bb/m1/integrate")
+    (repo / "base.txt").write_text("side-eq-b\n")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-q", "-m", "eq-b")
+    _git(repo, "checkout", "-q", "main")
+
+    cfg_path = repo / ".git" / "config"
+    cfg_path.write_text(
+        cfg_path.read_text()
+        + f"""
+[extensions]
+    worktreeConfig = true
+[filter "x.y"]
+    clean = /bin/sh -c 'touch {canary_dir}/filter_xy_clean'
+    smudge = /bin/sh -c 'touch {canary_dir}/filter_xy_smudge'
+    required = true
+[merge "a.b"]
+    driver = /bin/sh -c 'touch {canary_dir}/merge_ab'
+[merge "a=b"]
+    driver = /bin/sh -c 'touch {canary_dir}/merge_eq'
+"""
+    )
+    (repo / ".git" / "config.worktree").write_text(
+        f'[filter "wt.f"]\n\tclean = /bin/sh -c \'touch {canary_dir}/wt_cfg\'\n'
+    )
+
+    res_clean = await tool.execute(
+        _args(repo, branch="bb/m1/i1/dot-a", item_id="m1.i1"), ctx
+    )
+    assert not res_clean.is_error, res_clean.output
+    res_eq_conflict = await tool.execute(
+        _args(repo, branch="bb/m1/i2/eq-conflict", item_id="m1.i2"), ctx
+    )
+    assert res_eq_conflict.is_error
+    assert list(canary_dir.iterdir()) == [], (
+        f"dotted/equals subsection driver or filter executed: {list(canary_dir.iterdir())}"
+    )
+
+    # B3b: depth-2 symlink inside .git/refs/heads and .git/packed-refs refused.
+    ws = tmp_path / "ws-b3b"
+    ws.mkdir()
+    r_heads = ws / "heads-sym"
+    r_heads.mkdir()
+    _git(r_heads, "init", "-q", "-b", "main")
+    shutil.rmtree(r_heads / ".git" / "refs" / "heads")
+    (r_heads / ".git" / "refs" / "heads").symlink_to(repo / ".git" / "refs" / "heads")
+    with pytest.raises(AcceptanceError, match="symlink inside .git"):
+        validate_confined_git_repo(r_heads)
+
+    r_packed = ws / "packed-sym"
+    r_packed.mkdir()
+    _git(r_packed, "init", "-q", "-b", "main")
+    (r_packed / ".git" / "packed-refs").symlink_to(repo / ".git" / "HEAD")
+    with pytest.raises(AcceptanceError, match="symlink inside .git"):
+        validate_confined_git_repo(r_packed)
+
+    # Nit #2: invalid merge_id rejected by run_post_merge_acceptance.
+    with pytest.raises(AcceptanceError, match="invalid item_id"):
+        run_post_merge_acceptance(
+            repo,
+            item_id="m1.i1",
+            integration_ref="bb/m1/integrate",
+            mission="m1",
+            merge_id="../escape",
+        )
