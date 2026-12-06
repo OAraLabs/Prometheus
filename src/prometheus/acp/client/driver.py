@@ -152,7 +152,7 @@ def _write_floor_refusal_message(state: str) -> str:
     if state == _CONFINE.WRITE_MODE_OFF:
         return (
             "refusing to launch outside agent: the shell WRITE floor is off "
-            "(security.bash_write_floor: off). Set security.bash_write_floor to "
+            "(security.bash_write_confinement: off). Set security.bash_write_confinement to "
             "'auto' or 'required' so the agent can only write inside its worktree and state_dirs."
         )
     return (

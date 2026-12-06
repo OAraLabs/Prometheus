@@ -888,7 +888,8 @@ async def test_write_floor_unavailable_or_off_refuses_and_never_spawns(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
 
     agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
-    with pytest.raises(DriverRefused, match="WRITE floor"):
+    expected = "bash_write_confinement" if bad_write_state == "off" else "WRITE floor"
+    with pytest.raises(DriverRefused, match=expected):
         await OutsideAgentDriver(agent, cwd=ws).start()
     assert spawned is False
 
