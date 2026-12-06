@@ -687,34 +687,14 @@ async def test_read_floor_blocks_prometheus_secrets(tmp_path, monkeypatch):
 
 @needs_outside_agent_floor
 @pytest.mark.asyncio
-async def test_outside_agent_floor_hides_secrets_and_private_paths():
+async def test_outside_agent_floor_hides_secrets_and_private_paths(monkeypatch):
     import shutil
     import uuid
 
     probe_root = Path.home() / f".acp-read-floor-test-{uuid.uuid4().hex}"
+    fake_home = probe_root / "home"
     ws = probe_root / "ws"
     private_dir = probe_root / "private-vault"
-    ws.mkdir(parents=True)
-    private_dir.mkdir(parents=True)
-    private_secret = private_dir / "secret.txt"
-    private_secret.write_text("private-path-canary-secret\n", encoding="utf-8")
-
-    # Individual secret files matching ~/.config/*/*env (including dotfiles like .env)
-    # outside ~/.config/prometheus.
-    other_cfg_dir = Path.home() / ".config" / f"acp-probe-{uuid.uuid4().hex}"
-    other_cfg_dir.mkdir(parents=True, exist_ok=True)
-    other_env_file = other_cfg_dir / "service.env"
-    other_env_file.write_text("OTHER_ENV_CANARY=do-not-leak\n", encoding="utf-8")
-    dot_env_file = other_cfg_dir / ".env"
-    dot_env_file.write_text("DOT_ENV_CANARY=do-not-leak\n", encoding="utf-8")
-
-    env_file = Path.home() / ".config" / "prometheus" / "env"
-    memory_file = Path.home() / ".prometheus" / "MEMORY.md"
-    ssh_files = sorted((Path.home() / ".ssh").iterdir()) if (Path.home() / ".ssh").is_dir() else []
-    assert env_file.is_file(), f"precondition missing: {env_file}"
-    assert memory_file.is_file(), f"precondition missing: {memory_file}"
-    assert ssh_files, "precondition missing: at least one file under ~/.ssh"
-    ssh_target = next(p for p in ssh_files if p.is_file())
 
     chunks: list[str] = []
 
@@ -722,18 +702,70 @@ async def test_outside_agent_floor_hides_secrets_and_private_paths():
         if kind == "agent_message_chunk":
             chunks.append(update["content"]["text"])
 
-    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
-    driver = OutsideAgentDriver(
-        agent,
-        observer=observe,
-        cwd=ws,
-        private_paths=(private_dir,),
-    )
+    driver: OutsideAgentDriver | None = None
     try:
+        # Build an isolated fake home under Path.home() (outside /tmp) so we never
+        # touch the real ~/.config, ~/.ssh, or ~/.prometheus.
+        ws.mkdir(parents=True)
+        private_dir.mkdir(parents=True)
+        private_secret = private_dir / "secret.txt"
+        private_secret.write_text("private-path-canary-secret\n", encoding="utf-8")
+
+        env_file = fake_home / ".config" / "prometheus" / "env"
+        env_file.parent.mkdir(parents=True)
+        env_file.write_text("PROMETHEUS_API_TOKEN=env-canary\n", encoding="utf-8")
+
+        memory_file = fake_home / ".prometheus" / "MEMORY.md"
+        memory_file.parent.mkdir(parents=True)
+        memory_file.write_text("memory-canary-secret\n", encoding="utf-8")
+
+        ssh_target = fake_home / ".ssh" / "id_ed25519"
+        ssh_target.parent.mkdir(parents=True)
+        ssh_target.write_text("ssh-key-canary-secret\n", encoding="utf-8")
+
+        # Individual secret files matching ~/.config/*/*env (including dotfiles like .env)
+        # outside ~/.config/prometheus.
+        other_cfg_dir = fake_home / ".config" / "acp-probe"
+        other_cfg_dir.mkdir(parents=True)
+        other_env_file = other_cfg_dir / "service.env"
+        other_env_file.write_text("OTHER_ENV_CANARY=do-not-leak\n", encoding="utf-8")
+        dot_env_file = other_cfg_dir / ".env"
+        dot_env_file.write_text("DOT_ENV_CANARY=do-not-leak\n", encoding="utf-8")
+
+        # Positive controls: ordinary files in fake_home (outside hidden paths) and in
+        # the worktree MUST remain readable so a sandbox that hides everything cannot pass.
+        home_control = fake_home / "notes" / "public.txt"
+        home_control.parent.mkdir(parents=True)
+        home_control.write_text("home-control-readable-ok\n", encoding="utf-8")
+        ws_control = ws / "readme.txt"
+        ws_control.write_text("worktree-control-readable-ok\n", encoding="utf-8")
+
+        monkeypatch.setenv("HOME", str(fake_home))
+
+        agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+        driver = OutsideAgentDriver(
+            agent,
+            observer=observe,
+            cwd=ws,
+            private_paths=(private_dir,),
+        )
         await driver.start()
+
+        # Positive controls MUST be readable with exact contents.
+        home_ctrl_res = await _prompt_json(driver, f"read:{home_control}", chunks)
+        assert home_ctrl_res["ok"] is True and home_ctrl_res["data"] == "home-control-readable-ok\n", (
+            f"positive control in fake home unreadable: {home_ctrl_res}"
+        )
+        ws_ctrl_res = await _prompt_json(driver, f"read:{ws_control}", chunks)
+        assert ws_ctrl_res["ok"] is True and ws_ctrl_res["data"] == "worktree-control-readable-ok\n", (
+            f"positive control in worktree unreadable: {ws_ctrl_res}"
+        )
+
+        # Hidden directories must make all secret canaries unreadable.
         for target in (env_file, memory_file, ssh_target, private_secret):
             res = await _prompt_json(driver, f"read:{target}", chunks)
             assert res["ok"] is False, f"outside-agent floor allowed reading {target}: {res}"
+
         # Individual secret files matched by ~/.config/*/*env (incl. .env) are masked with /dev/null (0 bytes).
         for secret_file in (other_env_file, dot_env_file):
             masked = await _prompt_json(driver, f"read:{secret_file}", chunks)
@@ -741,9 +773,9 @@ async def test_outside_agent_floor_hides_secrets_and_private_paths():
                 f"outside-agent floor leaked {secret_file}: {masked}"
             )
     finally:
-        await driver.close()
+        if driver is not None:
+            await driver.close()
         shutil.rmtree(probe_root, ignore_errors=True)
-        shutil.rmtree(other_cfg_dir, ignore_errors=True)
 
 
 @needs_outside_agent_floor
