@@ -688,6 +688,7 @@ class WebSocketBridge:
             "turn_runner": turn_runner,
             "approval_queue": self.approval_queue,
             "context_window_size": ctx_window,
+            "security_config": (self.config or {}).get("security"),
         }
         if self._acp_permission_timeout_seconds is not None:
             conn_kwargs["permission_timeout_seconds"] = self._acp_permission_timeout_seconds
@@ -742,7 +743,9 @@ class WebSocketBridge:
             original_len = len(messages)
             try:
                 async for event, usage in run_loop(
-                    self._turn_context(session_id, operator=False, origin="system"),
+                    # origin is the voice capability-profile origin (None for ACP);
+                    # not a security boundary.
+                    self._turn_context(session_id, operator=False, origin=None),
                     messages,
                     mode="chat",
                     session_id=session_id,

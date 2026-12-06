@@ -56,7 +56,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -191,12 +190,13 @@ class AcpConnection:
         approval_queue: Any | None = None,
         context_window_size: Callable[[], int] | None = None,
         permission_timeout_seconds: float = DEFAULT_PERMISSION_WAIT_SECONDS,
+        security_config: dict[str, Any] | None = None,
     ) -> None:
         self._identity = identity
         self._devices = devices
         self._access = access
         self._store = store
-        self._map = SessionMap(store)
+        self._map = SessionMap(store, security_config=security_config)
         self._send = send
         self._turn_runner = turn_runner
         self._approval_queue = approval_queue
@@ -401,8 +401,9 @@ class AcpConnection:
                 new_req = types.NewSessionRequest.model_validate(params)
             except ValidationError as exc:
                 raise _params_error("session/new", exc) from exc
-            if not os.path.isabs(new_req.cwd):
-                raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
+            # Validate cwd through context/workspace.validate_workspace_path
+            # BEFORE minting ownership so a refused cwd leaves zero orphan rows.
+            self._map.validate_cwd(new_req.cwd)
             if new_req.mcp_servers:
                 raise FrameError(INVALID_PARAMS,
                                  "mcpServers: no MCP transport is supported by this agent")

@@ -76,6 +76,7 @@ async def _make_world(
     *,
     turn_runner: Any | None = None,
     permission_timeout: float = 10.0,
+    security_config: dict[str, Any] | None = None,
 ) -> _World:
     devices = DeviceStore(tmp_path / "devices.db")
     store = LCMConversationStore(tmp_path / "lcm.db")
@@ -92,6 +93,10 @@ async def _make_world(
     client_a = _enroll_acp(devices, "Editor A")
     client_b = _enroll_acp(devices, "Editor B")
 
+    cfg: dict[str, Any] = {"acp": {"agent": {"enabled": True}}}
+    if security_config is not None:
+        cfg["security"] = security_config
+
     bridge = WebSocketBridge(
         signal_bus=bus,
         session_mgr=_FakeSessionMgr(store),
@@ -99,7 +104,7 @@ async def _make_world(
         detected_context_size=32000,
         api_token=secrets.token_urlsafe(24),
         device_store=devices,
-        config={"acp": {"agent": {"enabled": True}}},
+        config=cfg,
     )
     bridge._acp_turn_runner_override = turn_runner
     bridge._acp_permission_timeout_seconds = permission_timeout
@@ -1029,5 +1034,99 @@ async def test_foreign_device_never_receives_another_devices_permission_prompt(t
         assert await asyncio.wait_for(approval_task, timeout=3.0) is ApprovalResult.APPROVED
         await ws_a.close()
         await ws_b.close()
+    finally:
+        await world.bridge.stop()
+
+
+@pytest.mark.asyncio
+async def test_acp_workspace_validation_refuses_root_denied_and_files_and_keeps_remote_unbound(tmp_path: Path):
+    """Every ACP cwd (new and resume) goes through validate_workspace_path:
+    - '/', '~/.ssh', expanded ~/.ssh, configured denied_paths (and nonexistent
+      children under them), and regular files are refused with single-line -32602
+      and bind nothing (nor mint orphan ownership).
+    - A valid existing directory is bound in session_workspaces.
+    - A nonexistent absolute path (remote editor) creates the session unbound
+      (get_session_workspace is None) while session/list still displays cwd
+      (even across a fresh reconnect).
+    """
+    denied_dir = tmp_path / "forbidden"
+    denied_dir.mkdir()
+    regular_file = tmp_path / "not-a-dir.txt"
+    regular_file.write_text("hi\n", encoding="utf-8")
+    valid_dir = tmp_path / "project"
+    valid_dir.mkdir()
+    remote_cwd = str(tmp_path / "remote-machine-only" / "repo")
+
+    world = await _make_world(
+        tmp_path,
+        security_config={"denied_paths": [str(denied_dir), "/*/.ssh"]},
+    )
+    try:
+        ws = await _connect_and_init(world, world.client_a["token"])
+
+        # 1. Refused on session/new: "/", "~/.ssh", expanded ~/.ssh, denied_paths,
+        #    nonexistent child under denied_paths, and regular file.
+        ssh_expanded = str(Path.home() / ".ssh")
+        bad_cwds = [
+            "/",
+            "~/.ssh",
+            ssh_expanded,
+            str(Path.home() / ".ssh" / "nonexistent-sub"),
+            str(denied_dir),
+            str(denied_dir / "nonexistent-sub"),
+            str(regular_file),
+        ]
+        req_id = 1
+        for bad in bad_cwds:
+            resp, _ = await _rpc(ws, req_id, "session/new", {"cwd": bad})
+            req_id += 1
+            assert "error" in resp, f"expected -32602 for cwd={bad!r}, got {resp}"
+            assert resp["error"]["code"] == -32602, (bad, resp)
+            assert "\n" not in resp["error"]["message"], (bad, resp["error"]["message"])
+        # No orphan device-owned sessions or workspace bindings created.
+        assert world.devices.owned_session_ids(world.client_a["id"]) == set()
+
+        # 2. Valid local directory -> created AND bound in session_workspaces.
+        ok_resp, _ = await _rpc(ws, req_id, "session/new", {"cwd": str(valid_dir)})
+        req_id += 1
+        valid_sid = ok_resp["result"]["sessionId"]
+        assert world.store.get_session_workspace(valid_sid) == str(valid_dir.resolve())
+
+        # 3. session/resume with bad cwds -> refused -32602, existing binding unchanged.
+        for bad in ("/", "~/.ssh", ssh_expanded, str(denied_dir), str(regular_file)):
+            r_resp, _ = await _rpc(ws, req_id, "session/resume", {"sessionId": valid_sid, "cwd": bad})
+            req_id += 1
+            assert r_resp["error"]["code"] == -32602, (bad, r_resp)
+            assert "\n" not in r_resp["error"]["message"]
+            assert world.store.get_session_workspace(valid_sid) == str(valid_dir.resolve())
+
+        # 4. Nonexistent absolute path (remote editor) -> created UNBOUND, list shows client cwd.
+        rem_resp, _ = await _rpc(ws, req_id, "session/new", {"cwd": remote_cwd})
+        req_id += 1
+        remote_sid = rem_resp["result"]["sessionId"]
+        assert world.store.get_session_workspace(remote_sid) is None
+        # Insert a user message so the durable session index lists it.
+        p_resp, _ = await _rpc(ws, req_id, "session/prompt", {
+            "sessionId": remote_sid, "prompt": [{"type": "text", "text": "hello remote"}],
+        })
+        req_id += 1
+        assert "result" in p_resp
+
+        # Verify session/list on a FRESH reconnect still shows remote_cwd while unbound.
+        await ws.close()
+        ws2 = await _connect_and_init(world, world.client_a["token"])
+        list_resp, _ = await _rpc(ws2, 1, "session/list", {"cwd": remote_cwd})
+        sessions = list_resp["result"]["sessions"]
+        assert len(sessions) == 1
+        assert sessions[0]["sessionId"] == remote_sid
+        assert sessions[0]["cwd"] == remote_cwd
+        assert world.store.get_session_workspace(remote_sid) is None
+
+        # 5. session/resume of a previously bound session with a nonexistent remote cwd
+        #    clears the local workspace binding so turns run unbound.
+        res_rem, _ = await _rpc(ws2, 2, "session/resume", {"sessionId": valid_sid, "cwd": remote_cwd})
+        assert "result" in res_rem
+        assert world.store.get_session_workspace(valid_sid) is None
+        await ws2.close()
     finally:
         await world.bridge.stop()

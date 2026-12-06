@@ -32,6 +32,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -106,13 +107,100 @@ class SessionMap:
     """ACP session bookkeeping over the LCM conversation store.
 
     ``store`` is a ``memory.lcm_conversation_store.LCMConversationStore`` (or a
-    test double with the same surface). No daemon globals are read here.
+    test double with the same surface). ``security_config`` is the daemon's
+    ``security`` config section passed to
+    :func:`prometheus.context.workspace.validate_workspace_path` so ACP
+    enforces the exact same workspace boundary as every other surface.
     """
 
     store: Any
-    #: Sessions created or resumed through THIS connection, with their cwd.
-    #: The store is the durable truth; this is the connection's working set.
+    security_config: dict[str, Any] | None = None
+    #: Sessions created or resumed through THIS connection, with their client-
+    #: reported cwd (display only — never the write boundary).
     _known: dict[str, str] = field(default_factory=dict)
+
+    # -- workspace / cwd validation ------------------------------------------
+
+    def validate_cwd(self, raw_cwd: str) -> Path | None:
+        """Validate an ACP ``cwd`` through ``context/workspace.validate_workspace_path``.
+
+        Returns:
+        - Resolved :class:`Path` when *raw_cwd* is a valid existing workspace
+          directory on this host (caller binds it in ``session_workspaces``).
+        - ``None`` when *raw_cwd* is an absolute path that does not exist on
+          this host and is NOT under any denied path (e.g. an editor on another
+          machine — caller records *raw_cwd* for ``session/list`` display only
+          and leaves the session unbound).
+
+        Raises :class:`FrameError` (``-32602``, single-line message) for
+        relative paths (including unexpanded ``~``), the filesystem root,
+        denied paths (even nonexistent children under a denied path), or
+        existing non-directories.
+        """
+        if not isinstance(raw_cwd, str) or not os.path.isabs(raw_cwd):
+            # "Agents reject a request with a relative cwd" (TCK ACP-SESSION-204).
+            raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
+
+        from prometheus.context.workspace import validate_workspace_path
+
+        try:
+            resolved, why = validate_workspace_path(raw_cwd, self.security_config)
+        except (OSError, ValueError) as exc:
+            msg = " ".join(str(exc).splitlines()).strip() or "invalid path"
+            raise FrameError(INVALID_PARAMS, f"invalid cwd: {msg}") from exc
+        if resolved is not None:
+            return resolved
+
+        try:
+            candidate = Path(raw_cwd.strip())
+            resolved_cand = candidate.resolve()
+            is_nonexistent = not resolved_cand.exists() and not candidate.is_symlink()
+        except (OSError, ValueError) as exc:
+            msg = " ".join(str(exc).splitlines()).strip() or "invalid path"
+            raise FrameError(INVALID_PARAMS, f"invalid cwd: {msg}") from exc
+        # Nonexistent on this host (and not a symlink): allow unbound ONLY if
+        # it is neither the filesystem root nor under any configured denied path.
+        if is_nonexistent:
+            if resolved_cand == Path(resolved_cand.anchor):
+                raise FrameError(INVALID_PARAMS, "invalid cwd: the filesystem root cannot be a workspace")
+            from prometheus.config.shipped_defaults import resolve_denied_paths
+            from prometheus.security.path_guard import denied_entry_matches, denying_entry
+
+            raw_entries = resolve_denied_paths(self.security_config or {})
+            resolved_str = str(resolved_cand)
+            for raw_entry in raw_entries:
+                if denied_entry_matches(resolved_str, raw_entry):
+                    raise FrameError(
+                        INVALID_PARAMS,
+                        f"invalid cwd: {resolved_cand} is under denied path {raw_entry}",
+                    )
+            entries: dict[str, str] = {}
+            for raw_entry in raw_entries:
+                entries.setdefault(str(Path(raw_entry).expanduser()), raw_entry)
+            hit = denying_entry(resolved_cand, entries)
+            if hit is not None:
+                raise FrameError(
+                    INVALID_PARAMS,
+                    f"invalid cwd: {resolved_cand} is under denied path {entries[hit]}",
+                )
+            return None
+
+        reason = " ".join((why or "workspace path refused").splitlines()).strip()
+        raise FrameError(INVALID_PARAMS, f"invalid cwd: {reason}")
+
+    def _record_display_cwd(self, session_id: str, cwd: str) -> None:
+        self._known[session_id] = cwd
+        setter = getattr(self.store, "set_acp_session_cwd", None)
+        if callable(setter):
+            setter(session_id, cwd)
+
+    def _get_display_cwd(self, session_id: str) -> str | None:
+        getter = getattr(self.store, "get_acp_session_cwd", None)
+        if callable(getter):
+            val = getter(session_id)
+            if isinstance(val, str) and val:
+                return val
+        return None
 
     # -- session/new ---------------------------------------------------------
 
@@ -125,19 +213,19 @@ class SessionMap:
             req = types.NewSessionRequest.model_validate(params)
         except ValidationError as exc:
             raise _params_error("session/new", exc) from exc
-        if not os.path.isabs(req.cwd):
-            # "Agents reject a request with a relative cwd" (TCK ACP-SESSION-204).
-            raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
+        bound = self.validate_cwd(req.cwd)
         if req.mcp_servers:
             # No MCP transport is supported or advertised in A4-1; an
             # unadvertised transport MUST be -32602, never silently ignored
             # (TCK ACP-MCP-203). MCP wiring is later work.
             raise FrameError(INVALID_PARAMS, "mcpServers: no MCP transport is supported by this agent")
         session_id = session_id or new_session_id()
-        self._known[session_id] = req.cwd
-        # The cwd is durable too (session_workspaces), so session/list can
-        # report a real cwd after a restart — SessionInfo requires it.
-        self.store.set_session_workspace(session_id, req.cwd, set_by="acp")
+        # Keep the client's reported cwd for session/list display separately
+        # from the bound workspace; bind session_workspaces ONLY when
+        # validate_workspace_path accepted an existing local directory.
+        self._record_display_cwd(session_id, req.cwd)
+        if bound is not None:
+            self.store.set_session_workspace(session_id, str(bound), set_by="acp")
         return types.NewSessionResponse(session_id=session_id)
 
     # -- session/list --------------------------------------------------------
@@ -159,7 +247,12 @@ class SessionMap:
             sid = row.get("session_id", "")
             if not is_acp_session(sid):
                 continue
-            cwd = self._known.get(sid) or self.store.get_session_workspace(sid) or ""
+            cwd = (
+                self._known.get(sid)
+                or self._get_display_cwd(sid)
+                or self.store.get_session_workspace(sid)
+                or ""
+            )
             if want is not None and os.path.normpath(cwd) != want:
                 # Only the SAME directory matches — subdirectories don't, and
                 # a session with no recorded cwd never matches a filter
@@ -246,8 +339,7 @@ class SessionMap:
         if not is_acp_session(session_id) or self._deleted(session_id) \
                 or not self._exists(session_id):
             raise SessionNotFound(session_id)
-        if not os.path.isabs(req.cwd):
-            raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
+        bound = self.validate_cwd(req.cwd)
         if req.mcp_servers:
             raise FrameError(INVALID_PARAMS, "mcpServers: no MCP transport is supported by this agent")
         if req.replay_from is not None:
@@ -261,8 +353,13 @@ class SessionMap:
             raw_cursor = params.get("replayFrom")
             if not isinstance(raw_cursor, dict) or raw_cursor.get("type") != "start":
                 raise FrameError(INVALID_PARAMS, "malformed or unsupported replayFrom cursor")
-        self._known[session_id] = req.cwd
-        self.store.set_session_workspace(session_id, req.cwd, set_by="acp")
+        self._record_display_cwd(session_id, req.cwd)
+        if bound is not None:
+            self.store.set_session_workspace(session_id, str(bound), set_by="acp")
+        else:
+            # Nonexistent absolute cwd (e.g. remote editor): keep display cwd,
+            # clear any prior binding so turns run unbound.
+            self.store.set_session_workspace(session_id, "", set_by="acp")
         replay: list[dict[str, Any]] = []
         if req.replay_from is not None:
             # messages_after_id SELECTs rowid AS row_id — the durable wire id.

@@ -565,11 +565,15 @@ async def test_pre_initialize_probe_does_not_poison_idempotent_initialize(world)
     await ws.close()
 
 
-async def test_malformed_replay_from_does_not_mutate_workspace(world):
+async def test_malformed_replay_from_does_not_mutate_workspace(world, tmp_path):
+    orig_dir = tmp_path / "orig"
+    orig_dir.mkdir()
+    changed_dir = tmp_path / "changed"
+    changed_dir.mkdir()
     ws = await connect(world, world.client_a["token"])
-    sid = (await rpc(ws, 1, "session/new", {"cwd": "/tmp/orig"}))["result"]["sessionId"]
+    sid = (await rpc(ws, 1, "session/new", {"cwd": str(orig_dir)}))["result"]["sessionId"]
     resp = await rpc(ws, 2, "session/resume",
-                     {"sessionId": sid, "cwd": "/tmp/changed", "replayFrom": {"type": "bogus"}})
+                     {"sessionId": sid, "cwd": str(changed_dir), "replayFrom": {"type": "bogus"}})
     assert resp["error"]["code"] == -32602
-    assert world.lcm.get_session_workspace(sid) == "/tmp/orig"
+    assert world.lcm.get_session_workspace(sid) == str(orig_dir.resolve())
     await ws.close()
