@@ -344,28 +344,132 @@ def test_shipped_template_keeps_acp_off():
     assert acp_enabled(cfg) is False
 
 
-def test_no_daemon_module_imports_the_acp_core():
-    """With ACP off, nothing on any daemon path imports the core. A wiring
-    point must go through the gate; a TOP-LEVEL import here would put the
-    generated types on every boot's import path (overhead gate). A deferred
-    import inside a function is the sanctioned shape: it runs only when the
-    gate is on (web/ws_server.py's /acp handler) or when the owner explicitly
-    launches the shim (cli/acp.py)."""
+def _is_type_checking_guard(test: object) -> bool:
+    """True for ``if TYPE_CHECKING:`` or ``if typing.TYPE_CHECKING:``."""
     import ast
 
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if (
+        isinstance(test, ast.Attribute)
+        and test.attr == "TYPE_CHECKING"
+        and isinstance(test.value, ast.Name)
+        and test.value.id == "typing"
+    ):
+        return True
+    return False
+
+
+def _is_acp_import(node: object, package: tuple[str, ...]) -> bool:
+    import ast
+
+    if isinstance(node, ast.Import):
+        return any(
+            alias.name == "prometheus.acp" or alias.name.startswith("prometheus.acp.")
+            for alias in node.names
+        )
+    if isinstance(node, ast.ImportFrom):
+        if node.level > 0:
+            up = node.level - 1
+            base = package if up == 0 else package[:-up] if up < len(package) else ()
+            mod = ".".join((*base, node.module)) if node.module else ".".join(base)
+        else:
+            mod = node.module or ""
+        if mod == "prometheus.acp" or mod.startswith("prometheus.acp."):
+            return True
+        if mod == "prometheus" and any(alias.name == "acp" for alias in node.names):
+            return True
+    return False
+
+
+def _find_eager_acp_imports(
+    source: str,
+    *,
+    package: tuple[str, ...] = ("prometheus",),
+) -> list[int]:
+    """Return line numbers of every ``prometheus.acp`` import executed at module
+    import time (i.e. not inside a function body and not inside an
+    ``if TYPE_CHECKING:`` branch). Module-level imports nested under ``try:``,
+    ``if:``, ``with:``, ``for:``, ``class:``, or the ``else:`` of
+    ``if TYPE_CHECKING:`` are all flagged."""
+    import ast
+
+    tree = ast.parse(source)
+    offenders: list[int] = []
+
+    def _visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            # Only the TYPE_CHECKING true-branch is skipped at runtime; else runs eagerly.
+            for stmt in node.orelse:
+                _visit(stmt)
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if _is_acp_import(node, package):
+                offenders.append(node.lineno)
+            return
+        for child in ast.iter_child_nodes(node):
+            _visit(child)
+
+    _visit(tree)
+    return offenders
+
+
+def test_no_daemon_module_imports_the_acp_core():
+    """With ACP off, nothing on any daemon path imports the core. A wiring
+    point must go through the gate; ANY import outside a function body (except
+    under ``if TYPE_CHECKING:``) would put the generated types on every boot's
+    import path (overhead gate) — including imports nested inside module-level
+    ``try:`` or ``if:`` blocks. A deferred import inside a function is the
+    sanctioned shape: it runs only when the gate is on (web/ws_server.py's
+    /acp handler) or when the owner explicitly launches the shim (cli/acp.py)."""
     src = Path(__file__).parent.parent / "src" / "prometheus"
     offenders = []
-    for py in src.rglob("*.py"):
-        if "acp" in py.relative_to(src).parts[:1]:
+    for py in sorted(src.rglob("*.py")):
+        rel = py.relative_to(src)
+        if "acp" in rel.parts[:1]:
             continue
-        tree = ast.parse(py.read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
-                         else [node.module or ""])
-                if any(n.startswith("prometheus.acp") for n in names) and node.col_offset == 0:
-                    offenders.append(f"{py.relative_to(src)}:{node.lineno}")
-    assert offenders == [], f"daemon modules import the ACP core unconditionally: {offenders}"
+        package = ("prometheus", *rel.parts[:-1])
+        for lineno in _find_eager_acp_imports(py.read_text(encoding="utf-8"), package=package):
+            offenders.append(f"{rel}:{lineno}")
+    assert offenders == [], f"daemon modules import the ACP core eagerly: {offenders}"
+
+
+def test_acp_overhead_guard_catches_conditional_module_level_imports():
+    """The AST guard flags module-level imports inside try/if/class/else and
+    relative imports, while allowing function-local and TYPE_CHECKING imports."""
+    caught_cases = [
+        ("import prometheus.acp\n", ("prometheus",)),
+        ("from prometheus.acp.gateway import AcpConnection\n", ("prometheus",)),
+        ("from prometheus import acp\n", ("prometheus",)),
+        ("try:\n    import prometheus.acp\nexcept Exception:\n    pass\n", ("prometheus",)),
+        (
+            "try:\n    pass\nexcept ImportError:\n    from prometheus.acp import framing\n",
+            ("prometheus",),
+        ),
+        ("if True:\n    from prometheus.acp.agent_gate import acp_agent_enabled\n", ("prometheus",)),
+        (
+            "if TYPE_CHECKING:\n    pass\nelse:\n    import prometheus.acp\n",
+            ("prometheus",),
+        ),
+        ("class C:\n    from prometheus.acp import types\n", ("prometheus",)),
+        ("from .acp import framing\n", ("prometheus",)),
+        ("from ..acp import gateway\n", ("prometheus", "web")),
+        ("from .. import acp\n", ("prometheus", "web")),
+    ]
+    for snippet, pkg in caught_cases:
+        assert _find_eager_acp_imports(snippet, package=pkg), f"missed eager import: {snippet!r}"
+
+    allowed_cases = [
+        "if TYPE_CHECKING:\n    from prometheus.acp.gateway import AcpConnection\n",
+        "if typing.TYPE_CHECKING:\n    import prometheus.acp\n",
+        "def handler():\n    from prometheus.acp.gateway import AcpConnection\n",
+        "async def handler():\n    import prometheus.acp\n",
+        "class C:\n    def method(self):\n        from prometheus.acp import framing\n",
+    ]
+    for snippet in allowed_cases:
+        assert _find_eager_acp_imports(snippet) == [], f"false positive on: {snippet!r}"
 
 
 # ── review fixes: key-length boundary, atomicity, rowid survival ────────────

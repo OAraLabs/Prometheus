@@ -516,26 +516,22 @@ def test_the_shipped_template_keeps_the_agent_gate_off():
 
 def test_no_daemon_module_imports_the_gateway_unconditionally():
     """The import probe (same shape as the core's): every acp import outside
-    the acp package must be deferred inside a function, so a gate-off boot
-    never pays for the generated types."""
-    import ast
+    the acp package must be deferred inside a function (or ``if TYPE_CHECKING:``),
+    so a gate-off boot never pays for the generated types."""
     from pathlib import Path
+
+    from tests.test_acp_core import _find_eager_acp_imports
 
     src = Path(__file__).parent.parent / "src" / "prometheus"
     offenders = []
-    for py in src.rglob("*.py"):
-        if py.relative_to(src).parts[:1] == ("acp",):
+    for py in sorted(src.rglob("*.py")):
+        rel = py.relative_to(src)
+        if rel.parts[:1] == ("acp",):
             continue
-        tree = ast.parse(py.read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                names = ([a.name for a in node.names] if isinstance(node, ast.Import)
-                         else [node.module or ""])
-                if any(n.startswith("prometheus.acp") for n in names):
-                    # Top-level only: an import inside a function is deferred.
-                    if node.col_offset == 0:
-                        offenders.append(f"{py.relative_to(src)}:{node.lineno}")
-    assert offenders == [], f"top-level acp imports outside the package: {offenders}"
+        package = ("prometheus", *rel.parts[:-1])
+        for lineno in _find_eager_acp_imports(py.read_text(encoding="utf-8"), package=package):
+            offenders.append(f"{rel}:{lineno}")
+    assert offenders == [], f"eager acp imports outside the package: {offenders}"
 
 
 async def test_acp_device_rejected_on_bridge_does_not_leak_ws_identity(world):

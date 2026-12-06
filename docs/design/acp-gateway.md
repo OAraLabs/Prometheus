@@ -5,9 +5,8 @@ Design, 2026-11-27. This note says what the A4-1 gateway is, what the
 NOT built yet. Read against `docs/design/acp-core.md` (the pinned protocol
 core, #957), `docs/design/acp-approval-channel.md` (the approval rule, #959),
 `docs/PAIRING-APPROVAL-API.md` (pairing/0.2) and
-`docs/contracts/device-scoping.md` (device-scoping/1.3). Plan: track A4
-(`.scratch/track-a-acp/track-a-a4-plan.md`), approved by Will's reviewer
-2026-11-26 with four changes folded in.
+`docs/contracts/device-scoping.md` (device-scoping/1.3). Plan: track A4,
+approved in design review 2026-11-26 with four changes folded in.
 
 ## 0. In brief
 
