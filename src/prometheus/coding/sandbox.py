@@ -665,6 +665,7 @@ def clone_repo_for_sandbox(
     if dest.exists():
         raise ValueError(f"sandbox clone target already exists: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    worktree_mgr = None
     if worktree:
         from prometheus.coding.worktrees import (
             DEFAULT_MAX_WORKTREE_DISK_MB,
@@ -672,7 +673,7 @@ def clone_repo_for_sandbox(
             WorktreeManager,
         )
 
-        mgr = WorktreeManager(
+        worktree_mgr = WorktreeManager(
             source,
             dest_parent,
             max_count=DEFAULT_MAX_WORKTREES if max_worktrees is None else max_worktrees,
@@ -682,7 +683,7 @@ def clone_repo_for_sandbox(
                 else max_worktree_disk_mb
             ),
         )
-        mgr.create(
+        worktree_mgr.create(
             kind=worktree_kind,
             owner_id=task_id or name,
             name=name,
@@ -695,15 +696,23 @@ def clone_repo_for_sandbox(
             capture_output=True,
             text=True,
         )
-    return create_sandbox(
-        dest,
-        task_id=task_id or name,
-        backend=backend,
-        denied_paths=tuple(denied_paths),
-        network_isolation=network_isolation,
-        image=image,
-        allow_fallback=allow_fallback,
-    )
+    try:
+        return create_sandbox(
+            dest,
+            task_id=task_id or name,
+            backend=backend,
+            denied_paths=tuple(denied_paths),
+            network_isolation=network_isolation,
+            image=image,
+            allow_fallback=allow_fallback,
+        )
+    except Exception:
+        if worktree_mgr is not None:
+            try:
+                worktree_mgr.dispose(dest, disposition="forget")
+            except Exception:
+                log.warning("failed to clean up worktree %s after sandbox init error", dest, exc_info=True)
+        raise
 
 
 def remove_run_worktree(

@@ -1355,6 +1355,7 @@ def run_coding_task(args) -> int:
         # id, not the task id, which a caller may reuse (audit Q2).
         coding_run_id=sandbox_instance_id,
         branch_suffix=branch_suffix,
+        worktree_source_repo=Path(args.repo).resolve() if worktree_per_run else None,
     )
     # A coding run must ALWAYS emit a JSON report and a verdict exit code —
     # an uncaught exception mid-run (a model-output edge case, a provider

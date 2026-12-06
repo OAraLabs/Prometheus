@@ -31,6 +31,7 @@ Safety invariants (closing the #1010 defects):
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -38,12 +39,13 @@ import re
 import shutil
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Iterator, Literal
 from uuid import uuid4
 
-from prometheus.security.git_hardened import HardenedGitError, run_hardened_git
+from prometheus.security.git_hardened import run_hardened_git
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +56,7 @@ DEFAULT_MAX_WORKTREES = 16
 DEFAULT_MAX_WORKTREE_DISK_MB = 4096
 
 _MANIFEST_FILENAME = ".worktree-manifest.json"
+_MANIFEST_LOCK_FILENAME = ".worktree-manifest.lock"
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _THREAD_DISPOSITIONS: frozenset[str] = frozenset({"archive", "merge", "forget"})
 _RUN_DISPOSITIONS: frozenset[str] = frozenset({"run_end", "forget"})
@@ -64,12 +67,16 @@ def _git(
     *args: str,
     timeout: float = 60,
     check: bool = False,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run git against a worktree or source repo through the shared hardened runner."""
     proc = run_hardened_git(
         cwd,
         *args,
         timeout=timeout,
+        git_dir=git_dir,
+        work_tree=work_tree,
         author_name="prometheus-coding",
         author_email="coding@prometheus.invalid",
     )
@@ -119,50 +126,108 @@ def _source_common_git_dir(source: Path) -> Path | None:
         return None
 
 
-def is_linked_worktree_of(source_repo: str | Path, worktree_path: str | Path) -> bool:
-    """Return True iff *worktree_path* is a linked worktree belonging to *source_repo*.
+def validated_worktree_gitdir(
+    source_repo: str | Path,
+    worktree_path: str | Path,
+) -> Path | None:
+    """Return the verified admin gitdir under ``<source_common>/worktrees/<name>``
+    iff *worktree_path* is a genuine, non-symlinked linked worktree of
+    *source_repo* with a matching bidirectional ``gitdir`` back-pointer.
 
-    Refuses ``source_repo`` itself, any ancestor of ``source_repo``, any plain
-    directory, any full clone (``.git`` directory), and any worktree belonging
-    to a different repository.
+    Refuses:
+    * symlinks at *source_repo*, *worktree_path*, ``<worktree>/.git``, the
+      ``worktrees`` directory, the admin gitdir, or its ``gitdir`` back-pointer
+    * ``source_repo`` itself or any ancestor of ``source_repo``
+    * plain directories or full clones (``.git`` directory)
+    * forged ``.git`` pointer files pointing at another worktree (the admin
+      ``<gitdir>/gitdir`` file must resolve right back to ``<worktree>/.git``)
     """
+    raw_source = Path(source_repo)
+    raw_path = Path(worktree_path)
+    if raw_source.is_symlink() or raw_path.is_symlink():
+        return None
     try:
-        source = Path(source_repo).resolve()
-        path = Path(worktree_path).resolve()
+        source = raw_source.resolve()
+        path = raw_path.resolve()
     except OSError:
-        return False
+        return None
 
     if path == source:
-        return False
+        return None
     # Never treat an ancestor of source as removable.
     if path in source.parents:
-        return False
+        return None
     if not is_linked_worktree(path):
-        return False
+        return None
 
     common_dir = _source_common_git_dir(source)
     if common_dir is None:
-        return False
+        return None
 
+    raw_worktrees_dir = common_dir / "worktrees"
+    if raw_worktrees_dir.is_symlink() or not raw_worktrees_dir.is_dir():
+        return None
     try:
-        first_line = (path / ".git").read_text(encoding="utf-8").splitlines()[0].strip()
+        worktrees_dir = raw_worktrees_dir.resolve()
+    except OSError:
+        return None
+
+    dot_git = path / ".git"
+    try:
+        first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
     except (OSError, IndexError, UnicodeDecodeError):
-        return False
+        return None
     if not first_line.startswith("gitdir:"):
-        return False
+        return None
     raw_gitdir = first_line[len("gitdir:"):].strip()
     if not raw_gitdir:
-        return False
+        return None
     gitdir_path = Path(raw_gitdir)
     if not gitdir_path.is_absolute():
         gitdir_path = path / gitdir_path
+    if gitdir_path.is_symlink():
+        return None
     try:
         resolved_gitdir = gitdir_path.resolve()
     except OSError:
-        return False
+        return None
 
-    worktrees_dir = (common_dir / "worktrees").resolve()
-    return worktrees_dir in resolved_gitdir.parents
+    # Must be a direct non-symlink directory child of <common_dir>/worktrees.
+    if (
+        resolved_gitdir.parent != worktrees_dir
+        or resolved_gitdir.is_symlink()
+        or not resolved_gitdir.is_dir()
+    ):
+        return None
+
+    # Bidirectional check: <gitdir>/gitdir must be a regular non-symlink file
+    # pointing back to <worktree>/.git.
+    back_file = resolved_gitdir / "gitdir"
+    if back_file.is_symlink() or not back_file.is_file():
+        return None
+    try:
+        back_lines = back_file.read_text(encoding="utf-8").splitlines()
+        if not back_lines:
+            return None
+        raw_back = back_lines[0].strip()
+        if not raw_back:
+            return None
+        back_path = Path(raw_back)
+        if not back_path.is_absolute():
+            back_path = resolved_gitdir / back_path
+        resolved_back = back_path.resolve()
+        expected_dot_git = dot_git.resolve()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+    if resolved_back != expected_dot_git:
+        return None
+    return resolved_gitdir
+
+
+def is_linked_worktree_of(source_repo: str | Path, worktree_path: str | Path) -> bool:
+    """Return True iff *worktree_path* is a verified linked worktree of *source_repo*."""
+    return validated_worktree_gitdir(source_repo, worktree_path) is not None
 
 
 def _branch_exists(repo: Path, branch_name: str) -> bool:
@@ -188,9 +253,70 @@ def _pick_unique_wip_branch(source: Path, preferred: str | None, dirname: str) -
 
 
 def _head_reachable_from_any_branch(source: Path, head_sha: str) -> bool:
-    """Return True when at least one local branch contains *head_sha*."""
-    res = _git(source, "branch", "--contains", head_sha, timeout=30, check=True)
+    """Return True when at least one local branch (``refs/heads/*``) contains *head_sha*."""
+    res = _git(
+        source,
+        "for-each-ref",
+        "--contains",
+        head_sha,
+        "refs/heads/",
+        timeout=30,
+        check=True,
+    )
     return bool(res.stdout.strip())
+
+
+def _has_staged_gitlink(raw_z_output: str) -> bool:
+    """Return True if ``git diff --cached --raw -z`` stages any gitlink (mode 160000).
+
+    Fails closed (returns True) on any unexpected record format.
+    """
+    tokens = raw_z_output.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        header = tokens[i]
+        if not header:
+            i += 1
+            continue
+        if not header.startswith(":"):
+            return True
+        parts = header[1:].split()
+        if len(parts) < 5:
+            return True
+        new_mode = parts[1]
+        status = parts[4]
+        if new_mode == "160000":
+            return True
+        i += 3 if status[:1] in ("R", "C") else 2
+    return False
+
+
+def _has_nested_git_dir(root: Path) -> bool:
+    """Return True if *root* contains any nested ``.git`` directory (standalone nested repo).
+
+    Root ``<root>/.git`` in a linked worktree is a pointer file, and a normal
+    checked-out submodule's ``.git`` is also a pointer file. A nested ``.git``
+    directory stores objects solely inside *root*, so deleting *root* would
+    permanently destroy its commits.
+    """
+    def _raise_os_error(err: OSError) -> None:
+        raise err
+
+    try:
+        for dirpath, dirnames, _filenames in os.walk(
+            root, followlinks=False, onerror=_raise_os_error
+        ):
+            current = Path(dirpath)
+            if current != root and ".git" in dirnames:
+                return True
+            # Never descend into a .git directory.
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+    except OSError:
+        # Fail closed on unreadable directories.
+        return True
+    return False
 
 
 def remove_run_worktree(
@@ -203,25 +329,36 @@ def remove_run_worktree(
 
     Returns ``(removed, wip_branch)`` and never raises.
 
+    - If *worktree_path* is a symlink, refuses removal and returns ``(False, None)``.
     - If *worktree_path* is already absent, prunes stale worktree entries in
       *source_repo* and returns ``(True, None)``.
-    - If *worktree_path* is not a verified linked worktree of *source_repo*
-      (including *source_repo* itself or a stray directory), refuses removal and
-      returns ``(False, None)``.
+    - If *worktree_path* is not a bidirectionally verified linked worktree of
+      *source_repo* (including *source_repo* itself, a forged ``.git`` pointer,
+      or a stray directory), refuses removal and returns ``(False, None)``.
     - If ``git status`` fails (non-zero exit), fails closed and returns
       ``(False, None)``.
-    - If the tree is dirty, commits all tracked and untracked changes as a WIP
-      commit (``--no-verify``, ``commit.gpgsign=false``) on the current branch
-      or a new preservation branch, then re-checks ``git status
-      --ignore-submodules=none``. If anything remains dirty (e.g. a dirty
-      submodule), leaves the worktree in place and returns ``(False, wip_branch)``.
+    - If the tree is dirty, stages all changes and refuses removal if any
+      gitlink (mode ``160000`` — e.g. an untracked nested git repository or an
+      updated submodule whose commits live outside *source_repo*'s object store)
+      was staged. Otherwise commits as a WIP commit (``--no-verify``,
+      ``--no-gpg-sign``) on the current branch or a new preservation branch,
+      then re-checks ``git status --ignore-submodules=none``.
     - If the tree is clean on a detached HEAD whose commit is not reachable from
       any local branch, creates a preservation branch at HEAD first so detached
       commits are never orphaned.
     """
+    raw_source = Path(source_repo)
+    raw_path = Path(worktree_path)
+    if raw_path.is_symlink() or raw_source.is_symlink():
+        log.warning(
+            "refusing to remove symlinked worktree/source path: %s",
+            worktree_path,
+        )
+        return False, None
+
     try:
-        source = Path(source_repo).resolve()
-        path = Path(worktree_path).resolve()
+        source = raw_source.resolve()
+        path = raw_path.resolve()
     except OSError:
         log.warning("worktree path resolution failed for %s", worktree_path, exc_info=True)
         return False, None
@@ -233,7 +370,8 @@ def remove_run_worktree(
             log.debug("best-effort worktree prune failed for %s", source, exc_info=True)
         return True, None
 
-    if not is_linked_worktree_of(source, path):
+    gitdir = validated_worktree_gitdir(source, path)
+    if gitdir is None:
         log.warning(
             "refusing to remove %s: not a verified linked worktree of %s",
             path,
@@ -243,6 +381,22 @@ def remove_run_worktree(
 
     wip_branch: str | None = None
     try:
+        top = _git(
+            path,
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            timeout=30,
+            git_dir=gitdir,
+            work_tree=path,
+        )
+        if top.returncode != 0 or Path(top.stdout.strip()).resolve() != path:
+            log.warning(
+                "worktree toplevel mismatch for %s — leaving worktree in place",
+                path,
+            )
+            return False, None
+
         status = _git(
             path,
             "status",
@@ -250,6 +404,8 @@ def remove_run_worktree(
             "--untracked-files=all",
             "--ignore-submodules=none",
             timeout=60,
+            git_dir=gitdir,
+            work_tree=path,
         )
         if status.returncode != 0:
             log.warning(
@@ -260,7 +416,16 @@ def remove_run_worktree(
             )
             return False, None
 
-        head = _git(path, "symbolic-ref", "--quiet", "--short", "HEAD", timeout=30)
+        head = _git(
+            path,
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "HEAD",
+            timeout=30,
+            git_dir=gitdir,
+            work_tree=path,
+        )
         on_branch = head.stdout.strip() if head.returncode == 0 else ""
 
         if status.stdout.strip():
@@ -269,12 +434,67 @@ def remove_run_worktree(
                 wip_branch = on_branch
             else:
                 wip_branch = _pick_unique_wip_branch(source, branch, path.name)
-                _git(path, "checkout", "-q", "-b", wip_branch, timeout=30, check=True)
-            _git(path, "add", "-A", timeout=60, check=True)
+                _git(
+                    path,
+                    "checkout",
+                    "-q",
+                    "-b",
+                    wip_branch,
+                    timeout=30,
+                    check=True,
+                    git_dir=gitdir,
+                    work_tree=path,
+                )
+            _git(
+                path,
+                "add",
+                "-A",
+                timeout=60,
+                check=True,
+                git_dir=gitdir,
+                work_tree=path,
+            )
+            # Refuse removal if staging produced any gitlink (160000): a nested
+            # git repository or updated submodule stores its commit objects
+            # outside source_repo, so committing only the 40-char pointer and
+            # deleting the worktree would destroy those commits.
+            staged_raw = _git(
+                path,
+                "diff",
+                "--cached",
+                "--raw",
+                "-z",
+                timeout=30,
+                git_dir=gitdir,
+                work_tree=path,
+            )
+            if staged_raw.returncode != 0:
+                log.warning(
+                    "git diff --cached --raw failed (exit %s) in %s — leaving worktree in place",
+                    staged_raw.returncode,
+                    path,
+                )
+                return False, None
+            if _has_staged_gitlink(staged_raw.stdout):
+                log.warning(
+                    "worktree %s contains staged gitlink (nested git repo or updated submodule) "
+                    "— leaving checkout in place so nested commits are not lost",
+                    path,
+                )
+                return False, None
+
             # Only commit if staging actually produced index changes; otherwise
             # the post-commit status check below catches unstageable dirty state
             # (for example, uncommitted edits inside a submodule).
-            staged = _git(path, "diff", "--cached", "--quiet", timeout=30)
+            staged = _git(
+                path,
+                "diff",
+                "--cached",
+                "--quiet",
+                timeout=30,
+                git_dir=gitdir,
+                work_tree=path,
+            )
             if staged.returncode == 1:
                 _git(
                     path,
@@ -286,6 +506,8 @@ def remove_run_worktree(
                     "WIP: uncommitted work preserved at run end (worktree cleanup)",
                     timeout=60,
                     check=True,
+                    git_dir=gitdir,
+                    work_tree=path,
                 )
             elif staged.returncode != 0:
                 log.warning(
@@ -303,6 +525,8 @@ def remove_run_worktree(
                 "--untracked-files=all",
                 "--ignore-submodules=none",
                 timeout=60,
+                git_dir=gitdir,
+                work_tree=path,
             )
             if verify.returncode != 0 or verify.stdout.strip():
                 log.warning(
@@ -314,18 +538,35 @@ def remove_run_worktree(
         elif not on_branch:
             # Clean tree on detached HEAD: anchor orphaned commits onto a branch
             # before removing the checkout so they cannot be garbage-collected.
-            head_rev = _git(path, "rev-parse", "--verify", "HEAD", timeout=30, check=True)
+            head_rev = _git(
+                path,
+                "rev-parse",
+                "--verify",
+                "HEAD",
+                timeout=30,
+                check=True,
+                git_dir=gitdir,
+                work_tree=path,
+            )
             head_sha = head_rev.stdout.strip()
             if head_sha and not _head_reachable_from_any_branch(source, head_sha):
                 wip_branch = _pick_unique_wip_branch(source, branch, path.name)
                 _git(source, "branch", wip_branch, head_sha, timeout=30, check=True)
-    except (Exception, HardenedGitError):
+    except Exception:
         log.warning(
             "WIP preservation failed for %s — worktree left in place",
             path,
             exc_info=True,
         )
         return False, None
+
+    if _has_nested_git_dir(path):
+        log.warning(
+            "worktree %s contains a nested .git directory whose object store lives "
+            "inside the worktree — leaving checkout in place so nested commits are not lost",
+            path,
+        )
+        return False, wip_branch
 
     try:
         _git(source, "worktree", "remove", "--force", str(path), timeout=60)
@@ -394,6 +635,18 @@ class WorktreeManager:
         self._max_count = max(1, int(max_count))
         self._max_disk_mb = max(1, int(max_disk_mb))
         self._manifest_path = self._base_dir / _MANIFEST_FILENAME
+        self._lock_path = self._base_dir / _MANIFEST_LOCK_FILENAME
+
+    @contextmanager
+    def _manifest_lock(self) -> Iterator[None]:
+        """Serialize cap checks and manifest read-modify-write across concurrent runs."""
+        self._base_dir.mkdir(parents=True, exist_ok=True)
+        with open(self._lock_path, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     @property
     def source_repo(self) -> Path:
@@ -456,7 +709,7 @@ class WorktreeManager:
             return []
         paths: list[Path] = []
         for child in sorted(self._base_dir.iterdir()):
-            if child.name.startswith("."):
+            if child.name.startswith(".") or child.is_symlink():
                 continue
             if child.is_dir() and is_linked_worktree(child):
                 paths.append(child.resolve())
@@ -486,6 +739,22 @@ class WorktreeManager:
                 f"{self._base_dir}; archive, merge, or forget an existing worktree first"
             )
 
+    def _validate_ref_arg(self, label: str, value: str, *, is_branch: bool = False) -> str:
+        """Reject option-like or invalid git ref names before passing them to git."""
+        if not value or value.startswith("-") or any(ch.isspace() for ch in value):
+            raise ValueError(f"invalid {label}: {value!r}")
+        if is_branch:
+            chk = _git(
+                self._source,
+                "check-ref-format",
+                "--branch",
+                value,
+                timeout=15,
+            )
+            if chk.returncode != 0:
+                raise ValueError(f"invalid {label}: {value!r}")
+        return value
+
     def create(
         self,
         kind: WorktreeKind,
@@ -502,34 +771,38 @@ class WorktreeManager:
         dest = (self._base_dir / dir_name).resolve()
         if dest.parent != self._base_dir:
             raise ValueError(f"worktree target escapes base_dir: {dest}")
-        if dest.exists():
-            raise ValueError(f"sandbox clone target already exists: {dest}")
+        if branch is not None:
+            branch = self._validate_ref_arg("branch", branch, is_branch=True)
+        if start_point is not None:
+            start_point = self._validate_ref_arg("start_point", start_point)
 
-        self._check_caps()
-        self._base_dir.mkdir(parents=True, exist_ok=True)
+        with self._manifest_lock():
+            if dest.exists() or (self._base_dir / dir_name).is_symlink():
+                raise ValueError(f"sandbox clone target already exists: {dest}")
+            self._check_caps()
 
-        git_args = ["worktree", "add"]
-        if branch:
-            git_args.extend(["-b", branch, str(dest)])
-        else:
-            git_args.extend(["--detach", str(dest)])
-        if start_point:
-            git_args.append(start_point)
+            git_args = ["worktree", "add"]
+            if branch:
+                git_args.extend(["-b", branch, "--", str(dest)])
+            else:
+                git_args.extend(["--detach", "--", str(dest)])
+            if start_point:
+                git_args.append(start_point)
 
-        _git(self._source, *git_args, timeout=120, check=True)
+            _git(self._source, *git_args, timeout=120, check=True)
 
-        record = WorktreeRecord(
-            path=str(dest),
-            source_repo=str(self._source),
-            kind=kind,
-            owner_id=owner_id,
-            branch=branch,
-            created_at=time.time(),
-        )
-        records = [r for r in self._load_manifest() if Path(r.path).resolve() != dest]
-        records.append(record)
-        self._save_manifest(records)
-        return record
+            record = WorktreeRecord(
+                path=str(dest),
+                source_repo=str(self._source),
+                kind=kind,
+                owner_id=owner_id,
+                branch=branch,
+                created_at=time.time(),
+            )
+            records = [r for r in self._load_manifest() if Path(r.path).resolve() != dest]
+            records.append(record)
+            self._save_manifest(records)
+            return record
 
     def list_worktrees(self, *, kind: WorktreeKind | None = None) -> list[WorktreeRecord]:
         """List managed worktrees whose directories still exist on disk."""
@@ -568,42 +841,64 @@ class WorktreeManager:
           thread worktree raises :class:`ValueError` so run-end cleanup can
           never accidentally remove a persistent thread checkout.
         - ``run`` worktrees accept ``"run_end"`` or ``"forget"``.
+        - Untracked paths (absent from the manifest) refuse ``"run_end"`` and
+          paths outside ``base_dir`` so a lost/corrupt manifest can never allow
+          run-end cleanup to remove a persistent ``thread`` or external worktree.
         - Always routes through :func:`remove_run_worktree` so uncommitted work
           and detached commits are preserved before removal.
         """
-        records = self._load_manifest()
+        raw_target = Path(path_or_owner)
         target_str = str(path_or_owner)
+        target_is_symlink = raw_target.is_symlink()
+        if target_is_symlink:
+            raise ValueError(f"refusing to dispose symlinked worktree path: {path_or_owner!r}")
         try:
-            target_resolved = Path(path_or_owner).resolve()
+            target_resolved = raw_target.resolve()
         except OSError:
             target_resolved = None
 
-        matched: WorktreeRecord | None = None
-        for rec in records:
-            if rec.owner_id == target_str or (
-                target_resolved is not None and Path(rec.path).resolve() == target_resolved
-            ):
-                matched = rec
-                break
+        with self._manifest_lock():
+            records = self._load_manifest()
+            matched: WorktreeRecord | None = None
+            for rec in records:
+                if rec.owner_id == target_str or (
+                    target_resolved is not None and Path(rec.path).resolve() == target_resolved
+                ):
+                    matched = rec
+                    break
 
-        if matched is not None:
-            if matched.kind == "thread" and disposition not in _THREAD_DISPOSITIONS:
-                raise ValueError(
-                    f"thread worktree {matched.owner_id!r} cannot be disposed with "
-                    f"disposition={disposition!r}; use archive, merge, or forget"
-                )
-            if matched.kind == "run" and disposition not in _RUN_DISPOSITIONS:
-                raise ValueError(
-                    f"run worktree {matched.owner_id!r} cannot be disposed with "
-                    f"disposition={disposition!r}; use run_end or forget"
-                )
-            target_path = Path(matched.path)
-            effective_branch = branch or matched.branch
-        else:
-            if disposition not in (_RUN_DISPOSITIONS | _THREAD_DISPOSITIONS):
-                raise ValueError(f"unsupported worktree disposition: {disposition!r}")
-            target_path = Path(path_or_owner)
-            effective_branch = branch
+            if matched is not None:
+                if matched.kind == "thread" and disposition not in _THREAD_DISPOSITIONS:
+                    raise ValueError(
+                        f"thread worktree {matched.owner_id!r} cannot be disposed with "
+                        f"disposition={disposition!r}; use archive, merge, or forget"
+                    )
+                if matched.kind == "run" and disposition not in _RUN_DISPOSITIONS:
+                    raise ValueError(
+                        f"run worktree {matched.owner_id!r} cannot be disposed with "
+                        f"disposition={disposition!r}; use run_end or forget"
+                    )
+                target_path = Path(matched.path)
+                effective_branch = branch or matched.branch
+            else:
+                if disposition not in (_RUN_DISPOSITIONS | _THREAD_DISPOSITIONS):
+                    raise ValueError(f"unsupported worktree disposition: {disposition!r}")
+                if disposition == "run_end":
+                    raise ValueError(
+                        f"untracked worktree {path_or_owner!r} cannot be disposed with "
+                        "disposition='run_end'; use explicit 'forget' when manifest metadata is absent"
+                    )
+                if (
+                    target_resolved is None
+                    or target_resolved == self._base_dir
+                    or self._base_dir not in target_resolved.parents
+                ):
+                    raise ValueError(
+                        f"untracked worktree path {path_or_owner!r} is outside managed "
+                        f"base_dir {self._base_dir}"
+                    )
+                target_path = target_resolved
+                effective_branch = branch
 
         removed, wip_branch = remove_run_worktree(
             self._source,
@@ -611,8 +906,11 @@ class WorktreeManager:
             branch=effective_branch,
         )
         if removed and matched is not None:
-            remaining = [r for r in records if r.path != matched.path]
-            self._save_manifest(remaining)
+            # Re-read under lock so concurrent creates/disposes are never clobbered.
+            with self._manifest_lock():
+                fresh_records = self._load_manifest()
+                remaining = [r for r in fresh_records if r.path != matched.path]
+                self._save_manifest(remaining)
         return removed, wip_branch
 
     def reconcile_orphans(self) -> list[str]:
@@ -626,14 +924,15 @@ class WorktreeManager:
         except Exception:
             log.debug("worktree prune failed during reconcile", exc_info=True)
 
-        records = self._load_manifest()
-        kept: list[WorktreeRecord] = []
-        dropped: list[str] = []
-        for rec in records:
-            if Path(rec.path).exists():
-                kept.append(rec)
-            else:
-                dropped.append(rec.path)
-        if dropped:
-            self._save_manifest(kept)
-        return dropped
+        with self._manifest_lock():
+            records = self._load_manifest()
+            kept: list[WorktreeRecord] = []
+            dropped: list[str] = []
+            for rec in records:
+                if Path(rec.path).exists():
+                    kept.append(rec)
+                else:
+                    dropped.append(rec.path)
+            if dropped:
+                self._save_manifest(kept)
+            return dropped

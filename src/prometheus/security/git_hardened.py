@@ -43,13 +43,15 @@ _DYNAMIC_DANGEROUS_CONFIG_RE = (
     r"^(filter\..+"
     r"|merge\..+\.driver"
     r"|diff\..+\.(textconv|command|external)"
-    r"|gpg\..+\.program"
+    r"|gpg\..+\.(program|defaultkeycommand)"
     r"|credential(\..+)?\.helper"
     r"|trailer\..+\.(cmd|command)"
     r"|core\.alternaterefscommand"
     r"|remote\..+\.(uploadpack|receivepack)"
     r"|submodule\..+\.update)$"
 )
+
+_INCLUDE_CONFIG_RE = r"^include(if\..+)?\.path$"
 
 _HARDENED_GIT_SWITCHES: tuple[str, ...] = (
     "-c", "core.fsmonitor=false",
@@ -59,11 +61,15 @@ _HARDENED_GIT_SWITCHES: tuple[str, ...] = (
     "-c", "tag.gpgsign=false",
     "-c", "gpg.program=/usr/bin/false",
     "-c", "core.sshCommand=/usr/bin/false",
+    "-c", "core.gitProxy=/usr/bin/false",
     "-c", "core.editor=/usr/bin/false",
+    "-c", "sequence.editor=/usr/bin/false",
     "-c", "core.pager=cat",
     "-c", "core.askPass=/usr/bin/false",
     "-c", "diff.external=",
     "-c", "core.attributesFile=/dev/null",
+    "-c", "core.excludesFile=/dev/null",
+    "-c", "uploadpack.packObjectsHook=",
     "-c", "gc.auto=0",
     "-c", "maintenance.auto=false",
     "-c", "safe.bareRepository=explicit",
@@ -131,22 +137,65 @@ def _neutralized_value(key: str) -> str:
     return ""
 
 
-def repo_config_neutralize_env(repo: Path) -> dict[str, str]:
+def repo_config_neutralize_env(
+    repo: Path,
+    *,
+    git_dir: Path | None = None,
+) -> dict[str, str]:
     """Inspect repo/worktree git config (pure config parse) and build ``GIT_CONFIG_*``
     env overrides neutralizing every matched executable config key, including
     dotted and ``=`` subsection names and ``.git/config.worktree``.
 
-    Fails closed (:class:`HardenedGitError`) if config inspection errors instead
-    of running git unneutralized.
+    Fails closed (:class:`HardenedGitError`) if:
+    * config inspection errors instead of running git unneutralized, or
+    * any repo/worktree config defines ``include.path`` or ``includeIf.*.path``
+      (conditional includes such as ``includeIf "gitdir:..."`` or ``onbranch:``
+      can evaluate false during inspection and true inside child processes such
+      as ``git worktree add``).
     """
     git_bin = hardened_git_bin()
     env = hardened_git_env()
+    repo_selector = (
+        ["--git-dir", str(git_dir)]
+        if git_dir is not None
+        else ["-C", str(repo)]
+    )
+    try:
+        inc_proc = subprocess.run(
+            [
+                git_bin,
+                *repo_selector,
+                "--no-optional-locks",
+                "config",
+                "--no-includes",
+                "-z",
+                "--name-only",
+                "--get-regexp",
+                _INCLUDE_CONFIG_RE,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HardenedGitError(f"cannot inspect git config includes for {repo}: {exc}") from exc
+    if inc_proc.returncode == 0 and inc_proc.stdout.strip("\0\r\n "):
+        found_keys = [k for k in inc_proc.stdout.split("\0") if k.strip()]
+        raise HardenedGitError(
+            f"git config includes refused in untrusted repository {repo}: "
+            f"{', '.join(found_keys[:4])}"
+        )
+    if inc_proc.returncode not in (0, 1):
+        detail = inc_proc.stderr.strip() or inc_proc.stdout.strip() or f"exit {inc_proc.returncode}"
+        raise HardenedGitError(f"git config include inspection failed for {repo}: {detail}")
+
     try:
         proc = subprocess.run(
             [
                 git_bin,
-                "-C",
-                str(repo),
+                *repo_selector,
                 "--no-optional-locks",
                 "config",
                 "-z",
@@ -199,15 +248,24 @@ def run_hardened_git(
     input_text: str | None = None,
     timeout: float = DEFAULT_GIT_TIMEOUT,
     neutralize_repo: Path | None = None,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
     author_name: str = "Prometheus",
     author_email: str = "prometheus@local.invalid",
 ) -> subprocess.CompletedProcess[str]:
     """Execute ``git`` with absolute path, scrubbed env, and neutralized repo config."""
     git_bin = hardened_git_bin()
     env = hardened_git_env(author_name=author_name, author_email=author_email)
-    env.update(repo_config_neutralize_env(neutralize_repo or cwd))
+    env.update(repo_config_neutralize_env(neutralize_repo or cwd, git_dir=git_dir))
+    argv: list[str] = [git_bin, "-C", str(cwd)]
+    if git_dir is not None:
+        argv.extend(["--git-dir", str(git_dir)])
+    if work_tree is not None:
+        argv.extend(["--work-tree", str(work_tree)])
+    argv.extend(_HARDENED_GIT_SWITCHES)
+    argv.extend(args)
     return subprocess.run(
-        [git_bin, "-C", str(cwd), *_HARDENED_GIT_SWITCHES, *args],
+        argv,
         input=input_text,
         env=env,
         capture_output=True,

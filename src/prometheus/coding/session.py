@@ -24,6 +24,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -143,6 +144,7 @@ class CodingSession:
         training_config: dict[str, Any] | None = None,
         coding_run_id: str | None = None,
         branch_suffix: str = "",
+        worktree_source_repo: str | Path | None = None,
     ) -> None:
         self._provider = provider
         self._model = model
@@ -170,6 +172,14 @@ class CodingSession:
         # on one source must not share a branch name. The clone path passes
         # nothing and keeps the historical coding/<task_id> exactly.
         self._branch = f"coding/{task.task_id}{branch_suffix}"
+        # Explicit linked-worktree provenance set at session construction time
+        # (before any untrusted agent code runs). Never inferred dynamically from
+        # an agent-writable `.git` file inside the sandbox.
+        self._worktree_source_repo: Path | None = (
+            Path(worktree_source_repo).resolve()
+            if worktree_source_repo is not None
+            else None
+        )
         # Telemetry v2 (WP-X.54 T-3, ruling 5): each episode is one turn, and
         # every one of them carries this run's id. The runner passes the
         # sandbox instance id; a caller that passes none still gets an id
@@ -181,39 +191,46 @@ class CodingSession:
     # ------------------------------------------------------------------
 
     def _uses_host_worktree_git(self) -> bool:
-        """True when session git plumbing must run hardened on the host.
-
-        Only applies to real :class:`Sandbox` instances rooted in a linked
-        worktree (``.git`` pointer file); lightweight test doubles that do not
-        subclass :class:`Sandbox` keep going through ``self._sandbox.run``.
-        """
-        from prometheus.coding.worktrees import is_linked_worktree
-
-        return isinstance(self._sandbox, Sandbox) and is_linked_worktree(self._sandbox.root)
+        """True iff this session was explicitly constructed for a linked worktree."""
+        return getattr(self, "_worktree_source_repo", None) is not None
 
     async def _git(self, *args: str, check: bool = True) -> str:
         """Run git for session plumbing. RAISES on a non-zero exit unless check=False.
 
-        For a full clone (``.git`` directory inside the sandbox), runs inside
-        ``self._sandbox.run(...)`` exactly as before. For a linked worktree
-        (``.git`` pointer file referencing the source repo's common git dir),
-        runs git via :func:`prometheus.security.git_hardened.run_hardened_git`
-        on the host against ``self._sandbox.root`` so that confined sandboxes
-        (bwrap/docker/write-floored process) never need write access to
-        ``<source>/.git`` (which holds hooks and config).
+        For a full clone (the default), runs inside ``self._sandbox.run(...)``
+        exactly as before — even if an agent overwrites ``.git`` inside the
+        sandbox. When explicitly constructed with ``worktree_source_repo`` for
+        a linked worktree, re-validates bidirectional worktree ownership on
+        every call and runs :func:`prometheus.security.git_hardened.run_hardened_git`
+        with explicit ``--git-dir`` and ``--work-tree`` so confined sandboxes
+        never need write access to ``<source>/.git`` and tampered ``.git`` files
+        or ``core.worktree`` cannot redirect host git.
         """
-        if self._uses_host_worktree_git():
+        worktree_source: Path | None = getattr(self, "_worktree_source_repo", None)
+        if worktree_source is not None:
+            from prometheus.coding.worktrees import validated_worktree_gitdir
             from prometheus.security.git_hardened import (
                 HardenedGitError,
                 run_hardened_git,
             )
 
+            gitdir = validated_worktree_gitdir(worktree_source, self._sandbox.root)
+            if gitdir is None:
+                raise CodingGitError(
+                    f"refusing host git: {self._sandbox.root} is not a verified "
+                    f"linked worktree of {worktree_source}"
+                )
+            wt_root = Path(self._sandbox.root).resolve()
             try:
                 proc = await asyncio.to_thread(
                     run_hardened_git,
-                    self._sandbox.root,
+                    wt_root,
                     *args,
                     timeout=60.0,
+                    git_dir=gitdir,
+                    work_tree=wt_root,
+                    author_name="prometheus-coding",
+                    author_email="coding@prometheus.invalid",
                 )
             except HardenedGitError as exc:
                 raise CodingGitError(
@@ -247,9 +264,6 @@ class CodingSession:
         await self._git("add", "-A")
         if self._uses_host_worktree_git():
             await self._git(
-                "-c", "user.name=prometheus-coding",
-                "-c", "user.email=coding@prometheus.invalid",
-                "-c", "commit.gpgsign=false",
                 "commit", "--no-verify", "--no-gpg-sign", "-q", "--allow-empty",
                 "-m", f"coding task {self._task.task_id}: {status}",
             )
@@ -262,7 +276,9 @@ class CodingSession:
         # A diff over a range that does not exist yet (first commit, empty
         # repo) exits non-zero and that is not a failure — the artifact
         # summary is best-effort reporting, not a control.
-        return await self._git("diff", "--stat", "HEAD~1..HEAD", check=False)
+        return await self._git(
+            "diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD~1..HEAD", check=False
+        )
 
     # ------------------------------------------------------------------
     # Ground truth

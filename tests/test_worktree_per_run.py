@@ -352,6 +352,7 @@ def test_coding_session_git_plumbing_on_linked_worktree_bypasses_sandbox_shell(s
         sandbox=_NoShellSandbox(root=box.root),
         task=CodingTask(task_id="t-wt", description="test", acceptance_command="true"),
         branch_suffix="-abc12345",
+        worktree_source_repo=source_repo,
     )
 
     asyncio.run(session._prepare_branch())
@@ -359,7 +360,177 @@ def test_coding_session_git_plumbing_on_linked_worktree_bypasses_sandbox_shell(s
     diff_stat = asyncio.run(session._commit_artifact("success"))
     assert "file.txt" in diff_stat
     assert _git(source_repo, "show", "coding/t-wt-abc12345:file.txt") == "edited in linked worktree"
+    author = _git(source_repo, "log", "-1", "--format=%an <%ae>", "coding/t-wt-abc12345")
+    assert author == "prometheus-coding <coding@prometheus.invalid>"
     assert remove_run_worktree(source_repo, box.root)[0] is True
+
+
+def test_forged_gitfile_never_escapes_sandbox_or_redirects_worktree_git(source_repo, tmp_path):
+    """B1: full-clone sessions never run host git; linked-worktree sessions reject tampered .git."""
+    import asyncio
+    import shutil
+    from prometheus.coding.sandbox import ProcessSandbox, SandboxResult
+    from prometheus.coding.session import CodingGitError, CodingSession, CodingTask
+
+    # 1. Full-clone session (worktree_source_repo=None): agent replaces .git dir with forged gitfile.
+    clone_box = clone_repo_for_sandbox(source_repo, tmp_path / "clones", name="full_clone", worktree=False)
+    victim = tmp_path / "victim_dir"
+    victim.mkdir()
+    (victim / "secret.txt").write_text("host-secret\n")
+    evil_git = clone_box.root / "evil_git"
+    shutil.move(str(clone_box.root / ".git"), str(evil_git))
+    (evil_git / "config").write_text(
+        (evil_git / "config").read_text() + f"\n[core]\n\tworktree = {victim}\n"
+    )
+    (clone_box.root / ".git").write_text(f"gitdir: {evil_git}\n")
+
+    recorded: list[str] = []
+
+    class _RecordingSandbox(ProcessSandbox):
+        async def run(self, command: str, *, timeout_seconds: float | None = None) -> SandboxResult:
+            recorded.append(command)
+            return SandboxResult(exit_code=0, output="", timed_out=False, duration_seconds=0.0)
+
+    full_session = CodingSession(
+        provider=object(),  # type: ignore[arg-type]
+        model="fake",
+        sandbox=_RecordingSandbox(root=clone_box.root),
+        task=CodingTask(task_id="t-clone", description="test", acceptance_command="true"),
+    )
+    asyncio.run(full_session._prepare_branch())
+    assert recorded == ["git checkout -q -b coding/t-clone"]
+
+    # 2. Linked-worktree session: agent overwrites .git to point to ANOTHER worktree's admin dir.
+    wt_a = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="wt_a", worktree=True)
+    wt_b = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="wt_b", worktree=True)
+    (wt_a.root / ".git").write_text((wt_b.root / ".git").read_text())
+
+    wt_session = CodingSession(
+        provider=object(),  # type: ignore[arg-type]
+        model="fake",
+        sandbox=ProcessSandbox(root=wt_a.root),
+        task=CodingTask(task_id="t-wt-tamper", description="test", acceptance_command="true"),
+        worktree_source_repo=source_repo,
+    )
+    with pytest.raises(CodingGitError, match="not a verified linked worktree"):
+        asyncio.run(wt_session._prepare_branch())
+    assert remove_run_worktree(source_repo, wt_b.root)[0] is True
+
+
+def test_nested_git_repo_and_updated_submodule_commits_refuse_removal(source_repo, tmp_path):
+    """B3: commits in nested git repos or updated submodules must never be destroyed on cleanup."""
+    # Case A: untracked nested git repository with a commit.
+    wt_nested = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="nested", worktree=True)
+    nested = wt_nested.root / "nested_repo"
+    nested.mkdir()
+    _git(nested, "init", "-q", "-b", "main")
+    _git(nested, "config", "user.email", "test@example.invalid")
+    _git(nested, "config", "user.name", "Test")
+    (nested / "important.txt").write_text("nested commit payload\n")
+    _git(nested, "add", ".")
+    _git(nested, "commit", "-q", "-m", "nested commit")
+
+    removed, _wip = remove_run_worktree(source_repo, wt_nested.root, branch="coding/nested")
+    assert removed is False
+    assert (nested / "important.txt").read_text() == "nested commit payload\n"
+    assert _git(nested, "log", "-1", "--format=%s") == "nested commit"
+
+    # Case B: registered submodule with a new unpushed local commit (clean submodule working tree).
+    sub = tmp_path / "subrepo_b3"
+    sub.mkdir()
+    _git(sub, "init", "-q", "-b", "main")
+    _git(sub, "config", "user.email", "test@example.invalid")
+    _git(sub, "config", "user.name", "Test")
+    (sub / "sub.txt").write_text("v1\n")
+    _git(sub, "add", ".")
+    _git(sub, "commit", "-q", "-m", "sub v1")
+
+    subprocess.run(
+        ["git", "-C", str(source_repo), "-c", "protocol.file.allow=always",
+         "submodule", "add", "-q", str(sub), "vendor/sub"],
+        check=True, capture_output=True, text=True,
+    )
+    _git(source_repo, "commit", "-q", "-m", "add sub")
+
+    wt_sub = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="subcommit", worktree=True)
+    subprocess.run(
+        ["git", "-C", str(wt_sub.root), "-c", "protocol.file.allow=always",
+         "submodule", "update", "--init", "-q"],
+        check=True, capture_output=True, text=True,
+    )
+    sub_wt = wt_sub.root / "vendor" / "sub"
+    _git(sub_wt, "config", "user.email", "test@example.invalid")
+    _git(sub_wt, "config", "user.name", "Test")
+    (sub_wt / "sub.txt").write_text("v2 local commit\n")
+    _git(sub_wt, "add", ".")
+    _git(sub_wt, "commit", "-q", "-m", "local submodule commit")
+
+    removed2, _wip2 = remove_run_worktree(source_repo, wt_sub.root, branch="coding/subcommit")
+    assert removed2 is False
+    assert sub_wt.exists()
+    assert _git(sub_wt, "log", "-1", "--format=%s") == "local submodule commit"
+
+
+def test_forged_gitdir_pointer_and_symlink_worktree_refused(source_repo, tmp_path):
+    """B4: forged .git back-pointer mismatches and symlinked worktree paths are refused."""
+    from prometheus.coding.worktrees import is_linked_worktree_of
+
+    real_wt = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="real_wt", worktree=True)
+    forged_dir = tmp_path / "forged_dir"
+    forged_dir.mkdir()
+    (forged_dir / "precious.txt").write_text("must survive\n")
+    (forged_dir / ".git").write_text((real_wt.root / ".git").read_text())
+
+    assert is_linked_worktree_of(source_repo, forged_dir) is False
+    assert remove_run_worktree(source_repo, forged_dir) == (False, None)
+    assert (forged_dir / "precious.txt").read_text() == "must survive\n"
+
+    # Symlink pointing to a real linked worktree must also be refused.
+    link_path = tmp_path / "wt_symlink"
+    link_path.symlink_to(real_wt.root)
+    assert is_linked_worktree_of(source_repo, link_path) is False
+    assert remove_run_worktree(source_repo, link_path) == (False, None)
+    assert real_wt.root.exists()
+    assert remove_run_worktree(source_repo, real_wt.root)[0] is True
+
+
+def test_worktree_manager_guards_untracked_and_detached_source_and_option_refs(source_repo, tmp_path):
+    """B5 + NB2 + NB3: untracked run_end refused, detached source preserves commits, flag refs rejected."""
+    from prometheus.coding.worktrees import WorktreeManager
+
+    mgr = WorktreeManager(source_repo, tmp_path / "managed_b5")
+    # NB3: reject flag-like branch / start_point.
+    with pytest.raises(ValueError, match="invalid branch"):
+        mgr.create("run", "bad-b", branch="--force")
+    with pytest.raises(ValueError, match="invalid start_point"):
+        mgr.create("run", "bad-s", start_point="--force")
+
+    # B5: thread worktree missing from manifest cannot be deleted by disposition='run_end'.
+    thr = mgr.create("thread", "thr-missing", branch="coding/thr-missing")
+    (tmp_path / "managed_b5" / ".worktree-manifest.json").write_text("[]\n")
+    with pytest.raises(ValueError, match="untracked worktree"):
+        mgr.dispose(thr.path, disposition="run_end")
+    assert Path(thr.path).exists()
+    # Explicit forget inside base_dir still works, while outside base_dir is refused.
+    outside = clone_repo_for_sandbox(source_repo, tmp_path / "outside", name="ext", worktree=True)
+    with pytest.raises(ValueError, match="outside managed base_dir"):
+        mgr.dispose(outside.root, disposition="forget")
+    assert outside.root.exists()
+    assert mgr.dispose(thr.path, disposition="forget")[0] is True
+    assert remove_run_worktree(source_repo, outside.root)[0] is True
+
+    # NB2: detached source_repo HEAD must not cause false positive in reachability check.
+    wt_det = clone_repo_for_sandbox(source_repo, tmp_path / "det_wts", name="det1", worktree=True)
+    (wt_det.root / "file.txt").write_text("detached-with-detached-source\n")
+    _git(wt_det.root, "add", ".")
+    _git(wt_det.root, "commit", "-q", "-m", "orphan commit")
+    orphan_sha = _git(wt_det.root, "rev-parse", "HEAD")
+    # Detach source_repo onto the same commit (no branch points to orphan_sha!).
+    _git(source_repo, "checkout", "--detach", orphan_sha)
+    removed, wip = remove_run_worktree(source_repo, wt_det.root, branch="coding/saved-orphan")
+    assert removed is True
+    assert wip == "coding/saved-orphan"
+    assert _git(source_repo, "rev-parse", "coding/saved-orphan") == orphan_sha
 
 
 def test_worktree_manager_two_kinds_and_dispositions(source_repo, tmp_path):
