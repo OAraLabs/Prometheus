@@ -284,6 +284,55 @@ def _outside_agent_git_pins(
     def _under_writable(target: Path) -> bool:
         return any(target == w or target.is_relative_to(w) for w in writable_resolved)
 
+    def _resolve_git_dir_target(base: Path, raw_target: str, label: str) -> Path:
+        """Resolve a ``gitdir:`` or ``commondir`` target in kernel component order
+        (never lexically collapsing ``<symlink>/..``) and refuse symlinks at the
+        leaf or anywhere inside relative / writable segments."""
+        if "\x00" in raw_target:
+            raise DriverRefused(f"refusing to launch outside agent: {label} contains NUL byte")
+        raw_p = Path(raw_target)
+        # Split raw string without normpath so '..' is processed after each preceding component.
+        raw_parts = [p for p in raw_target.split("/") if p != ""]
+        if raw_p.is_absolute():
+            cur = Path(raw_p.anchor)
+            is_relative = False
+        else:
+            cur = base
+            is_relative = True
+        for idx, part in enumerate(raw_parts):
+            if part == ".":
+                continue
+            if part == "..":
+                cur = cur.parent
+                continue
+            nxt = cur / part
+            is_last = all(p in ("", ".") for p in raw_parts[idx + 1 :])
+            if nxt.is_symlink():
+                if is_relative or is_last or _under_writable(cur) or _under_writable(nxt):
+                    raise DriverRefused(
+                        f"refusing to launch outside agent: {label} {nxt} "
+                        "is a symlink and cannot be pinned read-only"
+                    )
+                try:
+                    cur = nxt.resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise DriverRefused(
+                        f"refusing to launch outside agent: cannot resolve {label} {nxt}"
+                    ) from exc
+            else:
+                cur = nxt
+        try:
+            resolved = cur.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise DriverRefused(
+                f"refusing to launch outside agent: cannot resolve {label} {cur}"
+            ) from exc
+        if not resolved.is_dir():
+            raise DriverRefused(
+                f"refusing to launch outside agent: {label} {resolved} is not a directory"
+            )
+        return resolved
+
     def _pin_common_dir(common_dir: Path) -> None:
         if _under_writable(common_dir):
             if common_dir not in readonly_dirs:
@@ -335,22 +384,7 @@ def _outside_agent_git_pins(
                 raise DriverRefused(
                     f"refusing to launch outside agent: empty git commondir {commondir_file}"
                 )
-            common_path = Path(os.path.normpath(str(dot_git / raw_common))) if not Path(raw_common).is_absolute() else Path(os.path.normpath(raw_common))
-            if common_path.is_symlink():
-                raise DriverRefused(
-                    f"refusing to launch outside agent: git commondir target {common_path} "
-                    "is a symlink and cannot be pinned read-only"
-                )
-            try:
-                resolved_common = common_path.resolve()
-            except (OSError, RuntimeError) as exc:
-                raise DriverRefused(
-                    f"refusing to launch outside agent: cannot resolve git commondir {common_path}"
-                ) from exc
-            if not resolved_common.is_dir():
-                raise DriverRefused(
-                    f"refusing to launch outside agent: git commondir {resolved_common} is not a directory"
-                )
+            resolved_common = _resolve_git_dir_target(dot_git, raw_common, "git commondir")
             _pin_common_dir(resolved_common)
         return tuple(readonly_dirs), tuple(readonly_files), ephemeral_dirs
 
@@ -378,26 +412,7 @@ def _outside_agent_git_pins(
         raise DriverRefused(
             f"refusing to launch outside agent: empty gitdir in {dot_git}"
         )
-    gitdir_path = (
-        Path(os.path.normpath(str(resolved_cwd / raw_gitdir)))
-        if not Path(raw_gitdir).is_absolute()
-        else Path(os.path.normpath(raw_gitdir))
-    )
-    if gitdir_path.is_symlink():
-        raise DriverRefused(
-            f"refusing to launch outside agent: worktree gitdir {gitdir_path} "
-            "is a symlink and cannot be pinned read-only"
-        )
-    try:
-        gitdir = gitdir_path.resolve()
-    except (OSError, RuntimeError) as exc:
-        raise DriverRefused(
-            f"refusing to launch outside agent: cannot resolve worktree gitdir {gitdir_path}"
-        ) from exc
-    if not gitdir.is_dir():
-        raise DriverRefused(
-            f"refusing to launch outside agent: worktree gitdir {gitdir} is not a directory"
-        )
+    gitdir = _resolve_git_dir_target(resolved_cwd, raw_gitdir, "worktree gitdir")
 
     if _under_writable(gitdir) and gitdir not in readonly_dirs:
         readonly_dirs.append(gitdir)
@@ -436,26 +451,7 @@ def _outside_agent_git_pins(
             raise DriverRefused(
                 f"refusing to launch outside agent: empty git commondir {commondir_file}"
             )
-        common_path = (
-            Path(os.path.normpath(str(gitdir / raw_common)))
-            if not Path(raw_common).is_absolute()
-            else Path(os.path.normpath(raw_common))
-        )
-        if common_path.is_symlink():
-            raise DriverRefused(
-                f"refusing to launch outside agent: source git dir {common_path} "
-                "is a symlink and cannot be pinned read-only"
-            )
-        try:
-            common_dir = common_path.resolve()
-        except (OSError, RuntimeError) as exc:
-            raise DriverRefused(
-                f"refusing to launch outside agent: cannot resolve source git dir {common_path}"
-            ) from exc
-        if not common_dir.is_dir():
-            raise DriverRefused(
-                f"refusing to launch outside agent: source git dir {common_dir} is not a directory"
-            )
+        common_dir = _resolve_git_dir_target(gitdir, raw_common, "source git dir")
     else:
         common_dir = gitdir
 

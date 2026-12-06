@@ -2088,13 +2088,16 @@ def outside_agent_wrap_argv(
 
 def _probe_python_exe() -> str:
     """Return a resolved Python executable outside ``/tmp`` for running the outside-agent probe."""
-    try:
-        resolved = Path(sys.executable).resolve()
-        if not any(resolved.is_relative_to(p) for p in _PRIVATE_SCRATCH_ROOTS):
-            return str(resolved)
-    except OSError:
-        pass
-    return shutil.which("python3") or "/usr/bin/python3"
+    for candidate in (sys.executable, shutil.which("python3")):
+        if not candidate:
+            continue
+        try:
+            resolved = Path(candidate).resolve()
+            if not any(resolved.is_relative_to(p) for p in _PRIVATE_SCRATCH_ROOTS):
+                return str(resolved)
+        except OSError:
+            continue
+    return "/usr/bin/python3"
 
 
 def _probe_outside_agent_floor() -> tuple[bool, str]:

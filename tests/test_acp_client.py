@@ -1948,6 +1948,21 @@ def test_outside_agent_git_pins_cover_worktree_git_and_source_config_hooks(tmp_p
     with pytest.raises(DriverRefused, match="symlink"):
         _outside_agent_git_pins(sym_ws.resolve(), (sym_ws.resolve(),))
 
+    # 4. Intermediate symlink inside writable worktree (gitdir: link/sub and
+    #    lexical-collapse trap gitdir: link/../real) are BOTH refused fail-closed.
+    trap_ws = tmp_path / "trap-ws"
+    trap_ws.mkdir()
+    real_gd = trap_ws / "real_gd"
+    real_gd.mkdir()
+    (real_gd / "sub").mkdir()
+    (trap_ws / "link").symlink_to(real_gd)
+    (trap_ws / ".git").write_text("gitdir: link/sub\n", encoding="utf-8")
+    with pytest.raises(DriverRefused, match="symlink"):
+        _outside_agent_git_pins(trap_ws.resolve(), (trap_ws.resolve(),))
+    (trap_ws / ".git").write_text("gitdir: link/../real_gd\n", encoding="utf-8")
+    with pytest.raises(DriverRefused, match="symlink"):
+        _outside_agent_git_pins(trap_ws.resolve(), (trap_ws.resolve(),))
+
 
 @needs_outside_agent_floor
 @pytest.mark.asyncio

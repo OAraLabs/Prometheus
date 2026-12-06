@@ -828,3 +828,77 @@ def test_handoff_routes_unwraps_approval_queues_for_real_daemon(tmp_path: Path):
     assert mgr._approval_queue is inner
     assert mgr._gate is gate
     assert hasattr(mgr._approval_queue, "request_approval")
+
+
+@pytest.mark.asyncio
+async def test_handoff_forwards_restricted_paths_to_outside_agent_private_paths_and_rejects_nul(
+    tmp_path: Path, monkeypatch
+):
+    """Review #2 regressions:
+    1. handoffs.restricted_paths are forwarded into OutsideAgentDriver(private_paths=...)
+       so confined outside agents cannot read restricted directories.
+    2. NUL byte in brief.files raises HandoffError (400), never unhandled ValueError (500).
+    3. Non-dict entry in handoff_egress.json fails closed.
+    """
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    restricted = tmp_path / "restricted-secret-repo"
+    restricted.mkdir()
+
+    # NUL byte in brief.files -> HandoffError (400)
+    with pytest.raises(HandoffError, match="NUL"):
+        compile_brief(ws, goal="test", files=["a\x00b.py"])
+
+    # Non-dict value in egress store fails closed.
+    bad_store = tmp_path / "bad-egress.json"
+    bad_store.write_text('{"p1": "corrupt"}\n', encoding="utf-8")
+    bad_policy = EgressPolicy(bad_store)
+    assert bad_policy.get("p1").restricted is True
+    with pytest.raises(EgressForbidden, match="corrupt"):
+        bad_policy.set_policy("p1", allow_external=True)
+
+    # Forwarding restricted_paths into OutsideAgentDriver(private_paths=...).
+    captured_kwargs: dict[str, Any] = {}
+
+    class _RecordingOutsideAgentDriver:
+        def __init__(self, spec: Any, **kwargs: Any) -> None:
+            captured_kwargs.update(kwargs)
+
+        async def start(self, *, session_id: str | None = None) -> str:
+            return "s-1"
+
+        async def prompt(self, text: str) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    import prometheus.acp.client.driver as driver_mod
+
+    monkeypatch.setattr(driver_mod, "OutsideAgentDriver", _RecordingOutsideAgentDriver)
+    cfg = {
+        "acp": {"clients": {"claude-code": {"command": ["claude"], "env": [], "state_dirs": []}}}
+    }
+    policy = EgressPolicy(tmp_path / "egress.json", restricted_paths=(str(restricted),))
+    policy.set_policy("p1", allow_external=True)
+    audit_file = tmp_path / "audit.jsonl"
+    mgr = HandoffManager(
+        config_provider=lambda: cfg,
+        egress_policy=policy,
+        audit_path=audit_file,
+    )
+    try:
+        draft = mgr.create_draft({
+            "agent": "claude-code",
+            "project_id": "p1",
+            "cwd": str(ws),
+            "brief": {"goal": "Check private_paths forwarding"},
+        })
+        await mgr.confirm_and_send(draft.id, brief_sha256=draft.brief_sha256)
+        task = mgr._tasks.get(draft.id)
+        if task is not None:
+            await task
+        assert captured_kwargs.get("private_paths") is not None
+        assert str(restricted.resolve()) in captured_kwargs["private_paths"]
+    finally:
+        mgr.close()

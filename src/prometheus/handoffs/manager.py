@@ -26,17 +26,20 @@ Security and architectural invariants:
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from prometheus.engine import pause
 
@@ -111,6 +114,23 @@ class EgressPolicy:
         self._restricted_paths: tuple[Path, ...] = tuple(
             Path(p).expanduser().resolve() for p in restricted_paths if p and str(p).strip()
         )
+        self._thread_lock = threading.Lock()
+
+    @property
+    def restricted_paths(self) -> tuple[Path, ...]:
+        return self._restricted_paths
+
+    @contextmanager
+    def _policy_lock(self) -> Iterator[None]:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self._path.with_name(f".{self._path.name}.lock")
+        with self._thread_lock:
+            with lock_path.open("a+b") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     def _norm_project_id(project_id: str) -> str:
@@ -123,6 +143,20 @@ class EgressPolicy:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("egress store root must be a JSON object")
+            # Normalize keys case-insensitively and whitespace-insensitively; if
+            # legacy case variants exist and ANY is restricted, restricted wins.
+            normalized: dict[str, dict[str, Any]] = {}
+            for k, v in raw.items():
+                if not isinstance(k, str) or not isinstance(v, dict):
+                    raise ValueError(f"invalid entry for key {k!r} in egress store")
+                nk = self._norm_project_id(k)
+                if not nk:
+                    continue
+                prev = normalized.get(nk)
+                if prev is not None and prev.get("restricted") is True:
+                    continue
+                normalized[nk] = v
+            return normalized
         except Exception as exc:
             log.warning("corrupt handoff egress store at %s; blocking external egress", self._path)
             if fail_closed:
@@ -130,26 +164,21 @@ class EgressPolicy:
                     f"corrupt handoff egress store at {self._path}; refusing to allow or modify egress"
                 ) from exc
             return {}
-        # Normalize keys case-insensitively and whitespace-insensitively; if
-        # legacy case variants exist and ANY is restricted, restricted wins.
-        normalized: dict[str, dict[str, Any]] = {}
-        for k, v in raw.items():
-            if not isinstance(k, str) or not isinstance(v, dict):
-                continue
-            nk = self._norm_project_id(k)
-            if not nk:
-                continue
-            prev = normalized.get(nk)
-            if prev is not None and prev.get("restricted") is True:
-                continue
-            normalized[nk] = v
-        return normalized
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, self._path)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            except BaseException:
+                raise
+            os.replace(tmp, self._path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def is_restricted(self, project_id: str, cwd: str | Path | None = None) -> tuple[bool, str]:
         pid = self._norm_project_id(project_id)
@@ -219,23 +248,24 @@ class EgressPolicy:
         pid = self._norm_project_id(project_id)
         if not pid:
             raise HandoffError("project_id is required")
-        # Fail closed on corrupt store BEFORE checking or writing anything.
-        data = self._load(fail_closed=True)
-        already_restricted, existing_reason = self.is_restricted(project_id)
-        if already_restricted and allow_external:
-            raise EgressForbidden(existing_reason)
-        if restricted and allow_external:
-            raise EgressForbidden("restricted projects may never enable external egress")
+        with self._policy_lock():
+            # Fail closed on corrupt store BEFORE checking or writing anything.
+            data = self._load(fail_closed=True)
+            already_restricted, existing_reason = self.is_restricted(project_id)
+            if already_restricted and allow_external:
+                raise EgressForbidden(existing_reason)
+            if restricted and allow_external:
+                raise EgressForbidden("restricted projects may never enable external egress")
 
-        now = time.time()
-        effective_restricted = already_restricted or restricted
-        data[pid] = {
-            "allow_external": False if effective_restricted else bool(allow_external),
-            "restricted": effective_restricted,
-            "reason": reason or existing_reason,
-            "updated_at": now,
-        }
-        self._save(data)
+            now = time.time()
+            effective_restricted = already_restricted or restricted
+            data[pid] = {
+                "allow_external": False if effective_restricted else bool(allow_external),
+                "restricted": effective_restricted,
+                "reason": reason or existing_reason,
+                "updated_at": now,
+            }
+            self._save(data)
         return self.get(project_id)
 
     def check_allowed(self, project_id: str, cwd: str | Path | None = None) -> None:
@@ -271,8 +301,8 @@ def _assert_safe_brief_file(
     *,
     security_config: dict[str, Any] | None = None,
 ) -> Path:
-    if not isinstance(rel_path, str) or not rel_path.strip():
-        raise HandoffError("file path must be a non-empty relative path")
+    if not isinstance(rel_path, str) or not rel_path.strip() or "\x00" in rel_path:
+        raise HandoffError("file path must be a non-empty relative path without NUL bytes")
     p = Path(rel_path)
     if p.is_absolute() or ".." in p.parts:
         raise HandoffError(f"brief file path must stay relative inside cwd: {rel_path!r}")
@@ -457,6 +487,7 @@ class HandoffManager:
         self._drivers: dict[str, Any] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._worktree_disposers: dict[str, Callable[[], Any]] = {}
+        self._cancel_audited: set[str] = set()
         self._pause_unsub: Callable[[], None] | None = None
 
     @property
@@ -759,12 +790,24 @@ class HandoffManager:
                     driver = self._driver_factory(spec)
             else:
                 from prometheus.acp.client.driver import OutsideAgentDriver
+                from prometheus.acp.client.registry import current_acp_private_paths
 
+                merged_private_paths: tuple[str, ...] | None = None
+                if self._egress.restricted_paths:
+                    try:
+                        base_private = current_acp_private_paths()
+                    except ValueError as exc:
+                        raise HandoffError(f"invalid acp.private_paths in config: {exc}") from exc
+                    merged_private_paths = (
+                        *base_private,
+                        *(str(p) for p in self._egress.restricted_paths),
+                    )
                 driver = OutsideAgentDriver(
                     spec,
                     gate=self._gate,
                     approval_queue=self._approval_queue,
                     cwd=effective_cwd,
+                    private_paths=merged_private_paths,
                 )
         except Exception:
             if wt_mgr is not None:
@@ -808,7 +851,7 @@ class HandoffManager:
         close_task: asyncio.Task[Any] | None = None
         worktree_disposed = False
 
-        async def _close_driver() -> None:
+        async def _close_driver(*, propagate_cancel: bool = False) -> None:
             nonlocal close_task
             if close_task is None:
                 close_fn = getattr(driver, "close", None)
@@ -817,15 +860,19 @@ class HandoffManager:
                 close_task = asyncio.create_task(close_fn(), name=f"handoff-close-{rec.id}")
             # Never abandon driver.close() on cancellation: wait until the outside
             # agent's process group is completely stopped before any daemon-side git runs.
+            was_cancelled = False
             while not close_task.done():
                 try:
                     await asyncio.shield(close_task)
                 except asyncio.CancelledError:
+                    was_cancelled = True
                     continue
             try:
                 close_task.result()
             except Exception:
                 log.debug("outside agent driver close failed for %s", rec.id, exc_info=True)
+            if was_cancelled and propagate_cancel:
+                raise asyncio.CancelledError
 
         async def _dispose_worktree() -> None:
             nonlocal worktree_disposed
@@ -855,7 +902,7 @@ class HandoffManager:
                     await driver.prompt(rec.brief_preview)
                 # Stop the outside agent's process group BEFORE any post-run
                 # checkpointing or daemon-side git inspection in its worktree.
-                await _close_driver()
+                await _close_driver(propagate_cancel=True)
                 if self._checkpoint_store is not None:
                     try:
                         await asyncio.to_thread(
@@ -876,7 +923,9 @@ class HandoffManager:
                 await _dispose_worktree()
                 rec.status = "cancelled"
                 rec.ended_at = time.time()
-                self._record_audit(rec, "handoff_cancelled")
+                if rec.id not in self._cancel_audited:
+                    self._cancel_audited.add(rec.id)
+                    self._record_audit(rec, "handoff_cancelled")
                 raise
             except Exception as exc:
                 await _close_driver()
@@ -922,5 +971,7 @@ class HandoffManager:
                 await disposer()
             except Exception:
                 log.debug("worktree disposal failed during cancel for %s", handoff_id, exc_info=True)
-        self._record_audit(rec, "handoff_cancelled")
+        if handoff_id not in self._cancel_audited:
+            self._cancel_audited.add(handoff_id)
+            self._record_audit(rec, "handoff_cancelled")
         return rec

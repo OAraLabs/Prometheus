@@ -575,6 +575,7 @@ class FileCheckpointStore:
                 "source": "checkpoints",
                 "workspace_missing": True,
                 "fallback_reason": None,
+                "truncated": False,
                 "uncaptured": uncaptured,
                 "files": [],
             }
