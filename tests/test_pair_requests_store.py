@@ -293,7 +293,7 @@ def test_approving_mints_an_ordinary_scoped_device_never_an_owner(store, devices
     approved = store.approve(created.request.id, name=None, decided_by="beacon:Will's Mac")
     device = next(d for d in devices.list_devices() if d.id == approved.device_id)
     assert device.name == "Alex's MacBook"
-    assert device.platform == "other", "the registry keeps ios/macos/other; the request row keeps 'windows'"
+    assert device.platform == "other", "the registry keeps ios/macos/acp/other; the request row keeps 'windows'"
     assert store.get(created.request.id).platform == "windows"
     assert devices.is_owner(device.id) is False
     assert "owner_devices" not in _tables(tmp_path / "devices.db"), "an approval must not even create the owner table"

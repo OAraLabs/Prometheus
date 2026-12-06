@@ -1904,3 +1904,12 @@ acp:
   # daemon config/data/node dirs, ~/.config/*/*env, MCP store, xAI OAuth).
   # Entries must be absolute or ~-prefixed paths (never / or $HOME).
   private_paths: []
+  # The agent gateway: the daemon's /acp WebSocket endpoint on the existing
+  # bridge port (web.ws_port / web.tls_ws_port), for paired ACP clients only
+  # (platform "acp"; every other platform is refused by name). Off by default
+  # and literal true only: with agent.enabled false the /acp path does not
+  # exist and no gateway is constructed. A4-1 wires session bookkeeping and
+  # prompt INSERTION only — turns/streaming (A4-2) and permission routing
+  # (A4-3) are not built yet. Design: docs/design/acp-gateway.md.
+  agent:
+    enabled: false
