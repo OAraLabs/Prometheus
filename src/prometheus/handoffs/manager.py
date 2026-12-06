@@ -392,14 +392,37 @@ class EgressPolicy:
                 f"external handoff egress for project {project_id!r} has no bound folder; "
                 "re-enable egress with an explicit folder"
             )
-        if cwd is None or not str(cwd).strip():
+        if cwd is None or not str(cwd).strip() or "\x00" in str(cwd):
             raise EgressForbidden(
                 f"handoff cwd is required to verify project {project_id!r} allowed folder {state.folder}"
             )
+        raw_stored = Path(state.folder)
+        if not raw_stored.is_absolute() or raw_stored.is_symlink():
+            raise EgressForbidden(
+                f"stored egress folder {state.folder!r} for project {project_id!r} "
+                "is not a canonical absolute directory; re-enable egress with a valid folder"
+            )
+        sec_cfg = (
+            self._security_config_provider()
+            if self._security_config_provider is not None
+            else None
+        )
         try:
-            allowed_folder = Path(state.folder).expanduser().resolve()
+            allowed_folder = _validate_handoff_folder(
+                state.folder,
+                sec_cfg if isinstance(sec_cfg, dict) else None,
+                label="stored egress folder",
+            )
+        except HandoffError as exc:
+            raise EgressForbidden(str(exc)) from exc
+        if str(allowed_folder) != state.folder:
+            raise EgressForbidden(
+                f"stored egress folder {state.folder!r} resolved to {allowed_folder} "
+                f"(possible symlink swap) for project {project_id!r}; re-enable egress with a valid folder"
+            )
+        try:
             resolved_cwd = Path(cwd).expanduser().resolve()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise EgressForbidden(f"workspace path could not be resolved: {exc}") from exc
 
         cp_folder = self._resolve_chat_project_folder(project_id)
@@ -833,8 +856,23 @@ class HandoffManager:
         if pause.current() is not None:
             raise HandoffConflict("daemon is paused; resume before sending a handoff")
 
-        # Re-verify egress at send time (owner may have revoked it since preview).
-        self._egress.check_allowed(rec.project_id, cwd=rec.cwd)
+        # Re-verify workspace boundary and egress at send time (owner may have
+        # revoked egress, changed security.denied_paths, or a path may have been swapped).
+        cfg = self._config_provider() or {}
+        sec_cfg = cfg.get("security")
+        raw_rec_cwd = Path(rec.cwd)
+        if raw_rec_cwd.is_symlink():
+            raise HandoffError(f"handoff cwd {rec.cwd!r} became a symlink before send")
+        re_resolved_cwd = _validate_handoff_folder(
+            rec.cwd,
+            sec_cfg if isinstance(sec_cfg, dict) else None,
+            label="handoff cwd",
+        )
+        if str(re_resolved_cwd) != rec.cwd:
+            raise HandoffError(
+                f"handoff cwd {rec.cwd!r} resolved to {re_resolved_cwd} before send"
+            )
+        self._egress.check_allowed(rec.project_id, cwd=re_resolved_cwd)
 
         agents = self._load_agents()
         spec = agents.get(rec.agent)

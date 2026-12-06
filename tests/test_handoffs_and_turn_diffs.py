@@ -1099,3 +1099,28 @@ async def test_egress_policy_folder_binding_restricted_subdir_and_chat_project_m
             cp_policy.check_allowed(cp.id, cwd=cp_dir)
     finally:
         conv_store.close()
+
+    # 6. Tampered/edited handoff_egress.json ("/", "~", relative, denied_paths) AND
+    #    symlink-swapped stored folder fail closed with EgressForbidden.
+    tamper_store = tmp_path / "tamper_egress.json"
+    tamper_policy = EgressPolicy(
+        tamper_store,
+        security_config_provider=lambda: sec_cfg,
+    )
+    for bad_stored in ("/", "~", "relative/path", str(denied_dir)):
+        tamper_store.write_text(
+            json.dumps({"toy": {"allow_external": True, "restricted": False, "folder": bad_stored}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(EgressForbidden):
+            tamper_policy.check_allowed("toy", cwd=allowed_dir)
+
+    swap_dir = tmp_path / "swappable"
+    swap_dir.mkdir()
+    tamper_store.unlink()
+    tamper_policy.set_policy("swap-proj", allow_external=True, folder=swap_dir)
+    tamper_policy.check_allowed("swap-proj", cwd=swap_dir)
+    swap_dir.rmdir()
+    swap_dir.symlink_to(other_dir)
+    with pytest.raises(EgressForbidden, match="canonical|symlink"):
+        tamper_policy.check_allowed("swap-proj", cwd=other_dir)
