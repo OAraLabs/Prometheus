@@ -1982,7 +1982,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": [
       [
@@ -2059,7 +2061,9 @@
        null,
        null,
        0,
-       "inventory.txt"
+       "inventory.txt",
+       null,
+       null
       ],
       [
        "<uuid:36>",
@@ -2081,6 +2085,8 @@
        "<node>",
        "<turn:1>",
        0,
+       null,
+       null,
        null,
        null,
        null,
@@ -2155,7 +2161,9 @@
        null,
        null,
        0,
-       "     1\twidgets: 7\n     2\tgears: 3\n     3\tsprockets: 11"
+       "     1\twidgets: 7\n     2\tgears: 3\n     3\tsprockets: 11",
+       null,
+       null
       ],
       [
        "<uuid:38>",
@@ -2177,6 +2185,8 @@
        "<node>",
        "<turn:1>",
        1,
+       null,
+       null,
        null,
        null,
        null,

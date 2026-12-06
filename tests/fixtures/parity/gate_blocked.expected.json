@@ -1859,7 +1859,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": [
       [
@@ -1893,6 +1895,8 @@
        null,
        null,
        0,
+       null,
+       null,
        null
       ],
       [
@@ -1926,6 +1930,8 @@
        null,
        null,
        0,
+       null,
+       null,
        null
       ],
       [
@@ -1948,6 +1954,8 @@
        "<node>",
        "<turn:1>",
        0,
+       null,
+       null,
        null,
        null,
        null,

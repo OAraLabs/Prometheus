@@ -72,6 +72,19 @@ APPROVAL_REQUEST_ID: contextvars.ContextVar[tuple[str, str] | None] = contextvar
 #: ``mcp_headers`` may not name it (or anything else starting ``X-Prometheus-``).
 APPROVAL_REQUEST_ID_HEADER = "X-Prometheus-Request-Id"
 
+#: Delegation chain (blackboard protocol §10, experimental, off by default):
+#: the acting agent's identity for the run in progress, and who granted it.
+#: Set by the loop around a run ONLY when blackboard.delegation_chain.enabled
+#: is true; None otherwise and outside any run. Read by the telemetry writer
+#: at record time, so every tool_calls row carries who acted and who granted
+#: it — "who decided what, with whose authority" becomes a telemetry query.
+#: ContextVars like RUN_SESSION: they follow the run and its tool tasks, and
+#: a concurrent turn never sees them. The values are identities, not secrets.
+RUN_ACTING: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "prometheus_run_acting", default=None)
+RUN_DELEGATED: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "prometheus_run_delegated", default=None)
+
 
 @contextlib.contextmanager
 def turn_mcp_headers(headers: dict[str, dict[str, str]] | None) -> Iterator[None]:
