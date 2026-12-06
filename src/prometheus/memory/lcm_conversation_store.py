@@ -1288,7 +1288,8 @@ class LCMConversationStore:
             #    here, not a silent survivor.
             for table in ("session_titles", "session_profiles", "session_pins",
                           "session_tombstones", "session_resets", "session_forks", "session_workspaces",
-                          "session_backends", "message_client_ids", "session_chat_projects"):
+                          "session_backends", "message_client_ids", "session_chat_projects",
+                          "acp_session_cwds"):
                 counts[table] = self._conn.execute(
                     f"DELETE FROM {table} WHERE session_id = ?", (session_id,)
                 ).rowcount if self._table_exists(table) else 0
@@ -1333,7 +1334,7 @@ class LCMConversationStore:
         message: either way it exists, and no device may claim it (web/session_scope.session_exists)."""
         if self.max_rowid(session_id) > 0:
             return True
-        for table in ("session_workspaces", "session_chat_projects"):
+        for table in ("session_workspaces", "session_chat_projects", "acp_session_cwds"):
             if self._table_exists(table) and self._conn.execute(
                     f"SELECT 1 FROM {table} WHERE session_id = ?", (session_id,)).fetchone():
                 return True
@@ -1633,6 +1634,39 @@ class LCMConversationStore:
             "SELECT path FROM session_workspaces WHERE session_id = ?", (session_id,)
         ).fetchone()
         return row[0] if row else None
+
+    @_serialized_write
+    def set_acp_session_cwd(self, session_id: str, cwd: str) -> None:
+        """Record an ACP client's reported ``cwd`` for ``session/list`` display ONLY.
+
+        Deliberately separate from ``session_workspaces`` so a remote editor's
+        nonexistent absolute path is remembered for listing/existence without
+        binding a workspace or widening any write boundary. Table is created
+        lazily on first write so non-ACP daemons never alter ``lcm.db`` schema.
+        """
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS acp_session_cwds (
+                session_id TEXT PRIMARY KEY,
+                cwd        TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            "INSERT OR REPLACE INTO acp_session_cwds (session_id, cwd, updated_at) VALUES (?, ?, ?)",
+            (session_id, cwd, time.time()),
+        )
+        self._commit()
+
+    def get_acp_session_cwd(self, session_id: str) -> str | None:
+        """Return the display-only ACP client ``cwd`` for *session_id*, or None."""
+        if not self._table_exists("acp_session_cwds"):
+            return None
+        row = self._conn.execute(
+            "SELECT cwd FROM acp_session_cwds WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return str(row[0]) if row else None
 
     def get_session_profile(self, session_id: str) -> str | None:
         """The profile bound to this session, or None to follow the global default."""

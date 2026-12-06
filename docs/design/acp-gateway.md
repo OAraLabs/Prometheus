@@ -17,10 +17,12 @@ approved in design review 2026-11-26 with four changes folded in.
   literal-true only (`acp/agent_gate.py`): with it off there is no gateway
   construction, no `prometheus/acp/` import on any daemon path, and `/acp`
   answers the same zero-frame 4401 close an unauthorized socket gets.
-- **A4-1 is bookkeeping only.** `session/prompt` INSERTS the user message
-  and acknowledges its id — **no turn runs**. Turn execution, streaming and
-  real cancellation are A4-2; permission routing is A4-3. Listed as gaps,
-  never faked (§6).
+- **Real turns, cancel, and approvals (A4-2/A4-3):** `session/prompt`
+  refuses while paused (without mutating history), inserts the user message
+  durably, and enqueues a per-session FIFO turn through the real agent loop,
+  streaming `session/update` notifications and routing ordinary approvals
+  once-only to the editor while keeping critical approvals and persistent
+  grants on Beacon (§5–§6).
 - **Platform gate:** `/acp` accepts ONLY devices paired with platform
   `acp`. A phone, desktop or owner credential is refused with the named
   error `acp_platform_required` BEFORE any session surface exists.
@@ -65,13 +67,13 @@ Methods wired in A4-1:
 | Method | Behavior |
 |---|---|
 | `initialize` | v2-only negotiation via `acp.negotiation`: an offer ≥ 2 selects 2 (65535 included — our highest, never an echo); an offer < 2 gets `-32022` with `data: {requested, supported}`; a malformed `protocolVersion` gets `-32602`. Connection state: session work before a successful initialize is `-32600`; initialize may repeat (a failed one may be retried) until another request follows a successful one — that repeat is `-32600`. Agent capabilities advertise `session.delete` only — honest about what exists. |
-| `session/new` | Params validated FIRST (no store write on bad params; a relative `cwd` is `-32602`), then `acp:<uuid>` minted and CLAIMED for this device via `SessionAccess.mint` before any durable row. |
-| `session/list` | `SessionMap.list_sessions` filtered to the device's owned ids (not-yours is not-there). A `cwd` filter matches only the SAME normalized directory (subdirectories don't; a relative filter is `-32602`). No pagination is implemented, so no cursor was ever issued: any `cursor` is `-32602`. |
-| `session/resume` | Wire ordering per the pin: history `session/update`s → `replay_complete` marker → response. Live updates for a replaying session are buffered and flushed after the marker. `replayFrom` is judged on the WIRE shape: only `{"type": "start"}` replays; malformed (`{}`, a bare string, a non-string type) or unsupported cursors are `-32602`, never a silent no-replay resume. A deleted session is `-32002` with `data.sessionId` until it speaks again. |
+| `session/new` | Params and `cwd` validated FIRST through `context/workspace.validate_workspace_path` with the daemon's `security` config (no ownership mint or store write on bad params: relative paths, `/`, denied paths, and non-directories are `-32602`), then `acp:<uuid>` minted and CLAIMED via `SessionAccess.mint`. Valid existing directories are bound in `session_workspaces`; absolute paths that do not exist on this host (e.g. a remote editor) are accepted unbound and kept in `acp_session_cwds` for `session/list` display only. |
+| `session/list` | `SessionMap.list_sessions` filtered to the device's owned ids (not-yours is not-there). A `cwd` filter matches only the SAME normalized directory (subdirectories don't; a relative filter is `-32602`). Displays the client's reported `cwd` even when the session runs unbound. No pagination is implemented, so no cursor was ever issued: any `cursor` is `-32602`. |
+| `session/resume` | Validates `cwd` through `validate_workspace_path` (same rules as `session/new`; a nonexistent remote `cwd` leaves the session unbound and updates display `cwd` only) and validates `replayFrom` BEFORE mutating stored state. Wire ordering per the pin: history `session/update`s → `replay_complete` marker → response. Live updates for a replaying session are buffered and flushed after the marker. `replayFrom` is judged on the WIRE shape: only `{"type": "start"}` replays; malformed (`{}`, a bare string, a non-string type) or unsupported cursors are `-32602`, never a silent no-replay resume. A deleted session is `-32002` with `data.sessionId` until it speaks again. |
 | `session/delete` | Tombstone through `SessionMap`. A never-existent `acp:` id succeeds silently (the schema's SHOULD — success confirms nothing); an EXISTING foreign id still gets `-32002` (success there would confirm existence). Re-delete / resume / prompt of a deleted-and-quiet session is `-32002` with `data.sessionId`. |
-| `session/prompt` | INSERTION ONLY (`SessionMap.insert_prompt`, durable idempotency). The response carries the inserted message's `messageId`. **No turn runs.** |
-| `session/cancel` | Accepted notification, no-op: with no turns there is nothing to cancel. Real cancellation is A4-2. Honest, not a fake stop. |
-| anything else | `-32601`, including `session/close` and every permission method (A4-3). |
+| `session/prompt` | Refuses while paused before any store write; inserts durably (`SessionMap.insert_prompt`, durable idempotency), acknowledges `messageId`, and enqueues a per-session FIFO turn when a turn runner is wired (§5). |
+| `session/cancel` | Cancels the active turn/worker for the session, awaits teardown, drains queued prompts, and withdraws ordinary pending approvals (§5). |
+| anything else | `-32601`, including `session/close`. |
 
 Security rules enforced per request, in addition to the bridge's auth:
 
@@ -159,18 +161,19 @@ off for free: `DeviceStore.revoke` → the registry listener closes its
 sockets (4401), the next auth answers refused, and the per-request
 liveness check stops any in-flight frame.
 
-## 5. Recorded decisions for A4-3 (Will's reviewer, 2026-11-26 — binding)
+## 5. Approval routing & disconnect rules (A4-3, binding)
 
-Recorded here so the gateway's shape already respects them; BUILT in A4-3,
-not here:
+Implemented in `src/prometheus/acp/gateway.py` and wired through `WebSocketBridge`:
 
 - **(c) Approval outcomes + turn fate on disconnect.** Client selects
-  reject → `queue.deny`. Client silent (socket alive) → the gateway stops
-  waiting on the client and the request STAYS PENDING in Beacon (the
-  queue's own timeout applies); silence is never a denial. Socket death →
-  CANCEL the session's turn and WITHDRAW its ordinary pending requests
-  (never deny). Critical requests are never denied by silence or
-  disconnect. Turn fate on disconnect: cancelled, never headless.
+  `allow_once` → `queue.approve(..., scope="once")` (once-only, zero grants).
+  Client selects `reject_once` → `queue.deny`. Client silent (socket alive) or
+  returns `cancelled` → the gateway stops waiting on the client and the request
+  STAYS PENDING in Beacon (the queue's own timeout applies); silence is never
+  a denial. Socket death → CANCEL all active turns for the connection and
+  WITHDRAW its ordinary pending requests (never deny). Critical requests are
+  never denied by silence or disconnect. Turn fate on disconnect: cancelled,
+  never headless.
 - **(d) Ownership assert before approve.** Before calling
   `ApprovalQueue.approve()`, the gateway ASSERTS the action's session is
   owned by the connected client (`SessionAccess` on `action.session_id`)
@@ -182,21 +185,26 @@ Also standing from D13/#959: critical requests are offered to an ACP
 client with reject-only options and stay pending for a person in Beacon;
 an ACP approval is once-only and never creates a grant.
 
-## 6. What A4-1 does NOT do (honest gaps)
+## 6. Turns, streaming, cancel (A4-2) and remaining gaps
 
-- **No turns.** `session/prompt` inserts and acknowledges; nothing runs,
-  nothing streams. A4-2 wires `run_loop`, StreamEvent→update mapping,
-  idle `stopReason`, per-session FIFO and `usage_update`.
-- **No permission routing.** No `session/request_permission` is ever
-  sent; permission methods answer `-32601`. A4-3 builds it per §5.
-- **`session/cancel` is an accepted no-op** (no turns exist to cancel).
-- **`session/close` answers `-32601`**; capabilities advertise only what
-  is wired (`session.delete`).
-- **No plan updates, no child sessions** (the loop emits no plan event;
-  the pin's child-session API needs its own mapping PR — plan §f).
-- **No Keychain backend** for the credential (0600 file for v1).
-- **No discovery** in the shim: an editor config is an explicit owner act
-  (`--daemon`), like typing an address for a piece.
+- **Turns & streaming (wired in A4-2):** `session/prompt` inserts idempotently
+  and enqueues on a per-session FIFO worker when `session_mgr` and `loop_context`
+  are wired. Stream events map to ACP v2 `state_update` (`running`, `requires_action`,
+  `idle` with `stopReason`), `agent_message_chunk`, `tool_call_update`, and
+  `usage_update`. Idempotent retries return the original `messageId` without
+  running a second turn.
+- **`session/cancel` (wired in A4-2):** cancels the active turn, clears queued
+  prompts for the owned session, emits `state_update(idle, stopReason="cancelled")`,
+  and withdraws ordinary pending approvals. Pause Everything cancels active ACP
+  turns and refuses new ones while paused.
+- **Remaining gaps:**
+  - **`session/close` answers `-32601`**; capabilities advertise only what
+    is wired (`session.delete`).
+  - **No plan updates, no child sessions** (the loop emits no plan event;
+    the pin's child-session API needs its own mapping PR — plan §f).
+  - **No Keychain backend** for the credential (0600 file for v1).
+  - **No discovery** in the shim: an editor config is an explicit owner act
+    (`--daemon`), like typing an address for a piece.
 
 ## 7. Tests
 

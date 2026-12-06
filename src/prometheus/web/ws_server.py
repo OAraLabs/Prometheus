@@ -308,6 +308,13 @@ class WebSocketBridge:
         # Each is handed every frame broadcast() is given, first thing (the speech route's reply holder; the launcher
         # registers it). An observer is synchronous and must not block.
         self.frame_observers: list[Any] = []
+        # Live /acp gateway connections (A4-2/A4-3). Populated only while an
+        # authenticated ACP client is connected; empty and zero-cost when off.
+        self._acp_connections: set[Any] = set()
+        # Optional test hook to inject a custom ACP turn runner without wiring
+        # a full provider/loop_context.
+        self._acp_turn_runner_override: Any | None = None
+        self._acp_permission_timeout_seconds: float | None = None
         # GRAFT Piece 4: per-socket session filter. Absent / empty set = the
         # firehose (today's behaviour); a set = turn frames for those sessions
         # only. Replaced whole on every subscribe, cleaned up with the socket.
@@ -666,8 +673,29 @@ class WebSocketBridge:
         async def send(raw: str) -> None:
             await websocket.send(raw)
 
-        conn = AcpConnection(identity=identity, devices=lambda: self._device_store,
-                             access=self._access, store=store, send=send)
+        turn_runner = self._acp_turn_runner_factory()
+        ctx_window = (
+            (lambda: int(self.detected_context_size or 0))
+            if self.detected_context_size
+            else None
+        )
+        conn_kwargs: dict[str, Any] = {
+            "identity": identity,
+            "devices": lambda: self._device_store,
+            "access": self._access,
+            "store": store,
+            "send": send,
+            "turn_runner": turn_runner,
+            "approval_queue": self.approval_queue,
+            "context_window_size": ctx_window,
+            "security_config": (self.config or {}).get("security"),
+        }
+        if self._acp_permission_timeout_seconds is not None:
+            conn_kwargs["permission_timeout_seconds"] = self._acp_permission_timeout_seconds
+        conn = AcpConnection(**conn_kwargs)
+        acp_conns = getattr(self, "_acp_connections", None)
+        if acp_conns is not None:
+            acp_conns.add(conn)
         try:
             async for raw in websocket:
                 await conn.handle_line(raw)
@@ -683,7 +711,55 @@ class WebSocketBridge:
                 logger.warning("ACP client %s handler ended on %s: %s",
                                _client_label(websocket), type(exc).__name__, exc)
         finally:
+            if acp_conns is not None:
+                acp_conns.discard(conn)
             self._ws_identity.pop(websocket, None)
+            await conn.close()
+
+    def _acp_turn_runner_factory(self) -> Any | None:
+        """Build the per-turn stream runner for /acp connections, or None when
+        no loop_context/session_mgr is wired (A4-1 insertion-only mode)."""
+        override = getattr(self, "_acp_turn_runner_override", None)
+        if override is not None:
+            return override
+        if self.session_mgr is None or self.loop_context is None:
+            return None
+
+        async def _run_acp_turn(session_id: str, prompt_text: str):
+            from prometheus.engine.agent_loop import run_loop
+            from prometheus.engine.messages import ConversationMessage
+
+            if hasattr(self.session_mgr, "rehydrate_if_cold"):
+                self.session_mgr.rehydrate_if_cold(session_id)
+            session = self.session_mgr.get_or_create(session_id)
+            messages = session.get_messages()
+            # SessionMap.insert_prompt already wrote the user row into LCM.
+            # If the session was warm in memory, append the in-memory message
+            # once without re-writing LCM.
+            last_msg = messages[-1] if messages else None
+            last_text = getattr(last_msg, "text", None) if last_msg is not None else None
+            if last_msg is None or getattr(last_msg, "role", None) != "user" or last_text != prompt_text:
+                messages.append(ConversationMessage.from_user_text(prompt_text))
+            original_len = len(messages)
+            try:
+                async for event, usage in run_loop(
+                    # origin is the voice capability-profile origin (None for ACP);
+                    # not a security boundary.
+                    self._turn_context(session_id, operator=False, origin=None),
+                    messages,
+                    mode="chat",
+                    session_id=session_id,
+                    surface="acp",
+                ):
+                    yield (event, usage)
+            finally:
+                if len(messages) > original_len and hasattr(session, "persist_loop_result"):
+                    try:
+                        session.persist_loop_result(original_len)
+                    except Exception:
+                        logger.debug("ACP turn persist_loop_result failed for %s", session_id, exc_info=True)
+
+        return _run_acp_turn
 
     def _acp_store(self) -> Any:
         """The durable conversation store, the same one every surface writes
@@ -2653,9 +2729,26 @@ class WebSocketBridge:
         elif signal.kind == "approval_pending":
             event["type"] = "approval_pending"
             event["payload"] = signal.payload
+            acp_conns = getattr(self, "_acp_connections", None)
+            if acp_conns:
+                for conn in list(acp_conns):
+                    try:
+                        await conn.on_approval_pending(signal.payload)
+                    except Exception:
+                        logger.debug("ACP approval_pending dispatch failed", exc_info=True)
         elif signal.kind == "approval_resolved":
             event["type"] = "approval_resolved"
             event["payload"] = signal.payload
+            acp_conns = getattr(self, "_acp_connections", None)
+            if acp_conns:
+                req_id = signal.payload.get("request_id") if isinstance(signal.payload, dict) else None
+                res_kind = signal.payload.get("resolution", "") if isinstance(signal.payload, dict) else ""
+                if isinstance(req_id, str):
+                    for conn in list(acp_conns):
+                        try:
+                            await conn.on_approval_resolved(req_id, str(res_kind))
+                        except Exception:
+                            logger.debug("ACP approval_resolved dispatch failed", exc_info=True)
         elif signal.kind == "skill_refined":
             event["type"] = "skill_refined"
             event["payload"] = signal.payload

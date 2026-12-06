@@ -650,7 +650,7 @@ class TestSurfacesAndCoding:
         ("src/prometheus/gateway/discord.py", "discord"),
         ("src/prometheus/web/server.py", "rest"),
         ("src/prometheus/web/openai_api.py", "rest"),
-        ("src/prometheus/web/ws_server.py", "beacon"),
+        ("src/prometheus/web/ws_server.py", ("beacon", "acp")),
         ("src/prometheus/__main__.py", "cli"),
         ("src/prometheus/coding/session.py", "coding_mode"),
     ])
@@ -659,6 +659,7 @@ class TestSurfacesAndCoding:
         each surface passes it. Every run_async / run_loop call in the file names it."""
         import re
 
+        allowed = (surface,) if isinstance(surface, str) else surface
         root = Path(__file__).resolve().parents[1]
         src = (root / path).read_text()
         # Calls only: `await ….run_async(` or `async for … in run_loop(`, not a
@@ -669,6 +670,7 @@ class TestSurfacesAndCoding:
             if "#" not in line and ("await " in line or "async for " in line):
                 calls.append(m.start())
         assert calls, f"no loop call found in {path}"
+        seen: set[str] = set()
         for start in calls:
             # The call's own argument list: up to the matching close paren.
             depth, i = 0, src.index("(", start)
@@ -678,7 +680,10 @@ class TestSurfacesAndCoding:
                     break
                 i += 1
             args = src[start:i]
-            assert f'surface="{surface}"' in args, f"{path}: a loop call without surface={surface!r}"
+            matched = [s for s in allowed if f'surface="{s}"' in args]
+            assert matched, f"{path}: a loop call without surface in {allowed!r}"
+            seen.update(matched)
+        assert seen == set(allowed), f"{path}: expected all surfaces {set(allowed)}, saw {seen}"
 
     def test_coding_mode_is_one_turn_per_episode_under_one_run_id(self, tmp_path):
         import subprocess
