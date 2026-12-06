@@ -249,8 +249,10 @@ def private_paths_from_config(config: Mapping[str, Any] | None) -> tuple[str, ..
     never silently drops the operator's hidden paths).
     """
     section = (config or {}).get("acp")
-    if not isinstance(section, Mapping):
+    if section is None:
         return ()
+    if not isinstance(section, Mapping):
+        raise ValueError(f"acp section must be a mapping, got {type(section).__name__}")
     raw = section.get("private_paths", [])
     paths, err = validate_private_paths(raw)
     if err is not None or paths is None:

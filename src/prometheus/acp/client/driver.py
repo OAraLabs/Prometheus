@@ -180,25 +180,63 @@ def _outside_agent_settings_pins(
     ephemeral_files: list[Path] = []
 
     wt_claude = resolved_cwd / ".claude"
+    if wt_claude.is_symlink():
+        raise DriverRefused(
+            f"refusing to launch outside agent: permission settings directory {wt_claude} "
+            "is a symlink and cannot be pinned read-only"
+        )
     readonly_dirs.append(wt_claude)
-    if not wt_claude.exists() and not wt_claude.is_symlink():
+    if not wt_claude.exists():
         ephemeral_dirs.append(wt_claude)
 
     for sd_str in state_dirs:
         sd = Path(sd_str)
-        if not sd.exists() or not sd.is_dir():
+        if not sd.exists():
+            if sd.is_relative_to(resolved_cwd):
+                raise DriverRefused(
+                    f"refusing to launch outside agent: state_dir {sd} inside worktree must "
+                    "exist before launch so its permission settings can be pinned read-only"
+                )
             continue
-        for match in sorted(_glob.glob(str(sd / "settings*.json"))):
-            p = Path(match)
-            if not p.is_dir() and p not in readonly_files:
-                readonly_files.append(p)
+        if not sd.is_dir():
+            continue
+        for entry in sorted(sd.iterdir(), key=lambda p: p.name):
+            if not (entry.name.startswith("settings") and entry.name.endswith(".json")):
+                continue
+            if entry.is_symlink():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: permission settings path {entry} "
+                    "is a symlink and cannot be pinned read-only"
+                )
+            if entry.is_dir():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: permission settings path {entry} "
+                    "is a directory and cannot be pinned read-only"
+                )
+            if entry not in readonly_files:
+                readonly_files.append(entry)
         for name in ("settings.json", "settings.local.json"):
             target = sd / name
+            if target.is_symlink():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: permission settings path {target} "
+                    "is a symlink and cannot be pinned read-only"
+                )
+            if target.is_dir():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: permission settings path {target} "
+                    "is a directory and cannot be pinned read-only"
+                )
             if target not in readonly_files:
                 readonly_files.append(target)
-                if not target.exists() and not target.is_symlink():
+                if not target.exists():
                     ephemeral_files.append(target)
         sd_claude = sd / ".claude"
+        if sd_claude.is_symlink():
+            raise DriverRefused(
+                f"refusing to launch outside agent: permission settings directory {sd_claude} "
+                "is a symlink and cannot be pinned read-only"
+            )
         if sd_claude.exists() and sd_claude.is_dir() and sd_claude not in readonly_dirs:
             readonly_dirs.append(sd_claude)
 
@@ -241,6 +279,12 @@ def _read_floor_refusal_message(state: str) -> str:
 def _write_floor_refusal_message(state: str) -> str:
     """Operator-facing refusal naming the real reason when the write floor is inactive."""
     if state == _CONFINE.WRITE_MODE_OFF:
+        if sys.platform == "darwin":
+            return (
+                "refusing to launch outside agent: the shell WRITE floor is off "
+                "(security.bash_write_confinement: off), and there is no outside-agent "
+                "confinement floor on macOS yet."
+            )
         return (
             "refusing to launch outside agent: the shell WRITE floor is off "
             "(security.bash_write_confinement: off). Set security.bash_write_confinement to "
@@ -431,9 +475,9 @@ class OutsideAgentDriver:
                     floor=floor,
                 )
             except ShellFloorRefused as exc:
-                if sys.platform == "darwin" and (
-                    "bubblewrap" in str(exc).lower() or "bwrap" in str(exc).lower()
-                ):
+                if sys.platform == "darwin":
+                    if exc.write_floor == "not-reached":
+                        raise DriverRefused(_read_floor_refusal_message("refused")) from exc
                     raise DriverRefused(_write_floor_refusal_message("refused")) from exc
                 raise DriverRefused(f"shell floor refused outside agent launch: {exc}") from exc
 

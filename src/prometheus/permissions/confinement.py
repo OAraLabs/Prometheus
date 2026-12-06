@@ -1832,6 +1832,18 @@ def reset_outside_agent_cache() -> None:
         _outside_agent_preflight_cache = None
 
 
+def _private_scratch_roots() -> frozenset[Path]:
+    """Private scratch roots (both canonical and symlink-resolved forms)."""
+    roots = set(_PRIVATE_SCRATCH_ROOTS)
+    for r in _PRIVATE_SCRATCH_ROOTS:
+        if r.exists():
+            try:
+                roots.add(r.resolve())
+            except OSError:
+                pass
+    return frozenset(roots)
+
+
 def _outside_agent_runtime_dirs() -> list[Path]:
     """Host runtime directories shadowed with a read-only tmpfs for Linux outside agents."""
     dirs: list[Path] = []
@@ -1850,11 +1862,16 @@ def _outside_agent_runtime_dirs() -> list[Path]:
         except OSError:
             xdg_path = None
             home = None
+        scratch_roots = _private_scratch_roots()
         if (
             xdg_path is not None
             and xdg_path.is_dir()
             and xdg_path != Path("/")
             and xdg_path != home
+            and not any(
+                xdg_path == scratch or xdg_path.is_relative_to(scratch)
+                for scratch in scratch_roots
+            )
             and xdg_path not in dirs
         ):
             dirs.append(xdg_path)
@@ -1925,20 +1942,34 @@ def outside_agent_wrap_argv(
     # Private scratch dirs — never share the host's /tmp or /var/tmp.
     wrapped += ["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
 
+    scratch_roots = _private_scratch_roots()
     for path in writable:
-        p = Path(path)
-        if p in _PRIVATE_SCRATCH_ROOTS:
+        p = Path(path).expanduser()
+        try:
+            p_resolved = p.resolve(strict=False)
+        except OSError:
+            p_resolved = p
+        if p in scratch_roots or p_resolved in scratch_roots:
             continue
         wrapped += ["--bind-try", str(p), str(p)]
 
     # Read-only pins inside writable roots (e.g. <worktree>/.claude and state_dir settings).
-    kept_ro_dirs: list[Path] = []
+    # mount(2) follows symlinks on the target path, so symlinks cannot be pinned directly;
+    # refuse symlinks (and directory targets in readonly_files) fail-closed.
+    ro_dir_candidates: list[Path] = []
     for raw in readonly_dirs:
         try:
             expanded = Path(raw).expanduser()
             resolved = expanded.parent.resolve(strict=False) / expanded.name
         except OSError:
             continue
+        if resolved.is_symlink():
+            raise ValueError(f"refusing to pin symlink read-only: {resolved}")
+        ro_dir_candidates.append(resolved)
+    ro_dir_candidates.sort(key=lambda p: (len(p.parts), str(p)))
+
+    kept_ro_dirs: list[Path] = []
+    for resolved in ro_dir_candidates:
         if resolved in kept_ro_dirs:
             continue
         if any(resolved.is_relative_to(parent) for parent in kept_ro_dirs):
@@ -1946,9 +1977,6 @@ def outside_agent_wrap_argv(
         kept_ro_dirs.append(resolved)
         if resolved.exists():
             wrapped += ["--ro-bind", str(resolved), str(resolved)]
-        elif resolved.is_symlink():
-            empty_src = _empty_readonly_settings_file()
-            wrapped += ["--ro-bind", str(empty_src), str(resolved)]
         elif resolved.parent.exists() and resolved.parent.is_dir():
             wrapped += ["--tmpfs", str(resolved), "--remount-ro", str(resolved)]
 
@@ -1959,14 +1987,28 @@ def outside_agent_wrap_argv(
             resolved = expanded.parent.resolve(strict=False) / expanded.name
         except OSError:
             continue
+        if resolved.is_symlink():
+            raise ValueError(f"refusing to pin symlink read-only: {resolved}")
+        if resolved.is_dir():
+            raise ValueError(f"refusing to pin directory as readonly file: {resolved}")
         if resolved in kept_ro_files:
             continue
         if any(resolved == parent or resolved.is_relative_to(parent) for parent in kept_ro_dirs):
             continue
-        if resolved.exists() and not resolved.is_dir():
+        if resolved.exists():
             kept_ro_files.append(resolved)
-            wrapped += ["--ro-bind", str(resolved), str(resolved)]
-        elif (not resolved.exists() or resolved.is_symlink()) and resolved.parent.exists() and resolved.parent.is_dir():
+            # If an absent-settings stub from a concurrent/crashed launch is a 0-byte file,
+            # mount the valid empty JSON backing file instead of exposing invalid empty JSON.
+            try:
+                is_empty_stub = (
+                    resolved.name in ("settings.json", "settings.local.json")
+                    and resolved.stat().st_size == 0
+                )
+            except OSError:
+                is_empty_stub = False
+            src = _empty_readonly_settings_file() if is_empty_stub else resolved
+            wrapped += ["--ro-bind", str(src), str(resolved)]
+        elif resolved.parent.exists() and resolved.parent.is_dir():
             kept_ro_files.append(resolved)
             empty_src = _empty_readonly_settings_file()
             wrapped += ["--ro-bind", str(empty_src), str(resolved)]

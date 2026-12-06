@@ -621,7 +621,7 @@ async def test_shell_floor_refused_maps_to_driver_refused_and_never_spawns(tmp_p
     def _refuse(*_a, **_kw):
         raise ShellFloorRefused("floor required but missing", "refused")
 
-    monkeypatch.setattr(drv.sys, "platform", "darwin")
+    monkeypatch.setattr(drv.sys, "platform", "freebsd")
     monkeypatch.setattr(drv, "floored_argv", _refuse)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
 
@@ -1359,6 +1359,21 @@ async def test_macos_refusal_names_real_reason_without_bubblewrap_or_apt(tmp_pat
     assert "bubblewrap" not in msg2.lower()
     assert "apt" not in msg2.lower()
 
+    # 3. Required read mode without sandbox-exec -> ShellFloorRefused(not-reached) must never
+    # leak Linux apparmor_parser advice on macOS.
+    def _macos_read_refused(*_a, **_kw):
+        raise ShellFloorRefused("sudo apparmor_parser -r -W /etc/apparmor.d/prometheus-bash", "not-reached")
+
+    monkeypatch.setattr(C, "read_floor_mechanism", lambda: None)
+    monkeypatch.setattr(drv, "floored_argv", _macos_read_refused)
+    with pytest.raises(DriverRefused) as exc_info3:
+        await OutsideAgentDriver(agent, cwd=ws).start()
+    msg3 = str(exc_info3.value)
+    assert "no outside-agent confinement floor on macOS yet" in msg3
+    assert "apparmor" not in msg3.lower()
+    assert "bubblewrap" not in msg3.lower()
+    assert "apt" not in msg3.lower()
+
 
 def test_outside_agent_wrap_argv_ordering_and_pruning(tmp_path, monkeypatch):
     from prometheus.permissions import confinement as C
@@ -1748,6 +1763,120 @@ async def test_outside_agent_never_inherits_bash_write_allow_on_linux_or_macos(t
     assert len(seen_macos_floor) == 1
     assert seen_macos_floor[0].write_allow == (str(state_dir.resolve()),)
     assert str(bash_allow) not in seen_macos_floor[0].write_allow
+
+
+def test_settings_pin_refuses_symlinks_and_directory_targets_and_handles_empty_stubs(tmp_path):
+    from prometheus.acp.client.driver import _outside_agent_settings_pins
+    from prometheus.acp.client.registry import private_paths_from_config
+    from prometheus.permissions import confinement as C
+
+    # private_paths_from_config fails closed on non-mapping acp section.
+    with pytest.raises(ValueError, match="mapping"):
+        private_paths_from_config({"acp": "not-a-mapping"})
+
+    # 1. Valid and dangling symlinks at <worktree>/.claude are refused.
+    ws_sym = tmp_path / "ws-sym"
+    ws_sym.mkdir()
+    decoy = ws_sym / ".my_claude"
+    decoy.mkdir()
+    (ws_sym / ".claude").symlink_to(decoy)
+    with pytest.raises(DriverRefused, match="symlink"):
+        _outside_agent_settings_pins(ws_sym.resolve(), ())
+
+    ws_dangle = tmp_path / "ws-dangle"
+    ws_dangle.mkdir()
+    (ws_dangle / ".claude").symlink_to(ws_dangle / ".missing")
+    with pytest.raises(DriverRefused, match="symlink"):
+        _outside_agent_settings_pins(ws_dangle.resolve(), ())
+
+    # 2. Symlinks (valid/dangling) and directories at state_dir settings paths are refused.
+    ws_ok = tmp_path / "ws-ok"
+    ws_ok.mkdir()
+    for name in ("settings.json", "settings.local.json", "settings.extra.json"):
+        sd_sym = tmp_path / f"sd-sym-{name}"
+        sd_sym.mkdir()
+        target_f = sd_sym / "real.json"
+        target_f.write_text("{}\n")
+        (sd_sym / name).symlink_to(target_f)
+        with pytest.raises(DriverRefused, match="symlink"):
+            _outside_agent_settings_pins(ws_ok.resolve(), (str(sd_sym.resolve()),))
+
+        sd_dir = tmp_path / f"sd-dir-{name}"
+        (sd_dir / name).mkdir(parents=True)
+        with pytest.raises(DriverRefused, match="directory"):
+            _outside_agent_settings_pins(ws_ok.resolve(), (str(sd_dir.resolve()),))
+
+    sd_claude_sym = tmp_path / "sd-claude-sym"
+    sd_claude_sym.mkdir()
+    (sd_claude_sym / ".claude").symlink_to(decoy)
+    with pytest.raises(DriverRefused, match="symlink"):
+        _outside_agent_settings_pins(ws_ok.resolve(), (str(sd_claude_sym.resolve()),))
+
+    # 3. Absent state_dir nested inside worktree is refused fail-closed.
+    nested_absent = ws_ok / "nested-state"
+    with pytest.raises(DriverRefused, match="must exist before launch"):
+        _outside_agent_settings_pins(ws_ok.resolve(), (str(nested_absent.resolve()),))
+
+    # 4. Direct outside_agent_wrap_argv rejects symlinks in readonly_dirs/readonly_files
+    # and directories in readonly_files.
+    with pytest.raises(ValueError, match="symlink"):
+        C.outside_agent_wrap_argv(
+            ["/bin/true"], writable=(ws_sym,), readonly_dirs=(ws_sym / ".claude",)
+        )
+    sd_f_sym = tmp_path / "sd-f-sym"
+    sd_f_sym.mkdir()
+    (sd_f_sym / "settings.json").symlink_to(sd_f_sym / "nope")
+    with pytest.raises(ValueError, match="symlink"):
+        C.outside_agent_wrap_argv(
+            ["/bin/true"], writable=(ws_ok,), readonly_files=(sd_f_sym / "settings.json",)
+        )
+    sd_f_dir = tmp_path / "sd-f-dir"
+    (sd_f_dir / "settings.json").mkdir(parents=True)
+    with pytest.raises(ValueError, match="directory"):
+        C.outside_agent_wrap_argv(
+            ["/bin/true"], writable=(ws_ok,), readonly_files=(sd_f_dir / "settings.json",)
+        )
+
+    # 5. 0-byte settings.local.json stub binds valid empty JSON backing file instead of 0-byte file,
+    # and readonly_dirs sorts shallowest-first so nested input before parent still prunes.
+    sd_stub = tmp_path / "sd-stub"
+    sd_stub.mkdir()
+    zero_stub = sd_stub / "settings.local.json"
+    zero_stub.write_bytes(b"")
+    parent_ro = ws_ok / ".claude"
+    child_ro = parent_ro / "sub"
+    child_ro.mkdir(parents=True)
+    argv = C.outside_agent_wrap_argv(
+        ["/bin/true"],
+        writable=(ws_ok, sd_stub),
+        readonly_dirs=(child_ro, parent_ro),
+        readonly_files=(zero_stub,),
+        cwd=ws_ok,
+    )
+    assert str(parent_ro.resolve()) in argv
+    assert str(child_ro.resolve()) not in argv
+    stub_idx = [
+        i for i, a in enumerate(argv)
+        if a == "--ro-bind" and argv[i + 2] == str(zero_stub.resolve())
+    ][0]
+    assert argv[stub_idx + 1] != str(zero_stub.resolve())
+    assert Path(argv[stub_idx + 1]).read_text(encoding="utf-8") == "{}\n"
+
+
+def test_xdg_runtime_dir_under_tmp_never_remounts_tmp_readonly(tmp_path, monkeypatch):
+    from prometheus.permissions import confinement as C
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for bad_xdg in ("/tmp", "/var/tmp"):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", bad_xdg)
+        argv = C.outside_agent_wrap_argv(["/bin/true"], writable=(ws,), cwd=ws)
+        remount_targets = [
+            argv[i + 1] for i, a in enumerate(argv) if a == "--remount-ro"
+        ]
+        assert "/tmp" not in remount_targets, f"XDG_RUNTIME_DIR={bad_xdg} remounted /tmp read-only"
+        assert "/var/tmp" not in remount_targets, f"XDG_RUNTIME_DIR={bad_xdg} remounted /var/tmp read-only"
+
 
 
 
