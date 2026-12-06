@@ -610,3 +610,221 @@ async def test_handoff_worktree_stops_driver_before_daemon_git_and_preserves_wip
         assert list(canary_dir.iterdir()) == []
     finally:
         mgr.close()
+
+
+def test_checkpoint_unified_diff_nested_subdirectories_symlink_and_blob_sha_guard(tmp_path: Path):
+    """B1 regression: live unified_diff reads nested sub/mod.py and a/b/deep.py accurately
+    (never misreading root mod.py), handles symlinked dirs without crashing, and refuses
+    non-sha256 blob ids."""
+    ws = tmp_path / "workspace"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "a" / "b").mkdir(parents=True)
+    (ws / "mod.py").write_text("ROOT_FILE = 1\n", encoding="utf-8")
+    (ws / "sub" / "mod.py").write_text("SUB_FILE = 1\n", encoding="utf-8")
+    (ws / "a" / "b" / "deep.py").write_text("DEEP_FILE = 1\n", encoding="utf-8")
+
+    store = CheckpointStore(tmp_path / "cp")
+    c1 = store.create("web:s1", ws, label="turn-1")
+
+    (ws / "sub" / "mod.py").write_text("SUB_FILE = 2\n", encoding="utf-8")
+    (ws / "a" / "b" / "deep.py").write_text("DEEP_FILE = 2\n", encoding="utf-8")
+    (ws / "sub" / "added.py").write_text("ADDED_SUB = 1\n", encoding="utf-8")
+
+    live = store.unified_diff(c1.id)
+    by_path = {f["path"]: f for f in live["files"]}
+    assert "sub/mod.py" in by_path
+    assert "+SUB_FILE = 2" in by_path["sub/mod.py"]["hunks"]
+    assert "ROOT_FILE" not in by_path["sub/mod.py"]["hunks"]
+    assert "+DEEP_FILE = 2" in by_path["a/b/deep.py"]["hunks"]
+    assert "+ADDED_SUB = 1" in by_path["sub/added.py"]["hunks"]
+
+    # Tampered blob SHA is refused cleanly.
+    assert store._read_blob("../checkpoints.db") is None
+
+    # Symlinked directory encountered by _read_live_bytes fails closed without raising.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("nope\n", encoding="utf-8")
+    (ws / "linkdir").symlink_to(outside)
+    assert store._read_live_bytes(ws, "linkdir/secret.txt", 1024) == (None, False)
+
+
+def test_egress_policy_case_whitespace_parent_dir_and_corrupt_store_fail_closed(tmp_path: Path):
+    """B3 regression: persisted restrictions normalize case/whitespace, restricted_paths
+    blocks encompassing parent directories, and a corrupt egress store fails closed
+    on both reads and writes without being overwritten."""
+    parent = tmp_path / "work"
+    restricted_dir = parent / "private_work"
+    restricted_dir.mkdir(parents=True)
+    store_file = tmp_path / "egress.json"
+    policy = EgressPolicy(store_file, restricted_paths=(str(restricted_dir),))
+
+    # Case & whitespace normalization on dynamically restricted project.
+    policy.set_policy("client-x", allow_external=False, restricted=True, reason="confidential")
+    for variant in ("Client-X", " CLIENT-X ", "client-x"):
+        with pytest.raises(EgressForbidden):
+            policy.set_policy(variant, allow_external=True)
+        with pytest.raises(EgressForbidden):
+            policy.check_allowed(variant)
+
+    # Encompassing parent directory of a restricted_paths root is also blocked.
+    policy.set_policy("p-ok", allow_external=True)
+    with pytest.raises(EgressForbidden, match="encompasses"):
+        policy.check_allowed("p-ok", cwd=parent)
+
+    # Corrupt store fails closed and refuses to overwrite itself.
+    store_file.write_text("{corrupt json", encoding="utf-8")
+    assert policy.get("p-ok").allow_external is False
+    assert policy.get("p-ok").restricted is True
+    with pytest.raises(EgressForbidden, match="corrupt"):
+        policy.set_policy("p-ok", allow_external=True)
+    assert store_file.read_text(encoding="utf-8") == "{corrupt json"
+
+
+def test_brief_blocks_denied_paths_env_variants_and_home_cwd(tmp_path: Path):
+    """B2 + N3 regression: compile_brief enforces security.denied_paths and .env.* names,
+    and POST /api/handoffs rejects $HOME as cwd and non-bool restricted."""
+    ws = tmp_path / "proj"
+    secret_sub = ws / "vault"
+    secret_sub.mkdir(parents=True)
+    (secret_sub / "key.txt").write_text("top-secret\n", encoding="utf-8")
+    (ws / ".env.staging").write_text("FOO=bar\n", encoding="utf-8")
+
+    with pytest.raises(HandoffError, match="protected path"):
+        compile_brief(
+            ws,
+            goal="inspect",
+            files=["vault/key.txt"],
+            security_config={"denied_paths": [str(secret_sub)]},
+        )
+    with pytest.raises(HandoffError, match="sensitive"):
+        compile_brief(ws, goal="inspect", files=[".env.staging"])
+    with pytest.raises(HandoffError, match="list"):
+        compile_brief(ws, goal="inspect", files="not-a-list")  # type: ignore[arg-type]
+
+    drivers: list[_FakeOutsideDriver] = []
+    app = _make_handoff_app(tmp_path, drivers)
+    client = TestClient(app)
+    assert client.put("/api/handoffs/egress/p1", json={"allow_external": True}).status_code == 200
+    # Non-boolean restricted must be rejected 400 (never coerced from "false" -> True).
+    r_bad_bool = client.put(
+        "/api/handoffs/egress/p2",
+        json={"allow_external": False, "restricted": "false"},
+    )
+    assert r_bad_bool.status_code == 400
+    # $HOME itself must be refused at draft time.
+    r_home = client.post("/api/handoffs", json={
+        "agent": "claude-code",
+        "project_id": "p1",
+        "cwd": str(Path.home()),
+        "brief": {"goal": "bad home cwd"},
+    })
+    assert r_home.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_handoff_cancel_during_close_still_waits_before_worktree_git_and_blocks_concurrent_send(
+    tmp_path: Path, monkeypatch
+):
+    """B4 regression:
+    1. Cancelling a handoff while driver.close() is in flight does NOT let worktree
+       git disposal run until driver.close() finishes.
+    2. Two concurrent confirm_and_send calls on the same draft only launch one driver.
+    """
+    from prometheus.coding.worktrees import WorktreeManager
+    from prometheus.handoffs.manager import HandoffConflict
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    timeline: list[str] = []
+    close_entered = asyncio.Event()
+    allow_close_finish = asyncio.Event()
+
+    class _SlowCloseDriver(_FakeOutsideDriver):
+        async def close(self) -> None:
+            close_entered.set()
+            timeline.append("driver.close.begin")
+            await allow_close_finish.wait()
+            timeline.append("driver.close.end")
+            self.closed = True
+
+    orig_dispose = WorktreeManager.dispose
+
+    def tracked_dispose(self, path_or_owner, *, disposition, branch=None):
+        timeline.append("worktree.dispose")
+        return orig_dispose(self, path_or_owner, disposition=disposition, branch=branch)
+
+    monkeypatch.setattr(WorktreeManager, "dispose", tracked_dispose)
+
+    cfg = {
+        "acp": {"clients": {"claude-code": {"command": ["claude"], "env": [], "state_dirs": []}}}
+    }
+    policy = EgressPolicy(tmp_path / "egress.json")
+    policy.set_policy("p1", allow_external=True)
+    drivers_created: list[_SlowCloseDriver] = []
+
+    def factory(spec: Any, *, cwd: str | None = None) -> _SlowCloseDriver:
+        d = _SlowCloseDriver(spec, cwd=cwd, timeline=timeline)
+        drivers_created.append(d)
+        return d
+
+    mgr = HandoffManager(
+        config_provider=lambda: cfg,
+        egress_policy=policy,
+        worktree_base_dir=tmp_path / "handoff-wts",
+        driver_factory=factory,
+    )
+    try:
+        draft = mgr.create_draft({
+            "agent": "claude-code",
+            "project_id": "p1",
+            "cwd": str(repo),
+            "isolation": "worktree",
+            "brief": {"goal": "test slow close"},
+        })
+        # Concurrent confirm_and_send: exactly one succeeds, one raises HandoffConflict.
+        res1, res2 = await asyncio.gather(
+            mgr.confirm_and_send(draft.id, brief_sha256=draft.brief_sha256),
+            mgr.confirm_and_send(draft.id, brief_sha256=draft.brief_sha256),
+            return_exceptions=True,
+        )
+        conflicts = [r for r in (res1, res2) if isinstance(r, HandoffConflict)]
+        assert len(conflicts) == 1
+        assert len(drivers_created) == 1
+
+        # Wait until _run reaches driver.close(), then cancel mid-close.
+        await asyncio.wait_for(close_entered.wait(), timeout=3.0)
+        cancel_task = asyncio.create_task(mgr.cancel(draft.id))
+        await asyncio.sleep(0.05)
+        # worktree.dispose MUST NOT have run while driver.close() is still pending.
+        assert "worktree.dispose" not in timeline
+        allow_close_finish.set()
+        await asyncio.wait_for(cancel_task, timeout=3.0)
+        assert timeline.index("driver.close.end") < timeline.index("worktree.dispose")
+    finally:
+        mgr.close()
+
+
+def test_handoff_routes_unwraps_approval_queues_for_real_daemon(tmp_path: Path):
+    """B5 regression: register_handoffs_routes unwraps ApprovalQueues via worker_queue()
+    so OutsideAgentDriver receives a queue with request_approval()."""
+    from prometheus.permissions.approval_queue import ApprovalQueue, ApprovalQueues
+
+    app = FastAPI()
+    gate = object()
+    inner = ApprovalQueue(security_gate=gate)
+    app.state.approval_queue = ApprovalQueues(inner)
+    register_handoffs_routes(app, config_provider=lambda: {}, data_dir=tmp_path)
+    client = TestClient(app)
+    assert client.get("/api/handoffs").status_code == 200
+    mgr = app.state.handoff_manager
+    assert mgr._approval_queue is inner
+    assert mgr._gate is gate
+    assert hasattr(mgr._approval_queue, "request_approval")

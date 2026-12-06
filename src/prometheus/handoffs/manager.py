@@ -112,15 +112,38 @@ class EgressPolicy:
             Path(p).expanduser().resolve() for p in restricted_paths if p and str(p).strip()
         )
 
-    def _load(self) -> dict[str, dict[str, Any]]:
-        if not self._path.is_file():
+    @staticmethod
+    def _norm_project_id(project_id: str) -> str:
+        return (project_id or "").strip().lower()
+
+    def _load(self, *, fail_closed: bool = False) -> dict[str, dict[str, Any]]:
+        if not self._path.exists():
             return {}
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, dict) else {}
-        except Exception:
-            log.warning("corrupt handoff egress store at %s; treating all projects as OFF", self._path)
+            if not isinstance(raw, dict):
+                raise ValueError("egress store root must be a JSON object")
+        except Exception as exc:
+            log.warning("corrupt handoff egress store at %s; blocking external egress", self._path)
+            if fail_closed:
+                raise EgressForbidden(
+                    f"corrupt handoff egress store at {self._path}; refusing to allow or modify egress"
+                ) from exc
             return {}
+        # Normalize keys case-insensitively and whitespace-insensitively; if
+        # legacy case variants exist and ANY is restricted, restricted wins.
+        normalized: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            nk = self._norm_project_id(k)
+            if not nk:
+                continue
+            prev = normalized.get(nk)
+            if prev is not None and prev.get("restricted") is True:
+                continue
+            normalized[nk] = v
+        return normalized
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -129,11 +152,14 @@ class EgressPolicy:
         os.replace(tmp, self._path)
 
     def is_restricted(self, project_id: str, cwd: str | Path | None = None) -> tuple[bool, str]:
-        pid = (project_id or "").strip().lower()
+        pid = self._norm_project_id(project_id)
         if pid and pid in self._restricted_projects:
             return True, f"project {project_id!r} is restricted and may never leave this machine"
-        data = self._load()
-        entry = data.get(project_id)
+        try:
+            data = self._load(fail_closed=True)
+        except EgressForbidden as exc:
+            return True, str(exc)
+        entry = data.get(pid)
         if isinstance(entry, dict) and entry.get("restricted") is True:
             return True, str(entry.get("reason") or f"project {project_id!r} is permanently restricted")
         if cwd is not None and self._restricted_paths:
@@ -142,6 +168,8 @@ class EgressPolicy:
                 for root in self._restricted_paths:
                     if resolved == root or root in resolved.parents:
                         return True, f"workspace {resolved} is inside a restricted root and may never leave this machine"
+                    if resolved in root.parents:
+                        return True, f"workspace {resolved} encompasses a restricted root and may never leave this machine"
             except OSError:
                 return True, "workspace path could not be resolved"
         return False, ""
@@ -155,7 +183,16 @@ class EgressPolicy:
                 restricted=True,
                 reason=reason,
             )
-        entry = self._load().get(project_id)
+        pid = self._norm_project_id(project_id)
+        try:
+            entry = self._load(fail_closed=True).get(pid)
+        except EgressForbidden as exc:
+            return ProjectEgressState(
+                project_id=project_id,
+                allow_external=False,
+                restricted=True,
+                reason=str(exc),
+            )
         if not isinstance(entry, dict):
             return ProjectEgressState(
                 project_id=project_id,
@@ -179,18 +216,20 @@ class EgressPolicy:
         restricted: bool = False,
         reason: str = "",
     ) -> ProjectEgressState:
-        if not project_id or not project_id.strip():
+        pid = self._norm_project_id(project_id)
+        if not pid:
             raise HandoffError("project_id is required")
+        # Fail closed on corrupt store BEFORE checking or writing anything.
+        data = self._load(fail_closed=True)
         already_restricted, existing_reason = self.is_restricted(project_id)
         if already_restricted and allow_external:
             raise EgressForbidden(existing_reason)
         if restricted and allow_external:
             raise EgressForbidden("restricted projects may never enable external egress")
 
-        data = self._load()
         now = time.time()
         effective_restricted = already_restricted or restricted
-        data[project_id] = {
+        data[pid] = {
             "allow_external": False if effective_restricted else bool(allow_external),
             "restricted": effective_restricted,
             "reason": reason or existing_reason,
@@ -218,7 +257,20 @@ class CompiledBrief:
     sources: list[dict[str, Any]]
 
 
-def _assert_safe_brief_file(cwd: Path, rel_path: str) -> Path:
+def _read_bounded_bytes(path: Path, max_bytes: int) -> tuple[bytes, bool]:
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        return data[:max_bytes], True
+    return data, False
+
+
+def _assert_safe_brief_file(
+    cwd: Path,
+    rel_path: str,
+    *,
+    security_config: dict[str, Any] | None = None,
+) -> Path:
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise HandoffError("file path must be a non-empty relative path")
     p = Path(rel_path)
@@ -234,12 +286,29 @@ def _assert_safe_brief_file(cwd: Path, rel_path: str) -> Path:
     if not resolved.is_file():
         raise HandoffError(f"brief path is not a regular file: {rel_path!r}")
     name_low = resolved.name.lower()
-    if name_low in _SECRET_FILENAMES or any(name_low.endswith(s) for s in _SECRET_SUFFIXES):
+    if (
+        name_low == ".env"
+        or name_low.startswith(".env.")
+        or name_low in _SECRET_FILENAMES
+        or any(name_low.endswith(s) for s in _SECRET_SUFFIXES)
+    ):
         raise HandoffError(f"refusing to include sensitive/credential file in handoff brief: {rel_path!r}")
+    from prometheus.config.shipped_defaults import resolve_denied_paths
     from prometheus.permissions.checker import own_state_entries
-    from prometheus.security.path_guard import denying_entry
+    from prometheus.security.path_guard import denied_entry_matches, denying_entry
 
-    denied = denying_entry(resolved, (*own_state_entries(), "~/.ssh", "~/.gnupg"))
+    resolved_str = str(resolved)
+    raw_entries = resolve_denied_paths(security_config or {})
+    for raw_entry in raw_entries:
+        if denied_entry_matches(resolved_str, raw_entry):
+            raise HandoffError(f"refusing to include protected path in handoff brief: {rel_path!r}")
+    expanded_entries = [
+        *own_state_entries(),
+        str(Path("~/.ssh").expanduser()),
+        str(Path("~/.gnupg").expanduser()),
+        *(str(Path(raw_entry).expanduser()) for raw_entry in raw_entries),
+    ]
+    denied = denying_entry(resolved, expanded_entries)
     if denied is not None:
         raise HandoffError(f"refusing to include protected path in handoff brief: {rel_path!r}")
     return resolved
@@ -253,10 +322,19 @@ def compile_brief(
     include_prometheus_md: bool = True,
     files: list[str] | None = None,
     wiki_excerpts: list[dict[str, str]] | None = None,
+    security_config: dict[str, Any] | None = None,
 ) -> CompiledBrief:
     """Compile a structured handoff brief server-side from explicit sources only."""
     if not isinstance(goal, str) or not goal.strip():
         raise HandoffError("brief goal is required")
+    if _SECRET_VALUE_RE.search(goal):
+        raise HandoffError("brief goal appears to contain a secret token; refusing")
+    if acceptance_criteria is not None and not isinstance(acceptance_criteria, list):
+        raise HandoffError("acceptance_criteria must be a list of strings")
+    if files is not None and not isinstance(files, list):
+        raise HandoffError("files must be a list of relative file paths")
+    if wiki_excerpts is not None and not isinstance(wiki_excerpts, list):
+        raise HandoffError("wiki_excerpts must be a list of objects")
     resolved_cwd = Path(cwd).expanduser().resolve()
     if not resolved_cwd.is_dir():
         raise HandoffError(f"handoff cwd does not exist or is not a directory: {cwd!r}")
@@ -266,6 +344,9 @@ def compile_brief(
 
     if acceptance_criteria:
         cleaned = [str(c).strip() for c in acceptance_criteria if str(c).strip()]
+        for item in cleaned:
+            if _SECRET_VALUE_RE.search(item):
+                raise HandoffError("acceptance criterion appears to contain a secret token; refusing")
         if cleaned:
             bullets = "\n".join(f"- {c}" for c in cleaned)
             sections.append(f"## Acceptance Criteria\n\n{bullets}")
@@ -274,7 +355,8 @@ def compile_brief(
     if include_prometheus_md:
         prom_md = resolved_cwd / "PROMETHEUS.md"
         if prom_md.is_file() and not prom_md.is_symlink():
-            raw = prom_md.read_bytes()[:_MAX_BRIEF_FILE_BYTES].decode("utf-8", errors="replace")
+            raw_bytes, _ = _read_bounded_bytes(prom_md, _MAX_BRIEF_FILE_BYTES)
+            raw = raw_bytes.decode("utf-8", errors="replace")
             if _SECRET_VALUE_RE.search(raw):
                 raise HandoffError("PROMETHEUS.md appears to contain a secret token; refusing to include")
             sections.append(f"## Repository Instructions (PROMETHEUS.md)\n\n{raw.strip()}")
@@ -283,12 +365,11 @@ def compile_brief(
     if files:
         file_blocks: list[str] = []
         for rel in files:
-            fpath = _assert_safe_brief_file(resolved_cwd, rel)
-            raw_bytes = fpath.read_bytes()
+            fpath = _assert_safe_brief_file(resolved_cwd, rel, security_config=security_config)
+            raw_bytes, truncated = _read_bounded_bytes(fpath, _MAX_BRIEF_FILE_BYTES)
             if b"\x00" in raw_bytes[:8192]:
                 raise HandoffError(f"refusing to embed binary file in brief: {rel!r}")
-            truncated = len(raw_bytes) > _MAX_BRIEF_FILE_BYTES
-            text = raw_bytes[:_MAX_BRIEF_FILE_BYTES].decode("utf-8", errors="replace")
+            text = raw_bytes.decode("utf-8", errors="replace")
             if _SECRET_VALUE_RE.search(text):
                 raise HandoffError(f"file {rel!r} appears to contain a secret token; refusing to include")
             header = f"### `{rel}`" + (" (truncated)" if truncated else "")
@@ -306,7 +387,7 @@ def compile_brief(
             excerpt = str(item.get("excerpt") or "").strip()
             if not title or not excerpt:
                 raise HandoffError("wiki excerpt requires non-empty title and excerpt")
-            if _SECRET_VALUE_RE.search(excerpt):
+            if _SECRET_VALUE_RE.search(title) or _SECRET_VALUE_RE.search(excerpt):
                 raise HandoffError(f"wiki excerpt {title!r} appears to contain a secret token; refusing")
             excerpt_blocks.append(f"### {title}\n\n{excerpt}")
             sources.append({"kind": "wiki_excerpt", "title": title, "chars": len(excerpt)})
@@ -400,13 +481,15 @@ class HandoffManager:
     async def _on_pause(self) -> None:
         for hid in list(self._handoffs):
             rec = self._handoffs.get(hid)
-            if rec and rec.status == "running":
+            if rec and rec.status in ("starting", "running"):
                 rec.status = "cancelled"
                 rec.ended_at = time.time()
                 rec.error = "cancelled by Pause Everything"
-        for task in list(self._tasks.values()):
-            if not task.done():
-                task.cancel()
+        tasks = [t for t in list(self._tasks.values()) if not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         for drv in list(self._drivers.values()):
             close_fn = getattr(drv, "close", None)
             if callable(close_fn):
@@ -414,6 +497,11 @@ class HandoffManager:
                     await close_fn()
                 except Exception:
                     log.debug("outside agent driver close failed on pause", exc_info=True)
+        for disposer in list(self._worktree_disposers.values()):
+            try:
+                await disposer()
+            except Exception:
+                log.debug("handoff worktree disposal failed on pause", exc_info=True)
 
     def _load_agents(self) -> dict[str, Any]:
         from prometheus.acp.client.registry import registry_from_config
@@ -472,12 +560,30 @@ class HandoffManager:
 
         # Validate workspace path through the shared workspace boundary validator
         # ("one function, every surface": refuses /, ~/.ssh, denied_paths, non-dirs).
+        from prometheus.config.paths import config_dir_path, data_dir_path
         from prometheus.context.workspace import validate_workspace_path
 
         cfg = self._config_provider() or {}
-        resolved_cwd, cwd_why = validate_workspace_path(cwd, cfg.get("security"))
+        security_cfg = cfg.get("security")
+        resolved_cwd, cwd_why = validate_workspace_path(cwd, security_cfg)
         if resolved_cwd is None:
             raise HandoffError(f"invalid handoff cwd: {cwd_why}")
+        home = Path.home().resolve()
+        if resolved_cwd == home:
+            raise HandoffError("invalid handoff cwd: $HOME cannot be a handoff workspace")
+        forbidden_roots = (
+            (home / ".prometheus").resolve(),
+            (home / ".ssh").resolve(),
+            (home / ".gnupg").resolve(),
+            (home / ".config" / "prometheus").resolve(),
+            config_dir_path().expanduser().resolve(),
+            data_dir_path().expanduser().resolve(),
+        )
+        for bad in forbidden_roots:
+            if resolved_cwd == bad or resolved_cwd.is_relative_to(bad) or bad.is_relative_to(resolved_cwd):
+                raise HandoffError(
+                    f"invalid handoff cwd: workspace must not overlap sensitive/Prometheus root ({bad})"
+                )
 
         has_git = (resolved_cwd / ".git").exists() or (resolved_cwd / ".git").is_symlink()
         if raw_isolation is None or str(raw_isolation).strip() == "":
@@ -516,6 +622,7 @@ class HandoffManager:
             include_prometheus_md=bool(brief_spec.get("include_prometheus_md", True)),
             files=brief_spec.get("files"),
             wiki_excerpts=brief_spec.get("wiki_excerpts"),
+            security_config=security_cfg if isinstance(security_cfg, dict) else None,
         )
 
         hid = f"ho-{uuid.uuid4().hex[:10]}"
@@ -584,6 +691,10 @@ class HandoffManager:
         if spec is None:
             raise HandoffError(f"outside agent {rec.agent!r} is no longer configured")
 
+        # Claim transition synchronously BEFORE the first await so concurrent /send
+        # calls cannot race past the 'preview' check and launch duplicate drivers.
+        rec.status = "starting"
+
         effective_cwd = rec.cwd
         wt_mgr: Any | None = None
         if rec.isolation == "worktree":
@@ -596,6 +707,8 @@ class HandoffManager:
             try:
                 source_repo = validate_confined_git_repo(rec.cwd)
             except HardenedGitError as exc:
+                if rec.status == "starting":
+                    rec.status = "preview"
                 raise HandoffError(f"invalid git repository for worktree handoff: {exc}") from exc
             wt_base = (
                 self._worktree_base_dir
@@ -612,11 +725,26 @@ class HandoffManager:
                     branch=f"handoff/{rec.id}",
                 )
             except WorktreeCapExceeded as exc:
+                if rec.status == "starting":
+                    rec.status = "preview"
                 raise HandoffConflict(str(exc)) from exc
             except Exception as exc:
+                if rec.status == "starting":
+                    rec.status = "preview"
                 raise HandoffError(f"failed to create handoff worktree: {exc}") from exc
             effective_cwd = wt_rec.path
             rec.worktree_path = effective_cwd
+
+        # Re-check cancellation and Pause Everything after worktree creation.
+        if rec.status != "starting" or pause.current() is not None:
+            if wt_mgr is not None:
+                try:
+                    await asyncio.to_thread(wt_mgr.dispose, rec.id, disposition="run_end")
+                except Exception:
+                    log.debug("failed to clean up worktree after cancel/pause during start", exc_info=True)
+            if rec.status == "starting":
+                rec.status = "preview"
+            raise HandoffConflict("handoff was cancelled or daemon was paused before launch")
 
         try:
             if self._driver_factory is not None:
@@ -644,14 +772,9 @@ class HandoffManager:
                     await asyncio.to_thread(wt_mgr.dispose, rec.id, disposition="run_end")
                 except Exception:
                     log.debug("failed to clean up worktree after driver init error", exc_info=True)
+            if rec.status == "starting":
+                rec.status = "preview"
             raise
-
-        rec.status = "running"
-        rec.sent_at = time.time()
-        rec.actor = actor
-        self._drivers[rec.id] = driver
-        self._sync_pause_hook()
-        self._record_audit(rec, "handoff_sent")
 
         # Checkpoint before outside agent edits if CheckpointStore is wired.
         if self._checkpoint_store is not None:
@@ -665,23 +788,44 @@ class HandoffManager:
             except Exception:
                 log.debug("handoff start checkpoint skipped for %s", rec.id, exc_info=True)
 
-        driver_closed = False
-        driver_close_lock = asyncio.Lock()
+        if rec.status != "starting" or pause.current() is not None:
+            if wt_mgr is not None:
+                try:
+                    await asyncio.to_thread(wt_mgr.dispose, rec.id, disposition="run_end")
+                except Exception:
+                    log.debug("failed to clean up worktree after cancel/pause before launch", exc_info=True)
+            if rec.status == "starting":
+                rec.status = "preview"
+            raise HandoffConflict("handoff was cancelled or daemon was paused before launch")
+
+        rec.status = "running"
+        rec.sent_at = time.time()
+        rec.actor = actor
+        self._drivers[rec.id] = driver
+        self._sync_pause_hook()
+        self._record_audit(rec, "handoff_sent")
+
+        close_task: asyncio.Task[Any] | None = None
         worktree_disposed = False
 
         async def _close_driver() -> None:
-            nonlocal driver_closed
-            async with driver_close_lock:
-                if driver_closed:
+            nonlocal close_task
+            if close_task is None:
+                close_fn = getattr(driver, "close", None)
+                if not callable(close_fn):
                     return
+                close_task = asyncio.create_task(close_fn(), name=f"handoff-close-{rec.id}")
+            # Never abandon driver.close() on cancellation: wait until the outside
+            # agent's process group is completely stopped before any daemon-side git runs.
+            while not close_task.done():
                 try:
-                    close_fn = getattr(driver, "close", None)
-                    if callable(close_fn):
-                        await close_fn()
-                except Exception:
-                    log.debug("outside agent driver close failed for %s", rec.id, exc_info=True)
-                finally:
-                    driver_closed = True
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError:
+                    continue
+            try:
+                close_task.result()
+            except Exception:
+                log.debug("outside agent driver close failed for %s", rec.id, exc_info=True)
 
         async def _dispose_worktree() -> None:
             nonlocal worktree_disposed

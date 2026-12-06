@@ -2674,6 +2674,8 @@ def create_app(
 
         try:
             return await _asyncio.to_thread(store.unified_diff, checkpoint_id, to)
+        except KeyError as exc:
+            return JSONResponse({"error": f"checkpoint not found: {exc.args[0]!r}"}, status_code=404)
         except CheckpointRefused as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
 

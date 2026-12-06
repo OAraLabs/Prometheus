@@ -687,3 +687,17 @@ def test_remove_run_worktree_preserves_non_disposable_ignored_files_and_removes_
     assert remove_run_worktree(source_repo, wt1.root)[0] is True
     (wt2.root / "scratch.local").unlink()
     assert remove_run_worktree(source_repo, wt2.root)[0] is True
+
+    # 4. A tracked directory named src/build/ containing a pattern-ignored file
+    #    (src/build/secrets.local) is NOT disposable and keeps the worktree intact.
+    (source_repo / "src" / "build").mkdir(parents=True)
+    (source_repo / "src" / "build" / "init.py").write_text("ok = True\n", encoding="utf-8")
+    _git(source_repo, "add", "-f", "src/build/init.py")
+    _git(source_repo, "commit", "-q", "-m", "add tracked src/build")
+    wt4 = clone_repo_for_sandbox(source_repo, tmp_path / "wts", name="ignored-tracked-build", worktree=True)
+    (wt4.root / "src" / "build" / "secrets.local").write_text("do not delete\n", encoding="utf-8")
+    removed4, _wip4 = remove_run_worktree(source_repo, wt4.root)
+    assert removed4 is False
+    assert (wt4.root / "src" / "build" / "secrets.local").read_text(encoding="utf-8") == "do not delete\n"
+    (wt4.root / "src" / "build" / "secrets.local").unlink()
+    assert remove_run_worktree(source_repo, wt4.root)[0] is True

@@ -69,6 +69,13 @@ _DISPOSABLE_IGNORED_DIRS: frozenset[str] = frozenset({
     "build",
     "target",
 })
+_UNAMBIGUOUS_DISPOSABLE_ANCESTORS: frozenset[str] = frozenset({
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+})
+_TOPLEVEL_BUILD_DIRS: frozenset[str] = frozenset({"dist", "build", "target"})
 
 
 def _git(
@@ -334,9 +341,19 @@ def _is_disposable_ignored_path(rel_path: str) -> bool:
     if not cleaned:
         return False
     parts = Path(cleaned).parts
-    if any(part in _DISPOSABLE_IGNORED_DIRS for part in parts):
+    if rel_path.endswith("/"):
+        # Directory-level ignore from --ignored=matching: require the ignored
+        # directory itself (not merely a tracked ancestor like src/build/) to
+        # be disposable, or sit inside an unambiguous cache dir.
+        return (
+            parts[-1] in _DISPOSABLE_IGNORED_DIRS
+            or any(part in _UNAMBIGUOUS_DISPOSABLE_ANCESTORS for part in parts[:-1])
+        )
+    if cleaned.endswith(".pyc"):
         return True
-    if not rel_path.endswith("/") and cleaned.endswith(".pyc"):
+    if any(part in _UNAMBIGUOUS_DISPOSABLE_ANCESTORS for part in parts[:-1]):
+        return True
+    if len(parts) >= 2 and parts[0] in _TOPLEVEL_BUILD_DIRS:
         return True
     return False
 

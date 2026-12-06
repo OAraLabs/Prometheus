@@ -408,8 +408,10 @@ class FileCheckpointStore:
                 "added": sorted(added), "unchanged": unchanged, "uncaptured": sorted(skipped)}
 
     def _read_blob(self, sha: str) -> bytes | None:
+        if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+            return None
         bp = self._blob_path(sha)
-        if not bp.is_file():
+        if not bp.is_file() or bp.is_symlink():
             return None
         try:
             return bp.read_bytes()
@@ -418,25 +420,35 @@ class FileCheckpointStore:
 
     def _read_live_bytes(self, workspace: Path, rel: str, max_bytes: int) -> tuple[bytes | None, bool]:
         """Read *rel* under *workspace* safely (no symlink escape). Returns (bytes, truncated)."""
-        parts = _parts(rel)
-        if not parts:
+        try:
+            parts = _parts(rel)
+        except _Escapes:
             return None, False
         parent_fd: int | None = None
         ws_fd: int | None = None
         try:
-            ws_fd = os.open(workspace, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            parent_fd = _open_parent(ws_fd, parts[:-1], create=False)
+            ws_fd = os.open(workspace, _DIR_FLAGS)
+            parent_fd = _open_parent(ws_fd, parts, create=False)
             fd = self._open_regular(parent_fd, parts[-1])
             if fd is None:
                 return None, False
             try:
-                st = os.fstat(fd)
-                if st.st_size > max_bytes:
-                    return os.read(fd, max_bytes), True
-                return self._read_fd(fd), False
+                limit = max(0, int(max_bytes)) + 1
+                chunks: list[bytes] = []
+                total = 0
+                while total < limit:
+                    chunk = os.read(fd, min(1 << 20, limit - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                data = b"".join(chunks)
+                if len(data) > max_bytes:
+                    return data[:max_bytes], True
+                return data, False
             finally:
                 os.close(fd)
-        except OSError:
+        except (OSError, _Escapes):
             return None, False
         finally:
             if parent_fd is not None and parent_fd != ws_fd:
@@ -449,7 +461,7 @@ class FileCheckpointStore:
         return b"\x00" in data[:8192]
 
     @staticmethod
-    def _git_diff_fallback(workspace: Path) -> str | None:
+    def _git_diff_fallback(workspace: Path, *, max_chars: int = 2_000_000) -> str | None:
         """Read-only git diff fallback via the hardened git runner when checkpoint caps skipped files."""
         from prometheus.security.git_hardened import run_hardened_git
 
@@ -463,7 +475,10 @@ class FileCheckpointStore:
                 timeout=30,
             )
             if res.returncode == 0:
-                return res.stdout
+                out = res.stdout
+                if len(out) > max_chars:
+                    return out[:max_chars] + "\n... (git diff truncated)\n"
+                return out
         except Exception:
             pass
         return None
@@ -474,6 +489,7 @@ class FileCheckpointStore:
         to_cid: str | None = None,
         *,
         max_bytes_per_file: int = 200_000,
+        max_total_chars: int = 4_000_000,
         context_lines: int = 3,
     ) -> dict[str, Any]:
         """Compute per-file unified diffs between checkpoint *from_cid* and
@@ -512,11 +528,16 @@ class FileCheckpointStore:
                 set(uncaptured) | {s["rel_path"] for s in rec_to.skipped_detail}
             )
             all_paths = sorted(set(from_map) | set(to_map))
+            total_hunk_chars = 0
+            response_truncated = False
             for rel in all_paths:
                 a_meta = from_map.get(rel)
                 b_meta = to_map.get(rel)
                 if a_meta and b_meta and a_meta["sha256"] == b_meta["sha256"]:
                     continue
+                if total_hunk_chars >= max_total_chars:
+                    response_truncated = True
+                    break
                 a_bytes = self._read_blob(a_meta["sha256"]) if a_meta else b""
                 b_bytes = self._read_blob(b_meta["sha256"]) if b_meta else b""
                 if a_bytes is None:
@@ -528,19 +549,20 @@ class FileCheckpointStore:
                     if a_meta is None
                     else ("deleted" if b_meta is None else "modified")
                 )
-                files_out.append(
-                    self._format_file_diff(
-                        rel, status, a_bytes, b_bytes,
-                        max_bytes=max_bytes_per_file,
-                        context_lines=context_lines,
-                        difflib_mod=difflib,
-                    )
+                entry = self._format_file_diff(
+                    rel, status, a_bytes, b_bytes,
+                    max_bytes=max_bytes_per_file,
+                    context_lines=context_lines,
+                    difflib_mod=difflib,
                 )
+                total_hunk_chars += len(entry["hunks"])
+                files_out.append(entry)
             return {
                 "from_checkpoint": from_cid,
                 "to_checkpoint": to_cid,
                 "source": "checkpoints",
                 "fallback_reason": "checkpoint_caps_exceeded" if uncaptured else None,
+                "truncated": response_truncated,
                 "uncaptured": uncaptured,
                 "files": files_out,
             }
@@ -561,7 +583,12 @@ class FileCheckpointStore:
         changed_set = set(live_diff["changed"])
         added_set = set(live_diff["added"])
         deleted_set = set(live_diff["deleted"])
+        total_hunk_chars = 0
+        response_truncated = False
         for rel in sorted(changed_set | added_set | deleted_set):
+            if total_hunk_chars >= max_total_chars:
+                response_truncated = True
+                break
             if rel in added_set:
                 a_bytes = b""
                 b_raw, trunc = self._read_live_bytes(ws, rel, max_bytes_per_file)
@@ -579,15 +606,15 @@ class FileCheckpointStore:
                 b_raw, trunc = self._read_live_bytes(ws, rel, max_bytes_per_file)
                 b_bytes = b_raw or b""
                 status = "modified"
-            files_out.append(
-                self._format_file_diff(
-                    rel, status, a_bytes, b_bytes,
-                    max_bytes=max_bytes_per_file,
-                    context_lines=context_lines,
-                    difflib_mod=difflib,
-                    already_truncated=trunc,
-                )
+            entry = self._format_file_diff(
+                rel, status, a_bytes, b_bytes,
+                max_bytes=max_bytes_per_file,
+                context_lines=context_lines,
+                difflib_mod=difflib,
+                already_truncated=trunc,
             )
+            total_hunk_chars += len(entry["hunks"])
+            files_out.append(entry)
 
         git_fallback: str | None = None
         source = "checkpoints"
@@ -604,6 +631,7 @@ class FileCheckpointStore:
             "source": source,
             "workspace_missing": False,
             "fallback_reason": fallback_reason,
+            "truncated": response_truncated,
             "uncaptured": uncaptured,
             "files": files_out,
         }

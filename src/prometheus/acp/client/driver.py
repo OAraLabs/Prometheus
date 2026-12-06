@@ -310,7 +310,7 @@ def _outside_agent_git_pins(
             ephemeral_dirs.append(hooks)
 
     if dot_git.is_dir():
-        for name in ("config", "hooks"):
+        for name in ("config", "config.worktree", "hooks"):
             child = dot_git / name
             if child.is_symlink():
                 raise DriverRefused(
@@ -335,9 +335,7 @@ def _outside_agent_git_pins(
                 raise DriverRefused(
                     f"refusing to launch outside agent: empty git commondir {commondir_file}"
                 )
-            common_path = Path(raw_common)
-            if not common_path.is_absolute():
-                common_path = dot_git / common_path
+            common_path = Path(os.path.normpath(str(dot_git / raw_common))) if not Path(raw_common).is_absolute() else Path(os.path.normpath(raw_common))
             if common_path.is_symlink():
                 raise DriverRefused(
                     f"refusing to launch outside agent: git commondir target {common_path} "
@@ -380,9 +378,11 @@ def _outside_agent_git_pins(
         raise DriverRefused(
             f"refusing to launch outside agent: empty gitdir in {dot_git}"
         )
-    gitdir_path = Path(raw_gitdir)
-    if not gitdir_path.is_absolute():
-        gitdir_path = resolved_cwd / gitdir_path
+    gitdir_path = (
+        Path(os.path.normpath(str(resolved_cwd / raw_gitdir)))
+        if not Path(raw_gitdir).is_absolute()
+        else Path(os.path.normpath(raw_gitdir))
+    )
     if gitdir_path.is_symlink():
         raise DriverRefused(
             f"refusing to launch outside agent: worktree gitdir {gitdir_path} "
@@ -436,9 +436,11 @@ def _outside_agent_git_pins(
             raise DriverRefused(
                 f"refusing to launch outside agent: empty git commondir {commondir_file}"
             )
-        common_path = Path(raw_common)
-        if not common_path.is_absolute():
-            common_path = gitdir / common_path
+        common_path = (
+            Path(os.path.normpath(str(gitdir / raw_common)))
+            if not Path(raw_common).is_absolute()
+            else Path(os.path.normpath(raw_common))
+        )
         if common_path.is_symlink():
             raise DriverRefused(
                 f"refusing to launch outside agent: source git dir {common_path} "
@@ -804,31 +806,39 @@ class OutsideAgentDriver:
                 await conn.close()
             proc = self._proc
             pgid = self._pgid
-            self._proc = None
-            self._pgid = None
             if proc is not None and pgid is not None:
-                deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
-                _kill_process_group(pgid, signal.SIGTERM)
-                if proc.returncode is None:
-                    remaining = max(0.0, deadline - time.monotonic())
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        pass
-                # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
-                while _group_alive(pgid) and time.monotonic() < deadline:
-                    await asyncio.sleep(0.05)
-                if _group_alive(pgid) or proc.returncode is None:
-                    _kill_process_group(pgid, signal.SIGKILL)
+                try:
+                    deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
+                    _kill_process_group(pgid, signal.SIGTERM)
                     if proc.returncode is None:
+                        remaining = max(0.0, deadline - time.monotonic())
                         try:
-                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                            await asyncio.wait_for(proc.wait(), timeout=remaining)
                         except asyncio.TimeoutError:
                             pass
-                    # Brief reap poll so child PIDs are gone when close() returns.
-                    kill_deadline = time.monotonic() + 1.0
-                    while _group_alive(pgid) and time.monotonic() < kill_deadline:
-                        await asyncio.sleep(0.02)
+                    # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
+                    while _group_alive(pgid) and time.monotonic() < deadline:
+                        await asyncio.sleep(0.05)
+                    if _group_alive(pgid) or proc.returncode is None:
+                        _kill_process_group(pgid, signal.SIGKILL)
+                        if proc.returncode is None:
+                            try:
+                                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                            except asyncio.TimeoutError:
+                                pass
+                        # Brief reap poll so child PIDs are gone when close() returns.
+                        kill_deadline = time.monotonic() + 1.0
+                        while _group_alive(pgid) and time.monotonic() < kill_deadline:
+                            await asyncio.sleep(0.02)
+                except BaseException:
+                    # Never leave a live process group behind if close() is cancelled mid-grace.
+                    _kill_process_group(pgid, signal.SIGKILL)
+                    raise
+                self._proc = None
+                self._pgid = None
+            else:
+                self._proc = None
+                self._pgid = None
             self._cleanup_ephemeral_mountpoints()
 
     def _cleanup_ephemeral_mountpoints(self) -> None:

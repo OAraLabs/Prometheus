@@ -56,17 +56,34 @@ def register_handoffs_routes(
         cfg = config_provider() or {}
         raw_hcfg = cfg.get("handoffs")
         hcfg: dict[str, Any] = raw_hcfg if isinstance(raw_hcfg, dict) else {}
-        restricted_projects = tuple(hcfg.get("restricted_projects") or ())
-        restricted_paths = tuple(hcfg.get("restricted_paths") or ())
+        raw_rp = hcfg.get("restricted_projects")
+        restricted_projects = (
+            tuple(str(p) for p in raw_rp if isinstance(p, str) and p.strip())
+            if isinstance(raw_rp, (list, tuple))
+            else ()
+        )
+        raw_rpaths = hcfg.get("restricted_paths")
+        restricted_paths = (
+            tuple(str(p) for p in raw_rpaths if isinstance(p, str) and p.strip())
+            if isinstance(raw_rpaths, (list, tuple))
+            else ()
+        )
         base = Path(data_dir)
         policy = EgressPolicy(
             base / "handoff_egress.json",
             restricted_projects=restricted_projects,
             restricted_paths=restricted_paths,
         )
-        approval_q = getattr(app.state, "approval_queue", None)
-        gate = getattr(app.state, "security_gate", None) or getattr(
-            approval_q, "_security_gate", None
+        raw_approval_q = getattr(app.state, "approval_queue", None)
+        approval_q = raw_approval_q
+        if raw_approval_q is not None and not hasattr(raw_approval_q, "request_approval"):
+            from prometheus.permissions.approval_queue import worker_queue
+
+            approval_q = worker_queue(raw_approval_q)
+        gate = (
+            getattr(app.state, "security_gate", None)
+            or getattr(approval_q, "_security_gate", None)
+            or getattr(raw_approval_q, "_security_gate", None)
         )
         mgr = HandoffManager(
             config_provider=config_provider,
@@ -117,7 +134,12 @@ def register_handoffs_routes(
                 status_code=400,
                 content={"error": "allow_external must be a boolean"},
             )
-        restricted = bool(body.get("restricted", False))
+        restricted = body.get("restricted", False)
+        if not isinstance(restricted, bool):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "restricted must be a boolean"},
+            )
         reason = str(body.get("reason") or "")
         try:
             state = mgr.egress_policy.set_policy(
