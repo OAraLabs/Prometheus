@@ -95,12 +95,53 @@ class ProjectEgressState:
     project_id: str
     allow_external: bool
     restricted: bool
+    folder: str | None = None
     reason: str = ""
     updated_at: float = 0.0
 
 
+def _validate_handoff_folder(
+    raw_folder: str | Path,
+    security_cfg: dict[str, Any] | None,
+    *,
+    label: str = "project folder",
+) -> Path:
+    """Validate a handoff project/workspace folder via ``validate_workspace_path``
+    plus the outside-agent forbidden-root floor (refusing ``/``, ``$HOME``,
+    ``~/.prometheus``, ``~/.ssh``, ``~/.gnupg``, config/data dirs, and ``denied_paths``)."""
+    from prometheus.config.paths import config_dir_path, data_dir_path
+    from prometheus.context.workspace import validate_workspace_path
+
+    raw_str = str(raw_folder) if raw_folder is not None else ""
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise HandoffError(f"invalid {label}: a valid absolute directory path is required")
+    try:
+        resolved, why = validate_workspace_path(raw_str, security_cfg)
+    except (OSError, ValueError) as exc:
+        raise HandoffError(f"invalid {label}: {exc}") from exc
+    if resolved is None:
+        raise HandoffError(f"invalid {label}: {why}")
+    home = Path.home().resolve()
+    if resolved == home:
+        raise HandoffError(f"invalid {label}: $HOME cannot be a handoff workspace")
+    forbidden_roots = (
+        (home / ".prometheus").resolve(),
+        (home / ".ssh").resolve(),
+        (home / ".gnupg").resolve(),
+        (home / ".config" / "prometheus").resolve(),
+        config_dir_path().expanduser().resolve(),
+        data_dir_path().expanduser().resolve(),
+    )
+    for bad in forbidden_roots:
+        if resolved == bad or resolved.is_relative_to(bad) or bad.is_relative_to(resolved):
+            raise HandoffError(
+                f"invalid {label}: workspace must not overlap sensitive/Prometheus root ({bad})"
+            )
+    return resolved
+
+
 class EgressPolicy:
-    """Per-project external egress policy (default OFF, restricted permanently blocked)."""
+    """Per-project external egress policy (default OFF, folder-bound, restricted permanently blocked)."""
 
     def __init__(
         self,
@@ -108,13 +149,30 @@ class EgressPolicy:
         *,
         restricted_projects: tuple[str, ...] = (),
         restricted_paths: tuple[str, ...] = (),
+        security_config_provider: Callable[[], dict[str, Any] | None] | None = None,
+        chat_project_folder_resolver: Callable[[str], str | Path | None] | None = None,
     ) -> None:
         self._path = Path(store_path)
         self._restricted_projects = frozenset(p.strip().lower() for p in restricted_projects if p.strip())
         self._restricted_paths: tuple[Path, ...] = tuple(
             Path(p).expanduser().resolve() for p in restricted_paths if p and str(p).strip()
         )
+        self._security_config_provider = security_config_provider
+        self._chat_project_folder_resolver = chat_project_folder_resolver
         self._thread_lock = threading.Lock()
+
+    def _resolve_chat_project_folder(self, project_id: str) -> Path | None:
+        if self._chat_project_folder_resolver is None:
+            return None
+        raw = self._chat_project_folder_resolver(project_id)
+        if raw is None or not str(raw).strip():
+            return None
+        try:
+            return Path(raw).expanduser().resolve()
+        except OSError as exc:
+            raise EgressForbidden(
+                f"Chat Project {project_id!r} folder {raw!r} could not be resolved"
+            ) from exc
 
     @property
     def restricted_paths(self) -> tuple[Path, ...]:
@@ -229,10 +287,16 @@ class EgressPolicy:
                 restricted=False,
                 reason="external handoff egress is off by default",
             )
+        stored_folder = (
+            str(entry["folder"])
+            if isinstance(entry.get("folder"), str) and entry["folder"].strip()
+            else None
+        )
         return ProjectEgressState(
             project_id=project_id,
             allow_external=entry.get("allow_external") is True,
             restricted=False,
+            folder=stored_folder,
             reason=str(entry.get("reason") or ""),
             updated_at=float(entry.get("updated_at") or 0.0),
         )
@@ -242,8 +306,10 @@ class EgressPolicy:
         project_id: str,
         *,
         allow_external: bool,
+        folder: str | Path | None = None,
         restricted: bool = False,
         reason: str = "",
+        security_config: dict[str, Any] | None = None,
     ) -> ProjectEgressState:
         pid = self._norm_project_id(project_id)
         if not pid:
@@ -257,11 +323,55 @@ class EgressPolicy:
             if restricted and allow_external:
                 raise EgressForbidden("restricted projects may never enable external egress")
 
+            cp_folder = self._resolve_chat_project_folder(project_id)
+            resolved_folder: Path | None = None
+            has_folder = folder is not None and str(folder).strip() != ""
+            if has_folder:
+                sec_cfg = (
+                    security_config
+                    if security_config is not None
+                    else (
+                        self._security_config_provider()
+                        if self._security_config_provider is not None
+                        else None
+                    )
+                )
+                resolved_folder = _validate_handoff_folder(
+                    folder,  # type: ignore[arg-type]
+                    sec_cfg,
+                    label="project folder",
+                )
+                if cp_folder is not None and resolved_folder != cp_folder:
+                    raise HandoffError(
+                        f"folder {resolved_folder} does not match Chat Project "
+                        f"{project_id!r} folder {cp_folder}"
+                    )
+                if allow_external:
+                    for root in self._restricted_paths:
+                        if resolved_folder == root or root in resolved_folder.parents:
+                            raise EgressForbidden(
+                                f"workspace {resolved_folder} is inside a restricted root "
+                                "and may never leave this machine"
+                            )
+            elif allow_external:
+                raise HandoffError("folder is required to enable external handoff egress")
+
+            raw_prev = data.get(pid)
+            prev_entry: dict[str, Any] = raw_prev if isinstance(raw_prev, dict) else {}
+            raw_prev_folder = prev_entry.get("folder")
+            prev_folder = (
+                str(raw_prev_folder)
+                if isinstance(raw_prev_folder, str) and raw_prev_folder.strip()
+                else None
+            )
+            stored_folder = str(resolved_folder) if resolved_folder is not None else prev_folder
+
             now = time.time()
             effective_restricted = already_restricted or restricted
             data[pid] = {
                 "allow_external": False if effective_restricted else bool(allow_external),
                 "restricted": effective_restricted,
+                "folder": stored_folder,
                 "reason": reason or existing_reason,
                 "updated_at": now,
             }
@@ -276,6 +386,32 @@ class EgressPolicy:
             raise EgressForbidden(
                 f"external handoff egress is OFF for project {project_id!r}; "
                 "enable it explicitly on the project before sending to an outside agent"
+            )
+        if not state.folder:
+            raise EgressForbidden(
+                f"external handoff egress for project {project_id!r} has no bound folder; "
+                "re-enable egress with an explicit folder"
+            )
+        if cwd is None or not str(cwd).strip():
+            raise EgressForbidden(
+                f"handoff cwd is required to verify project {project_id!r} allowed folder {state.folder}"
+            )
+        try:
+            allowed_folder = Path(state.folder).expanduser().resolve()
+            resolved_cwd = Path(cwd).expanduser().resolve()
+        except OSError as exc:
+            raise EgressForbidden(f"workspace path could not be resolved: {exc}") from exc
+
+        cp_folder = self._resolve_chat_project_folder(project_id)
+        if cp_folder is not None and allowed_folder != cp_folder:
+            raise EgressForbidden(
+                f"stored egress folder {allowed_folder} does not match Chat Project "
+                f"{project_id!r} folder {cp_folder}"
+            )
+        if resolved_cwd != allowed_folder and allowed_folder not in resolved_cwd.parents:
+            raise EgressForbidden(
+                f"handoff cwd {resolved_cwd} is outside allowed folder {allowed_folder} "
+                f"for project {project_id!r}"
             )
 
 
@@ -590,31 +726,14 @@ class HandoffManager:
             raise HandoffError("cwd is required")
 
         # Validate workspace path through the shared workspace boundary validator
-        # ("one function, every surface": refuses /, ~/.ssh, denied_paths, non-dirs).
-        from prometheus.config.paths import config_dir_path, data_dir_path
-        from prometheus.context.workspace import validate_workspace_path
-
+        # ("one function, every surface": refuses /, $HOME, ~/.ssh, denied_paths, non-dirs).
         cfg = self._config_provider() or {}
         security_cfg = cfg.get("security")
-        resolved_cwd, cwd_why = validate_workspace_path(cwd, security_cfg)
-        if resolved_cwd is None:
-            raise HandoffError(f"invalid handoff cwd: {cwd_why}")
-        home = Path.home().resolve()
-        if resolved_cwd == home:
-            raise HandoffError("invalid handoff cwd: $HOME cannot be a handoff workspace")
-        forbidden_roots = (
-            (home / ".prometheus").resolve(),
-            (home / ".ssh").resolve(),
-            (home / ".gnupg").resolve(),
-            (home / ".config" / "prometheus").resolve(),
-            config_dir_path().expanduser().resolve(),
-            data_dir_path().expanduser().resolve(),
+        resolved_cwd = _validate_handoff_folder(
+            cwd,
+            security_cfg if isinstance(security_cfg, dict) else None,
+            label="handoff cwd",
         )
-        for bad in forbidden_roots:
-            if resolved_cwd == bad or resolved_cwd.is_relative_to(bad) or bad.is_relative_to(resolved_cwd):
-                raise HandoffError(
-                    f"invalid handoff cwd: workspace must not overlap sensitive/Prometheus root ({bad})"
-                )
 
         has_git = (resolved_cwd / ".git").exists() or (resolved_cwd / ".git").is_symlink()
         if raw_isolation is None or str(raw_isolation).strip() == "":

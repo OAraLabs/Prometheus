@@ -114,6 +114,12 @@ def test_checkpoint_unified_diff_uses_git_fallback_when_caps_exceeded(tmp_path: 
 
 
 def test_egress_policy_default_off_opt_in_and_permanent_restriction(tmp_path: Path):
+    proj_dir = tmp_path / "normal_work"
+    proj_dir.mkdir()
+    sub_dir = proj_dir / "pkg"
+    sub_dir.mkdir()
+    other_dir = tmp_path / "other_work"
+    other_dir.mkdir()
     restricted_dir = tmp_path / "private_work"
     restricted_dir.mkdir()
     policy = EgressPolicy(
@@ -126,12 +132,24 @@ def test_egress_policy_default_off_opt_in_and_permanent_restriction(tmp_path: Pa
     st = policy.get("normal-proj")
     assert st.allow_external is False and st.restricted is False
     with pytest.raises(EgressForbidden):
-        policy.check_allowed("normal-proj")
+        policy.check_allowed("normal-proj", cwd=proj_dir)
 
-    # Owner opt-in works for normal projects.
-    policy.set_policy("normal-proj", allow_external=True)
-    assert policy.get("normal-proj").allow_external is True
-    policy.check_allowed("normal-proj")
+    # Enabling egress WITHOUT a folder is refused.
+    with pytest.raises(HandoffError, match="folder is required"):
+        policy.set_policy("normal-proj", allow_external=True)
+
+    # Owner opt-in works for normal projects when bound to a valid folder.
+    st_on = policy.set_policy("normal-proj", allow_external=True, folder=proj_dir)
+    assert st_on.allow_external is True
+    assert st_on.folder == str(proj_dir.resolve())
+    policy.check_allowed("normal-proj", cwd=proj_dir)
+    policy.check_allowed("normal-proj", cwd=sub_dir)
+
+    # Another folder is refused with EgressForbidden naming BOTH paths.
+    with pytest.raises(EgressForbidden) as exc_other:
+        policy.check_allowed("normal-proj", cwd=other_dir)
+    assert str(other_dir.resolve()) in str(exc_other.value)
+    assert str(proj_dir.resolve()) in str(exc_other.value)
 
     # Even an opted-in project is blocked if cwd sits under a restricted path.
     with pytest.raises(EgressForbidden):
@@ -139,14 +157,14 @@ def test_egress_policy_default_off_opt_in_and_permanent_restriction(tmp_path: Pa
 
     # Restricted project permanently refuses opt-in.
     with pytest.raises(EgressForbidden):
-        policy.set_policy("regulated-proj", allow_external=True)
+        policy.set_policy("regulated-proj", allow_external=True, folder=proj_dir)
     with pytest.raises(EgressForbidden):
-        policy.check_allowed("regulated-proj")
+        policy.check_allowed("regulated-proj", cwd=proj_dir)
 
     # A project marked restricted dynamically can never be opted back in.
     policy.set_policy("client-x", allow_external=False, restricted=True, reason="confidential")
     with pytest.raises(EgressForbidden):
-        policy.set_policy("client-x", allow_external=True)
+        policy.set_policy("client-x", allow_external=True, folder=proj_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -310,9 +328,12 @@ def test_handoff_routes_enforce_egress_item_id_preview_confirm_and_audit(tmp_pat
     r = client.put("/api/handoffs/egress/restricted-proj", json={"allow_external": True})
     assert r.status_code == 403
 
-    # 5. Owner opts p1 in and creates a draft preview (nothing launched yet!)
-    r = client.put("/api/handoffs/egress/p1", json={"allow_external": True})
+    # 5. Owner opts p1 in (folder required!) and creates a draft preview (nothing launched yet!)
+    r_no_folder = client.put("/api/handoffs/egress/p1", json={"allow_external": True})
+    assert r_no_folder.status_code == 400
+    r = client.put("/api/handoffs/egress/p1", json={"allow_external": True, "folder": str(ws)})
     assert r.status_code == 200 and r.json()["allow_external"] is True
+    assert r.json()["folder"] == str(ws.resolve())
 
     r = client.post("/api/handoffs", json={
         "agent": "claude-code",
@@ -358,7 +379,7 @@ async def test_handoff_cancel_and_pause_stop_running_driver(tmp_path: Path):
         }
     }
     policy = EgressPolicy(tmp_path / "egress.json")
-    policy.set_policy("p1", allow_external=True)
+    policy.set_policy("p1", allow_external=True, folder=ws)
 
     mgr = HandoffManager(
         config_provider=lambda: cfg,
@@ -453,7 +474,11 @@ def test_handoff_validates_cwd_via_validate_workspace_path(tmp_path: Path):
         security_config={"denied_paths": [str(denied_dir), "/*/.ssh"]},
     )
     client = TestClient(app)
-    assert client.put("/api/handoffs/egress/p1", json={"allow_external": True}).status_code == 200
+    ws = tmp_path / "valid_ws"
+    ws.mkdir()
+    assert client.put(
+        "/api/handoffs/egress/p1", json={"allow_external": True, "folder": str(ws)}
+    ).status_code == 200
 
     for bad_cwd in ("/", "~/.ssh", str(Path.home() / ".ssh"), str(denied_dir)):
         r = client.post("/api/handoffs", json={
@@ -528,7 +553,7 @@ async def test_handoff_worktree_stops_driver_before_daemon_git_and_preserves_wip
         }
     }
     policy = EgressPolicy(tmp_path / "egress.json")
-    policy.set_policy("p1", allow_external=True)
+    policy.set_policy("p1", allow_external=True, folder=repo)
 
     # Run 1: tracked edit + disposable *.pyc -> driver closes BEFORE checkpoint & dispose;
     # worktree removed, WIP branch saved, zero canaries.
@@ -668,7 +693,7 @@ def test_egress_policy_case_whitespace_parent_dir_and_corrupt_store_fail_closed(
             policy.check_allowed(variant)
 
     # Encompassing parent directory of a restricted_paths root is also blocked.
-    policy.set_policy("p-ok", allow_external=True)
+    policy.set_policy("p-ok", allow_external=True, folder=parent)
     with pytest.raises(EgressForbidden, match="encompasses"):
         policy.check_allowed("p-ok", cwd=parent)
 
@@ -705,7 +730,11 @@ def test_brief_blocks_denied_paths_env_variants_and_home_cwd(tmp_path: Path):
     drivers: list[_FakeOutsideDriver] = []
     app = _make_handoff_app(tmp_path, drivers)
     client = TestClient(app)
-    assert client.put("/api/handoffs/egress/p1", json={"allow_external": True}).status_code == 200
+    ws = tmp_path / "valid_ws"
+    ws.mkdir()
+    assert client.put(
+        "/api/handoffs/egress/p1", json={"allow_external": True, "folder": str(ws)}
+    ).status_code == 200
     # Non-boolean restricted must be rejected 400 (never coerced from "false" -> True).
     r_bad_bool = client.put(
         "/api/handoffs/egress/p2",
@@ -767,7 +796,7 @@ async def test_handoff_cancel_during_close_still_waits_before_worktree_git_and_b
         "acp": {"clients": {"claude-code": {"command": ["claude"], "env": [], "state_dirs": []}}}
     }
     policy = EgressPolicy(tmp_path / "egress.json")
-    policy.set_policy("p1", allow_external=True)
+    policy.set_policy("p1", allow_external=True, folder=repo)
     drivers_created: list[_SlowCloseDriver] = []
 
     def factory(spec: Any, *, cwd: str | None = None) -> _SlowCloseDriver:
@@ -880,7 +909,7 @@ async def test_handoff_forwards_restricted_paths_to_outside_agent_private_paths_
         "acp": {"clients": {"claude-code": {"command": ["claude"], "env": [], "state_dirs": []}}}
     }
     policy = EgressPolicy(tmp_path / "egress.json", restricted_paths=(str(restricted),))
-    policy.set_policy("p1", allow_external=True)
+    policy.set_policy("p1", allow_external=True, folder=ws)
     audit_file = tmp_path / "audit.jsonl"
     mgr = HandoffManager(
         config_provider=lambda: cfg,
@@ -902,3 +931,171 @@ async def test_handoff_forwards_restricted_paths_to_outside_agent_private_paths_
         assert str(restricted.resolve()) in captured_kwargs["private_paths"]
     finally:
         mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_egress_policy_folder_binding_restricted_subdir_and_chat_project_match(tmp_path: Path):
+    """Review #2 blocking regression:
+    - Enabling egress without a folder, or with an invalid folder (/, ~/.ssh,
+      denied_paths, $HOME, nonexistent), is refused.
+    - Allowed project + its folder -> ok; allowed project + subfolder -> ok;
+      allowed project + unrelated folder -> EgressForbidden naming BOTH paths
+      (at check_allowed, draft, and send).
+    - Restricted path inside an allowed folder -> refused (hard override), while
+      a sibling non-restricted subfolder inside that allowed folder still passes.
+    - If project_id is a Chat Project id, set_policy and check_allowed enforce
+      that the stored folder equals the Chat Project's folder (refusing mismatches).
+    """
+    from prometheus.memory.lcm_conversation_store import LCMConversationStore
+
+    allowed_dir = tmp_path / "allowed"
+    allowed_sub = allowed_dir / "pkg"
+    allowed_sub.mkdir(parents=True)
+    other_dir = tmp_path / "unrelated"
+    other_dir.mkdir()
+    denied_dir = tmp_path / "denied"
+    denied_dir.mkdir()
+
+    monorepo = tmp_path / "monorepo"
+    mono_public = monorepo / "public"
+    mono_secret = monorepo / "secret"
+    mono_secret_sub = mono_secret / "deep"
+    mono_public.mkdir(parents=True)
+    mono_secret_sub.mkdir(parents=True)
+
+    # 1. Invalid folders refused by validate_workspace_path + forbidden roots.
+    sec_cfg = {"denied_paths": [str(denied_dir), "/*/.ssh"]}
+    policy = EgressPolicy(
+        tmp_path / "egress.json",
+        restricted_paths=(str(mono_secret),),
+        security_config_provider=lambda: sec_cfg,
+    )
+    with pytest.raises(HandoffError, match="folder is required"):
+        policy.set_policy("toy", allow_external=True)
+    for bad_folder in (
+        "/",
+        str(Path.home()),
+        str(Path.home() / ".ssh"),
+        str(denied_dir),
+        str(tmp_path / "does-not-exist"),
+    ):
+        with pytest.raises(HandoffError, match="invalid project folder"):
+            policy.set_policy("toy", allow_external=True, folder=bad_folder)
+
+    # 2. Allowed project + its folder -> ok; + subfolder -> ok; + unrelated folder -> refused naming both.
+    policy.set_policy("toy", allow_external=True, folder=allowed_dir)
+    policy.check_allowed("toy", cwd=allowed_dir)
+    policy.check_allowed("toy", cwd=allowed_sub)
+    with pytest.raises(EgressForbidden) as exc_mismatch:
+        policy.check_allowed("toy", cwd=other_dir)
+    assert str(other_dir.resolve()) in str(exc_mismatch.value)
+    assert str(allowed_dir.resolve()) in str(exc_mismatch.value)
+
+    # 3. Restricted path INSIDE an allowed folder -> refused (hard override).
+    policy.set_policy("mono", allow_external=True, folder=monorepo)
+    policy.check_allowed("mono", cwd=mono_public)
+    with pytest.raises(EgressForbidden, match="restricted"):
+        policy.check_allowed("mono", cwd=mono_secret)
+    with pytest.raises(EgressForbidden, match="restricted"):
+        policy.check_allowed("mono", cwd=mono_secret_sub)
+    with pytest.raises(EgressForbidden, match="encompasses"):
+        policy.check_allowed("mono", cwd=monorepo)
+
+    # 4. Re-checked at BOTH draft and send: re-binding project to another folder
+    #    after preview causes confirm_and_send to refuse with EgressForbidden naming both paths.
+    cfg = {
+        "acp": {"clients": {"claude-code": {"command": ["claude"], "env": [], "state_dirs": []}}},
+        "security": sec_cfg,
+    }
+    drivers: list[_FakeOutsideDriver] = []
+    mgr = HandoffManager(
+        config_provider=lambda: cfg,
+        egress_policy=policy,
+        driver_factory=lambda spec, cwd=None: (
+            drivers.append(_FakeOutsideDriver(spec, cwd=cwd)) or drivers[-1]
+        ),
+    )
+    try:
+        # Draft on unrelated folder is refused.
+        with pytest.raises(EgressForbidden) as exc_draft:
+            mgr.create_draft({
+                "agent": "claude-code",
+                "project_id": "toy",
+                "cwd": str(other_dir),
+                "brief": {"goal": "sneak out other folder"},
+            })
+        assert str(other_dir.resolve()) in str(exc_draft.value)
+        assert str(allowed_dir.resolve()) in str(exc_draft.value)
+
+        # Draft on allowed subfolder succeeds, then re-binding 'toy' to other_dir
+        # makes confirm_and_send refuse before launching any driver.
+        draft = mgr.create_draft({
+            "agent": "claude-code",
+            "project_id": "toy",
+            "cwd": str(allowed_sub),
+            "brief": {"goal": "valid draft"},
+        })
+        policy.set_policy("toy", allow_external=True, folder=other_dir)
+        with pytest.raises(EgressForbidden) as exc_send:
+            await mgr.confirm_and_send(draft.id, brief_sha256=draft.brief_sha256)
+        assert str(allowed_sub.resolve()) in str(exc_send.value)
+        assert str(other_dir.resolve()) in str(exc_send.value)
+        assert drivers == []
+    finally:
+        mgr.close()
+
+    # 5. Chat Project integration over REST: stored folder MUST match the Chat Project's folder.
+    cp_dir = tmp_path / "cp_repo"
+    cp_sub = cp_dir / "src"
+    cp_sub.mkdir(parents=True)
+    cp_dir_v2 = tmp_path / "cp_repo_v2"
+    cp_dir_v2.mkdir()
+    conv_store = LCMConversationStore(tmp_path / "lcm.db")
+    try:
+        cp_store = conv_store.chat_projects()
+        cp = cp_store.insert("Beacon", str(cp_dir.resolve()), managed=False)
+
+        class _ChatProjectsStub:
+            def store(self):
+                return cp_store
+
+        app = FastAPI()
+        app.state.chat_projects = _ChatProjectsStub()
+        register_handoffs_routes(app, config_provider=lambda: cfg, data_dir=tmp_path / "cp_data")
+        client = TestClient(app)
+
+        # Mismatched folder (and case variant of Chat Project id) refused 400.
+        r_bad = client.put(
+            f"/api/handoffs/egress/{cp.id}",
+            json={"allow_external": True, "folder": str(other_dir)},
+        )
+        assert r_bad.status_code == 400
+        r_bad_case = client.put(
+            f"/api/handoffs/egress/{cp.id.upper()}",
+            json={"allow_external": True, "folder": str(other_dir)},
+        )
+        assert r_bad_case.status_code == 400
+
+        # Matching folder succeeds; allowed on cp_dir and cp_sub, refused on other_dir.
+        r_ok = client.put(
+            f"/api/handoffs/egress/{cp.id}",
+            json={"allow_external": True, "folder": str(cp_dir)},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["folder"] == str(cp_dir.resolve())
+        cp_policy = app.state.handoff_manager.egress_policy
+        cp_policy.check_allowed(cp.id, cwd=cp_dir)
+        cp_policy.check_allowed(cp.id, cwd=cp_sub)
+        with pytest.raises(EgressForbidden):
+            cp_policy.check_allowed(cp.id, cwd=other_dir)
+
+        # If the Chat Project's folder changes later, check_allowed refuses the stale stored folder.
+        conv_store._conn.execute(
+            "UPDATE chat_projects SET folder = ? WHERE id = ?",
+            (str(cp_dir_v2.resolve()), cp.id),
+        )
+        conv_store._conn.commit()
+        with pytest.raises(EgressForbidden, match="Chat Project"):
+            cp_policy.check_allowed(cp.id, cwd=cp_dir)
+    finally:
+        conv_store.close()

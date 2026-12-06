@@ -68,11 +68,35 @@ def register_handoffs_routes(
             if isinstance(raw_rpaths, (list, tuple))
             else ()
         )
+        def _chat_project_folder(project_id: str) -> str | None:
+            svc = getattr(app.state, "chat_projects", None)
+            if svc is None:
+                return None
+            store_fn = getattr(svc, "store", None)
+            store = store_fn() if callable(store_fn) else None
+            if store is None:
+                return None
+            raw = (project_id or "").strip()
+            if not raw:
+                return None
+            proj = store.get(raw)
+            if proj is not None:
+                return str(proj.folder)
+            norm = raw.lower()
+            for p in store.all():
+                if p.id.strip().lower() == norm:
+                    return str(p.folder)
+            return None
+
         base = Path(data_dir)
         policy = EgressPolicy(
             base / "handoff_egress.json",
             restricted_projects=restricted_projects,
             restricted_paths=restricted_paths,
+            security_config_provider=lambda: (
+                sec if isinstance((sec := (config_provider() or {}).get("security")), dict) else None
+            ),
+            chat_project_folder_resolver=_chat_project_folder,
         )
         raw_approval_q = getattr(app.state, "approval_queue", None)
         approval_q = raw_approval_q
@@ -134,6 +158,12 @@ def register_handoffs_routes(
                 status_code=400,
                 content={"error": "allow_external must be a boolean"},
             )
+        raw_folder = body.get("folder")
+        if raw_folder is not None and not isinstance(raw_folder, str):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "folder must be a string"},
+            )
         restricted = body.get("restricted", False)
         if not isinstance(restricted, bool):
             return JSONResponse(
@@ -141,12 +171,16 @@ def register_handoffs_routes(
                 content={"error": "restricted must be a boolean"},
             )
         reason = str(body.get("reason") or "")
+        cfg = config_provider() or {}
+        sec_cfg = cfg.get("security")
         try:
             state = mgr.egress_policy.set_policy(
                 project_id,
                 allow_external=allow,
+                folder=raw_folder,
                 restricted=restricted,
                 reason=reason,
+                security_config=sec_cfg if isinstance(sec_cfg, dict) else None,
             )
             return asdict(state)
         except HandoffError as exc:
