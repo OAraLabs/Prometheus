@@ -407,6 +407,17 @@ class TestFloorHolds:
         res = _confined(f"wc -c < {config_env_file}")
         assert_refused_not_missing(res, "read ~/.config/prometheus/env")
 
+    @pytest.fixture()
+    def acp_client_cred(self):
+        return require_floor_subject(
+            Path.home() / ".prometheus" / "acp-client" / "ci_placeholder.json"
+        )
+
+    def test_acp_client_credentials_are_refused(self, acp_client_cred):
+        res = _confined(f"cat {acp_client_cred}")
+        assert_refused_not_missing(res, "read ~/.prometheus/acp-client credential")
+        assert "ci-placeholder" not in res.output, "acp-client credential leaked through the read floor"
+
     # --- #766: ~/.config could be renamed out from under the env rule -------
     # Measured on Linux 7.0 before the rule existed: `mv ~/.config ~/cfg` was
     # allowed and `cat ~/cfg/prometheus/env` printed the file.

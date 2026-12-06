@@ -528,6 +528,12 @@ def create_app(
             if identity is None:
                 return JSONResponse(status_code=401, content={"error": "unauthorized — set Authorization: Bearer <token>"})
             request.state.device_identity = identity
+            # ACP devices are bound strictly to /acp (mirrors ws_server's bridge-path refusal):
+            # never grant a platform="acp" credential any /api or /v1 REST route.
+            if identity.platform == "acp":
+                return JSONResponse(status_code=403, content={
+                    "error": "acp_device_rest_refused",
+                    "detail": "ACP devices may only connect to /acp; REST routes are refused"})
             # DEFAULT-DENY for a scoped device (web/route_access.py): the global token and an owner device are
             # the operator, and everyone else holds a token that may use only what that module lists. 403, not
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.

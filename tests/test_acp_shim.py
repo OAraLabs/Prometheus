@@ -399,3 +399,64 @@ def test_wss_without_pin_uses_verified_ssl_context(monkeypatch):
         ))
     assert seen_ssl[-1] is not None
     assert seen_ssl[-1].verify_mode == ssl.CERT_NONE
+
+
+def test_acp_client_dir_covered_by_seatbelt_apparmor_and_gate(tmp_path, monkeypatch):
+    """~/.prometheus/acp-client/ (and moved PROMETHEUS_CONFIG_DIR/acp-client/)
+    is floored for reads and writes in Seatbelt, AppArmor, and real tool dispatch."""
+    import asyncio
+    import re
+    from pathlib import Path
+
+    from prometheus.__main__ import create_security_gate, create_tool_registry
+    from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
+    from prometheus.permissions import confinement as C
+
+    profile_file = Path(__file__).resolve().parent.parent / "deploy" / "apparmor" / "prometheus-bash"
+    active_rules = [
+        re.sub(r"\s+", " ", line.split("#", 1)[0].strip())
+        for line in profile_file.read_text(encoding="utf-8").splitlines()
+        if line.split("#", 1)[0].strip()
+    ]
+    assert "deny @{HOME}/.prometheus/acp-client/{,**} rwlkmx," in active_rules
+
+    home = "/Users/someone"
+    monkeypatch.delenv("PROMETHEUS_CONFIG_DIR", raising=False)
+    profile = C.seatbelt_profile(home)
+    rw_block = profile.split("(deny file-read* file-write*", 1)[1].split("(deny file-write*", 1)[0]
+    w_block = "\n".join(profile.split("(deny file-write*")[1:])
+    assert f'(subpath "{home}/.prometheus/acp-client")' in rw_block
+    assert f'(literal "{home}/.prometheus")' in w_block
+
+    moved = tmp_path.resolve() / "moved-cfg"
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(moved))
+    moved_profile = C.seatbelt_profile(home)
+    moved_rw = moved_profile.split("(deny file-read* file-write*", 1)[1].split("(deny file-write*", 1)[0]
+    moved_w = "\n".join(moved_profile.split("(deny file-write*")[1:])
+    assert f'(subpath "{moved}/acp-client")' in moved_rw
+    assert f'(literal "{moved}")' in moved_w
+
+    cred = moved / "acp-client" / "deadbeef.json"
+    cred.parent.mkdir(parents=True)
+    cred.write_text('{"token": "secret"}\n', encoding="utf-8")
+
+    gate = create_security_gate({"permission_mode": "autonomous"})
+    prompted: list[str] = []
+
+    async def _always_approve(_tool: str, reason: str) -> bool:
+        prompted.append(reason)
+        return True
+
+    ctx = LoopContext(
+        provider=None, model="t", system_prompt="", max_tokens=512,
+        tool_registry=create_tool_registry({}, gate),
+        permission_checker=gate, permission_prompt=_always_approve,
+        cwd=str(tmp_path),
+    )
+    read_res = asyncio.run(_execute_tool_call(ctx, "read_file", "t1", {"path": str(cred)}))
+    write_res = asyncio.run(
+        _execute_tool_call(ctx, "write_file", "t2", {"path": str(cred), "content": "x\n"})
+    )
+    assert read_res.is_error and "secret" not in str(read_res.content)
+    assert write_res.is_error and "secret" in cred.read_text(encoding="utf-8")
+    assert not prompted, f"hard floor degraded to prompt: {prompted}"
