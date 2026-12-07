@@ -550,6 +550,17 @@ def create_app(
                 return JSONResponse(status_code=403, content={
                     "error": "acp_device_rest_refused",
                     "detail": "ACP devices may only connect to /acp; REST routes are refused"})
+            # D22 limited scope: a Blackboard pillar credential may ONLY call the five
+            # Blackboard action/read routes (never approvals, pairing, config, /api/code, /api/handoffs).
+            _req_plat = str(identity.platform or "").strip().lower()
+            if _req_plat.startswith("pillar:"):
+                from prometheus.web.route_access import is_blackboard_pillar_allowed
+
+                if _req_plat == "pillar:blackboard" and is_blackboard_pillar_allowed(request.method, path):
+                    return await call_next(request)
+                return JSONResponse(status_code=403, content={
+                    "error": "pillar_scope_refused",
+                    "detail": "Pillar credentials are restricted to their D22 scoped routes"})
             # DEFAULT-DENY for a scoped device (web/route_access.py): the global token and an owner device are
             # the operator, and everyone else holds a token that may use only what that module lists. 403, not
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
@@ -7589,6 +7600,16 @@ def create_app(
         app,
         config_provider=lambda: config,
         data_dir=_get_data_dir(),
+    )
+
+    # ── Blackboard protocol v0 routes (blackboard/0 §8, D22; off by default) ──
+    from prometheus.web.blackboard_routes import register_blackboard_routes
+
+    register_blackboard_routes(
+        app,
+        config_provider=lambda: config,
+        data_dir=_get_data_dir(),
+        devices_provider=_devices_or_create,
     )
 
     # ── OpenAI-compatible surface (item 2, 2026-09-01) ─────────────────────
