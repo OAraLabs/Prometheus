@@ -1699,6 +1699,34 @@ mcp:
   # Populated in the live config; empty here.
 hooks: {}
 
+# Local pillars (hooks/1.0, hooks/1.1) — observe-only shadow seam, off by default.
+# A pillar is a locally installed package reached over a stdio NDJSON subprocess
+# transport (e.g. an advisory classifier or local coordination pillar).
+#
+# OBSERVE-ONLY: with `enabled: true` the daemon sends one content-free decision
+# request per model round to the pillar, RECORDS its answer in telemetry.db's
+# `hook_calls` table with `applied = 0`, and never acts on the reply. The turn
+# is byte-identical with the seam on or off; any action a pillar takes goes
+# through the daemon API with its own scoped token, never through the seam reply.
+#
+# `enabled: false` (the shipped default) constructs nothing — no thread, no
+# subprocess, no `hook_calls` table. Example:
+#   pillars:
+#     shadow:
+#       enabled: true
+#       command:
+#         - /path/to/pillar/.venv/bin/python
+#         - -m
+#         - pillar_pkg.serve
+pillars:
+  shadow:
+    enabled: false
+    command: []          # argv that starts the pillar server; required when enabled
+    pillar: instinct     # recorded on every hook_calls row (description only)
+    timeout_s: 2.0       # per-consult deadline; a miss is recorded, never waited on
+    max_queue: 256       # unconsulted requests buffered; a full queue DROPS and counts
+    db_path: null        # where `hook_calls` rows land (null defaults to telemetry.db)
+
 # Blackboard (coordination pillar) — experimental, off by default. The
 # protocol draft is docs/contracts/blackboard.md.
 #
