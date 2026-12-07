@@ -189,11 +189,20 @@ class LCMDescribeTool(BaseTool):
                     ).fetchone()
                 elif in_bot and read_main and bid is not None:
                     exact_bot, prefix_bot = _bot_like_params(bid)
+                    s_trim = "LOWER(LTRIM(s.session_id, char(9, 10, 11, 12, 13, 32)))"
+                    m_trim = "LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32)))"
                     row = conn.execute(
-                        "SELECT COUNT(*) as cnt, MAX(depth) as max_d, "
-                        "SUM(token_count) as tokens "
-                        f"FROM lcm_summaries WHERE (session_id IS NULL OR {trim_col} NOT LIKE 'bot:%' OR {trim_col} = ? OR {trim_col} LIKE ? ESCAPE '\\')",
-                        (exact_bot, prefix_bot),
+                        "SELECT COUNT(*) as cnt, MAX(s.depth) as max_d, "
+                        "SUM(s.token_count) as tokens "
+                        "FROM lcm_summaries s "
+                        f"WHERE (s.session_id IS NULL OR {s_trim} NOT LIKE 'bot:%' OR {s_trim} = ? OR {s_trim} LIKE ? ESCAPE '\\') "
+                        "AND NOT EXISTS ("
+                        "  SELECT 1 FROM lcm_messages m "
+                        f"  WHERE {m_trim} LIKE 'bot:%' "
+                        f"  AND NOT ({m_trim} = ? OR {m_trim} LIKE ? ESCAPE '\\') "
+                        "  AND s.source_message_ids LIKE '%\"' || m.id || '\"%'"
+                        ")",
+                        (exact_bot, prefix_bot, exact_bot, prefix_bot),
                     ).fetchone()
                 else:
                     row = conn.execute(
@@ -219,8 +228,8 @@ class LCMDescribeTool(BaseTool):
         except Exception as exc:
             lines.append(f"  total_summaries:    (error: {exc})")
 
-        # Engine-level stats if available
-        if hasattr(engine, "stats"):
+        # Engine-level stats if available (omitted for isolated bots to avoid cross-session metadata side-channel)
+        if hasattr(engine, "stats") and (not in_bot or read_main):
             stats = engine.stats
             lines.append(f"  total_compactions:  {stats.total_compactions}")
             if stats.last_compaction_at:

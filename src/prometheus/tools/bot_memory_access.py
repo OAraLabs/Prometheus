@@ -20,7 +20,7 @@ without being classified here, or whenever a tool appears in both sets.
 
 from __future__ import annotations
 
-#: Tools that read or write main memory / wiki / LCM / vault / session listings
+#: Tools that read or write main memory / wiki / LCM / vault / session & task listings
 #: and MUST enforce bot context isolation in code.
 MAIN_MEMORY_TOOLS: frozenset[str] = frozenset({
     "lcm_describe",
@@ -29,6 +29,11 @@ MAIN_MEMORY_TOOLS: frozenset[str] = frozenset({
     "lcm_grep",
     "memory",
     "sessions_list",
+    "task_get",
+    "task_list",
+    "task_output",
+    "task_stop",
+    "task_update",
     "vault_read",
     "vault_search",
     "wiki_compile",
@@ -37,7 +42,7 @@ MAIN_MEMORY_TOOLS: frozenset[str] = frozenset({
 })
 
 #: Registered tools that do not access the owner's persistent memory, wiki, or
-#: LCM stores (filesystem/shell/web/task/delegation/media/system utilities).
+#: LCM stores (filesystem/shell/web/task-creation/delegation/media/system utilities).
 #: Note: filesystem & shell tools are bounded by the bot's workspace & SecurityGate;
 #: ``sessions_send`` enforces the separate B-6 no-bot-to-bot messaging rule.
 MEMORY_NEUTRAL_TOOLS: frozenset[str] = frozenset({
@@ -50,7 +55,7 @@ MEMORY_NEUTRAL_TOOLS: frozenset[str] = frozenset({
     "notebook_edit",
     "read_file",
     "write_file",
-    # Agent delegation, messaging, session dispatch, tasks, cron, blackboard
+    # Agent delegation, messaging, session dispatch, task creation, cron, blackboard
     "agent",
     "ask_user",
     "bb_merge",
@@ -61,11 +66,6 @@ MEMORY_NEUTRAL_TOOLS: frozenset[str] = frozenset({
     "sessions_send",
     "sessions_spawn",
     "task_create",
-    "task_get",
-    "task_list",
-    "task_output",
-    "task_stop",
-    "task_update",
     "todo_write",
     # Web, browser, media, visualization
     "browser",
@@ -90,3 +90,20 @@ MEMORY_NEUTRAL_TOOLS: frozenset[str] = frozenset({
     "symbiote_status",
     "tool_search",
 })
+
+
+def bot_task_allowed(task: object) -> bool:
+    """Return True iff the active run (owner or bot) may inspect, read, or mutate *task*.
+
+    In a bot run (``is_bot_run_context()``), ONLY tasks whose ``session_id`` belongs to
+    the exact active bot id are visible or controllable. Malformed ``bot:`` runs see nothing.
+    """
+    from prometheus.engine.tool_context import active_bot_id, is_bot_run_context
+    from prometheus.memory.session_kind import bot_id_from_session
+
+    if not is_bot_run_context():
+        return True
+    bid = active_bot_id()
+    if bid is None:
+        return False
+    return bot_id_from_session(getattr(task, "session_id", None)) == bid

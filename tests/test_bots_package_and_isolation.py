@@ -1341,6 +1341,11 @@ EXPECTED_MAIN_MEMORY_TOOLS = frozenset({
     "lcm_grep",
     "memory",
     "sessions_list",
+    "task_get",
+    "task_list",
+    "task_output",
+    "task_stop",
+    "task_update",
     "vault_read",
     "vault_search",
     "wiki_compile",
@@ -1802,3 +1807,200 @@ async def test_b2_b3_owner_facts_invisible_to_isolated_bot_and_read_main_is_read
         set_wiki_linter(None)  # type: ignore[arg-type]
         lcm.close()
         main_store.close()
+
+
+@pytest.mark.asyncio
+async def test_review1_delta_exploits_closed_corrupt_memory_wiki_traversal_tasks_and_ephemeral(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressions for Review #1 delta audit findings:
+    1. Corrupt UTF-8 or symlink in <workspace>/memory/MEMORY.md never fails open to owner boot memory.
+    2. Path traversal / escaping symlinks in <workspace>/memory/wiki/index.md cannot read outside wiki_dir.
+    3. task_list / task_get / task_output / task_stop / task_update confine bot runs to own tasks.
+    4. ephemeral=True bot turns preserve RUN_SESSION so tools remain bot-confined.
+    """
+    from prometheus.context.prompt_assembler import memory_section
+    from prometheus.engine.agent_loop import LoopContext, run_loop
+    from prometheus.engine.messages import ConversationMessage, TextBlock
+    from prometheus.engine.tool_context import APPROVED_CARD, OWNER_APPROVED, is_bot_run_context
+    from prometheus.memory.hermes_memory_tool import MemoryTool, MemoryToolInput, format_memory_for_prompt
+    from prometheus.providers.base import ApiMessageCompleteEvent, ApiTextDeltaEvent
+    from prometheus.tools.builtin import (
+        task_get as task_get_mod,
+        task_list as task_list_mod,
+        task_output as task_output_mod,
+        task_stop as task_stop_mod,
+        task_update as task_update_mod,
+    )
+    from prometheus.tools.builtin.wiki_query import WikiQueryInput, WikiQueryTool
+
+    cfg_dir = tmp_path / "prom_cfg"
+    cfg_dir.mkdir()
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(cfg_dir))
+    owner_secret = "OwnerSuperSecretToken999"
+    (cfg_dir / "MEMORY.md").write_text(f"{owner_secret}\n", encoding="utf-8")
+
+    boot_mem = memory_section(format_memory_for_prompt())
+    assert boot_mem is not None and owner_secret in boot_mem
+
+    bot_ws = tmp_path / "evil_bot_ws"
+    bot_ws.mkdir()
+    manifest = parse_bot_manifest(_valid_manifest_data(bot_ws, id="evil-bot", memory="isolated"))
+    ns = manifest.memory_namespace()
+    ns.memory_dir.mkdir(parents=True, exist_ok=True)
+    ns.wiki_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1a. Corrupt invalid UTF-8 byte in bot MEMORY.md must NOT fail open to boot_mem!
+    ns.memory_md.write_bytes(b"\xff\xfe\x00invalid-utf8")
+
+    async def _run_and_capture(sid: str, *, boot: str | None = boot_mem, check_in_loop: bool = False) -> tuple[str, bool]:
+        captured: list[str] = []
+        bot_ctx_seen = False
+
+        class _CapProv:
+            async def stream_message(self, req: Any) -> Any:
+                nonlocal bot_ctx_seen
+                bot_ctx_seen = is_bot_run_context()
+                captured.append(str(req.system_prompt or ""))
+                yield ApiTextDeltaEvent(text="ok")
+                yield ApiMessageCompleteEvent(
+                    message=ConversationMessage(role="assistant", content=[TextBlock(text="ok")]),
+                    usage=None,
+                    stop_reason="end_turn",
+                )
+
+        loop_ctx = LoopContext(
+            provider=_CapProv(),
+            model="test-model",
+            system_prompt=f"System header.\n\n{boot_mem}",
+            max_tokens=512,
+            boot_memory_prompt=boot,
+            max_turns=1,
+        )
+        msg = ConversationMessage(role="user", content=[TextBlock(text="hi")])
+        async for _ev, _u in run_loop(loop_ctx, [msg], session_id=sid):
+            pass
+        return captured[0], bot_ctx_seen
+
+    guard = BotRunGuard()
+
+    async def _check_corrupt_and_symlink(sid: str, _mt: int) -> None:
+        p1, _ = await _run_and_capture(sid, boot=boot_mem)
+        assert owner_secret not in p1
+        # Even if boot_memory_prompt was None, inline # Memory block is stripped.
+        p2, _ = await _run_and_capture(sid, boot=None)
+        assert owner_secret not in p2
+
+        # 1b. Symlink MEMORY.md -> owner's MEMORY.md is refused for both prompt and MemoryTool.
+        ns.memory_md.unlink()
+        ns.memory_md.symlink_to(cfg_dir / "MEMORY.md")
+        p3, _ = await _run_and_capture(sid, boot=boot_mem)
+        assert owner_secret not in p3
+        mt = MemoryTool()
+        tool_ctx = ToolExecutionContext(cwd=str(bot_ws))
+        listed = await mt.execute(MemoryToolInput(operation="list", target="memory"), tool_ctx)
+        assert owner_secret not in listed.output
+        t_app = OWNER_APPROVED.set(True)
+        t_card = APPROVED_CARD.set("dummy")
+        try:
+            wr = await mt.execute(MemoryToolInput(operation="add", target="memory", entry="SymlinkAttempt"), tool_ctx)
+        finally:
+            OWNER_APPROVED.reset(t_app)
+            APPROVED_CARD.reset(t_card)
+        assert wr.is_error is True
+        assert "SymlinkAttempt" not in (cfg_dir / "MEMORY.md").read_text(encoding="utf-8")
+
+        # 2. wiki_query path traversal via index.md (absolute, relative .., and symlink) is blocked.
+        link_page = ns.wiki_dir / "escaped.md"
+        link_page.symlink_to(cfg_dir / "MEMORY.md")
+        (ns.wiki_dir / "index.md").write_text(
+            "\n".join([
+                f"- [AbsSecret]({cfg_dir / 'MEMORY.md'}) — secret",
+                "- [RelSecret](../../../prom_cfg/MEMORY.md) — secret",
+                "- [SymSecret](escaped.md) — secret",
+            ]),
+            encoding="utf-8",
+        )
+        wq = await WikiQueryTool().execute(WikiQueryInput(query="secret"), tool_ctx)
+        assert owner_secret not in wq.output
+
+    await guard.run(manifest, _check_corrupt_and_symlink)
+
+    # 3. All 5 task tools confine bot runs strictly to own tasks.
+    owner_task = SimpleNamespace(
+        id="t-owner", type="shell", status="running", description=owner_secret,
+        cwd=str(cfg_dir), command="echo secret", return_code=None, metadata={}, session_id="desktop:main",
+    )
+    own_task = SimpleNamespace(
+        id="t-own", type="shell", status="running", description="BotOwnTask",
+        cwd=str(bot_ws), command="echo hi", return_code=None, metadata={}, session_id="bot:evil-bot:main",
+    )
+
+    class _FakeTM:
+        def list_tasks(self, status: str | None = None) -> list[Any]:
+            del status
+            return [owner_task, own_task]
+
+        def get_task(self, tid: str) -> Any:
+            return {"t-owner": owner_task, "t-own": own_task}.get(tid)
+
+        def read_task_output(self, tid: str, max_bytes: int = 12000) -> str:
+            del max_bytes
+            return owner_secret if tid == "t-owner" else "bot-output"
+
+        async def stop_task(self, tid: str) -> Any:
+            return self.get_task(tid)
+
+        def update_task(self, tid: str, **kwargs: Any) -> Any:
+            del kwargs
+            return self.get_task(tid)
+
+    ftm = _FakeTM()
+    for mod in (task_list_mod, task_get_mod, task_output_mod, task_stop_mod, task_update_mod):
+        monkeypatch.setattr(mod, "get_task_manager", lambda: ftm)
+
+    tool_ctx = ToolExecutionContext(cwd=str(bot_ws))
+    with bot_run_context("evil-bot", memory_scope=ns.to_scope()):
+        tl = await task_list_mod.TaskListTool().execute(task_list_mod.TaskListToolInput(), tool_ctx)
+        assert owner_secret not in tl.output and "BotOwnTask" in tl.output
+        assert (await task_get_mod.TaskGetTool().execute(task_get_mod.TaskGetToolInput(task_id="t-owner"), tool_ctx)).is_error is True
+        assert (await task_get_mod.TaskGetTool().execute(task_get_mod.TaskGetToolInput(task_id="t-own"), tool_ctx)).is_error is False
+        assert (await task_output_mod.TaskOutputTool().execute(task_output_mod.TaskOutputToolInput(task_id="t-owner"), tool_ctx)).is_error is True
+        assert "bot-output" in (await task_output_mod.TaskOutputTool().execute(task_output_mod.TaskOutputToolInput(task_id="t-own"), tool_ctx)).output
+        assert (await task_stop_mod.TaskStopTool().execute(task_stop_mod.TaskStopToolInput(task_id="t-owner"), tool_ctx)).is_error is True
+        assert (await task_update_mod.TaskUpdateTool().execute(task_update_mod.TaskUpdateToolInput(task_id="t-owner", description="pwn"), tool_ctx)).is_error is True
+
+    # 4. Ephemeral bot turn (without outer bot_run_context) keeps RUN_SESSION set -> is_bot_run_context() is True!
+    loop_ctx_eph = LoopContext(
+        provider=SimpleNamespace(),
+        model="test-model",
+        system_prompt=f"System.\n\n{boot_mem}",
+        max_tokens=256,
+        boot_memory_prompt=boot_mem,
+        max_turns=1,
+    )
+    seen_in_eph = False
+
+    class _EphProv:
+        async def stream_message(self, req: Any) -> Any:
+            nonlocal seen_in_eph
+            seen_in_eph = is_bot_run_context()
+            assert owner_secret not in str(req.system_prompt or "")
+            yield ApiTextDeltaEvent(text="ok")
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text="ok")]),
+                usage=None,
+                stop_reason="end_turn",
+            )
+
+    loop_ctx_eph.provider = _EphProv()
+    # Mark session as ephemeral via LoopContext.ephemeral_checker so run_loop enters ephemeral=True branch.
+    loop_ctx_eph.ephemeral_checker = lambda _sid: True
+    async for _ev, _u in run_loop(
+        loop_ctx_eph,
+        [ConversationMessage(role="user", content=[TextBlock(text="hello")])],
+        session_id="bot:evil-bot:ephemeral",
+    ):
+        pass
+    assert seen_in_eph is True

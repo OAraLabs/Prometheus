@@ -100,7 +100,26 @@ class WikiQueryTool(BaseTool):
         else:
             roots = [(get_wiki_root(), True)]
 
-        existing_roots = [(r, is_main) for r, is_main in roots if (r / "index.md").exists()]
+        def _confined_wiki_file(root_dir: Path, rel: str) -> Path | None:
+            """Resolve *rel* strictly inside *root_dir* (blocks absolute paths, `..`, and escaping symlinks)."""
+            raw_p = Path(rel)
+            if raw_p.is_absolute():
+                return None
+            try:
+                root_resolved = root_dir.resolve()
+                candidate = (root_dir / raw_p).resolve()
+                candidate.relative_to(root_resolved)
+                if not candidate.is_file():
+                    return None
+                return candidate
+            except (OSError, ValueError, RuntimeError):
+                return None
+
+        existing_roots: list[tuple[Path, Path, bool]] = []
+        for r, is_main in roots:
+            idx_path = _confined_wiki_file(r, "index.md")
+            if idx_path is not None and not (r / "index.md").is_symlink():
+                existing_roots.append((r, idx_path, is_main))
         if not existing_roots:
             if in_bot:
                 return ToolResult(output="No relevant wiki pages found for this query.")
@@ -111,10 +130,14 @@ class WikiQueryTool(BaseTool):
 
         query_words = set(arguments.query.lower().split())
 
-        # Score each entry across the allowed root(s) by keyword overlap
-        scored: list[tuple[int, str, str, Path, bool]] = []
-        for root_dir, is_main in existing_roots:
-            index_text = (root_dir / "index.md").read_text(encoding="utf-8")
+        # Score each entry across the allowed root(s) by keyword overlap.
+        # Confine every index entry to its root_dir BEFORE reading or inspecting it.
+        scored: list[tuple[int, str, Path, bool]] = []
+        for root_dir, idx_path, is_main in existing_roots:
+            try:
+                index_text = idx_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
             for line in index_text.splitlines():
                 m = re.match(r"^- \[(.+?)\]\((.+?)\)\s*(?:—\s*(.*))?$", line)
                 if not m:
@@ -123,7 +146,9 @@ class WikiQueryTool(BaseTool):
                 entry_words = set((name + " " + summary).lower().split())
                 overlap = len(query_words & entry_words)
                 if overlap > 0:
-                    scored.append((overlap, name, rel_path, root_dir, is_main))
+                    safe_page = _confined_wiki_file(root_dir, rel_path)
+                    if safe_page is not None:
+                        scored.append((overlap, name, safe_page, is_main))
 
         if not scored:
             return ToolResult(output="No relevant wiki pages found for this query.")
@@ -132,17 +157,15 @@ class WikiQueryTool(BaseTool):
         # ahead of ambient pages), then by keyword overlap. This is priority
         # WITHIN the size budget below — not an exemption from it.
         scored.sort(
-            key=lambda t: (_page_is_manual(t[3] / t[2]), t[0]),
+            key=lambda t: (_page_is_manual(t[2]), t[0]),
             reverse=True,
         )
         top = scored[:5]
 
         # Resolve which of the top-ranked entries actually have page files.
-        candidates: list[tuple[str, Path, bool]] = []
-        for _score, name, rel_path, root_dir, is_main in top:
-            page_path = root_dir / rel_path
-            if page_path.exists():
-                candidates.append((name, page_path, is_main))
+        candidates: list[tuple[str, Path, bool]] = [
+            (name, page_path, is_main) for _score, name, page_path, is_main in top
+        ]
 
         if not candidates:
             return ToolResult(output="Found index entries but page files are missing.")
@@ -158,7 +181,11 @@ class WikiQueryTool(BaseTool):
         truncated = False
         read_any_main = False
         for name, page_path, is_main in candidates:
-            block = f"### {name}\n{page_path.read_text(encoding='utf-8')}"
+            try:
+                page_text = page_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            block = f"### {name}\n{page_text}"
             sep_cost = len(separator) if content_parts else 0
             if used + sep_cost + len(block) <= page_budget:
                 content_parts.append(block)

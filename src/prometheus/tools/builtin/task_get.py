@@ -28,8 +28,11 @@ class TaskGetTool(BaseTool):
 
     async def execute(self, arguments: TaskGetToolInput, context: ToolExecutionContext) -> ToolResult:
         del context
+        from prometheus.engine.tool_context import is_bot_run_context
+        from prometheus.tools.bot_memory_access import bot_task_allowed
+
         task = get_task_manager().get_task(arguments.task_id)
-        if task is None:
+        if task is None or (is_bot_run_context() and not bot_task_allowed(task)):
             return ToolResult(output=f"No task found with ID: {arguments.task_id}", is_error=True)
         lines = [
             f"id:          {task.id}",

@@ -1773,7 +1773,17 @@ async def run_loop(
     # and for a nested subagent run, whose registry the spawner already cut to its parent's profile).
     from prometheus.config.profiles import RUN_PROFILE as _RUN_PROFILE
     _profile_token = _RUN_PROFILE.set(None)
-    _session_token = _RUN_SESSION.set(None if ephemeral else recorded_session_id)
+    from prometheus.memory.session_kind import is_bot_session as _is_bot_sid
+
+    # B-2: preserve a bot session id on RUN_SESSION even during ephemeral turns
+    # so every tool and SecurityGate remains bot-confined throughout the turn.
+    _bot_sid = (
+        session_id if _is_bot_sid(session_id)
+        else (recorded_session_id if _is_bot_sid(recorded_session_id) else None)
+    )
+    _session_token = _RUN_SESSION.set(
+        _bot_sid if (ephemeral and _bot_sid) else (None if ephemeral else recorded_session_id)
+    )
     # Delegation chain (blackboard protocol §10): publish who acts and who
     # granted, ONLY when the context carries them (the surface sets them
     # only when blackboard.delegation_chain.enabled is true). None otherwise
@@ -2231,23 +2241,56 @@ async def _run_loop(
     )
     if _in_bot_run:
         # B-2 / B-3: in a bot run, the system prompt's memory section is ALWAYS
-        # the bot's own namespace (or empty for an unscoped/malformed bot) —
-        # NEVER the owner's MEMORY.md / USER.md, even when memory_prompt_builder is None.
+        # the bot's own namespace (or empty for an unscoped/malformed/unreadable bot) —
+        # NEVER the owner's MEMORY.md / USER.md, even when memory_prompt_builder is None
+        # or the bot's own memory file is corrupt/unreadable (never fail open to boot memory).
         def _bot_memory_builder() -> str:
             if _hold is not None or _malformed_bot_session:
                 return ""
             scope = _active_bot_memory_scope()
             if scope is None:
                 return ""
-            from prometheus.context.prompt_assembler import memory_section
-            from prometheus.memory.hermes_memory_tool import format_memory_files_for_prompt
+            try:
+                from prometheus.context.prompt_assembler import memory_section
+                from prometheus.memory.hermes_memory_tool import format_memory_files_for_prompt
 
-            body = format_memory_files_for_prompt(scope.memory_md, scope.user_md)
-            return memory_section(body) or ""
+                body = format_memory_files_for_prompt(
+                    scope.memory_md,
+                    scope.user_md,
+                    confined_dir=scope.memory_dir,
+                )
+                return memory_section(body) or ""
+            except Exception:
+                log.warning(
+                    "bot memory_prompt_builder failed for bot %r — failing closed with empty memory section",
+                    scope.bot_id,
+                    exc_info=True,
+                )
+                return ""
 
-        active_system_prompt = _refresh_memory_section(
-            active_system_prompt, context.boot_memory_prompt, _bot_memory_builder,
-        )
+        _bot_mem = _bot_memory_builder()
+        if context.boot_memory_prompt and context.boot_memory_prompt in active_system_prompt:
+            active_system_prompt = _refresh_memory_section(
+                active_system_prompt, context.boot_memory_prompt, lambda: _bot_mem,
+            )
+        else:
+            # Defense-in-depth when boot_memory_prompt was not supplied: strip any inline
+            # owner ``# Memory`` block before optionally inserting the bot's own section.
+            import re as _re
+
+            active_system_prompt = _re.sub(
+                r"(?:\n\n)?# Memory\n.*?(?=\n\n# |\n\n"
+                + _re.escape(SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+                + r"|\Z)",
+                "",
+                active_system_prompt,
+                count=1,
+                flags=_re.DOTALL,
+            )
+            if _bot_mem:
+                active_system_prompt = _refresh_memory_section(
+                    active_system_prompt, None, lambda: _bot_mem,
+                )
     elif context.memory_prompt_builder is not None and _hold is None:
         active_system_prompt = _refresh_memory_section(
             active_system_prompt, context.boot_memory_prompt, context.memory_prompt_builder,

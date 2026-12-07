@@ -293,11 +293,49 @@ def get_user_store() -> FileMemoryStore:
     return FileMemoryStore(_get_user_path(), _USER_MAX_CHARS)
 
 
-def format_memory_files_for_prompt(memory_path: Path, user_path: Path) -> str:
-    """Return formatted prompt memory from explicit *memory_path* and *user_path* files."""
-    memory_section = FileMemoryStore(memory_path, _MEMORY_MAX_CHARS).format_for_prompt("Memory")
-    user_section = FileMemoryStore(user_path, _USER_MAX_CHARS).format_for_prompt("User Model")
-    parts = [s for s in [memory_section, user_section] if s]
+def _safe_bot_memory_path(memory_dir: Path, target_path: Path) -> Path | None:
+    """Resolve *target_path* and verify it is not a symlink escaping *memory_dir*."""
+    try:
+        if target_path.is_symlink():
+            return None
+        root_resolved = memory_dir.resolve()
+        target_resolved = target_path.resolve()
+        target_resolved.relative_to(root_resolved)
+        if target_resolved.exists() and not target_resolved.is_file():
+            return None
+        return target_resolved
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def format_memory_files_for_prompt(
+    memory_path: Path,
+    user_path: Path,
+    *,
+    confined_dir: Path | None = None,
+) -> str:
+    """Return formatted prompt memory from explicit *memory_path* and *user_path* files.
+
+    When *confined_dir* is provided (bot runs), symlinks or paths resolving outside
+    *confined_dir* and unreadable/corrupt files are skipped (fail closed to empty).
+    """
+    parts: list[str] = []
+    for path, limit, heading in (
+        (memory_path, _MEMORY_MAX_CHARS, "Memory"),
+        (user_path, _USER_MAX_CHARS, "User Model"),
+    ):
+        effective = path
+        if confined_dir is not None:
+            safe = _safe_bot_memory_path(confined_dir, path)
+            if safe is None:
+                continue
+            effective = safe
+        try:
+            section = FileMemoryStore(effective, limit).format_for_prompt(heading)
+        except (OSError, UnicodeDecodeError):
+            continue
+        if section:
+            parts.append(section)
     return "\n".join(parts)
 
 
@@ -313,7 +351,11 @@ def format_memory_for_prompt() -> str:
         scope = active_bot_memory_scope()
         if scope is None:
             return ""
-        return format_memory_files_for_prompt(scope.memory_md, scope.user_md)
+        return format_memory_files_for_prompt(
+            scope.memory_md,
+            scope.user_md,
+            confined_dir=scope.memory_dir,
+        )
     memory_section = get_memory_store().format_for_prompt("Memory")
     user_section = get_user_store().format_for_prompt("User Model")
     parts = [s for s in [memory_section, user_section] if s]
@@ -464,9 +506,12 @@ class MemoryTool(BaseTool):
             scope = active_bot_memory_scope()
             if scope is None:
                 return None  # execute() refuses unscoped/malformed bots without reading owner files
-            path = scope.memory_md if arguments.target == "memory" else scope.user_md
+            raw_path = scope.memory_md if arguments.target == "memory" else scope.user_md
+            safe_path = _safe_bot_memory_path(scope.memory_dir, raw_path)
+            if safe_path is None:
+                return None
             max_chars = _MEMORY_MAX_CHARS if arguments.target == "memory" else _USER_MAX_CHARS
-            store = FileMemoryStore(path, max_chars)
+            store = FileMemoryStore(safe_path, max_chars)
             return _card(arguments, store.read_entries(), store._max_chars, label)
         store = get_memory_store() if arguments.target == "memory" else get_user_store()
         return _card(arguments, store.read_entries(), store._max_chars, label)
@@ -503,9 +548,15 @@ class MemoryTool(BaseTool):
             if arguments.operation == "list":
                 if bot_scope is None:
                     return ToolResult(output="(no entries)")
-                bot_path = bot_scope.memory_md if arguments.target == "memory" else bot_scope.user_md
+                bot_raw = bot_scope.memory_md if arguments.target == "memory" else bot_scope.user_md
+                bot_safe = _safe_bot_memory_path(bot_scope.memory_dir, bot_raw)
                 bot_max = _MEMORY_MAX_CHARS if arguments.target == "memory" else _USER_MAX_CHARS
-                entries = list(FileMemoryStore(bot_path, bot_max).list_entries())
+                entries: list[str] = []
+                if bot_safe is not None:
+                    try:
+                        entries.extend(FileMemoryStore(bot_safe, bot_max).list_entries())
+                    except (OSError, UnicodeDecodeError):
+                        pass
                 if bot_scope.can_read_main_memory:
                     main_store = get_memory_store() if arguments.target == "memory" else get_user_store()
                     entries.extend(main_store.list_entries())
@@ -516,9 +567,15 @@ class MemoryTool(BaseTool):
             # Bot writes NEVER touch the owner's MEMORY.md / USER.md — strictly confined to bot_scope.
             assert bot_scope is not None
             bot_scope.memory_dir.mkdir(parents=True, exist_ok=True)
-            bot_path = bot_scope.memory_md if arguments.target == "memory" else bot_scope.user_md
+            bot_raw = bot_scope.memory_md if arguments.target == "memory" else bot_scope.user_md
+            bot_safe = _safe_bot_memory_path(bot_scope.memory_dir, bot_raw)
+            if bot_safe is None:
+                return ToolResult(
+                    output="Not saved: bot memory file path escapes bot memory directory.",
+                    is_error=True,
+                )
             bot_max = _MEMORY_MAX_CHARS if arguments.target == "memory" else _USER_MAX_CHARS
-            store = FileMemoryStore(bot_path, bot_max)
+            store = FileMemoryStore(bot_safe, bot_max)
         else:
             store = get_memory_store() if arguments.target == "memory" else get_user_store()
 

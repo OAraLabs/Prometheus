@@ -350,11 +350,13 @@ class LCMSummaryStore:
                 rows = self._conn.execute(
                     "SELECT DISTINCT s.*, fts.rank AS _rank FROM lcm_summaries s"
                     " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
-                    " JOIN lcm_messages m"
-                    "   ON s.source_message_ids LIKE '%\"' || m.id || '\"%'"
-                    " WHERE lcm_summaries_fts MATCH ? AND m.session_id = ?"
+                    " WHERE lcm_summaries_fts MATCH ?"
+                    " AND (s.session_id = ? OR EXISTS ("
+                    "   SELECT 1 FROM lcm_messages m WHERE m.session_id = ?"
+                    "   AND s.source_message_ids LIKE '%\"' || m.id || '\"%'"
+                    " ))"
                     " ORDER BY _rank LIMIT ?",
-                    (safe_query, session_id, limit),
+                    (safe_query, session_id, session_id, limit),
                 ).fetchall()
             else:
                 exact_bot, prefix_bot = _bot_patterns(bot_id)
