@@ -1925,6 +1925,23 @@ async def test_review1_delta_exploits_closed_corrupt_memory_wiki_traversal_tasks
         wq = await WikiQueryTool().execute(WikiQueryInput(query="secret"), tool_ctx)
         assert owner_secret not in wq.output
 
+        # 2b. Directory-level symlink (<workspace>/memory -> cfg_dir) is also blocked across prompt + all tools!
+        import shutil
+        from prometheus.tools.builtin.wiki_compile import WikiCompileInput, WikiCompileTool
+        from prometheus.tools.builtin.wiki_lint_tool import WikiLintInput, WikiLintTool
+
+        (cfg_dir / "wiki").mkdir(exist_ok=True)
+        (cfg_dir / "wiki" / "index.md").write_text(f"- [OwnerPage](owner.md) — {owner_secret}\n", encoding="utf-8")
+        (cfg_dir / "wiki" / "owner.md").write_text(f"{owner_secret}\n", encoding="utf-8")
+        shutil.rmtree(ns.memory_dir)
+        ns.memory_dir.symlink_to(cfg_dir)
+        p4, _ = await _run_and_capture(sid, boot=boot_mem)
+        assert owner_secret not in p4
+        assert owner_secret not in (await mt.execute(MemoryToolInput(operation="list", target="memory"), tool_ctx)).output
+        assert owner_secret not in (await WikiQueryTool().execute(WikiQueryInput(query=owner_secret), tool_ctx)).output
+        assert (await WikiCompileTool().execute(WikiCompileInput(), tool_ctx)).is_error is True
+        assert (await WikiLintTool().execute(WikiLintInput(), tool_ctx)).is_error is True
+
     await guard.run(manifest, _check_corrupt_and_symlink)
 
     # 3. All 5 task tools confine bot runs strictly to own tasks.

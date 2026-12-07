@@ -94,7 +94,10 @@ class WikiQueryTool(BaseTool):
         if in_bot:
             if bot_scope is None:
                 return ToolResult(output="No relevant wiki pages found for this query.")
-            roots: list[tuple[Path, bool]] = [(bot_scope.wiki_dir, False)]
+            roots: list[tuple[Path, bool]] = []
+            safe_bot_wiki = bot_scope.safe_path(bot_scope.wiki_dir)
+            if safe_bot_wiki is not None:
+                roots.append((safe_bot_wiki, False))
             if bot_scope.can_read_main_memory:
                 roots.append((get_wiki_root(), True))
         else:
@@ -225,7 +228,10 @@ class WikiQueryTool(BaseTool):
         ):
             if in_bot:
                 if bot_scope is not None and not read_any_main:
-                    self._file_back(bot_scope.wiki_dir, arguments.query, combined)
+                    safe_wiki = bot_scope.safe_path(bot_scope.wiki_dir)
+                    safe_queries = bot_scope.safe_path(bot_scope.wiki_dir / "queries")
+                    if safe_wiki is not None and safe_queries is not None:
+                        self._file_back(safe_wiki, arguments.query, combined)
             else:
                 self._file_back(get_wiki_root(), arguments.query, combined)
 

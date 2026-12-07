@@ -65,11 +65,17 @@ class WikiLintTool(BaseTool):
                     is_error=True,
                 )
             if not bot_scope.can_read_main_memory:
-                if not bot_scope.wiki_dir.exists():
+                safe_wiki = bot_scope.safe_path(bot_scope.wiki_dir)
+                if safe_wiki is None:
+                    return ToolResult(
+                        output="wiki_lint refused: bot wiki path escapes bot workspace.",
+                        is_error=True,
+                    )
+                if not safe_wiki.exists():
                     return ToolResult(output="No wiki pages found in bot workspace.")
                 from prometheus.sentinel.wiki_lint import WikiLinter
 
-                bot_linter = WikiLinter(wiki_root=bot_scope.wiki_dir)
+                bot_linter = WikiLinter(wiki_root=safe_wiki)
                 result = bot_linter.lint()
                 issues = result.issues
                 if arguments.severity:

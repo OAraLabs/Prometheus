@@ -60,16 +60,23 @@ class WikiCompileTool(BaseTool):
                     output="wiki_compile refused: bot memory namespace is unavailable; bots may never write main wiki.",
                     is_error=True,
                 )
-            if not bot_scope.memory_db.exists():
+            safe_db = bot_scope.safe_path(bot_scope.memory_db, must_be_file=True)
+            safe_wiki = bot_scope.safe_path(bot_scope.wiki_dir)
+            if safe_db is None or safe_wiki is None:
+                return ToolResult(
+                    output="wiki_compile refused: bot memory/wiki path escapes bot workspace.",
+                    is_error=True,
+                )
+            if not safe_db.exists():
                 return ToolResult(output="No new facts to compile.")
             from prometheus.memory.store import MemoryStore
             from prometheus.memory.wiki_compiler import WikiCompiler
 
-            bot_store = MemoryStore(bot_scope.memory_db)
+            bot_store = MemoryStore(safe_db)
             try:
                 bot_compiler = WikiCompiler(
                     bot_store,
-                    wiki_root=bot_scope.wiki_dir,
+                    wiki_root=safe_wiki,
                     allow_bot_id=bot_scope.bot_id,
                 )
                 watermark = bot_compiler.get_watermark()

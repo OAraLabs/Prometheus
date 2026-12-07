@@ -181,6 +181,35 @@ class BotMemoryScope:
         if self.can_write_main_memory:
             raise ValueError("BotMemoryScope.can_write_main_memory must always be False")
 
+    def safe_path(self, target: Path, *, must_be_file: bool = False) -> Path | None:
+        """Resolve *target* anchored strictly under ``self.memory_dir`` (and workspace root).
+
+        Rejects directory-level symlinks (e.g. ``<workspace>/memory -> ~/.prometheus`` or
+        ``<workspace>/memory/wiki -> ~/.prometheus/wiki``) as well as leaf symlinks and
+        paths that escape ``<workspace>/memory``.
+        """
+        try:
+            ws_dir = self.memory_dir.parent
+            if ws_dir.is_symlink() or self.memory_dir.is_symlink() or target.is_symlink():
+                return None
+            ws_root = ws_dir.resolve()
+            mem_resolved = self.memory_dir.resolve()
+            mem_resolved.relative_to(ws_root)
+            # Check every intermediate component between ws_dir and target for symlinks.
+            cur = target
+            while cur != ws_dir and cur != cur.parent:
+                if cur.is_symlink():
+                    return None
+                cur = cur.parent
+            target_resolved = target.resolve()
+            target_resolved.relative_to(mem_resolved)
+            target_resolved.relative_to(ws_root)
+            if must_be_file and target_resolved.exists() and not target_resolved.is_file():
+                return None
+            return target_resolved
+        except (OSError, ValueError, RuntimeError):
+            return None
+
 
 #: Active bot memory namespace for the current run, or ``None`` (non-bot run, or unscoped/malformed bot run).
 RUN_BOT_MEMORY_SCOPE: contextvars.ContextVar[BotMemoryScope | None] = contextvars.ContextVar(

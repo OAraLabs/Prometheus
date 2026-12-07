@@ -294,13 +294,22 @@ def get_user_store() -> FileMemoryStore:
 
 
 def _safe_bot_memory_path(memory_dir: Path, target_path: Path) -> Path | None:
-    """Resolve *target_path* and verify it is not a symlink escaping *memory_dir*."""
+    """Resolve *target_path* strictly inside *memory_dir* (and workspace root), rejecting directory & leaf symlinks."""
     try:
-        if target_path.is_symlink():
+        ws_dir = memory_dir.parent
+        if ws_dir.is_symlink() or memory_dir.is_symlink() or target_path.is_symlink():
             return None
+        ws_root = ws_dir.resolve()
         root_resolved = memory_dir.resolve()
+        root_resolved.relative_to(ws_root)
+        cur = target_path
+        while cur != ws_dir and cur != cur.parent:
+            if cur.is_symlink():
+                return None
+            cur = cur.parent
         target_resolved = target_path.resolve()
         target_resolved.relative_to(root_resolved)
+        target_resolved.relative_to(ws_root)
         if target_resolved.exists() and not target_resolved.is_file():
             return None
         return target_resolved
