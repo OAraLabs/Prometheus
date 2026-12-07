@@ -1094,15 +1094,28 @@ def test_off_by_default_nothing_in_bots_is_imported_at_boot(tmp_path: Path) -> N
     src_root = Path(__file__).resolve().parents[1] / "src" / "prometheus"
     offenders: list[str] = []
     # web/bots_routes.py is the owner-only REST adapter; it may ONLY import
-    # prometheus.bots lazily inside a function body (never at module top level).
+    # prometheus.bots lazily inside a function body (never at module import time,
+    # including inside module-level if/try/with/class blocks).
     lazy_only_adapters = {Path("web") / "bots_routes.py"}
+
+    def _walk_module_scope(node: ast.AST) -> list[ast.AST]:
+        found: list[ast.AST] = []
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            found.append(cur)
+            stack.extend(ast.iter_child_nodes(cur))
+        return found
+
     for py_file in sorted(src_root.rglob("*.py")):
         rel = py_file.relative_to(src_root)
         if rel.parts and rel.parts[0] == "bots":
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         nodes_to_check: list[ast.AST] = (
-            list(tree.body) if rel in lazy_only_adapters else list(ast.walk(tree))
+            _walk_module_scope(tree) if rel in lazy_only_adapters else list(ast.walk(tree))
         )
         for node in nodes_to_check:
             if isinstance(node, ast.Import):

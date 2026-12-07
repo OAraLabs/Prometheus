@@ -133,6 +133,7 @@ class BotRegistry:
         )
         self._config = config
         self._env = env
+        self._lock = threading.Lock()
         self._manifests: dict[str, BotManifest] = {}
         self._errors: dict[str, str] = {}
 
@@ -140,15 +141,29 @@ class BotRegistry:
     def bots_dir(self) -> Path:
         return self._bots_dir
 
-    def reload(self) -> dict[str, BotManifest]:
-        """Discover and validate all bot manifests under ``bots_dir``."""
-        self._manifests = {}
-        self._errors = {}
+    def reload(
+        self,
+        *,
+        config: Mapping[str, Any] | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> dict[str, BotManifest]:
+        """Discover and validate all bot manifests under ``bots_dir`` atomically."""
+        with self._lock:
+            effective_config = config if config is not None else self._config
+            effective_env = env if env is not None else self._env
+
+        new_manifests: dict[str, BotManifest] = {}
+        new_errors: dict[str, str] = {}
         if not self._bots_dir.exists() or not self._bots_dir.is_dir():
-            return {}
+            with self._lock:
+                self._config = effective_config
+                self._env = effective_env
+                self._manifests = new_manifests
+                self._errors = new_errors
+                return {}
 
         bots_root = self._bots_dir.resolve()
-        candidates: list[Path] = []
+        candidates: list[tuple[Path, Path]] = []
         for entry in sorted(self._bots_dir.iterdir()):
             target: Path | None = None
             if entry.is_file() and entry.suffix in (".yaml", ".yml"):
@@ -165,45 +180,62 @@ class BotRegistry:
                 resolved_target = target.resolve()
                 resolved_target.relative_to(bots_root)
             except (OSError, ValueError, RuntimeError):
-                self._errors[str(target)] = (
+                new_errors[str(target)] = (
                     f"manifest path {target} resolves outside bots_dir ({bots_root})"
                 )
                 log.warning("BotRegistry: refused symlink/path outside bots_dir: %s", target)
                 continue
-            candidates.append(target)
+            candidates.append((target, resolved_target))
 
-        for path in candidates:
+        for display_path, resolved_path in candidates:
             try:
                 manifest = load_bot_manifest(
-                    path,
-                    config=self._config,
-                    env=self._env,
+                    resolved_path,
+                    config=effective_config,
+                    env=effective_env,
                     enforce_unattended_plan=True,
                 )
             except BotManifestError as exc:
-                self._errors[str(path)] = str(exc)
-                log.warning("BotRegistry: refused manifest %s: %s", path, exc)
+                new_errors[str(display_path)] = str(exc)
+                log.warning("BotRegistry: refused manifest %s: %s", display_path, exc)
                 continue
-            if manifest.id in self._manifests:
-                self._errors[str(path)] = f"duplicate bot id {manifest.id!r}"
+            if manifest.id in new_manifests:
+                new_errors[str(display_path)] = f"duplicate bot id {manifest.id!r}"
                 log.warning(
                     "BotRegistry: duplicate bot id %r in %s (keeping %s)",
                     manifest.id,
-                    path,
-                    self._manifests[manifest.id].source_path,
+                    display_path,
+                    new_manifests[manifest.id].source_path,
                 )
                 continue
-            self._manifests[manifest.id] = manifest
-        return dict(self._manifests)
+            new_manifests[manifest.id] = manifest
+
+        with self._lock:
+            self._config = effective_config
+            self._env = effective_env
+            self._manifests = new_manifests
+            self._errors = new_errors
+            return dict(self._manifests)
 
     def get(self, bot_id: str) -> BotManifest | None:
-        return self._manifests.get(bot_id)
+        with self._lock:
+            return self._manifests.get(bot_id)
 
     def list_manifests(self) -> list[BotManifest]:
-        return [self._manifests[k] for k in sorted(self._manifests)]
+        with self._lock:
+            return [self._manifests[k] for k in sorted(self._manifests)]
 
     def errors(self) -> dict[str, str]:
-        return dict(self._errors)
+        with self._lock:
+            return dict(self._errors)
+
+    def snapshot(self) -> tuple[list[BotManifest], dict[str, str]]:
+        """Return a consistent ``(manifests, errors)`` snapshot under the lock."""
+        with self._lock:
+            return (
+                [self._manifests[k] for k in sorted(self._manifests)],
+                dict(self._errors),
+            )
 
 
 class BotRunGuard:

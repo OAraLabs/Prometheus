@@ -204,3 +204,89 @@ def test_bots_routes_empty_dir_creates_nothing_and_revokes_orphaned_grants(
 
     # Once neither manifest nor grants exist, DELETE returns 404.
     assert client.delete("/api/bots/deleted-bot/grants", headers=hdr).status_code == 404
+
+
+def test_bots_routes_r1_security_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression suite for R1: strict bot_id validation, caller matrix, live config reload,
+    no prompt/base_url/soul leak, and symlink-outside-bots_dir refusal."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from prometheus.web.server import create_app
+
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path / "config"))
+
+    bots_dir = tmp_path / "bots"
+    _write_bot_yaml(bots_dir, "curator", exposure="internal", memory="isolated", deployment="light")
+
+    # Symlink resolving outside bots_dir must be refused in errors (never loaded).
+    outside_yaml = tmp_path / "outside.yaml"
+    outside_yaml.write_text("id: outside\nname: Outside\n", encoding="utf-8")
+    (bots_dir / "escape.yaml").symlink_to(outside_yaml)
+
+    api_token = "test-bots-r1-owner-token-123456"
+    cfg: dict[str, object] = {
+        "web": {"api_token": api_token},
+        "blackboard": {"routes": {"enabled": True}},
+    }
+    store = DeviceStore(tmp_path / "devices.db")
+    marked_dev = store.mint("marked-tablet", "ios")
+    store.set_computer(marked_dev["id"], True, by="owner")
+
+    gate = SecurityGate()
+    curator_grant = Grant(kind="tool", value="web_fetch", tool_name="web_fetch", scope="session", bot_id="curator")
+    gate.add_grant(curator_grant)
+
+    app = create_app(cfg, device_store=store, approval_queue=ApprovalQueue(security_gate=gate))
+    app.state.bot_registry = BotRegistry(bots_dir=bots_dir, config=cfg)
+
+    client = TestClient(app)
+    op_hdr = {"Authorization": f"Bearer {api_token}"}
+    marked_hdr = {"Authorization": f"Bearer {marked_dev['token']}"}
+
+    # Mint a blackboard pillar token so we prove pillars are also refused 403 on /api/bots*.
+    r_mint = client.post("/api/blackboard/pillars", headers=op_hdr, json={"name": "r1-test-pillar"})
+    assert r_mint.status_code == 201, r_mint.text
+    pillar_hdr = {"Authorization": f"Bearer {r_mint.json()['pillar']['token']}"}
+
+    routes = (
+        ("GET", "/api/bots"),
+        ("POST", "/api/bots/reload"),
+        ("GET", "/api/bots/curator"),
+        ("DELETE", "/api/bots/curator/grants"),
+    )
+    # 1. Unauthenticated -> 401; computer-use-marked scoped device & pillar:blackboard -> 403.
+    for method, path in routes:
+        assert client.request(method, path).status_code == 401
+        assert client.request(method, path, headers=marked_hdr).status_code == 403
+        assert client.request(method, path, headers=pillar_hdr).status_code == 403
+
+    # 2. Crafted bot_id values MUST be rejected 400 (no silent strip/lower normalization!).
+    for bad_id in ("CURATOR", "%20curator%20", "curator%0a", "curator%09", "curator-", "curator_", "None"):
+        assert client.get(f"/api/bots/{bad_id}", headers=op_hdr).status_code == 400, bad_id
+        assert client.delete(f"/api/bots/{bad_id}/grants", headers=op_hdr).status_code == 400, bad_id
+    # curator's grant must still be intact after all crafted DELETE attempts.
+    assert [g.grant_id for g in gate.list_grants()] == [curator_grant.grant_id]
+
+    # 3. Payload never exposes routine prompts, model base_url, or soul path/text;
+    #    symlink outside bots_dir appears in errors, never in bots.
+    r_list = client.get("/api/bots", headers=op_hdr)
+    assert r_list.status_code == 200
+    body = r_list.json()
+    assert [b["id"] for b in body["bots"]] == ["curator"]
+    assert any("escape.yaml" in k for k in body["errors"])
+    bot_obj = body["bots"][0]
+    assert "soul" not in bot_obj
+    assert "base_url" not in bot_obj["model"]
+    assert all("prompt" not in r for r in bot_obj["routines"])
+
+    # 4. Runtime config update (newly denying curator's workspace) takes effect on reload!
+    cfg["security"] = {"denied_paths": [str(bots_dir / "ws-curator")]}
+    r_reloaded = client.post("/api/bots/reload", headers=op_hdr)
+    assert r_reloaded.status_code == 200
+    reloaded_body = r_reloaded.json()
+    assert reloaded_body["bots"] == []
+    assert any("curator.yaml" in k for k in reloaded_body["errors"])
+
+    store.close()

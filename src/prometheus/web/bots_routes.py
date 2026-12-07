@@ -13,7 +13,6 @@ Routes:
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -23,8 +22,7 @@ from fastapi.responses import JSONResponse
 
 from prometheus.config.paths import config_dir_path
 from prometheus.engine import pause as _pause
-
-_BOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+from prometheus.memory.session_kind import BOT_ID_PATTERN
 
 
 def _get_gate(app: FastAPI) -> Any | None:
@@ -135,7 +133,7 @@ def register_bots_routes(
             reg.reload()
             app.state.bot_registry = reg
         elif reload_manifests:
-            reg.reload()
+            reg.reload(config=cfg, env=os.environ)
         ledger = getattr(app.state, "bot_spend_ledger", None)
         if not isinstance(ledger, BotSpendLedger):
             ledger = BotSpendLedger()
@@ -144,6 +142,7 @@ def register_bots_routes(
 
     def _roster_payload(*, reload_manifests: bool) -> dict[str, Any]:
         reg, ledger = _registry_and_ledger(reload_manifests=reload_manifests)
+        manifests, errors = reg.snapshot()
         gate = _get_gate(app)
         paused = _pause.current() is not None
         bots = [
@@ -153,11 +152,11 @@ def register_bots_routes(
                 grants_count=len(_bot_grants(gate, m.id)),
                 paused=paused,
             )
-            for m in reg.list_manifests()
+            for m in manifests
         ]
         return {
             "bots": bots,
-            "errors": reg.errors(),
+            "errors": errors,
             "paused": paused,
             "bots_dir": str(reg.bots_dir),
         }
@@ -172,13 +171,12 @@ def register_bots_routes(
 
     @app.get("/api/bots/{bot_id}")
     async def get_bot(bot_id: str) -> Any:
-        clean_id = (bot_id or "").strip().lower()
-        if not _BOT_ID_RE.fullmatch(clean_id):
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
             return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
         reg, ledger = _registry_and_ledger(reload_manifests=True)
-        manifest = reg.get(clean_id)
+        manifest = reg.get(bot_id)
         if manifest is None:
-            return JSONResponse(status_code=404, content={"error": f"unknown bot: {clean_id!r}"})
+            return JSONResponse(status_code=404, content={"error": f"unknown bot: {bot_id!r}"})
         gate = _get_gate(app)
         paused = _pause.current() is not None
         grants = _bot_grants(gate, manifest.id)
@@ -195,28 +193,27 @@ def register_bots_routes(
 
     @app.delete("/api/bots/{bot_id}/grants")
     async def revoke_bot_grants(bot_id: str) -> Any:
-        clean_id = (bot_id or "").strip().lower()
-        if not _BOT_ID_RE.fullmatch(clean_id):
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
             return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
         reg, _ledger = _registry_and_ledger(reload_manifests=True)
         gate = _get_gate(app)
         matching = (
-            [g for g in gate.list_grants() if getattr(g, "bot_id", None) == clean_id]
+            [g for g in gate.list_grants() if getattr(g, "bot_id", None) == bot_id]
             if gate is not None and hasattr(gate, "list_grants")
             else []
         )
         # Allow revoking orphaned grants even if the bot manifest was removed or broken.
-        if reg.get(clean_id) is None and not matching:
-            return JSONResponse(status_code=404, content={"error": f"unknown bot: {clean_id!r}"})
+        if reg.get(bot_id) is None and not matching:
+            return JSONResponse(status_code=404, content={"error": f"unknown bot: {bot_id!r}"})
         if gate is None:
-            return {"ok": True, "bot_id": clean_id, "revoked_count": 0, "revoked_ids": []}
+            return {"ok": True, "bot_id": bot_id, "revoked_count": 0, "revoked_ids": []}
         revoked_ids: list[str] = []
         for g in matching:
             if gate.remove_grant(g.grant_id):
                 revoked_ids.append(g.grant_id)
         return {
             "ok": True,
-            "bot_id": clean_id,
+            "bot_id": bot_id,
             "revoked_count": len(revoked_ids),
             "revoked_ids": revoked_ids,
         }
