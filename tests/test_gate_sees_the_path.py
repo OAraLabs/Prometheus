@@ -451,6 +451,13 @@ _DIRECT_EVALUATE_TESTS: dict[str, str] = {
         "and validate_workspace_path. Registered, not exempted: if that file "
         "stops calling evaluate directly this entry fails as stale."
     ),
+    "test_bots_package_and_isolation.py": (
+        "WP-X.48 / B-1 per-bot Grant scoping: direct evaluate(file_path=…) calls unit-test "
+        "SecurityGate's bot_id grant matching across owner, bot-a, bot-b, and malformed bot: "
+        "contexts; the subject is Grant.bot_id isolation inside SecurityGate.evaluate itself, "
+        "not whether a caller delivers a path (covered here through _execute_tool_call). "
+        "Registered, not exempted: if that file stops calling evaluate directly this entry fails as stale."
+    ),
 }
 
 

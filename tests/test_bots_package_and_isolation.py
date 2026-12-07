@@ -639,7 +639,7 @@ async def test_b1_and_1014_approval_queue_keeps_acp_once_only_critical_refused_a
     queues = ApprovalQueues(queue)
 
     acp_approver = _approver.acp_client("dev-editor", "Zed")
-    beacon_approver = _approver.Approver("device", "phone-1", "Beacon")
+    beacon_approver = _approver.Approver(_approver.DEVICE, "phone-1", "Beacon")
 
     # 1. Bot's extra_critical action is marked critical and REFUSED over ACP (D13 + B-4).
     extra = CriticalRules(tools=("custom_publish",))
