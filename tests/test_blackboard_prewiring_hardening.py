@@ -990,8 +990,12 @@ async def test_review1_b1_b2_b3_direct_bb_merge_mission_md_pin_and_toctou(
     monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     monkeypatch.setattr(bb_conf, "outside_agent_preflight", lambda: (True, "test-mock-floor"))
 
-    # B1: LLM-facing BbMergeInput must NOT expose expected_roadmap_sha256.
+    # B1: LLM-facing BbMergeInput must NOT expose expected_roadmap_sha256, and daemon pin-store wiring imports cleanly.
+    from prometheus.config.paths import data_dir_path
+
     assert "expected_roadmap_sha256" not in BbMergeInput.model_fields
+    daemon_bb_tool = BbMergeTool(pin_store=MissionPinStore(data_dir_path() / "blackboard_pins.json"))
+    assert daemon_bb_tool._pin_store is not None
 
     repo = _make_repo(tmp_path, "r1_repo")
     api_token = "test-r1-owner-token-1234567890"

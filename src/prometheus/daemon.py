@@ -1182,7 +1182,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
 
         if merge_tool_enabled(config):
             from prometheus.blackboard.pins import MissionPinStore
-            from prometheus.config.defaults import data_dir_path
+            from prometheus.config.paths import data_dir_path
 
             registry.register(
                 BbMergeTool(pin_store=MissionPinStore(data_dir_path() / "blackboard_pins.json"))
