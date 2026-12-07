@@ -357,7 +357,33 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/handoffs/{handoff_id}/cancel"),
     ("GET", "/api/handoffs/egress/{project_id}"),
     ("PUT", "/api/handoffs/egress/{project_id}"),
+    # /api/blackboard (blackboard/0 §8: refused to scoped phones; D22 pillars get BLACKBOARD_PILLAR_ALLOWED only)
+    ("GET", "/api/blackboard/board"),
+    ("POST", "/api/blackboard/run"),
+    ("POST", "/api/blackboard/merge"),
+    ("POST", "/api/blackboard/interpretations"),
+    ("POST", "/api/blackboard/escalate"),
+    ("POST", "/api/blackboard/missions"),
+    ("POST", "/api/blackboard/missions/{mission_id}/amend"),
+    ("POST", "/api/blackboard/pillars"),
+    ("DELETE", "/api/blackboard/pillars/{pillar_id}"),
 })
+
+#: D22 limited scope for a Blackboard coordination pillar credential (``platform == "pillar:blackboard"``).
+#: Default-deny everywhere else: can never approve anything, pair devices, touch config,
+#: amend roadmaps, call ``/api/code`` or ``/api/handoffs``, or open WebSocket / ACP.
+BLACKBOARD_PILLAR_ALLOWED: frozenset[tuple[str, str]] = frozenset({
+    ("GET", "/api/blackboard/board"),
+    ("POST", "/api/blackboard/run"),
+    ("POST", "/api/blackboard/merge"),
+    ("POST", "/api/blackboard/interpretations"),
+    ("POST", "/api/blackboard/escalate"),
+})
+
+
+def is_blackboard_pillar_allowed(method: str, path: str) -> bool:
+    """May a ``pillar:blackboard`` credential call *method* *path*? (D22 default-deny)."""
+    return _listed(BLACKBOARD_PILLAR_ALLOWED, method, path)
 
 
 def _listed(table: frozenset[tuple[str, str]], method: str, path: str) -> bool:

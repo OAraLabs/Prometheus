@@ -550,10 +550,12 @@ class DeviceStore:
         did it (an approver label). False for an unknown or revoked id;
         ValueError for marking a device held to a profile."""
         live = self._conn.execute(
-            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL",
+            "SELECT platform FROM api_devices WHERE id = ? AND revoked_at IS NULL",
             (device_id,)).fetchone()
         if live is None:
             return False
+        if on and str(live[0] or "").startswith("pillar:"):
+            raise ValueError(f"pillar credential {device_id} cannot be marked for computer use (D22)")
         if on and self.device_profile(device_id):
             # A held device stays off the desktop: the hold limits what its runs may do, and the computer-use
             # door is a runner of its own that no profile reaches.
@@ -884,6 +886,8 @@ class DeviceStore:
         """
         if not by:
             raise ValueError("an owner device must say who marked it (by=)")
+        if str(platform or "").startswith("pillar:"):
+            raise ValueError("pillar credentials cannot be minted as owner devices (D22)")
         sources = tuple(replaces)
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS owner_devices (
