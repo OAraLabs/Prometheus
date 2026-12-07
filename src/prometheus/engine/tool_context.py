@@ -170,6 +170,15 @@ def active_bot_id() -> str | None:
     return bot_id_from_session(RUN_SESSION.get())
 
 
+def is_bot_run_context() -> bool:
+    """True whenever the current run belongs to a bot (fail-closed on malformed ``bot:`` ids)."""
+    if RUN_BOT_ID.get():
+        return True
+    from prometheus.memory.session_kind import is_bot_session
+
+    return is_bot_session(RUN_SESSION.get())
+
+
 @contextlib.contextmanager
 def bot_run_context(bot_id: str, extra_critical: Any = None) -> Iterator[None]:
     """Scope the enclosed block to *bot_id* and optional additive *extra_critical* rules."""

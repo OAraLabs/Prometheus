@@ -615,3 +615,515 @@ async def test_b6_pause_everything_and_limits_and_registry(tmp_path: Path) -> No
             await task
     finally:
         engine_pause.install(None)
+
+
+# ---------------------------------------------------------------------------
+# Combined #1014 + #1018 approval_queue.py invariants + fail-closed edge cases
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_b1_and_1014_approval_queue_keeps_acp_once_only_critical_refused_and_per_bot_grants(
+    tmp_path: Path,
+) -> None:
+    from prometheus.permissions import approver as _approver
+    from prometheus.permissions.approval_queue import ApprovalQueues, SCOPE_ONCE, SCOPE_STORED_PERSISTENT
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = tmp_path / "outside.txt"
+    target.write_text("data", encoding="utf-8")
+
+    gate = SecurityGate(workspace_root=str(workspace))
+    queue = ApprovalQueue(security_gate=gate)
+    queues = ApprovalQueues(queue)
+
+    acp_approver = _approver.acp_client("dev-editor", "Zed")
+    beacon_approver = _approver.Approver("device", "phone-1", "Beacon")
+
+    # 1. Bot's extra_critical action is marked critical and REFUSED over ACP (D13 + B-4).
+    extra = CriticalRules(tools=("custom_publish",))
+    with bot_run_context("bot-a", extra_critical=extra):
+        rules = queue._critical_rules()
+        matches = rules.matches("custom_publish", {})
+        assert "tool:custom_publish" in matches
+        crit_action = PendingAction(
+            request_id="req-bot-crit",
+            tool_name="custom_publish",
+            description="publish report",
+            session_id="bot:bot-a:main",
+            critical_matches=matches,
+        )
+        queue.pending[crit_action.request_id] = crit_action
+        assert await queues.approve("req-bot-crit", by=acp_approver, scope=SCOPE_ONCE) is False
+        assert "req-bot-crit" in queue.pending
+
+        # #1014's ApprovalQueues.withdraw cleanly withdraws the pending bot request.
+        assert await queues.withdraw("req-bot-crit", why="disconnect") is True
+        assert "req-bot-crit" not in queue.pending
+
+    # 2. Ordinary bot action over ACP: lasting scope/grant REFUSED, once-only ALLOWED.
+    ord_action = PendingAction(
+        request_id="req-bot-ord",
+        tool_name="write_file",
+        description="write outside.txt",
+        grant_file_path=str(target),
+        session_id="bot:bot-a:main",
+    )
+    bot_grant = derive_grant(ord_action, verb="always")
+    assert bot_grant is not None
+    assert bot_grant.bot_id == "bot-a"
+
+    queue.pending[ord_action.request_id] = ord_action
+    assert await queues.approve("req-bot-ord", by=acp_approver, scope=SCOPE_STORED_PERSISTENT) is False
+    assert await queues.approve("req-bot-ord", by=acp_approver, scope=SCOPE_ONCE, grant=bot_grant) is False
+    assert "req-bot-ord" in queue.pending
+    assert await queues.approve("req-bot-ord", by=acp_approver, scope=SCOPE_ONCE) is True
+    assert gate.list_grants() == []
+
+    # 3. Beacon approval of bot-a creates a bot-a grant that NEVER applies to bot-b or owner.
+    ord_action2 = PendingAction(
+        request_id="req-bot-beacon",
+        tool_name="write_file",
+        description="write outside.txt",
+        grant_file_path=str(target),
+        session_id="bot:bot-a:main",
+    )
+    queue.pending[ord_action2.request_id] = ord_action2
+    grant_a = derive_grant(ord_action2, verb="always")
+    assert grant_a is not None and grant_a.bot_id == "bot-a"
+    assert await queues.approve("req-bot-beacon", by=beacon_approver, scope=SCOPE_STORED_PERSISTENT, grant=grant_a) is True
+    gate.add_grant(grant_a)
+
+    with bot_run_context("bot-a"):
+        assert gate.evaluate("write_file", file_path=str(target), is_read_only=False, path_is_write=True).action == "ALLOW"
+    with bot_run_context("bot-b"):
+        assert gate.evaluate("write_file", file_path=str(target), is_read_only=False, path_is_write=True).action == "APPROVE"
+    assert gate.evaluate("write_file", file_path=str(target), is_read_only=False, path_is_write=True).action == "APPROVE"
+
+    # 4. Fail-closed on malformed bot: session ids and corrupt config bot_id.
+    bad_action = PendingAction(
+        request_id="req-bad-bot",
+        tool_name="write_file",
+        description="write outside.txt",
+        grant_file_path=str(target),
+        session_id="bot:INVALID SPACE",
+    )
+    assert derive_grant(bad_action, verb="always") is None
+    assert Grant.from_config_dict({"kind": "path_prefix", "value": str(target), "tool": "write_file", "bot_id": 123}) is None
+
+    owner_grant = Grant(
+        kind="path_prefix",
+        value=str(target.resolve()),
+        tool_name="write_file",
+        scope="persistent",
+        widened=False,
+        bot_id=None,
+    )
+    gate.add_grant(owner_grant)
+    tok = RUN_SESSION.set("bot:INVALID SPACE")
+    try:
+        assert gate.evaluate("write_file", file_path=str(target), is_read_only=False, path_is_write=True).action == "APPROVE"
+    finally:
+        RUN_SESSION.reset(tok)
+
+
+# ---------------------------------------------------------------------------
+# B-2 end-to-end planted-fact proof across LCM, MemoryExtractor, and WikiCompiler
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_b2_planted_bot_fact_never_reaches_main_memory_via_lcm_extractor_or_wiki(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from prometheus.memory.lcm_engine import LCMEngine
+    from prometheus.memory.lcm_types import SummaryNode
+    from prometheus.providers.base import ApiTextDeltaEvent
+    from prometheus.tools.builtin.lcm_expand_query import LCMExpandQueryInput, LCMExpandQueryTool
+    from prometheus.tools.builtin.lcm_grep import LCMGrepInput, LCMGrepTool, set_lcm_engine
+
+    bot_canary = "ZebraOrchidBotCanary77"
+    owner_canary = "MapleHarborOwnerNote88"
+
+    # 1. Real SQLite LCMEngine holding both a bot session and an owner session.
+    lcm = LCMEngine(provider=SimpleNamespace(), db_path=tmp_path / "lcm.db")
+    bot_msg_id = await lcm.ingest(
+        "bot:curator:main",
+        "user",
+        f"Remember {bot_canary} is a private bot operational detail.",
+        provenance="user",
+        is_trusted=True,
+    )
+    owner_msg_id_1 = await lcm.ingest(
+        "desktop:main-chat",
+        "user",
+        f"Project {owner_canary} is my personal woodshop plan.",
+        provenance="user",
+        is_trusted=True,
+    )
+    owner_msg_id_2 = await lcm.ingest(
+        "desktop:main-chat",
+        "user",
+        f"Reminder: {owner_canary} uses walnut stock.",
+        provenance="user",
+        is_trusted=True,
+    )
+
+    # Plant compacted summaries in LCMSummaryStore for both bot and owner.
+    lcm.summary_store.add_summary(
+        "bot:curator:main",
+        SummaryNode(
+            source_message_ids=[bot_msg_id],
+            summary_text=f"Bot summary containing {bot_canary}.",
+            depth=0,
+            token_count=12,
+            is_leaf=True,
+        ),
+    )
+    lcm.summary_store.add_summary(
+        "desktop:main-chat",
+        SummaryNode(
+            source_message_ids=[owner_msg_id_1, owner_msg_id_2],
+            summary_text=f"Owner summary covering {owner_canary}.",
+            depth=0,
+            token_count=12,
+            is_leaf=True,
+        ),
+    )
+
+    # --- Pipeline 1: LCM (assembly, conversation search, summary search, snippets, tools) ---
+    assembled_owner = lcm.assemble("desktop:main-chat", token_budget=4000)
+    assembled_text = "\n".join(
+        [*(s.summary_text for s in assembled_owner.summaries), *(m.content for m in assembled_owner.fresh_messages)]
+    )
+    assert bot_canary not in assembled_text
+    assert owner_canary in assembled_text
+
+    assert lcm.conversation_store.search(bot_canary) == []
+    assert lcm.conversation_store.search_snippets(bot_canary) == []
+    assert lcm.summary_store.search(bot_canary) == []
+    assert lcm.summary_store.search_snippets(bot_canary) == []
+
+    # Owner facts remain searchable cross-session; explicit bot session_id still reads its own.
+    assert len(lcm.conversation_store.search(owner_canary)) >= 1
+    assert len(lcm.summary_store.search(owner_canary)) == 1
+    assert len(lcm.conversation_store.search(bot_canary, session_id="bot:curator:main")) == 1
+    assert len(lcm.summary_store.search(bot_canary, session_id="bot:curator:main")) == 1
+
+    set_lcm_engine(lcm)
+    try:
+        ctx = ToolExecutionContext(cwd=str(tmp_path))
+        grep_bot = await LCMGrepTool().execute(
+            LCMGrepInput(query=bot_canary, search_target="both"),
+            ctx,
+        )
+        assert bot_canary not in grep_bot.output
+        assert "(no matches)" in grep_bot.output
+
+        expand_bot = await LCMExpandQueryTool().execute(
+            LCMExpandQueryInput(query=bot_canary),
+            ctx,
+        )
+        assert expand_bot.output.startswith("No relevant history found")
+        assert "private bot operational detail" not in expand_bot.output
+        assert "Bot summary containing" not in expand_bot.output
+
+        grep_owner = await LCMGrepTool().execute(
+            LCMGrepInput(query=owner_canary, search_target="both"),
+            ctx,
+        )
+        assert owner_canary in grep_owner.output
+    finally:
+        set_lcm_engine(None)
+
+    # --- Pipeline 2 & 3: Main MemoryExtractor -> Main MemoryStore -> Main WikiCompiler ---
+    main_store = MemoryStore(tmp_path / "main_memory.db")
+    main_wiki_dir = tmp_path / "main_wiki"
+    main_wiki = WikiCompiler(main_store, wiki_root=main_wiki_dir)
+
+    class _FactExtractingProvider:
+        def __init__(self) -> None:
+            self.seen_prompts: list[str] = []
+
+        async def stream_message(self, request: Any) -> Any:
+            prompt_text = "\n".join(str(getattr(m, "content", m)) for m in getattr(request, "messages", []))
+            self.seen_prompts.append(prompt_text)
+            facts: list[dict[str, Any]] = []
+            if bot_canary in prompt_text:
+                facts.append({
+                    "entity_type": "concept",
+                    "entity_name": bot_canary,
+                    "relationship": "tracked",
+                    "fact": f"{bot_canary} leaked from bot",
+                    "confidence": 0.95,
+                })
+            if owner_canary in prompt_text:
+                facts.append({
+                    "entity_type": "concept",
+                    "entity_name": owner_canary,
+                    "relationship": "owns",
+                    "fact": f"{owner_canary} is the owner woodshop plan",
+                    "confidence": 0.95,
+                })
+                facts.append({
+                    "entity_type": "concept",
+                    "entity_name": owner_canary,
+                    "relationship": "uses",
+                    "fact": f"{owner_canary} uses walnut stock",
+                    "confidence": 0.95,
+                })
+            yield ApiTextDeltaEvent(text=json.dumps(facts))
+
+    provider = _FactExtractingProvider()
+    extractor = MemoryExtractor(
+        main_store,
+        provider,
+        lcm_conversation_store=lcm.conversation_store,
+        post_extract_callback=main_wiki.compile,
+    )
+    # Reset seeded cursor to 0 so run_once processes the planted messages.
+    main_store._conn.execute("DELETE FROM extractor_cursors")
+    main_store._conn.commit()
+    lcm.set_memory_extractor(extractor)
+
+    # Pre-compaction flush on the bot session must extract NOTHING into main memory.
+    await lcm.pre_compaction_flush("bot:curator:main")
+    assert provider.seen_prompts == []
+
+    # Cross-session main sweep extracts ONLY owner facts, never bot facts.
+    persisted, extracted_facts = await extractor.run_once(session_id=None)
+    assert persisted >= 2
+    assert all(bot_canary not in p for p in provider.seen_prompts)
+    assert main_store.search_memories(query=bot_canary) == []
+    assert len(main_store.search_memories(query=owner_canary)) >= 2
+
+    # Compile extracted owner facts into main wiki, then attempt direct bot-tagged compiles.
+    main_wiki.compile(extracted_facts)
+    main_wiki.compile([
+        {
+            "entity_type": "concept",
+            "entity_name": bot_canary,
+            "fact": f"{bot_canary} direct bot_id",
+            "confidence": 0.95,
+            "bot_id": "curator",
+        },
+        {
+            "entity_type": "concept",
+            "entity_name": bot_canary,
+            "fact": f"{bot_canary} bot session",
+            "confidence": 0.95,
+            "session_id": "bot:curator:main",
+        },
+        {
+            "entity_type": "concept",
+            "entity_name": bot_canary,
+            "fact": f"{bot_canary} malformed bot_id",
+            "confidence": 0.95,
+            "bot_id": 123,
+        },
+    ])
+    wiki_contents = "\n".join(
+        p.read_text(encoding="utf-8") for p in main_wiki_dir.rglob("*.md")
+    )
+    assert bot_canary not in wiki_contents
+    assert owner_canary in wiki_contents
+    lcm.close()
+
+
+# ---------------------------------------------------------------------------
+# B-3 / B-4 / B-5 / B-6 additional boundary proofs
+# ---------------------------------------------------------------------------
+
+
+def test_b3_workspace_rejects_relative_files_and_denied_paths(tmp_path: Path) -> None:
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_text("hi", encoding="utf-8")
+    denied_dir = tmp_path / "secret_vault"
+    denied_dir.mkdir()
+
+    with pytest.raises(BotManifestError, match="absolute"):
+        parse_bot_manifest(_valid_manifest_data(Path("relative/workspace")))
+    with pytest.raises(BotManifestError, match="directory"):
+        parse_bot_manifest(_valid_manifest_data(regular_file))
+    with pytest.raises(BotManifestError, match="denied"):
+        parse_bot_manifest(
+            _valid_manifest_data(denied_dir),
+            config={"security": {"denied_paths": [str(denied_dir)]}},
+        )
+    with pytest.raises(BotManifestError, match="denied"):
+        parse_bot_manifest(
+            _valid_manifest_data(denied_dir / "nested_uncreated"),
+            config={"security": {"denied_paths": [str(denied_dir)]}},
+        )
+
+
+def test_b4_manifest_refuses_override_and_negation_attempts(tmp_path: Path) -> None:
+    for bad_key in ("override_critical", "critical", "critical_rules", "allow_critical", "exclude_critical"):
+        with pytest.raises(BotManifestError, match="never remove"):
+            parse_bot_manifest(_valid_manifest_data(tmp_path / f"ws_{bad_key}", **{bad_key: []}))
+
+    for field_name, bad_val in (
+        ("tools", ["!message"]),
+        ("commands", ["-rm"]),
+        ("paths", ["!/etc"]),
+    ):
+        with pytest.raises(BotManifestError, match="never negate"):
+            parse_bot_manifest(
+                _valid_manifest_data(tmp_path / f"ws_neg_{field_name}", extra_critical={field_name: bad_val})
+            )
+
+
+@pytest.mark.asyncio
+async def test_b5_routine_on_interactive_plan_refuses_to_start_and_names_plan(
+    tmp_path: Path,
+) -> None:
+    # Simulate a manifest whose backend's live env switched to an interactive-only coding plan.
+    manifest = parse_bot_manifest(
+        _valid_manifest_data(
+            tmp_path / "ws_qwen",
+            model={"backend": "qwen"},
+        ),
+        env={},
+    )
+    guard = BotRunGuard(
+        env={"QWEN_BASE_URL": "https://coding-intl.dashscope.aliyuncs.com/v1"},
+    )
+    executed = False
+
+    async def _routine_body(sid: str, max_turns: int) -> str:
+        nonlocal executed
+        executed = True
+        return "should not run"
+
+    with pytest.raises(BotManifestError) as exc_info:
+        await guard.run(manifest, _routine_body, session_suffix="routine-morning-pass")
+    assert executed is False
+    assert "coding-plan" in str(exc_info.value)
+    assert "interactive" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_b6_pause_stops_multiple_bot_routines_and_caps_stop_runs(tmp_path: Path) -> None:
+    bot_a = parse_bot_manifest(
+        _valid_manifest_data(
+            tmp_path / "ws_a",
+            id="bot-alpha",
+            limits={"spend_daily_usd": 0.5, "max_turns_per_run": 3},
+        )
+    )
+    bot_b = parse_bot_manifest(
+        _valid_manifest_data(
+            tmp_path / "ws_b",
+            id="bot-beta",
+            limits={"spend_daily_usd": 0.5, "max_turns_per_run": 2},
+        )
+    )
+
+    # Non-finite spend limits in YAML (.inf / .nan) are rejected.
+    with pytest.raises(BotManifestError, match="finite"):
+        parse_bot_manifest(
+            _valid_manifest_data(tmp_path / "ws_inf", limits={"spend_daily_usd": float("inf")})
+        )
+
+    # Multi-turn routine stops at max_turns_per_run cap.
+    ledger = BotSpendLedger()
+    guard = BotRunGuard(spend_ledger=ledger)
+    turns_taken = 0
+
+    async def _bounded_routine(sid: str, max_turns: int) -> int:
+        nonlocal turns_taken
+        for _ in range(10):
+            if turns_taken >= max_turns:
+                break
+            turns_taken += 1
+        return turns_taken
+
+    assert await guard.run(bot_a, _bounded_routine, requested_max_turns=10) == 3
+    assert turns_taken == 3
+
+    # Spend cap stops subsequent runs once reached.
+    ledger.record_spend("bot-alpha", 0.5)
+    with pytest.raises(BotBudgetExceededError):
+        await guard.run(bot_a, _bounded_routine)
+
+    # Pause Everything stops ALL running bot routines concurrently and blocks new starts.
+    started_a = asyncio.Event()
+    started_b = asyncio.Event()
+
+    async def _wait_forever(flag: asyncio.Event):
+        async def _body(sid: str, max_turns: int) -> str:
+            flag.set()
+            await asyncio.sleep(30)
+            return "unreachable"
+        return _body
+
+    live_state = engine_pause.PauseState(tmp_path / "pause_multi.json")
+    engine_pause.install(live_state)
+    fresh_guard = BotRunGuard(spend_ledger=BotSpendLedger())
+    try:
+        t_a = asyncio.create_task(fresh_guard.run(bot_a, await _wait_forever(started_a), session_suffix="routine-1"))
+        t_b = asyncio.create_task(fresh_guard.run(bot_b, await _wait_forever(started_b), session_suffix="routine-1"))
+        await asyncio.gather(started_a.wait(), started_b.wait())
+        live_state.pause(by="owner", reason="stop all bots")
+        for running in engine_pause.running_turn_tasks():
+            running.cancel()
+        with pytest.raises(engine_pause.Paused):
+            await t_a
+        with pytest.raises(engine_pause.Paused):
+            await t_b
+        with pytest.raises(engine_pause.Paused):
+            await fresh_guard.run(bot_a, _bounded_routine)
+    finally:
+        engine_pause.install(None)
+
+
+# ---------------------------------------------------------------------------
+# Off-by-default: zero boot imports when no bots are installed
+# ---------------------------------------------------------------------------
+
+
+def test_off_by_default_nothing_in_bots_is_imported_at_boot(tmp_path: Path) -> None:
+    import ast
+    import os
+    import subprocess
+    import sys
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "prometheus"
+    offenders: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        rel = py_file.relative_to(src_root)
+        if rel.parts and rel.parts[0] == "bots":
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "prometheus.bots" or alias.name.startswith("prometheus.bots."):
+                        offenders.append(f"{rel}:{node.lineno}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "prometheus.bots" or node.module.startswith("prometheus.bots."):
+                    offenders.append(f"{rel}:{node.lineno}")
+    assert offenders == [], f"Unexpected prometheus.bots imports outside bots/: {offenders}"
+
+    # Clean subprocess check: importing daemon + core modules loads zero prometheus.bots modules.
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src_root.parent)
+    code = (
+        "import sys; "
+        "import prometheus.daemon, prometheus.engine.agent_loop, "
+        "prometheus.permissions.approval_queue, prometheus.permissions.checker, "
+        "prometheus.memory.extractor, prometheus.memory.wiki_compiler, "
+        "prometheus.memory.lcm_conversation_store, prometheus.memory.lcm_summary_store; "
+        "loaded = [m for m in sys.modules if m == 'prometheus.bots' or m.startswith('prometheus.bots.')]; "
+        "assert not loaded, f'Loaded bots modules at boot: {loaded}'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+    # Empty bots dir starts nothing.
+    reg = BotRegistry(tmp_path / "empty_bots")
+    assert reg.reload() == {}
+    assert reg.errors() == {}

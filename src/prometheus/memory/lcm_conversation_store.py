@@ -727,10 +727,13 @@ class LCMConversationStore:
         *,
         session_id: str | None = None,
         limit: int = 20,
+        include_bots: bool = False,
     ) -> list[MessagePart]:
         """Full-text search across message content.
 
         An empty or all-punctuation query returns an empty list.
+        Cross-session searches (``session_id=None``) exclude ``bot:*`` sessions
+        by default so bot facts never leak into main memory/LCM recall (WP-X.48 / B-2).
         """
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
@@ -744,11 +747,20 @@ class LCMConversationStore:
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, session_id, limit),
             ).fetchall()
+        elif include_bots:
+            rows = self._conn.execute(
+                "SELECT m.* FROM lcm_messages m"
+                " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                " WHERE lcm_messages_fts MATCH ?"
+                " ORDER BY fts.rank LIMIT ?",
+                (safe_query, limit),
+            ).fetchall()
         else:
             rows = self._conn.execute(
                 "SELECT m.* FROM lcm_messages m"
                 " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
                 " WHERE lcm_messages_fts MATCH ?"
+                " AND LOWER(LTRIM(m.session_id)) NOT LIKE 'bot:%'"
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, limit),
             ).fetchall()
@@ -761,6 +773,7 @@ class LCMConversationStore:
         *,
         session_id: str | None = None,
         limit: int = 20,
+        include_bots: bool = False,
     ) -> list[dict]:
         """Full-text search returning FTS5 snippet() hits for the wire search API.
 
@@ -772,6 +785,8 @@ class LCMConversationStore:
         in the snippet are the contract (see the global-search spec).
 
         An empty or all-punctuation query returns an empty list.
+        Cross-session searches (``session_id=None``) exclude ``bot:*`` sessions
+        by default (WP-X.48 / B-2).
         """
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
@@ -782,6 +797,8 @@ class LCMConversationStore:
         if session_id is not None:
             where += " AND m.session_id = ?"
             params.append(session_id)
+        elif not include_bots:
+            where += " AND LOWER(LTRIM(m.session_id)) NOT LIKE 'bot:%'"
         params.append(limit)
 
         rows = self._conn.execute(

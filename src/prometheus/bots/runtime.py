@@ -18,6 +18,8 @@ Every Bot routine or turn enters through :class:`BotRunGuard`, which enforces:
 from __future__ import annotations
 
 import logging
+import math
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -32,8 +34,8 @@ from prometheus.bots.manifest import (
 from prometheus.engine import pause as _pause
 from prometheus.engine.tool_context import (
     RUN_SESSION,
-    active_bot_id,
     bot_run_context,
+    is_bot_run_context,
 )
 from prometheus.memory.session_kind import is_bot_session
 
@@ -60,7 +62,7 @@ def assert_no_bot_to_bot_message(
     active ``RUN_BOT_ID`` context) to send a message to another ``bot:*`` session
     is refused.
     """
-    sender_is_bot = is_bot_session(sender_session_id) or (active_bot_id() is not None)
+    sender_is_bot = is_bot_session(sender_session_id) or is_bot_run_context()
     if sender_is_bot and is_bot_session(target_session_id):
         raise BotMessagingRefusedError(
             "bot-to-bot messaging is disabled in v1 (bot messages carry no owner authority)"
@@ -72,21 +74,24 @@ def _utc_day(ts: float | None = None) -> str:
 
 
 class BotSpendLedger:
-    """In-memory UTC-day spend tracker enforcing ``limits.spend_daily_usd`` per bot."""
+    """Thread-safe in-memory UTC-day spend tracker enforcing ``limits.spend_daily_usd`` per bot."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._daily_usd: dict[tuple[str, str], float] = {}
 
     def spent_today(self, bot_id: str, *, now: float | None = None) -> float:
-        return self._daily_usd.get((bot_id, _utc_day(now)), 0.0)
+        with self._lock:
+            return self._daily_usd.get((bot_id, _utc_day(now)), 0.0)
 
     def record_spend(self, bot_id: str, usd: float, *, now: float | None = None) -> float:
-        if usd < 0:
-            raise ValueError("usd spend delta must be non-negative")
+        if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(float(usd)) or usd < 0:
+            raise ValueError("usd spend delta must be a finite non-negative number")
         key = (bot_id, _utc_day(now))
-        updated = self._daily_usd.get(key, 0.0) + float(usd)
-        self._daily_usd[key] = updated
-        return updated
+        with self._lock:
+            updated = self._daily_usd.get(key, 0.0) + float(usd)
+            self._daily_usd[key] = updated
+            return updated
 
     def remaining_usd(
         self,
@@ -236,7 +241,9 @@ class BotRunGuard:
 
         # 4. Cap max_turns to the manifest's ceiling.
         effective_max_turns = manifest.limits.max_turns_per_run
-        if requested_max_turns is not None and requested_max_turns > 0:
+        if requested_max_turns is not None:
+            if isinstance(requested_max_turns, bool) or requested_max_turns < 1:
+                raise ValueError("requested_max_turns must be a positive integer")
             effective_max_turns = min(effective_max_turns, requested_max_turns)
 
         sid = manifest.session_id(session_suffix)

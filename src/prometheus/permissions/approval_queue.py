@@ -244,13 +244,17 @@ def derive_grant(
     from pathlib import Path as _Path
 
     from prometheus.engine.tool_context import RUN_BOT_ID
-    from prometheus.memory.session_kind import bot_id_from_session
+    from prometheus.memory.session_kind import bot_id_from_session, is_bot_session
     from prometheus.permissions.checker import Grant, is_single_invocation
     from prometheus.permissions.computer_extent import COMPUTER_ACTION_KIND
 
-    grant_bot_id = bot_id_from_session(action.session_id) or (
-        RUN_BOT_ID.get() if action.session_id is None else None
-    )
+    if is_bot_session(action.session_id):
+        grant_bot_id = bot_id_from_session(action.session_id)
+        if grant_bot_id is None:
+            # Fail closed: never mint an unscoped owner grant for a malformed bot: session id.
+            return None
+    else:
+        grant_bot_id = RUN_BOT_ID.get() if action.session_id is None else None
 
     extent = action.grant_computer_action
     if extent is not None:

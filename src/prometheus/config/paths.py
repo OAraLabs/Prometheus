@@ -206,6 +206,11 @@ def lcm_db_path() -> Path:
     return data_dir_path() / _LCM_DB_NAME
 
 
+def lcm_db_path_in(directory: Path) -> Path:
+    """Return the LCM database path inside an isolated *directory* (e.g. a bot memory dir)."""
+    return Path(directory) / _LCM_DB_NAME
+
+
 def get_legacy_lcm_db_path() -> Path:
     """Return the pre-2026-08-12 config-root ``lcm.db``.
 

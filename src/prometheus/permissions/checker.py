@@ -820,6 +820,15 @@ class Grant:
                     value,
                 )
                 return None
+        # Fail closed on malformed bot_id: never widen a corrupt bot grant into an unscoped owner grant.
+        raw_bot_id = d.get("bot_id")
+        parsed_bot_id: str | None = None
+        if raw_bot_id is not None:
+            from prometheus.memory.session_kind import BOT_ID_PATTERN
+
+            if not isinstance(raw_bot_id, str) or not BOT_ID_PATTERN.fullmatch(raw_bot_id.strip()):
+                return None
+            parsed_bot_id = raw_bot_id.strip()
         # scope is hardcoded, not read: anything in the config file IS
         # persistent by definition, so a missing or stale value cannot mislabel it.
         return cls(
@@ -844,11 +853,7 @@ class Grant:
                 if isinstance(d.get("granted_by"), dict) else None
             ),
             args_digest=(str(d["args_digest"]) if kind == TOOL_TARGET_KIND else ""),
-            bot_id=(
-                str(d["bot_id"]).strip()
-                if isinstance(d.get("bot_id"), str) and str(d["bot_id"]).strip()
-                else None
-            ),
+            bot_id=parsed_bot_id,
         )
 
     def describe(self) -> str:
@@ -1604,9 +1609,14 @@ class SecurityGate:
         # another bot's grants), and an owner run (current_bot is None) ONLY
         # matches unscoped grants (never a bot's grants).
         if self._grants:
-            from prometheus.engine.tool_context import active_bot_id as _active_bot_id
+            from prometheus.engine.tool_context import (
+                active_bot_id as _active_bot_id,
+                is_bot_run_context as _is_bot_run_context,
+            )
 
             current_bot = _active_bot_id()
+            # Fail closed: a malformed ``bot:`` session id never falls back to unscoped owner grants.
+            grant_lookup_allowed = not (_is_bot_run_context() and current_bot is None)
             # ⚠ ONLY AN EXACT `computer_action` GRANT MAY SILENCE A DESKTOP
             # ACTION (D18). A legacy `tool` grant naming a computer tool —
             # `security.grants` still loads `kind: tool` rows — matched EVERY
@@ -1614,15 +1624,16 @@ class SecurityGate:
             # not assemble. For an ordinary tool nothing changes.
             matched = next(
                 (g for g in self._grants
-                 if g.bot_id == current_bot
+                 if grant_lookup_allowed
+                 and g.bot_id == current_bot
                  and g.kind != TOOL_TARGET_KIND
                  and (not is_computer or g.kind == COMPUTER_ACTION_KIND)
                  and g.matches(tool_name, file_path, command,
                                computer_action.value if computer_action else None)),
                 None,
             )
-            if (matched is None and not is_computer and is_user and tool_targets and tool_args_digest
-                    and tool_name not in self._owner_critical_tools()):
+            if (grant_lookup_allowed and matched is None and not is_computer and is_user and tool_targets
+                    and tool_args_digest and tool_name not in self._owner_critical_tools()):
                 # Every target the call names must be covered, each by a grant for this exact tool and target with
                 # the same other arguments. Only on the owner's own turn: a system-origin run (a subagent, an
                 # unattended turn) is asked, as before these grants. A tool on the owner's critical list is never

@@ -14,6 +14,7 @@ Enforces the v1.1 Bot isolation invariants at load time:
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -42,7 +43,7 @@ _VALID_MEMORY_MODES = frozenset({"isolated", "read_main"})
 _VALID_EXPOSURE_MODES = frozenset({"internal", "internet-facing"})
 _VALID_DEPLOYMENT_MODES = frozenset({"light", "heavy"})
 
-#: Forbidden manifest keys that would attempt to weaken the security gate's critical list.
+#: Forbidden manifest keys that would attempt to weaken or replace the security gate's critical list.
 _FORBIDDEN_CRITICAL_RELAXATION_KEYS = frozenset({
     "remove_critical",
     "exempt_critical",
@@ -50,6 +51,10 @@ _FORBIDDEN_CRITICAL_RELAXATION_KEYS = frozenset({
     "override_critical",
     "critical_exceptions",
     "skip_critical",
+    "critical",
+    "critical_rules",
+    "allow_critical",
+    "exclude_critical",
 })
 
 #: Sensitive directories a bot workspace may never equal or reside under.
@@ -156,6 +161,8 @@ class BotManifest:
 
     def memory_namespace(self) -> BotMemoryNamespace:
         """Return this bot's isolated memory/wiki/LCM paths and main-memory read policy."""
+        from prometheus.config.paths import lcm_db_path_in
+
         mem_dir = self.workspace / "memory"
         return BotMemoryNamespace(
             bot_id=self.id,
@@ -165,7 +172,7 @@ class BotManifest:
             memory_md=mem_dir / "MEMORY.md",
             user_md=mem_dir / "USER.md",
             wiki_dir=mem_dir / "wiki",
-            lcm_db=mem_dir / "lcm.db",
+            lcm_db=lcm_db_path_in(mem_dir),
             can_read_main_memory=(self.memory == "read_main" and self.exposure == "internal"),
             can_write_main_memory=False,
         )
@@ -260,17 +267,27 @@ def check_unattended_plan_eligibility(
         )
 
 
-def _validate_workspace(raw_workspace: Any) -> Path:
-    """Validate and resolve a bot workspace path, refusing sensitive host roots."""
+def _validate_workspace(
+    raw_workspace: Any,
+    *,
+    config: Mapping[str, Any] | None = None,
+) -> Path:
+    """Validate and resolve a bot workspace path, refusing sensitive host roots and denied paths."""
     if not isinstance(raw_workspace, str) or not raw_workspace.strip():
         raise BotManifestError("workspace must be a non-empty path string")
+    text = raw_workspace.strip()
+    if "\x00" in text:
+        raise BotManifestError("workspace path may not contain NUL bytes")
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        raise BotManifestError("workspace must be an absolute path (or start with ~)")
     try:
-        resolved = Path(raw_workspace.strip()).expanduser().resolve()
+        resolved = candidate.resolve()
     except (OSError, ValueError) as exc:
         raise BotManifestError(f"workspace path is invalid: {exc}") from exc
 
     home = Path.home().resolve()
-    if resolved == Path("/") or resolved == home:
+    if resolved == Path(resolved.anchor) or resolved == home:
         raise BotManifestError(f"workspace may not be {resolved}")
 
     # Refuse the daemon's own data root (e.g. ~/.prometheus) and its main wiki/memory dirs,
@@ -296,6 +313,38 @@ def _validate_workspace(raw_workspace: Any) -> Path:
         forbidden = (home / rel).resolve()
         if resolved == forbidden or forbidden in resolved.parents:
             raise BotManifestError(f"workspace may not reside in sensitive directory {forbidden}")
+
+    # Enforce the shared daemon workspace & denied-paths rules (same matcher as every other surface).
+    security_cfg: dict[str, Any] = {}
+    if isinstance(config, Mapping):
+        raw_sec = config.get("security")
+        if isinstance(raw_sec, Mapping):
+            security_cfg = dict(raw_sec)
+
+    if resolved.exists():
+        from prometheus.context.workspace import validate_workspace_path
+
+        validated, err = validate_workspace_path(text, security_cfg)
+        if err is not None or validated is None:
+            raise BotManifestError(f"workspace refused: {err}")
+        resolved = validated
+    else:
+        from prometheus.config.shipped_defaults import resolve_denied_paths
+        from prometheus.security.path_guard import denied_entry_matches, denying_entry
+
+        raw_entries = resolve_denied_paths(security_cfg)
+        resolved_str = str(resolved)
+        for raw in raw_entries:
+            if denied_entry_matches(resolved_str, raw):
+                raise BotManifestError(f"workspace refused: {resolved} is under denied path {raw}")
+        entries: dict[str, str] = {}
+        for raw in raw_entries:
+            entries.setdefault(str(Path(raw).expanduser()), raw)
+        hit = denying_entry(resolved, entries)
+        if hit is not None:
+            raise BotManifestError(
+                f"workspace refused: {resolved} is under denied path {entries[hit]}"
+            )
 
     return resolved
 
@@ -339,8 +388,13 @@ def _parse_limits(raw: Any) -> BotLimits:
     if not isinstance(raw, Mapping):
         raise BotManifestError("limits must be a mapping")
     spend = raw.get("spend_daily_usd", 5.0)
-    if isinstance(spend, bool) or not isinstance(spend, (int, float)) or spend <= 0:
-        raise BotManifestError("limits.spend_daily_usd must be a positive number")
+    if (
+        isinstance(spend, bool)
+        or not isinstance(spend, (int, float))
+        or not math.isfinite(float(spend))
+        or spend <= 0
+    ):
+        raise BotManifestError("limits.spend_daily_usd must be a finite positive number")
     max_turns = raw.get("max_turns_per_run", 20)
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
         raise BotManifestError("limits.max_turns_per_run must be a positive integer")
@@ -364,11 +418,20 @@ def _parse_extra_critical(raw: Any) -> BotExtraCritical:
         raise BotManifestError(
             f"unknown key(s) in extra_critical: {', '.join(sorted(unknown))}"
         )
-    return BotExtraCritical(
-        tools=_string_tuple(raw.get("tools"), "extra_critical.tools"),
-        commands=_string_tuple(raw.get("commands"), "extra_critical.commands"),
-        paths=_string_tuple(raw.get("paths"), "extra_critical.paths"),
-    )
+    tools = _string_tuple(raw.get("tools"), "extra_critical.tools")
+    commands = _string_tuple(raw.get("commands"), "extra_critical.commands")
+    paths = _string_tuple(raw.get("paths"), "extra_critical.paths")
+    for field_name, items in (
+        ("extra_critical.tools", tools),
+        ("extra_critical.commands", commands),
+        ("extra_critical.paths", paths),
+    ):
+        for item in items:
+            if item.startswith(("!", "-")):
+                raise BotManifestError(
+                    f"{field_name} may only add critical actions, never negate/remove them ({item!r})"
+                )
+    return BotExtraCritical(tools=tools, commands=commands, paths=paths)
 
 
 def _parse_routines(raw: Any) -> tuple[BotRoutineSpec, ...]:
@@ -479,7 +542,7 @@ def parse_bot_manifest(
     if enforce_unattended_plan:
         check_unattended_plan_eligibility(model, config=config, env=env)
 
-    workspace = _validate_workspace(data.get("workspace"))
+    workspace = _validate_workspace(data.get("workspace"), config=config)
     limits = _parse_limits(data.get("limits"))
     extra_critical = _parse_extra_critical(data.get("extra_critical"))
     routines = _parse_routines(data.get("routines"))

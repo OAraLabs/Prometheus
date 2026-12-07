@@ -312,6 +312,7 @@ class LCMSummaryStore:
         *,
         session_id: str | None = None,
         limit: int = 20,
+        include_bots: bool = False,
     ) -> list[SummaryNode]:
         """Full-text search across summary text.
 
@@ -321,17 +322,35 @@ class LCMSummaryStore:
         against ``lcm_messages`` via the JSON-encoded id list — same pattern
         as :meth:`get_children` uses for parent ids.)
 
+        Cross-session searches (``session_id=None``) exclude summaries from
+        ``bot:*`` sessions by default so bot facts never leak into main LCM
+        recall (WP-X.48 / B-2).
+
         An empty or all-punctuation query returns an empty list.
         """
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
             return []
 
-        if session_id is None:
+        if session_id is None and include_bots:
             rows = self._conn.execute(
                 "SELECT s.* FROM lcm_summaries s"
                 " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
                 " WHERE lcm_summaries_fts MATCH ?"
+                " ORDER BY fts.rank LIMIT ?",
+                (safe_query, limit),
+            ).fetchall()
+        elif session_id is None:
+            rows = self._conn.execute(
+                "SELECT s.* FROM lcm_summaries s"
+                " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
+                " WHERE lcm_summaries_fts MATCH ?"
+                " AND (s.session_id IS NULL OR LOWER(LTRIM(s.session_id)) NOT LIKE 'bot:%')"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM lcm_messages m"
+                "   WHERE LOWER(LTRIM(m.session_id)) LIKE 'bot:%'"
+                "   AND s.source_message_ids LIKE '%\"' || m.id || '\"%'"
+                " )"
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, limit),
             ).fetchall()
@@ -353,6 +372,7 @@ class LCMSummaryStore:
         *,
         session_id: str | None = None,
         limit: int = 20,
+        include_bots: bool = False,
     ) -> list[dict]:
         """Full-text search returning FTS5 snippet() hits for the wire search API.
 
@@ -365,6 +385,9 @@ class LCMSummaryStore:
         ``session_id`` column is preferred, but rows written before the
         session-partition migration have it NULL — so the filter is
         ``s.session_id = ? OR source_message_ids LIKE match``, never just one.
+
+        Cross-session searches (``session_id=None``) exclude summaries from
+        ``bot:*`` sessions by default (WP-X.48 / B-2).
 
         An empty or all-punctuation query returns an empty list.
         """
@@ -381,6 +404,13 @@ class LCMSummaryStore:
                 " AND s.source_message_ids LIKE '%\"' || m.id || '\"%'))"
             )
             params.extend([session_id, session_id])
+        elif not include_bots:
+            where += (
+                " AND (s.session_id IS NULL OR LOWER(LTRIM(s.session_id)) NOT LIKE 'bot:%')"
+                " AND NOT EXISTS ("
+                " SELECT 1 FROM lcm_messages m WHERE LOWER(LTRIM(m.session_id)) LIKE 'bot:%'"
+                " AND s.source_message_ids LIKE '%\"' || m.id || '\"%')"
+            )
         params.append(limit)
 
         rows = self._conn.execute(

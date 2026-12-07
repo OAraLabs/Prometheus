@@ -92,12 +92,17 @@ class WikiCompiler:
         compiler accepts only facts belonging to that exact bot (or untagged facts
         stored in that bot's own dedicated store).
         """
-        fact_bot = fact.get("bot_id")
-        if isinstance(fact_bot, str):
-            fact_bot = fact_bot.strip() or None
-        else:
+        raw_bot = fact.get("bot_id")
+        if raw_bot is None:
             fact_bot = None
+        elif isinstance(raw_bot, str) and raw_bot.strip():
+            fact_bot = raw_bot.strip()
+        else:
+            # Fail closed on non-string or blank bot_id markers.
+            return False
         source_session = fact.get("session_id") or fact.get("source_session")
+        if source_session is not None and not isinstance(source_session, str):
+            return False
         source_session_str = source_session if isinstance(source_session, str) else None
         if self._allow_bot_id is None:
             if fact_bot is not None or is_bot_session(source_session_str):

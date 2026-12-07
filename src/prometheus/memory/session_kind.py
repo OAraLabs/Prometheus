@@ -60,11 +60,11 @@ def bot_id_from_session(session_id: str | None) -> str | None:
 def is_bot_session(session_id: str | None) -> bool:
     """True iff *session_id* is a bot session (``bot:...``).
 
-    Any session id starting with ``bot:`` is treated as bot traffic (fail-closed for isolation),
-    even if its bot id slug is malformed.
+    Any session id starting with ``bot:`` (case-insensitive) is treated as bot
+    traffic (fail-closed for isolation), even if its bot id slug is malformed.
     """
     sid = (session_id or "").strip()
-    return sid.startswith(BOT_SESSION_PREFIX)
+    return sid.lower().startswith(BOT_SESSION_PREFIX)
 
 
 def bot_session_id(bot_id: str, suffix: str = "main") -> str:
