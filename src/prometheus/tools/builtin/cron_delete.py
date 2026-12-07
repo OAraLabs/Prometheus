@@ -32,6 +32,13 @@ class CronDeleteTool(BaseTool):
         arguments: CronDeleteToolInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
+        from prometheus.engine.tool_context import is_bot_run_context
+
+        if is_bot_run_context():
+            return ToolResult(
+                output="cron_delete refused: bots cannot modify or delete daemon cron jobs.",
+                is_error=True,
+            )
         deleted = delete_cron_job(arguments.name)
         if deleted:
             return ToolResult(output=f"Deleted cron job '{arguments.name}'")

@@ -6212,14 +6212,31 @@ async def _execute_tool_call(
             tool_name, tool_input, schema=_gate_schema, base=_run_cwd,
             write_base=_run_cwd if _run_roots else None,
         )
-        # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
-        # land somewhere else, and that would be what the tool opened.
-        _decided_path = _file_path or None
         # Whether that path gets WRITTEN to, from the parameter's own
         # declaration. This is what the workspace boundary keys on; it used to
         # key on a list of two tool names, and four writing tools were not in
         # it. See permissions/tool_paths.gate_path_is_write.
         _path_is_write = gate_path_is_write(tool_name, schema=_gate_schema)
+        # Bot owner-state fail-closed check for relative paths (WP-X.48):
+        # if gate_path_for returned UNKNOWN for a relative path (e.g. a bot
+        # calling write_file("USER.md") when cwd is ~/.prometheus without a
+        # write_base), resolve against _run_cwd so SecurityGate returns DENY
+        # rather than falling through to APPROVE.
+        if _file_path is None and _path_unknown is not None:
+            from prometheus.engine.tool_context import is_bot_run_context as _is_bot_ctx
+            if _is_bot_ctx():
+                from prometheus.permissions.checker import bot_owner_state_denial as _bot_state_denial
+                from prometheus.permissions.tool_paths import TOOL_PATH_PARAM as _TOOL_PATH_PARAM
+
+                _raw_param = _TOOL_PATH_PARAM.get(tool_name)
+                _raw_val = (tool_input or {}).get(_raw_param) if _raw_param else None
+                if isinstance(_raw_val, str) and _raw_val.strip():
+                    _bot_candidate = str((Path(_run_cwd).expanduser() / _raw_val.strip()).resolve())
+                    if _bot_state_denial(_bot_candidate, writes=_path_is_write):
+                        _file_path = _bot_candidate
+        # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
+        # land somewhere else, and that would be what the tool opened.
+        _decided_path = _file_path or None
         _command = str(tool_input.get("command", "")) or None
         # The computer-use extent, from the tool's OWN schema — the same
         # bargain gate_path_for makes, for the same reason. Two channels: an

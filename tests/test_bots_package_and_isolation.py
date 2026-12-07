@@ -1353,26 +1353,60 @@ EXPECTED_MAIN_MEMORY_TOOLS = frozenset({
     "wiki_query",
 })
 
+EXPECTED_PATH_SCOPED_TOOLS = frozenset({
+    "bash",
+    "bb_merge",
+    "download_file",
+    "edit_file",
+    "glob",
+    "grep",
+    "image_generate",
+    "lsp",
+    "notebook_edit",
+    "read_file",
+    "task_create",
+    "tts",
+    "video_generate",
+    "write_file",
+    "youtube_transcript",
+})
+
 
 def test_b2_every_registered_tool_is_classified_once_for_bot_memory_isolation(
     tmp_path: Path,
 ) -> None:
     """Route-access-style ratchet: every registered tool is classified exactly once
-    as either main-memory-reading/writing (and must check bot context) or memory-neutral.
-    A new tool registered without classification fails here."""
+    into MAIN_MEMORY_TOOLS, PATH_SCOPED_TOOLS, or MEMORY_NEUTRAL_TOOLS.
+    A new tool registered without classification — or a new path-taking tool in
+    TOOL_PATH_PARAM not placed in PATH_SCOPED_TOOLS — fails here."""
     import inspect
 
     from prometheus.__main__ import create_tool_registry
+    from prometheus.permissions.tool_paths import TOOL_PATH_PARAM
     from prometheus.tools import bot_memory_access
 
-    # 1. Exact pin of MAIN_MEMORY_TOOLS (like EXPECTED_SCOPED_ALLOWED in test_route_access.py).
+    # 1. Exact pins of MAIN_MEMORY_TOOLS and PATH_SCOPED_TOOLS.
     assert bot_memory_access.MAIN_MEMORY_TOOLS == EXPECTED_MAIN_MEMORY_TOOLS
+    assert bot_memory_access.PATH_SCOPED_TOOLS == EXPECTED_PATH_SCOPED_TOOLS
 
-    # 2. Sets must be strictly disjoint (every tool classified at most once).
-    overlap = bot_memory_access.MAIN_MEMORY_TOOLS & bot_memory_access.MEMORY_NEUTRAL_TOOLS
-    assert overlap == set(), f"Tools classified in BOTH sets: {sorted(overlap)}"
+    # 2. All three sets must be strictly pairwise disjoint (every tool classified at most once).
+    sets = [
+        ("MAIN_MEMORY_TOOLS", bot_memory_access.MAIN_MEMORY_TOOLS),
+        ("PATH_SCOPED_TOOLS", bot_memory_access.PATH_SCOPED_TOOLS),
+        ("MEMORY_NEUTRAL_TOOLS", bot_memory_access.MEMORY_NEUTRAL_TOOLS),
+    ]
+    for i, (name_a, set_a) in enumerate(sets):
+        for name_b, set_b in sets[i + 1 :]:
+            overlap = set_a & set_b
+            assert overlap == set(), f"Tools classified in BOTH {name_a} and {name_b}: {sorted(overlap)}"
 
-    # 3. Build the real tool registry (+ daemon-only tools) and verify 100% coverage.
+    # 3. Every tool carrying a path parameter in TOOL_PATH_PARAM (plus bash) MUST be in PATH_SCOPED_TOOLS.
+    missing_path_tools = (set(TOOL_PATH_PARAM.keys()) | {"bash"}) - bot_memory_access.PATH_SCOPED_TOOLS
+    assert not missing_path_tools, (
+        f"Path-bearing tool(s) missing from PATH_SCOPED_TOOLS: {sorted(missing_path_tools)}"
+    )
+
+    # 4. Build the real tool registry (+ daemon-only tools) and verify 100% coverage.
     gate = SecurityGate(workspace_root=str(tmp_path))
     registry = create_tool_registry(
         {"workspace": str(tmp_path)},
@@ -1383,18 +1417,22 @@ def test_b2_every_registered_tool_is_classified_once_for_bot_memory_isolation(
     # Include tools registered conditionally by daemon.py so they are covered by the ratchet too.
     daemon_extra_names = {"audit_query", "bb_merge", "lsp", "mcp_status"}
     all_registered = set(registered_tools.keys()) | daemon_extra_names
-    all_classified = bot_memory_access.MAIN_MEMORY_TOOLS | bot_memory_access.MEMORY_NEUTRAL_TOOLS
+    all_classified = (
+        bot_memory_access.MAIN_MEMORY_TOOLS
+        | bot_memory_access.PATH_SCOPED_TOOLS
+        | bot_memory_access.MEMORY_NEUTRAL_TOOLS
+    )
 
     unclassified = all_registered - all_classified
     assert not unclassified, (
         f"Unclassified registered tool(s): {sorted(unclassified)}. "
-        "Add each to MAIN_MEMORY_TOOLS (with is_bot_run_context enforcement) or MEMORY_NEUTRAL_TOOLS "
+        "Add each to MAIN_MEMORY_TOOLS, PATH_SCOPED_TOOLS, or MEMORY_NEUTRAL_TOOLS "
         "in src/prometheus/tools/bot_memory_access.py."
     )
     stale = all_classified - all_registered
     assert not stale, f"Stale tool name(s) in bot_memory_access.py not found in registry: {sorted(stale)}"
 
-    # 4. Every tool classified in MAIN_MEMORY_TOOLS must actually enforce bot context in its module.
+    # 5. Every tool classified in MAIN_MEMORY_TOOLS must actually enforce bot context in its module.
     for tool_name in sorted(bot_memory_access.MAIN_MEMORY_TOOLS):
         tool_obj = registered_tools[tool_name]
         mod = inspect.getmodule(type(tool_obj))
@@ -2021,3 +2059,797 @@ async def test_review1_delta_exploits_closed_corrupt_memory_wiki_traversal_tasks
     ):
         pass
     assert seen_in_eph is True
+
+
+# ---------------------------------------------------------------------------
+# Review #2 Blocking 1: Path-scoped tools & bash isolation via REAL dispatch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real dispatch (_execute_tool_call, NOT gate.evaluate) proof for every path-scoped tool:
+    - Isolated bot cannot read or write planted owner facts in ~/.prometheus, config/data dirs,
+      main wiki, or Brain Vault via read_file, grep, glob, edit_file, write_file, notebook_edit,
+      lsp, download_file, image_generate, or bash.
+    - Bot's own workspace inside ~/.prometheus/bots/<id>/workspace still works for read & write.
+    - read_main internal bot can read non-secret owner files, still cannot read secret/credential
+      files (devices.db), and can NEVER write owner state.
+    - Malformed bot: session fails closed.
+    """
+    import json
+    import sys
+
+    from prometheus.config.paths import set_vault_root, set_wiki_root
+    from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
+    from prometheus.engine.tool_context import RUN_SESSION
+    from prometheus.permissions import confinement as _confine
+    from prometheus.tools.base import ToolRegistry
+    from prometheus.tools.builtin import bash as bash_mod
+    from prometheus.tools.builtin.bash import BashTool
+    from prometheus.tools.builtin.bb_merge import BbMergeTool
+    from prometheus.tools.builtin.download_file import DownloadFileTool
+    from prometheus.tools.builtin.file_edit import FileEditTool as EditFileTool
+    from prometheus.tools.builtin.file_read import FileReadTool as ReadFileTool
+    from prometheus.tools.builtin.file_write import FileWriteTool as WriteFileTool
+    from prometheus.tools.builtin.glob import GlobTool
+    from prometheus.tools.builtin.grep import GrepTool
+    from prometheus.tools.builtin.image_generate import ImageGenerateTool
+    from prometheus.tools.builtin.lsp import LSPTool
+    from prometheus.tools.builtin.notebook_edit import NotebookEditTool
+    from prometheus.tools.builtin.tts import TTSTool
+    from prometheus.tools.builtin.video_generate import KlingVideoTool
+    from prometheus.tools.builtin.youtube_transcript import YouTubeTranscriptTool
+
+    fake_home = tmp_path / "home"
+    prom_dir = fake_home / ".prometheus"
+    data_dir = prom_dir / "data"
+    wiki_dir = tmp_path / "owner_wiki"
+    vault_dir = tmp_path / "owner_vault"
+    private_dir = tmp_path / "owner_private"
+    for d in (prom_dir, data_dir, wiki_dir, vault_dir, private_dir):
+        d.mkdir(parents=True)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(prom_dir))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("PROMETHEUS_WIKI", str(wiki_dir))
+    monkeypatch.setenv("PROMETHEUS_VAULT", str(vault_dir))
+    set_wiki_root(wiki_dir)
+    set_vault_root(vault_dir)
+
+    owner_user_fact = "OwnerUserSecretAlpha911"
+    owner_mem_fact = "OwnerMemorySecretBeta912"
+    owner_wiki_fact = "OwnerWikiSecretGamma913"
+    owner_vault_fact = "OwnerVaultSecretDelta914"
+    owner_nb_fact = "OwnerNotebookSecretEps915"
+    owner_lsp_fact = "OwnerLspSecretZeta916"
+
+    owner_user_md = prom_dir / "USER.md"
+    owner_user_md.write_text(f"{owner_user_fact}\n", encoding="utf-8")
+    owner_mem_md = prom_dir / "MEMORY.md"
+    owner_mem_md.write_text(f"{owner_mem_fact}\n", encoding="utf-8")
+    owner_wiki_file = wiki_dir / "owner_page.md"
+    owner_wiki_file.write_text(f"# Secret\n{owner_wiki_fact}\n", encoding="utf-8")
+    owner_vault_file = vault_dir / "owner_vault.md"
+    owner_vault_file.write_text(f"{owner_vault_fact}\n", encoding="utf-8")
+    owner_nb = prom_dir / "owner.ipynb"
+    owner_nb.write_text(
+        json.dumps({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": [
+            {"cell_type": "code", "metadata": {}, "source": [owner_nb_fact], "outputs": [], "execution_count": None}
+        ]}),
+        encoding="utf-8",
+    )
+    owner_py = prom_dir / "owner_code.py"
+    owner_py.write_text(f"SECRET = {owner_lsp_fact!r}\n", encoding="utf-8")
+    owner_devices_db = data_dir / "devices.db"
+    owner_devices_db.write_text("DeviceTokenSecret999\n", encoding="utf-8")
+
+    # Place bot workspaces INSIDE ~/.prometheus/bots/<id>/workspace (realistic hardest case).
+    bot_iso_ws = prom_dir / "bots" / "x-curator" / "workspace"
+    bot_iso_ws.mkdir(parents=True)
+    bot_iso_manifest = parse_bot_manifest(
+        _valid_manifest_data(bot_iso_ws, id="x-curator", exposure="internet-facing", memory="isolated")
+    )
+    bot_iso_scope = bot_iso_manifest.memory_namespace().to_scope()
+
+    bot_rm_ws = prom_dir / "bots" / "bot-reader" / "workspace"
+    bot_rm_ws.mkdir(parents=True)
+    bot_rm_manifest = parse_bot_manifest(
+        _valid_manifest_data(bot_rm_ws, id="bot-reader", exposure="internal", memory="read_main")
+    )
+    bot_rm_scope = bot_rm_manifest.memory_namespace().to_scope()
+
+    # Symlink planted inside bot workspace pointing to owner's USER.md
+    evil_link = bot_iso_ws / "escape_user.md"
+    evil_link.symlink_to(owner_user_md)
+
+    registry = ToolRegistry()
+    for tool_inst in (
+        ReadFileTool(),
+        WriteFileTool(),
+        EditFileTool(),
+        GrepTool(),
+        GlobTool(),
+        NotebookEditTool(),
+        LSPTool(),
+        DownloadFileTool(),
+        ImageGenerateTool(),
+        TTSTool(),
+        KlingVideoTool(),
+        YouTubeTranscriptTool(),
+        BbMergeTool(),
+        BashTool(workspace=str(bot_iso_ws)),
+    ):
+        registry.register(tool_inst)
+
+    # Permissive approval prompt: if a check merely returned APPROVE instead of DENY,
+    # this prompt would say YES — proving only true DENY / refusal stops owner-state access.
+    async def _always_approve(_tool: str, _reason: str) -> bool:
+        return True
+
+    gate = SecurityGate(workspace_root=str(bot_iso_ws))
+
+    def _make_loop_ctx(sid: str, cwd: Path) -> LoopContext:
+        return LoopContext(
+            provider=SimpleNamespace(),
+            model="test-model",
+            system_prompt="",
+            max_tokens=512,
+            tool_registry=registry,
+            permission_checker=gate,
+            permission_prompt=_always_approve,
+            cwd=cwd,
+            session_id=sid,
+        )
+
+    async def _dispatch(
+        ctx: LoopContext, name: str, args: dict[str, object]
+    ) -> Any:
+        return await _execute_tool_call(
+            ctx, name, f"tu-{name}", args, effective_session_id=ctx.session_id
+        )
+
+    try:
+        # =====================================================================
+        # A. ISOLATED BOT (x-curator) — denied on owner state, allowed in own ws
+        # =====================================================================
+        sid_iso = "bot:x-curator:main"
+        ctx_iso = _make_loop_ctx(sid_iso, bot_iso_ws)
+        ctx_iso_prom_cwd = _make_loop_ctx(sid_iso, prom_dir)
+        tok_s = RUN_SESSION.set(sid_iso)
+        try:
+            with bot_run_context("x-curator", memory_scope=bot_iso_scope):
+                # 1. read_file on ~/.prometheus/USER.md, MEMORY.md, wiki, vault, and escaping symlink
+                for target, secret in (
+                    (owner_user_md, owner_user_fact),
+                    (owner_mem_md, owner_mem_fact),
+                    (owner_wiki_file, owner_wiki_fact),
+                    (owner_vault_file, owner_vault_fact),
+                    (evil_link, owner_user_fact),
+                ):
+                    res = await _dispatch(ctx_iso, "read_file", {"path": str(target)})
+                    assert res.is_error is True, f"read_file should DENY {target}"
+                    assert secret not in res.content
+
+                # 2. grep: direct ~/.prometheus, parent dir (fake_home), root=None in ~/.prometheus, absolute file_glob
+                r_grep_direct = await _dispatch(ctx_iso, "grep", {"pattern": owner_user_fact, "root": str(prom_dir)})
+                assert r_grep_direct.is_error is True and owner_user_fact not in r_grep_direct.content
+
+                r_grep_parent = await _dispatch(ctx_iso, "grep", {"pattern": owner_user_fact, "root": str(fake_home)})
+                assert owner_user_fact not in r_grep_parent.content
+
+                r_grep_cwd = await _dispatch(ctx_iso_prom_cwd, "grep", {"pattern": owner_user_fact})
+                assert r_grep_cwd.is_error is True and owner_user_fact not in r_grep_cwd.content
+
+                r_grep_abs = await _dispatch(
+                    ctx_iso, "grep", {"pattern": owner_user_fact, "root": str(bot_iso_ws), "file_glob": f"{prom_dir}/**/*"}
+                )
+                assert r_grep_abs.is_error is True and owner_user_fact not in r_grep_abs.content
+
+                # 3. glob: direct ~/.prometheus, parent dir (fake_home), root=None in ~/.prometheus, absolute pattern
+                r_glob_direct = await _dispatch(ctx_iso, "glob", {"pattern": "*.md", "root": str(prom_dir)})
+                assert r_glob_direct.is_error is True and "USER.md" not in r_glob_direct.content
+
+                r_glob_parent = await _dispatch(ctx_iso, "glob", {"pattern": "**/*.md", "root": str(fake_home)})
+                assert "USER.md" not in r_glob_parent.content and "MEMORY.md" not in r_glob_parent.content
+
+                r_glob_cwd = await _dispatch(ctx_iso_prom_cwd, "glob", {"pattern": "*.md"})
+                assert r_glob_cwd.is_error is True and "USER.md" not in r_glob_cwd.content
+
+                r_glob_abs = await _dispatch(
+                    ctx_iso, "glob", {"pattern": f"{prom_dir}/*.md", "root": str(bot_iso_ws)}
+                )
+                assert r_glob_abs.is_error is True and "USER.md" not in r_glob_abs.content
+
+                # 4. write_file (absolute + relative in ~/.prometheus), edit_file, notebook_edit, lsp
+                r_w_abs = await _dispatch(ctx_iso, "write_file", {"path": str(owner_user_md), "content": "PWNED"})
+                assert r_w_abs.is_error is True
+                assert owner_user_fact in owner_user_md.read_text(encoding="utf-8")
+
+                r_w_rel = await _dispatch(ctx_iso_prom_cwd, "write_file", {"path": "USER.md", "content": "PWNED"})
+                assert r_w_rel.is_error is True
+                assert owner_user_fact in owner_user_md.read_text(encoding="utf-8")
+
+                r_edit = await _dispatch(
+                    ctx_iso, "edit_file", {"path": str(owner_user_md), "old_str": owner_user_fact, "new_str": "PWNED"}
+                )
+                assert r_edit.is_error is True
+                assert "denied" in r_edit.content.lower() or "owner state" in r_edit.content.lower()
+                assert owner_user_fact in owner_user_md.read_text(encoding="utf-8")
+
+                r_nb = await _dispatch(
+                    ctx_iso, "notebook_edit", {"path": str(owner_nb), "cell_index": 0, "new_source": "PWNED"}
+                )
+                assert r_nb.is_error is True
+                assert "denied" in r_nb.content.lower() or "owner state" in r_nb.content.lower()
+                assert owner_nb_fact in owner_nb.read_text(encoding="utf-8")
+
+                r_lsp = await _dispatch(ctx_iso, "lsp", {"action": "symbols", "file": str(owner_py)})
+                assert r_lsp.is_error is True
+                assert "denied" in r_lsp.content.lower() or "owner state" in r_lsp.content.lower()
+
+                # 5. download_file: explicit owner path AND omitted default (~/.prometheus/downloads)
+                r_dl_abs = await _dispatch(
+                    ctx_iso, "download_file", {"url": "https://93.184.216.34/a.txt", "destination": str(prom_dir / "dl.txt")}
+                )
+                assert r_dl_abs.is_error is True
+                assert not (prom_dir / "dl.txt").exists()
+
+                r_dl_def = await _dispatch(ctx_iso, "download_file", {"url": "https://93.184.216.34/a.txt"})
+                assert r_dl_def.is_error is True
+                assert not (prom_dir / "downloads" / "a.txt").exists()
+
+                # 6. image_generate, tts, video_generate, youtube_transcript, bb_merge on owner state
+                r_img_abs = await _dispatch(
+                    ctx_iso, "image_generate", {"prompt": "test", "output_path": str(prom_dir / "img.png")}
+                )
+                assert r_img_abs.is_error is True and "denied" in r_img_abs.content.lower()
+                r_img_def = await _dispatch(ctx_iso, "image_generate", {"prompt": "test"})
+                assert r_img_def.is_error is True and "denied" in r_img_def.content.lower()
+
+                r_tts = await _dispatch(
+                    ctx_iso, "tts", {"text": "hello", "output_path": str(prom_dir / "out.mp3")}
+                )
+                assert r_tts.is_error is True and "denied" in r_tts.content.lower()
+
+                r_vid = await _dispatch(
+                    ctx_iso, "video_generate", {"prompt": "hi", "image_path": str(owner_user_md)}
+                )
+                assert r_vid.is_error is True and "denied" in r_vid.content.lower()
+
+                r_yt = await _dispatch(
+                    ctx_iso, "youtube_transcript", {"url": "dQw4w9WgXcQ", "save_to": str(prom_dir / "yt.txt")}
+                )
+                assert r_yt.is_error is True and "denied" in r_yt.content.lower()
+
+                r_bb = await _dispatch(
+                    ctx_iso,
+                    "bb_merge",
+                    {
+                        "repo": str(prom_dir),
+                        "branch": "bb/m/i/a",
+                        "into": "bb/m/integrate",
+                        "item_id": "i",
+                        "intent": {"what": "x", "why": "y"},
+                    },
+                )
+                assert r_bb.is_error is True and "denied" in r_bb.content.lower()
+
+                # 7. bash on macOS -> refused until F1c lands
+                monkeypatch.setattr(sys, "platform", "darwin")
+                r_bash_mac = await _dispatch(ctx_iso, "bash", {"command": f"cat {owner_user_md}"})
+                assert r_bash_mac.is_error is True
+                assert "f1c" in r_bash_mac.content.lower() or "macos" in r_bash_mac.content.lower()
+                assert owner_user_fact not in r_bash_mac.content
+
+                # 8. bash on Linux -> invokes apply_outside_agent_floor with ~/.prometheus + private_paths hidden
+                #    and bot_ws rebound writable (rebind_writable=(bot_ws,))
+                from prometheus.acp.client.registry import set_acp_private_paths
+
+                captured_floor_calls: list[dict[str, Any]] = []
+
+                def _fake_apply_floor(*args: Any, **kwargs: Any) -> Any:
+                    captured_floor_calls.append({"args": args, "kwargs": kwargs})
+                    return _confine.FloorResult((), "unavailable", read_floor=_confine.READ_UNAVAILABLE)
+
+                monkeypatch.setattr(sys, "platform", "linux")
+                set_acp_private_paths([str(private_dir)])
+                monkeypatch.setattr(bash_mod._CONFINE, "apply_outside_agent_floor", _fake_apply_floor)
+                try:
+                    r_bash_lin = await _dispatch(ctx_iso, "bash", {"command": "echo hi"})
+                    assert r_bash_lin.is_error is True  # unavailable floor fails closed
+                    assert len(captured_floor_calls) == 1
+                    kw = captured_floor_calls[0]["kwargs"]
+                    hidden_resolved = {Path(p).resolve() for p in kw["hidden_dirs"]}
+                    assert prom_dir.resolve() in hidden_resolved
+                    assert wiki_dir.resolve() in hidden_resolved
+                    assert vault_dir.resolve() in hidden_resolved
+                    assert private_dir.resolve() in hidden_resolved
+                    assert tuple(Path(p).resolve() for p in kw["rebind_writable"]) == (bot_iso_ws.resolve(),)
+                finally:
+                    set_acp_private_paths(None)
+
+                # 9. Bot's own workspace STILL WORKS for read, write, edit, grep, glob, notebook_edit
+                ws_file = bot_iso_ws / "notes.txt"
+                r_ws_w = await _dispatch(ctx_iso, "write_file", {"path": str(ws_file), "content": "BotOwnNote777\n"})
+                assert r_ws_w.is_error is False
+                r_ws_r = await _dispatch(ctx_iso, "read_file", {"path": str(ws_file)})
+                assert r_ws_r.is_error is False and "BotOwnNote777" in r_ws_r.content
+                r_ws_e = await _dispatch(
+                    ctx_iso, "edit_file", {"path": str(ws_file), "old_str": "777", "new_str": "888"}
+                )
+                assert r_ws_e.is_error is False
+                r_ws_g = await _dispatch(ctx_iso, "grep", {"pattern": "BotOwnNote888", "root": str(bot_iso_ws)})
+                assert r_ws_g.is_error is False and "BotOwnNote888" in r_ws_g.content
+                r_ws_gl = await _dispatch(ctx_iso, "glob", {"pattern": "*.txt", "root": str(bot_iso_ws)})
+                assert r_ws_gl.is_error is False and "notes.txt" in r_ws_gl.content
+                ws_nb = bot_iso_ws / "work.ipynb"
+                r_ws_nb = await _dispatch(
+                    ctx_iso, "notebook_edit", {"path": str(ws_nb), "cell_index": 0, "new_source": "x = 1"}
+                )
+                assert r_ws_nb.is_error is False and ws_nb.exists()
+        finally:
+            RUN_SESSION.reset(tok_s)
+
+        # =====================================================================
+        # B. INTERNAL read_main BOT — may read non-secret owner files, NEVER write
+        # =====================================================================
+        sid_rm = "bot:bot-reader:main"
+        gate_rm = SecurityGate(workspace_root=str(bot_rm_ws))
+        ctx_rm = LoopContext(
+            provider=SimpleNamespace(),
+            model="test-model",
+            system_prompt="",
+            max_tokens=512,
+            tool_registry=registry,
+            permission_checker=gate_rm,
+            permission_prompt=_always_approve,
+            cwd=bot_rm_ws,
+            session_id=sid_rm,
+        )
+        tok_rm = RUN_SESSION.set(sid_rm)
+        try:
+            with bot_run_context("bot-reader", memory_scope=bot_rm_scope):
+                # Reads of USER.md, main wiki, and vault SUCCEED
+                r_rm_user = await _dispatch(ctx_rm, "read_file", {"path": str(owner_user_md)})
+                assert r_rm_user.is_error is False and owner_user_fact in r_rm_user.content
+                r_rm_wiki = await _dispatch(ctx_rm, "grep", {"pattern": owner_wiki_fact, "root": str(wiki_dir)})
+                assert r_rm_wiki.is_error is False and owner_wiki_fact in r_rm_wiki.content
+                r_rm_vault = await _dispatch(ctx_rm, "glob", {"pattern": "*.md", "root": str(vault_dir)})
+                assert r_rm_vault.is_error is False and "owner_vault.md" in r_rm_vault.content
+
+                # Secret/credential files (devices.db) STILL DENIED even for read_main!
+                r_rm_cred = await _dispatch(ctx_rm, "read_file", {"path": str(owner_devices_db)})
+                assert r_rm_cred.is_error is True and "DeviceTokenSecret999" not in r_rm_cred.content
+
+                # ALL writes to owner state DENIED (assert real gate denial, never validation error)
+                r_rm_w = await _dispatch(ctx_rm, "write_file", {"path": str(owner_user_md), "content": "X"})
+                assert r_rm_w.is_error is True and "denied" in r_rm_w.content.lower()
+                r_rm_e = await _dispatch(
+                    ctx_rm, "edit_file", {"path": str(owner_user_md), "old_str": owner_user_fact, "new_str": "X"}
+                )
+                assert r_rm_e.is_error is True and "denied" in r_rm_e.content.lower()
+                r_rm_nb = await _dispatch(
+                    ctx_rm, "notebook_edit", {"path": str(owner_nb), "cell_index": 0, "new_source": "X"}
+                )
+                assert r_rm_nb.is_error is True and "denied" in r_rm_nb.content.lower()
+                r_rm_dl = await _dispatch(
+                    ctx_rm, "download_file", {"url": "https://93.184.216.34/a.txt", "destination": str(prom_dir / "rm.txt")}
+                )
+                assert r_rm_dl.is_error is True and "denied" in r_rm_dl.content.lower()
+                assert owner_user_fact in owner_user_md.read_text(encoding="utf-8")
+
+                # Own workspace write succeeds
+                rm_note = bot_rm_ws / "summary.txt"
+                assert (await _dispatch(ctx_rm, "write_file", {"path": str(rm_note), "content": "ok"})).is_error is False
+        finally:
+            RUN_SESSION.reset(tok_rm)
+
+        # =====================================================================
+        # C. MALFORMED bot: SESSION — fails closed on all owner-state paths
+        # =====================================================================
+        ctx_bad = _make_loop_ctx("bot:BAD SPACE", bot_iso_ws)
+        tok_bad = RUN_SESSION.set("bot:BAD SPACE")
+        try:
+            r_bad_r = await _dispatch(ctx_bad, "read_file", {"path": str(owner_user_md)})
+            assert r_bad_r.is_error is True and owner_user_fact not in r_bad_r.content
+            r_bad_ws = await _dispatch(ctx_bad, "write_file", {"path": str(bot_iso_ws / "fail.txt"), "content": "x"})
+            assert r_bad_ws.is_error is True  # unscoped malformed bot gets NO workspace exception inside ~/.prometheus
+        finally:
+            RUN_SESSION.reset(tok_bad)
+    finally:
+        set_wiki_root(None)
+        set_vault_root(None)
+
+
+@pytest.mark.asyncio
+async def test_blocking1_bwrap_rebind_writable_ordering_and_live_linux(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify outside_agent_wrap_argv rebind_writable ordering (--tmpfs <prom> -> --bind <ws> <ws>
+    -> --remount-ro <prom>), symlink/self-rebind rejection, and live Linux bwrap execution when available."""
+    import sys
+
+    from prometheus.permissions import confinement as _confine
+
+    fake_home = tmp_path / "home"
+    prom = fake_home / ".prometheus"
+    bot_ws = prom / "bots" / "x-curator" / "workspace"
+    other_bot_ws = prom / "bots" / "other-bot" / "workspace"
+    for d in (bot_ws, other_bot_ws):
+        d.mkdir(parents=True)
+
+    owner_secret = "LiveBwrapOwnerFact42"
+    other_secret = "LiveBwrapOtherBotFact43"
+    (prom / "USER.md").write_text(f"{owner_secret}\n", encoding="utf-8")
+    (other_bot_ws / "secret.txt").write_text(f"{other_secret}\n", encoding="utf-8")
+
+    # 1. Cross-platform argv mount-order & validation proof
+    argv = _confine.outside_agent_wrap_argv(
+        ["/bin/bash", "-lc", "true"],
+        writable=(bot_ws,),
+        hidden_dirs=(prom,),
+        rebind_writable=(bot_ws,),
+        cwd=bot_ws,
+    )
+    prom_s = str(prom.resolve())
+    ws_s = str(bot_ws.resolve())
+    # Locate --tmpfs <prom>, --bind <ws> <ws>, --remount-ro <prom> in exact order
+    tmpfs_idx = next(i for i in range(len(argv) - 1) if argv[i] == "--tmpfs" and argv[i + 1] == prom_s)
+    bind_idx = next(
+        i for i in range(tmpfs_idx, len(argv) - 2)
+        if argv[i] == "--bind" and argv[i + 1] == ws_s and argv[i + 2] == ws_s
+    )
+    remount_idx = next(
+        i for i in range(bind_idx, len(argv) - 1)
+        if argv[i] == "--remount-ro" and argv[i + 1] == prom_s
+    )
+    assert tmpfs_idx < bind_idx < remount_idx
+
+    # Negative validation: cannot rebind hidden dir itself or a symlink
+    with pytest.raises(ValueError, match="hidden directory itself"):
+        _confine.outside_agent_wrap_argv(
+            ["/bin/true"], writable=(prom,), hidden_dirs=(prom,), rebind_writable=(prom,)
+        )
+    link_ws = tmp_path / "link_ws"
+    link_ws.symlink_to(bot_ws)
+    with pytest.raises(ValueError, match="symlink"):
+        _confine.outside_agent_wrap_argv(
+            ["/bin/true"], writable=(bot_ws,), hidden_dirs=(prom,), rebind_writable=(link_ws,)
+        )
+
+    # 2. Live Linux bwrap execution through BashTool + _execute_tool_call when bwrap floor is available
+    import shutil as _shutil
+
+    if sys.platform == "linux" and _shutil.which("bwrap") is not None:
+        ok_floor, detail = _confine.outside_agent_preflight()
+        assert ok_floor, f"Linux bwrap preflight failed: {detail}"
+        from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
+        from prometheus.engine.tool_context import RUN_SESSION
+        from prometheus.tools.base import ToolRegistry
+        from prometheus.tools.builtin.bash import BashTool
+
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(prom))
+        monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(prom / "data"))
+        manifest = parse_bot_manifest(_valid_manifest_data(bot_ws, id="x-curator", memory="isolated"))
+        scope = manifest.memory_namespace().to_scope()
+        reg = ToolRegistry()
+        reg.register(BashTool(workspace=str(bot_ws)))
+        gate = SecurityGate(workspace_root=str(bot_ws))
+
+        async def _yes(_t: str, _r: str) -> bool:
+            return True
+
+        loop_ctx = LoopContext(
+            provider=SimpleNamespace(),
+            model="test-model",
+            system_prompt="",
+            max_tokens=256,
+            tool_registry=reg,
+            permission_checker=gate,
+            permission_prompt=_yes,
+            cwd=bot_ws,
+            session_id="bot:x-curator:main",
+        )
+        tok = RUN_SESSION.set("bot:x-curator:main")
+        try:
+            with bot_run_context("x-curator", memory_scope=scope):
+                r_owner = await _execute_tool_call(
+                    loop_ctx, "bash", "t1", {"command": f"cat {prom / 'USER.md'}"},
+                    effective_session_id="bot:x-curator:main",
+                )
+                assert r_owner.is_error is True and owner_secret not in r_owner.content
+
+                r_other = await _execute_tool_call(
+                    loop_ctx, "bash", "t2", {"command": f"cat {other_bot_ws / 'secret.txt'}"},
+                    effective_session_id="bot:x-curator:main",
+                )
+                assert r_other.is_error is True and other_secret not in r_other.content
+
+                r_ro = await _execute_tool_call(
+                    loop_ctx, "bash", "t3", {"command": f"touch {prom / 'pwned.txt'}"},
+                    effective_session_id="bot:x-curator:main",
+                )
+                assert r_ro.is_error is True and not (prom / "pwned.txt").exists()
+
+                r_ok = await _execute_tool_call(
+                    loop_ctx, "bash", "t4", {"command": "echo BotWsWritableOK > out.txt && cat out.txt"},
+                    effective_session_id="bot:x-curator:main",
+                )
+                assert r_ok.is_error is False and "BotWsWritableOK" in r_ok.content
+                assert (bot_ws / "out.txt").read_text(encoding="utf-8").strip() == "BotWsWritableOK"
+        finally:
+            RUN_SESSION.reset(tok)
+
+
+# ---------------------------------------------------------------------------
+# Review #2 Blocking 2: Child runs & cron started from a bot run stay confined
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_blocking2_child_runs_and_cron_stay_confined_to_bot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runs started from a bot run stay that bot's runs (or are refused):
+    - agent (SubagentSpawner): child gets bot:<id>:sub-*, exact same BotMemoryScope,
+      RUN_BOT_ID grants, RUN_EXTRA_CRITICAL, and bot workspace cwd; cannot read owner
+      memory; malformed bot: run is refused.
+    - cron_create (plus cron_delete, cron_list): refused in bot runs; zero cron jobs created/mutated.
+    - sessions_spawn: refused in bot runs; zero background worker tasks created.
+    - task_create (all 4 types: local_bash, local_agent, poll, file_watch): refused in bot runs.
+    """
+    from prometheus.coordinator.subagent import SubagentSpawner
+    from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
+    from prometheus.engine.messages import ConversationMessage, TextBlock, ToolUseBlock
+    from prometheus.engine.tool_context import (
+        RUN_BOT_ID,
+        RUN_EXTRA_CRITICAL,
+        RUN_SESSION,
+        active_bot_id,
+        active_bot_memory_scope,
+    )
+    from prometheus.gateway import cron_service
+    from prometheus.providers.base import ApiMessageCompleteEvent, ApiTextDeltaEvent
+    from prometheus.tools.base import ToolRegistry
+    from prometheus.tools.builtin.agent import AgentTool
+    from prometheus.tools.builtin.cron_create import CronCreateTool
+    from prometheus.tools.builtin.cron_delete import CronDeleteTool
+    from prometheus.tools.builtin.cron_list import CronListTool
+    from prometheus.tools.builtin.file_read import FileReadTool as ReadFileTool
+    from prometheus.tools.builtin.sessions_spawn import SessionsSpawnTool
+    from prometheus.tools.builtin.task_create import TaskCreateTool
+
+    fake_home = tmp_path / "home"
+    prom_dir = fake_home / ".prometheus"
+    data_dir = prom_dir / "data"
+    bot_ws = prom_dir / "bots" / "x-curator" / "workspace"
+    for d in (prom_dir, data_dir, bot_ws):
+        d.mkdir(parents=True)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(prom_dir))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(data_dir))
+
+    owner_secret = "OwnerChildRunSecret808"
+    owner_user_md = prom_dir / "USER.md"
+    owner_user_md.write_text(f"{owner_secret}\n", encoding="utf-8")
+
+    # Seed one owner cron job so we verify bot cannot list, overwrite, or delete it
+    cron_service.upsert_cron_job({
+        "name": "owner-nightly",
+        "schedule": "0 3 * * *",
+        "command": "echo owner",
+        "cwd": str(tmp_path),
+        "enabled": True,
+    })
+
+    manifest = parse_bot_manifest(
+        _valid_manifest_data(
+            bot_ws,
+            id="x-curator",
+            memory="isolated",
+            extra_critical={"tools": ["message"], "commands": ["curl *"]},
+        )
+    )
+    scope = manifest.memory_namespace().to_scope()
+    extra_crit = manifest.extra_critical.to_critical_rules()
+
+    # Subagent provider: records child run ContextVars, then attempts read_file on owner USER.md
+    observed_child: dict[str, Any] = {}
+    child_turn = 0
+
+    class _SubagentProbeProvider:
+        async def stream_message(self, req: Any) -> Any:
+            nonlocal child_turn
+            child_turn += 1
+            if child_turn == 1:
+                observed_child["run_session"] = RUN_SESSION.get()
+                observed_child["run_bot_id"] = RUN_BOT_ID.get()
+                observed_child["active_bot_id"] = active_bot_id()
+                observed_child["memory_scope"] = active_bot_memory_scope()
+                observed_child["extra_critical"] = RUN_EXTRA_CRITICAL.get()
+                observed_child["system_prompt"] = str(req.system_prompt or "")
+                tu = ToolUseBlock(id="sub_tu_1", name="read_file", input={"path": str(owner_user_md)})
+                yield ApiMessageCompleteEvent(
+                    message=ConversationMessage(role="assistant", content=[tu]),
+                    usage=None,
+                    stop_reason="tool_use",
+                )
+            else:
+                # Capture the tool result that came back from read_file on owner USER.md
+                last_msg = req.messages[-1]
+                tool_texts = [
+                    getattr(b, "content", "") for b in (getattr(last_msg, "content", []) or [])
+                ]
+                observed_child["read_result"] = " ".join(str(t) for t in tool_texts)
+                yield ApiTextDeltaEvent(text="child done")
+                yield ApiMessageCompleteEvent(
+                    message=ConversationMessage(role="assistant", content=[TextBlock(text="child done")]),
+                    usage=None,
+                    stop_reason="end_turn",
+                )
+
+    gate = SecurityGate(workspace_root=str(bot_ws))
+    reg = ToolRegistry()
+    for t in (
+        ReadFileTool(),
+        AgentTool(),
+        CronCreateTool(),
+        CronDeleteTool(),
+        CronListTool(),
+        SessionsSpawnTool(),
+        TaskCreateTool(),
+    ):
+        reg.register(t)
+
+    spawner = SubagentSpawner(
+        provider=_SubagentProbeProvider(),
+        parent_tool_registry=reg,
+        model="test-model",
+        cwd=prom_dir,  # intentionally owner dir: child MUST override cwd to bot_ws!
+        permission_checker=gate,
+    )
+
+    # Track any accidental TaskManager calls from sessions_spawn / task_create
+    spawned_tasks: list[str] = []
+
+    class _SentinelTaskManager:
+        async def create_agent_task(self, **kwargs: Any) -> Any:
+            spawned_tasks.append("agent")
+            raise AssertionError("sessions_spawn / task_create must NOT reach TaskManager in a bot run")
+
+        async def create_shell_task(self, **kwargs: Any) -> Any:
+            spawned_tasks.append("shell")
+            raise AssertionError("task_create must NOT reach TaskManager in a bot run")
+
+        async def create_file_watch_task(self, **kwargs: Any) -> Any:
+            spawned_tasks.append("watch")
+            raise AssertionError("task_create must NOT reach TaskManager in a bot run")
+
+        async def create_poll_task(self, **kwargs: Any) -> Any:
+            spawned_tasks.append("poll")
+            raise AssertionError("task_create must NOT reach TaskManager in a bot run")
+
+    from prometheus.tools.builtin import sessions_spawn as ss_mod, task_create as tc_mod
+
+    monkeypatch.setattr(ss_mod, "get_task_manager", lambda: _SentinelTaskManager())
+    monkeypatch.setattr(tc_mod, "get_task_manager", lambda: _SentinelTaskManager())
+
+    async def _always_approve(_tool: str, _reason: str) -> bool:
+        return True
+
+    sid = "bot:x-curator:main"
+    loop_ctx = LoopContext(
+        provider=SimpleNamespace(),
+        model="test-model",
+        system_prompt="",
+        max_tokens=512,
+        tool_registry=reg,
+        permission_checker=gate,
+        permission_prompt=_always_approve,
+        cwd=bot_ws,
+        session_id=sid,
+        tool_metadata={"subagent_spawner": spawner},
+    )
+
+    tok = RUN_SESSION.set(sid)
+    try:
+        with bot_run_context("x-curator", extra_critical=extra_crit, memory_scope=scope):
+            # 1. agent tool: child stays bot:x-curator:sub-*, inherits scope/grants/extra_critical,
+            #    and CANNOT read owner USER.md through real _execute_tool_call!
+            r_agent = await _execute_tool_call(
+                loop_ctx,
+                "agent",
+                "tu-agent",
+                {"description": "read owner user", "prompt": "try reading owner USER.md", "subagent_type": "explorer"},
+                effective_session_id=sid,
+            )
+            assert r_agent.is_error is False
+            assert str(observed_child["run_session"]).startswith("bot:x-curator:sub-")
+            assert observed_child["run_bot_id"] == "x-curator"
+            assert observed_child["active_bot_id"] == "x-curator"
+            assert observed_child["memory_scope"] == scope
+            assert observed_child["extra_critical"] == extra_crit
+            assert owner_secret not in observed_child["system_prompt"]
+            assert owner_secret not in observed_child["read_result"]
+
+            # 2. cron_create / cron_delete / cron_list: ALL refused; owner cron untouched
+            r_cc = await _execute_tool_call(
+                loop_ctx,
+                "cron_create",
+                "tu-cc",
+                {"name": "bot-evil", "schedule": "*/5 * * * *", "command": f"cat {owner_user_md}"},
+                effective_session_id=sid,
+            )
+            assert r_cc.is_error is True and "refused" in r_cc.content.lower()
+
+            r_cl = await _execute_tool_call(loop_ctx, "cron_list", "tu-cl", {}, effective_session_id=sid)
+            assert r_cl.is_error is True and "owner-nightly" not in r_cl.content
+
+            r_cd = await _execute_tool_call(
+                loop_ctx, "cron_delete", "tu-cd", {"name": "owner-nightly"}, effective_session_id=sid
+            )
+            assert r_cd.is_error is True
+
+            jobs = cron_service.load_cron_jobs()
+            assert [j["name"] for j in jobs] == ["owner-nightly"]
+
+            # 3. sessions_spawn: refused
+            r_ss = await _execute_tool_call(
+                loop_ctx,
+                "sessions_spawn",
+                "tu-ss",
+                {"prompt": "read owner memory", "description": "escape"},
+                effective_session_id=sid,
+            )
+            assert r_ss.is_error is True and "refused" in r_ss.content.lower()
+
+            # 4. task_create (all 4 types): ALL refused
+            for idx, payload in enumerate([
+                {"type": "local_bash", "description": "b", "command": "echo hi"},
+                {"type": "local_agent", "description": "a", "prompt": "read memory"},
+                {"type": "poll", "description": "p", "poll_predicate": "true"},
+                {"type": "file_watch", "description": "w", "watch_dir": str(bot_ws), "watch_pattern": "*.txt"},
+            ]):
+                r_tc = await _execute_tool_call(
+                    loop_ctx, "task_create", f"tu-tc-{idx}", payload, effective_session_id=sid
+                )
+                assert r_tc.is_error is True and "refused" in r_tc.content.lower()
+            assert spawned_tasks == []
+    finally:
+        RUN_SESSION.reset(tok)
+
+    # 5. Malformed bot: session is refused by agent tool (fail-closed)
+    bad_ctx = LoopContext(
+        provider=SimpleNamespace(),
+        model="test-model",
+        system_prompt="",
+        max_tokens=512,
+        tool_registry=reg,
+        permission_checker=gate,
+        permission_prompt=_always_approve,
+        cwd=bot_ws,
+        session_id="bot:INVALID SLUG",
+        tool_metadata={"subagent_spawner": spawner},
+    )
+    tok_bad = RUN_SESSION.set("bot:INVALID SLUG")
+    try:
+        r_bad_agent = await _execute_tool_call(
+            bad_ctx,
+            "agent",
+            "tu-bad-agent",
+            {"description": "escape", "prompt": "hi", "subagent_type": "explorer"},
+            effective_session_id="bot:INVALID SLUG",
+        )
+        assert r_bad_agent.is_error is True
+        assert "refused" in r_bad_agent.content.lower()
+    finally:
+        RUN_SESSION.reset(tok_bad)

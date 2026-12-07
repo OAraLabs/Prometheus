@@ -235,6 +235,19 @@ class ImageGenerateTool(BaseTool):
         arguments: ImageGenerateInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
+        # Bot owner-state isolation (WP-X.48): when output_path is omitted,
+        # image_generate writes to ~/.prometheus/cache/images/ (owner state).
+        if arguments.output_path is None:
+            from prometheus.engine.tool_context import is_bot_run_context
+
+            if is_bot_run_context():
+                return ToolResult(
+                    output=(
+                        "Bot write denied: image_generate requires an explicit output_path "
+                        "inside the bot's own workspace rather than the owner's image cache."
+                    ),
+                    is_error=True,
+                )
         # Gate a model-supplied output_path BEFORE doing any work, so an
         # out-of-bounds path is refused without burning a generation call and
         # without ever reaching the write sink. The same guard fires again at

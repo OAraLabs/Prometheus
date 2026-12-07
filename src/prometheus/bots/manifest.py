@@ -151,6 +151,7 @@ class BotMemoryNamespace:
             lcm_db=self.lcm_db,
             can_read_main_memory=self.can_read_main_memory,
             can_write_main_memory=False,
+            workspace=self.root,
         )
 
 

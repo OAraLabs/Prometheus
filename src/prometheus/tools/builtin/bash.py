@@ -11,10 +11,11 @@
 from __future__ import annotations
 
 import asyncio
-import resource
 import logging
 import os
+import resource
 import signal
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -36,6 +37,38 @@ def _is_under(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _bot_bash_hidden_targets() -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    """Collect ``(hidden_dirs, hidden_files, private_paths)`` for bot bash confinement on Linux.
+
+    Hides ``~/.prometheus`` and all owner state roots (config, data, node,
+    pairing, wiki, Brain Vault, credentials) plus configured ``acp.private_paths``.
+    """
+    from prometheus.acp.client.driver import _outside_agent_hidden_targets
+    from prometheus.acp.client.registry import current_acp_private_paths, validate_private_paths
+    from prometheus.config.paths import get_vault_root, get_wiki_root
+
+    raw_private = list(current_acp_private_paths())
+    validated, err = validate_private_paths(raw_private)
+    if err is not None or validated is None:
+        raise ValueError(err or "invalid acp.private_paths")
+    private_objs = tuple(Path(p).expanduser().resolve() for p in validated)
+    hidden_dirs, hidden_files = _outside_agent_hidden_targets(private_objs)
+    extra_dirs = list(hidden_dirs)
+    for getter in (get_wiki_root, get_vault_root):
+        try:
+            root = getter()
+            if root is not None:
+                resolved = Path(root).expanduser().resolve()
+                if resolved not in extra_dirs:
+                    extra_dirs.append(resolved)
+        except Exception:
+            continue
+    prom_dir = (Path.home() / ".prometheus").resolve()
+    if prom_dir not in extra_dirs:
+        extra_dirs.append(prom_dir)
+    return tuple(extra_dirs), hidden_files, private_objs
 
 
 class BashToolInput(BaseModel):
@@ -112,76 +145,169 @@ class BashTool(BaseTool):
         )
 
     async def execute(self, arguments: BashToolInput, context: ToolExecutionContext) -> ToolResult:
+        from prometheus.engine.tool_context import (
+            active_bot_memory_scope,
+            is_bot_run_context,
+        )
+
+        bot_run = is_bot_run_context()
         cwd = Path(arguments.cwd).expanduser().resolve() if arguments.cwd else context.cwd.resolve()
 
-        # Item W: a session with a workspace of its own carries it in the
-        # execution context, and for that call it REPLACES the configured
-        # roots — the lock and the write floor both follow the session.
-        session_roots = tuple(
-            Path(r).expanduser().resolve()
-            for r in (context.metadata.get("workspace_roots") or ())
-        )
-        workspaces = session_roots or self._workspaces
-        primary = workspaces[0] if workspaces else None
-        writable = (
-            _CONFINE.writable_roots(workspaces, self._write_allow)
-            if session_roots else self._writable
-        )
-
-        if workspaces:
-            if any(_is_under(cwd, root) for root in workspaces):
-                pass
-            else:
+        if bot_run:
+            if sys.platform != "linux":
+                return ToolResult(
+                    output=(
+                        "Refused: bash is disabled for bots on macOS/non-Linux "
+                        "until F1c macOS outside-agent confinement lands."
+                    ),
+                    is_error=True,
+                    metadata={"write_floor": "refused", "read_floor": "refused"},
+                )
+            scope = active_bot_memory_scope()
+            bot_ws = scope.safe_workspace_root() if scope is not None else None
+            if bot_ws is None or not bot_ws.is_dir():
+                return ToolResult(
+                    output=(
+                        "Refused: bot bash requires a validated bot workspace "
+                        "for outside-agent confinement (fail-closed)."
+                    ),
+                    is_error=True,
+                    metadata={"write_floor": "refused", "read_floor": "refused"},
+                )
+            if not _is_under(cwd, bot_ws):
                 if not arguments.cwd:
-                    # No explicit cwd requested — fall back to workspace root
-                    # instead of blocking (daemon often runs from repo dir)
-                    cwd = primary
+                    cwd = bot_ws
                 else:
                     return ToolResult(
                         output=(
                             f"Workspace lock violation: {cwd} is outside "
-                            f"allowed workspace {primary}"
+                            f"bot workspace {bot_ws}"
                         ),
                         is_error=True,
+                        metadata={"write_floor": "refused", "read_floor": "refused"},
                     )
-
-        # start_new_session=True puts the shell in its own process group, so the
-        # ENTIRE pipeline (e.g. ``find … | grep …``) can be killed as a unit. A
-        # bare process.kill() only signals /bin/bash; its children get reparented
-        # to init and keep running — that is how a timed-out ``find`` orphaned
-        # itself and thrashed the disk for minutes after the turn moved on.
-        argv = ["/bin/bash", "-lc", arguments.command]
-
-        # The READ floor (AppArmor) and the WRITE floor (bubblewrap), below
-        # the tool layer: the permission gate cannot see the paths inside a
-        # command string, so this is the only place a bash call can be stopped
-        # from reading a private key or writing outside the workspace. The
-        # composition and its failure policy live in confinement.apply_floors,
-        # shared with every other door that runs a model-written command
-        # (background tasks, poll predicates, cron jobs, coding runs). The
-        # read floor REFUSES when required and unavailable; the write floor
-        # has three modes because bubblewrap does not exist everywhere.
-        floored = _CONFINE.apply_floors(
-            argv,
-            read_mode=self._confinement,
-            write_mode=self._write_confinement,
-            writable=writable,
-            cwd=cwd,
-            profile=self._confinement_profile,
-            allow_ssh=self._allow_ssh,
-        )
-        if floored.refusal is not None:
-            return ToolResult(
-                output=floored.refusal,
-                is_error=True,
-                metadata={"write_floor": floored.write_floor,
-                          "read_floor": floored.read_floor},
+            try:
+                hidden_dirs, hidden_files, private_paths = _bot_bash_hidden_targets()
+            except Exception as exc:
+                return ToolResult(
+                    output=f"Refused: could not resolve bot bash confinement paths: {exc}",
+                    is_error=True,
+                    metadata={"write_floor": "refused", "read_floor": "refused"},
+                )
+            for priv in private_paths:
+                if bot_ws == priv or bot_ws.is_relative_to(priv) or priv.is_relative_to(bot_ws):
+                    return ToolResult(
+                        output=(
+                            f"Refused: bot workspace {bot_ws} overlaps private path {priv}"
+                        ),
+                        is_error=True,
+                        metadata={"write_floor": "refused", "read_floor": "refused"},
+                    )
+            argv = ["/bin/bash", "-lc", arguments.command]
+            try:
+                floored = _CONFINE.apply_outside_agent_floor(
+                    argv,
+                    read_mode=_CONFINE.MODE_REQUIRED,
+                    write_mode=_CONFINE.WRITE_MODE_REQUIRED,
+                    writable=(bot_ws,),
+                    hidden_dirs=hidden_dirs,
+                    hidden_files=hidden_files,
+                    rebind_writable=(bot_ws,),
+                    cwd=cwd,
+                )
+            except ValueError as exc:
+                return ToolResult(
+                    output=f"Refused: bot bash confinement rejected mount configuration: {exc}",
+                    is_error=True,
+                    metadata={"write_floor": "refused", "read_floor": "refused"},
+                )
+            if (
+                floored.read_floor != _CONFINE.READ_ACTIVE
+                or floored.write_floor != _CONFINE.STATE_ACTIVE
+                or not floored.argv
+            ):
+                return ToolResult(
+                    output=(
+                        "Refused: bot bash requires the Linux outside-agent bwrap "
+                        f"confinement floor (read_floor={floored.read_floor}, "
+                        f"write_floor={floored.write_floor})."
+                    ),
+                    is_error=True,
+                    metadata={"write_floor": floored.write_floor,
+                              "read_floor": floored.read_floor},
+                )
+            argv = list(floored.argv)
+            write_floor = floored.write_floor
+            read_floor = floored.read_floor
+        else:
+            # Item W: a session with a workspace of its own carries it in the
+            # execution context, and for that call it REPLACES the configured
+            # roots — the lock and the write floor both follow the session.
+            session_roots = tuple(
+                Path(r).expanduser().resolve()
+                for r in (context.metadata.get("workspace_roots") or ())
             )
-        argv = list(floored.argv)
-        write_floor = floored.write_floor
-        # Per call, so a shell that ran WITHOUT the read floor ("auto" on a
-        # host where the profile did not verify) says so where it ran.
-        read_floor = floored.read_floor
+            workspaces = session_roots or self._workspaces
+            primary = workspaces[0] if workspaces else None
+            writable = (
+                _CONFINE.writable_roots(workspaces, self._write_allow)
+                if session_roots else self._writable
+            )
+
+            if workspaces:
+                if any(_is_under(cwd, root) for root in workspaces):
+                    pass
+                else:
+                    if not arguments.cwd:
+                        # No explicit cwd requested — fall back to workspace root
+                        # instead of blocking (daemon often runs from repo dir)
+                        cwd = primary
+                    else:
+                        return ToolResult(
+                            output=(
+                                f"Workspace lock violation: {cwd} is outside "
+                                f"allowed workspace {primary}"
+                            ),
+                            is_error=True,
+                        )
+
+            # start_new_session=True puts the shell in its own process group, so the
+            # ENTIRE pipeline (e.g. ``find … | grep …``) can be killed as a unit. A
+            # bare process.kill() only signals /bin/bash; its children get reparented
+            # to init and keep running — that is how a timed-out ``find`` orphaned
+            # itself and thrashed the disk for minutes after the turn moved on.
+            argv = ["/bin/bash", "-lc", arguments.command]
+
+            # The READ floor (AppArmor) and the WRITE floor (bubblewrap), below
+            # the tool layer: the permission gate cannot see the paths inside a
+            # command string, so this is the only place a bash call can be stopped
+            # from reading a private key or writing outside the workspace. The
+            # composition and its failure policy live in confinement.apply_floors,
+            # shared with every other door that runs a model-written command
+            # (background tasks, poll predicates, cron jobs, coding runs). The
+            # read floor REFUSES when required and unavailable; the write floor
+            # has three modes because bubblewrap does not exist everywhere.
+            floored = _CONFINE.apply_floors(
+                argv,
+                read_mode=self._confinement,
+                write_mode=self._write_confinement,
+                writable=writable,
+                cwd=cwd,
+                profile=self._confinement_profile,
+                allow_ssh=self._allow_ssh,
+            )
+            if floored.refusal is not None:
+                return ToolResult(
+                    output=floored.refusal,
+                    is_error=True,
+                    metadata={"write_floor": floored.write_floor,
+                              "read_floor": floored.read_floor},
+                )
+            argv = list(floored.argv)
+            write_floor = floored.write_floor
+            # Per call, so a shell that ran WITHOUT the read floor ("auto" on a
+            # host where the profile did not verify) says so where it ran.
+            read_floor = floored.read_floor
 
         # Strip secret-shaped variables before the child inherits the daemon's
         # environment. Without this, ``env`` / ``printenv`` / ``echo

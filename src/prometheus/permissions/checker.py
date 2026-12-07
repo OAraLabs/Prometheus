@@ -23,6 +23,7 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -282,6 +283,81 @@ def own_state_entries() -> list[str]:
     out += [str(p.expanduser().resolve()) for p in (config_dir_path(), data_dir_path(), node_dir_path(), pairing_dir())]
     out += list(loaded_configs())
     return list(dict.fromkeys(out))
+
+
+def bot_owner_state_entries() -> list[str]:
+    """Owner state roots denied to bot runs (except the active bot's own workspace).
+
+    Uses the same machinery as :func:`_this_process_state` and :func:`own_state_entries`:
+    covers all of ``~/.prometheus`` (any home and this process's home), the active
+    config/data/node/pairing directories, loaded config files, and the owner's main
+    wiki and Brain Vault roots.
+    """
+    from prometheus.config.paths import get_vault_root, get_wiki_root
+
+    out: list[str] = [
+        *own_state_entries(),
+        str((Path.home() / ".prometheus").resolve()),
+    ]
+    for getter in (get_wiki_root, get_vault_root):
+        try:
+            root = getter()
+            if root is not None:
+                out.append(str(Path(root).expanduser().resolve()))
+        except Exception:
+            continue
+    return list(dict.fromkeys(out))
+
+
+def is_bot_owner_state_path(
+    file_path: str | Path,
+    entries: Sequence[str],
+    scope: Any | None,
+) -> str | None:
+    """Return the matched owner-state entry if *file_path* lies in owner state outside *scope*'s workspace."""
+    try:
+        resolved = Path(file_path).expanduser().resolve()
+    except OSError:
+        return "<unresolvable>"
+    if scope is not None and scope.contains_workspace_path(resolved):
+        return None
+    return denying_entry(str(resolved), entries)
+
+
+def bot_owner_state_denial(file_path: str | Path, *, writes: bool) -> str | None:
+    """Return a denial reason when the active bot run may not access *file_path*, else ``None``.
+
+    * Non-bot runs always return ``None``.
+    * Paths resolving strictly inside the active bot's validated workspace return ``None``.
+    * Paths under :func:`bot_owner_state_entries`:
+      - Writes are ALWAYS denied (even for ``read_main`` bots — no bot ever writes owner state).
+      - Reads are denied unless ``bot_can_read_main_memory()`` is True (internal ``read_main``
+        bots; secret/credential files remain denied by the gate's normal ``_check_denied_path``).
+    * Malformed or unscoped bot runs fail closed (``active_bot_memory_scope() is None``).
+    """
+    from prometheus.engine.tool_context import (
+        active_bot_memory_scope,
+        bot_can_read_main_memory,
+        is_bot_run_context,
+    )
+
+    if not is_bot_run_context():
+        return None
+    scope = active_bot_memory_scope()
+    matched = is_bot_owner_state_path(file_path, bot_owner_state_entries(), scope)
+    if matched is None:
+        return None
+    if writes:
+        return (
+            f"Bot write denied: {file_path} is inside owner state ({matched!r}); "
+            f"bots may only write inside their own workspace"
+        )
+    if not bot_can_read_main_memory():
+        return (
+            f"Bot read denied: {file_path} is inside owner state ({matched!r}); "
+            f"isolated bots cannot read owner memory, wiki, vault, or config state"
+        )
+    return None
 
 # Tools that are always safe for read-only classification
 _READONLY_TOOLS: frozenset[str] = frozenset(
@@ -1542,6 +1618,18 @@ class SecurityGate:
         # remembered grant says. Before the AUTONOMOUS return and before grants, for that reason; after ONE floor
         # check, so a denied path (the config file) is still refused outright.
         writes = path_is_write if path_is_write is not None else not is_read_only
+        # Bot owner-state isolation (WP-X.48 / B-2, B-3): in a bot run, deny
+        # path-based reads/writes under owner state (all of ~/.prometheus,
+        # config/data/node/pairing dirs, vault, main wiki/memory), EXCEPT the
+        # bot's own workspace. read_main internal bots may read non-secret owner
+        # state; no bot ever writes it. Runs BEFORE _trusted_paths APPROVE,
+        # BEFORE AUTONOMOUS, and BEFORE remembered grants so bots always receive
+        # DENY rather than APPROVE or ALLOW.
+        if file_path:
+            bot_reason = bot_owner_state_denial(file_path, writes=writes)
+            if bot_reason:
+                self._audit_log(tool_name, AuditDecision.DENY, bot_reason, file_path)
+                return PermissionDecision.deny(bot_reason)
         if file_path and writes:
             from prometheus.context.prometheusmd import is_instruction_file
 

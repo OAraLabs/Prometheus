@@ -99,6 +99,28 @@ class GrepTool(BaseTool):
         # killed the call (24 occurrences in one day of gym runs). Split an
         # absolute glob into (anchor dir, relative pattern) instead.
         root, file_glob = _split_absolute_glob(root, arguments.file_glob)
+        # Bot owner-state isolation (WP-X.48): prune owner state when an isolated
+        # bot searches a parent dir (e.g. $HOME), omits root while cwd is in
+        # owner state, or passes an absolute file_glob targeting owner state.
+        from prometheus.engine.tool_context import (
+            active_bot_memory_scope,
+            bot_can_read_main_memory,
+            is_bot_run_context,
+        )
+        _bot_prune = is_bot_run_context() and not bot_can_read_main_memory()
+        _bot_entries: list[str] = []
+        _bot_scope = None
+        if _bot_prune:
+            from prometheus.permissions.checker import (
+                bot_owner_state_denial,
+                bot_owner_state_entries,
+                is_bot_owner_state_path,
+            )
+            _root_denial = bot_owner_state_denial(root, writes=False)
+            if _root_denial is not None:
+                return ToolResult(output=_root_denial, is_error=True)
+            _bot_entries = bot_owner_state_entries()
+            _bot_scope = active_bot_memory_scope()
         flags = 0 if arguments.case_sensitive else re.IGNORECASE
         pattern = re.compile(arguments.pattern, flags)
         matches: list[str] = []
@@ -131,6 +153,9 @@ class GrepTool(BaseTool):
                     # elsewhere by now, and a second name for a protected file is not read.
                     real = path.resolve()
                     if real != path and is_denied(real, self._denied):
+                        withheld += 1
+                        continue
+                    if _bot_prune and is_bot_owner_state_path(real, _bot_entries, _bot_scope) is not None:
                         withheld += 1
                         continue
                     try:

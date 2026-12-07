@@ -134,13 +134,50 @@ class SubagentSpawner:
                 or when that turn is ephemeral.
         """
         agent_id = f"sub_{uuid.uuid4().hex[:8]}"
+        # Bot child-run confinement (WP-X.48 / B-2, B-3, B-4): a subagent
+        # spawned from a bot run MUST stay that bot's run — carrying
+        # ``bot:<id>:sub-<agent_id>`` as its session_id, inheriting the exact
+        # BotMemoryScope, per-bot grant identity (RUN_BOT_ID), and additive
+        # extra_critical rules. A malformed bot run fails closed.
+        from prometheus.engine.tool_context import (
+            RUN_EXTRA_CRITICAL,
+            active_bot_id,
+            active_bot_memory_scope,
+            bot_run_context,
+            is_bot_run_context,
+        )
+        from prometheus.memory.session_kind import bot_session_id
+
+        in_bot_run = is_bot_run_context()
+        child_bot_id: str | None = None
+        child_bot_session_id: str | None = None
+        child_bot_scope = None
+        child_bot_extra_critical = None
+        if in_bot_run:
+            child_bot_id = active_bot_id()
+            if child_bot_id is None:
+                logger.warning("Refusing subagent spawn from malformed bot run context")
+                return SubagentResult(
+                    agent_id=agent_id,
+                    agent_type=agent_type,
+                    text="",
+                    turns=0,
+                    success=False,
+                    error="Refused: malformed bot run cannot spawn subagents (fail-closed).",
+                )
+            child_bot_session_id = bot_session_id(child_bot_id, f"sub-{agent_id}")
+            child_bot_scope = active_bot_memory_scope()
+            child_bot_extra_critical = RUN_EXTRA_CRITICAL.get()
+
         # The id this subagent's telemetry rows are filed under (WP-X.21 T4):
         # its OWN, derived from the parent's — never the parent's itself, or
         # the golden-trace exporter would pair the subagent's calls with the
-        # parent's conversation. RECORD-ONLY: the loop runs with no session of
-        # its own, as before, so its permission origin stays 'system'. The
-        # parent is named in the run's advertisement summary too.
-        record_session_id = f"subagent:{parent_session_id or 'none'}:{agent_id}"
+        # parent's conversation. RECORD-ONLY for non-bot runs: the loop runs
+        # with no session of its own, as before, so its permission origin stays
+        # 'system'. Bot subagents carry ``bot:<id>:sub-<agent_id>`` as both
+        # session_id and record_session_id (which also resolves to 'system'
+        # origin and keeps all bot isolation guards active).
+        record_session_id = child_bot_session_id or f"subagent:{parent_session_id or 'none'}:{agent_id}"
         defn = get_agent_definition(agent_type)
 
         # A subagent only ever gets tools something NAMED. An agent type with no definition and no explicit tool
@@ -190,6 +227,12 @@ class SubagentSpawner:
         parent_acting = RUN_ACTING.get()
         child_acting = f"subagent:{agent_id}" if parent_acting is not None else None
 
+        child_cwd = (
+            child_bot_scope.safe_workspace_root()
+            if in_bot_run and child_bot_scope is not None
+            else None
+        ) or self._cwd
+
         loop = AgentLoop(
             provider=self._provider,
             model=model or self._model,
@@ -198,7 +241,7 @@ class SubagentSpawner:
             tool_registry=registry,
             adapter=self._adapter,
             telemetry=self._telemetry,
-            cwd=self._cwd,
+            cwd=child_cwd,
             permission_checker=self._permission_checker,
             acting_agent=child_acting,
             delegated_by=parent_acting,
@@ -212,7 +255,32 @@ class SubagentSpawner:
         )
 
         try:
-            result: RunResult = await loop.run_async(
+            if in_bot_run and child_bot_id is not None:
+                with bot_run_context(
+                    child_bot_id,
+                    extra_critical=child_bot_extra_critical,
+                    memory_scope=child_bot_scope,
+                ):
+                    result: RunResult = await loop.run_async(
+                        system_prompt=effective_prompt,
+                        user_message=task,
+                        session_id=child_bot_session_id,
+                        record_session_id=record_session_id,
+                        record_summary={"parent_session": parent_session_id},
+                        held_profile=held_profile,
+                    )
+                return SubagentResult(
+                    agent_id=agent_id,
+                    agent_type=agent_type,
+                    text=result.text,
+                    turns=result.turns,
+                    success=True,
+                    metadata={
+                        "bot_id": child_bot_id,
+                        "session_id": child_bot_session_id,
+                    },
+                )
+            result = await loop.run_async(
                 system_prompt=effective_prompt,
                 user_message=task,
                 record_session_id=record_session_id,

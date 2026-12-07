@@ -176,10 +176,40 @@ class BotMemoryScope:
     lcm_db: Path
     can_read_main_memory: bool = False
     can_write_main_memory: Literal[False] = False
+    workspace: Path | None = None
 
     def __post_init__(self) -> None:
         if self.can_write_main_memory:
             raise ValueError("BotMemoryScope.can_write_main_memory must always be False")
+
+    def safe_workspace_root(self) -> Path | None:
+        """Return the validated, resolved bot workspace directory, or ``None`` if unsafe.
+
+        Rejects symlinks and overly broad roots (``/``, ``$HOME``, ``~/.prometheus``).
+        """
+        ws = self.workspace if self.workspace is not None else self.memory_dir.parent
+        try:
+            if ws.is_symlink():
+                return None
+            ws_root = ws.resolve()
+            home = Path.home().resolve()
+            prom = (home / ".prometheus").resolve()
+            if ws_root in (Path("/"), home, prom):
+                return None
+            return ws_root
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    def contains_workspace_path(self, target: Path | str) -> bool:
+        """Return True iff *target* resolves strictly inside this bot's validated workspace."""
+        ws_root = self.safe_workspace_root()
+        if ws_root is None:
+            return False
+        try:
+            resolved = Path(target).expanduser().resolve()
+            return resolved == ws_root or resolved.is_relative_to(ws_root)
+        except (OSError, ValueError, RuntimeError):
+            return False
 
     def safe_path(self, target: Path, *, must_be_file: bool = False) -> Path | None:
         """Resolve *target* anchored strictly under ``self.memory_dir`` (and workspace root).
@@ -189,10 +219,12 @@ class BotMemoryScope:
         paths that escape ``<workspace>/memory``.
         """
         try:
-            ws_dir = self.memory_dir.parent
+            ws_dir = self.workspace if self.workspace is not None else self.memory_dir.parent
             if ws_dir.is_symlink() or self.memory_dir.is_symlink() or target.is_symlink():
                 return None
-            ws_root = ws_dir.resolve()
+            ws_root = self.safe_workspace_root()
+            if ws_root is None:
+                return None
             mem_resolved = self.memory_dir.resolve()
             mem_resolved.relative_to(ws_root)
             # Check every intermediate component between ws_dir and target for symlinks.

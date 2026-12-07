@@ -78,6 +78,28 @@ class GlobTool(BaseTool):
         # re-encode. Split it into (anchor dir, relative pattern) with the
         # one helper that already owns this logic.
         root, pattern = _split_absolute_glob(root, arguments.pattern)
+        # Bot owner-state isolation (WP-X.48): prune owner state when an isolated
+        # bot globs a parent dir (e.g. $HOME), omits root while cwd is in owner
+        # state, or passes an absolute pattern targeting owner state.
+        from prometheus.engine.tool_context import (
+            active_bot_memory_scope,
+            bot_can_read_main_memory,
+            is_bot_run_context,
+        )
+        _bot_prune = is_bot_run_context() and not bot_can_read_main_memory()
+        _bot_entries: list[str] = []
+        _bot_scope = None
+        if _bot_prune:
+            from prometheus.permissions.checker import (
+                bot_owner_state_denial,
+                bot_owner_state_entries,
+                is_bot_owner_state_path,
+            )
+            _root_denial = bot_owner_state_denial(root, writes=False)
+            if _root_denial is not None:
+                return ToolResult(output=_root_denial, is_error=True)
+            _bot_entries = bot_owner_state_entries()
+            _bot_scope = active_bot_memory_scope()
         # Streamed, pruned and capped (tools/tree_walk.py): this used to be
         # ``list(root.glob(pattern))`` with the limit applied afterwards, so a
         # "**/*" over a big workspace built millions of paths to return 200.
@@ -88,6 +110,9 @@ class GlobTool(BaseTool):
         try:
             for p in tree_walk.walk(root, pattern, stats=stats):
                 if is_denied(p, self._denied):
+                    withheld += 1
+                    continue
+                if _bot_prune and is_bot_owner_state_path(p, _bot_entries, _bot_scope) is not None:
                     withheld += 1
                     continue
                 if len(allowed) >= arguments.limit:

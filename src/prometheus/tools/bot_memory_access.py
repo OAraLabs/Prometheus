@@ -1,21 +1,31 @@
 """Tool classification for Bot memory isolation (WP-X.48 / B-2, B-3).
 
 Modeled on :mod:`prometheus.web.route_access`: every registered tool in
-Prometheus MUST be classified exactly once into either:
+Prometheus MUST be classified exactly once into one of three disjoint sets:
 
 * :data:`MAIN_MEMORY_TOOLS` — tools that read or write main memory
   (``MEMORY.md``, ``USER.md``, ``memory.db``, the Prometheus wiki, LCM
-  history/summaries, the Brain Vault, or cross-session listings). Every tool
-  here MUST check :func:`prometheus.engine.tool_context.is_bot_run_context`
+  history/summaries, the Brain Vault, or cross-session/task listings). Every
+  tool here MUST check :func:`prometheus.engine.tool_context.is_bot_run_context`
   (directly or via a shared bot-confinement helper) and confine bot runs to
   the bot's own namespace (or read-only main access for ``memory: read_main``
   internal bots; never main writes; fail closed on malformed ``bot:`` ids).
-* :data:`MEMORY_NEUTRAL_TOOLS` — tools that do not read or write the owner's
-  persistent memory, wiki, or LCM stores.
+* :data:`PATH_SCOPED_TOOLS` — filesystem/shell tools (``bash`` plus every tool
+  carrying a path argument in :data:`prometheus.permissions.tool_paths.TOOL_PATH_PARAM`)
+  whose access to owner state is decided by **path** (via
+  :func:`prometheus.permissions.checker.bot_owner_state_denial`, directory-walk
+  pruning in ``grep``/``glob``, and Linux ``bwrap`` outside-agent confinement /
+  macOS refusal in ``bash``), rather than by tool name alone.
+* :data:`MEMORY_NEUTRAL_TOOLS` — tools that neither read/write the owner's
+  persistent memory/wiki/LCM stores nor accept filesystem paths. Note: child-run
+  and scheduling tools (``agent``, ``cron_create``, ``cron_delete``, ``cron_list``,
+  ``sessions_spawn``, ``task_create``) enforce separate bot-confinement propagation
+  or refusal rules, and ``sessions_send`` enforces B-6 (no bot-to-bot messaging).
 
 The ratchet test ``test_b2_every_registered_tool_is_classified_once_for_bot_memory_isolation``
 builds the real tool registry and fails whenever a new tool is registered
-without being classified here, or whenever a tool appears in both sets.
+without being classified here, whenever a tool appears in more than one set,
+or whenever a tool in ``TOOL_PATH_PARAM`` is missing from ``PATH_SCOPED_TOOLS``.
 """
 
 from __future__ import annotations
@@ -41,42 +51,46 @@ MAIN_MEMORY_TOOLS: frozenset[str] = frozenset({
     "wiki_query",
 })
 
-#: Registered tools that do not access the owner's persistent memory, wiki, or
-#: LCM stores (filesystem/shell/web/task-creation/delegation/media/system utilities).
-#: Note: filesystem & shell tools are bounded by the bot's workspace & SecurityGate;
-#: ``sessions_send`` enforces the separate B-6 no-bot-to-bot messaging rule.
-MEMORY_NEUTRAL_TOOLS: frozenset[str] = frozenset({
-    # Core filesystem, search, shell, notebook, code
+#: Tools that operate on filesystem paths or run a shell command: bot access is
+#: decided by path (``SecurityGate`` + ``bot_owner_state_denial`` + tree-walk
+#: pruning + ``bash`` Linux bwrap confinement / macOS refusal), never by tool
+#: name alone. Every tool in ``TOOL_PATH_PARAM`` MUST be listed here.
+PATH_SCOPED_TOOLS: frozenset[str] = frozenset({
     "bash",
+    "bb_merge",
+    "download_file",
     "edit_file",
     "glob",
     "grep",
+    "image_generate",
     "lsp",
     "notebook_edit",
     "read_file",
+    "task_create",
+    "tts",
+    "video_generate",
     "write_file",
-    # Agent delegation, messaging, session dispatch, task creation, cron, blackboard
+    "youtube_transcript",
+})
+
+#: Registered tools that neither access the owner's persistent memory/wiki/LCM
+#: stores nor accept filesystem paths.
+MEMORY_NEUTRAL_TOOLS: frozenset[str] = frozenset({
+    # Agent delegation, messaging, session dispatch, cron, scratchpad
     "agent",
     "ask_user",
-    "bb_merge",
     "cron_create",
     "cron_delete",
     "cron_list",
     "message",
     "sessions_send",
     "sessions_spawn",
-    "task_create",
     "todo_write",
-    # Web, browser, media, visualization
+    # Web, browser, visualization
     "browser",
     "dashboard",
-    "download_file",
-    "image_generate",
-    "tts",
-    "video_generate",
     "web_fetch",
     "web_search",
-    "youtube_transcript",
     # Discovery, skills, diagnostics, symbiote, MCP, audit
     "anatomy",
     "audit_query",
