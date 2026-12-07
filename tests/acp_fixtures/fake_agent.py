@@ -94,6 +94,14 @@ def _handle_prompt(text: str) -> dict:
             return {"ok": proc.returncode == 0, "rc": proc.returncode}
         except OSError as exc:
             return {"ok": False, "error": type(exc).__name__, "errno": exc.errno}
+    if text.startswith("rename:"):
+        rest = text[len("rename:") :]
+        src, _, dst = rest.partition("->")
+        try:
+            os.rename(src, dst)
+            return {"ok": True}
+        except OSError as exc:
+            return {"ok": False, "error": type(exc).__name__, "errno": exc.errno}
     if text == "spawn_child" or text.startswith("spawn_child:"):
         lockfile = text[len("spawn_child:") :] if text.startswith("spawn_child:") else ""
         if lockfile:

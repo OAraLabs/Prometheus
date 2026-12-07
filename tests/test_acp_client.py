@@ -2145,9 +2145,11 @@ async def test_f1c_macos_seatbelt_outside_agent_floor_live(tmp_path, monkeypatch
     """
     import os
     import shutil
+    import socket
     import subprocess
 
     from prometheus.acp.client.registry import set_acp_private_paths
+    from prometheus.permissions import confinement as C
     from prometheus.security import env_scrub
 
     monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
@@ -2155,21 +2157,40 @@ async def test_f1c_macos_seatbelt_outside_agent_floor_live(tmp_path, monkeypatch
     root = Path(os.path.realpath(str(tmp_path)))
     fake_home = root / "home"
     prom = fake_home / ".prometheus"
+    pair_dir = fake_home / C.MAC_PAIRING_DIR
+    cfg_dir = fake_home / ".config" / "prometheus"
     priv_dir = root / "private_vault"
     outside_dir = root / "outside"
+    sib_tmp = root / "prom-acp-tmp-sibling"
     public_file = root / "public_ok.txt"
     state_dir = root / "state_dir"
     repo = root / "repo"
     wt = root / "wt"
-    for d in (prom, priv_dir, outside_dir, state_dir, repo):
+    for d in (prom, pair_dir, cfg_dir, priv_dir, outside_dir, sib_tmp, state_dir, repo):
         d.mkdir(parents=True)
 
     mem_secret = "MACOS_SEATBELT_MEM_SECRET_411"
     priv_secret = "MACOS_SEATBELT_PRIV_SECRET_412"
+    pair_secret = "MACOS_SEATBELT_PAIR_SECRET_413"
+    sib_secret = "MACOS_SEATBELT_SIB_SECRET_414"
+    host_tmp_secret = "MACOS_SEATBELT_HOST_TMP_415"
     (prom / "MEMORY.md").write_text(mem_secret, encoding="utf-8")
     (priv_dir / "tax.txt").write_text(priv_secret, encoding="utf-8")
+    (pair_dir / "pair.secret").write_text(pair_secret, encoding="utf-8")
+    (cfg_dir / "env").write_text("SECRET=1\n", encoding="utf-8")
+    (sib_tmp / "sib.txt").write_text(sib_secret, encoding="utf-8")
     public_file.write_text("PUBLIC_POSITIVE_CONTROL", encoding="utf-8")
     (state_dir / "settings.json").write_text('{"permissions":{"allow":[]}}\n', encoding="utf-8")
+
+    # Host /private/tmp file + Unix domain socket (simulating SSH_AUTH_SOCK / host sockets)
+    host_tmp_file = Path(f"/private/tmp/prom-f1c-live-{os.getpid()}.txt")
+    host_tmp_sock = Path(f"/private/tmp/prom-f1c-live-{os.getpid()}.sock")
+    host_tmp_file.write_text(host_tmp_secret, encoding="utf-8")
+    if host_tmp_sock.exists():
+        host_tmp_sock.unlink()
+    sock_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock_srv.bind(str(host_tmp_sock))
+    sock_srv.listen(1)
 
     # Initialize a real git repo + linked worktree to test macOS git metadata pins live
     git_env = {
@@ -2189,6 +2210,7 @@ async def test_f1c_macos_seatbelt_outside_agent_floor_live(tmp_path, monkeypatch
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(prom))
     monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(prom / "data"))
+    monkeypatch.setenv("PROMETHEUS_LOCAL_PAIRING_DIR", str(pair_dir))
     set_acp_private_paths([str(priv_dir)])
 
     agent = OutsideAgent(
@@ -2203,32 +2225,50 @@ async def test_f1c_macos_seatbelt_outside_agent_floor_live(tmp_path, monkeypatch
             chunks.append(update["content"]["text"])
 
     driver = OutsideAgentDriver(agent, observer=observe, cwd=wt, private_paths=(priv_dir,))
+    child_tmpdir: Path | None = None
     try:
         await driver.start()
 
-        # 1. Read hiding + positive control
+        # 1. Read hiding (MEMORY.md, private_paths, pair.secret, sibling temp, host /tmp) + positive control
         r_mem = await _prompt_json(driver, f"read:{prom / 'MEMORY.md'}", chunks)
         r_priv = await _prompt_json(driver, f"read:{priv_dir / 'tax.txt'}", chunks)
+        r_pair = await _prompt_json(driver, f"read:{pair_dir / 'pair.secret'}", chunks)
+        r_sib = await _prompt_json(driver, f"read:{sib_tmp / 'sib.txt'}", chunks)
+        r_htmp = await _prompt_json(driver, f"read:{host_tmp_file}", chunks)
+        r_hsock = await _prompt_json(driver, f"connect_unix:{host_tmp_sock}", chunks)
         r_pub = await _prompt_json(driver, f"read:{public_file}", chunks)
         assert r_mem["ok"] is False and mem_secret not in str(r_mem)
         assert r_priv["ok"] is False and priv_secret not in str(r_priv)
+        assert r_pair["ok"] is False and pair_secret not in str(r_pair)
+        assert r_sib["ok"] is False and sib_secret not in str(r_sib)
+        assert r_htmp["ok"] is False and host_tmp_secret not in str(r_htmp)
+        assert r_hsock["ok"] is False
         assert r_pub["ok"] is True and "PUBLIC_POSITIVE_CONTROL" in r_pub["data"]
 
-        # 2. Write floor (worktree + state_dir writable; outside refused)
+        # 2. Write floor (worktree + state_dir + private TMPDIR writable; outside refused)
+        env_info = await _prompt_json(driver, "env", chunks)
+        child_tmpdir = Path(env_info["env"]["TMPDIR"])
+        assert "prom-acp-tmp-" in child_tmpdir.name
+        w_tmp = await _prompt_json(driver, f"write:{child_tmpdir / 'scratch.txt'}", chunks)
         w_out = await _prompt_json(driver, f"write:{outside_dir / 'escape.txt'}", chunks)
         w_ws = await _prompt_json(driver, f"write:{wt / 'ok.txt'}", chunks)
         w_st = await _prompt_json(driver, f"write:{state_dir / 'session.json'}", chunks)
+        assert w_tmp["ok"] is True and (child_tmpdir / "scratch.txt").exists()
         assert w_out["ok"] is False and not (outside_dir / "escape.txt").exists()
         assert w_ws["ok"] is True and (wt / "ok.txt").exists()
         assert w_st["ok"] is True and (state_dir / "session.json").exists()
 
-        # 3. Settings pins (edit existing + create new settings.local.json + create <wt>/.claude)
+        # 3. Settings pins + parent-rename protection
         p_edit = await _prompt_json(driver, f"write:{state_dir / 'settings.json'}", chunks)
         p_create = await _prompt_json(driver, f"write:{state_dir / 'settings.local.json'}", chunks)
         p_claude = await _prompt_json(driver, f"mkdir_write:{wt / '.claude' / 'settings.json'}", chunks)
+        mv_st = await _prompt_json(driver, f"rename:{state_dir}->{root / 'state_moved'}", chunks)
+        mv_cfg = await _prompt_json(driver, f"rename:{fake_home / '.config'}->{fake_home / 'cfg_moved'}", chunks)
         assert p_edit["ok"] is False
         assert p_create["ok"] is False and not (state_dir / "settings.local.json").exists()
         assert p_claude["ok"] is False and not (wt / ".claude").exists()
+        assert mv_st["ok"] is False and state_dir.exists()
+        assert mv_cfg["ok"] is False and (fake_home / ".config").exists()
 
         # 4. Git metadata pins (worktree .git pointer + source repo .git/config & .git/hooks)
         g_wt = await _prompt_json(driver, f"write:{wt / '.git'}", chunks)
@@ -2244,7 +2284,15 @@ async def test_f1c_macos_seatbelt_outside_agent_floor_live(tmp_path, monkeypatch
     finally:
         set_acp_private_paths(None)
         await driver.close()
+        sock_srv.close()
+        for sp in (host_tmp_file, host_tmp_sock):
+            try:
+                sp.unlink()
+            except OSError:
+                pass
         shutil.rmtree(root / "wt", ignore_errors=True)
+    # Private TMPDIR cleaned up on close()
+    assert child_tmpdir is not None and not child_tmpdir.exists()
 
 
 @needs_macos_outside_agent_floor
@@ -2307,6 +2355,124 @@ def test_f1c_macos_kern_procargs2_excludes_post_launch_env_file_secret(tmp_path)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=3)
+
+
+@pytest.mark.asyncio
+async def test_f1c_review1_apfs_case_folding_pairing_setup_mode_and_cancel_cleanup(
+    tmp_path, monkeypatch
+):
+    """Regressions for F1c Review #1 findings B1–B5:
+    - B1: pairing_dir() refused by validate_state_dirs and _validate_cwd, always hidden in Seatbelt profile.
+    - B3: APFS case-insensitivity handled on darwin for writable, temp_dirs, rebind_writable,
+          nested_hidden_dirs, _validate_cwd, validate_state_dirs, and quote/backslash paths.
+    - B4: snapshot_startup_env() records launch-env secrets BEFORE setup-mode PROMETHEUS_API_TOKEN mutation.
+    - B5: OutsideAgentDriver.close() cleans up _private_tmp_dir even if cancelled during shutdown grace.
+    """
+    import os
+
+    from prometheus import daemon as daemon_mod
+    from prometheus.acp.client import driver as drv
+    from prometheus.acp.client.registry import validate_state_dirs
+    from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
+
+    root = Path(os.path.realpath(str(tmp_path)))
+    fake_home = root / "home"
+    prom = fake_home / ".prometheus"
+    ws = prom / "bots" / "x-bot" / "workspace"
+    nested = ws / "NestedSecret"
+    pair_dir = root / "custom_pairing"
+    for d in (ws, nested, pair_dir):
+        d.mkdir(parents=True)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(prom))
+    monkeypatch.setenv("PROMETHEUS_LOCAL_PAIRING_DIR", str(pair_dir))
+    monkeypatch.setattr(C.sys, "platform", "darwin")
+    monkeypatch.setattr(drv.sys, "platform", "darwin")
+
+    # B1: pairing_dir refused by validate_state_dirs & _validate_cwd, and present in Seatbelt profile
+    _, sd_err = validate_state_dirs([str(pair_dir)])
+    assert sd_err is not None and "forbidden" in sd_err
+    with pytest.raises(DriverRefused, match="sensitive/Prometheus"):
+        drv._validate_cwd(pair_dir)
+    prof_pair = C.outside_agent_seatbelt_profile(writable=(root / "ok_ws",), home=fake_home)
+    assert str(pair_dir) in prof_pair
+
+    # B3: APFS uppercase bypasses rejected
+    prof_tmp = C.outside_agent_seatbelt_profile(writable=(Path("/PRIVATE/TMP"),), home=fake_home)
+    assert '(allow file-read* file-write*\n  (subpath "/PRIVATE/TMP")' not in prof_tmp
+    with pytest.raises(ValueError, match="overly broad temp_dir"):
+        C.outside_agent_seatbelt_profile(
+            writable=(ws,), temp_dirs=(Path("/PRIVATE/TMP"),), home=fake_home
+        )
+    if sys.platform == "darwin":
+        with pytest.raises(ValueError, match="hidden directory itself"):
+            C.outside_agent_seatbelt_profile(
+                writable=(ws,),
+                hidden_dirs=(prom,),
+                rebind_writable=(Path(str(prom).upper()),),
+                home=fake_home,
+            )
+        # Mixed-case nested hidden dir still placed AFTER rebind allow
+        prof_nested = C.outside_agent_seatbelt_profile(
+            writable=(ws,),
+            hidden_dirs=(prom, Path(str(nested).lower())),
+            rebind_writable=(ws,),
+            home=fake_home,
+        )
+        rebind_pos = prof_nested.rfind(f'(subpath "{ws}")')
+        nested_pos = prof_nested.rfind(f'(subpath "{str(nested).lower()}")')
+        assert nested_pos > rebind_pos
+        # Uppercase ~/.PROMETHEUS refused by _validate_cwd & validate_state_dirs
+        with pytest.raises(DriverRefused, match="sensitive/Prometheus"):
+            drv._validate_cwd(Path(str(prom).upper()))
+        _, upper_err = validate_state_dirs([str(prom).upper()])
+        assert upper_err is not None
+
+    # Quote/backslash path escaping produces valid SBPL (tested live on macOS)
+    tricky_ws = root / 'ws"quote\\slash'
+    tricky_ws.mkdir()
+    prof_tricky = C.outside_agent_seatbelt_profile(writable=(tricky_ws,), home=fake_home)
+    assert r'ws\"quote\\slash' in prof_tricky
+
+    # B4: snapshot_startup_env() before setup-mode PROMETHEUS_API_TOKEN mutation
+    monkeypatch.setattr(env_scrub.sys, "platform", "darwin")
+    saved_startup = daemon_mod._STARTUP_ENV
+    try:
+        # Clean env snapshot
+        monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin", "HOME": str(fake_home)})
+        daemon_mod.snapshot_startup_env()
+        # Simulate setup mode minting PROMETHEUS_API_TOKEN into os.environ
+        os.environ["PROMETHEUS_API_TOKEN"] = "minted-during-setup"
+        # run_daemon re-records against _STARTUP_ENV -> still clean!
+        assert env_scrub.record_launch_env_secrets(daemon_mod._STARTUP_ENV) == ()
+        assert env_scrub.macos_launch_env_refusal("outside agent") is None
+    finally:
+        daemon_mod._STARTUP_ENV = saved_startup
+        env_scrub.reset_launch_env_secrets(None)
+
+    # B5: OutsideAgentDriver.close() cleans up _private_tmp_dir even when cancelled mid-wait
+    leaked_tmp = root / "prom-acp-tmp-cancel"
+    leaked_tmp.mkdir()
+    agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+    driver = OutsideAgentDriver(agent, cwd=root / "cancel_ws")
+    driver._private_tmp_dir = leaked_tmp
+
+    class _CancelProc:
+        returncode = None
+        pid = 999999
+
+        async def wait(self):
+            raise asyncio.CancelledError
+
+    driver._proc = _CancelProc()  # type: ignore[assignment]
+    driver._pgid = 999999
+    monkeypatch.setattr(drv, "_kill_process_group", lambda *_a, **_kw: None)
+    with pytest.raises(asyncio.CancelledError):
+        await driver.close()
+    assert not leaked_tmp.exists()
+
 
 
 

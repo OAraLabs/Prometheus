@@ -2377,10 +2377,25 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
                     _env_scrub.reset_launch_env_secrets(())
 
                 if real_platform == "darwin":
+                    other_bot_secret_file = prom_dir / "bots" / "bot-reader" / "workspace" / "other_secret.txt"
+                    other_bot_secret_file.write_text("OtherBotMacSecret919\n", encoding="utf-8")
+                    monkeypatch.setenv("SSH_AUTH_SOCK", "/private/tmp/fake-ssh-agent.sock")
                     try:
                         r_bash_mac_owner = await _dispatch(ctx_iso, "bash", {"command": f"cat {owner_user_md}"})
                         assert r_bash_mac_owner.is_error is True
                         assert owner_user_fact not in r_bash_mac_owner.content
+
+                        r_bash_mac_other = await _dispatch(
+                            ctx_iso, "bash", {"command": f"cat {other_bot_secret_file}"}
+                        )
+                        assert r_bash_mac_other.is_error is True
+                        assert "OtherBotMacSecret919" not in r_bash_mac_other.content
+
+                        r_bash_mac_ssh_env = await _dispatch(
+                            ctx_iso, "bash", {"command": 'printf "SOCK=%s" "${SSH_AUTH_SOCK:-}"'}
+                        )
+                        assert r_bash_mac_ssh_env.is_error is False
+                        assert r_bash_mac_ssh_env.content.strip() == "SOCK="
 
                         r_bash_mac_ro = await _dispatch(ctx_iso, "bash", {"command": f"touch {prom_dir / 'mac_pwn.txt'}"})
                         assert r_bash_mac_ro.is_error is True

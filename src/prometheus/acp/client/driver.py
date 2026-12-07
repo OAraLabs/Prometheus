@@ -117,14 +117,14 @@ def _validate_cwd(cwd: Path | str | None, *, private_paths: Sequence[Path] = ())
         raise DriverRefused(f"cwd is not a directory: {path}")
     resolved = path.resolve()
     home = Path.home().resolve()
-    if resolved == Path("/"):
+    if _CONFINE._paths_equal(resolved, Path("/")):
         raise DriverRefused("cwd must not be '/'")
-    if resolved == home:
+    if _CONFINE._paths_equal(resolved, home):
         raise DriverRefused("cwd must not be $HOME")
     for bad in (*_forbidden_state_roots(), *private_paths):
-        if resolved == bad or resolved.is_relative_to(bad):
+        if _CONFINE._paths_equal(resolved, bad) or _CONFINE._path_is_relative_to(resolved, bad):
             raise DriverRefused(f"cwd must not resolve into sensitive/Prometheus directory ({bad})")
-        if bad.is_relative_to(resolved):
+        if _CONFINE._path_is_relative_to(bad, resolved):
             raise DriverRefused(f"cwd must not encompass sensitive/Prometheus directory ({bad})")
     return resolved
 
@@ -203,7 +203,8 @@ def _outside_agent_settings_pins(
         if not sd.is_dir():
             continue
         for entry in sorted(sd.iterdir(), key=lambda p: p.name):
-            if not (entry.name.startswith("settings") and entry.name.endswith(".json")):
+            lower_name = entry.name.lower()
+            if not (lower_name.startswith("settings") and lower_name.endswith(".json")):
                 continue
             if entry.is_symlink():
                 raise DriverRefused(
@@ -284,7 +285,10 @@ def _outside_agent_git_pins(
             writable_resolved.append(Path(w))
 
     def _under_writable(target: Path) -> bool:
-        return any(target == w or target.is_relative_to(w) for w in writable_resolved)
+        return any(
+            _CONFINE._paths_equal(target, w) or _CONFINE._path_is_relative_to(target, w)
+            for w in writable_resolved
+        )
 
     def _resolve_git_dir_target(base: Path, raw_target: str, label: str) -> Path:
         """Resolve a ``gitdir:`` or ``commondir`` target in kernel component order
@@ -733,14 +737,13 @@ class OutsideAgentDriver:
                 shutil.rmtree(private_tmp_dir, ignore_errors=True)
             raise DriverRefused(_write_floor_refusal_message(floors.write_floor))
 
-        env = _build_confined_env(self._agent, env_names)
-        if private_tmp_dir is not None:
-            env["TMPDIR"] = str(private_tmp_dir)
         self._ephemeral_mountpoint_dirs = ephemeral_dirs
         self._ephemeral_mountpoint_files = ephemeral_files
         self._private_tmp_dir = private_tmp_dir
-
         try:
+            env = _build_confined_env(self._agent, env_names)
+            if private_tmp_dir is not None:
+                env["TMPDIR"] = str(private_tmp_dir)
             self._proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
@@ -826,40 +829,43 @@ class OutsideAgentDriver:
                 await conn.close()
             proc = self._proc
             pgid = self._pgid
-            if proc is not None and pgid is not None:
-                try:
-                    deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
-                    _kill_process_group(pgid, signal.SIGTERM)
-                    if proc.returncode is None:
-                        remaining = max(0.0, deadline - time.monotonic())
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=remaining)
-                        except asyncio.TimeoutError:
-                            pass
-                    # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
-                    while _group_alive(pgid) and time.monotonic() < deadline:
-                        await asyncio.sleep(0.05)
-                    if _group_alive(pgid) or proc.returncode is None:
-                        _kill_process_group(pgid, signal.SIGKILL)
+            try:
+                if proc is not None and pgid is not None:
+                    try:
+                        deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
+                        _kill_process_group(pgid, signal.SIGTERM)
                         if proc.returncode is None:
+                            remaining = max(0.0, deadline - time.monotonic())
                             try:
-                                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                                await asyncio.wait_for(proc.wait(), timeout=remaining)
                             except asyncio.TimeoutError:
                                 pass
-                        # Brief reap poll so child PIDs are gone when close() returns.
-                        kill_deadline = time.monotonic() + 1.0
-                        while _group_alive(pgid) and time.monotonic() < kill_deadline:
-                            await asyncio.sleep(0.02)
-                except BaseException:
-                    # Never leave a live process group behind if close() is cancelled mid-grace.
-                    _kill_process_group(pgid, signal.SIGKILL)
-                    raise
-                self._proc = None
-                self._pgid = None
-            else:
-                self._proc = None
-                self._pgid = None
-            self._cleanup_ephemeral_mountpoints()
+                        # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
+                        while _group_alive(pgid) and time.monotonic() < deadline:
+                            await asyncio.sleep(0.05)
+                        if _group_alive(pgid) or proc.returncode is None:
+                            _kill_process_group(pgid, signal.SIGKILL)
+                            if proc.returncode is None:
+                                try:
+                                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                                except asyncio.TimeoutError:
+                                    pass
+                            # Brief reap poll so child PIDs are gone when close() returns.
+                            kill_deadline = time.monotonic() + 1.0
+                            while _group_alive(pgid) and time.monotonic() < kill_deadline:
+                                await asyncio.sleep(0.02)
+                    except BaseException:
+                        # Never leave a live process group behind if close() is cancelled mid-grace.
+                        _kill_process_group(pgid, signal.SIGKILL)
+                        raise
+                    finally:
+                        self._proc = None
+                        self._pgid = None
+                else:
+                    self._proc = None
+                    self._pgid = None
+            finally:
+                self._cleanup_ephemeral_mountpoints()
 
     def _cleanup_ephemeral_mountpoints(self) -> None:
         """Remove empty mountpoint stubs created by bwrap for paths that were absent before launch."""

@@ -208,7 +208,11 @@ class BashTool(BaseTool):
                     metadata={"write_floor": "refused", "read_floor": "refused"},
                 )
             for priv in private_paths:
-                if bot_ws == priv or bot_ws.is_relative_to(priv) or priv.is_relative_to(bot_ws):
+                if (
+                    _CONFINE._paths_equal(bot_ws, priv)
+                    or _CONFINE._path_is_relative_to(bot_ws, priv)
+                    or _CONFINE._path_is_relative_to(priv, bot_ws)
+                ):
                     return ToolResult(
                         output=(
                             f"Refused: bot workspace {bot_ws} overlaps private path {priv}"
@@ -220,51 +224,62 @@ class BashTool(BaseTool):
             if sys.platform == "darwin":
                 bot_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-bot-tmp-"))
             try:
-                floored = await asyncio.to_thread(
-                    _CONFINE.apply_outside_agent_floor,
+                try:
+                    floored = await asyncio.to_thread(
+                        _CONFINE.apply_outside_agent_floor,
+                        argv,
+                        read_mode=_CONFINE.MODE_REQUIRED,
+                        write_mode=_CONFINE.WRITE_MODE_REQUIRED,
+                        writable=(bot_ws,),
+                        hidden_dirs=hidden_dirs,
+                        hidden_files=hidden_files,
+                        rebind_writable=(bot_ws,),
+                        temp_dirs=(bot_tmp_dir,) if bot_tmp_dir is not None else (),
+                        cwd=cwd,
+                    )
+                except ValueError as exc:
+                    return ToolResult(
+                        output=f"Refused: bot bash confinement rejected mount configuration: {exc}",
+                        is_error=True,
+                        metadata={"write_floor": "refused", "read_floor": "refused"},
+                    )
+                if (
+                    floored.read_floor != _CONFINE.READ_ACTIVE
+                    or floored.write_floor != _CONFINE.STATE_ACTIVE
+                    or not floored.argv
+                ):
+                    floor_label = "macOS Seatbelt" if sys.platform == "darwin" else "Linux bwrap"
+                    return ToolResult(
+                        output=(
+                            f"Refused: bot bash requires the {floor_label} outside-agent "
+                            f"confinement floor (read_floor={floored.read_floor}, "
+                            f"write_floor={floored.write_floor})."
+                        ),
+                        is_error=True,
+                        metadata={"write_floor": floored.write_floor,
+                                  "read_floor": floored.read_floor},
+                    )
+                argv = list(floored.argv)
+                write_floor = floored.write_floor
+                read_floor = floored.read_floor
+                # Strip agent sockets in bot runs so macOS SSH_AUTH_SOCK / GPG_AGENT_INFO
+                # are never exposed to confined bot shells.
+                child_env = _scrubbed_env()
+                child_env.pop("SSH_AUTH_SOCK", None)
+                child_env.pop("GPG_AGENT_INFO", None)
+                if bot_tmp_dir is not None:
+                    child_env["TMPDIR"] = str(bot_tmp_dir)
+                return await self._run_subprocess(
                     argv,
-                    read_mode=_CONFINE.MODE_REQUIRED,
-                    write_mode=_CONFINE.WRITE_MODE_REQUIRED,
-                    writable=(bot_ws,),
-                    hidden_dirs=hidden_dirs,
-                    hidden_files=hidden_files,
-                    rebind_writable=(bot_ws,),
-                    temp_dirs=(bot_tmp_dir,) if bot_tmp_dir is not None else (),
                     cwd=cwd,
+                    env=child_env,
+                    timeout_seconds=arguments.timeout_seconds,
+                    write_floor=write_floor,
+                    read_floor=read_floor,
                 )
-            except ValueError as exc:
+            finally:
                 if bot_tmp_dir is not None:
                     shutil.rmtree(bot_tmp_dir, ignore_errors=True)
-                return ToolResult(
-                    output=f"Refused: bot bash confinement rejected mount configuration: {exc}",
-                    is_error=True,
-                    metadata={"write_floor": "refused", "read_floor": "refused"},
-                )
-            except BaseException:
-                if bot_tmp_dir is not None:
-                    shutil.rmtree(bot_tmp_dir, ignore_errors=True)
-                raise
-            if (
-                floored.read_floor != _CONFINE.READ_ACTIVE
-                or floored.write_floor != _CONFINE.STATE_ACTIVE
-                or not floored.argv
-            ):
-                if bot_tmp_dir is not None:
-                    shutil.rmtree(bot_tmp_dir, ignore_errors=True)
-                floor_label = "macOS Seatbelt" if sys.platform == "darwin" else "Linux bwrap"
-                return ToolResult(
-                    output=(
-                        f"Refused: bot bash requires the {floor_label} outside-agent "
-                        f"confinement floor (read_floor={floored.read_floor}, "
-                        f"write_floor={floored.write_floor})."
-                    ),
-                    is_error=True,
-                    metadata={"write_floor": floored.write_floor,
-                              "read_floor": floored.read_floor},
-                )
-            argv = list(floored.argv)
-            write_floor = floored.write_floor
-            read_floor = floored.read_floor
         else:
             # Item W: a session with a workspace of its own carries it in the
             # execution context, and for that call it REPLACES the configured
@@ -347,44 +362,56 @@ class BashTool(BaseTool):
         # HOME, LANG, the PROMETHEUS_*_DIR paths, gh's keyring auth) and the
         # honest limits (it does not guard secrets ON DISK — that is the
         # denied-path floor's job).
-        child_env = _scrubbed_env()
-        if bot_tmp_dir is not None:
-            child_env["TMPDIR"] = str(bot_tmp_dir)
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(cwd),
-                env=child_env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-                preexec_fn=self._rlimit_preexec(),
-            )
+        return await self._run_subprocess(
+            argv,
+            cwd=cwd,
+            env=_scrubbed_env(),
+            timeout_seconds=arguments.timeout_seconds,
+            write_floor=write_floor,
+            read_floor=read_floor,
+        )
 
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=arguments.timeout_seconds,
-                )
-            except asyncio.TimeoutError:
-                await self._kill_process_group(process)
-                return ToolResult(
-                    output=f"Command timed out after {arguments.timeout_seconds} seconds",
-                    is_error=True,
-                    metadata={"write_floor": write_floor, "read_floor": read_floor},
-                )
-            except asyncio.CancelledError:
-                # The agent loop wraps tool.execute() in its own (longer) timeout;
-                # when THAT fires it cancels us instead of raising TimeoutError here.
-                # Without this handler the subprocess and its children would keep
-                # running after the turn was abandoned (the original freeze: an
-                # orphaned ``find`` still scanning $HOME). Kill the whole group,
-                # then let the cancellation propagate.
-                await self._kill_process_group(process)
-                raise
-        finally:
-            if bot_tmp_dir is not None:
-                shutil.rmtree(bot_tmp_dir, ignore_errors=True)
+    async def _run_subprocess(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        timeout_seconds: int,
+        write_floor: str,
+        read_floor: str,
+    ) -> ToolResult:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+            preexec_fn=self._rlimit_preexec(),
+        )
+
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            await self._kill_process_group(process)
+            return ToolResult(
+                output=f"Command timed out after {timeout_seconds} seconds",
+                is_error=True,
+                metadata={"write_floor": write_floor, "read_floor": read_floor},
+            )
+        except asyncio.CancelledError:
+            # The agent loop wraps tool.execute() in its own (longer) timeout;
+            # when THAT fires it cancels us instead of raising TimeoutError here.
+            # Without this handler the subprocess and its children would keep
+            # running after the turn was abandoned (the original freeze: an
+            # orphaned ``find`` still scanning $HOME). Kill the whole group,
+            # then let the cancellation propagate.
+            await self._kill_process_group(process)
+            raise
 
         parts = []
         if stdout:

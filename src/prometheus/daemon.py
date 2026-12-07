@@ -734,12 +734,15 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                        f", {_paused_at_boot.reason}" if _paused_at_boot.reason else "")
 
     # ── Launch-env secret-name snapshot (F1c macOS confinement) ─────────
-    # Snapshot ONLY secret-shaped variable NAMES (never values) BEFORE
-    # load_env_file() populates os.environ: on macOS, KERN_PROCARGS2 exposes
-    # only the initial execve envp, not variables loaded from ~/.config/prometheus/env.
+    # Snapshot ONLY secret-shaped variable NAMES (never values) from the true
+    # initial launch environment (_STARTUP_ENV if main() called
+    # snapshot_startup_env() before setup mode; otherwise live os.environ before
+    # load_env_file()). On macOS, KERN_PROCARGS2 exposes only initial execve envp.
     from prometheus.security.env_scrub import record_launch_env_secrets
-    _launch_secret_names = record_launch_env_secrets()
-    if _launch_secret_names:
+    _launch_secret_names = record_launch_env_secrets(
+        _STARTUP_ENV if _STARTUP_ENV is not None else os.environ
+    )
+    if _launch_secret_names and sys.platform == "darwin":
         logger.warning(
             "Launch environment contained %d secret-shaped variable(s) (%s); "
             "move secrets to ~/.config/prometheus/env and unset them from the launch environment",
@@ -3389,6 +3392,9 @@ def snapshot_startup_env() -> None:
     token, a new key) would never be read."""
     global _STARTUP_ENV
     _STARTUP_ENV = dict(os.environ)
+    from prometheus.security.env_scrub import record_launch_env_secrets
+
+    record_launch_env_secrets(_STARTUP_ENV)
 
 
 def restart_argv() -> list[str]:
