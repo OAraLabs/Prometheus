@@ -346,6 +346,17 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/wiki/pages"),
     ("GET", "/api/wiki/search"),
     ("GET", "/api/wiki/stats"),
+    # /api/sessions checkpoint unified diff
+    ("GET", "/api/sessions/{session_id}/checkpoints/{checkpoint_id}/unified-diff"),
+    # /api/handoffs (owner-only outside-agent handoffs & per-project egress policy)
+    ("GET", "/api/handoffs/agents"),
+    ("GET", "/api/handoffs"),
+    ("POST", "/api/handoffs"),
+    ("GET", "/api/handoffs/{handoff_id}"),
+    ("POST", "/api/handoffs/{handoff_id}/send"),
+    ("POST", "/api/handoffs/{handoff_id}/cancel"),
+    ("GET", "/api/handoffs/egress/{project_id}"),
+    ("PUT", "/api/handoffs/egress/{project_id}"),
 })
 
 

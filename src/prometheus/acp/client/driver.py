@@ -243,6 +243,222 @@ def _outside_agent_settings_pins(
     return tuple(readonly_dirs), tuple(readonly_files), ephemeral_dirs, ephemeral_files
 
 
+def _outside_agent_git_pins(
+    resolved_cwd: Path,
+    writable: Sequence[Path] = (),
+) -> tuple[tuple[Path, ...], tuple[Path, ...], list[Path]]:
+    """Collect read-only git metadata pins for a Linux outside-agent workspace/worktree.
+
+    Pins:
+    * ``<cwd>/.git`` (whether a standalone git directory or a linked-worktree
+      pointer file) read-only so the confined agent cannot tamper with git
+      configuration, hooks, or the worktree pointer.
+    * For a linked worktree (``.git`` pointer file with ``gitdir: ...``),
+      also resolves its admin gitdir and common gitdir (source repo ``.git``)
+      and pins ``<gitdir>/config``, ``<gitdir>/config.worktree``,
+      ``<common>/config``, and ``<common>/hooks`` read-only.
+
+    Refuses symlinks or malformed ``.git`` pointers fail-closed (:class:`DriverRefused`).
+    Returns ``(readonly_dirs, readonly_files, ephemeral_dirs)``.
+    """
+    readonly_dirs: list[Path] = []
+    readonly_files: list[Path] = []
+    ephemeral_dirs: list[Path] = []
+
+    dot_git = resolved_cwd / ".git"
+    if dot_git.is_symlink():
+        raise DriverRefused(
+            f"refusing to launch outside agent: git metadata path {dot_git} "
+            "is a symlink and cannot be pinned read-only"
+        )
+    if not dot_git.exists():
+        return (), (), []
+
+    writable_resolved: list[Path] = []
+    for w in writable:
+        try:
+            writable_resolved.append(Path(w).expanduser().resolve())
+        except OSError:
+            writable_resolved.append(Path(w))
+
+    def _under_writable(target: Path) -> bool:
+        return any(target == w or target.is_relative_to(w) for w in writable_resolved)
+
+    def _resolve_git_dir_target(base: Path, raw_target: str, label: str) -> Path:
+        """Resolve a ``gitdir:`` or ``commondir`` target in kernel component order
+        (never lexically collapsing ``<symlink>/..``) and refuse symlinks at the
+        leaf or anywhere inside relative / writable segments."""
+        if "\x00" in raw_target:
+            raise DriverRefused(f"refusing to launch outside agent: {label} contains NUL byte")
+        raw_p = Path(raw_target)
+        # Split raw string without normpath so '..' is processed after each preceding component.
+        raw_parts = [p for p in raw_target.split("/") if p != ""]
+        if raw_p.is_absolute():
+            cur = Path(raw_p.anchor)
+            is_relative = False
+        else:
+            cur = base
+            is_relative = True
+        for idx, part in enumerate(raw_parts):
+            if part == ".":
+                continue
+            if part == "..":
+                cur = cur.parent
+                continue
+            nxt = cur / part
+            is_last = all(p in ("", ".") for p in raw_parts[idx + 1 :])
+            if nxt.is_symlink():
+                if is_relative or is_last or _under_writable(cur) or _under_writable(nxt):
+                    raise DriverRefused(
+                        f"refusing to launch outside agent: {label} {nxt} "
+                        "is a symlink and cannot be pinned read-only"
+                    )
+                try:
+                    cur = nxt.resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise DriverRefused(
+                        f"refusing to launch outside agent: cannot resolve {label} {nxt}"
+                    ) from exc
+            else:
+                cur = nxt
+        try:
+            resolved = cur.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise DriverRefused(
+                f"refusing to launch outside agent: cannot resolve {label} {cur}"
+            ) from exc
+        if not resolved.is_dir():
+            raise DriverRefused(
+                f"refusing to launch outside agent: {label} {resolved} is not a directory"
+            )
+        return resolved
+
+    def _pin_common_dir(common_dir: Path) -> None:
+        if _under_writable(common_dir):
+            if common_dir not in readonly_dirs:
+                readonly_dirs.append(common_dir)
+        cfg = common_dir / "config"
+        if cfg.is_symlink() or cfg.is_dir():
+            raise DriverRefused(
+                f"refusing to launch outside agent: git config path {cfg} "
+                "cannot be pinned read-only"
+            )
+        if cfg.exists() and cfg not in readonly_files:
+            readonly_files.append(cfg)
+        hooks = common_dir / "hooks"
+        if hooks.is_symlink() or (hooks.exists() and not hooks.is_dir()):
+            raise DriverRefused(
+                f"refusing to launch outside agent: git hooks path {hooks} "
+                "cannot be pinned read-only"
+            )
+        if hooks.exists():
+            if hooks not in readonly_dirs:
+                readonly_dirs.append(hooks)
+        elif _under_writable(common_dir) and hooks not in readonly_dirs:
+            readonly_dirs.append(hooks)
+            ephemeral_dirs.append(hooks)
+
+    if dot_git.is_dir():
+        for name in ("config", "config.worktree", "hooks"):
+            child = dot_git / name
+            if child.is_symlink():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: git path {child} "
+                    "is a symlink and cannot be pinned read-only"
+                )
+        readonly_dirs.append(dot_git)
+        commondir_file = dot_git / "commondir"
+        if commondir_file.is_symlink():
+            raise DriverRefused(
+                f"refusing to launch outside agent: git commondir {commondir_file} "
+                "is a symlink and cannot be pinned read-only"
+            )
+        if commondir_file.is_file():
+            try:
+                raw_common = commondir_file.read_text(encoding="utf-8").splitlines()[0].strip()
+            except (OSError, IndexError, UnicodeDecodeError) as exc:
+                raise DriverRefused(
+                    f"refusing to launch outside agent: unreadable git commondir {commondir_file}"
+                ) from exc
+            if not raw_common:
+                raise DriverRefused(
+                    f"refusing to launch outside agent: empty git commondir {commondir_file}"
+                )
+            resolved_common = _resolve_git_dir_target(dot_git, raw_common, "git commondir")
+            _pin_common_dir(resolved_common)
+        return tuple(readonly_dirs), tuple(readonly_files), ephemeral_dirs
+
+    if not dot_git.is_file():
+        raise DriverRefused(
+            f"refusing to launch outside agent: git metadata path {dot_git} "
+            "is neither a regular file nor a directory"
+        )
+
+    # Linked worktree: pin the .git pointer file itself, its admin gitdir
+    # config/hooks, and the source repo's common .git/config and .git/hooks.
+    readonly_files.append(dot_git)
+    try:
+        first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError, UnicodeDecodeError) as exc:
+        raise DriverRefused(
+            f"refusing to launch outside agent: unreadable worktree .git file {dot_git}"
+        ) from exc
+    if not first_line.startswith("gitdir:"):
+        raise DriverRefused(
+            f"refusing to launch outside agent: malformed worktree .git file {dot_git}"
+        )
+    raw_gitdir = first_line[len("gitdir:"):].strip()
+    if not raw_gitdir:
+        raise DriverRefused(
+            f"refusing to launch outside agent: empty gitdir in {dot_git}"
+        )
+    gitdir = _resolve_git_dir_target(resolved_cwd, raw_gitdir, "worktree gitdir")
+
+    if _under_writable(gitdir) and gitdir not in readonly_dirs:
+        readonly_dirs.append(gitdir)
+    for cfg_name in ("config", "config.worktree"):
+        cfg_file = gitdir / cfg_name
+        if cfg_file.is_symlink() or cfg_file.is_dir():
+            raise DriverRefused(
+                f"refusing to launch outside agent: git config path {cfg_file} "
+                "cannot be pinned read-only"
+            )
+        if cfg_file.exists() and cfg_file not in readonly_files:
+            readonly_files.append(cfg_file)
+    wt_hooks = gitdir / "hooks"
+    if wt_hooks.is_symlink() or (wt_hooks.exists() and not wt_hooks.is_dir()):
+        raise DriverRefused(
+            f"refusing to launch outside agent: git hooks path {wt_hooks} "
+            "cannot be pinned read-only"
+        )
+    if wt_hooks.exists() and wt_hooks not in readonly_dirs:
+        readonly_dirs.append(wt_hooks)
+
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_symlink():
+        raise DriverRefused(
+            f"refusing to launch outside agent: git commondir {commondir_file} "
+            "is a symlink and cannot be pinned read-only"
+        )
+    if commondir_file.is_file():
+        try:
+            raw_common = commondir_file.read_text(encoding="utf-8").splitlines()[0].strip()
+        except (OSError, IndexError, UnicodeDecodeError) as exc:
+            raise DriverRefused(
+                f"refusing to launch outside agent: unreadable git commondir {commondir_file}"
+            ) from exc
+        if not raw_common:
+            raise DriverRefused(
+                f"refusing to launch outside agent: empty git commondir {commondir_file}"
+            )
+        common_dir = _resolve_git_dir_target(gitdir, raw_common, "source git dir")
+    else:
+        common_dir = gitdir
+
+    _pin_common_dir(common_dir)
+    return tuple(readonly_dirs), tuple(readonly_files), ephemeral_dirs
+
+
 def _read_floor_refusal_message(state: str) -> str:
     """Operator-facing refusal naming the one-line fix, matching shell_floor.announce."""
     if state == _CONFINE.MODE_OFF:
@@ -442,6 +658,12 @@ class OutsideAgentDriver:
             readonly_dirs, readonly_files, ephemeral_dirs, ephemeral_files = (
                 _outside_agent_settings_pins(resolved_cwd, state_dirs)
             )
+            git_ro_dirs, git_ro_files, git_ephemeral_dirs = _outside_agent_git_pins(
+                resolved_cwd, writable
+            )
+            readonly_dirs = (*readonly_dirs, *git_ro_dirs)
+            readonly_files = (*readonly_files, *git_ro_files)
+            ephemeral_dirs = [*ephemeral_dirs, *git_ephemeral_dirs]
             # Run preflight + floor wrapping off the event loop so first-launch probe
             # subprocesses never stall the asyncio loop.
             floors = await asyncio.to_thread(
@@ -580,31 +802,39 @@ class OutsideAgentDriver:
                 await conn.close()
             proc = self._proc
             pgid = self._pgid
-            self._proc = None
-            self._pgid = None
             if proc is not None and pgid is not None:
-                deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
-                _kill_process_group(pgid, signal.SIGTERM)
-                if proc.returncode is None:
-                    remaining = max(0.0, deadline - time.monotonic())
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        pass
-                # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
-                while _group_alive(pgid) and time.monotonic() < deadline:
-                    await asyncio.sleep(0.05)
-                if _group_alive(pgid) or proc.returncode is None:
-                    _kill_process_group(pgid, signal.SIGKILL)
+                try:
+                    deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
+                    _kill_process_group(pgid, signal.SIGTERM)
                     if proc.returncode is None:
+                        remaining = max(0.0, deadline - time.monotonic())
                         try:
-                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                            await asyncio.wait_for(proc.wait(), timeout=remaining)
                         except asyncio.TimeoutError:
                             pass
-                    # Brief reap poll so child PIDs are gone when close() returns.
-                    kill_deadline = time.monotonic() + 1.0
-                    while _group_alive(pgid) and time.monotonic() < kill_deadline:
-                        await asyncio.sleep(0.02)
+                    # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
+                    while _group_alive(pgid) and time.monotonic() < deadline:
+                        await asyncio.sleep(0.05)
+                    if _group_alive(pgid) or proc.returncode is None:
+                        _kill_process_group(pgid, signal.SIGKILL)
+                        if proc.returncode is None:
+                            try:
+                                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                            except asyncio.TimeoutError:
+                                pass
+                        # Brief reap poll so child PIDs are gone when close() returns.
+                        kill_deadline = time.monotonic() + 1.0
+                        while _group_alive(pgid) and time.monotonic() < kill_deadline:
+                            await asyncio.sleep(0.02)
+                except BaseException:
+                    # Never leave a live process group behind if close() is cancelled mid-grace.
+                    _kill_process_group(pgid, signal.SIGKILL)
+                    raise
+                self._proc = None
+                self._pgid = None
+            else:
+                self._proc = None
+                self._pgid = None
             self._cleanup_ephemeral_mountpoints()
 
     def _cleanup_ephemeral_mountpoints(self) -> None:
