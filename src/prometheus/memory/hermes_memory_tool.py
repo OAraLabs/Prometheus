@@ -293,8 +293,78 @@ def get_user_store() -> FileMemoryStore:
     return FileMemoryStore(_get_user_path(), _USER_MAX_CHARS)
 
 
+def _safe_bot_memory_path(memory_dir: Path, target_path: Path) -> Path | None:
+    """Resolve *target_path* strictly inside *memory_dir* (and workspace root), rejecting directory & leaf symlinks."""
+    try:
+        ws_dir = memory_dir.parent
+        if ws_dir.is_symlink() or memory_dir.is_symlink() or target_path.is_symlink():
+            return None
+        ws_root = ws_dir.resolve()
+        root_resolved = memory_dir.resolve()
+        root_resolved.relative_to(ws_root)
+        cur = target_path
+        while cur != ws_dir and cur != cur.parent:
+            if cur.is_symlink():
+                return None
+            cur = cur.parent
+        target_resolved = target_path.resolve()
+        target_resolved.relative_to(root_resolved)
+        target_resolved.relative_to(ws_root)
+        if target_resolved.exists() and not target_resolved.is_file():
+            return None
+        return target_resolved
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def format_memory_files_for_prompt(
+    memory_path: Path,
+    user_path: Path,
+    *,
+    confined_dir: Path | None = None,
+) -> str:
+    """Return formatted prompt memory from explicit *memory_path* and *user_path* files.
+
+    When *confined_dir* is provided (bot runs), symlinks or paths resolving outside
+    *confined_dir* and unreadable/corrupt files are skipped (fail closed to empty).
+    """
+    parts: list[str] = []
+    for path, limit, heading in (
+        (memory_path, _MEMORY_MAX_CHARS, "Memory"),
+        (user_path, _USER_MAX_CHARS, "User Model"),
+    ):
+        effective = path
+        if confined_dir is not None:
+            safe = _safe_bot_memory_path(confined_dir, path)
+            if safe is None:
+                continue
+            effective = safe
+        try:
+            section = FileMemoryStore(effective, limit).format_for_prompt(heading)
+        except (OSError, UnicodeDecodeError):
+            continue
+        if section:
+            parts.append(section)
+    return "\n".join(parts)
+
+
 def format_memory_for_prompt() -> str:
-    """Return both MEMORY.md and USER.md formatted for a system prompt."""
+    """Return both MEMORY.md and USER.md formatted for a system prompt.
+
+    In a bot run (WP-X.48 / B-2), returns ONLY the bot's own memory files (or empty
+    for an unscoped/malformed bot) — never the owner's MEMORY.md or USER.md.
+    """
+    from prometheus.engine.tool_context import active_bot_memory_scope, is_bot_run_context
+
+    if is_bot_run_context():
+        scope = active_bot_memory_scope()
+        if scope is None:
+            return ""
+        return format_memory_files_for_prompt(
+            scope.memory_md,
+            scope.user_md,
+            confined_dir=scope.memory_dir,
+        )
     memory_section = get_memory_store().format_for_prompt("Memory")
     user_section = get_user_store().format_for_prompt("User Model")
     parts = [s for s in [memory_section, user_section] if s]
@@ -438,17 +508,40 @@ class MemoryTool(BaseTool):
         """Every change asks the owner, with a card showing exactly what will change (``_card``)."""
         if arguments.operation == "list":
             return None
-        store = get_memory_store() if arguments.target == "memory" else get_user_store()
+        from prometheus.engine.tool_context import active_bot_memory_scope, is_bot_run_context
+
         label = "MEMORY.md" if arguments.target == "memory" else "USER.md"
+        if is_bot_run_context():
+            scope = active_bot_memory_scope()
+            if scope is None:
+                return None  # execute() refuses unscoped/malformed bots without reading owner files
+            raw_path = scope.memory_md if arguments.target == "memory" else scope.user_md
+            safe_path = _safe_bot_memory_path(scope.memory_dir, raw_path)
+            if safe_path is None:
+                return None
+            max_chars = _MEMORY_MAX_CHARS if arguments.target == "memory" else _USER_MAX_CHARS
+            store = FileMemoryStore(safe_path, max_chars)
+            return _card(arguments, store.read_entries(), store._max_chars, label)
+        store = get_memory_store() if arguments.target == "memory" else get_user_store()
         return _card(arguments, store.read_entries(), store._max_chars, label)
 
     async def execute(self, arguments: MemoryToolInput, context: ToolExecutionContext) -> ToolResult:
+        from prometheus.engine.tool_context import active_bot_memory_scope, is_bot_run_context
+
+        in_bot = is_bot_run_context()
+        bot_scope = active_bot_memory_scope() if in_bot else None
+
         # Gateway trust (0.9.17): only the owner changes what the agent remembers. A turn a group member asked for
         # may list memory, never add, replace or remove.
         if arguments.operation != "list" and (context.metadata or {}).get("turn_trusted") is False:
             return ToolResult(
                 output="Not saved: only your owner can change what I remember. This request came from "
                        f"{(context.metadata or {}).get('turn_author') or 'someone else in this chat'}.",
+                is_error=True,
+            )
+        if in_bot and arguments.operation != "list" and bot_scope is None:
+            return ToolResult(
+                output="Not saved: bot memory namespace is unavailable; bots may never write main memory.",
                 is_error=True,
             )
         if arguments.operation != "list" and not OWNER_APPROVED.get():
@@ -459,7 +552,41 @@ class MemoryTool(BaseTool):
                 output="Not saved: a change to memory needs the owner's approval, and none was given for this one.",
                 is_error=True,
             )
-        store = get_memory_store() if arguments.target == "memory" else get_user_store()
+
+        if in_bot:
+            if arguments.operation == "list":
+                if bot_scope is None:
+                    return ToolResult(output="(no entries)")
+                bot_raw = bot_scope.memory_md if arguments.target == "memory" else bot_scope.user_md
+                bot_safe = _safe_bot_memory_path(bot_scope.memory_dir, bot_raw)
+                bot_max = _MEMORY_MAX_CHARS if arguments.target == "memory" else _USER_MAX_CHARS
+                entries: list[str] = []
+                if bot_safe is not None:
+                    try:
+                        entries.extend(FileMemoryStore(bot_safe, bot_max).list_entries())
+                    except (OSError, UnicodeDecodeError):
+                        pass
+                if bot_scope.can_read_main_memory:
+                    main_store = get_memory_store() if arguments.target == "memory" else get_user_store()
+                    entries.extend(main_store.list_entries())
+                if not entries:
+                    return ToolResult(output="(no entries)")
+                return ToolResult(output="\n".join(f"- {e}" for e in entries))
+
+            # Bot writes NEVER touch the owner's MEMORY.md / USER.md — strictly confined to bot_scope.
+            assert bot_scope is not None
+            bot_scope.memory_dir.mkdir(parents=True, exist_ok=True)
+            bot_raw = bot_scope.memory_md if arguments.target == "memory" else bot_scope.user_md
+            bot_safe = _safe_bot_memory_path(bot_scope.memory_dir, bot_raw)
+            if bot_safe is None:
+                return ToolResult(
+                    output="Not saved: bot memory file path escapes bot memory directory.",
+                    is_error=True,
+                )
+            bot_max = _MEMORY_MAX_CHARS if arguments.target == "memory" else _USER_MAX_CHARS
+            store = FileMemoryStore(bot_safe, bot_max)
+        else:
+            store = get_memory_store() if arguments.target == "memory" else get_user_store()
 
         target_label = "MEMORY.md" if arguments.target == "memory" else "USER.md"
 
@@ -478,7 +605,8 @@ class MemoryTool(BaseTool):
         done = {"add": "added", "remove": "removed", "replace": "replaced"}[arguments.operation]
         if result != done:
             return ToolResult(output=result, is_error=True)
-        await _maybe_emit_memory_updated(target=target_label, operation=arguments.operation, entry=arguments.entry)
+        if not in_bot:
+            await _maybe_emit_memory_updated(target=target_label, operation=arguments.operation, entry=arguments.entry)
         return ToolResult(output=result)
 
 

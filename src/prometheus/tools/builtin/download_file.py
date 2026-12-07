@@ -93,6 +93,14 @@ class DownloadFileTool(BaseTool):
             )
         except ValueError as exc:
             return ToolResult(output=f"Error: {exc}", is_error=True)
+        # Bot owner-state isolation (WP-X.48): default destination is
+        # ~/.prometheus/downloads/, which is inside owner state and skipped by
+        # gate_path_for when arguments.destination is None.
+        from prometheus.permissions.checker import bot_owner_state_denial
+
+        bot_denial = bot_owner_state_denial(dest, writes=True)
+        if bot_denial is not None:
+            return ToolResult(output=bot_denial, is_error=True)
         # The path the gate checked, written through no link (security/safe_fs.py, GHSA-wgcv-xw9m-9q9q). A
         # destination derived from the URL was never a gate path, so there is nothing to compare it with.
         decided = context.metadata.get("decided_path")

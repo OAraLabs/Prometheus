@@ -727,16 +727,54 @@ class LCMConversationStore:
         *,
         session_id: str | None = None,
         limit: int = 20,
+        include_bots: bool = False,
+        bot_id: str | None = None,
+        allow_bot_id: str | None = None,
     ) -> list[MessagePart]:
         """Full-text search across message content.
 
         An empty or all-punctuation query returns an empty list.
+        Cross-session searches (``session_id=None``) exclude ``bot:*`` sessions
+        by default so bot facts never leak into main memory/LCM recall (WP-X.48 / B-2).
+        ``bot_id`` restricts results strictly to that bot's own ``bot:<id>:*`` sessions.
+        ``allow_bot_id`` allows owner (non-bot) sessions plus that exact bot's sessions
+        (used by internal ``memory: read_main`` bots without exposing other bots).
         """
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
             return []
 
-        if session_id is not None:
+        trim_expr = "LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32)))"
+
+        def _bot_patterns(bid: str) -> tuple[str, str]:
+            clean = bid.strip().lower()
+            esc = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            return (f"bot:{clean}", f"bot:{esc}:%")
+
+        if bot_id is not None:
+            from prometheus.memory.session_kind import bot_id_from_session
+
+            if session_id is not None:
+                if bot_id_from_session(session_id) != bot_id.strip():
+                    return []
+                rows = self._conn.execute(
+                    "SELECT m.* FROM lcm_messages m"
+                    " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                    " WHERE lcm_messages_fts MATCH ? AND m.session_id = ?"
+                    " ORDER BY fts.rank LIMIT ?",
+                    (safe_query, session_id, limit),
+                ).fetchall()
+            else:
+                exact_bot, prefix_bot = _bot_patterns(bot_id)
+                rows = self._conn.execute(
+                    "SELECT m.* FROM lcm_messages m"
+                    " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                    " WHERE lcm_messages_fts MATCH ?"
+                    f" AND ({trim_expr} = ? OR {trim_expr} LIKE ? ESCAPE '\\')"
+                    " ORDER BY fts.rank LIMIT ?",
+                    (safe_query, exact_bot, prefix_bot, limit),
+                ).fetchall()
+        elif session_id is not None:
             rows = self._conn.execute(
                 "SELECT m.* FROM lcm_messages m"
                 " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
@@ -744,11 +782,30 @@ class LCMConversationStore:
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, session_id, limit),
             ).fetchall()
+        elif include_bots:
+            rows = self._conn.execute(
+                "SELECT m.* FROM lcm_messages m"
+                " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                " WHERE lcm_messages_fts MATCH ?"
+                " ORDER BY fts.rank LIMIT ?",
+                (safe_query, limit),
+            ).fetchall()
+        elif allow_bot_id is not None:
+            exact_bot, prefix_bot = _bot_patterns(allow_bot_id)
+            rows = self._conn.execute(
+                "SELECT m.* FROM lcm_messages m"
+                " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                " WHERE lcm_messages_fts MATCH ?"
+                f" AND ({trim_expr} NOT LIKE 'bot:%' OR {trim_expr} = ? OR {trim_expr} LIKE ? ESCAPE '\\')"
+                " ORDER BY fts.rank LIMIT ?",
+                (safe_query, exact_bot, prefix_bot, limit),
+            ).fetchall()
         else:
             rows = self._conn.execute(
                 "SELECT m.* FROM lcm_messages m"
                 " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
                 " WHERE lcm_messages_fts MATCH ?"
+                f" AND {trim_expr} NOT LIKE 'bot:%'"
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, limit),
             ).fetchall()
@@ -761,6 +818,7 @@ class LCMConversationStore:
         *,
         session_id: str | None = None,
         limit: int = 20,
+        include_bots: bool = False,
     ) -> list[dict]:
         """Full-text search returning FTS5 snippet() hits for the wire search API.
 
@@ -772,6 +830,8 @@ class LCMConversationStore:
         in the snippet are the contract (see the global-search spec).
 
         An empty or all-punctuation query returns an empty list.
+        Cross-session searches (``session_id=None``) exclude ``bot:*`` sessions
+        by default (WP-X.48 / B-2).
         """
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
@@ -782,6 +842,8 @@ class LCMConversationStore:
         if session_id is not None:
             where += " AND m.session_id = ?"
             params.append(session_id)
+        elif not include_bots:
+            where += " AND LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32))) NOT LIKE 'bot:%'"
         params.append(limit)
 
         rows = self._conn.execute(

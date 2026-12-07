@@ -152,6 +152,45 @@ class CriticalRules:
             paths=_strings(push.get("critical_paths"), DEFAULT_CRITICAL_PATHS, "critical_paths"),
         )
 
+    def with_extra(
+        self,
+        *,
+        tools: Iterable[str] = (),
+        commands: Iterable[str] = (),
+        paths: Iterable[str] = (),
+    ) -> CriticalRules:
+        """Return a strictly wider rule set by appending extra critical entries.
+
+        Additive only: every tool, command, and path already in ``self`` is preserved.
+        Used by bot manifests (``extra_critical``), which may add critical actions
+        but can never remove or relax built-in or owner-configured critical rules.
+        """
+        def _merge(base: tuple[str, ...], extra: Iterable[str]) -> tuple[str, ...]:
+            seen = set(base)
+            merged = list(base)
+            for item in extra:
+                clean = str(item).strip()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    merged.append(clean)
+            return tuple(merged)
+
+        return CriticalRules(
+            tools=_merge(self.tools, tools),
+            commands=_merge(self.commands, commands),
+            paths=_merge(self.paths, paths),
+        )
+
+    def merge_additive(self, extra: CriticalRules | None) -> CriticalRules:
+        """Strictly additive union with *extra* (never drops any rule from ``self``)."""
+        if extra is None:
+            return self
+        return self.with_extra(
+            tools=extra.tools,
+            commands=extra.commands,
+            paths=extra.paths,
+        )
+
     def matches(self, tool_name: str, arguments: Mapping[str, Any] | None,
                 grant_file_path: str | None = None) -> tuple[str, ...]:
         """The owner-list reasons this call is critical, read from the RAW arguments at capture.

@@ -383,6 +383,7 @@ jobs:
             tests/test_acp_client.py::test_outside_agent_floor_isolates_tmp_and_runtime_sockets \
             tests/test_acp_client.py::test_outside_agent_close_and_pause_kill_tree_under_unshare_pid \
             tests/test_acp_client.py::test_outside_agent_floor_pins_worktree_git_and_source_repo_config_hooks_readonly \
+            tests/test_bots_package_and_isolation.py::test_blocking1_bwrap_rebind_writable_ordering_and_live_linux \
             -q -rs --no-header | tee /tmp/floors.txt
           if grep -qE "[0-9]+ skipped" /tmp/floors.txt; then
             echo "::error::A security-floor test SKIPPED. That is the condition this job exists to end."

@@ -12,7 +12,12 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
-from prometheus.tools.builtin.lcm_grep import _get_engine
+from prometheus.tools.builtin.lcm_grep import (
+    _bot_lcm_search_kwargs,
+    _bot_lcm_session_allowed,
+    _bot_lcm_summary_allowed,
+    _get_engine,
+)
 
 
 class LCMExpandQueryInput(BaseModel):
@@ -66,6 +71,12 @@ class LCMExpandQueryTool(BaseTool):
         except RuntimeError as exc:
             return ToolResult(output=str(exc), is_error=True)
 
+        allowed, bot_kwargs = _bot_lcm_search_kwargs(arguments.session_id)
+        if not allowed:
+            return ToolResult(
+                output=f"No relevant history found for query: {arguments.query!r}"
+            )
+
         summary_store = engine.summary_store
         conv_store = engine.conversation_store
 
@@ -73,11 +84,15 @@ class LCMExpandQueryTool(BaseTool):
         matching_summaries = []
         try:
             if hasattr(summary_store, "search"):
-                matching_summaries = summary_store.search(
+                raw_summaries = summary_store.search(
                     arguments.query,
                     session_id=arguments.session_id,
                     limit=arguments.max_expansions,
+                    **bot_kwargs,
                 )
+                matching_summaries = [
+                    n for n in raw_summaries if _bot_lcm_summary_allowed(engine, n)
+                ]
         except Exception as exc:
             return ToolResult(
                 output=f"Summary search failed: {exc}", is_error=True
@@ -86,11 +101,15 @@ class LCMExpandQueryTool(BaseTool):
         # Step 2: Also search raw messages for additional context
         matching_messages = []
         try:
-            matching_messages = conv_store.search(
+            raw_messages = conv_store.search(
                 arguments.query,
                 session_id=arguments.session_id,
                 limit=5,
+                **bot_kwargs,
             )
+            matching_messages = [
+                m for m in raw_messages if _bot_lcm_session_allowed(getattr(m, "session_id", None))
+            ]
         except Exception:
             pass  # non-fatal — summaries are the primary source
 
@@ -136,7 +155,7 @@ class LCMExpandQueryTool(BaseTool):
                         # contract break that made the model read its own
                         # history as gone.
                         msg = conv_store.get_by_id(mid)
-                        if msg is not None:
+                        if msg is not None and _bot_lcm_session_allowed(getattr(msg, "session_id", None)):
                             lines.append(
                                 f"  [{msg.role}] turn={msg.turn_index}: "
                                 f"{msg.content[:500]}"

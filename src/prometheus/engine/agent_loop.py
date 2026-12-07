@@ -1773,7 +1773,17 @@ async def run_loop(
     # and for a nested subagent run, whose registry the spawner already cut to its parent's profile).
     from prometheus.config.profiles import RUN_PROFILE as _RUN_PROFILE
     _profile_token = _RUN_PROFILE.set(None)
-    _session_token = _RUN_SESSION.set(None if ephemeral else recorded_session_id)
+    from prometheus.memory.session_kind import is_bot_session as _is_bot_sid
+
+    # B-2: preserve a bot session id on RUN_SESSION even during ephemeral turns
+    # so every tool and SecurityGate remains bot-confined throughout the turn.
+    _bot_sid = (
+        session_id if _is_bot_sid(session_id)
+        else (recorded_session_id if _is_bot_sid(recorded_session_id) else None)
+    )
+    _session_token = _RUN_SESSION.set(
+        _bot_sid if (ephemeral and _bot_sid) else (None if ephemeral else recorded_session_id)
+    )
     # Delegation chain (blackboard protocol §10): publish who acts and who
     # granted, ONLY when the context carries them (the surface sets them
     # only when blackboard.delegation_chain.enabled is true). None otherwise
@@ -2210,7 +2220,78 @@ async def _run_loop(
             "loaded" if session_section else "none found",
             len(session_section or ""), "replacing" if swapped else "appended after",
         )
-    if context.memory_prompt_builder is not None and _hold is None:
+    from prometheus.engine.tool_context import (
+        active_bot_memory_scope as _active_bot_memory_scope,
+        bot_can_read_main_memory as _bot_can_read_main_memory,
+        is_bot_run_context as _is_bot_run_context,
+    )
+    from prometheus.memory.session_kind import (
+        bot_id_from_session as _bot_id_from_session,
+        is_bot_session as _is_bot_session,
+    )
+
+    _in_bot_run = (
+        _is_bot_run_context()
+        or _is_bot_session(session_id)
+        or _is_bot_session(effective_session_id)
+    )
+    _malformed_bot_session = (
+        (_is_bot_session(session_id) and _bot_id_from_session(session_id) is None)
+        or (_is_bot_session(effective_session_id) and _bot_id_from_session(effective_session_id) is None)
+    )
+    if _in_bot_run:
+        # B-2 / B-3: in a bot run, the system prompt's memory section is ALWAYS
+        # the bot's own namespace (or empty for an unscoped/malformed/unreadable bot) —
+        # NEVER the owner's MEMORY.md / USER.md, even when memory_prompt_builder is None
+        # or the bot's own memory file is corrupt/unreadable (never fail open to boot memory).
+        def _bot_memory_builder() -> str:
+            if _hold is not None or _malformed_bot_session:
+                return ""
+            scope = _active_bot_memory_scope()
+            if scope is None:
+                return ""
+            try:
+                from prometheus.context.prompt_assembler import memory_section
+                from prometheus.memory.hermes_memory_tool import format_memory_files_for_prompt
+
+                body = format_memory_files_for_prompt(
+                    scope.memory_md,
+                    scope.user_md,
+                    confined_dir=scope.memory_dir,
+                )
+                return memory_section(body) or ""
+            except Exception:
+                log.warning(
+                    "bot memory_prompt_builder failed for bot %r — failing closed with empty memory section",
+                    scope.bot_id,
+                    exc_info=True,
+                )
+                return ""
+
+        _bot_mem = _bot_memory_builder()
+        if context.boot_memory_prompt and context.boot_memory_prompt in active_system_prompt:
+            active_system_prompt = _refresh_memory_section(
+                active_system_prompt, context.boot_memory_prompt, lambda: _bot_mem,
+            )
+        else:
+            # Defense-in-depth when boot_memory_prompt was not supplied: strip any inline
+            # owner ``# Memory`` block before optionally inserting the bot's own section.
+            import re as _re
+
+            active_system_prompt = _re.sub(
+                r"(?:\n\n)?# Memory\n.*?(?=\n\n# |\n\n"
+                + _re.escape(SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+                + r"|\Z)",
+                "",
+                active_system_prompt,
+                count=1,
+                flags=_re.DOTALL,
+            )
+            if _bot_mem:
+                active_system_prompt = _refresh_memory_section(
+                    active_system_prompt, None, lambda: _bot_mem,
+                )
+    elif context.memory_prompt_builder is not None and _hold is None:
         active_system_prompt = _refresh_memory_section(
             active_system_prompt, context.boot_memory_prompt, context.memory_prompt_builder,
         )
@@ -2259,7 +2340,8 @@ async def _run_loop(
     # nudge — recalled facts committed to durable history would be
     # re-extracted on the next memory cycle (a feedback loop). Fail-open:
     # a recall error must never block the turn.
-    if context.memory_recall is not None and _hold is None:
+    _recall_allowed = (not _in_bot_run) or (not _malformed_bot_session and _bot_can_read_main_memory())
+    if context.memory_recall is not None and _hold is None and _recall_allowed:
         _latest_user_text = next(
             (m.text for m in reversed(messages) if m.role == "user" and m.text),
             None,
@@ -6130,14 +6212,35 @@ async def _execute_tool_call(
             tool_name, tool_input, schema=_gate_schema, base=_run_cwd,
             write_base=_run_cwd if _run_roots else None,
         )
-        # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
-        # land somewhere else, and that would be what the tool opened.
-        _decided_path = _file_path or None
         # Whether that path gets WRITTEN to, from the parameter's own
         # declaration. This is what the workspace boundary keys on; it used to
         # key on a list of two tool names, and four writing tools were not in
         # it. See permissions/tool_paths.gate_path_is_write.
         _path_is_write = gate_path_is_write(tool_name, schema=_gate_schema)
+        # Bot owner-state fail-closed check for relative paths (WP-X.48):
+        # if gate_path_for returned UNKNOWN for a relative path (e.g. a bot
+        # calling write_file("USER.md") when cwd is ~/.prometheus without a
+        # write_base), resolve against _run_cwd so SecurityGate returns DENY
+        # rather than falling through to APPROVE.
+        if _file_path is None and _path_unknown is not None:
+            from prometheus.engine.tool_context import is_bot_run_context as _is_bot_ctx
+            if _is_bot_ctx():
+                from prometheus.permissions.checker import bot_owner_state_denial as _bot_state_denial
+                from prometheus.permissions.tool_paths import TOOL_PATH_PARAM as _TOOL_PATH_PARAM
+
+                _raw_param = _TOOL_PATH_PARAM.get(tool_name)
+                _raw_val = (tool_input or {}).get(_raw_param) if _raw_param else None
+                if isinstance(_raw_val, str) and _raw_val.strip():
+                    _raw_joined = Path(_run_cwd).expanduser() / _raw_val.strip()
+                    try:
+                        _bot_candidate = str(_raw_joined.resolve())
+                    except (OSError, ValueError, RuntimeError):
+                        _bot_candidate = str(_raw_joined)
+                    if _bot_state_denial(_bot_candidate, writes=_path_is_write):
+                        _file_path = _bot_candidate
+        # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
+        # land somewhere else, and that would be what the tool opened.
+        _decided_path = _file_path or None
         _command = str(tool_input.get("command", "")) or None
         # The computer-use extent, from the tool's OWN schema — the same
         # bargain gate_path_for makes, for the same reason. Two channels: an

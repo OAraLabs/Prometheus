@@ -42,6 +42,19 @@ class SessionsSpawnTool(BaseTool):
     async def execute(
         self, arguments: SessionsSpawnInput, context: ToolExecutionContext
     ) -> ToolResult:
+        # Bot child-run confinement (WP-X.48): out-of-process worker processes
+        # do not inherit in-process BotMemoryScope, per-bot grants, or extra_critical.
+        from prometheus.engine.tool_context import is_bot_run_context
+
+        if is_bot_run_context():
+            return ToolResult(
+                output=(
+                    "sessions_spawn refused: bot runs cannot spawn out-of-process "
+                    "background workers because worker processes do not inherit bot "
+                    "memory scope, per-bot grants, or extra_critical rules."
+                ),
+                is_error=True,
+            )
         # A worker process has every tool, so a conversation whose profile limits its tools does not start one.
         from prometheus.config.profiles import spawn_refusal
 

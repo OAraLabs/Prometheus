@@ -437,6 +437,13 @@ class VaultSearchTool(BaseTool):
         self, arguments: VaultSearchInput, context: ToolExecutionContext
     ) -> ToolResult:
         del context
+        from prometheus.engine.tool_context import bot_can_read_main_memory, is_bot_run_context
+
+        if is_bot_run_context() and not bot_can_read_main_memory():
+            return ToolResult(
+                output="vault_search refused: isolated bots cannot read the owner's brain vault.",
+                is_error=True,
+            )
         try:
             root = _require_root()
         except VaultRootUnavailable as exc:
@@ -691,6 +698,13 @@ class VaultReadTool(BaseTool):
         self, arguments: VaultReadInput, context: ToolExecutionContext
     ) -> ToolResult:
         del context
+        from prometheus.engine.tool_context import bot_can_read_main_memory, is_bot_run_context
+
+        if is_bot_run_context() and not bot_can_read_main_memory():
+            return ToolResult(
+                output="vault_read refused: isolated bots cannot read the owner's brain vault.",
+                is_error=True,
+            )
         try:
             root = _require_root()
         except VaultRootUnavailable as exc:

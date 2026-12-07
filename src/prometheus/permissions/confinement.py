@@ -1919,6 +1919,7 @@ def outside_agent_wrap_argv(
     hidden_files: Sequence[Path] = (),
     readonly_dirs: Sequence[Path] = (),
     readonly_files: Sequence[Path] = (),
+    rebind_writable: Sequence[Path] = (),
     cwd: Path | str | None = None,
 ) -> list[str]:
     """Wrap *argv* in a Linux bubblewrap namespace isolating reads, writes, scratch, and PIDs.
@@ -2054,21 +2055,77 @@ def outside_agent_wrap_argv(
             continue
         file_candidates.append(resolved)
 
+    # Validate rebind_writable targets (e.g. a bot workspace living inside a
+    # hidden directory such as ~/.prometheus/bots/<id>/workspace). Must be real
+    # non-symlink directories, never /, $HOME, scratch roots, or runtime dirs,
+    # and never equal to a hidden directory itself.
+    runtime_dirs = tuple(p.resolve() for p in _outside_agent_runtime_dirs() if p.exists())
+    home_resolved = Path.home().resolve()
+    kept_rebinds: list[Path] = []
+    rebind_expanded_map: dict[Path, Path] = {}
+    for raw in rebind_writable:
+        expanded = Path(raw).expanduser()
+        if expanded.is_symlink():
+            raise ValueError(f"refusing to rebind symlink writable: {expanded}")
+        resolved = expanded.resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            raise ValueError(f"rebind_writable target must be an existing directory: {resolved}")
+        if resolved in (Path("/"), home_resolved) or resolved in scratch_roots:
+            raise ValueError(f"refusing overly broad rebind_writable target: {resolved}")
+        if any(resolved == rt or resolved.is_relative_to(rt) for rt in runtime_dirs):
+            raise ValueError(f"refusing to rebind runtime directory writable: {resolved}")
+        if resolved not in kept_rebinds:
+            kept_rebinds.append(resolved)
+            rebind_expanded_map[resolved] = expanded
+    kept_rebinds.sort(key=lambda p: (len(p.parts), str(p)))
+
     # Shallowest hidden directories first; skip any directory already inside an
-    # earlier hidden ancestor so we never attempt to mkdir inside a read-only tmpfs.
+    # earlier hidden ancestor UNLESS it sits inside a rebind_writable submount
+    # (so a nested hidden dir inside a rebound workspace is still hidden!).
+    # For any rebind_writable descendant under a hidden ancestor, verify zero
+    # intermediate symlinks between the ancestor and target, then bind it AFTER
+    # mounting the empty --tmpfs and BEFORE --remount-ro so bwrap can create
+    # intermediate parent dirs inside the tmpfs and leave the ancestor read-only
+    # while the bot's workspace submount remains writable.
     dir_candidates.sort(key=lambda p: (len(p.parts), str(p)))
     kept_dirs: list[Path] = []
     for candidate in dir_candidates:
-        if any(candidate == parent or candidate.is_relative_to(parent) for parent in kept_dirs):
+        if any(
+            (candidate == parent or candidate.is_relative_to(parent))
+            and not any(rb.is_relative_to(parent) and candidate.is_relative_to(rb) for rb in kept_rebinds)
+            for parent in kept_dirs
+        ):
             continue
+        if any(rb == candidate for rb in kept_rebinds):
+            raise ValueError(f"refusing to rebind hidden directory itself: {candidate}")
         kept_dirs.append(candidate)
-        wrapped += ["--tmpfs", str(candidate), "--remount-ro", str(candidate)]
+        nested_rebinds = [rb for rb in kept_rebinds if rb.is_relative_to(candidate)]
+        for rb in nested_rebinds:
+            cur = rebind_expanded_map[rb]
+            while cur != cur.parent:
+                if cur.is_symlink():
+                    raise ValueError(
+                        f"refusing to rebind path with symlink component {cur} under hidden directory {candidate}"
+                    )
+                try:
+                    if cur.resolve() == candidate:
+                        break
+                except OSError:
+                    break
+                cur = cur.parent
+        wrapped += ["--tmpfs", str(candidate)]
+        for rb in nested_rebinds:
+            wrapped += ["--bind", str(rb), str(rb)]
+        wrapped += ["--remount-ro", str(candidate)]
 
     kept_files: list[Path] = []
     for candidate in file_candidates:
         if candidate in kept_files:
             continue
-        if any(candidate.is_relative_to(parent) for parent in kept_dirs):
+        if (
+            any(candidate.is_relative_to(parent) for parent in kept_dirs)
+            and not any(candidate.is_relative_to(rb) for rb in kept_rebinds)
+        ):
             continue
         kept_files.append(candidate)
         wrapped += ["--ro-bind", "/dev/null", str(candidate)]
@@ -2076,7 +2133,10 @@ def outside_agent_wrap_argv(
     for sock in _outside_agent_docker_sockets():
         if sock in kept_files:
             continue
-        if any(sock.is_relative_to(parent) for parent in kept_dirs):
+        if (
+            any(sock.is_relative_to(parent) for parent in kept_dirs)
+            and not any(sock.is_relative_to(rb) for rb in kept_rebinds)
+        ):
             continue
         kept_files.append(sock)
         wrapped += ["--ro-bind-try", "/dev/null", str(sock)]
@@ -2317,6 +2377,7 @@ def apply_outside_agent_floor(
     hidden_files: Sequence[Path] = (),
     readonly_dirs: Sequence[Path] = (),
     readonly_files: Sequence[Path] = (),
+    rebind_writable: Sequence[Path] = (),
     cwd: Path | str | None = None,
 ) -> FloorResult:
     """Apply the Linux bubblewrap outside-agent floor (read hiding + write floor + PID isolation).
@@ -2343,6 +2404,7 @@ def apply_outside_agent_floor(
         hidden_files=hidden_files,
         readonly_dirs=readonly_dirs,
         readonly_files=readonly_files,
+        rebind_writable=rebind_writable,
         cwd=cwd,
     )
     return FloorResult(tuple(out), STATE_ACTIVE, read_floor=READ_ACTIVE)

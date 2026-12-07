@@ -38,7 +38,18 @@ class SessionsListTool(BaseTool):
     async def execute(
         self, arguments: SessionsListInput, context: ToolExecutionContext
     ) -> ToolResult:
+        from prometheus.engine.tool_context import active_bot_id, is_bot_run_context
+        from prometheus.memory.session_kind import bot_id_from_session
+
         tasks = get_task_manager().list_tasks(status=arguments.status)
+        if is_bot_run_context():
+            bid = active_bot_id()
+            if bid is None:
+                return ToolResult(output="No active sessions.")
+            tasks = [
+                t for t in tasks
+                if bot_id_from_session(getattr(t, "session_id", None)) == bid
+            ]
         if not tasks:
             return ToolResult(output="No active sessions.")
 

@@ -34,6 +34,13 @@ class CronListTool(BaseTool):
         arguments: CronListToolInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
+        from prometheus.engine.tool_context import is_bot_run_context
+
+        if is_bot_run_context():
+            return ToolResult(
+                output="cron_list refused: bots cannot inspect daemon cron jobs.",
+                is_error=True,
+            )
         jobs = load_cron_jobs()
         scheduler_up = is_scheduler_running()
 

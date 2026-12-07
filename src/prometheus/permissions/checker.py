@@ -23,6 +23,7 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -282,6 +283,163 @@ def own_state_entries() -> list[str]:
     out += [str(p.expanduser().resolve()) for p in (config_dir_path(), data_dir_path(), node_dir_path(), pairing_dir())]
     out += list(loaded_configs())
     return list(dict.fromkeys(out))
+
+
+def bot_owner_state_entries() -> list[str]:
+    """Owner state roots denied to bot runs (except the active bot's own workspace).
+
+    Uses the same machinery as :func:`_this_process_state` and :func:`own_state_entries`:
+    covers all of ``~/.prometheus`` (any home and this process's home), the active
+    config/data/node/pairing directories, loaded config files, and the owner's main
+    wiki and Brain Vault roots.
+    """
+    from prometheus.config.paths import get_vault_root, get_wiki_root
+
+    out: list[str] = [
+        *own_state_entries(),
+        str((Path.home() / ".prometheus").resolve()),
+    ]
+    for getter in (get_wiki_root, get_vault_root):
+        try:
+            root = getter()
+            if root is not None:
+                out.append(str(Path(root).expanduser().resolve()))
+        except Exception:
+            continue
+    return list(dict.fromkeys(out))
+
+
+def bot_read_main_allowed_targets() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Explicit read-only owner surfaces accessible to internal ``memory: read_main`` bots.
+
+    Returns ``(allowed_files, allowed_dirs)`` covering ONLY main ``MEMORY.md``,
+    ``USER.md``, the main wiki subtree, and the Brain Vault subtree — never
+    other bots' workspaces (``~/.prometheus/bots/<other>/...``), raw SQLite
+    stores (``data/lcm.db``, ``data/tasks.db``, ``data/devices.db``), cron
+    files, or owner todos.
+    """
+    from prometheus.config.paths import get_vault_root, get_wiki_root
+
+    files: list[Path] = []
+    for base in (config_dir_path(), Path.home() / ".prometheus"):
+        for fname in ("MEMORY.md", "USER.md"):
+            try:
+                p = (Path(base).expanduser() / fname).resolve()
+                if p not in files:
+                    files.append(p)
+            except OSError:
+                continue
+
+    dirs: list[Path] = []
+    for getter in (get_wiki_root, get_vault_root):
+        try:
+            root = getter()
+            if root is not None:
+                p = Path(root).expanduser().resolve()
+                if p not in dirs:
+                    dirs.append(p)
+        except Exception:
+            continue
+    return tuple(files), tuple(dirs)
+
+
+def _is_bot_read_main_allowed(
+    resolved: Path,
+    allowed_files: Sequence[Path],
+    allowed_dirs: Sequence[Path],
+) -> bool:
+    """Return True iff *resolved* is one of the explicit read-only main-memory surfaces."""
+    if resolved in allowed_files:
+        return True
+    return any(resolved == d or resolved.is_relative_to(d) for d in allowed_dirs)
+
+
+def is_bot_owner_state_path(
+    file_path: str | Path,
+    entries: Sequence[str],
+    scope: Any | None,
+) -> str | None:
+    """Return the matched owner-state entry if *file_path* lies in owner state outside *scope*'s workspace."""
+    try:
+        resolved = Path(file_path).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return "<unresolvable>"
+    if scope is not None and scope.contains_workspace_path(resolved):
+        return None
+    return denying_entry(str(resolved), entries)
+
+
+def is_bot_read_denied_path(
+    file_path: str | Path,
+    entries: Sequence[str],
+    scope: Any | None,
+    *,
+    allow_read_main: bool = False,
+    read_main_files: Sequence[Path] = (),
+    read_main_dirs: Sequence[Path] = (),
+) -> str | None:
+    """Fast per-path read check for bot runs (used by ``bot_owner_state_denial`` and tree walks)."""
+    matched = is_bot_owner_state_path(file_path, entries, scope)
+    if matched is None:
+        return None
+    if allow_read_main:
+        try:
+            resolved = Path(file_path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return "<unresolvable>"
+        if _is_bot_read_main_allowed(resolved, read_main_files, read_main_dirs):
+            return None
+    return matched
+
+
+def bot_owner_state_denial(file_path: str | Path, *, writes: bool) -> str | None:
+    """Return a denial reason when the active bot run may not access *file_path*, else ``None``.
+
+    * Non-bot runs always return ``None``.
+    * Paths resolving strictly inside the active bot's validated workspace return ``None``.
+    * Paths under :func:`bot_owner_state_entries`:
+      - Writes are ALWAYS denied (even for ``read_main`` bots — no bot ever writes owner state).
+      - Reads are denied for isolated bots, and for ``read_main`` bots are allowed ONLY on
+        explicit main-memory surfaces (:func:`bot_read_main_allowed_targets`: ``MEMORY.md``,
+        ``USER.md``, main wiki, Brain Vault). Other bots' workspaces, ``data/lcm.db``,
+        ``data/tasks.db``, ``data/cron_jobs.json``, ``todos/``, and secret/credential files
+        remain denied.
+    * Malformed or unscoped bot runs fail closed (``active_bot_memory_scope() is None``).
+    """
+    from prometheus.engine.tool_context import (
+        active_bot_memory_scope,
+        bot_can_read_main_memory,
+        is_bot_run_context,
+    )
+
+    if not is_bot_run_context():
+        return None
+    scope = active_bot_memory_scope()
+    entries = bot_owner_state_entries()
+    if writes:
+        matched = is_bot_owner_state_path(file_path, entries, scope)
+        if matched is None:
+            return None
+        return (
+            f"Bot write denied: {file_path} is inside owner state ({matched!r}); "
+            f"bots may only write inside their own workspace"
+        )
+    allow_rm = bot_can_read_main_memory()
+    rm_files, rm_dirs = bot_read_main_allowed_targets() if allow_rm else ((), ())
+    matched = is_bot_read_denied_path(
+        file_path,
+        entries,
+        scope,
+        allow_read_main=allow_rm,
+        read_main_files=rm_files,
+        read_main_dirs=rm_dirs,
+    )
+    if matched is None:
+        return None
+    return (
+        f"Bot read denied: {file_path} is inside owner state ({matched!r}); "
+        f"bots cannot read owner state or other bots' workspaces"
+    )
 
 # Tools that are always safe for read-only classification
 _READONLY_TOOLS: frozenset[str] = frozenset(
@@ -664,6 +822,10 @@ class Grant:
     # written with yaml.dump and re-read with safe_load. None on grants made
     # before this existed, and on grants built outside an approval.
     granted_by: dict[str, str] | None = None
+    # Per-bot isolation (WP-X.48 / B-1): when set, this grant applies ONLY to
+    # runs of the named bot, never to another bot or owner chats. Conversely,
+    # an unscoped daemon grant (``bot_id=None``) NEVER applies to a bot run.
+    bot_id: str | None = None
 
     def __post_init__(self) -> None:
         # Generated here rather than at the call site so EVERY construction
@@ -770,6 +932,8 @@ class Grant:
                if self.granted_by is not None else {}),
             **({"args_digest": self.args_digest}
                if self.kind == TOOL_TARGET_KIND else {}),
+            **({"bot_id": self.bot_id}
+               if self.bot_id else {}),
         }
 
     @classmethod
@@ -814,6 +978,15 @@ class Grant:
                     value,
                 )
                 return None
+        # Fail closed on malformed or explicit-null bot_id: never widen a corrupt bot grant into an owner grant.
+        parsed_bot_id: str | None = None
+        if "bot_id" in d:
+            from prometheus.memory.session_kind import BOT_ID_PATTERN
+
+            raw_bot_id = d.get("bot_id")
+            if not isinstance(raw_bot_id, str) or not BOT_ID_PATTERN.fullmatch(raw_bot_id.strip()):
+                return None
+            parsed_bot_id = raw_bot_id.strip()
         # scope is hardcoded, not read: anything in the config file IS
         # persistent by definition, so a missing or stale value cannot mislabel it.
         return cls(
@@ -838,6 +1011,7 @@ class Grant:
                 if isinstance(d.get("granted_by"), dict) else None
             ),
             args_digest=(str(d["args_digest"]) if kind == TOOL_TARGET_KIND else ""),
+            bot_id=parsed_bot_id,
         )
 
     def describe(self) -> str:
@@ -911,7 +1085,8 @@ class Grant:
                 ).describe()
         else:  # pragma: no cover - kind is validated at construction
             what = f"{self.kind} {self.value}"
-        return f"{what} — {duration}"
+        bot_tag = f" [bot:{self.bot_id}]" if self.bot_id else ""
+        return f"{what}{bot_tag} — {duration}"
 
 
 
@@ -1525,6 +1700,18 @@ class SecurityGate:
         # remembered grant says. Before the AUTONOMOUS return and before grants, for that reason; after ONE floor
         # check, so a denied path (the config file) is still refused outright.
         writes = path_is_write if path_is_write is not None else not is_read_only
+        # Bot owner-state isolation (WP-X.48 / B-2, B-3): in a bot run, deny
+        # path-based reads/writes under owner state (all of ~/.prometheus,
+        # config/data/node/pairing dirs, vault, main wiki/memory), EXCEPT the
+        # bot's own workspace. read_main internal bots may read non-secret owner
+        # state; no bot ever writes it. Runs BEFORE _trusted_paths APPROVE,
+        # BEFORE AUTONOMOUS, and BEFORE remembered grants so bots always receive
+        # DENY rather than APPROVE or ALLOW.
+        if file_path:
+            bot_reason = bot_owner_state_denial(file_path, writes=writes)
+            if bot_reason:
+                self._audit_log(tool_name, AuditDecision.DENY, bot_reason, file_path)
+                return PermissionDecision.deny(bot_reason)
         if file_path and writes:
             from prometheus.context.prometheusmd import is_instruction_file
 
@@ -1586,7 +1773,20 @@ class SecurityGate:
         # Remembered approvals. Same position as the trusted allowlist: after
         # every DENY-tier check, before the APPROVE tier — a grant can silence
         # a prompt, never resurrect a block.
+        #
+        # Per-bot isolation (WP-X.48 / B-1): a bot run ONLY matches grants
+        # scoped to that exact bot_id (never unscoped daemon grants, never
+        # another bot's grants), and an owner run (current_bot is None) ONLY
+        # matches unscoped grants (never a bot's grants).
         if self._grants:
+            from prometheus.engine.tool_context import (
+                active_bot_id as _active_bot_id,
+                is_bot_run_context as _is_bot_run_context,
+            )
+
+            current_bot = _active_bot_id()
+            # Fail closed: a malformed ``bot:`` session id never falls back to unscoped owner grants.
+            grant_lookup_allowed = not (_is_bot_run_context() and current_bot is None)
             # ⚠ ONLY AN EXACT `computer_action` GRANT MAY SILENCE A DESKTOP
             # ACTION (D18). A legacy `tool` grant naming a computer tool —
             # `security.grants` still loads `kind: tool` rows — matched EVERY
@@ -1594,14 +1794,16 @@ class SecurityGate:
             # not assemble. For an ordinary tool nothing changes.
             matched = next(
                 (g for g in self._grants
-                 if g.kind != TOOL_TARGET_KIND
+                 if grant_lookup_allowed
+                 and g.bot_id == current_bot
+                 and g.kind != TOOL_TARGET_KIND
                  and (not is_computer or g.kind == COMPUTER_ACTION_KIND)
                  and g.matches(tool_name, file_path, command,
                                computer_action.value if computer_action else None)),
                 None,
             )
-            if (matched is None and not is_computer and is_user and tool_targets and tool_args_digest
-                    and tool_name not in self._owner_critical_tools()):
+            if (grant_lookup_allowed and matched is None and not is_computer and is_user and tool_targets
+                    and tool_args_digest and tool_name not in self._owner_critical_tools()):
                 # Every target the call names must be covered, each by a grant for this exact tool and target with
                 # the same other arguments. Only on the owner's own turn: a system-origin run (a subagent, an
                 # unattended turn) is asked, as before these grants. A tool on the owner's critical list is never
@@ -1609,7 +1811,8 @@ class SecurityGate:
                 targets = [str(t) for t in tool_targets if str(t)]
                 covering = [
                     next((g for g in self._grants
-                          if g.kind == TOOL_TARGET_KIND
+                          if g.bot_id == current_bot
+                          and g.kind == TOOL_TARGET_KIND
                           and g.matches(tool_name, None, None, tool_target=t, tool_args_digest=tool_args_digest)),
                          None)
                     for t in targets
@@ -1923,8 +2126,8 @@ class SecurityGate:
         operator may already have been shown it, and revocation names it.
         """
         for existing in self._grants:
-            if (existing.kind, existing.value, existing.tool_name) == (
-                grant.kind, grant.value, grant.tool_name
+            if (existing.kind, existing.value, existing.tool_name, existing.bot_id) == (
+                grant.kind, grant.value, grant.tool_name, grant.bot_id
             ):
                 if existing.scope != "persistent" and grant.scope == "persistent":
                     # THE ONE PERMITTED MUTATION of scope after
@@ -2178,9 +2381,12 @@ class SecurityGate:
         except Exception:                                  # noqa: BLE001 - a queue without lists has none
             rules = None
         if rules is None:
+            from prometheus.engine.tool_context import RUN_EXTRA_CRITICAL
             from prometheus.permissions.critical import DEFAULT_CRITICAL_TOOLS
 
-            return tuple(DEFAULT_CRITICAL_TOOLS)
+            extra = RUN_EXTRA_CRITICAL.get()
+            extra_tools = tuple(getattr(extra, "tools", ()) or ()) if extra is not None else ()
+            return tuple(dict.fromkeys((*DEFAULT_CRITICAL_TOOLS, *extra_tools)))
         return tuple(getattr(rules, "tools", ()) or ())
 
     def attach_extension_registry(self, registry: Any) -> None:
