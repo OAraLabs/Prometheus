@@ -34,14 +34,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from prometheus.acp.client.driver import (
-    _ENV_ALLOWLIST,
-    _outside_agent_git_pins,
-    _outside_agent_hidden_targets,
-    _validate_cwd,
-    current_acp_private_paths,
-    validate_private_paths,
-)
 from prometheus.blackboard.board import BlackboardError
 from prometheus.permissions.confinement import (
     MODE_REQUIRED,
@@ -155,6 +147,8 @@ def _minimal_env(
     extra: dict[str, str] | None = None,
     locked: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    from prometheus.acp.client.driver import _ENV_ALLOWLIST
+
     env = {k: v for k, v in os.environ.items() if k in _ENV_ALLOWLIST}
     if extra:
         env.update(extra)
@@ -179,6 +173,12 @@ def _require_floor_available(context_label: str) -> None:
 
 
 def _collect_hidden_targets() -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+    from prometheus.acp.client.driver import (
+        _outside_agent_hidden_targets,
+        current_acp_private_paths,
+        validate_private_paths,
+    )
+
     try:
         raw_private = list(current_acp_private_paths())
     except Exception as exc:  # noqa: BLE001
@@ -217,6 +217,8 @@ def prepare_blackboard_worker_floor(
     sanitized_extra = _sanitize_extra_env(extra_env)
     _require_floor_available("blackboard worker")
     private_objs, hidden_dirs, hidden_files = _collect_hidden_targets()
+
+    from prometheus.acp.client.driver import _outside_agent_git_pins, _validate_cwd
 
     try:
         resolved_wt = _validate_cwd(worktree, private_paths=private_objs)
@@ -348,6 +350,8 @@ def prepare_blackboard_pillar_floor(
 
     _require_floor_available("blackboard pillar")
     private_objs, hidden_dirs, hidden_files = _collect_hidden_targets()
+
+    from prometheus.acp.client.driver import _validate_cwd
 
     ro_dir_list: list[Path] = []
     for raw_ro in readonly_dirs:
