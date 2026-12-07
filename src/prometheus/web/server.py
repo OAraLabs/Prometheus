@@ -510,6 +510,22 @@ def create_app(
                     "error": "browser_not_allowed",
                     "detail": "this route is for the app on this Mac, not for a web page"})
             return await call_next(request)
+        # CORS preflight (OPTIONS with Origin + Access-Control-Request-Method): browsers never attach
+        # Authorization to preflights, so forward directly to CORSMiddleware (which short-circuits and
+        # never invokes a route handler) — except for browser-refused routes (public routes and
+        # POST /api/restart), which must never answer a preflight with Access-Control-* headers.
+        if (
+            request.method == "OPTIONS"
+            and request.headers.get("origin") is not None
+            and "access-control-request-method" in request.headers
+        ):
+            req_method = request.headers.get("access-control-request-method", "").strip().upper()
+            effective = "GET" if req_method == "HEAD" else req_method
+            if is_public_route(effective, path) or (req_method == "POST" and path == "/api/restart"):
+                return JSONResponse(status_code=400, content={
+                    "error": "browser_not_allowed",
+                    "detail": "this route is for the app on this Mac, not for a web page"})
+            return await call_next(request)
         # /v1 is the OpenAI-compatible surface (web/openai_api.py): same
         # bearer, same device tokens. A route prefix outside this tuple is
         # an UNAUTHENTICATED route — widen here, never elsewhere.
@@ -7658,7 +7674,10 @@ def create_app(
     # One door for every node; the origin comes from the credential (permissions/origins.py).
     from prometheus.web.voice_events import register_voice_event_route
 
-    register_voice_event_route(app, config=config, devices=_devices_or_create)
+    register_voice_event_route(
+        app, config=config, devices=_devices_or_create,
+        admit=lambda request, sid: _access.mint(_scope(request), sid),
+    )
 
     # ── Git status of a conversation's work folder (capability git/1; contract: Beacon's git-status.md) ────
     # Read-only, owner only (web/route_access.py); the launcher lets the watcher hear the bridge's frames.
