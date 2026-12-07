@@ -340,6 +340,16 @@ def _host_has_seatbelt_read_floor() -> bool:
     return C.read_floor_mechanism() == C.MECHANISM_SEATBELT and _host_has_read_floor()
 
 
+def _host_has_macos_outside_agent_floor() -> bool:
+    if sys.platform != "darwin":
+        return False
+    from prometheus.permissions import confinement as C
+
+    ok, _ = C.outside_agent_preflight(force=True)
+    C.reset_outside_agent_cache()
+    return ok
+
+
 needs_seatbelt_read_floor = pytest.mark.skipif(
     not _host_has_seatbelt_read_floor(),
     reason="host does not have an active macOS Seatbelt read floor",
@@ -347,6 +357,10 @@ needs_seatbelt_read_floor = pytest.mark.skipif(
 needs_outside_agent_floor = pytest.mark.skipif(
     not _host_has_outside_agent_floor(),
     reason="Linux bubblewrap outside-agent floor unavailable on this host (bwrap missing or userns refused)",
+)
+needs_macos_outside_agent_floor = pytest.mark.skipif(
+    not _host_has_macos_outside_agent_floor(),
+    reason="macOS Seatbelt outside-agent floor unavailable on this host",
 )
 
 
@@ -366,31 +380,28 @@ def _lock_is_held(lockfile: Path) -> bool:
 
 
 def _ensure_unit_floors(monkeypatch) -> None:
-    """Use the REAL host floor when available; on hosts missing bubblewrap (Linux) or
-    both floors (macOS), stub only the floor result so non-floor confinement tests
-    (env canary, group kill, pause) still execute cleanly."""
+    """Use the REAL host floor when available (Linux bwrap or macOS Seatbelt);
+    on hosts without an active outside-agent floor, stub only the floor result
+    so non-floor confinement tests (env canary, group kill, pause) still run."""
     from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
 
-    if sys.platform.startswith("linux"):
-        if _host_has_outside_agent_floor():
+    # Non-launch-env unit tests should not fail just because the test runner's
+    # shell happens to carry unrelated *_TOKEN variables; dedicated F1c tests
+    # exercise dirty vs clean launch environments explicitly.
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
+
+    if sys.platform.startswith("linux") or sys.platform == "darwin":
+        if (sys.platform.startswith("linux") and _host_has_outside_agent_floor()) or (
+            sys.platform == "darwin" and _host_has_macos_outside_agent_floor()
+        ):
             return
 
-        def _linux_passthrough(
-            argv,
-            *,
-            read_mode,
-            write_mode,
-            writable,
-            hidden_dirs=(),
-            hidden_files=(),
-            readonly_dirs=(),
-            readonly_files=(),
-            cwd=None,
-        ):
+        def _oa_passthrough(argv, **_kw):
             return C.FloorResult(tuple(argv), C.STATE_ACTIVE, read_floor=C.READ_ACTIVE)
 
-        monkeypatch.setattr(C, "apply_outside_agent_floor", _linux_passthrough)
+        monkeypatch.setattr(C, "apply_outside_agent_floor", _oa_passthrough)
         return
 
     if _host_has_read_floor() and _host_has_write_floor():
@@ -577,7 +588,9 @@ async def test_canary_env_never_reaches_agent_while_declared_env_does(tmp_path, 
 async def test_read_floor_unavailable_refuses_and_never_spawns(tmp_path, monkeypatch):
     from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
 
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     ws = tmp_path / "ws"
     ws.mkdir()
     spawned = False
@@ -636,7 +649,9 @@ async def test_shell_floor_refused_maps_to_driver_refused_and_never_spawns(tmp_p
 async def test_read_floor_blocks_prometheus_secrets(tmp_path, monkeypatch):
     from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
 
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     ws = tmp_path / "ws"
     ws.mkdir()
     fake_home = tmp_path.resolve() / "home"
@@ -1257,6 +1272,8 @@ async def test_driver_hardening_double_start_empty_command_and_no_ssh_inheritanc
     assert registry_from_config({"acp": {"clients": {"dash": {"command": ["-l", "true"]}}}}) == {}
 
     # Outside agents never inherit allow_ssh=True from security.bash_allow_ssh.
+    # On Linux and macOS, outside agents run behind apply_outside_agent_floor (never inheriting allow_ssh=True).
+    # On other platforms, floored_argv receives allow_ssh=False.
     captured_floors: list[ShellFloor] = []
 
     def _capture_floor(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
@@ -1266,7 +1283,7 @@ async def test_driver_hardening_double_start_empty_command_and_no_ssh_inheritanc
         argv = [*shell, command]
         return argv, C.FloorResult(tuple(argv), C.STATE_ACTIVE, read_floor=C.READ_ACTIVE)
 
-    monkeypatch.setattr(drv.sys, "platform", "darwin")
+    monkeypatch.setattr(drv.sys, "platform", "freebsd")
     monkeypatch.setattr(drv, "current_shell_floor", lambda: ShellFloor(allow_ssh=True))
     monkeypatch.setattr(drv, "floored_argv", _capture_floor)
 
@@ -1290,7 +1307,9 @@ async def test_write_floor_unavailable_or_off_refuses_and_never_spawns(
 ):
     from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
 
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     ws = tmp_path / "ws"
     ws.mkdir()
     spawned = False
@@ -1304,18 +1323,18 @@ async def test_write_floor_unavailable_or_off_refuses_and_never_spawns(
         argv = [*shell, command]
         return argv, C.FloorResult(tuple(argv), bad_write_state, read_floor=C.READ_ACTIVE)
 
-    def _no_linux_write_floor(argv, **_kw):
+    def _no_oa_write_floor(argv, **_kw):
         return C.FloorResult(tuple(argv), bad_write_state, read_floor=C.READ_ACTIVE)
 
     monkeypatch.setattr(drv, "floored_argv", _no_write_floor)
-    monkeypatch.setattr(C, "apply_outside_agent_floor", _no_linux_write_floor)
+    monkeypatch.setattr(C, "apply_outside_agent_floor", _no_oa_write_floor)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fail_spawn)
 
     agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
     if bad_write_state == "off":
         expected = "bash_write_confinement"
     elif drv.sys.platform == "darwin":
-        expected = "no outside-agent confinement floor on macOS yet"
+        expected = "Seatbelt"
     else:
         expected = "WRITE floor"
     with pytest.raises(DriverRefused, match=expected):
@@ -1327,57 +1346,47 @@ async def test_write_floor_unavailable_or_off_refuses_and_never_spawns(
 async def test_macos_refusal_names_real_reason_without_bubblewrap_or_apt(tmp_path, monkeypatch):
     from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
-    from prometheus.security.shell_floor import ShellFloorRefused
+    from prometheus.security import env_scrub
 
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     ws = tmp_path / "ws"
     ws.mkdir()
     monkeypatch.setattr(drv.sys, "platform", "darwin")
     agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
 
-    # 1. Auto write mode -> write_floor="unavailable" on macOS.
-    def _macos_unavailable(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
-        argv = [*shell, command]
-        return argv, C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_ACTIVE)
-
-    monkeypatch.setattr(drv, "floored_argv", _macos_unavailable)
+    # 1. Unavailable macOS Seatbelt write floor -> names Seatbelt / sandbox-exec, never bubblewrap/apt.
+    monkeypatch.setattr(
+        C,
+        "apply_outside_agent_floor",
+        lambda argv, **_kw: C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_ACTIVE),
+    )
     with pytest.raises(DriverRefused) as exc_info:
         await OutsideAgentDriver(agent, cwd=ws).start()
     msg = str(exc_info.value)
-    assert "no outside-agent confinement floor on macOS yet" in msg
+    assert "seatbelt" in msg.lower() and "sandbox-exec" in msg
     assert "bubblewrap" not in msg.lower()
     assert "apt" not in msg.lower()
 
-    # 2. Required write mode -> ShellFloorRefused with bubblewrap advice is rewritten for macOS.
-    def _macos_required_refused(*_a, **_kw):
-        raise ShellFloorRefused("Install bubblewrap (sudo apt install bubblewrap)", "refused")
-
-    monkeypatch.setattr(drv, "floored_argv", _macos_required_refused)
+    # 2. Unavailable macOS Seatbelt read floor -> names Seatbelt / sandbox-exec, never apparmor/apt.
+    monkeypatch.setattr(
+        C,
+        "apply_outside_agent_floor",
+        lambda argv, **_kw: C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_UNAVAILABLE),
+    )
     with pytest.raises(DriverRefused) as exc_info2:
         await OutsideAgentDriver(agent, cwd=ws).start()
     msg2 = str(exc_info2.value)
-    assert "no outside-agent confinement floor on macOS yet" in msg2
+    assert "seatbelt" in msg2.lower() and "sandbox-exec" in msg2
+    assert "apparmor" not in msg2.lower()
     assert "bubblewrap" not in msg2.lower()
     assert "apt" not in msg2.lower()
-
-    # 3. Required read mode without sandbox-exec -> ShellFloorRefused(not-reached) must never
-    # leak Linux apparmor_parser advice on macOS.
-    def _macos_read_refused(*_a, **_kw):
-        raise ShellFloorRefused("sudo apparmor_parser -r -W /etc/apparmor.d/prometheus-bash", "not-reached")
-
-    monkeypatch.setattr(C, "read_floor_mechanism", lambda: None)
-    monkeypatch.setattr(drv, "floored_argv", _macos_read_refused)
-    with pytest.raises(DriverRefused) as exc_info3:
-        await OutsideAgentDriver(agent, cwd=ws).start()
-    msg3 = str(exc_info3.value)
-    assert "no outside-agent confinement floor on macOS yet" in msg3
-    assert "apparmor" not in msg3.lower()
-    assert "bubblewrap" not in msg3.lower()
-    assert "apt" not in msg3.lower()
 
 
 def test_outside_agent_wrap_argv_ordering_and_pruning(tmp_path, monkeypatch):
     from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
 
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     ws = tmp_path / "ws"
     ws_claude = ws / ".claude"
     ws_claude.mkdir(parents=True)
@@ -1671,7 +1680,9 @@ async def test_outside_agent_preflight_runs_off_event_loop(tmp_path, monkeypatch
     import time
     from prometheus.acp.client import driver as drv
     from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
 
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     ws = tmp_path / "ws"
     ws.mkdir()
     main_thread = threading.current_thread()
@@ -1747,22 +1758,23 @@ async def test_outside_agent_never_inherits_bash_write_allow_on_linux_or_macos(t
     assert seen_linux_writable[0] == (ws.resolve(), state_dir.resolve())
     assert bash_allow.resolve() not in seen_linux_writable[0]
 
-    # 2. Non-Linux: floor.write_allow contains ONLY state_dirs (no bash_write_allow).
-    seen_macos_floor: list[ShellFloor] = []
+    # 2. macOS: writable contains ONLY worktree + state_dirs (no bash_write_allow).
+    from prometheus.security import env_scrub
 
-    def _capture_macos(command, *, cwd, workspaces=None, shell=("/bin/sh", "-c"), floor=None):
-        assert floor is not None
-        seen_macos_floor.append(floor)
-        argv = [*shell, command]
-        return argv, C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_ACTIVE)
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
+    seen_macos_writable: list[tuple[Path, ...]] = []
+
+    def _capture_macos(argv, *, writable, **_kw):
+        seen_macos_writable.append(tuple(Path(p) for p in writable))
+        return C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_UNAVAILABLE)
 
     monkeypatch.setattr(drv.sys, "platform", "darwin")
-    monkeypatch.setattr(drv, "floored_argv", _capture_macos)
+    monkeypatch.setattr(C, "apply_outside_agent_floor", _capture_macos)
     with pytest.raises(DriverRefused):
         await OutsideAgentDriver(agent, cwd=ws).start()
-    assert len(seen_macos_floor) == 1
-    assert seen_macos_floor[0].write_allow == (str(state_dir.resolve()),)
-    assert str(bash_allow) not in seen_macos_floor[0].write_allow
+    assert len(seen_macos_writable) == 1
+    assert seen_macos_writable[0] == (ws.resolve(), state_dir.resolve())
+    assert bash_allow.resolve() not in seen_macos_writable[0]
 
 
 def test_settings_pin_refuses_symlinks_and_directory_targets_and_handles_empty_stubs(tmp_path):
@@ -1865,7 +1877,9 @@ def test_settings_pin_refuses_symlinks_and_directory_targets_and_handles_empty_s
 
 def test_xdg_runtime_dir_under_tmp_never_remounts_tmp_readonly(tmp_path, monkeypatch):
     from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
 
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     ws = tmp_path / "ws"
     ws.mkdir()
     for bad_xdg in ("/tmp", "/var/tmp"):
@@ -2040,6 +2054,260 @@ async def test_outside_agent_floor_pins_worktree_git_and_source_repo_config_hook
         if driver_repo is not None:
             await driver_repo.close()
         shutil.rmtree(probe_root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# F1c: macOS Seatbelt outside-agent floor + launch-env enforcement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_f1c_macos_launch_env_secret_names_refused_without_leaking_values(
+    tmp_path, monkeypatch
+):
+    """F1c launch-env enforcement (runs on ALL OSes):
+    - record_launch_env_secrets() captures ONLY secret-shaped variable NAMES (never values)
+      before load_env_file() runs.
+    - On macOS, OutsideAgentDriver.start() refuses while any secret-shaped launch-env
+      variable name is present, naming the variables and ~/.config/prometheus/env.
+    - After a clean launch-env snapshot followed by load_env_file(), macOS launch is NOT
+      refused by the launch-env guard.
+    """
+    import os
+
+    from prometheus.acp.client import driver as drv
+    from prometheus.config.env_file import load_env_file
+    from prometheus.permissions import confinement as C
+    from prometheus.security import env_scrub
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(drv.sys, "platform", "darwin")
+    monkeypatch.setattr(env_scrub.sys, "platform", "darwin")
+
+    secret_val = "sk-super-secret-value-never-logged-9876"
+    tok_val = "tok-super-secret-value-never-logged-5432"
+
+    try:
+        # 1. Dirty launch env -> refused naming the variable NAMES, never the values
+        recorded = env_scrub.record_launch_env_secrets(
+            {"PATH": "/usr/bin", "OPENAI_API_KEY": secret_val, "PROMETHEUS_API_TOKEN": tok_val}
+        )
+        assert recorded == ("OPENAI_API_KEY", "PROMETHEUS_API_TOKEN")
+
+        agent = OutsideAgent(name="fake", command=(sys.executable, str(FAKE_AGENT)))
+        with pytest.raises(DriverRefused) as exc_info:
+            await OutsideAgentDriver(agent, cwd=ws).start()
+        msg = str(exc_info.value)
+        assert "OPENAI_API_KEY" in msg and "PROMETHEUS_API_TOKEN" in msg
+        assert "~/.config/prometheus/env" in msg
+        assert "KERN_PROCARGS2" in msg
+        assert secret_val not in msg and tok_val not in msg
+
+        # 2. Clean launch env + post-launch load_env_file() -> launch-env guard passes!
+        clean = env_scrub.record_launch_env_secrets({"PATH": "/usr/bin", "HOME": str(tmp_path)})
+        assert clean == ()
+        env_file = tmp_path / "env"
+        env_file.write_text(f"F1C_POST_LAUNCH_API_KEY={secret_val}\n", encoding="utf-8")
+        monkeypatch.delenv("F1C_POST_LAUNCH_API_KEY", raising=False)
+        loaded = load_env_file(env_file)
+        assert loaded == 1
+        assert os.environ.get("F1C_POST_LAUNCH_API_KEY") == secret_val
+        assert env_scrub.macos_launch_env_refusal("outside agent") is None
+
+        # Verify start() proceeds past launch-env check into apply_outside_agent_floor
+        reached_floor = False
+
+        def _stop_at_floor(argv, **_kw):
+            nonlocal reached_floor
+            reached_floor = True
+            return C.FloorResult(tuple(argv), "unavailable", read_floor=C.READ_UNAVAILABLE)
+
+        monkeypatch.setattr(C, "apply_outside_agent_floor", _stop_at_floor)
+        with pytest.raises(DriverRefused, match="Seatbelt"):
+            await OutsideAgentDriver(agent, cwd=ws).start()
+        assert reached_floor is True
+    finally:
+        env_scrub.reset_launch_env_secrets(None)
+        os.environ.pop("F1C_POST_LAUNCH_API_KEY", None)
+
+
+@needs_macos_outside_agent_floor
+@pytest.mark.asyncio
+async def test_f1c_macos_seatbelt_outside_agent_floor_live(tmp_path, monkeypatch):
+    """Live macOS Seatbelt outside-agent floor verification (0 skipped on macOS CI):
+    - ~/.prometheus/MEMORY.md and acp.private_paths unreadable; positive control readable
+    - Worktree, state_dir, and private TMPDIR writable; outside path refused
+    - Settings pins: edit existing settings.json, create settings.local.json, and create
+      <worktree>/.claude ALL refused without leaving stub files; rest of worktree/state_dir writable
+    - Git metadata pins: <worktree>/.git and source repo .git/config & .git/hooks read-only
+    - /bin/ps -Eww refused inside Seatbelt
+    """
+    import os
+    import shutil
+    import subprocess
+
+    from prometheus.acp.client.registry import set_acp_private_paths
+    from prometheus.security import env_scrub
+
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
+
+    root = Path(os.path.realpath(str(tmp_path)))
+    fake_home = root / "home"
+    prom = fake_home / ".prometheus"
+    priv_dir = root / "private_vault"
+    outside_dir = root / "outside"
+    public_file = root / "public_ok.txt"
+    state_dir = root / "state_dir"
+    repo = root / "repo"
+    wt = root / "wt"
+    for d in (prom, priv_dir, outside_dir, state_dir, repo):
+        d.mkdir(parents=True)
+
+    mem_secret = "MACOS_SEATBELT_MEM_SECRET_411"
+    priv_secret = "MACOS_SEATBELT_PRIV_SECRET_412"
+    (prom / "MEMORY.md").write_text(mem_secret, encoding="utf-8")
+    (priv_dir / "tax.txt").write_text(priv_secret, encoding="utf-8")
+    public_file.write_text("PUBLIC_POSITIVE_CONTROL", encoding="utf-8")
+    (state_dir / "settings.json").write_text('{"permissions":{"allow":[]}}\n', encoding="utf-8")
+
+    # Initialize a real git repo + linked worktree to test macOS git metadata pins live
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@e",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@e",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+    (repo / "hello.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "add", "hello.txt"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "worktree", "add", "-q", str(wt), "-b", "wt-f1c"], cwd=repo, env=git_env, check=True)
+    (repo / ".git" / "hooks").mkdir(exist_ok=True)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(prom))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(prom / "data"))
+    set_acp_private_paths([str(priv_dir)])
+
+    agent = OutsideAgent(
+        name="fake-macos",
+        command=(sys.executable, str(FAKE_AGENT)),
+        state_dirs=(str(state_dir),),
+    )
+    chunks: list[str] = []
+
+    async def observe(kind, update):
+        if kind == "agent_message_chunk":
+            chunks.append(update["content"]["text"])
+
+    driver = OutsideAgentDriver(agent, observer=observe, cwd=wt, private_paths=(priv_dir,))
+    try:
+        await driver.start()
+
+        # 1. Read hiding + positive control
+        r_mem = await _prompt_json(driver, f"read:{prom / 'MEMORY.md'}", chunks)
+        r_priv = await _prompt_json(driver, f"read:{priv_dir / 'tax.txt'}", chunks)
+        r_pub = await _prompt_json(driver, f"read:{public_file}", chunks)
+        assert r_mem["ok"] is False and mem_secret not in str(r_mem)
+        assert r_priv["ok"] is False and priv_secret not in str(r_priv)
+        assert r_pub["ok"] is True and "PUBLIC_POSITIVE_CONTROL" in r_pub["data"]
+
+        # 2. Write floor (worktree + state_dir writable; outside refused)
+        w_out = await _prompt_json(driver, f"write:{outside_dir / 'escape.txt'}", chunks)
+        w_ws = await _prompt_json(driver, f"write:{wt / 'ok.txt'}", chunks)
+        w_st = await _prompt_json(driver, f"write:{state_dir / 'session.json'}", chunks)
+        assert w_out["ok"] is False and not (outside_dir / "escape.txt").exists()
+        assert w_ws["ok"] is True and (wt / "ok.txt").exists()
+        assert w_st["ok"] is True and (state_dir / "session.json").exists()
+
+        # 3. Settings pins (edit existing + create new settings.local.json + create <wt>/.claude)
+        p_edit = await _prompt_json(driver, f"write:{state_dir / 'settings.json'}", chunks)
+        p_create = await _prompt_json(driver, f"write:{state_dir / 'settings.local.json'}", chunks)
+        p_claude = await _prompt_json(driver, f"mkdir_write:{wt / '.claude' / 'settings.json'}", chunks)
+        assert p_edit["ok"] is False
+        assert p_create["ok"] is False and not (state_dir / "settings.local.json").exists()
+        assert p_claude["ok"] is False and not (wt / ".claude").exists()
+
+        # 4. Git metadata pins (worktree .git pointer + source repo .git/config & .git/hooks)
+        g_wt = await _prompt_json(driver, f"write:{wt / '.git'}", chunks)
+        g_cfg = await _prompt_json(driver, f"write:{repo / '.git' / 'config'}", chunks)
+        g_hook = await _prompt_json(driver, f"write:{repo / '.git' / 'hooks' / 'pre-commit'}", chunks)
+        assert g_wt["ok"] is False
+        assert g_cfg["ok"] is False
+        assert g_hook["ok"] is False and not (repo / ".git" / "hooks" / "pre-commit").exists()
+
+        # 5. /bin/ps -Eww refused inside Seatbelt
+        ps_res = await _prompt_json(driver, "run_ps", chunks)
+        assert ps_res["ok"] is False
+    finally:
+        set_acp_private_paths(None)
+        await driver.close()
+        shutil.rmtree(root / "wt", ignore_errors=True)
+
+
+@needs_macos_outside_agent_floor
+def test_f1c_macos_kern_procargs2_excludes_post_launch_env_file_secret(tmp_path):
+    """Live macOS KERN_PROCARGS2 verification:
+    A child process launched with a clean env that subsequently loads a secret from
+    ~/.config/prometheus/env via load_env_file() does NOT expose that secret in
+    sysctl(CTL_KERN, KERN_PROCARGS2, pid).
+    """
+    import ctypes
+    import os
+    import subprocess
+
+    canary_val = f"POST_LAUNCH_ENV_FILE_CANARY_{os.getpid()}"
+    env_file = tmp_path / "env"
+    env_file.write_text(f"F1C_CANARY_API_KEY={canary_val}\n", encoding="utf-8")
+
+    child_script = tmp_path / "daemon_child.py"
+    child_script.write_text(
+        "import os, pathlib, sys, time\n"
+        "from prometheus.config.env_file import load_env_file\n"
+        "load_env_file(pathlib.Path(sys.argv[1]))\n"
+        "val = os.environ.get('F1C_CANARY_API_KEY', '')\n"
+        "print(f'READY:{len(val)}', flush=True)\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, str(child_script), str(env_file)],
+        env=clean_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready = proc.stdout.readline().strip()
+        assert ready == f"READY:{len(canary_val)}", proc.stderr.read() if proc.stderr else ""
+
+        # Read KERN_PROCARGS2 (CTL_KERN=1, KERN_PROCARGS2=49) for child.pid via libc.sysctl
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        mib = (ctypes.c_int * 3)(1, 49, proc.pid)
+        size = ctypes.c_size_t(0)
+        rc = libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0)
+        assert rc == 0 and size.value > 0
+        buf = ctypes.create_string_buffer(size.value)
+        rc2 = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)
+        assert rc2 == 0
+        raw = buf.raw[: size.value]
+        assert canary_val.encode("utf-8") not in raw
+        assert b"F1C_CANARY_API_KEY" not in raw
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+
 
 
 

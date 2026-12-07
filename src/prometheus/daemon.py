@@ -733,6 +733,20 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                        _dt.fromtimestamp(_paused_at_boot.since).strftime("%Y-%m-%d %H:%M"), _paused_at_boot.by,
                        f", {_paused_at_boot.reason}" if _paused_at_boot.reason else "")
 
+    # ── Launch-env secret-name snapshot (F1c macOS confinement) ─────────
+    # Snapshot ONLY secret-shaped variable NAMES (never values) BEFORE
+    # load_env_file() populates os.environ: on macOS, KERN_PROCARGS2 exposes
+    # only the initial execve envp, not variables loaded from ~/.config/prometheus/env.
+    from prometheus.security.env_scrub import record_launch_env_secrets
+    _launch_secret_names = record_launch_env_secrets()
+    if _launch_secret_names:
+        logger.warning(
+            "Launch environment contained %d secret-shaped variable(s) (%s); "
+            "move secrets to ~/.config/prometheus/env and unset them from the launch environment",
+            len(_launch_secret_names),
+            ", ".join(_launch_secret_names),
+        )
+
     # ── Env file (Onboarding Phase 0) ───────────────────────────────────
     # Under systemd the unit's EnvironmentFile= already populated these;
     # run bare, `oara daemon` loads the same file so tokens/keys

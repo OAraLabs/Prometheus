@@ -154,6 +154,18 @@ class TestRenderPlist:
         with pytest.raises(ValueError):
             render_plist([])
 
+    def test_refuses_secret_shaped_variables_in_environment(self):
+        with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+            render_plist(
+                CLI_ARGS,
+                environment={"PATH": "/usr/bin:/bin", "OPENAI_API_KEY": "sk-never-put-here"},
+            )
+        with pytest.raises(ValueError, match="PROMETHEUS_API_TOKEN"):
+            render_plist(
+                CLI_ARGS,
+                environment={"PROMETHEUS_API_TOKEN": "tok-never-put-here"},
+            )
+
 
 class TestPaths:
     def test_default_agents_dir_is_under_home(self, tmp_path, monkeypatch):

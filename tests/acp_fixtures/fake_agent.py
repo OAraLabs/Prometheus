@@ -88,6 +88,12 @@ def _handle_prompt(text: str) -> dict:
             "found_canary": found_canary,
             "scanned_pids": scanned,
         }
+    if text == "run_ps":
+        try:
+            proc = subprocess.run(["/bin/ps", "-Eww"], capture_output=True, text=True, timeout=5)
+            return {"ok": proc.returncode == 0, "rc": proc.returncode}
+        except OSError as exc:
+            return {"ok": False, "error": type(exc).__name__, "errno": exc.errno}
     if text == "spawn_child" or text.startswith("spawn_child:"):
         lockfile = text[len("spawn_child:") :] if text.startswith("spawn_child:") else ""
         if lockfile:
