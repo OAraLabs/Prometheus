@@ -1335,6 +1335,7 @@ async def test_review1_regressions_plan_bypasses_task_id_workspace_cross_task_an
 # ---------------------------------------------------------------------------
 
 EXPECTED_MAIN_MEMORY_TOOLS = frozenset({
+    "audit_query",
     "lcm_describe",
     "lcm_expand",
     "lcm_expand_query",
@@ -1433,9 +1434,12 @@ def test_b2_every_registered_tool_is_classified_once_for_bot_memory_isolation(
     assert not stale, f"Stale tool name(s) in bot_memory_access.py not found in registry: {sorted(stale)}"
 
     # 5. Every tool classified in MAIN_MEMORY_TOOLS must actually enforce bot context in its module.
+    from prometheus.tools.builtin.audit_query import AuditQueryTool
+
+    daemon_extra_classes: dict[str, type[Any]] = {"audit_query": AuditQueryTool}
     for tool_name in sorted(bot_memory_access.MAIN_MEMORY_TOOLS):
-        tool_obj = registered_tools[tool_name]
-        mod = inspect.getmodule(type(tool_obj))
+        tool_cls = type(registered_tools[tool_name]) if tool_name in registered_tools else daemon_extra_classes[tool_name]
+        mod = inspect.getmodule(tool_cls)
         assert mod is not None
         src = inspect.getsource(mod)
         assert (
@@ -3015,3 +3019,95 @@ async def test_blocking2_child_runs_and_cron_stay_confined_to_bot(
     with bot_run_context("x-curator", memory_scope=bad_ws_scope):
         res_bad_ws = await direct_spawner.spawn("hi", agent_type="explorer")
         assert res_bad_ws.success is False and "workspace" in (res_bad_ws.error or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_audit_query_refused_in_bot_runs_via_real_execute_tool_call(
+    tmp_path: Path,
+) -> None:
+    """audit_query is classified in MAIN_MEMORY_TOOLS and refused across all bot runs
+    (isolated, internal read_main, and malformed bot: sessions) via real _execute_tool_call,
+    while owner runs still see the audit log normally."""
+    from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
+    from prometheus.engine.tool_context import RUN_SESSION
+    from prometheus.permissions.audit import AuditDecision, AuditLogger
+    from prometheus.tools.base import ToolRegistry
+    from prometheus.tools.builtin.audit_query import AuditQueryTool
+
+    audit_logger = AuditLogger(data_dir=tmp_path / "audit_data")
+    owner_audit_secret = "OwnerAuditReasonSecret777"
+    audit_logger.log(
+        tool_name="bash",
+        decision=AuditDecision.DENY,
+        trust_level=0,
+        reason=owner_audit_secret,
+        tool_input="echo secret",
+    )
+
+    iso_ws = tmp_path / "iso_ws"
+    rm_ws = tmp_path / "rm_ws"
+    iso_ws.mkdir()
+    rm_ws.mkdir()
+    iso_scope = parse_bot_manifest(
+        _valid_manifest_data(iso_ws, id="x-curator", exposure="internet-facing", memory="isolated")
+    ).memory_namespace().to_scope()
+    rm_scope = parse_bot_manifest(
+        _valid_manifest_data(rm_ws, id="bot-reader", exposure="internal", memory="read_main")
+    ).memory_namespace().to_scope()
+
+    reg = ToolRegistry()
+    reg.register(AuditQueryTool(audit_logger))
+    gate = SecurityGate(workspace_root=str(tmp_path))
+
+    async def _always_approve(_tool: str, _reason: str) -> bool:
+        return True
+
+    def _ctx(sid: str | None) -> LoopContext:
+        return LoopContext(
+            provider=SimpleNamespace(),
+            model="test-model",
+            system_prompt="",
+            max_tokens=256,
+            tool_registry=reg,
+            permission_checker=gate,
+            permission_prompt=_always_approve,
+            cwd=tmp_path,
+            session_id=sid,
+        )
+
+    # 1. Owner run sees the audit entry normally
+    r_owner = await _execute_tool_call(_ctx("desktop:main"), "audit_query", "tu-own", {"limit": 10}, effective_session_id="desktop:main")
+    assert r_owner.is_error is False
+    assert owner_audit_secret in r_owner.content
+
+    # 2. Isolated bot is refused (zero audit entries or stats leaked)
+    tok = RUN_SESSION.set("bot:x-curator:main")
+    try:
+        with bot_run_context("x-curator", memory_scope=iso_scope):
+            r_iso = await _execute_tool_call(_ctx("bot:x-curator:main"), "audit_query", "tu-iso", {"limit": 10}, effective_session_id="bot:x-curator:main")
+            assert r_iso.is_error is True
+            assert "refused" in r_iso.content.lower()
+            assert owner_audit_secret not in r_iso.content
+    finally:
+        RUN_SESSION.reset(tok)
+
+    # 3. Internal read_main bot is ALSO refused
+    tok_rm = RUN_SESSION.set("bot:bot-reader:main")
+    try:
+        with bot_run_context("bot-reader", memory_scope=rm_scope):
+            r_rm = await _execute_tool_call(_ctx("bot:bot-reader:main"), "audit_query", "tu-rm", {"limit": 10}, effective_session_id="bot:bot-reader:main")
+            assert r_rm.is_error is True
+            assert "refused" in r_rm.content.lower()
+            assert owner_audit_secret not in r_rm.content
+    finally:
+        RUN_SESSION.reset(tok_rm)
+
+    # 4. Malformed bot: session is refused
+    tok_bad = RUN_SESSION.set("bot:BAD SPACE")
+    try:
+        r_bad = await _execute_tool_call(_ctx("bot:BAD SPACE"), "audit_query", "tu-bad", {"limit": 10}, effective_session_id="bot:BAD SPACE")
+        assert r_bad.is_error is True
+        assert "refused" in r_bad.content.lower()
+        assert owner_audit_secret not in r_bad.content
+    finally:
+        RUN_SESSION.reset(tok_bad)
