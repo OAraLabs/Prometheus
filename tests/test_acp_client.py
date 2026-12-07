@@ -2386,6 +2386,7 @@ async def test_f1c_review1_apfs_case_folding_pairing_setup_mode_and_cancel_clean
     for d in (ws, nested, pair_dir):
         d.mkdir(parents=True)
 
+    real_is_darwin = sys.platform == "darwin"
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(prom))
     monkeypatch.setenv("PROMETHEUS_LOCAL_PAIRING_DIR", str(pair_dir))
@@ -2405,7 +2406,7 @@ async def test_f1c_review1_apfs_case_folding_pairing_setup_mode_and_cancel_clean
     prof_tmp = C.outside_agent_seatbelt_profile(writable=(Path("/PRIVATE/TMP"),), home=fake_home)
     assert '(allow file-read* file-write*\n  (subpath "/PRIVATE/TMP")' not in prof_tmp
     assert "(allow file-read* file-write*\n)" not in prof_tmp
-    if sys.platform == "darwin" and os.path.exists(C.SANDBOX_EXEC):
+    if real_is_darwin and os.path.exists(C.SANDBOX_EXEC):
         out_probe = root / "b6_outside"
         out_probe.mkdir(parents=True)
         b6_cmd = C.outside_agent_seatbelt_wrap_argv(
@@ -2431,7 +2432,7 @@ async def test_f1c_review1_apfs_case_folding_pairing_setup_mode_and_cancel_clean
         C.outside_agent_seatbelt_profile(
             writable=(ws,), temp_dirs=(Path("/PRIVATE/TMP"),), home=fake_home
         )
-    if sys.platform == "darwin":
+    if real_is_darwin:
         with pytest.raises(ValueError, match="hidden directory itself"):
             C.outside_agent_seatbelt_profile(
                 writable=(ws,),
@@ -2439,21 +2440,23 @@ async def test_f1c_review1_apfs_case_folding_pairing_setup_mode_and_cancel_clean
                 rebind_writable=(Path(str(prom).upper()),),
                 home=fake_home,
             )
-        # Mixed-case nested hidden dir still placed AFTER rebind allow
-        prof_nested = C.outside_agent_seatbelt_profile(
-            writable=(ws,),
-            hidden_dirs=(prom, Path(str(nested).lower())),
-            rebind_writable=(ws,),
-            home=fake_home,
-        )
-        rebind_pos = prof_nested.rfind(f'(subpath "{ws}")')
-        nested_pos = prof_nested.rfind(f'(subpath "{str(nested).lower()}")')
-        assert nested_pos > rebind_pos
-        # Uppercase ~/.PROMETHEUS refused by _validate_cwd & validate_state_dirs
+        # Uppercase ~/.PROMETHEUS exists on case-insensitive APFS and is refused by _validate_cwd
         with pytest.raises(DriverRefused, match="sensitive/Prometheus"):
             drv._validate_cwd(Path(str(prom).upper()))
-        _, upper_err = validate_state_dirs([str(prom).upper()])
-        assert upper_err is not None
+    # Mixed-case nested hidden dir still placed AFTER rebind allow (works on any host OS)
+    nested_lower = ws / nested.name.lower()
+    prof_nested = C.outside_agent_seatbelt_profile(
+        writable=(ws,),
+        hidden_dirs=(prom, nested_lower),
+        rebind_writable=(ws,),
+        home=fake_home,
+    )
+    rebind_pos = prof_nested.rfind(f'(subpath "{ws}")')
+    nested_pos = prof_nested.rfind(f'(subpath "{nested_lower}")')
+    assert nested_pos > rebind_pos
+    # Uppercase ~/.PROMETHEUS refused by validate_state_dirs (uses resolve(strict=False))
+    _, upper_err = validate_state_dirs([str(prom).upper()])
+    assert upper_err is not None
 
     # Quote/backslash path escaping produces valid SBPL (tested live on macOS)
     tricky_ws = root / 'ws"quote\\slash'
