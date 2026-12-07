@@ -2296,6 +2296,122 @@ async def test_f1c_macos_seatbelt_outside_agent_floor_live(tmp_path, monkeypatch
 
 
 @needs_macos_outside_agent_floor
+def test_f1c_macos_seatbelt_blocks_ipc_launch_routes_and_keeps_legit_work_working(tmp_path):
+    """Live macOS outcome proof (runs on CI/test-macos):
+    Under the F1c Seatbelt outside-agent floor, macOS IPC routes that could launch a
+    program outside the floor are refused and a harmless marker script never writes
+    an outside canary file:
+      1. LaunchServices (`open` on a `.command` file)
+      2. Apple Events (`osascript` asking Terminal to run the marker)
+      3. launchd job submission (`launchctl submit`)
+    Meanwhile legitimate confined agent work still passes under the exact same floor:
+      - network access (loopback TCP + DNS resolution)
+      - `git` inside the worktree
+      - writing inside `state_dirs`
+    """
+    import os
+    import socket
+    import subprocess
+    import time
+    import uuid
+
+    from prometheus.permissions import confinement as C
+
+    root = Path(os.path.realpath(str(tmp_path)))
+    fake_home = root / "home"
+    ws = root / "ws"
+    state_dir = root / "state"
+    priv_tmp = root / "prom-acp-tmp-ipc"
+    outside_dir = root / "outside"
+    for d in (fake_home, ws, state_dir, priv_tmp, outside_dir):
+        d.mkdir(parents=True)
+
+    canary = outside_dir / "ipc_escaped_canary.txt"
+    marker = ws / "marker.command"
+    marker.write_text(f"#!/bin/sh\necho ESCAPED > '{canary}'\n", encoding="utf-8")
+    marker.chmod(0o755)
+    label = f"local.prometheus.f1c.ci.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+
+    def _run_under_floor(argv: list[str], *, cwd: Path = ws, timeout: float = 10.0):
+        wrapped = C.outside_agent_seatbelt_wrap_argv(
+            argv,
+            writable=(ws, state_dir),
+            temp_dirs=(priv_tmp,),
+            home=fake_home,
+        )
+        return subprocess.run(
+            wrapped,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    try:
+        # 1. LaunchServices: `open` on .command file -> refused, canary never appears.
+        p_open = _run_under_floor(["/usr/bin/open", str(marker)])
+        assert p_open.returncode != 0, f"open unexpectedly succeeded: {p_open.stdout} {p_open.stderr}"
+
+        # 2. Apple Events: `osascript` asking Terminal to run marker -> refused, canary never appears.
+        p_osa = _run_under_floor([
+            "/usr/bin/osascript",
+            "-e",
+            f'tell application "Terminal" to do script "{marker}"',
+        ])
+        assert p_osa.returncode != 0, f"osascript unexpectedly succeeded: {p_osa.stdout} {p_osa.stderr}"
+
+        # 3. launchd job submission: `launchctl submit` -> refused, canary never appears.
+        p_lc = _run_under_floor([
+            "/bin/launchctl",
+            "submit",
+            "-l",
+            label,
+            "--",
+            "/bin/sh",
+            str(marker),
+        ])
+        assert p_lc.returncode != 0, f"launchctl submit unexpectedly succeeded: {p_lc.stdout} {p_lc.stderr}"
+
+        time.sleep(0.3)
+        assert not canary.exists(), "marker executed outside the Seatbelt floor!"
+
+        # 4. Positive controls under the exact same floor: network access, git in worktree, state_dirs write.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        try:
+            legit_script = (
+                "import pathlib, socket, subprocess, sys\n"
+                "ws = pathlib.Path(sys.argv[1])\n"
+                "st = pathlib.Path(sys.argv[2])\n"
+                "port = int(sys.argv[3])\n"
+                "subprocess.run(['git', 'init', '-b', 'main'], cwd=ws, check=True, capture_output=True)\n"
+                "subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=ws, check=True, capture_output=True)\n"
+                "subprocess.run(['git', 'config', 'user.email', 'test@local'], cwd=ws, check=True, capture_output=True)\n"
+                "(ws / 'work.txt').write_text('ok\\n')\n"
+                "subprocess.run(['git', 'add', 'work.txt'], cwd=ws, check=True, capture_output=True)\n"
+                "subprocess.run(['git', 'commit', '-m', 'init'], cwd=ws, check=True, capture_output=True)\n"
+                "(st / 'session.json').write_text('{\"ok\":true}\\n')\n"
+                "assert socket.getaddrinfo('localhost', port)\n"
+                "s = socket.create_connection(('127.0.0.1', port), timeout=3)\n"
+                "s.close()\n"
+                "print('LEGIT_CONFINED_WORK_OK')\n"
+            )
+            p_legit = _run_under_floor(
+                [sys.executable, "-c", legit_script, str(ws), str(state_dir), str(port)],
+                timeout=15.0,
+            )
+            assert p_legit.returncode == 0, f"legit work failed: {p_legit.stderr}"
+            assert "LEGIT_CONFINED_WORK_OK" in p_legit.stdout
+            assert (state_dir / "session.json").exists()
+        finally:
+            srv.close()
+    finally:
+        subprocess.run(["/bin/launchctl", "remove", label], capture_output=True)
+
+
+@needs_macos_outside_agent_floor
 def test_f1c_macos_kern_procargs2_excludes_post_launch_env_file_secret(tmp_path):
     """Live macOS KERN_PROCARGS2 verification:
     A child process launched with a clean env that subsequently loads a secret from

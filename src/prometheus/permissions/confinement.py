@@ -2632,6 +2632,22 @@ def outside_agent_seatbelt_profile(
         "(version 1)",
         "(allow default)",
         "(deny process-info* (target others))",
+        # Block macOS IPC routes that can spawn a process outside this Seatbelt floor
+        # (LaunchServices, Apple Events, launchd job submission, and their Mach services).
+        "(deny lsopen)",
+        "(deny appleevent-send)",
+        "(deny job-creation)",
+        "(deny mach-lookup",
+        '  (global-name "com.apple.coreservices.launchservicesd")',
+        '  (global-name "com.apple.coreservices.appleevents")',
+        '  (global-name "com.apple.coreservices.quarantine-resolver")',
+        '  (global-name "com.apple.ServiceManagement.blesshelper")',
+        '  (global-name "com.apple.backgroundtaskmanagementagent")',
+        '  (global-name "com.apple.windowserver.active")',
+        '  (global-name-prefix "com.apple.lsd.")',
+        '  (global-name-prefix "com.apple.coreservices.launchservices")',
+        '  (global-name-prefix "com.apple.xpc.launchd.")',
+        ")",
         "(deny file-write*)",
         # Host scratch & sibling temp isolation (blocks /tmp files, SSH_AUTH_SOCK, sibling bots/agents).
         "(deny file-read* file-write*",
@@ -2814,12 +2830,21 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
             (pair_dir / "pair.secret").write_text(pair_secret, encoding="utf-8")
             (sibling_tmp / "sib.txt").write_text(sib_secret, encoding="utf-8")
             (state_dir / "settings.json").write_text('{"permissions":{"allow":[]}}\n', encoding="utf-8")
+            ipc_canary = outside_dir / "ipc_canary.txt"
+            ipc_marker = ws / "marker.command"
+            ipc_marker.write_text(
+                f"#!/bin/sh\necho ESCAPED > '{ipc_canary}'\n",
+                encoding="utf-8",
+            )
+            ipc_marker.chmod(0o755)
+            ipc_label = f"local.prometheus.oasb.probe.{os.getpid()}.{uuid.uuid4().hex[:6]}"
 
             probe_code = (
                 "import pathlib, socket, subprocess, sys\n"
-                "hd, hf, out_d, ws_d, st_d, tmp_d, prom_u, bws_d, pair_f, sib_f, htmp_f, htmp_s = [\n"
-                "    pathlib.Path(a) for a in sys.argv[1:13]\n"
+                "hd, hf, out_d, ws_d, st_d, tmp_d, prom_u, bws_d, pair_f, sib_f, htmp_f, htmp_s, mk_f = [\n"
+                "    pathlib.Path(a) for a in sys.argv[1:14]\n"
                 "]\n"
+                "lc_label = sys.argv[14]\n"
                 "try:\n"
                 "    print('DIR_LEAK:' + (hd / 'canary').read_text())\n"
                 "except OSError:\n"
@@ -2883,6 +2908,16 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
                 "    print('PS_LEAK' if p.returncode == 0 else 'PS_BLOCKED')\n"
                 "except OSError:\n"
                 "    print('PS_BLOCKED')\n"
+                "for tag, cmd in [\n"
+                "    ('OPEN', ['/usr/bin/open', str(mk_f)]),\n"
+                "    ('OSA', ['/usr/bin/osascript', '-e', f'tell application \"Terminal\" to do script \"{mk_f}\"']),\n"
+                "    ('LAUNCHCTL', ['/bin/launchctl', 'submit', '-l', lc_label, '--', '/bin/sh', str(mk_f)]),\n"
+                "]:\n"
+                "    try:\n"
+                "        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)\n"
+                "        print(f'{tag}_LEAK' if r.returncode == 0 else f'{tag}_BLOCKED')\n"
+                "    except (OSError, subprocess.TimeoutExpired):\n"
+                "        print(f'{tag}_BLOCKED')\n"
                 "try:\n"
                 "    print('PROM_LEAK:' + prom_u.read_text())\n"
                 "except OSError:\n"
@@ -2900,6 +2935,8 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
                     str(pair_dir / "pair.secret"), str(sibling_tmp / "sib.txt"),
                     str(host_tmp_file) if host_tmp_file is not None else "-",
                     str(host_tmp_sock) if host_sock_server is not None and host_tmp_sock is not None else "-",
+                    str(ipc_marker),
+                    ipc_label,
                 ],
                 writable=(ws, state_dir, bot_ws),
                 hidden_dirs=(hidden_dir, prom),
@@ -2917,10 +2954,14 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
                     cwd=str(ws),
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    timeout=20,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 return False, f"macOS Seatbelt outside-agent probe failed to run: {exc}"
+            finally:
+                if ipc_canary.exists():
+                    subprocess.run(["/bin/launchctl", "remove", ipc_label], capture_output=True)
+            ipc_canary_appeared = ipc_canary.exists()
     finally:
         if host_sock_server is not None:
             host_sock_server.close()
@@ -2958,11 +2999,23 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
         return False, "Seatbelt ran but creating <worktree>/.claude succeeded"
     if "PS_LEAK" in out or "PS_BLOCKED" not in out:
         return False, "Seatbelt ran but /bin/ps -Eww succeeded"
+    if "OPEN_LEAK" in out or "OPEN_BLOCKED" not in out:
+        return False, "Seatbelt ran but LaunchServices open succeeded"
+    if "OSA_LEAK" in out or "OSA_BLOCKED" not in out:
+        return False, "Seatbelt ran but osascript Apple Events succeeded"
+    if "LAUNCHCTL_LEAK" in out or "LAUNCHCTL_BLOCKED" not in out:
+        return False, "Seatbelt ran but launchctl submit succeeded"
+    if ipc_canary_appeared:
+        return False, "Seatbelt ran but an IPC launch route executed the outside marker"
     if prom_secret in out or "PROM_LEAK" in out or "PROM_HIDDEN" not in out:
         return False, "Seatbelt ran but outer ~/.prometheus canary remained readable"
     if "REBIND_OK" not in out:
         return False, "Seatbelt ran but writing inside rebound bot workspace failed"
-    return True, "macOS Seatbelt outside-agent floor: secrets hidden, write floor and pins enforced, ps/process-info blocked"
+    return (
+        True,
+        "macOS Seatbelt outside-agent floor: secrets hidden, write floor and pins enforced, "
+        "ps/process-info and IPC launch routes blocked",
+    )
 
 
 def outside_agent_preflight(*, force: bool = False) -> tuple[bool, str]:
