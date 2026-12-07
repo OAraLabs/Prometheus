@@ -2449,7 +2449,7 @@ def outside_agent_seatbelt_profile(
     """
     real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
     home_resolved = Path(real_home)
-    scratch_roots = _private_scratch_roots()
+    scratch_roots = _private_scratch_roots() | frozenset({Path("/private/tmp"), Path("/private/var/tmp")})
     broad_keys = {_path_key(Path("/")), _path_key(home_resolved), *(_path_key(s) for s in scratch_roots)}
 
     # Validate writable roots (never /, $HOME, or shared /tmp / /var/tmp — APFS case-aware).
