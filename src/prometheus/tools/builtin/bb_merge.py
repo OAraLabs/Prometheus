@@ -54,6 +54,7 @@ from prometheus.coding.acceptance import (
     _BAD_REF_CHARS,
     _HEX40_RE,
     AcceptanceError,
+    RoadmapPinAcceptanceError,
     read_roadmap_item,
     run_hardened_git,
     run_post_merge_acceptance,
@@ -103,10 +104,6 @@ class BbMergeInput(BaseModel):
         description="Item ids that must already have a green post-merge result on the board",
     )
     mission: str = Field(default="", description="Mission id; defaults to the branch's bb/<mission>/ segment")
-    expected_roadmap_sha256: str | None = Field(
-        default=None,
-        description="Optional daemon-pinned canonical SHA-256 of roadmap.json verified before merge/acceptance",
-    )
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -229,6 +226,15 @@ class BbMergeTool(BaseTool):
     input_model = BbMergeInput
     find_me = ("merge a worker branch", "complete a roadmap item")
 
+    def __init__(
+        self,
+        *,
+        pin_store: Any | None = None,
+        expected_roadmap_sha256: str | None = None,
+    ) -> None:
+        self._pin_store = pin_store
+        self._expected_roadmap_sha256 = expected_roadmap_sha256
+
     async def execute(self, arguments: BaseModel, context: ToolExecutionContext) -> ToolResult:
         args: BbMergeInput = arguments  # type: ignore[assignment]
         try:
@@ -282,16 +288,43 @@ class BbMergeTool(BaseTool):
         if branch_err is not None:
             return ToolResult(output=branch_err, is_error=True)
 
-        # Rule 2: dependencies. Board ref is pinned to refs/blackboard — never
-        # model-supplied — and roadmap.json's own depends_on is ALWAYS enforced
-        # alongside any caller-supplied depends_on so a caller cannot omit them.
+        # Rule 2: daemon-side roadmap & constitution pin (when pin_store or
+        # expected_roadmap_sha256 is injected by the daemon) + dependencies.
+        expected_sha: str | None = self._expected_roadmap_sha256
+        if self._pin_store is not None:
+            ok, pin_obj, detail = self._pin_store.verify_roadmap(
+                repo, mission, board_ref=_BOARD_REF
+            )
+            if not ok or pin_obj is None:
+                return ToolResult(
+                    output=f"roadmap_pin_mismatch: {detail}",
+                    is_error=True,
+                    metadata={"roadmap_pin_error": True},
+                )
+            if expected_sha is not None and expected_sha.strip().lower() != pin_obj.roadmap_sha256:
+                return ToolResult(
+                    output="roadmap_pin_mismatch: supplied pin digest disagrees with daemon pin store",
+                    is_error=True,
+                    metadata={"roadmap_pin_error": True},
+                )
+            expected_sha = pin_obj.roadmap_sha256
+
+        # Board ref is pinned to refs/blackboard — never model-supplied — and
+        # roadmap.json's own depends_on is ALWAYS enforced alongside any
+        # caller-supplied depends_on so a caller cannot omit them.
         try:
             roadmap_item = read_roadmap_item(
                 repo,
                 mission=mission,
                 item_id=item_id,
                 board_ref=_BOARD_REF,
-                expected_roadmap_sha256=args.expected_roadmap_sha256,
+                expected_roadmap_sha256=expected_sha,
+            )
+        except RoadmapPinAcceptanceError as exc:
+            return ToolResult(
+                output=str(exc),
+                is_error=True,
+                metadata={"roadmap_pin_error": True},
             )
         except AcceptanceError as exc:
             return ToolResult(output=str(exc), is_error=True)
@@ -404,12 +437,34 @@ class BbMergeTool(BaseTool):
             return ToolResult(output=f"failed to pin merge commit: {detail}", is_error=True)
         intent_obj = {"what": intent_what, "why": intent_why}
         try:
+            if self._pin_store is not None:
+                ok_pre, pin_pre, detail_pre = self._pin_store.verify_roadmap(
+                    repo, mission, board_ref=_BOARD_REF
+                )
+                if not ok_pre or pin_pre is None:
+                    return ToolResult(
+                        output=f"roadmap_pin_mismatch: {detail_pre}",
+                        is_error=True,
+                        metadata={"roadmap_pin_error": True},
+                    )
+                expected_sha = pin_pre.roadmap_sha256
             try:
                 record = run_post_merge_acceptance(
                     repo, item_id=item_id, mission=mission,
                     integration_ref=pin, merge_id=merge_id, board_ref=_BOARD_REF,
                     intent=intent_obj,
-                    expected_roadmap_sha256=args.expected_roadmap_sha256,
+                    expected_roadmap_sha256=expected_sha,
+                )
+            except RoadmapPinAcceptanceError as exc:
+                return ToolResult(
+                    output=json.dumps({
+                        "merged": False, "item_id": item_id,
+                        "commit": merge_sha, "into": into,
+                        "acceptance": "could not run", "detail": str(exc),
+                        "note": "the integration branch did not move",
+                    }, indent=2),
+                    is_error=True,
+                    metadata={"roadmap_pin_error": True},
                 )
             except AcceptanceError as exc:
                 return ToolResult(

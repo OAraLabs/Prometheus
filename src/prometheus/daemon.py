@@ -1181,7 +1181,12 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         from prometheus.tools.builtin.bb_merge import BbMergeTool, merge_tool_enabled
 
         if merge_tool_enabled(config):
-            registry.register(BbMergeTool())
+            from prometheus.blackboard.pins import MissionPinStore
+            from prometheus.config.defaults import data_dir_path
+
+            registry.register(
+                BbMergeTool(pin_store=MissionPinStore(data_dir_path() / "blackboard_pins.json"))
+            )
             logger.info("Blackboard merge tool enabled (experimental)")
     except Exception:
         logger.warning("bb_merge registration failed", exc_info=True)

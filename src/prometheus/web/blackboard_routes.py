@@ -136,11 +136,11 @@ def register_blackboard_routes(
                     return None
                 proj = store.get(raw)
                 if proj is not None:
-                    return str(proj.folder)
+                    return str(proj.folder) if proj.folder else None
                 norm = raw.lower()
                 for p in store.all():
                     if p.id.strip().lower() == norm:
-                        return str(p.folder)
+                        return str(p.folder) if p.folder else None
                 return None
 
             egress_policy = EgressPolicy(

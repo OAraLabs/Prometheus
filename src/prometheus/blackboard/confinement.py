@@ -7,7 +7,8 @@ pillar process are launched:
      active (fail closed if off or unavailable).
    - Every Blackboard worker gets a **read-only `.git`** (worktree `.git` pointer
      or directory + source repo `.git/config` and `.git/hooks`), reusing the exact
-     `_outside_agent_git_pins` machinery from `acp/client/driver.py`.
+     `_outside_agent_git_pins` machinery from `acp/client/driver.py` across every
+     writable root.
 2. **Blackboard pillar subprocess (`BlackboardPillarLauncher`):**
    - Runs under the outside-agent confinement floor (Linux `bwrap` / macOS F1c
      Seatbelt + macOS launch-env secret-name enforcement).
@@ -16,8 +17,8 @@ pillar process are launched:
    - Its ONLY writable directory is its own private `0700` scratch directory
      (`prom-acp-tmp-bbp-*`), where the revocable D22 pillar token is delivered
      via a `0600` file (`pillar.token`) — never on `argv` and never in `os.environ`.
-   - Stops the entire process group and wipes the token file on `close()` and on
-     Pause Everything.
+   - Stops the entire process group and wipes the token file on `close()`, restart,
+     and Pause Everything.
 """
 
 from __future__ import annotations
@@ -54,9 +55,73 @@ from prometheus.security.env_scrub import macos_launch_env_refusal
 
 log = logging.getLogger(__name__)
 
+_FORBIDDEN_EXTRA_ENV_EXACT = frozenset({
+    "TMPDIR",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "PROMETHEUS_API_TOKEN",
+    "PROMETHEUS_API_TOKEN_FILE",
+    "PROMETHEUS_BLACKBOARD_TOKEN",
+    "PROMETHEUS_BLACKBOARD_TOKEN_FILE",
+})
+
 
 class BlackboardConfinementRefused(BlackboardError):
     """Raised when a Blackboard worker or pillar cannot be launched under its required floor."""
+
+
+def _wipe_and_unlink(path: Path) -> None:
+    """Best-effort zero-fill (without following symlinks) and unconditional unlink."""
+    try:
+        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            size = max(st.st_size, 64)
+            os.write(fd, b"\x00" * size)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _sanitize_extra_env(
+    extra_env: dict[str, str] | None,
+    *,
+    forbidden_values: Sequence[str] = (),
+) -> dict[str, str]:
+    if not extra_env:
+        return {}
+    clean: dict[str, str] = {}
+    for raw_k, raw_v in extra_env.items():
+        if not isinstance(raw_k, str) or not raw_k or "\x00" in raw_k:
+            raise BlackboardConfinementRefused(f"invalid environment variable name: {raw_k!r}")
+        if not isinstance(raw_v, str) or "\x00" in raw_v:
+            raise BlackboardConfinementRefused(f"invalid environment value for {raw_k!r}")
+        upper = raw_k.upper()
+        if (
+            upper in _FORBIDDEN_EXTRA_ENV_EXACT
+            or upper.startswith("DYLD_")
+            or upper.startswith("PROMETHEUS_API_")
+            or (upper.startswith("PROMETHEUS_") and "TOKEN" in upper)
+        ):
+            raise BlackboardConfinementRefused(
+                f"refusing forbidden environment variable {raw_k!r} in confined launch"
+            )
+        for secret_val in forbidden_values:
+            if secret_val and secret_val in raw_v:
+                raise BlackboardConfinementRefused(
+                    f"refusing to pass token value in environment variable {raw_k!r}"
+                )
+        clean[raw_k] = raw_v
+    return clean
 
 
 @dataclass(slots=True)
@@ -73,15 +138,7 @@ class ConfinedLaunchSpec:
 
     def cleanup(self) -> None:
         if self.token_file is not None:
-            try:
-                if self.token_file.exists():
-                    size = max(self.token_file.stat().st_size, 64)
-                    with self.token_file.open("r+b") as fh:
-                        fh.write(b"\x00" * size)
-                        fh.flush()
-                    self.token_file.unlink()
-            except OSError:
-                pass
+            _wipe_and_unlink(self.token_file)
         if self.scratch_dir is not None:
             shutil.rmtree(self.scratch_dir, ignore_errors=True)
         for ep in self._ephemeral_dirs:
@@ -96,11 +153,16 @@ def _minimal_env(
     *,
     tmpdir: str,
     extra: dict[str, str] | None = None,
+    locked: dict[str, str] | None = None,
 ) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in _ENV_ALLOWLIST}
-    env["TMPDIR"] = tmpdir
     if extra:
         env.update(extra)
+    # Apply locked variables (TMPDIR, PROMETHEUS_BLACKBOARD_TOKEN_FILE) LAST so
+    # extra_env can never override them.
+    env["TMPDIR"] = tmpdir
+    if locked:
+        env.update(locked)
     return env
 
 
@@ -129,6 +191,13 @@ def _collect_hidden_targets() -> tuple[tuple[Path, ...], tuple[Path, ...], tuple
     return private_objs, hidden_dirs, hidden_files
 
 
+def _find_parent_git_root(path: Path) -> Path | None:
+    for parent in path.parents:
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
 def prepare_blackboard_worker_floor(
     argv: Sequence[str],
     *,
@@ -139,12 +208,13 @@ def prepare_blackboard_worker_floor(
     """Wrap a Blackboard worker (native or ACP) in the write floor with read-only ``.git``.
 
     Fails closed (:class:`BlackboardConfinementRefused`) if the write floor is
-    unavailable, if macOS launch-env secrets are present, or if ``.git`` is a
-    symlink / malformed pointer.
+    unavailable, if macOS launch-env secrets are present, if ``worktree`` is not
+    a git repository/worktree root, or if ``.git`` is a symlink / malformed pointer.
     """
     if not argv or not all(isinstance(a, str) and a and "\x00" not in a for a in argv):
         raise BlackboardConfinementRefused("worker argv must be a non-empty sequence of strings")
 
+    sanitized_extra = _sanitize_extra_env(extra_env)
     _require_floor_available("blackboard worker")
     private_objs, hidden_dirs, hidden_files = _collect_hidden_targets()
 
@@ -153,22 +223,58 @@ def prepare_blackboard_worker_floor(
     except Exception as exc:  # noqa: BLE001
         raise BlackboardConfinementRefused(str(exc)) from exc
 
+    if not (resolved_wt / ".git").exists():
+        raise BlackboardConfinementRefused(
+            f"blackboard worker worktree must be a git repository or worktree root with .git: {resolved_wt}"
+        )
+
     writable_paths: list[Path] = [resolved_wt]
     for ew in extra_writable:
         try:
             resolved_ew = _validate_cwd(ew, private_paths=private_objs)
         except Exception as exc:  # noqa: BLE001
             raise BlackboardConfinementRefused(f"invalid extra_writable path {ew!r}: {exc}") from exc
+        if not (resolved_ew / ".git").exists():
+            parent_git = _find_parent_git_root(resolved_ew)
+            if parent_git is not None and parent_git not in writable_paths:
+                raise BlackboardConfinementRefused(
+                    f"extra_writable {resolved_ew} is a subdirectory of git repo {parent_git}; "
+                    "refusing to expose a nested path without pinning its git root"
+                )
         if resolved_ew not in writable_paths:
             writable_paths.append(resolved_ew)
 
-    # Pin <worktree>/.git AND source repo .git/config + .git/hooks read-only (all workers).
+    # Pin <root>/.git AND source repo .git/config + .git/hooks read-only for EVERY
+    # writable root that contains a .git entry (all workers).
+    ro_dirs_merged: list[Path] = []
+    ro_files_merged: list[Path] = []
+    ephemeral_merged: list[Path] = []
+    writable_tuple = tuple(writable_paths)
     try:
-        git_ro_dirs, git_ro_files, ephemeral_dirs = _outside_agent_git_pins(
-            resolved_wt, writable=tuple(writable_paths)
-        )
+        for wpath in writable_paths:
+            if not (wpath / ".git").exists():
+                continue
+            g_dirs, g_files, g_ephem = _outside_agent_git_pins(wpath, writable=writable_tuple)
+            for d in g_dirs:
+                if d not in ro_dirs_merged:
+                    ro_dirs_merged.append(d)
+            for f in g_files:
+                if f not in ro_files_merged:
+                    ro_files_merged.append(f)
+            for ep in g_ephem:
+                if ep not in ephemeral_merged:
+                    ephemeral_merged.append(ep)
     except Exception as exc:  # noqa: BLE001 - wrap DriverRefused cleanly
+        for ep in ephemeral_merged:
+            try:
+                if ep.is_dir() and not any(ep.iterdir()):
+                    ep.rmdir()
+            except OSError:
+                pass
         raise BlackboardConfinementRefused(str(exc)) from exc
+
+    git_ro_dirs = tuple(ro_dirs_merged)
+    git_ro_files = tuple(ro_files_merged)
 
     is_macos = sys.platform == "darwin"
     scratch: Path | None = None
@@ -180,7 +286,7 @@ def prepare_blackboard_worker_floor(
             argv,
             read_mode=MODE_REQUIRED,
             write_mode=WRITE_MODE_REQUIRED,
-            writable=tuple(writable_paths),
+            writable=writable_tuple,
             hidden_dirs=hidden_dirs,
             hidden_files=hidden_files,
             readonly_dirs=git_ro_dirs,
@@ -196,7 +302,7 @@ def prepare_blackboard_worker_floor(
     except BaseException:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
-        for ep in ephemeral_dirs:
+        for ep in ephemeral_merged:
             try:
                 if ep.is_dir() and not any(ep.iterdir()):
                     ep.rmdir()
@@ -206,11 +312,14 @@ def prepare_blackboard_worker_floor(
 
     return ConfinedLaunchSpec(
         argv=floor.argv,
-        env=_minimal_env(tmpdir=str(scratch) if scratch is not None else "/tmp", extra=extra_env),
+        env=_minimal_env(
+            tmpdir=str(scratch) if scratch is not None else "/tmp",
+            extra=sanitized_extra,
+        ),
         scratch_dir=scratch,
         readonly_dirs=git_ro_dirs,
         readonly_files=git_ro_files,
-        _ephemeral_dirs=tuple(ephemeral_dirs) if not is_macos else (),
+        _ephemeral_dirs=tuple(ephemeral_merged) if not is_macos else (),
     )
 
 
@@ -235,20 +344,7 @@ def prepare_blackboard_pillar_floor(
         raise BlackboardConfinementRefused(
             "refusing to pass pillar token on argv; use PROMETHEUS_BLACKBOARD_TOKEN_FILE"
         )
-    if extra_env:
-        for k, v in extra_env.items():
-            if k.upper() in (
-                "PROMETHEUS_API_TOKEN",
-                "PROMETHEUS_BLACKBOARD_TOKEN",
-                "PROMETHEUS_BLACKBOARD_TOKEN_FILE",
-            ):
-                raise BlackboardConfinementRefused(
-                    f"refusing to pass reserved token variable {k!r} via extra_env; use token file"
-                )
-            if clean_token in str(v):
-                raise BlackboardConfinementRefused(
-                    f"refusing to pass pillar token value in environment variable {k!r}"
-                )
+    sanitized_extra = _sanitize_extra_env(extra_env, forbidden_values=(clean_token,))
 
     _require_floor_available("blackboard pillar")
     private_objs, hidden_dirs, hidden_files = _collect_hidden_targets()
@@ -291,26 +387,19 @@ def prepare_blackboard_pillar_floor(
                 f"(read={floor.read_floor}, write={floor.write_floor})"
             )
     except BaseException:
-        try:
-            if token_file.exists():
-                size = max(token_file.stat().st_size, 64)
-                with token_file.open("r+b") as fh:
-                    fh.write(b"\x00" * size)
-                    fh.flush()
-                token_file.unlink()
-        except OSError:
-            pass
+        _wipe_and_unlink(token_file)
         shutil.rmtree(scratch, ignore_errors=True)
         raise
 
-    # Never place the token value in env or argv; pass only the 0600 file path.
-    pillar_env: dict[str, str] = {"PROMETHEUS_BLACKBOARD_TOKEN_FILE": str(token_file)}
-    if extra_env:
-        pillar_env.update(extra_env)
-
+    # Never place the token value in env or argv; pass only the 0600 file path
+    # as a locked env var AFTER merging extra_env.
     return ConfinedLaunchSpec(
         argv=floor.argv,
-        env=_minimal_env(tmpdir=str(scratch), extra=pillar_env),
+        env=_minimal_env(
+            tmpdir=str(scratch),
+            extra=sanitized_extra,
+            locked={"PROMETHEUS_BLACKBOARD_TOKEN_FILE": str(token_file)},
+        ),
         scratch_dir=scratch,
         readonly_dirs=ro_dirs_tuple,
         readonly_files=(token_file,),
@@ -323,7 +412,7 @@ class BlackboardPillarLauncher:
 
     Launches via :func:`prepare_blackboard_pillar_floor`, registers with
     ``prometheus.engine.pause.register_on_pause``, and terminates the entire
-    process group + wipes the ``0600`` token file on ``close()`` or Pause.
+    process group + wipes the ``0600`` token file on ``close()``, restart, or Pause.
     """
 
     def __init__(
@@ -359,6 +448,10 @@ class BlackboardPillarLauncher:
             )
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
+        # Clean up any exited prior run's pipes, pause callback, 0600 token file, and scratch dir
+        # before creating a new ConfinedLaunchSpec (prevents restart leaks).
+        if self._proc is not None or self._spec is not None or self._unreg_pause is not None:
+            self.close()
 
         spec = prepare_blackboard_pillar_floor(
             self._command,

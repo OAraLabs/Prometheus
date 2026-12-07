@@ -162,6 +162,10 @@ def board_ref_for(board_ref: str, mission: str) -> str:
     return f"{prefix}/{clean_mission}"
 
 
+class RoadmapPinAcceptanceError(AcceptanceError):
+    """Raised when a daemon-pinned roadmap digest check fails before acceptance."""
+
+
 def read_roadmap_item(
     repo: Path,
     *,
@@ -180,21 +184,24 @@ def read_roadmap_item(
     mismatch so tampered acceptance commands can never run).
     """
     ref = board_ref_for(board_ref, mission)
+    err_cls: type[AcceptanceError] = (
+        RoadmapPinAcceptanceError if expected_roadmap_sha256 is not None else AcceptanceError
+    )
     show = _git(repo, "show", f"{ref}:roadmap.json")
     if show.returncode != 0:
-        raise AcceptanceError(f"no roadmap.json on {ref}")
+        raise err_cls(f"no roadmap.json on {ref}")
     try:
         doc = json.loads(show.stdout)
     except json.JSONDecodeError as exc:
-        raise AcceptanceError(f"roadmap.json on {ref} is not valid JSON: {exc}") from exc
+        raise err_cls(f"roadmap.json on {ref} is not valid JSON: {exc}") from exc
     if expected_roadmap_sha256 is not None:
         if not isinstance(doc, (dict, list)):
-            raise AcceptanceError(f"roadmap.json on {ref}: expected JSON object or list")
+            raise RoadmapPinAcceptanceError(f"roadmap.json on {ref}: expected JSON object or list")
         canonical = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
         actual = hashlib.sha256(canonical).hexdigest()
         expected = expected_roadmap_sha256.strip().lower()
         if len(expected) != 64 or not hmac.compare_digest(actual, expected):
-            raise AcceptanceError(
+            raise RoadmapPinAcceptanceError(
                 f"roadmap digest mismatch on {ref} "
                 f"(expected {expected[:12]}..., actual {actual[:12]}...)"
             )

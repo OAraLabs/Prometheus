@@ -34,6 +34,7 @@ from prometheus.blackboard.pins import (
     MissionPin,
     MissionPinStore,
     RoadmapPinError,
+    compute_mission_digest,
     compute_roadmap_digest,
 )
 from prometheus.blackboard.roadmap import (
@@ -63,6 +64,7 @@ __all__ = [
     "amend_roadmap",
     "append_interpretation",
     "compose_task_md",
+    "compute_mission_digest",
     "compute_overlay",
     "compute_roadmap_digest",
     "init_mission",
