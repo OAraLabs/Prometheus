@@ -6231,7 +6231,11 @@ async def _execute_tool_call(
                 _raw_param = _TOOL_PATH_PARAM.get(tool_name)
                 _raw_val = (tool_input or {}).get(_raw_param) if _raw_param else None
                 if isinstance(_raw_val, str) and _raw_val.strip():
-                    _bot_candidate = str((Path(_run_cwd).expanduser() / _raw_val.strip()).resolve())
+                    _raw_joined = Path(_run_cwd).expanduser() / _raw_val.strip()
+                    try:
+                        _bot_candidate = str(_raw_joined.resolve())
+                    except (OSError, ValueError, RuntimeError):
+                        _bot_candidate = str(_raw_joined)
                     if _bot_state_denial(_bot_candidate, writes=_path_is_write):
                         _file_path = _bot_candidate
         # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could

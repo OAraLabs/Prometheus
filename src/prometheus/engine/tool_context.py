@@ -185,17 +185,38 @@ class BotMemoryScope:
     def safe_workspace_root(self) -> Path | None:
         """Return the validated, resolved bot workspace directory, or ``None`` if unsafe.
 
-        Rejects symlinks and overly broad roots (``/``, ``$HOME``, ``~/.prometheus``).
+        Rejects symlinks (leaf or intermediate under Prometheus state roots),
+        overly broad roots (``/``, ``$HOME``), ``PROMETHEUS_DATA_DIR`` subtrees,
+        and ``~/.prometheus`` / ``PROMETHEUS_CONFIG_DIR`` subtrees outside
+        ``<state_root>/bots/<subpath>``.
         """
+        from prometheus.config.paths import config_dir_path, data_dir_path
+
         ws = self.workspace if self.workspace is not None else self.memory_dir.parent
+        _os_symlinks = frozenset({"/var", "/tmp", "/etc"})
         try:
-            if ws.is_symlink():
-                return None
-            ws_root = ws.resolve()
+            ws_expanded = Path(ws).expanduser()
+            # Reject leaf or intermediate symlinks anywhere in the workspace path
+            # (allowing standard OS top-level links such as /tmp -> /private/tmp).
+            cur = ws_expanded
+            while cur != cur.parent:
+                if cur.is_symlink() and str(cur) not in _os_symlinks:
+                    return None
+                cur = cur.parent
+            ws_root = ws_expanded.resolve()
             home = Path.home().resolve()
             prom = (home / ".prometheus").resolve()
-            if ws_root in (Path("/"), home, prom):
+            cfg = config_dir_path().expanduser().resolve()
+            data = data_dir_path().expanduser().resolve()
+            if ws_root in (Path("/"), home, prom, cfg, data):
                 return None
+            if data not in (prom, cfg) and ws_root.is_relative_to(data):
+                return None
+            for state_root in (prom, cfg):
+                if ws_root.is_relative_to(state_root):
+                    rel = ws_root.relative_to(state_root)
+                    if len(rel.parts) < 2 or rel.parts[0] != "bots":
+                        return None
             return ws_root
         except (OSError, ValueError, RuntimeError):
             return None

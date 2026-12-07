@@ -199,6 +199,18 @@ class KlingVideoTool(BaseTool):
         arguments: VideoGenerateInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
+        # Bot owner-state isolation (WP-X.48): video_generate always writes
+        # rendered clips into the owner's ~/.prometheus/cache/videos/ store.
+        from prometheus.engine.tool_context import is_bot_run_context
+
+        if is_bot_run_context():
+            return ToolResult(
+                output=(
+                    "Bot write denied: video_generate writes to the owner's media "
+                    "cache (~/.prometheus/cache/videos/) and is disabled in bot runs."
+                ),
+                is_error=True,
+            )
         cfg = _video_config(context)
         kling = cfg.get("kling", {}) or {}
 

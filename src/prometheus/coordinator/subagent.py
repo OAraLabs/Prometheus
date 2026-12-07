@@ -146,15 +146,46 @@ class SubagentSpawner:
             bot_run_context,
             is_bot_run_context,
         )
-        from prometheus.memory.session_kind import bot_session_id
+        from prometheus.memory.session_kind import (
+            bot_id_from_session,
+            bot_session_id,
+            is_bot_session,
+        )
 
-        in_bot_run = is_bot_run_context()
+        parent_is_bot = is_bot_session(parent_session_id)
+        parent_bot_id = bot_id_from_session(parent_session_id)
+        in_bot_run = is_bot_run_context() or parent_is_bot
         child_bot_id: str | None = None
         child_bot_session_id: str | None = None
         child_bot_scope = None
         child_bot_extra_critical = None
         if in_bot_run:
-            child_bot_id = active_bot_id()
+            ambient_bot_id = active_bot_id()
+            if parent_is_bot and parent_bot_id is None:
+                logger.warning("Refusing subagent spawn from malformed parent bot session %r", parent_session_id)
+                return SubagentResult(
+                    agent_id=agent_id,
+                    agent_type=agent_type,
+                    text="",
+                    turns=0,
+                    success=False,
+                    error="Refused: malformed bot parent_session_id cannot spawn subagents (fail-closed).",
+                )
+            if ambient_bot_id is not None and parent_bot_id is not None and ambient_bot_id != parent_bot_id:
+                logger.warning(
+                    "Refusing subagent spawn with mismatched bot identity (ambient=%r, parent=%r)",
+                    ambient_bot_id,
+                    parent_bot_id,
+                )
+                return SubagentResult(
+                    agent_id=agent_id,
+                    agent_type=agent_type,
+                    text="",
+                    turns=0,
+                    success=False,
+                    error="Refused: mismatched bot identity between run context and parent_session_id (fail-closed).",
+                )
+            child_bot_id = ambient_bot_id or parent_bot_id
             if child_bot_id is None:
                 logger.warning("Refusing subagent spawn from malformed bot run context")
                 return SubagentResult(
@@ -167,6 +198,16 @@ class SubagentSpawner:
                 )
             child_bot_session_id = bot_session_id(child_bot_id, f"sub-{agent_id}")
             child_bot_scope = active_bot_memory_scope()
+            if child_bot_scope is not None and child_bot_scope.safe_workspace_root() is None:
+                logger.warning("Refusing subagent spawn for bot %r with unsafe workspace", child_bot_id)
+                return SubagentResult(
+                    agent_id=agent_id,
+                    agent_type=agent_type,
+                    text="",
+                    turns=0,
+                    success=False,
+                    error="Refused: bot workspace failed safety validation for subagent spawn (fail-closed).",
+                )
             child_bot_extra_critical = RUN_EXTRA_CRITICAL.get()
 
         # The id this subagent's telemetry rows are filed under (WP-X.21 T4):

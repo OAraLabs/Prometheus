@@ -2062,6 +2062,7 @@ def outside_agent_wrap_argv(
     runtime_dirs = tuple(p.resolve() for p in _outside_agent_runtime_dirs() if p.exists())
     home_resolved = Path.home().resolve()
     kept_rebinds: list[Path] = []
+    rebind_expanded_map: dict[Path, Path] = {}
     for raw in rebind_writable:
         expanded = Path(raw).expanduser()
         if expanded.is_symlink():
@@ -2075,22 +2076,43 @@ def outside_agent_wrap_argv(
             raise ValueError(f"refusing to rebind runtime directory writable: {resolved}")
         if resolved not in kept_rebinds:
             kept_rebinds.append(resolved)
+            rebind_expanded_map[resolved] = expanded
+    kept_rebinds.sort(key=lambda p: (len(p.parts), str(p)))
 
     # Shallowest hidden directories first; skip any directory already inside an
-    # earlier hidden ancestor so we never attempt to mkdir inside a read-only tmpfs.
-    # For any rebind_writable descendant under a hidden ancestor, bind it AFTER
+    # earlier hidden ancestor UNLESS it sits inside a rebind_writable submount
+    # (so a nested hidden dir inside a rebound workspace is still hidden!).
+    # For any rebind_writable descendant under a hidden ancestor, verify zero
+    # intermediate symlinks between the ancestor and target, then bind it AFTER
     # mounting the empty --tmpfs and BEFORE --remount-ro so bwrap can create
     # intermediate parent dirs inside the tmpfs and leave the ancestor read-only
     # while the bot's workspace submount remains writable.
     dir_candidates.sort(key=lambda p: (len(p.parts), str(p)))
     kept_dirs: list[Path] = []
     for candidate in dir_candidates:
-        if any(candidate == parent or candidate.is_relative_to(parent) for parent in kept_dirs):
+        if any(
+            (candidate == parent or candidate.is_relative_to(parent))
+            and not any(rb.is_relative_to(parent) and candidate.is_relative_to(rb) for rb in kept_rebinds)
+            for parent in kept_dirs
+        ):
             continue
         if any(rb == candidate for rb in kept_rebinds):
             raise ValueError(f"refusing to rebind hidden directory itself: {candidate}")
         kept_dirs.append(candidate)
         nested_rebinds = [rb for rb in kept_rebinds if rb.is_relative_to(candidate)]
+        for rb in nested_rebinds:
+            cur = rebind_expanded_map[rb]
+            while cur != cur.parent:
+                if cur.is_symlink():
+                    raise ValueError(
+                        f"refusing to rebind path with symlink component {cur} under hidden directory {candidate}"
+                    )
+                try:
+                    if cur.resolve() == candidate:
+                        break
+                except OSError:
+                    break
+                cur = cur.parent
         wrapped += ["--tmpfs", str(candidate)]
         for rb in nested_rebinds:
             wrapped += ["--bind", str(rb), str(rb)]

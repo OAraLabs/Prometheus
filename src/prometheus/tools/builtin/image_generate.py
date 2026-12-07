@@ -235,9 +235,9 @@ class ImageGenerateTool(BaseTool):
         arguments: ImageGenerateInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
-        # Bot owner-state isolation (WP-X.48): when output_path is omitted,
-        # image_generate writes to ~/.prometheus/cache/images/ (owner state).
-        if arguments.output_path is None:
+        # Bot owner-state isolation (WP-X.48): when output_path is omitted or
+        # blank, image_generate writes to ~/.prometheus/cache/images/ (owner state).
+        if not (arguments.output_path or "").strip():
             from prometheus.engine.tool_context import is_bot_run_context
 
             if is_bot_run_context():

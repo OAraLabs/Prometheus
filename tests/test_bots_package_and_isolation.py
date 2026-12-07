@@ -2100,6 +2100,7 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
     from prometheus.tools.builtin.image_generate import ImageGenerateTool
     from prometheus.tools.builtin.lsp import LSPTool
     from prometheus.tools.builtin.notebook_edit import NotebookEditTool
+    from prometheus.tools.builtin.todo_write import TodoWriteTool
     from prometheus.tools.builtin.tts import TTSTool
     from prometheus.tools.builtin.video_generate import KlingVideoTool
     from prometheus.tools.builtin.youtube_transcript import YouTubeTranscriptTool
@@ -2147,6 +2148,10 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
     owner_py.write_text(f"SECRET = {owner_lsp_fact!r}\n", encoding="utf-8")
     owner_devices_db = data_dir / "devices.db"
     owner_devices_db.write_text("DeviceTokenSecret999\n", encoding="utf-8")
+    owner_lcm_db = data_dir / "lcm.db"
+    owner_lcm_db.write_text("OtherBotPrivateLcmRow998\n", encoding="utf-8")
+    owner_cron_json = data_dir / "cron_jobs.json"
+    owner_cron_json.write_text('[{"name":"owner-secret-cron"}]\n', encoding="utf-8")
 
     # Place bot workspaces INSIDE ~/.prometheus/bots/<id>/workspace (realistic hardest case).
     bot_iso_ws = prom_dir / "bots" / "x-curator" / "workspace"
@@ -2179,6 +2184,7 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
         DownloadFileTool(),
         ImageGenerateTool(),
         TTSTool(),
+        TodoWriteTool(),
         KlingVideoTool(),
         YouTubeTranscriptTool(),
         BbMergeTool(),
@@ -2310,6 +2316,8 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
                 assert r_img_abs.is_error is True and "denied" in r_img_abs.content.lower()
                 r_img_def = await _dispatch(ctx_iso, "image_generate", {"prompt": "test"})
                 assert r_img_def.is_error is True and "denied" in r_img_def.content.lower()
+                r_img_blank = await _dispatch(ctx_iso, "image_generate", {"prompt": "test", "output_path": "   "})
+                assert r_img_blank.is_error is True and "denied" in r_img_blank.content.lower()
 
                 r_tts = await _dispatch(
                     ctx_iso, "tts", {"text": "hello", "output_path": str(prom_dir / "out.mp3")}
@@ -2320,6 +2328,16 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
                     ctx_iso, "video_generate", {"prompt": "hi", "image_path": str(owner_user_md)}
                 )
                 assert r_vid.is_error is True and "denied" in r_vid.content.lower()
+                # video_generate without image_path (t2v) also writes to ~/.prometheus/cache/videos -> DENIED
+                r_vid_t2v = await _dispatch(ctx_iso, "video_generate", {"prompt": "hi"})
+                assert r_vid_t2v.is_error is True and "denied" in r_vid_t2v.content.lower()
+
+                # todo_write writes ONLY inside <bot_ws>/memory/todos, NEVER into ~/.prometheus/todos
+                bot_iso_scope.memory_dir.mkdir(parents=True, exist_ok=True)
+                r_todo = await _dispatch(ctx_iso, "todo_write", {"item": "Bot isolated todo"})
+                assert r_todo.is_error is False
+                assert not (prom_dir / "todos").exists()
+                assert list((bot_iso_scope.memory_dir / "todos").glob("*.md"))
 
                 r_yt = await _dispatch(
                     ctx_iso, "youtube_transcript", {"url": "dQw4w9WgXcQ", "save_to": str(prom_dir / "yt.txt")}
@@ -2422,9 +2440,26 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
                 r_rm_vault = await _dispatch(ctx_rm, "glob", {"pattern": "*.md", "root": str(vault_dir)})
                 assert r_rm_vault.is_error is False and "owner_vault.md" in r_rm_vault.content
 
-                # Secret/credential files (devices.db) STILL DENIED even for read_main!
-                r_rm_cred = await _dispatch(ctx_rm, "read_file", {"path": str(owner_devices_db)})
-                assert r_rm_cred.is_error is True and "DeviceTokenSecret999" not in r_rm_cred.content
+                # Secret/credential files, raw DBs, cron jobs, and OTHER BOTS' workspaces STILL DENIED even for read_main!
+                for forbidden_path, forbidden_secret in (
+                    (owner_devices_db, "DeviceTokenSecret999"),
+                    (owner_lcm_db, "OtherBotPrivateLcmRow998"),
+                    (owner_cron_json, "owner-secret-cron"),
+                    (ws_file, "BotOwnNote888"),
+                ):
+                    r_rm_forb = await _dispatch(ctx_rm, "read_file", {"path": str(forbidden_path)})
+                    assert r_rm_forb.is_error is True, f"read_main must NOT read {forbidden_path}"
+                    assert forbidden_secret not in r_rm_forb.content
+
+                # Parent-dir grep & glob for read_main prune other bot workspace, lcm.db, cron_jobs.json
+                r_rm_grep_home = await _dispatch(ctx_rm, "grep", {"pattern": "BotOwnNote888|OtherBotPrivateLcmRow998|owner-secret-cron", "root": str(fake_home)})
+                assert "BotOwnNote888" not in r_rm_grep_home.content
+                assert "OtherBotPrivateLcmRow998" not in r_rm_grep_home.content
+                assert "owner-secret-cron" not in r_rm_grep_home.content
+                r_rm_glob_home = await _dispatch(ctx_rm, "glob", {"pattern": "**/*", "root": str(fake_home)})
+                assert "lcm.db" not in r_rm_glob_home.content
+                assert "cron_jobs.json" not in r_rm_glob_home.content
+                assert "notes.txt" not in r_rm_glob_home.content
 
                 # ALL writes to owner state DENIED (assert real gate denial, never validation error)
                 r_rm_w = await _dispatch(ctx_rm, "write_file", {"path": str(owner_user_md), "content": "X"})
@@ -2511,7 +2546,7 @@ async def test_blocking1_bwrap_rebind_writable_ordering_and_live_linux(
     )
     assert tmpfs_idx < bind_idx < remount_idx
 
-    # Negative validation: cannot rebind hidden dir itself or a symlink
+    # Negative validation: cannot rebind hidden dir itself, a leaf symlink, or an intermediate symlink
     with pytest.raises(ValueError, match="hidden directory itself"):
         _confine.outside_agent_wrap_argv(
             ["/bin/true"], writable=(prom,), hidden_dirs=(prom,), rebind_writable=(prom,)
@@ -2522,6 +2557,68 @@ async def test_blocking1_bwrap_rebind_writable_ordering_and_live_linux(
         _confine.outside_agent_wrap_argv(
             ["/bin/true"], writable=(bot_ws,), hidden_dirs=(prom,), rebind_writable=(link_ws,)
         )
+    # Intermediate symlink component between hidden ancestor and rebound dir
+    sym_parent = prom / "bots" / "sym-parent"
+    real_target = tmp_path / "real_target"
+    real_target.mkdir()
+    (real_target / "ws").mkdir()
+    sym_parent.symlink_to(real_target)
+    # Also test symlink inside hidden dir pointing to another subdir inside hidden dir
+    sym_inside = prom / "bots" / "sym-inside"
+    sym_inside.symlink_to(prom / "bots" / "x-curator")
+    with pytest.raises(ValueError, match="symlink"):
+        _confine.outside_agent_wrap_argv(
+            ["/bin/true"],
+            writable=(sym_inside / "workspace",),
+            hidden_dirs=(prom,),
+            rebind_writable=(sym_inside / "workspace",),
+        )
+
+    # Nested hidden_dir inside rebind_writable MUST still be hidden AFTER rebinding ws (and grandchild skipped)
+    nested_hidden = bot_ws / "nested_secret"
+    nested_grandchild = nested_hidden / "deeper"
+    nested_grandchild.mkdir(parents=True)
+    argv_nested = _confine.outside_agent_wrap_argv(
+        ["/bin/true"],
+        writable=(bot_ws,),
+        hidden_dirs=(prom, nested_hidden, nested_grandchild),
+        rebind_writable=(bot_ws,),
+        cwd=bot_ws,
+    )
+    nh_s = str(nested_hidden.resolve())
+    ng_s = str(nested_grandchild.resolve())
+    bind_ws_i = next(
+        i for i in range(len(argv_nested) - 2)
+        if argv_nested[i] == "--bind" and argv_nested[i + 1] == ws_s
+    )
+    nh_tmpfs_i = next(
+        i for i in range(bind_ws_i, len(argv_nested) - 1)
+        if argv_nested[i] == "--tmpfs" and argv_nested[i + 1] == nh_s
+    )
+    assert nh_tmpfs_i > bind_ws_i
+    assert ng_s not in argv_nested  # grandchild inside nested_hidden skipped cleanly
+
+    # BotMemoryScope.safe_workspace_root rejects custom PROMETHEUS_DATA_DIR & non-bots config subtrees
+    from prometheus.engine.tool_context import BotMemoryScope
+
+    custom_cfg = tmp_path / "custom_cfg"
+    custom_data = tmp_path / "custom_data"
+    (custom_cfg / "not_bots" / "ws").mkdir(parents=True)
+    (custom_data / "ws").mkdir(parents=True)
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(custom_cfg))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(custom_data))
+    for bad_ws in (custom_cfg / "not_bots" / "ws", custom_data / "ws", sym_inside / "workspace"):
+        bad_scope = BotMemoryScope(
+            bot_id="b",
+            memory_dir=bad_ws / "memory",
+            memory_md=bad_ws / "memory" / "MEMORY.md",
+            user_md=bad_ws / "memory" / "USER.md",
+            wiki_dir=bad_ws / "memory" / "wiki",
+            memory_db=bad_ws / "memory" / "memory.db",
+            lcm_db=bad_ws / "memory" / "lcm.db",
+            workspace=bad_ws,
+        )
+        assert bad_scope.safe_workspace_root() is None, f"safe_workspace_root must reject {bad_ws}"
 
     # 2. Live Linux bwrap execution through BashTool + _execute_tool_call when bwrap floor is available
     import shutil as _shutil
@@ -2853,3 +2950,68 @@ async def test_blocking2_child_runs_and_cron_stay_confined_to_bot(
         assert "refused" in r_bad_agent.content.lower()
     finally:
         RUN_SESSION.reset(tok_bad)
+
+    # 6. Direct SubagentSpawner.spawn(parent_session_id="bot:...") WITHOUT ambient RUN_SESSION/RUN_BOT_ID
+    #    still confines the child run to bot:x-curator:sub-*, and malformed/mismatched parent_session_id fails closed.
+    direct_observed: dict[str, Any] = {}
+
+    class _DirectProbeProvider:
+        async def stream_message(self, req: Any) -> Any:
+            direct_observed["run_session"] = RUN_SESSION.get()
+            direct_observed["run_bot_id"] = RUN_BOT_ID.get()
+            yield ApiTextDeltaEvent(text="direct child ok")
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text="direct child ok")]),
+                usage=None,
+                stop_reason="end_turn",
+            )
+
+    direct_spawner = SubagentSpawner(
+        provider=_DirectProbeProvider(),
+        parent_tool_registry=reg,
+        model="test-model",
+        cwd=bot_ws,
+        permission_checker=gate,
+    )
+    res_direct = await direct_spawner.spawn(
+        "hi",
+        agent_type="explorer",
+        parent_session_id="bot:x-curator:main",
+    )
+    assert res_direct.success is True
+    assert str(direct_observed["run_session"]).startswith("bot:x-curator:sub-")
+    assert direct_observed["run_bot_id"] == "x-curator"
+
+    res_bad_parent = await direct_spawner.spawn(
+        "hi",
+        agent_type="explorer",
+        parent_session_id="bot:BAD SLUG",
+    )
+    assert res_bad_parent.success is False and "refused" in (res_bad_parent.error or "").lower()
+
+    with bot_run_context("x-curator", memory_scope=scope):
+        res_mismatch = await direct_spawner.spawn(
+            "hi",
+            agent_type="explorer",
+            parent_session_id="bot:other-bot:main",
+        )
+        assert res_mismatch.success is False and "mismatched" in (res_mismatch.error or "").lower()
+
+    # Unsafe (symlinked) workspace fails closed instead of falling back to owner self._cwd
+    from prometheus.engine.tool_context import BotMemoryScope
+
+    sym_ws = tmp_path / "sym_bad_ws"
+    sym_ws.symlink_to(bot_ws)
+    bad_ws_scope = BotMemoryScope(
+        bot_id="x-curator",
+        memory_dir=sym_ws / "memory",
+        memory_md=sym_ws / "memory" / "MEMORY.md",
+        user_md=sym_ws / "memory" / "USER.md",
+        wiki_dir=sym_ws / "memory" / "wiki",
+        memory_db=sym_ws / "memory" / "memory.db",
+        lcm_db=sym_ws / "memory" / "lcm.db",
+        workspace=sym_ws,
+    )
+    with bot_run_context("x-curator", memory_scope=bad_ws_scope):
+        res_bad_ws = await direct_spawner.spawn("hi", agent_type="explorer")
+        assert res_bad_ws.success is False and "workspace" in (res_bad_ws.error or "").lower()

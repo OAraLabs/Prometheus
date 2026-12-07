@@ -309,6 +309,51 @@ def bot_owner_state_entries() -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def bot_read_main_allowed_targets() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Explicit read-only owner surfaces accessible to internal ``memory: read_main`` bots.
+
+    Returns ``(allowed_files, allowed_dirs)`` covering ONLY main ``MEMORY.md``,
+    ``USER.md``, the main wiki subtree, and the Brain Vault subtree — never
+    other bots' workspaces (``~/.prometheus/bots/<other>/...``), raw SQLite
+    stores (``data/lcm.db``, ``data/tasks.db``, ``data/devices.db``), cron
+    files, or owner todos.
+    """
+    from prometheus.config.paths import get_vault_root, get_wiki_root
+
+    files: list[Path] = []
+    for base in (config_dir_path(), Path.home() / ".prometheus"):
+        for fname in ("MEMORY.md", "USER.md"):
+            try:
+                p = (Path(base).expanduser() / fname).resolve()
+                if p not in files:
+                    files.append(p)
+            except OSError:
+                continue
+
+    dirs: list[Path] = []
+    for getter in (get_wiki_root, get_vault_root):
+        try:
+            root = getter()
+            if root is not None:
+                p = Path(root).expanduser().resolve()
+                if p not in dirs:
+                    dirs.append(p)
+        except Exception:
+            continue
+    return tuple(files), tuple(dirs)
+
+
+def _is_bot_read_main_allowed(
+    resolved: Path,
+    allowed_files: Sequence[Path],
+    allowed_dirs: Sequence[Path],
+) -> bool:
+    """Return True iff *resolved* is one of the explicit read-only main-memory surfaces."""
+    if resolved in allowed_files:
+        return True
+    return any(resolved == d or resolved.is_relative_to(d) for d in allowed_dirs)
+
+
 def is_bot_owner_state_path(
     file_path: str | Path,
     entries: Sequence[str],
@@ -317,11 +362,34 @@ def is_bot_owner_state_path(
     """Return the matched owner-state entry if *file_path* lies in owner state outside *scope*'s workspace."""
     try:
         resolved = Path(file_path).expanduser().resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return "<unresolvable>"
     if scope is not None and scope.contains_workspace_path(resolved):
         return None
     return denying_entry(str(resolved), entries)
+
+
+def is_bot_read_denied_path(
+    file_path: str | Path,
+    entries: Sequence[str],
+    scope: Any | None,
+    *,
+    allow_read_main: bool = False,
+    read_main_files: Sequence[Path] = (),
+    read_main_dirs: Sequence[Path] = (),
+) -> str | None:
+    """Fast per-path read check for bot runs (used by ``bot_owner_state_denial`` and tree walks)."""
+    matched = is_bot_owner_state_path(file_path, entries, scope)
+    if matched is None:
+        return None
+    if allow_read_main:
+        try:
+            resolved = Path(file_path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return "<unresolvable>"
+        if _is_bot_read_main_allowed(resolved, read_main_files, read_main_dirs):
+            return None
+    return matched
 
 
 def bot_owner_state_denial(file_path: str | Path, *, writes: bool) -> str | None:
@@ -331,8 +399,11 @@ def bot_owner_state_denial(file_path: str | Path, *, writes: bool) -> str | None
     * Paths resolving strictly inside the active bot's validated workspace return ``None``.
     * Paths under :func:`bot_owner_state_entries`:
       - Writes are ALWAYS denied (even for ``read_main`` bots — no bot ever writes owner state).
-      - Reads are denied unless ``bot_can_read_main_memory()`` is True (internal ``read_main``
-        bots; secret/credential files remain denied by the gate's normal ``_check_denied_path``).
+      - Reads are denied for isolated bots, and for ``read_main`` bots are allowed ONLY on
+        explicit main-memory surfaces (:func:`bot_read_main_allowed_targets`: ``MEMORY.md``,
+        ``USER.md``, main wiki, Brain Vault). Other bots' workspaces, ``data/lcm.db``,
+        ``data/tasks.db``, ``data/cron_jobs.json``, ``todos/``, and secret/credential files
+        remain denied.
     * Malformed or unscoped bot runs fail closed (``active_bot_memory_scope() is None``).
     """
     from prometheus.engine.tool_context import (
@@ -344,20 +415,31 @@ def bot_owner_state_denial(file_path: str | Path, *, writes: bool) -> str | None
     if not is_bot_run_context():
         return None
     scope = active_bot_memory_scope()
-    matched = is_bot_owner_state_path(file_path, bot_owner_state_entries(), scope)
-    if matched is None:
-        return None
+    entries = bot_owner_state_entries()
     if writes:
+        matched = is_bot_owner_state_path(file_path, entries, scope)
+        if matched is None:
+            return None
         return (
             f"Bot write denied: {file_path} is inside owner state ({matched!r}); "
             f"bots may only write inside their own workspace"
         )
-    if not bot_can_read_main_memory():
-        return (
-            f"Bot read denied: {file_path} is inside owner state ({matched!r}); "
-            f"isolated bots cannot read owner memory, wiki, vault, or config state"
-        )
-    return None
+    allow_rm = bot_can_read_main_memory()
+    rm_files, rm_dirs = bot_read_main_allowed_targets() if allow_rm else ((), ())
+    matched = is_bot_read_denied_path(
+        file_path,
+        entries,
+        scope,
+        allow_read_main=allow_rm,
+        read_main_files=rm_files,
+        read_main_dirs=rm_dirs,
+    )
+    if matched is None:
+        return None
+    return (
+        f"Bot read denied: {file_path} is inside owner state ({matched!r}); "
+        f"bots cannot read owner state or other bots' workspaces"
+    )
 
 # Tools that are always safe for read-only classification
 _READONLY_TOOLS: frozenset[str] = frozenset(
