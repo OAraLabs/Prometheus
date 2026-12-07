@@ -30,9 +30,10 @@ or whenever a tool in ``TOOL_PATH_PARAM`` is missing from ``PATH_SCOPED_TOOLS``.
 
 from __future__ import annotations
 
-#: Tools that read or write main memory / wiki / LCM / vault / session & task listings
+#: Tools that read or write main memory / wiki / LCM / vault / audit / session & task listings
 #: and MUST enforce bot context isolation in code.
 MAIN_MEMORY_TOOLS: frozenset[str] = frozenset({
+    "audit_query",
     "lcm_describe",
     "lcm_expand",
     "lcm_expand_query",
@@ -91,9 +92,8 @@ MEMORY_NEUTRAL_TOOLS: frozenset[str] = frozenset({
     "dashboard",
     "web_fetch",
     "web_search",
-    # Discovery, skills, diagnostics, symbiote, MCP, audit
+    # Discovery, skills, diagnostics, symbiote, MCP
     "anatomy",
-    "audit_query",
     "github_search",
     "mcp_status",
     "sentinel_status",
