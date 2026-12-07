@@ -222,3 +222,124 @@ def test_a_real_subprocess_survives_one_bad_request_line(tmp_path: Path):
     assert good is not None
     assert good["reason"] == "act.defer"
     tp.close()
+
+
+def test_subprocess_env_scrubs_daemon_secrets(tmp_path: Path, monkeypatch):
+    """Pillar subprocess inherits only the minimal env allowlist — never
+    PROMETHEUS_API_TOKEN, LLM keys, or other daemon secrets."""
+    monkeypatch.setenv("PROMETHEUS_API_TOKEN", "secret-prom-token-123")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret-456")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret-789")
+
+    env_pillar = _write_pillar(
+        tmp_path,
+        "env_check.py",
+        """
+import json, os, sys
+print(json.dumps({"hello": "hooks/1.0", "package": "env_check", "version": "0.1", "backend": {"name": "env"}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    leaked = [k for k in ("PROMETHEUS_API_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY") if k in os.environ]
+    print(json.dumps({
+        "id": msg["id"],
+        "decision": {
+            "abstain": False,
+            "choice": "leaked:" + ",".join(leaked) if leaked else "clean",
+            "confidence": 1.0,
+            "reason": "env.check",
+            "model": {"name": "env", "version": "1"},
+        },
+    }), flush=True)
+""",
+    )
+    tp = shadow.SubprocessTransport([sys.executable, str(env_pillar)])
+    try:
+        reply = tp.consult(_request(), 5.0)
+        assert reply is not None
+        assert reply["choice"] == "clean", f"daemon secrets leaked into pillar env: {reply}"
+    finally:
+        tp.close()
+
+
+def test_oversized_stdout_line_rejected_without_oom(tmp_path: Path):
+    """A pillar emitting an oversized line (> _MAX_LINE_BYTES without newline) is
+    rejected cleanly without hanging or OOMing, and triggers the crash-loop guard."""
+    huge_pillar = _write_pillar(
+        tmp_path,
+        "huge.py",
+        """
+import json, sys
+print(json.dumps({"hello": "hooks/1.0", "package": "huge", "version": "0.1", "backend": {"name": "huge"}}), flush=True)
+for _ in sys.stdin:
+    sys.stdout.write("A" * 400000)
+    sys.stdout.flush()
+    sys.exit(0)
+""",
+    )
+    tp = shadow.SubprocessTransport([sys.executable, str(huge_pillar)])
+    try:
+        assert tp.consult(_request(), 2.0) is None
+        assert tp.consult(_request(), 2.0) is None
+        assert tp._disabled is True
+    finally:
+        tp.close()
+
+
+def test_intermittent_crash_loop_trips_sliding_window_guard(tmp_path: Path):
+    """Even a pillar that answers one consult and crashes on the next (resetting
+    consecutive deaths) still trips the sliding-window crash-loop guard and stops
+    being respawned."""
+    alt_pillar = _write_pillar(
+        tmp_path,
+        "alt.py",
+        """
+import json, sys
+print(json.dumps({"hello": "hooks/1.0", "package": "alt", "version": "0.1", "backend": {"name": "alt"}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["request"].get("fail"):
+        sys.stdout.write("[]\\n")
+        sys.stdout.flush()
+    else:
+        print(json.dumps({
+            "id": msg["id"],
+            "decision": {"abstain": True, "choice": "auto", "confidence": 0.5, "reason": "ok", "model": {"name": "alt", "version": "1"}},
+        }), flush=True)
+""",
+    )
+    tp = shadow.SubprocessTransport([sys.executable, str(alt_pillar)])
+    try:
+        for _ in range(shadow._WINDOW_FAILURE_LIMIT):
+            assert tp.consult(_request(), 2.0) is not None
+            assert tp.consult({**_request(), "fail": True}, 2.0) is None
+        assert tp._disabled is True
+        # Once disabled, even a healthy request returns None without respawning.
+        assert tp.consult(_request(), 2.0) is None
+    finally:
+        tp.close()
+
+
+def test_close_is_bounded_even_with_full_slow_queue(tmp_path: Path):
+    """ShadowSeam.close() enforces a strict shutdown budget and never blocks
+    daemon shutdown for minutes on a full slow queue."""
+    import time
+
+    class _SlowTransport(shadow.Transport):
+        def consult(self, payload, timeout_s):
+            time.sleep(min(timeout_s, 0.4))
+            return {"abstain": True, "choice": "auto", "confidence": 0.5, "reason": "slow", "model": {"name": "s", "version": "1"}}
+
+    db = tmp_path / "telemetry.db"
+    seam = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True, command=("slow",), db_path=db, timeout_s=1.0, max_queue=64
+        ),
+        transport=_SlowTransport(),
+        recorder=shadow._Recorder(db),
+    )
+    for i in range(25):
+        seam.enqueue(_request(), {"event": "before_model_call", "round_index": i})
+    t0 = time.perf_counter()
+    seam.close()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 4.0, f"ShadowSeam.close() hung for {elapsed:.2f}s on slow queue"

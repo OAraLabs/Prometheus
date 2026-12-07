@@ -14,6 +14,7 @@ Demonstrated against a real ``run_loop``:
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -92,33 +93,49 @@ def _context(seam: Any) -> tuple[LoopContext, _ToolThenText]:
     return ctx, provider
 
 
-def _drain(ctx: LoopContext) -> None:
+def _drain(ctx: LoopContext) -> list[str]:
+    events: list[str] = []
+
     async def go() -> None:
-        async for _ in run_loop(ctx, [ConversationMessage.from_user_text("run a command")]):
-            pass
+        async for ev, _usage in run_loop(ctx, [ConversationMessage.from_user_text("run a command")]):
+            events.append(f"{type(ev).__name__}:{getattr(ev, 'text', getattr(ev, 'tool_name', ''))}")
 
     asyncio.run(go())
+    return events
 
 
-def _requests_signature(provider: _ToolThenText) -> list[dict[str, Any]]:
-    sig = []
-    for r in provider.requests:
-        sig.append(
-            {
-                "model": r.model,
-                "tool_choice": r.tool_choice,
-                "tools": sorted(
-                    (t.get("name") or (t.get("function") or {}).get("name") or "")
-                    for t in (r.tools or [])
-                ),
-                "suppress_tools": r.suppress_tools,
-                "messages": [
-                    [b.type for b in (m.content if isinstance(m.content, list) else [])]
-                    for m in r.messages
-                ],
-            }
-        )
-    return sig
+def _serialize_request(r: ApiMessageRequest) -> bytes:
+    """Canonical byte representation of an entire ApiMessageRequest sent to the provider."""
+    msgs = []
+    for m in r.messages:
+        blocks = []
+        if isinstance(m.content, list):
+            for b in m.content:
+                blocks.append({
+                    "type": b.type,
+                    "text": getattr(b, "text", None),
+                    "name": getattr(b, "name", None),
+                    "input": getattr(b, "input", None),
+                    "content": getattr(b, "content", None),
+                    "is_error": getattr(b, "is_error", None),
+                })
+        else:
+            blocks.append({"raw": str(m.content)})
+        msgs.append({"role": m.role, "blocks": blocks})
+    payload = {
+        "model": r.model,
+        "system_prompt": r.system_prompt,
+        "max_tokens": r.max_tokens,
+        "tool_choice": r.tool_choice,
+        "suppress_tools": r.suppress_tools,
+        "tools": r.tools,
+        "messages": msgs,
+    }
+    return json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+
+
+def _requests_bytes(provider: _ToolThenText) -> list[bytes]:
+    return [_serialize_request(r) for r in provider.requests]
 
 
 def _rows(db: Path) -> list[sqlite3.Row]:
@@ -136,22 +153,21 @@ def _rows(db: Path) -> list[sqlite3.Row]:
 
 def test_seam_on_and_off_send_byte_identical_requests(tmp_path: Path):
     off_ctx, off_provider = _context(None)
-    _drain(off_ctx)
+    off_events = _drain(off_ctx)
 
     # Even when the pillar actively advises "none" (non-abstain), the seam is
     # observe-only and MUST NEVER mutate the model request.
     db = tmp_path / "telemetry.db"
-    tp = _StubTransport(
-        reply={
-            "abstain": False,
-            "choice": "none",
-            "confidence": 0.99,
-            "reason": "act.no_tool",
-            "point": "tool_choice",
-            "table_id": "t",
-            "model": {"name": "instinct.act-or-abstain", "version": "0.1.0+stub"},
-        }
-    )
+    advised_reply = {
+        "abstain": False,
+        "choice": "none",
+        "confidence": 0.99,
+        "reason": "act.no_tool",
+        "point": "tool_choice",
+        "table_id": "t",
+        "model": {"name": "instinct.act-or-abstain", "version": "0.1.0+stub"},
+    }
+    tp = _StubTransport(reply=advised_reply)
     seam = shadow.ShadowSeam(
         config=shadow.ShadowConfig(
             enabled=True, command=("stub",), db_path=db, timeout_s=1.0, max_queue=64
@@ -160,18 +176,22 @@ def test_seam_on_and_off_send_byte_identical_requests(tmp_path: Path):
         recorder=shadow._Recorder(db),
     )
     on_ctx, on_provider = _context(seam)
-    _drain(on_ctx)
+    on_events = _drain(on_ctx)
     seam.close()
 
-    off_sig = _requests_signature(off_provider)
-    on_sig = _requests_signature(on_provider)
-    assert len(off_sig) >= 2
-    assert on_sig == off_sig
+    off_bytes = _requests_bytes(off_provider)
+    on_bytes = _requests_bytes(on_provider)
+    assert len(off_bytes) >= 2
+    assert on_bytes == off_bytes
+    assert on_events == off_events
 
-    # Mutation proof: prove the signature check genuinely detects a tool_choice change.
-    mutated = [dict(item) for item in on_sig]
-    mutated[0]["tool_choice"] = "none"
-    assert mutated != off_sig
+    # Mutation proof: if the loop acted on the pillar's reply (applying choice="none"
+    # onto the first ApiMessageRequest), the byte-identical check MUST fail.
+    from dataclasses import replace
+
+    acted_req = replace(on_provider.requests[0], tool_choice=advised_reply["choice"])
+    mutated_bytes = [_serialize_request(acted_req), *on_bytes[1:]]
+    assert mutated_bytes != off_bytes
 
 
 def test_seam_records_one_row_per_auto_round_with_real_facts(tmp_path: Path):
@@ -208,11 +228,27 @@ def test_seam_records_one_row_per_auto_round_with_real_facts(tmp_path: Path):
 
 
 def test_seam_off_records_nothing_and_creates_no_table(tmp_path: Path):
+    """Non-vacuous proof: run_loop writes normal tool telemetry into a real
+    telemetry.db, and with shadow_seam=None the hook_calls table is never created."""
+    from prometheus.telemetry.tracker import ToolCallTelemetry
+
     db = tmp_path / "telemetry.db"
-    ctx, provider = _context(None)
-    _drain(ctx)
-    assert len(provider.requests) >= 2
-    assert not db.exists()
+    tracker = ToolCallTelemetry(db_path=db)
+    try:
+        ctx, provider = _context(None)
+        ctx.telemetry = tracker
+        _drain(ctx)
+        assert len(provider.requests) >= 2
+        assert db.exists(), "telemetry tracker should have created telemetry.db"
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            conn.close()
+        assert "tool_calls" in tables
+        assert "hook_calls" not in tables
+    finally:
+        tracker.close()
 
 
 def test_a_dead_pillar_still_leaves_the_turn_untouched(tmp_path: Path):

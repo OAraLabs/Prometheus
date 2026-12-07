@@ -1725,7 +1725,7 @@ pillars:
     pillar: instinct     # recorded on every hook_calls row (description only)
     timeout_s: 2.0       # per-consult deadline; a miss is recorded, never waited on
     max_queue: 256       # unconsulted requests buffered; a full queue DROPS and counts
-    # db_path: where `hook_calls` rows land (defaults to telemetry.db).
+    db_path: null        # where `hook_calls` rows land (null defaults to telemetry.db)
 
 # Blackboard (coordination pillar) — experimental, off by default. The
 # protocol draft is docs/contracts/blackboard.md.

@@ -1811,16 +1811,20 @@ async def run_loop(
     _shadow_seam_outer = getattr(context, "shadow_seam", None)
     _shadow_calls_token = None
     if _shadow_seam_outer is not None:
-        from prometheus.pillars import shadow as _shadow
+        try:
+            from prometheus.pillars import shadow as _shadow
 
-        _start_msg = messages[0] if messages else None
-        _shadow_trigger = str(getattr(_start_msg, "provenance", "user") or "user")
-        _shadow_goal_empty = (
-            False if ephemeral else (not bool(_human_message_from(messages).strip()))
-        )
-        _shadow_calls_token = _shadow.begin_turn(
-            True, trigger=_shadow_trigger, goal_empty=_shadow_goal_empty
-        )
+            _start_msg = messages[0] if messages else None
+            _shadow_trigger = str(getattr(_start_msg, "provenance", "user") or "user")
+            _shadow_goal_empty = (
+                False if ephemeral else (not bool(_human_message_from(messages).strip()))
+            )
+            _shadow_calls_token = _shadow.begin_turn(
+                True, trigger=_shadow_trigger, goal_empty=_shadow_goal_empty
+            )
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.debug("pillars.shadow: could not open per-turn state", exc_info=True)
+            _shadow_calls_token = None
     # the gate reads the run's messages to warn when an upload it asks about came from content the agent read
     from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MESSAGES_VAR
     _messages_token = _RUN_MESSAGES_VAR.set(messages)

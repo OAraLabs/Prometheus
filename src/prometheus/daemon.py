@@ -1100,12 +1100,21 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # Sprint 4 A3: also exposed to gateway/commands.py for the /health command.
     telemetry = build_daemon_telemetry(config)
 
-    # Pillars shadow seam (hooks/1.0, observe-only). None unless the operator
-    # set pillars.shadow.enabled: true — the usual case, and then nothing is
-    # built: no thread, no subprocess, no hook_calls table.
-    from prometheus.pillars.shadow import build_shadow_seam
+    # Pillars shadow seam (hooks/1.0, observe-only). Off by default: when
+    # pillars.shadow.enabled is not explicitly true, do not even import
+    # prometheus.pillars — zero boot import overhead, no thread, no subprocess,
+    # no hook_calls table.
+    shadow_seam = None
+    _pillars_cfg = config.get("pillars")
+    _shadow_cfg = _pillars_cfg.get("shadow") if isinstance(_pillars_cfg, dict) else None
+    if isinstance(_shadow_cfg, dict) and _shadow_cfg.get("enabled") is True:
+        try:
+            from prometheus.pillars.shadow import build_shadow_seam
 
-    shadow_seam = build_shadow_seam(config)
+            shadow_seam = build_shadow_seam(config)
+        except Exception:
+            logger.warning("pillars.shadow: failed to initialize seam; continuing without it", exc_info=True)
+            shadow_seam = None
 
     # Cost tracker for cloud providers
     cost_tracker = None
@@ -3325,7 +3334,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
 
     if shadow_seam is not None:
         try:
-            shadow_seam.close()
+            await asyncio.to_thread(shadow_seam.close)
         except Exception:
             logger.warning("pillars.shadow: error closing the seam", exc_info=True)
 

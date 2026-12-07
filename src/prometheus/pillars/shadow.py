@@ -34,12 +34,16 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import math
 import os
 import queue
+import shlex
+import signal
 import sqlite3
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +56,63 @@ log = logging.getLogger(__name__)
 CONTRACT = "hooks/1.0"
 #: The one decision point the shadow seam consults today.
 POINT_TOOL_CHOICE = "tool_choice"
+
+#: Hard per-line cap for NDJSON frames from a pillar subprocess (prevents OOM on
+#: noisy/malicious stdout without a newline).
+_MAX_LINE_BYTES = 262_144
+#: Maximum string length stored per pillar-supplied text column in hook_calls.
+_MAX_STR_LEN = 256
+#: Crash-loop guard: two consecutive failed consults OR five failed consults in
+#: any 60-second sliding window disables the transport for the daemon's lifetime.
+_CONSECUTIVE_FAILURE_LIMIT = 2
+_WINDOW_FAILURE_LIMIT = 5
+_WINDOW_SECONDS = 60.0
+#: Total wall-clock budget for ShadowSeam.close() queue drain on daemon shutdown.
+_CLOSE_DRAIN_BUDGET_S = 1.0
+#: Minimal scrubbed environment allowlist for pillar subprocesses (never leaks
+#: PROMETHEUS_API_TOKEN, LLM keys, or gateway bot tokens).
+_SUBPROCESS_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "SHELL",
+    "TERM",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+})
+
+
+def _scrubbed_subprocess_env() -> dict[str, str]:
+    """Minimal safe environment for a local pillar subprocess — zero daemon secrets."""
+    return {k: v for k, v in os.environ.items() if k in _SUBPROCESS_ENV_ALLOWLIST}
+
+
+def _validate_command(raw_cmd: Any) -> tuple[str, ...]:
+    """Parse and validate pillar command argv; returns () on invalid input."""
+    if isinstance(raw_cmd, str):
+        try:
+            parts = tuple(shlex.split(raw_cmd))
+        except ValueError:
+            return ()
+    elif isinstance(raw_cmd, (list, tuple)):
+        if not all(isinstance(c, str) for c in raw_cmd):
+            return ()
+        parts = tuple(raw_cmd)
+    else:
+        return ()
+    if not parts:
+        return ()
+    if any(not p or "\x00" in p for p in parts):
+        return ()
+    if parts[0].startswith("-"):
+        return ()
+    return parts
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,19 +139,45 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
 
     Every key has a literal code default equal to ``config/prometheus.yaml.default``.
     """
-    if not config:
+    if not isinstance(config, Mapping):
         return ShadowConfig()
-    block = (config.get("pillars") or {}).get("shadow") or {}
+    pillars_cfg = config.get("pillars") or {}
+    if not isinstance(pillars_cfg, Mapping):
+        return ShadowConfig()
+    block = pillars_cfg.get("shadow") or {}
+    if not isinstance(block, Mapping):
+        return ShadowConfig()
     enabled = block.get("enabled", False) is True
     raw_cmd = block.get("command", [])
-    if isinstance(raw_cmd, str):
-        command = tuple(raw_cmd.split())
-    elif isinstance(raw_cmd, (list, tuple)):
-        command = tuple(str(c) for c in raw_cmd)
-    else:
-        command = ()
-    db = block.get("db_path")
-    db_path = Path(db).expanduser() if db else None
+    command = _validate_command(raw_cmd)
+    raw_timeout = block.get("timeout_s", 2.0)
+    try:
+        timeout_s = float(raw_timeout)
+    except (TypeError, ValueError):
+        timeout_s = 2.0
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        timeout_s = 2.0
+    raw_max_q = block.get("max_queue", 256)
+    try:
+        max_queue = int(raw_max_q)
+    except (TypeError, ValueError):
+        max_queue = 256
+    if max_queue < 1:
+        max_queue = 1
+    pillar = str(block.get("pillar", "instinct"))
+    db = block.get("db_path", None)
+    if not enabled:
+        # Off by default: return immediately without importing config.paths or
+        # touching the filesystem.
+        return ShadowConfig(
+            enabled=False,
+            command=command,
+            db_path=Path(db).expanduser() if isinstance(db, str) and db.strip() else None,
+            timeout_s=timeout_s,
+            max_queue=max_queue,
+            pillar=pillar,
+        )
+    db_path = Path(db).expanduser() if isinstance(db, str) and db.strip() else None
     if db_path is None:
         try:
             from prometheus.config.paths import get_config_dir
@@ -99,12 +186,12 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
         except Exception:  # pragma: no cover - path resolution should not fail
             db_path = None
     return ShadowConfig(
-        enabled=enabled,
+        enabled=True,
         command=command,
         db_path=db_path,
-        timeout_s=float(block.get("timeout_s", 2.0)),
-        max_queue=int(block.get("max_queue", 256)),
-        pillar=str(block.get("pillar", "instinct")),
+        timeout_s=timeout_s,
+        max_queue=max_queue,
+        pillar=pillar,
     )
 
 
@@ -121,23 +208,76 @@ class Transport:
         pass
 
 
+def _kill_proc_group(proc: subprocess.Popen[bytes], *, graceful: bool) -> None:
+    """Stop a pillar process and its entire process group, closing pipes cleanly."""
+    pgid: int | None = None
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = None
+
+    for stream in (proc.stdin, proc.stdout):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    if graceful and proc.poll() is None:
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    if proc.poll() is None:
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    elif pgid is not None:
+        # Even if the leader exited, ensure grandchildren in the group do not linger.
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 class SubprocessTransport(Transport):
     """A long-lived pillar process speaking NDJSON over its stdio.
 
     One line per request, one line per reply, matched on the request's ``id``.
-    The process is started lazily on the first consult and restarted once if it
-    dies mid-run; a second consecutive failed consult disables the transport
-    for the life of the seam (a crash-looping pillar must not spin).
+    The process is started lazily on the first consult in its own process group
+    with a scrubbed environment (zero daemon secrets). A crash-looping pillar
+    (2 consecutive failed consults or 5 failures in 60 s) disables the transport
+    for the life of the daemon.
     """
 
     def __init__(self, command: Sequence[str], *, env: Mapping[str, str] | None = None) -> None:
-        self._command = list(command)
+        validated = _validate_command(list(command))
+        if not validated:
+            raise ValueError(f"invalid pillar command: {command!r}")
+        self._command = list(validated)
         self._env = dict(env) if env is not None else None
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._next_id = 0
         self._disabled = False
         self._consecutive_deaths = 0
+        self._recent_failures: deque[float] = deque()
 
     def _spawn(self) -> bool:
         try:
@@ -146,9 +286,10 @@ class SubprocessTransport(Transport):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,  # line-buffered
-                env=self._env if self._env is not None else os.environ.copy(),
+                text=False,
+                bufsize=0,
+                start_new_session=True,
+                env=self._env if self._env is not None else _scrubbed_subprocess_env(),
             )
         except OSError as exc:
             log.warning("pillars.shadow: cannot start %r: %s", self._command[:1], exc)
@@ -159,17 +300,23 @@ class SubprocessTransport(Transport):
         try:
             assert self._proc.stdout is not None
             line = _readline_with_timeout(self._proc.stdout, 5.0)
-            hello = json.loads(line) if line and line.strip() else {}
-            if not hello.get("hello"):
+            if line is None or not line.strip():
                 log.warning("pillars.shadow: %r sent no hello", self._command[:1])
                 self._kill()
                 return False
+            hello = json.loads(line)
+            if not isinstance(hello, Mapping) or not hello.get("hello"):
+                log.warning("pillars.shadow: %r sent invalid hello", self._command[:1])
+                self._kill()
+                return False
+            raw_backend = hello.get("backend")
+            backend = raw_backend if isinstance(raw_backend, Mapping) else {}
             log.info(
                 "pillars.shadow: %s %s up (backend %s %s)",
-                hello.get("package"),
-                hello.get("version"),
-                (hello.get("backend") or {}).get("name"),
-                ((hello.get("backend") or {}).get("version") or "")[:40],
+                str(hello.get("package") or "")[:64],
+                str(hello.get("version") or "")[:64],
+                str(backend.get("name") or "")[:64],
+                str(backend.get("version") or "")[:40],
             )
         except (ValueError, OSError) as exc:
             log.warning("pillars.shadow: bad hello from %r: %s", self._command[:1], exc)
@@ -181,31 +328,36 @@ class SubprocessTransport(Transport):
         # the disable threshold instead of hiding behind its own hello line.
         return True
 
-    def _kill(self) -> None:
-        if self._proc is not None:
-            try:
-                self._proc.kill()
-                self._proc.wait(timeout=2.0)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            self._proc = None
+    def _kill(self, *, graceful: bool = False) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            _kill_proc_group(proc, graceful=graceful)
 
     def _note_failed_consult(self) -> None:
-        """One consult ended with no reply (death, timeout, desync).
+        """One consult ended with no reply (death, timeout, desync, bad frame).
 
-        The crash-loop guard counts *consults*, not spawn attempts: a pillar
-        that starts fine and then dies or hangs re-spawns successfully every
-        time, so counting deaths at the spawn site never accumulates and the
-        guard is unreachable — the seam would respawn forever. Two consecutive
-        failed consults disables the transport for the life of the daemon.
+        The crash-loop guard counts *consults*, not spawn attempts, and enforces
+        both a consecutive-failure limit (2 in a row) and a sliding-window limit
+        (5 failures within 60 s) so intermittent crashers also disable cleanly.
         """
+        now = time.monotonic()
         self._consecutive_deaths += 1
-        if self._consecutive_deaths >= 2:
+        self._recent_failures.append(now)
+        cutoff = now - _WINDOW_SECONDS
+        while self._recent_failures and self._recent_failures[0] < cutoff:
+            self._recent_failures.popleft()
+        if (
+            self._consecutive_deaths >= _CONSECUTIVE_FAILURE_LIMIT
+            or len(self._recent_failures) >= _WINDOW_FAILURE_LIMIT
+        ):
             self._disabled = True
             log.warning(
-                "pillars.shadow: the pillar failed %d consults in a row; shadow "
-                "disabled until the next daemon start",
+                "pillars.shadow: pillar failed (%d consecutive, %d in %.0fs); "
+                "shadow disabled until the next daemon start",
                 self._consecutive_deaths,
+                len(self._recent_failures),
+                _WINDOW_SECONDS,
             )
 
     def consult(self, payload: Mapping[str, Any], timeout_s: float) -> Mapping[str, Any] | None:
@@ -220,11 +372,13 @@ class SubprocessTransport(Transport):
                         return None
                 self._next_id += 1
                 rid = f"s{self._next_id}"
-                line = json.dumps({"id": rid, "request": dict(payload)}, sort_keys=True)
+                wire = (json.dumps({"id": rid, "request": dict(payload)}, sort_keys=True) + "\n").encode(
+                    "utf-8"
+                )
                 try:
                     assert self._proc is not None and self._proc.stdin is not None
                     assert self._proc.stdout is not None
-                    self._proc.stdin.write(line + "\n")
+                    self._proc.stdin.write(wire)
                     self._proc.stdin.flush()
                     reply_line = _readline_with_timeout(self._proc.stdout, timeout_s)
                 except (OSError, ValueError) as exc:
@@ -232,14 +386,18 @@ class SubprocessTransport(Transport):
                     self._kill()
                     continue
                 if reply_line is None:
-                    log.warning("pillars.shadow: consult timed out after %.1fs", timeout_s)
-                    # A late reply would desync the stream: restart clean.
+                    log.warning("pillars.shadow: consult timed out or oversized after %.1fs", timeout_s)
+                    # A late or truncated reply would desync the stream: restart clean.
                     self._kill()
                     continue
                 try:
                     reply = json.loads(reply_line)
                 except ValueError:
                     log.warning("pillars.shadow: reply was not JSON")
+                    self._kill()
+                    continue
+                if not isinstance(reply, Mapping):
+                    log.warning("pillars.shadow: reply was not a JSON object")
                     self._kill()
                     continue
                 if reply.get("id") != rid:
@@ -249,7 +407,8 @@ class SubprocessTransport(Transport):
                     continue
                 if reply.get("error"):
                     log.warning(
-                        "pillars.shadow: pillar answered error %s", reply.get("error")
+                        "pillars.shadow: pillar answered error %s",
+                        str(reply.get("error"))[:200],
                     )
                     # The pillar is alive and answered inside its deadline; the
                     # error is the detector's, recorded as such. Not a crash.
@@ -263,18 +422,40 @@ class SubprocessTransport(Transport):
             return None
 
     def close(self) -> None:
+        # Close pipes & kill process group even if another thread is blocked
+        # reading inside consult(), then acquire the lock to finalize state.
+        self._disabled = True
+        proc = self._proc
+        if proc is not None:
+            _kill_proc_group(proc, graceful=True)
         with self._lock:
-            self._kill()
+            self._kill(graceful=True)
 
 
-def _readline_with_timeout(stream: Any, timeout_s: float) -> str | None:
-    """A readline that gives up. The pillar is trusted local code, but a hung
-    one must not hang the shadow worker: read in a helper thread, bounded."""
+def _readline_with_timeout(stream: Any, timeout_s: float, *, max_bytes: int = _MAX_LINE_BYTES) -> str | None:
+    """Bounded NDJSON line read with a hard byte limit and deadline.
+
+    Reads at most ``max_bytes + 1`` bytes from binary *stream*; if a line
+    exceeds ``max_bytes`` without a newline, returns None so the caller kills
+    the offending pillar instead of OOMing the daemon.
+    """
     result: list[str | None] = [None]
 
     def _read() -> None:
         try:
-            result[0] = stream.readline()
+            raw = stream.readline(max_bytes + 1)
+            if not raw:
+                result[0] = None
+                return
+            if isinstance(raw, str):
+                raw_bytes = raw.encode("utf-8", errors="replace")
+            else:
+                raw_bytes = bytes(raw)
+            if len(raw_bytes) > max_bytes and not raw_bytes.endswith(b"\n"):
+                log.warning("pillars.shadow: reply line exceeded %d-byte cap; dropping", max_bytes)
+                result[0] = None
+                return
+            result[0] = raw_bytes.decode("utf-8", errors="replace")
         except (OSError, ValueError):
             result[0] = None
 
@@ -326,6 +507,25 @@ CREATE INDEX IF NOT EXISTS idx_hook_calls_outcome ON hook_calls (outcome);
 """
 
 
+def _bounded_str(val: Any, limit: int = _MAX_STR_LEN) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (dict, list, tuple, set)):
+        return None
+    text = str(val)
+    return text[:limit]
+
+
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 class _Recorder:
     """Writes shadow rows on the worker thread, through its own connection.
 
@@ -338,6 +538,8 @@ class _Recorder:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
+        self._lock = threading.Lock()
+        self._closed = False
 
     def _ensure(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -350,24 +552,29 @@ class _Recorder:
         return self._conn
 
     def record(self, row: Mapping[str, Any]) -> None:
-        try:
-            conn = self._ensure()
-            cols = list(row)
-            conn.execute(
-                f"INSERT INTO hook_calls ({', '.join(cols)}) "
-                f"VALUES ({', '.join('?' * len(cols))})",
-                [row[c] for c in cols],
-            )
-            conn.commit()
-        except sqlite3.Error:
-            log.warning("pillars.shadow: could not record a hook_calls row", exc_info=True)
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                conn = self._ensure()
+                cols = list(row)
+                conn.execute(
+                    f"INSERT INTO hook_calls ({', '.join(cols)}) "
+                    f"VALUES ({', '.join('?' * len(cols))})",
+                    [row[c] for c in cols],
+                )
+                conn.commit()
+            except (sqlite3.Error, OSError):
+                log.warning("pillars.shadow: could not record a hook_calls row", exc_info=True)
 
     def close(self) -> None:
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            finally:
-                self._conn = None
+        with self._lock:
+            self._closed = True
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
 
 
 @dataclass(slots=True)
@@ -391,7 +598,8 @@ class ShadowSeam:
     _thread: threading.Thread | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
-        self.queue = queue.Queue(maxsize=self.config.max_queue)
+        maxsize = max(1, int(self.config.max_queue))
+        self.queue = queue.Queue(maxsize=maxsize)
         self._thread = threading.Thread(
             target=self._run, name="pillars-shadow", daemon=True
         )
@@ -418,18 +626,21 @@ class ShadowSeam:
         deadline_ms = int(self.config.timeout_s * 1000)
         while not self._stop.is_set():
             try:
-                request, meta = self.queue.get(timeout=0.2)
+                request, meta = self.queue.get(timeout=0.1)
             except queue.Empty:
                 continue
-            started = time.perf_counter()
-            reply = None
             try:
-                reply = self.transport.consult(request, self.config.timeout_s)
-            except Exception:  # noqa: BLE001 - the worker must survive any transport bug
-                log.warning("pillars.shadow: consult raised", exc_info=True)
-            duration_ms = (time.perf_counter() - started) * 1000.0
-            self.consulted += 1
-            self.recorder.record(self._row(reply, meta, duration_ms, deadline_ms))
+                started = time.perf_counter()
+                reply = None
+                try:
+                    reply = self.transport.consult(request, self.config.timeout_s)
+                except Exception:  # noqa: BLE001 - the worker must survive any transport bug
+                    log.warning("pillars.shadow: consult raised", exc_info=True)
+                duration_ms = (time.perf_counter() - started) * 1000.0
+                self.consulted += 1
+                self.recorder.record(self._row(reply, meta, duration_ms, deadline_ms))
+            except Exception:  # noqa: BLE001 - never let malformed data kill the worker thread
+                log.warning("pillars.shadow: worker error recording consult", exc_info=True)
 
     def _row(
         self,
@@ -439,8 +650,7 @@ class ShadowSeam:
         deadline_ms: int,
     ) -> dict[str, Any]:
         """One hook_calls row. Content-free: ids, choices, numbers, codes."""
-        backend = reply.get("model") if reply else None
-        if reply is None:
+        if not isinstance(reply, Mapping):
             outcome = "timeout" if duration_ms >= self.config.timeout_s * 1000 else "error"
             row: dict[str, Any] = {
                 "outcome": outcome,
@@ -452,54 +662,67 @@ class ShadowSeam:
                 "reason_code": None,
             }
         else:
+            raw_backend = reply.get("model")
+            backend = raw_backend if isinstance(raw_backend, Mapping) else {}
             outcome = "abstain" if reply.get("abstain") else "ok"
             row = {
                 "outcome": outcome,
                 "verdict": None,  # a decision point answer is not a veto verdict
-                "choice": reply.get("choice"),
-                "confidence": reply.get("confidence"),
-                "backend": (backend or {}).get("name"),
-                "backend_version": (backend or {}).get("version"),
-                "reason_code": reply.get("reason"),
+                "choice": _bounded_str(reply.get("choice")),
+                "confidence": _finite_float(reply.get("confidence")),
+                "backend": _bounded_str(backend.get("name")),
+                "backend_version": _bounded_str(backend.get("version")),
+                "reason_code": _bounded_str(reply.get("reason")),
             }
         return {
             "timestamp": time.time(),
-            "contract": meta.get("contract", CONTRACT),
-            "event": meta.get("event", "before_model_call"),
-            "pillar": self.config.pillar,
+            "contract": _bounded_str(meta.get("contract", CONTRACT)) or CONTRACT,
+            "event": _bounded_str(meta.get("event", "before_model_call")) or "before_model_call",
+            "pillar": _bounded_str(self.config.pillar) or "instinct",
             "pillar_version": None,
-            "hook": meta.get("hook", "shadow/tool_choice"),
+            "hook": _bounded_str(meta.get("hook", "shadow/tool_choice")),
             "transport": "stdio",
-            "session_id": meta.get("session_id"),
-            "turn_id": meta.get("turn_id"),
-            "round_index": meta.get("round_index"),
+            "session_id": _bounded_str(meta.get("session_id")),
+            "turn_id": _bounded_str(meta.get("turn_id")),
+            "round_index": meta.get("round_index") if isinstance(meta.get("round_index"), int) else None,
             "deadline_ms": deadline_ms,
             "duration_ms": duration_ms,
             # NEVER 1: the shadow seam does not act.
             "applied": 0,
-            "decision_point": meta.get("decision_point", POINT_TOOL_CHOICE),
+            "decision_point": _bounded_str(meta.get("decision_point", POINT_TOOL_CHOICE)),
             **row,
         }
 
     def close(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=3.0)
-        # Drain what is already queued so a shutdown doesn't lose rows the
-        # loop believed recorded — bounded, because the transport may be dead.
-        while True:
-            try:
-                request, meta = self.queue.get_nowait()
-            except queue.Empty:
-                break
-            reply = None
-            try:
-                reply = self.transport.consult(request, self.config.timeout_s)
-            except Exception:  # noqa: BLE001
-                pass
-            self.recorder.record(
-                self._row(reply, meta, 0.0, int(self.config.timeout_s * 1000))
-            )
+            self._thread.join(timeout=1.5)
+            if self._thread.is_alive():
+                # Unblock any hung transport read before final join so shutdown
+                # never stalls the daemon.
+                self.transport.close()
+                self._thread.join(timeout=1.0)
+        # Drain queued items only while the worker is stopped and within a strict
+        # wall-clock shutdown budget (never hanging shutdown on a full/slow queue).
+        deadline_ms = int(self.config.timeout_s * 1000)
+        drain_until = time.monotonic() + _CLOSE_DRAIN_BUDGET_S
+        worker_still_alive = self._thread is not None and self._thread.is_alive()
+        if not worker_still_alive and not getattr(self.transport, "_disabled", False):
+            while time.monotonic() < drain_until:
+                try:
+                    request, meta = self.queue.get_nowait()
+                except queue.Empty:
+                    break
+                remaining = max(0.05, min(self.config.timeout_s, drain_until - time.monotonic()))
+                started = time.perf_counter()
+                reply = None
+                try:
+                    reply = self.transport.consult(request, remaining)
+                except Exception:  # noqa: BLE001
+                    pass
+                duration_ms = (time.perf_counter() - started) * 1000.0
+                self.consulted += 1
+                self.recorder.record(self._row(reply, meta, duration_ms, deadline_ms))
         self.transport.close()
         self.recorder.close()
 
@@ -520,12 +743,16 @@ def build_shadow_seam(
         return None
     if not shadow.command and transport is None:
         log.warning(
-            "pillars.shadow.enabled is true but pillars.shadow.command is empty — "
+            "pillars.shadow.enabled is true but pillars.shadow.command is empty or invalid — "
             "no pillar to consult; shadow seam NOT started"
         )
         return None
     if transport is None:
-        transport = SubprocessTransport(shadow.command)
+        try:
+            transport = SubprocessTransport(shadow.command)
+        except ValueError as exc:
+            log.warning("pillars.shadow: %s; shadow seam NOT started", exc)
+            return None
     recorder = _Recorder(shadow.db_path) if shadow.db_path else _NoopRecorder()
     log.info(
         "pillars.shadow: observe-only seam ON (pillar %s, point %s, timeout %.1fs, "
@@ -544,6 +771,8 @@ class _NoopRecorder(_Recorder):
     def __init__(self) -> None:
         self._db_path = Path(os.devnull)
         self._conn = None
+        self._lock = threading.Lock()
+        self._closed = False
 
     def record(self, row: Mapping[str, Any]) -> None:
         pass

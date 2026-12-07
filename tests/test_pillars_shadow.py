@@ -270,3 +270,119 @@ def test_seam_p95_enqueue_overhead_well_under_50ms(tmp_path: Path):
     samples_ms.sort()
     p95_ms = samples_ms[int(len(samples_ms) * 0.95)]
     assert p95_ms < 50.0, f"shadow seam hot-path p95 overhead {p95_ms:.2f}ms >= 50ms budget"
+
+
+def test_nothing_in_pillars_is_imported_at_boot_when_seam_off():
+    """Zero-import proof: no daemon module eagerly imports prometheus.pillars,
+    and importing prometheus.daemon / agent_loop in a fresh interpreter leaves
+    prometheus.pillars completely absent from sys.modules."""
+    import ast
+    import subprocess
+    import sys
+
+    src = Path(__file__).parent.parent / "src" / "prometheus"
+    offenders: list[str] = []
+    for py in sorted(src.rglob("*.py")):
+        rel = py.relative_to(src)
+        if rel.parts[:1] == ("pillars",):
+            continue
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+
+        def _visit(node: ast.AST) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "prometheus.pillars" or alias.name.startswith("prometheus.pillars."):
+                        offenders.append(f"{rel}:{node.lineno}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "prometheus.pillars" or mod.startswith("prometheus.pillars.") or (
+                    mod == "prometheus" and any(a.name == "pillars" for a in node.names)
+                ):
+                    offenders.append(f"{rel}:{node.lineno}")
+            else:
+                for child in ast.iter_child_nodes(node):
+                    _visit(child)
+
+        _visit(tree)
+    assert offenders == [], f"eager prometheus.pillars imports found: {offenders}"
+
+    # Runtime proof in a clean subprocess: importing daemon + agent_loop and checking
+    # default config does not load anything in prometheus.pillars.
+    code = (
+        "import sys, yaml\n"
+        "import prometheus.daemon\n"
+        "import prometheus.engine.agent_loop\n"
+        "loaded = [m for m in sys.modules if m == 'prometheus.pillars' or m.startswith('prometheus.pillars.')]\n"
+        "assert loaded == [], f'pillars imported at boot: {loaded}'\n"
+        "print('OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"subprocess check failed: {proc.stderr}"
+    assert "OK" in proc.stdout
+
+
+def test_load_shadow_config_guards_malformed_types_and_bounds():
+    assert shadow.load_shadow_config({"pillars": "not-a-dict"}).enabled is False
+    assert shadow.load_shadow_config({"pillars": {"shadow": True}}).enabled is False
+    cfg = shadow.load_shadow_config({
+        "pillars": {
+            "shadow": {
+                "enabled": False,
+                "command": ["-bad-flag"],
+                "max_queue": 0,
+                "timeout_s": float("nan"),
+            }
+        }
+    })
+    assert cfg.enabled is False
+    assert cfg.command == ()
+    assert cfg.max_queue == 1
+    assert cfg.timeout_s == 2.0
+    assert shadow.load_shadow_config({"pillars": {"shadow": {"command": ["a\x00b"]}}}).command == ()
+
+
+def test_worker_survives_malformed_reply_model_and_records_safely(tmp_path: Path):
+    """Malformed pillar reply shapes (non-dict model, nested dict choice, NaN confidence,
+    oversized strings) never crash the worker thread or break SQLite."""
+    db = tmp_path / "telemetry.db"
+    replies = iter([
+        {
+            "abstain": False,
+            "choice": {"nested": "bad"},
+            "confidence": float("nan"),
+            "model": "not-a-dict",
+            "reason": "x" * 2000,
+        },
+        {
+            "abstain": True,
+            "choice": "auto",
+            "confidence": 0.5,
+            "model": {"name": "ok-model", "version": "1.0"},
+            "reason": "act.defer",
+        },
+    ])
+
+    class _SeqTransport(shadow.Transport):
+        def consult(self, payload, timeout_s):
+            return next(replies)
+
+    seam = _seam(db, _SeqTransport())
+    seam.enqueue({"point": "tool_choice"}, {"event": "before_model_call", "round_index": 0})
+    seam.enqueue({"point": "tool_choice"}, {"event": "before_model_call", "round_index": 1})
+    seam.close()
+
+    rows = _rows(db)
+    assert len(rows) == 2
+    assert rows[0]["choice"] is None
+    assert rows[0]["confidence"] is None
+    assert rows[0]["backend"] is None
+    assert len(rows[0]["reason_code"]) == shadow._MAX_STR_LEN
+    assert rows[1]["backend"] == "ok-model"
