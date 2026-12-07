@@ -21,7 +21,6 @@ or the pillar is enabled:
 from __future__ import annotations
 
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -379,36 +378,43 @@ async def test_req2_worker_refuses_launch_without_active_floor_or_with_symlink_g
 
 
 @needs_live_outside_agent_floor
-def test_req2_live_worker_floor_enforces_write_boundary_and_readonly_git(tmp_path: Path, monkeypatch):
+def test_req2_live_worker_floor_enforces_write_boundary_and_readonly_git(monkeypatch):
     """Live OS confinement check (macOS Seatbelt / Linux bwrap):
     Blackboard workers can edit worktree files, CANNOT write outside worktree,
     CANNOT read ~/.prometheus, and CANNOT tamper with <worktree>/.git or source
     repo .git/config and .git/hooks.
     """
+    import shutil
+    import uuid
+
     from prometheus.security import env_scrub
 
     monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
 
-    # Isolate HOME so ~/.prometheus is a test directory we own.
-    fake_home = tmp_path / "fake_home"
-    prom_dir = fake_home / ".prometheus"
-    prom_dir.mkdir(parents=True)
-    secret_file = prom_dir / "secret.txt"
-    secret_file.write_text("TOP_SECRET_PROMETHEUS_TOKEN", encoding="utf-8")
-    monkeypatch.setenv("HOME", str(fake_home))
+    # Place test dirs under real Path.home() (outside /tmp) so Linux bwrap's
+    # private --tmpfs /tmp never masks the real read-only host paths.
+    probe_root = Path.home() / f".bb-worker-floor-test-{uuid.uuid4().hex}"
+    probe_root.mkdir(parents=True)
+    try:
+        fake_home = probe_root / "fake_home"
+        prom_dir = fake_home / ".prometheus"
+        prom_dir.mkdir(parents=True)
+        secret_file = prom_dir / "secret.txt"
+        secret_file.write_text("TOP_SECRET_PROMETHEUS_TOKEN", encoding="utf-8")
+        monkeypatch.setenv("HOME", str(fake_home))
 
-    repo = _make_repo(tmp_path, "src_repo")
-    wt = tmp_path / "linked_wt"
-    _git(repo, "worktree", "add", "-b", "bb/m/h.1/prometheus", str(wt), "main")
-    outside_target = tmp_path / "outside_escape.txt"
-    hooks_dir = repo / ".git" / "hooks"
-    hooks_dir.mkdir(parents=True, exist_ok=True)
-    hook_target = hooks_dir / "post-checkout"
-    config_target = repo / ".git" / "config"
-    wt_git_file = wt / ".git"
-    assert wt_git_file.is_file()
+        repo = _make_repo(probe_root, "src_repo")
+        wt = probe_root / "linked_wt"
+        _git(repo, "worktree", "add", "-b", "bb/m/h.1/prometheus", str(wt), "main")
+        outside_target = probe_root / "outside_escape.txt"
+        hooks_dir = repo / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        hook_target = hooks_dir / "post-checkout"
+        config_target = repo / ".git" / "config"
+        wt_git_file = wt / ".git"
+        assert wt_git_file.is_file()
 
-    probe = r"""
+        probe = r"""
 import json, pathlib, sys
 wt = pathlib.Path(sys.argv[1])
 outside = pathlib.Path(sys.argv[2])
@@ -465,43 +471,45 @@ except Exception as exc:
 print(json.dumps(res))
 """
 
-    spec = prepare_blackboard_worker_floor(
-        [
-            sys.executable,
-            "-c",
-            probe,
-            str(wt),
-            str(outside_target),
-            str(wt_git_file),
-            str(config_target),
-            str(hook_target),
-            str(secret_file),
-        ],
-        worktree=wt,
-    )
-    try:
-        proc = subprocess.run(
-            list(spec.argv),
-            cwd=str(wt),
-            env=spec.env,
-            capture_output=True,
-            text=True,
-            timeout=20,
+        spec = prepare_blackboard_worker_floor(
+            [
+                sys.executable,
+                "-c",
+                probe,
+                str(wt),
+                str(outside_target),
+                str(wt_git_file),
+                str(config_target),
+                str(hook_target),
+                str(secret_file),
+            ],
+            worktree=wt,
         )
-        assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
-        results = json.loads(proc.stdout.strip())
-    finally:
-        spec.cleanup()
+        try:
+            proc = subprocess.run(
+                list(spec.argv),
+                cwd=str(wt),
+                env=spec.env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+            results = json.loads(proc.stdout.strip())
+        finally:
+            spec.cleanup()
 
-    assert results["wt_write"] == "ok"
-    assert (wt / "worker_edit.txt").read_text(encoding="utf-8") == "hello worker\n"
-    assert results["outside_write"].startswith("denied:"), results
-    assert not outside_target.exists()
-    assert results["wt_git_write"].startswith("denied:"), results
-    assert results["src_cfg_write"].startswith("denied:"), results
-    assert results["src_hook_write"].startswith("denied:"), results
-    assert not hook_target.exists()
-    assert results["secret_read"].startswith("denied:"), results
+        assert results["wt_write"] == "ok"
+        assert (wt / "worker_edit.txt").read_text(encoding="utf-8") == "hello worker\n"
+        assert results["outside_write"].startswith("denied:"), results
+        assert not outside_target.exists()
+        assert results["wt_git_write"].startswith("denied:"), results
+        assert results["src_cfg_write"].startswith("denied:"), results
+        assert results["src_hook_write"].startswith("denied:"), results
+        assert not hook_target.exists()
+        assert results["secret_read"].startswith("denied:"), results
+    finally:
+        shutil.rmtree(probe_root, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -659,26 +667,44 @@ print(json.dumps(res))
     assert token_path is not None and not token_path.exists()
     assert scratch_dir is not None and not scratch_dir.exists()
 
-    # Now verify Pause Everything kills a long-running pillar + child process and wipes token file.
+    # Now verify Pause Everything kills a long-running pillar + child process (including
+    # under Linux bwrap --unshare-pid) and wipes the 0600 token file & scratch dir.
+    import fcntl
+
     prev_pause = _pause._installed
     pstate = _pause.PauseState(tmp_path / "pause_pillar.json")
     _pause._installed = pstate
+    child_code = (
+        "import fcntl, os, pathlib, time; "
+        "p = pathlib.Path(os.environ['TMPDIR']) / 'child.lock'; "
+        "fh = p.open('a+b'); "
+        "fcntl.flock(fh.fileno(), fcntl.LOCK_EX); "
+        "print('LOCKED', flush=True); "
+        "time.sleep(60)"
+    )
     long_script = (
         "import subprocess, sys, time; "
-        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-        "print(c.pid, flush=True); "
+        f"c = subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
         "time.sleep(60)"
     )
     long_launcher = BlackboardPillarLauncher([sys.executable, "-c", long_script], pillar_token=token)
+    lock_fh = None
     try:
         lproc = long_launcher.start()
         assert long_launcher.spec is not None
         ltoken = long_launcher.spec.token_file
         lscratch = long_launcher.spec.scratch_dir
         assert ltoken is not None and ltoken.exists()
+        assert lscratch is not None
         assert lproc.stdout is not None
-        child_pid_line = lproc.stdout.readline().decode("utf-8").strip()
-        child_pid = int(child_pid_line)
+        ready = lproc.stdout.readline().decode("utf-8").strip()
+        assert ready == "LOCKED", f"child did not acquire lock: {ready!r}"
+
+        # Keep an open host FD to child.lock before scratch cleanup so we can verify
+        # kernel lock release (works identically under Linux --unshare-pid and macOS).
+        lock_fh = (lscratch / "child.lock").open("r+b")
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         pstate.pause(by="owner", reason="emergency")
         for cb in _pause.pause_callbacks():
@@ -688,17 +714,19 @@ print(json.dumps(res))
         assert lproc.poll() is not None
         assert not ltoken.exists()
         assert not lscratch.exists()
-        # Poll briefly for kernel to reap child process.
-        dead = False
-        for _ in range(30):
+        released = False
+        for _ in range(40):
             try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                dead = True
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                released = True
                 break
-            time.sleep(0.05)
-        assert dead, f"child pid {child_pid} survived Pause Everything teardown"
+            except BlockingIOError:
+                time.sleep(0.05)
+        assert released, "child process still holds flock after Pause Everything teardown"
     finally:
+        if lock_fh is not None:
+            lock_fh.close()
         long_launcher.close()
         _pause._installed = prev_pause
 
