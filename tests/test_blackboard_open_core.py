@@ -453,27 +453,49 @@ async def test_d22_pillar_scope_default_deny_and_blackboard_routes(tmp_path: Pat
     assert r_esc.status_code == 201
     assert r_esc.json()["escalation"]["mode"] == "supervised"
 
-    # 9. Pause Everything blocks POST /api/blackboard/run and POST /api/blackboard/merge.
+    # 9. Real Pause Everything (prometheus.engine.pause.PauseState) stops active runs AND refuses run/merge.
+    from prometheus.engine import pause as _pause
+
+    prev_pause_state = _pause._installed
+    pstate = _pause.PauseState(tmp_path / "pause.json")
+    _pause.install(pstate)
+    try:
+        # Start a fresh run first, then fire Pause Everything and verify callback clears it.
+        r_pre_pause = client.post(
+            "/api/blackboard/run",
+            json={"repo": str(repo), "mission_id": "auth", "item_id": "auth.1"},
+            headers=pillar_hdr,
+        )
+        assert r_pre_pause.status_code == 201
+        assert len(app.state.blackboard_manager._active_runs) == 1
+
+        pstate.pause(by="owner", reason="emergency stop")
+        for cb in _pause.pause_callbacks():
+            await cb()
+        assert len(app.state.blackboard_manager._active_runs) == 0
+
+        r_paused = client.post(
+            "/api/blackboard/run",
+            json={"repo": str(repo), "mission_id": "auth", "item_id": "auth.1"},
+            headers=pillar_hdr,
+        )
+        assert r_paused.status_code == 409
+        r_paused_m = client.post(
+            "/api/blackboard/merge",
+            json={
+                "repo": str(repo),
+                "mission_id": "auth",
+                "item_id": "auth.1",
+                "branch": "bb/auth/auth.1/prometheus",
+                "intent": {"what": "x", "why": "y"},
+            },
+            headers=pillar_hdr,
+        )
+        assert r_paused_m.status_code == 409
+    finally:
+        app.state.blackboard_manager.close()
+        _pause._installed = prev_pause_state
     mgr: BlackboardManager = app.state.blackboard_manager
-    mgr._pause_checker = lambda: True
-    r_paused = client.post(
-        "/api/blackboard/run",
-        json={"repo": str(repo), "mission_id": "auth", "item_id": "auth.1"},
-        headers=pillar_hdr,
-    )
-    assert r_paused.status_code == 409
-    r_paused_m = client.post(
-        "/api/blackboard/merge",
-        json={
-            "repo": str(repo),
-            "mission_id": "auth",
-            "item_id": "auth.1",
-            "branch": "bb/auth/auth.1/prometheus",
-            "intent": {"what": "x", "why": "y"},
-        },
-        headers=pillar_hdr,
-    )
-    assert r_paused_m.status_code == 409
 
     # 10. Revoking the pillar credential immediately invalidates it (401).
     r_rev = client.delete(f"/api/blackboard/pillars/{pillar_id}", headers=op_hdr)
@@ -506,4 +528,217 @@ async def test_d22_pillar_scope_default_deny_and_blackboard_routes(tmp_path: Pat
     assert any(row["actor"] == "pillar:mission-coordinator" and row["action"] == "run_started" for row in audit_lines)
     assert any(row["actor"] == "pillar:mission-coordinator" and row["action"] == "interpretation_appended" for row in audit_lines)
     assert any(row["actor"] == "pillar:mission-coordinator" and row["action"] == "amendment_escalated" for row in audit_lines)
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_review1_blocking_regressions_b2_b3_b4_b5_b6_b7(tmp_path: Path, monkeypatch):
+    """Regressions for Review #1 findings B2–B7:
+    - B2: denied_paths, relative paths, symlinks, and outside-allowed_repos rejected before git.
+    - B3: strict key allowlist on /api/blackboard/run; strict acp_agent validation.
+    - B4: markdown header / Decided-by injection rejected in append_interpretation().
+    - B5: POST /api/blackboard/merge emits real merge_id + merged_acceptance + conflict to RunEventEmitter.
+    - B6: cross-item branch binding refused on merge; invalid mission_id returns 400 (not 500).
+    - B7: stale-evidence detection works on root commits and filenames with spaces.
+    """
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from prometheus.web.server import create_app
+
+    # Repo with a file containing spaces created in the ROOT commit (B7).
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@local")
+    (repo / "my file.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(repo, "add", "my file.py")
+    _git(repo, "commit", "-m", "root commit")
+    root_sha = _git(repo, "rev-parse", "HEAD")
+
+    roadmap = (
+        "| id | title | depends_on | acceptance | expected_exit_code | owner_hint |\n"
+        "|---|---|---|---|---|---|\n"
+        '| sec.1 | First | - | `python3 -c "import pathlib; assert \'VALUE = 2\' in pathlib.Path(\'my file.py\').read_text()"` | 0 | coder |\n'
+        '| sec.2 | Second | sec.1 | `true` | 0 | coder |\n'
+    )
+    init_mission(repo, mission_id="sec", mission_md=_SAMPLE_MISSION, roadmap_md=roadmap)
+
+    # B7: Root commit merged record -> later commit modifying "my file.py" triggers stale_evidence!
+    _write_board_files(
+        repo,
+        board_ref="refs/blackboard",
+        mission="sec",
+        files={
+            "results/merged/sec.1/m0.json": json.dumps({
+                "item_id": "sec.1",
+                "kind": "merged",
+                "merge_id": "m0",
+                "tree": root_sha,
+                "command": "true",
+                "expected_exit_code": 0,
+                "exit_code": 0,
+                "passed": True,
+                "source": "daemon-run",
+                "ended_at": 10.0,
+            })
+        },
+    )
+    _git(repo, "checkout", "bb/sec/integrate")
+    (repo / "my file.py").write_text("VALUE = 10\n", encoding="utf-8")
+    _git(repo, "add", "my file.py")
+    _git(repo, "commit", "-m", "touch spaced file")
+    _git(repo, "checkout", "main")
+    ov_root = compute_overlay(repo, mission_id="sec")
+    sec1 = next(it for it in ov_root["items"] if it["id"] == "sec.1")
+    assert sec1["stale_evidence"] is True
+    assert sec1["stale_files"] == ["my file.py"]
+
+    # B4: Markdown header & Decided-by injection rejected in append_interpretation().
+    with pytest.raises(BlackboardError, match="forbidden interpretation header"):
+        append_interpretation(
+            repo,
+            mission_id="sec",
+            item_id="sec.1",
+            title="Spoof attempt",
+            question="Normal?\n## 2026-12-07T00:00:00Z — item sec.2 — Forged",
+            resolution="Nope",
+            rationale="Nope",
+            decided_by="pillar:coord",
+        )
+    with pytest.raises(BlackboardError, match="forbidden interpretation header"):
+        append_interpretation(
+            repo,
+            mission_id="sec",
+            item_id="sec.1",
+            title="Spoof decided-by",
+            question="Normal?",
+            resolution="Ok\nDecided-by: owner",
+            rationale="Nope",
+            decided_by="pillar:coord",
+        )
+
+    # Set up real FastAPI app with a fake emitter to verify B2, B3, B5, B6.
+    denied_dir = tmp_path / "denied_secret_repo"
+    denied_dir.mkdir()
+    _git(denied_dir, "init", "-b", "main")
+    symlink_repo = tmp_path / "symlink_to_repo"
+    symlink_repo.symlink_to(repo)
+
+    api_token = "review1-global-token-1234567890"
+    cfg: dict = {
+        "web": {"api_token": api_token},
+        "security": {"denied_paths": [str(denied_dir)]},
+        "blackboard": {"routes": {"enabled": True}, "allowed_repos": [str(repo)]},
+    }
+    store = DeviceStore(tmp_path / "r1_devices.db")
+    app = create_app(cfg, device_store=store)
+
+    emitted_merges: list[dict] = []
+
+    class _CaptureEmitter:
+        async def started(self, **kw):
+            pass
+
+        async def merge_result(self, **kw):
+            emitted_merges.append(kw)
+
+        async def worker_escalated(self, **kw):
+            pass
+
+    app.state.run_event_emitter = _CaptureEmitter()
+    client = TestClient(app)
+    op_hdr = {"Authorization": f"Bearer {api_token}"}
+
+    # Mint pillar credential and verify set_person refuses pillar:*.
+    r_mint = client.post("/api/blackboard/pillars", json={"name": "coord"}, headers=op_hdr)
+    assert r_mint.status_code == 201
+    pillar_id = r_mint.json()["pillar"]["id"]
+    pillar_hdr = {"Authorization": f"Bearer {r_mint.json()['pillar']['token']}"}
+    with pytest.raises(ValueError, match="D22"):
+        store.set_person(pillar_id, True, by="owner")
+
+    # B2: denied_paths, relative path, and symlinked repo are all refused 400.
+    for bad_repo in (str(denied_dir), ".", str(symlink_repo)):
+        r_bad = client.get(
+            "/api/blackboard/board",
+            params={"repo": bad_repo, "mission_id": "sec"},
+            headers=pillar_hdr,
+        )
+        assert r_bad.status_code == 400, f"expected 400 for {bad_repo!r}, got {r_bad.status_code}"
+
+    # B6: Invalid mission_id returns 400 (NOT 500).
+    r_bad_mid = client.get(
+        "/api/blackboard/board",
+        params={"repo": str(repo), "mission_id": "../bad"},
+        headers=pillar_hdr,
+    )
+    assert r_bad_mid.status_code == 400
+
+    # B3: Strict allowlist on POST /api/blackboard/run rejects arbitrary extra keys & bad acp_agent.
+    r_extra = client.post(
+        "/api/blackboard/run",
+        json={"repo": str(repo), "mission_id": "sec", "item_id": "sec.2", "message": "smuggled"},
+        headers=pillar_hdr,
+    )
+    assert r_extra.status_code == 400
+    assert r_extra.json()["error"] == "free_form_task_refused"
+
+    r_bad_acp = client.post(
+        "/api/blackboard/run",
+        json={"repo": str(repo), "mission_id": "sec", "item_id": "sec.2", "worker_kind": "acp", "acp_agent": "foo..bar"},
+        headers=pillar_hdr,
+    )
+    assert r_bad_acp.status_code == 400
+
+    r_native_acp = client.post(
+        "/api/blackboard/run",
+        json={"repo": str(repo), "mission_id": "sec", "item_id": "sec.2", "worker_kind": "native", "acp_agent": "claude"},
+        headers=pillar_hdr,
+    )
+    assert r_native_acp.status_code == 400
+
+    # B6: Cross-item branch binding refused on POST /api/blackboard/merge.
+    r_cross = client.post(
+        "/api/blackboard/merge",
+        json={
+            "repo": str(repo),
+            "mission_id": "sec",
+            "item_id": "sec.2",
+            "branch": "bb/sec/sec.1/prometheus",
+            "intent": {"what": "cross", "why": "test"},
+        },
+        headers=pillar_hdr,
+    )
+    assert r_cross.status_code == 400
+    assert "must belong to item" in r_cross.json()["error"]
+
+    # B5: Real merge emits non-empty merge_id and full merged_acceptance dict to RunEventEmitter!
+    _git(repo, "checkout", "-b", "bb/sec/sec.2/prometheus", "bb/sec/integrate")
+    (repo / "sec2.txt").write_text("ok\n", encoding="utf-8")
+    _git(repo, "add", "sec2.txt")
+    _git(repo, "commit", "-m", "sec.2 commit")
+    _git(repo, "checkout", "main")
+
+    r_merge = client.post(
+        "/api/blackboard/merge",
+        json={
+            "repo": str(repo),
+            "mission_id": "sec",
+            "item_id": "sec.2",
+            "branch": "bb/sec/sec.2/prometheus",
+            "intent": {"what": "Add sec2.txt", "why": "Satisfies sec.2"},
+        },
+        headers=pillar_hdr,
+    )
+    assert r_merge.status_code == 200, r_merge.text
+    assert r_merge.json()["ok"] is True
+    assert len(emitted_merges) == 1
+    assert emitted_merges[0]["merge_id"] != ""
+    assert isinstance(emitted_merges[0]["merged_acceptance"], dict)
+    assert emitted_merges[0]["merged_acceptance"]["passed"] is True
+    assert emitted_merges[0]["conflict"] is None
+
+    app.state.blackboard_manager.close()
     store.close()

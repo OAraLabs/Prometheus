@@ -1762,6 +1762,9 @@ blackboard:
     enabled: false
   # Blackboard protocol v0 REST routes (/api/blackboard/*, D22, off by default).
   # Off: every /api/blackboard/* route answers 403 blackboard_routes_disabled.
+  # Note: when routes.enabled is true, POST /api/blackboard/merge invokes the
+  # open BbMergeTool accept-before-advance flow directly (independent of whether
+  # merge_tool.enabled also registers bb_merge in the LLM tool registry).
   routes:
     enabled: false
   # Optional list of allowed repository root paths for /api/blackboard/*.

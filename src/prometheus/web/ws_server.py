@@ -844,7 +844,7 @@ class WebSocketBridge:
         # An ACP device's credential is for /acp ONLY (the platform gate's
         # mirror): on the bridge path it is refused before any session surface.
         identity = self._ws_identity.get(websocket)
-        _ws_plat = str(getattr(identity, "platform", "") or "") if identity is not None else ""
+        _ws_plat = str(getattr(identity, "platform", "") or "").strip().lower() if identity is not None else ""
         if _ws_plat == "acp" or _ws_plat.startswith("pillar:"):
             self._ws_identity.pop(websocket, None)
             await self._close_unauthorized(websocket, f"{_ws_plat} credential refused on the bridge path")

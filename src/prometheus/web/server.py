@@ -552,10 +552,11 @@ def create_app(
                     "detail": "ACP devices may only connect to /acp; REST routes are refused"})
             # D22 limited scope: a Blackboard pillar credential may ONLY call the five
             # Blackboard action/read routes (never approvals, pairing, config, /api/code, /api/handoffs).
-            if str(identity.platform or "").startswith("pillar:"):
+            _req_plat = str(identity.platform or "").strip().lower()
+            if _req_plat.startswith("pillar:"):
                 from prometheus.web.route_access import is_blackboard_pillar_allowed
 
-                if identity.platform == "pillar:blackboard" and is_blackboard_pillar_allowed(request.method, path):
+                if _req_plat == "pillar:blackboard" and is_blackboard_pillar_allowed(request.method, path):
                     return await call_next(request)
                 return JSONResponse(status_code=403, content={
                     "error": "pillar_scope_refused",

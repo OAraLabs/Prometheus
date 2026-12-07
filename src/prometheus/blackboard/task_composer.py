@@ -31,7 +31,10 @@ from prometheus.coding.acceptance import (
     validate_mission_id,
 )
 
-_ENTRY_HEADER_RE = re.compile(r"^##\s+.+?—\s+item\s+(\S+)\s+—", re.MULTILINE)
+_ENTRY_HEADER_RE = re.compile(
+    r"^##\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\s+—\s+item\s+(\S+)\s+—",
+    re.MULTILINE,
+)
 
 
 class TaskSpecLockedError(BlackboardError):

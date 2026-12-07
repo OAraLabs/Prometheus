@@ -554,7 +554,7 @@ class DeviceStore:
             (device_id,)).fetchone()
         if live is None:
             return False
-        if on and str(live[0] or "").startswith("pillar:"):
+        if on and str(live[0] or "").strip().lower().startswith("pillar:"):
             raise ValueError(f"pillar credential {device_id} cannot be marked for computer use (D22)")
         if on and self.device_profile(device_id):
             # A held device stays off the desktop: the hold limits what its runs may do, and the computer-use
@@ -671,9 +671,11 @@ class DeviceStore:
         """Mark (or unmark) a LIVE device as a person's. False for an unknown or revoked id; ValueError for
         marking a device held to a profile (a held device is a caller with limited reach, never a person)."""
         live = self._conn.execute(
-            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL", (device_id,)).fetchone()
+            "SELECT platform FROM api_devices WHERE id = ? AND revoked_at IS NULL", (device_id,)).fetchone()
         if live is None:
             return False
+        if on and str(live[0] or "").strip().lower().startswith("pillar:"):
+            raise ValueError(f"pillar credential {device_id} cannot be marked as a person's device (D22)")
         if on and self.device_profile(device_id):
             raise ValueError(f"device {device_id} is held to profile {self.device_profile(device_id)!r}, and a "
                              f"held device cannot be marked as a person's")
@@ -886,7 +888,7 @@ class DeviceStore:
         """
         if not by:
             raise ValueError("an owner device must say who marked it (by=)")
-        if str(platform or "").startswith("pillar:"):
+        if str(platform or "").strip().lower().startswith("pillar:"):
             raise ValueError("pillar credentials cannot be minted as owner devices (D22)")
         sources = tuple(replaces)
         self._conn.executescript("""

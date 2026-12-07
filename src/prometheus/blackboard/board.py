@@ -46,6 +46,14 @@ log = logging.getLogger(__name__)
 
 _DEFAULT_BOARD_REF = "refs/blackboard"
 _VALID_BRANCH_SOURCES = frozenset({"daemon-run", "agent-report"})
+_INTERPRETATION_FORBIDDEN_LINE_PREFIXES = (
+    "##",
+    "question:",
+    "resolution:",
+    "rationale:",
+    "decided-by:",
+    "supersedes:",
+)
 _INTERPRETATIONS_HEADER = (
     "# Interpretations Log\n\n"
     "Append-only case law for resolved underspecifications (`blackboard/0` §4).\n"
@@ -54,6 +62,18 @@ _INTERPRETATIONS_HEADER = (
 
 class BlackboardError(Exception):
     """Named error raised by open Blackboard board operations."""
+
+
+def _validate_interpretation_body(label: str, value: str, *, max_len: int = 4000) -> str:
+    """Validate multiline interpretation text and refuse Markdown/header injection (B4)."""
+    text = _validate_multiline(label, value, max_len=max_len)
+    for line in text.splitlines():
+        stripped_lower = line.lstrip().lower()
+        if any(stripped_lower.startswith(pref) for pref in _INTERPRETATION_FORBIDDEN_LINE_PREFIXES):
+            raise BlackboardError(
+                f"{label} contains forbidden interpretation header prefix on line: {line[:60]!r}"
+            )
+    return text
 
 
 def _git(repo: Path, *args: str, input_text: str | None = None):
@@ -110,9 +130,13 @@ def read_board_file(
     except AcceptanceError as exc:
         raise BlackboardError(str(exc)) from exc
     clean_rel = (rel_path or "").strip().lstrip("/")
-    if not clean_rel or ".." in clean_rel.split("/") or "\x00" in clean_rel:
+    if (
+        not clean_rel
+        or ".." in clean_rel.split("/")
+        or any(ord(ch) < 32 for ch in clean_rel)
+    ):
         raise BlackboardError(f"invalid board path: {rel_path!r}")
-    show = _git(clean_repo, "show", f"{ref}:{clean_rel}")
+    show = _git(clean_repo, "show", "--end-of-options", f"{ref}:{clean_rel}")
     if show.returncode != 0:
         return None
     return show.stdout
@@ -171,20 +195,35 @@ def init_mission(
         raise BlackboardError(f"unknown base_ref commit: {base_ref!r}")
     base_sha = base_proc.stdout.strip()
 
+    # Create-only CAS commit on the orphan board ref (prevents concurrent init_mission
+    # from overwriting an already-created mission.md).
+    init_files = {
+        "mission.md": clean_mission_md.rstrip() + "\n",
+        "roadmap.md": roadmap_md.rstrip() + "\n",
+        "roadmap.json": roadmap_json,
+        "interpretations.md": _INTERPRETATIONS_HEADER,
+    }
     try:
-        _write_board_files(
+        entries = {
+            path: _git_plumbing(clean_repo, "hash-object", "-w", "--stdin", input_text=content).strip()
+            for path, content in init_files.items()
+        }
+        tree = _build_tree(clean_repo, entries)
+        commit = _git_plumbing(
             clean_repo,
-            board_ref=board_ref,
-            mission=clean_mission,
-            files={
-                "mission.md": clean_mission_md.rstrip() + "\n",
-                "roadmap.md": roadmap_md.rstrip() + "\n",
-                "roadmap.json": roadmap_json,
-                "interpretations.md": _INTERPRETATIONS_HEADER,
-            },
-        )
+            "commit-tree",
+            tree,
+            "-m",
+            f"mission({clean_mission}): init board",
+        ).strip()
     except AcceptanceError as exc:
         raise BlackboardError(str(exc)) from exc
+
+    board_upd = _git(clean_repo, "update-ref", ref, commit, "0" * 40)
+    if board_upd.returncode != 0:
+        raise BlackboardError(
+            f"mission board already exists or create-only CAS failed for {ref}: {board_upd.stderr.strip()}"
+        )
 
     # Create integration branch by CAS (must not already exist).
     upd = _git(clean_repo, "update-ref", integrate_ref, base_sha, "0" * 40)
@@ -193,11 +232,10 @@ def init_mission(
             f"failed to create integration branch {integrate_branch}: {upd.stderr.strip()}"
         )
 
-    tip = _git(clean_repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref)
     return {
         "mission_id": clean_mission,
         "board_ref": ref,
-        "board_commit": tip.stdout.strip(),
+        "board_commit": commit,
         "integration_branch": integrate_branch,
         "base_sha": base_sha,
         "items_count": len(items),
@@ -232,9 +270,9 @@ def append_interpretation(
         raise BlackboardError(str(exc)) from exc
 
     clean_title = _validate_single_line("title", title, max_len=200)
-    clean_question = _validate_multiline("question", question, max_len=4000)
-    clean_resolution = _validate_multiline("resolution", resolution, max_len=4000)
-    clean_rationale = _validate_multiline("rationale", rationale, max_len=4000)
+    clean_question = _validate_interpretation_body("question", question, max_len=4000)
+    clean_resolution = _validate_interpretation_body("resolution", resolution, max_len=4000)
+    clean_rationale = _validate_interpretation_body("rationale", rationale, max_len=4000)
     clean_decided_by = _validate_single_line("decided_by", decided_by, max_len=200)
     clean_supersedes = _validate_single_line("supersedes", supersedes or "none", max_len=200)
 
@@ -254,18 +292,7 @@ def append_interpretation(
             raise BlackboardError(f"mission board not found: {ref}")
         old = parent.stdout.strip()
 
-        show = _git(clean_repo, "show", f"{old}:interpretations.md")
-        existing = show.stdout if show.returncode == 0 else _INTERPRETATIONS_HEADER
-        if not existing.endswith("\n"):
-            existing += "\n"
-        new_text = existing + entry_block
-        if not new_text.startswith(existing):
-            raise BlackboardError("interpretations append-only invariant violated")
-
         try:
-            blob_sha = _git_plumbing(
-                clean_repo, "hash-object", "-w", "--stdin", input_text=new_text
-            ).strip()
             listing = _git_plumbing(clean_repo, "ls-tree", "-r", "-z", old)
         except AcceptanceError as exc:
             raise BlackboardError(str(exc)) from exc
@@ -276,6 +303,29 @@ def append_interpretation(
                 continue
             meta, path = entry.split("\t", 1)
             entries[path] = meta.split()[2]
+
+        if "interpretations.md" in entries:
+            show = _git(clean_repo, "show", "--end-of-options", f"{old}:interpretations.md")
+            if show.returncode != 0:
+                raise BlackboardError(
+                    f"failed to read existing interpretations.md on {old[:10]}: {show.stderr.strip()}"
+                )
+            existing = show.stdout
+        else:
+            existing = _INTERPRETATIONS_HEADER
+        if not existing.endswith("\n"):
+            existing += "\n"
+        new_text = existing + entry_block
+        if not new_text.startswith(existing):
+            raise BlackboardError("interpretations append-only invariant violated")
+
+        try:
+            blob_sha = _git_plumbing(
+                clean_repo, "hash-object", "-w", "--stdin", input_text=new_text
+            ).strip()
+        except AcceptanceError as exc:
+            raise BlackboardError(str(exc)) from exc
+
         entries["interpretations.md"] = blob_sha
 
         try:
@@ -342,14 +392,14 @@ def verify_interpretations_append_only(
     except AcceptanceError as exc:
         raise BlackboardError(str(exc)) from exc
 
-    rev_list = _git(clean_repo, "rev-list", "--reverse", ref)
+    rev_list = _git(clean_repo, "rev-list", "--reverse", "--end-of-options", ref, "--", "interpretations.md")
     if rev_list.returncode != 0:
         return False, [f"mission board not found: {ref}"]
     commits = [c.strip() for c in rev_list.stdout.splitlines() if c.strip()]
     prev_text: str | None = None
     violations: list[str] = []
     for sha in commits:
-        show = _git(clean_repo, "show", f"{sha}:interpretations.md")
+        show = _git(clean_repo, "show", "--end-of-options", f"{sha}:interpretations.md")
         cur_text = show.stdout if show.returncode == 0 else None
         if prev_text is not None:
             if cur_text is None:
@@ -577,7 +627,7 @@ def _record_is_green(rec: Mapping[str, Any]) -> bool:
 def _is_ancestor(repo: Path, commit_sha: str, target_ref: str) -> bool:
     if not _HEX40_RE.fullmatch(commit_sha):
         return False
-    proc = _git(repo, "merge-base", "--is-ancestor", commit_sha, target_ref)
+    proc = _git(repo, "merge-base", "--is-ancestor", "--", commit_sha, target_ref)
     return proc.returncode == 0
 
 
@@ -585,25 +635,48 @@ def _stale_files_since_merge(
     repo: Path,
     *,
     merged_tree: str,
-    integration_ref: str,
     integration_tip: str,
 ) -> list[str]:
-    """Detect whether later commits on ``integration_ref`` modified files verified at ``merged_tree``."""
-    if not integration_tip or merged_tree == integration_tip:
+    """Detect whether later commits on ``integration_tip`` modified files verified at ``merged_tree``."""
+    if (
+        not _HEX40_RE.fullmatch(merged_tree)
+        or not _HEX40_RE.fullmatch(integration_tip)
+        or merged_tree == integration_tip
+    ):
         return []
-    # Files introduced/touched by the merged commit relative to its first parent (the prior integration tip).
+    # Files introduced/touched by the merged commit relative to its first parent (including root commits).
     touched_proc = _git(
-        repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", merged_tree
+        repo,
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "-m",
+        "--first-parent",
+        "-z",
+        "--end-of-options",
+        merged_tree,
+        "--",
     )
     if touched_proc.returncode != 0:
         return []
-    touched = {line.strip() for line in touched_proc.stdout.splitlines() if line.strip()}
+    touched = {p for p in touched_proc.stdout.split("\0") if p}
     if not touched:
         return []
-    later_proc = _git(repo, "diff", "--name-only", merged_tree, integration_ref)
+    later_proc = _git(
+        repo,
+        "diff",
+        "--name-only",
+        "-z",
+        "--end-of-options",
+        merged_tree,
+        integration_tip,
+        "--",
+    )
     if later_proc.returncode != 0:
         return []
-    later = {line.strip() for line in later_proc.stdout.splitlines() if line.strip()}
+    later = {p for p in later_proc.stdout.split("\0") if p}
     return sorted(touched & later)
 
 
@@ -761,17 +834,16 @@ def compute_overlay(
             stale_files = _stale_files_since_merge(
                 clean_repo,
                 merged_tree=str(landed.get("tree") or ""),
-                integration_ref=integrate_ref,
                 integration_tip=integration_tip,
             )
         elif live is not None:
             status = "running"
         elif iid in escalated_set:
             status = "blocked"
-        elif latest_branch is not None and _record_is_green(latest_branch):
-            status = "branch-green"
         elif iid in amended_set:
             status = "amended"
+        elif latest_branch is not None and _record_is_green(latest_branch):
+            status = "branch-green"
         elif missing_deps:
             status = "blocked"
         else:

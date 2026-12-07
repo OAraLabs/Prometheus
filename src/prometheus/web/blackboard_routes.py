@@ -36,16 +36,27 @@ log = logging.getLogger(__name__)
 
 PILLAR_BLACKBOARD_PLATFORM = "pillar:blackboard"
 
-#: Free-form prompt/task keys strictly forbidden on POST /api/blackboard/run (D22).
-_FORBIDDEN_RUN_KEYS = frozenset({
-    "prompt",
-    "task",
-    "task_md",
-    "instructions",
-    "description",
-    "command",
-    "free_text",
+#: Strict allowlist of request keys permitted on POST /api/blackboard/run (D22 containment).
+#: Any other key (prompt, task, message, steering, context, etc.) is refused 400.
+_ALLOWED_RUN_KEYS = frozenset({
+    "repo",
+    "mission_id",
+    "item_id",
+    "worker_kind",
+    "acp_agent",
 })
+
+
+def _req_str(body: dict[str, Any], key: str, *, default: str | None = None) -> str:
+    """Strictly extract a string field from JSON without coercing lists/dicts via str()."""
+    if key not in body or body[key] is None:
+        if default is not None:
+            return default
+        raise BlackboardError(f"field {key!r} must be a non-empty string")
+    val = body[key]
+    if not isinstance(val, str):
+        raise BlackboardError(f"field {key!r} must be a string")
+    return val
 
 
 def _actor_label(request: Request) -> str:
@@ -119,25 +130,31 @@ def register_blackboard_routes(
         if not isinstance(body, dict):
             return JSONResponse(status_code=400, content={"error": "JSON object expected"})
 
-        # D22 containment: never accept free-form prompt/task text on /api/blackboard/run.
-        forbidden_present = sorted(_FORBIDDEN_RUN_KEYS & set(body.keys()))
-        if forbidden_present:
+        # D22 containment: strict allowlist of fields on POST /api/blackboard/run.
+        unexpected_keys = sorted(set(body.keys()) - _ALLOWED_RUN_KEYS)
+        if unexpected_keys:
             return JSONResponse(
                 status_code=400,
                 content={
                     "error": "free_form_task_refused",
                     "detail": (
                         "POST /api/blackboard/run accepts a roadmap item_id only (D22); "
-                        f"refused field(s): {', '.join(forbidden_present)}"
+                        f"unexpected field(s): {', '.join(unexpected_keys)}"
                     ),
                 },
             )
 
-        repo = str(body.get("repo") or "").strip()
-        mission_id = str(body.get("mission_id") or "").strip()
-        item_id = str(body.get("item_id") or "").strip()
-        worker_kind = str(body.get("worker_kind") or "native").strip()
-        acp_agent = body.get("acp_agent")
+        try:
+            repo = _req_str(body, "repo").strip()
+            mission_id = _req_str(body, "mission_id").strip()
+            item_id = _req_str(body, "item_id").strip()
+            worker_kind = _req_str(body, "worker_kind", default="native").strip()
+            raw_acp = body.get("acp_agent")
+            if raw_acp is not None and not isinstance(raw_acp, str):
+                raise BlackboardError("field 'acp_agent' must be a string")
+            acp_agent = raw_acp
+        except BlackboardError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
         if not repo or not mission_id or not item_id:
             return JSONResponse(
                 status_code=400,
@@ -151,7 +168,7 @@ def register_blackboard_routes(
                 item_id=item_id,
                 actor=_actor_label(request),
                 worker_kind=worker_kind,
-                acp_agent=str(acp_agent) if acp_agent is not None else None,
+                acp_agent=acp_agent,
             )
         except TaskSpecLockedError as exc:
             return JSONResponse(status_code=409, content={"error": str(exc)})
@@ -171,20 +188,27 @@ def register_blackboard_routes(
         if not isinstance(body, dict):
             return JSONResponse(status_code=400, content={"error": "JSON object expected"})
 
-        repo = str(body.get("repo") or "").strip()
-        mission_id = str(body.get("mission_id") or "").strip()
-        item_id = str(body.get("item_id") or "").strip()
-        branch = str(body.get("branch") or "").strip()
+        try:
+            repo = _req_str(body, "repo").strip()
+            mission_id = _req_str(body, "mission_id").strip()
+            item_id = _req_str(body, "item_id").strip()
+            branch = _req_str(body, "branch").strip()
+        except BlackboardError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
         intent = body.get("intent")
         if not repo or not mission_id or not item_id or not branch:
             return JSONResponse(
                 status_code=400,
                 content={"error": "repo, mission_id, item_id, and branch are required"},
             )
-        if not isinstance(intent, dict):
+        if (
+            not isinstance(intent, dict)
+            or not isinstance(intent.get("what"), str)
+            or not isinstance(intent.get("why"), str)
+        ):
             return JSONResponse(
                 status_code=400,
-                content={"error": "intent object with 'what' and 'why' is required"},
+                content={"error": "intent object with string 'what' and 'why' is required"},
             )
 
         try:
@@ -214,15 +238,15 @@ def register_blackboard_routes(
 
         try:
             entry = _manager().add_interpretation(
-                repo=str(body.get("repo") or ""),
-                mission_id=str(body.get("mission_id") or ""),
-                item_id=str(body.get("item_id") or ""),
-                title=str(body.get("title") or ""),
-                question=str(body.get("question") or ""),
-                resolution=str(body.get("resolution") or ""),
-                rationale=str(body.get("rationale") or ""),
+                repo=_req_str(body, "repo"),
+                mission_id=_req_str(body, "mission_id"),
+                item_id=_req_str(body, "item_id"),
+                title=_req_str(body, "title"),
+                question=_req_str(body, "question"),
+                resolution=_req_str(body, "resolution"),
+                rationale=_req_str(body, "rationale"),
                 actor=_actor_label(request),
-                supersedes=str(body.get("supersedes") or "none"),
+                supersedes=_req_str(body, "supersedes", default="none"),
             )
         except BlackboardError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
@@ -240,13 +264,16 @@ def register_blackboard_routes(
             return JSONResponse(status_code=400, content={"error": "JSON object expected"})
 
         try:
+            raw_run_id = body.get("run_id")
+            if raw_run_id is not None and not isinstance(raw_run_id, str):
+                raise BlackboardError("field 'run_id' must be a string")
             esc = await _manager().escalate(
-                mission_id=str(body.get("mission_id") or ""),
-                item_id=str(body.get("item_id") or ""),
-                reason=str(body.get("reason") or ""),
-                evidence=str(body.get("evidence") or ""),
+                mission_id=_req_str(body, "mission_id"),
+                item_id=_req_str(body, "item_id"),
+                reason=_req_str(body, "reason"),
+                evidence=_req_str(body, "evidence", default=""),
                 actor=_actor_label(request),
-                run_id=str(body["run_id"]) if body.get("run_id") else None,
+                run_id=raw_run_id or None,
             )
         except BlackboardError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
@@ -266,11 +293,11 @@ def register_blackboard_routes(
             return JSONResponse(status_code=400, content={"error": "JSON object expected"})
         try:
             mission = _manager().create_mission(
-                repo=str(body.get("repo") or ""),
-                mission_id=str(body.get("mission_id") or ""),
-                mission_md=str(body.get("mission_md") or ""),
-                roadmap_md=str(body.get("roadmap_md") or ""),
-                base_ref=str(body.get("base_ref") or "HEAD"),
+                repo=_req_str(body, "repo"),
+                mission_id=_req_str(body, "mission_id"),
+                mission_md=_req_str(body, "mission_md"),
+                roadmap_md=_req_str(body, "roadmap_md"),
+                base_ref=_req_str(body, "base_ref", default="HEAD"),
                 actor=_actor_label(request),
             )
         except BlackboardError as exc:
@@ -289,9 +316,9 @@ def register_blackboard_routes(
             return JSONResponse(status_code=400, content={"error": "JSON object expected"})
         try:
             result = await _manager().amend_mission_roadmap(
-                repo=str(body.get("repo") or ""),
+                repo=_req_str(body, "repo"),
                 mission_id=mission_id,
-                new_roadmap_md=str(body.get("roadmap_md") or ""),
+                new_roadmap_md=_req_str(body, "roadmap_md"),
                 actor=_actor_label(request),
             )
         except BlackboardError as exc:
@@ -308,9 +335,10 @@ def register_blackboard_routes(
             return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
         if not isinstance(body, dict):
             return JSONResponse(status_code=400, content={"error": "JSON object expected"})
-        name = str(body.get("name") or "").strip()
-        if not name or len(name) > 80:
+        raw_name = body.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 80:
             return JSONResponse(status_code=400, content={"error": "pillar name (1-80 chars) required"})
+        name = raw_name.strip()
         store = devices_provider()
         minted = store.mint(name, PILLAR_BLACKBOARD_PLATFORM)
         _manager()._audit(
@@ -339,7 +367,13 @@ def register_blackboard_routes(
             return denied
         store = devices_provider()
         target = next(
-            (d for d in store.list_devices() if d.id == pillar_id and d.platform == PILLAR_BLACKBOARD_PLATFORM),
+            (
+                d
+                for d in store.list_devices()
+                if d.id == pillar_id
+                and d.platform == PILLAR_BLACKBOARD_PLATFORM
+                and getattr(d, "revoked_at", None) is None
+            ),
             None,
         )
         if target is None:

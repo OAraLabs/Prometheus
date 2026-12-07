@@ -46,6 +46,8 @@ from prometheus.tools.builtin.bb_merge import BbMergeInput, BbMergeTool, MergeIn
 log = logging.getLogger(__name__)
 
 _AGENT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+_MAX_ESCALATIONS_PER_MISSION = 200
+_MAX_REASON_CHARS = 1000
 
 
 def blackboard_routes_enabled(config: Any) -> bool:
@@ -59,10 +61,16 @@ def blackboard_routes_enabled(config: Any) -> bool:
     return routes.get("enabled", False) is True
 
 
-def _sanitize_agent_slug(raw: str) -> str:
-    slug = re.sub(r"[^a-z0-9._-]+", "-", (raw or "").strip().lower()).strip("-.")
-    if not slug or not _AGENT_SLUG_RE.fullmatch(slug):
-        return "native"
+def _validate_agent_slug(raw: str) -> str:
+    """Strictly validate an outside-agent name/slug (B3 — safe in git refs, no silent fallback)."""
+    slug = (raw or "").strip().lower()
+    if (
+        not slug
+        or not _AGENT_SLUG_RE.fullmatch(slug)
+        or ".." in slug
+        or slug.endswith((".lock", "."))
+    ):
+        raise BlackboardError(f"invalid acp_agent identifier: {raw!r}")
     return slug
 
 
@@ -132,6 +140,21 @@ class BlackboardManager:
         self._steering: dict[tuple[str, str], list[str]] = {}
         self._amended_items: dict[str, set[str]] = {}
         self._escalations: dict[str, list[dict[str, Any]]] = {}
+        self._unregister_pause: Callable[[], None] | None = None
+        try:
+            from prometheus.engine import pause as _pause
+
+            async def _on_pause() -> None:
+                self.pause_all()
+
+            self._unregister_pause = _pause.register_on_pause(_on_pause)
+        except Exception:  # noqa: BLE001 - best-effort hook registration
+            log.warning("failed to register BlackboardManager pause callback", exc_info=True)
+
+    def close(self) -> None:
+        if self._unregister_pause is not None:
+            self._unregister_pause()
+            self._unregister_pause = None
 
     def _is_paused(self) -> bool:
         if self._pause_checker is not None:
@@ -140,27 +163,40 @@ class BlackboardManager:
             except Exception:  # noqa: BLE001 - fail closed on pause check error
                 return True
         try:
-            from prometheus.pause import is_paused
+            from prometheus.engine import pause as _pause
 
-            return bool(is_paused())
-        except Exception:  # noqa: BLE001
-            return False
+            return _pause.current() is not None
+        except Exception:  # noqa: BLE001 - fail closed if pause state cannot be checked
+            return True
 
     def _check_repo_allowed(self, repo_input: str | Path) -> Path:
-        try:
-            repo = validate_confined_git_repo(repo_input)
-        except AcceptanceError as exc:
-            raise BlackboardError(str(exc)) from exc
+        raw_str = str(repo_input or "").strip()
+        if not raw_str:
+            raise BlackboardError("repo path is required")
+        expanded = Path(raw_str).expanduser()
+        if expanded.is_symlink():
+            raise BlackboardError(f"repository path must not be a symlink: {raw_str!r}")
         cfg = self._config_provider() or {}
+        sec_cfg = cfg.get("security") if isinstance(cfg, dict) else None
+        from prometheus.context.workspace import validate_workspace_path
+
+        resolved, ws_err = validate_workspace_path(
+            raw_str, sec_cfg if isinstance(sec_cfg, dict) else None
+        )
+        if ws_err is not None or resolved is None:
+            raise BlackboardError(f"repository refused: {ws_err or 'invalid workspace path'}")
         bb_cfg = cfg.get("blackboard") if isinstance(cfg, dict) else None
         raw_roots = bb_cfg.get("allowed_repos") if isinstance(bb_cfg, dict) else None
         if isinstance(raw_roots, (list, tuple)) and raw_roots:
             resolved_roots = [Path(str(r)).expanduser().resolve() for r in raw_roots if str(r).strip()]
-            if not any(repo == root or repo.is_relative_to(root) for root in resolved_roots):
+            if not any(resolved == root or resolved.is_relative_to(root) for root in resolved_roots):
                 raise BlackboardError(
-                    f"repository {repo} is outside configured blackboard.allowed_repos"
+                    f"repository {resolved} is outside configured blackboard.allowed_repos"
                 )
-        return repo
+        try:
+            return validate_confined_git_repo(resolved)
+        except AcceptanceError as exc:
+            raise BlackboardError(str(exc)) from exc
 
     def _audit(self, action: str, *, actor: str, mission_id: str, detail: dict[str, Any]) -> None:
         row = {
@@ -252,7 +288,10 @@ class BlackboardManager:
 
     def get_board(self, *, repo: str | Path, mission_id: str) -> dict[str, Any]:
         clean_repo = self._check_repo_allowed(repo)
-        clean_mission = validate_mission_id(mission_id)
+        try:
+            clean_mission = validate_mission_id(mission_id)
+        except AcceptanceError as exc:
+            raise BlackboardError(str(exc)) from exc
         escalated_ids = {
             str(e.get("item_id"))
             for e in self._escalations.get(clean_mission, [])
@@ -280,8 +319,11 @@ class BlackboardManager:
         directive: str,
         actor: str = "owner",
     ) -> dict[str, Any]:
-        clean_mission = validate_mission_id(mission_id)
-        clean_item = validate_item_id(item_id)
+        try:
+            clean_mission = validate_mission_id(mission_id)
+            clean_item = validate_item_id(item_id)
+        except AcceptanceError as exc:
+            raise BlackboardError(str(exc)) from exc
         text = (directive or "").strip()
         if not text:
             raise BlackboardError("steering directive must be non-empty")
@@ -321,12 +363,16 @@ class BlackboardManager:
 
         if worker_kind not in ("native", "acp"):
             raise BlackboardError(f"unsupported worker_kind {worker_kind!r} (expected 'native' or 'acp')")
+        validated_acp_agent: str | None = None
         if worker_kind == "acp":
             if not acp_agent or not acp_agent.strip():
                 raise BlackboardError("acp_agent is required when worker_kind='acp'")
-            agent_slug = _sanitize_agent_slug(acp_agent)
+            agent_slug = _validate_agent_slug(acp_agent)
+            validated_acp_agent = agent_slug
             acting_agent = f"acp:{agent_slug}"
         else:
+            if acp_agent is not None and str(acp_agent).strip():
+                raise BlackboardError("acp_agent is only allowed when worker_kind='acp'")
             agent_slug = "prometheus"
             acting_agent = "prometheus:coder"
 
@@ -393,7 +439,7 @@ class BlackboardManager:
             acting_agent=acting_agent,
             delegated_by=actor,
             task_md_path=task_path,
-            acp_agent=acp_agent.strip() if acp_agent else None,
+            acp_agent=validated_acp_agent,
         )
         self._active_runs[run_id] = active
         # Clear amended marker once a fresh run starts for the item.
@@ -525,6 +571,20 @@ class BlackboardManager:
         if not what or not why:
             raise BlackboardError("intent block requires non-empty 'what' and 'why'")
 
+        # B6: Bind worker branch strictly to bb/<mission>/<item_id>/<agent> (prevents cross-item merges).
+        clean_branch = (branch or "").strip()
+        expected_prefix = f"bb/{clean_mission}/{clean_item}/"
+        if not clean_branch.startswith(expected_prefix):
+            raise BlackboardError(
+                f"branch must belong to item {clean_item!r} under {expected_prefix!r} (got {branch!r})"
+            )
+        agent_part = clean_branch[len(expected_prefix):]
+        if "/" in agent_part or not agent_part:
+            raise BlackboardError(
+                f"branch must be bb/<mission>/<item>/<agent> with a single-segment agent (got {branch!r})"
+            )
+        _validate_agent_slug(agent_part)
+
         # Read authoritative depends_on directly from the roadmap on the board.
         overlay = self.get_board(repo=clean_repo, mission_id=clean_mission)
         item_row = next((it for it in overlay["items"] if it["id"] == clean_item), None)
@@ -535,7 +595,7 @@ class BlackboardManager:
         tool = BbMergeTool()
         merge_args = BbMergeInput(
             repo=str(clean_repo),
-            branch=branch,
+            branch=clean_branch,
             into=f"bb/{clean_mission}/integrate",
             item_id=clean_item,
             intent=MergeIntent(what=what, why=why),
@@ -547,11 +607,33 @@ class BlackboardManager:
             ToolExecutionContext(cwd=clean_repo),
         )
         meta = dict(result.metadata or {})
-        success = not result.is_error
+        parsed_out: dict[str, Any] = {}
+        try:
+            maybe_parsed = json.loads(result.output)
+            if isinstance(maybe_parsed, dict):
+                parsed_out = maybe_parsed
+        except (TypeError, ValueError):
+            parsed_out = {}
+
+        # B5: Extract full §7 merged_acceptance record, merge_id, and conflict paths from BbMergeTool output.
+        raw_acc = parsed_out.get("merged_acceptance")
+        merged_acceptance: dict[str, Any] | None = raw_acc if isinstance(raw_acc, dict) else None
+        merge_id = str((merged_acceptance or {}).get("merge_id") or "")
+        raw_conflict = parsed_out.get("conflict") if "conflict" in parsed_out else meta.get("conflict")
+        conflict_paths: list[str] | None = (
+            [str(p) for p in raw_conflict]
+            if isinstance(raw_conflict, list) and raw_conflict
+            else None
+        )
+
+        success = not result.is_error and parsed_out.get("merged") is True
         payload: dict[str, Any] = {
             "success": success,
             "error": result.output if result.is_error else None,
             "output": result.output,
+            "merge_id": merge_id,
+            "merged_acceptance": merged_acceptance,
+            "conflict": conflict_paths,
             "metadata": meta,
         }
         self._audit(
@@ -560,17 +642,18 @@ class BlackboardManager:
             mission_id=clean_mission,
             detail={
                 "item_id": clean_item,
-                "branch": branch,
+                "branch": clean_branch,
+                "merge_id": merge_id,
                 "success": success,
-                "conflict": bool(meta.get("conflict")),
+                "conflict": bool(conflict_paths),
             },
         )
         if self._emitter is not None and hasattr(self._emitter, "merge_result"):
             await self._emitter.merge_result(
                 item_id=clean_item,
-                merge_id=str(meta.get("merge_id") or ""),
-                merged_acceptance=meta.get("acceptance"),
-                conflict=meta.get("conflicted_paths") if meta.get("conflict") else None,
+                merge_id=merge_id,
+                merged_acceptance=merged_acceptance,
+                conflict=conflict_paths,
                 intent={"what": what, "why": why},
             )
         return payload
@@ -628,6 +711,8 @@ class BlackboardManager:
         clean_reason = (reason or "").strip()
         if not clean_reason:
             raise BlackboardError("escalation reason must be non-empty")
+        if len(clean_reason) > _MAX_REASON_CHARS:
+            clean_reason = clean_reason[:_MAX_REASON_CHARS]
 
         esc_id = f"esc-{uuid.uuid4().hex[:10]}"
         entry: dict[str, Any] = {
@@ -642,11 +727,16 @@ class BlackboardManager:
             "open": True,
             "created_at": time.time(),
         }
-        self._escalations.setdefault(clean_mission, []).append(entry)
-        # If the escalated run was active, mark it supervised and release its claim.
+        esc_list = self._escalations.setdefault(clean_mission, [])
+        esc_list.append(entry)
+        if len(esc_list) > _MAX_ESCALATIONS_PER_MISSION:
+            del esc_list[:-_MAX_ESCALATIONS_PER_MISSION]
+        # Release the active run ONLY if run_id belongs to this exact mission + item.
         if run_id and run_id in self._active_runs:
-            self._active_runs[run_id].status = "supervised"
-            self._active_runs.pop(run_id, None)
+            active_run = self._active_runs[run_id]
+            if active_run.mission_id == clean_mission and active_run.item_id == clean_item:
+                active_run.status = "supervised"
+                self._active_runs.pop(run_id, None)
 
         self._audit(
             "amendment_escalated",
