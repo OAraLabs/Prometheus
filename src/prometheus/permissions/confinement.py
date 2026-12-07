@@ -2642,8 +2642,11 @@ def outside_agent_seatbelt_profile(
         '  (global-name "com.apple.coreservices.appleevents")',
         '  (global-name "com.apple.coreservices.quarantine-resolver")',
         '  (global-name "com.apple.ServiceManagement.blesshelper")',
-        '  (global-name "com.apple.backgroundtaskmanagementagent")',
+        '  (global-name "com.apple.xpc.smd")',
+        '  (global-name "com.apple.siriactionsd.xpc")',
+        '  (global-name "com.apple.siri.VoiceShortcuts.xpc")',
         '  (global-name "com.apple.windowserver.active")',
+        '  (global-name-prefix "com.apple.backgroundtaskmanagement")',
         '  (global-name-prefix "com.apple.lsd.")',
         '  (global-name-prefix "com.apple.coreservices.launchservices")',
         '  (global-name-prefix "com.apple.xpc.launchd.")',
@@ -2948,6 +2951,7 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
                 temp_dirs=(private_tmp,),
                 home=fake_home,
             )
+            proc: subprocess.CompletedProcess[str] | None = None
             try:
                 proc = subprocess.run(
                     wrapped,
@@ -2959,7 +2963,7 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
             except (OSError, subprocess.SubprocessError) as exc:
                 return False, f"macOS Seatbelt outside-agent probe failed to run: {exc}"
             finally:
-                if ipc_canary.exists():
+                if ipc_canary.exists() or (proc is not None and "LAUNCHCTL_LEAK" in (proc.stdout or "")):
                     subprocess.run(["/bin/launchctl", "remove", ipc_label], capture_output=True)
             ipc_canary_appeared = ipc_canary.exists()
     finally:
