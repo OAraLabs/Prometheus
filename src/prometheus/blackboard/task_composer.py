@@ -66,6 +66,8 @@ def compose_task_md(
     live_runs: Iterable[Mapping[str, Any]] = (),
     steering_directives: Sequence[str] = (),
     board_ref: str = _DEFAULT_BOARD_REF,
+    expected_roadmap_sha256: str | None = None,
+    expected_mission_md_sha256: str | None = None,
 ) -> str:
     """Compose ``tasks/<item-id>.md`` strictly from roadmap + current board state (§6)."""
     try:
@@ -79,6 +81,8 @@ def compose_task_md(
         mission_id=clean_mission,
         live_runs=live_runs,
         board_ref=board_ref,
+        expected_roadmap_sha256=expected_roadmap_sha256,
+        expected_mission_md_sha256=expected_mission_md_sha256,
     )
     items_by_id = {it["id"]: it for it in overlay["items"]}
     item = items_by_id.get(clean_item)
@@ -195,6 +199,8 @@ def write_task_md(
     active_item_ids: Iterable[str] = (),
     steering_directives: Sequence[str] = (),
     board_ref: str = _DEFAULT_BOARD_REF,
+    expected_roadmap_sha256: str | None = None,
+    expected_mission_md_sha256: str | None = None,
 ) -> tuple[str, str]:
     """Compose and write ``tasks/<item-id>.md`` via CAS on the board ref (§6).
 
@@ -222,6 +228,8 @@ def write_task_md(
         live_runs=live_runs,
         steering_directives=steering_directives,
         board_ref=board_ref,
+        expected_roadmap_sha256=expected_roadmap_sha256,
+        expected_mission_md_sha256=expected_mission_md_sha256,
     )
     rel_path = f"tasks/{clean_item}.md"
     try:

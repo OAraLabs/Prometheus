@@ -23,6 +23,20 @@ from prometheus.blackboard.board import (
     record_branch_acceptance,
     verify_interpretations_append_only,
 )
+from prometheus.blackboard.confinement import (
+    BlackboardConfinementRefused,
+    BlackboardPillarLauncher,
+    ConfinedLaunchSpec,
+    prepare_blackboard_pillar_floor,
+    prepare_blackboard_worker_floor,
+)
+from prometheus.blackboard.pins import (
+    MissionPin,
+    MissionPinStore,
+    RoadmapPinError,
+    compute_mission_digest,
+    compute_roadmap_digest,
+)
 from prometheus.blackboard.roadmap import (
     RoadmapError,
     RoadmapItem,
@@ -37,16 +51,26 @@ from prometheus.blackboard.task_composer import (
 )
 
 __all__ = [
+    "BlackboardConfinementRefused",
     "BlackboardError",
+    "BlackboardPillarLauncher",
+    "ConfinedLaunchSpec",
+    "MissionPin",
+    "MissionPinStore",
     "RoadmapError",
     "RoadmapItem",
+    "RoadmapPinError",
     "TaskSpecLockedError",
     "amend_roadmap",
     "append_interpretation",
     "compose_task_md",
+    "compute_mission_digest",
     "compute_overlay",
+    "compute_roadmap_digest",
     "init_mission",
     "parse_roadmap_md",
+    "prepare_blackboard_pillar_floor",
+    "prepare_blackboard_worker_floor",
     "read_board_file",
     "record_branch_acceptance",
     "render_roadmap_json",

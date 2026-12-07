@@ -297,11 +297,18 @@ def test_overlay_status_green_and_landed_and_stale_evidence(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_d22_pillar_scope_default_deny_and_blackboard_routes(tmp_path: Path):
+async def test_d22_pillar_scope_default_deny_and_blackboard_routes(tmp_path: Path, monkeypatch):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
+    from prometheus.blackboard import confinement as bb_conf
+    from prometheus.security import env_scrub
     from prometheus.web.server import create_app
+
+    # Isolate route/auth tests from host kernel floor & shell env (dedicated floor tests live in
+    # test_blackboard_prewiring_hardening.py).
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
+    monkeypatch.setattr(bb_conf, "outside_agent_preflight", lambda: (True, "test-mock-floor"))
 
     repo = _make_repo(tmp_path)
     api_token = "test-global-operator-token-1234567890"
@@ -715,6 +722,16 @@ async def test_review1_blocking_regressions_b2_b3_b4_b5_b6_b7(tmp_path: Path, mo
     assert "must belong to item" in r_cross.json()["error"]
 
     # B5: Real merge emits non-empty merge_id and full merged_acceptance dict to RunEventEmitter!
+    # Pin the roadmap digest in the daemon's pin store (since mission 'sec' was initialized directly via init_mission above).
+    from prometheus.blackboard.board import read_board_file
+
+    sec_roadmap_json = read_board_file(repo, mission_id="sec", rel_path="roadmap.json")
+    sec_mission_md = read_board_file(repo, mission_id="sec", rel_path="mission.md")
+    assert sec_roadmap_json is not None and sec_mission_md is not None
+    app.state.blackboard_manager._pin_store.save_pin(
+        repo, "sec", roadmap_json=sec_roadmap_json, mission_md=sec_mission_md
+    )
+
     _git(repo, "checkout", "-b", "bb/sec/sec.2/prometheus", "bb/sec/integrate")
     (repo / "sec2.txt").write_text("ok\n", encoding="utf-8")
     _git(repo, "add", "sec2.txt")

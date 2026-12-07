@@ -18,7 +18,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,8 +30,16 @@ from prometheus.blackboard.board import (
     append_interpretation,
     compute_overlay,
     init_mission,
+    read_board_file,
     record_branch_acceptance,
 )
+from prometheus.blackboard.confinement import (
+    BlackboardConfinementRefused,
+    ConfinedLaunchSpec,
+    _require_floor_available,
+    prepare_blackboard_worker_floor,
+)
+from prometheus.blackboard.pins import MissionPin, MissionPinStore, RoadmapPinError
 from prometheus.blackboard.task_composer import TaskSpecLockedError, write_task_md
 from prometheus.coding.acceptance import (
     AcceptanceError,
@@ -114,6 +122,10 @@ NativeRunLauncher = Callable[[ActiveMissionRun, str], Awaitable[dict[str, Any] |
 AcpRunLauncher = Callable[[ActiveMissionRun, str], Awaitable[dict[str, Any] | None]]
 
 
+class BlackboardPolicyError(BlackboardError):
+    """Raised when a mission policy check refuses an outside agent or external egress."""
+
+
 class BlackboardManager:
     """Daemon-side state and boundary enforcement for ``/api/blackboard/*``."""
 
@@ -122,18 +134,24 @@ class BlackboardManager:
         *,
         config_provider: Callable[[], dict[str, Any]],
         audit_path: Path,
+        pin_store: MissionPinStore | None = None,
+        egress_policy: Any | None = None,
         run_event_emitter: Any | None = None,
         pause_checker: Callable[[], bool] | None = None,
         native_launcher: NativeRunLauncher | None = None,
         acp_launcher: AcpRunLauncher | None = None,
+        require_worker_floor: bool = True,
         board_ref: str = _DEFAULT_BOARD_REF,
     ) -> None:
         self._config_provider = config_provider
         self._audit_path = Path(audit_path)
+        self._pin_store = pin_store or MissionPinStore(self._audit_path.parent / "blackboard_pins.json")
+        self._egress_policy = egress_policy
         self._emitter = run_event_emitter
         self._pause_checker = pause_checker
         self._native_launcher = native_launcher
         self._acp_launcher = acp_launcher
+        self._require_worker_floor = require_worker_floor
         self._board_ref = board_ref
 
         self._active_runs: dict[str, ActiveMissionRun] = {}
@@ -235,9 +253,13 @@ class BlackboardManager:
         mission_md: str,
         roadmap_md: str,
         base_ref: str = "HEAD",
+        allowed_acp_agents: Sequence[str] = (),
+        project_id: str | None = None,
         actor: str = "owner",
     ) -> dict[str, Any]:
         clean_repo = self._check_repo_allowed(repo)
+        validated_agents = tuple(_validate_agent_slug(a) for a in allowed_acp_agents)
+        clean_proj = project_id.strip() if isinstance(project_id, str) and project_id.strip() else None
         res = init_mission(
             clean_repo,
             mission_id=mission_id,
@@ -246,11 +268,32 @@ class BlackboardManager:
             base_ref=base_ref,
             board_ref=self._board_ref,
         )
+        # Pin the exact roadmap.json & mission.md digests just committed (zero TOCTOU ref re-read).
+        pin = self._pin_store.save_pin(
+            clean_repo,
+            res["mission_id"],
+            roadmap_sha256=res["roadmap_sha256"],
+            mission_md_sha256=res["mission_md_sha256"],
+            allowed_acp_agents=validated_agents,
+            project_id=clean_proj,
+            pinned_by=actor,
+        )
+        res["roadmap_sha256"] = pin.roadmap_sha256
+        res["mission_md_sha256"] = pin.mission_md_sha256
+        res["allowed_acp_agents"] = list(pin.allowed_acp_agents)
+        res["project_id"] = pin.project_id
         self._audit(
             "mission_init",
             actor=actor,
             mission_id=res["mission_id"],
-            detail={"repo": str(clean_repo), "items_count": res["items_count"]},
+            detail={
+                "repo": str(clean_repo),
+                "items_count": res["items_count"],
+                "roadmap_sha256": pin.roadmap_sha256,
+                "mission_md_sha256": pin.mission_md_sha256,
+                "allowed_acp_agents": list(pin.allowed_acp_agents),
+                "project_id": pin.project_id,
+            },
         )
         return res
 
@@ -260,23 +303,88 @@ class BlackboardManager:
         repo: str | Path,
         mission_id: str,
         new_roadmap_md: str,
+        allowed_acp_agents: Sequence[str] | None = None,
+        project_id: str | None = None,
         actor: str = "owner",
     ) -> dict[str, Any]:
         clean_repo = self._check_repo_allowed(repo)
+        try:
+            clean_mission = validate_mission_id(mission_id)
+        except AcceptanceError as exc:
+            raise BlackboardError(str(exc)) from exc
+        existing_pin = self._pin_store.get_pin(clean_repo, clean_mission)
+        if existing_pin is None:
+            raise RoadmapPinError(
+                f"cannot amend unpinned mission {clean_mission!r}: no daemon-side pin stored"
+            )
+        # Verify the immutable mission.md constitution has not drifted before amending roadmap.
+        raw_mission_md = read_board_file(
+            clean_repo,
+            mission_id=clean_mission,
+            rel_path="mission.md",
+            board_ref=self._board_ref,
+        )
+        if raw_mission_md is None:
+            raise RoadmapPinError(f"mission.md missing on board ref for mission {clean_mission!r}")
+        from prometheus.blackboard.pins import compute_mission_digest
+
+        actual_mission_sha = compute_mission_digest(raw_mission_md)
+        import hmac
+
+        if not hmac.compare_digest(actual_mission_sha, existing_pin.mission_md_sha256):
+            detail = (
+                f"mission.md constitution digest mismatch during amend for mission {clean_mission!r} "
+                f"(expected {existing_pin.mission_md_sha256[:12]}..., actual {actual_mission_sha[:12]}...)"
+            )
+            self._audit(
+                "roadmap_pin_mismatch",
+                actor=actor,
+                mission_id=clean_mission,
+                detail={"blocked_action": "amend", "detail": detail},
+            )
+            raise RoadmapPinError(f"roadmap_pin_mismatch: {detail}")
+
+        if allowed_acp_agents is not None:
+            eff_agents: tuple[str, ...] = tuple(_validate_agent_slug(a) for a in allowed_acp_agents)
+        else:
+            eff_agents = existing_pin.allowed_acp_agents
+        if project_id is not None:
+            eff_proj: str | None = project_id.strip() or None
+        else:
+            eff_proj = existing_pin.project_id
+
         res = amend_roadmap(
             clean_repo,
-            mission_id=mission_id,
+            mission_id=clean_mission,
             new_roadmap_md=new_roadmap_md,
             amended_by=actor,
             board_ref=self._board_ref,
         )
+        # Pin the exact new roadmap_sha256 generated by amend_roadmap while preserving mission_md_sha256 immutably.
+        pin = self._pin_store.save_pin(
+            clean_repo,
+            res["mission_id"],
+            roadmap_sha256=res["roadmap_sha256"],
+            mission_md_sha256=existing_pin.mission_md_sha256,
+            allowed_acp_agents=eff_agents,
+            project_id=eff_proj,
+            pinned_by=actor,
+        )
+        res["roadmap_sha256"] = pin.roadmap_sha256
+        res["mission_md_sha256"] = pin.mission_md_sha256
+        res["allowed_acp_agents"] = list(pin.allowed_acp_agents)
+        res["project_id"] = pin.project_id
         touched = set(res["added_items"]) | set(res["changed_items"])
         self._amended_items.setdefault(res["mission_id"], set()).update(touched)
         self._audit(
             "mission_amended",
             actor=actor,
             mission_id=res["mission_id"],
-            detail={"diff_ref": res["diff_ref"], "changed": res["changed_items"]},
+            detail={
+                "diff_ref": res["diff_ref"],
+                "changed": res["changed_items"],
+                "roadmap_sha256": pin.roadmap_sha256,
+            },
         )
         if self._emitter is not None and hasattr(self._emitter, "mission_amended"):
             await self._emitter.mission_amended(
@@ -286,7 +394,60 @@ class BlackboardManager:
             )
         return res
 
-    def get_board(self, *, repo: str | Path, mission_id: str) -> dict[str, Any]:
+    async def _verify_pin_or_escalate(
+        self,
+        *,
+        repo: Path,
+        mission_id: str,
+        item_id: str,
+        action: str,
+        actor: str,
+    ) -> MissionPin:
+        """Verify daemon-side roadmap pin before run/merge/acceptance; mismatch -> refuse + escalate."""
+        ok, pin, detail = self._pin_store.verify_roadmap(
+            repo, mission_id, board_ref=self._board_ref
+        )
+        if ok and pin is not None:
+            return pin
+        self._audit(
+            "roadmap_pin_mismatch",
+            actor=actor,
+            mission_id=mission_id,
+            detail={"item_id": item_id, "blocked_action": action, "detail": detail},
+        )
+        await self.escalate(
+            mission_id=mission_id,
+            item_id=item_id,
+            reason=f"roadmap_pin_mismatch during {action}",
+            evidence=detail,
+            actor="daemon:roadmap-pin",
+        )
+        raise RoadmapPinError(f"roadmap_pin_mismatch: {detail}")
+
+    def prepare_worker_confinement(
+        self,
+        argv: Sequence[str],
+        *,
+        worktree: str | Path,
+        extra_writable: Sequence[Path] = (),
+        extra_env: dict[str, str] | None = None,
+    ) -> ConfinedLaunchSpec:
+        """Wrap any Blackboard worker (native or ACP) in the write floor with read-only ``.git``."""
+        return prepare_blackboard_worker_floor(
+            argv,
+            worktree=worktree,
+            extra_writable=extra_writable,
+            extra_env=extra_env,
+        )
+
+    def get_board(
+        self,
+        *,
+        repo: str | Path,
+        mission_id: str,
+        expected_roadmap_sha256: str | None = None,
+        expected_mission_md_sha256: str | None = None,
+    ) -> dict[str, Any]:
         clean_repo = self._check_repo_allowed(repo)
         try:
             clean_mission = validate_mission_id(mission_id)
@@ -304,6 +465,8 @@ class BlackboardManager:
             amended_items=self._amended_items.get(clean_mission, ()),
             escalated_items=escalated_ids,
             board_ref=self._board_ref,
+            expected_roadmap_sha256=expected_roadmap_sha256,
+            expected_mission_md_sha256=expected_mission_md_sha256,
         )
         overlay["paused"] = self._is_paused()
         overlay["escalations"] = [
@@ -376,8 +539,108 @@ class BlackboardManager:
             agent_slug = "prometheus"
             acting_agent = "prometheus:coder"
 
-        # Verify item exists & dependencies are merged (green AND landed).
-        overlay = self.get_board(repo=clean_repo, mission_id=clean_mission)
+        # Requirement 1: Verify daemon-side roadmap digest pin before any run starts (mismatch -> refuse + escalate).
+        pin = await self._verify_pin_or_escalate(
+            repo=clean_repo,
+            mission_id=clean_mission,
+            item_id=clean_item,
+            action="start_run",
+            actor=actor,
+        )
+
+        # Requirement 4: ACP workers must be on the mission's owner-declared allowlist AND pass #1015 folder-bound egress.
+        if worker_kind == "acp":
+            assert validated_acp_agent is not None
+            if validated_acp_agent not in pin.allowed_acp_agents:
+                msg = (
+                    f"acp_agent {validated_acp_agent!r} is not on mission {clean_mission!r}'s "
+                    f"owner-declared allowed_acp_agents list ({list(pin.allowed_acp_agents)})"
+                )
+                self._audit(
+                    "acp_policy_refused",
+                    actor=actor,
+                    mission_id=clean_mission,
+                    detail={"item_id": clean_item, "acp_agent": validated_acp_agent, "reason": msg},
+                )
+                raise BlackboardPolicyError(msg)
+            if not pin.project_id:
+                msg = (
+                    f"mission {clean_mission!r} has no project_id bound for external egress verification; "
+                    "outside ACP workers are refused"
+                )
+                self._audit(
+                    "acp_policy_refused",
+                    actor=actor,
+                    mission_id=clean_mission,
+                    detail={"item_id": clean_item, "acp_agent": validated_acp_agent, "reason": msg},
+                )
+                raise BlackboardPolicyError(msg)
+            if self._egress_policy is None:
+                msg = "external egress policy is unavailable; refusing outside ACP worker launch"
+                self._audit(
+                    "acp_policy_refused",
+                    actor=actor,
+                    mission_id=clean_mission,
+                    detail={"item_id": clean_item, "acp_agent": validated_acp_agent, "reason": msg},
+                )
+                raise BlackboardPolicyError(msg)
+            from prometheus.handoffs.manager import EgressForbidden, HandoffError
+
+            try:
+                self._egress_policy.check_allowed(pin.project_id, cwd=clean_repo)
+            except (EgressForbidden, HandoffError) as exc:
+                self._audit(
+                    "acp_policy_refused",
+                    actor=actor,
+                    mission_id=clean_mission,
+                    detail={
+                        "item_id": clean_item,
+                        "acp_agent": validated_acp_agent,
+                        "project_id": pin.project_id,
+                        "reason": str(exc),
+                    },
+                )
+                raise BlackboardPolicyError(str(exc)) from exc
+
+        # Requirement 2: Blackboard workers launch ONLY with the write/read floor verified active
+        # (enforced unconditionally whenever require_worker_floor=True, not gated on launcher presence).
+        if self._require_worker_floor:
+            label = "blackboard native worker" if worker_kind == "native" else "blackboard ACP worker"
+            try:
+                _require_floor_available(label)
+            except BlackboardConfinementRefused as exc:
+                self._audit(
+                    "worker_confinement_refused",
+                    actor=actor,
+                    mission_id=clean_mission,
+                    detail={"item_id": clean_item, "worker_kind": worker_kind, "reason": str(exc)},
+                )
+                raise
+
+        # Verify item exists & dependencies are merged (green AND landed), re-verifying exact
+        # pinned roadmap.json & mission.md digests on the commit read (eliminates TOCTOU).
+        try:
+            overlay = self.get_board(
+                repo=clean_repo,
+                mission_id=clean_mission,
+                expected_roadmap_sha256=pin.roadmap_sha256,
+                expected_mission_md_sha256=pin.mission_md_sha256,
+            )
+        except RoadmapPinError as exc:
+            self._audit(
+                "roadmap_pin_mismatch",
+                actor=actor,
+                mission_id=clean_mission,
+                detail={"item_id": clean_item, "blocked_action": "start_run", "detail": str(exc)},
+            )
+            await self.escalate(
+                mission_id=clean_mission,
+                item_id=clean_item,
+                reason="roadmap_pin_mismatch during start_run",
+                evidence=str(exc),
+                actor="daemon:roadmap-pin",
+            )
+            raise
         item_row = next((it for it in overlay["items"] if it["id"] == clean_item), None)
         if item_row is None:
             raise BlackboardError(f"item {clean_item!r} not found on mission {clean_mission!r}")
@@ -394,15 +657,33 @@ class BlackboardManager:
             raise TaskSpecLockedError(f"item {clean_item!r} already has an active run")
 
         steers = tuple(self._steering.pop((clean_mission, clean_item), ()))
-        task_path, task_md = write_task_md(
-            clean_repo,
-            mission_id=clean_mission,
-            item_id=clean_item,
-            live_runs=self._live_runs_for_mission(clean_mission),
-            active_item_ids=active_ids,
-            steering_directives=steers,
-            board_ref=self._board_ref,
-        )
+        try:
+            task_path, task_md = write_task_md(
+                clean_repo,
+                mission_id=clean_mission,
+                item_id=clean_item,
+                live_runs=self._live_runs_for_mission(clean_mission),
+                active_item_ids=active_ids,
+                steering_directives=steers,
+                board_ref=self._board_ref,
+                expected_roadmap_sha256=pin.roadmap_sha256,
+                expected_mission_md_sha256=pin.mission_md_sha256,
+            )
+        except RoadmapPinError as exc:
+            self._audit(
+                "roadmap_pin_mismatch",
+                actor=actor,
+                mission_id=clean_mission,
+                detail={"item_id": clean_item, "blocked_action": "task_compose", "detail": str(exc)},
+            )
+            await self.escalate(
+                mission_id=clean_mission,
+                item_id=clean_item,
+                reason="roadmap_pin_mismatch during task_compose",
+                evidence=str(exc),
+                actor="daemon:roadmap-pin",
+            )
+            raise
 
         # Create/reset worker branch at the current integration branch tip (§5).
         branch = f"bb/{clean_mission}/{clean_item}/{agent_slug}"
@@ -477,6 +758,10 @@ class BlackboardManager:
                 launch_meta = await self._native_launcher(active, task_md)
             elif worker_kind == "acp" and self._acp_launcher is not None:
                 launch_meta = await self._acp_launcher(active, task_md)
+        except BlackboardConfinementRefused:
+            active.status = "failed"
+            self._active_runs.pop(run_id, None)
+            raise
         except Exception as exc:  # noqa: BLE001 - release claim on launch failure
             active.status = "failed"
             self._active_runs.pop(run_id, None)
@@ -585,14 +870,48 @@ class BlackboardManager:
             )
         _validate_agent_slug(agent_part)
 
-        # Read authoritative depends_on directly from the roadmap on the board.
-        overlay = self.get_board(repo=clean_repo, mission_id=clean_mission)
+        # Requirement 1: Verify daemon-side roadmap digest pin before merge AND pass it into BbMergeTool/acceptance.
+        pin = await self._verify_pin_or_escalate(
+            repo=clean_repo,
+            mission_id=clean_mission,
+            item_id=clean_item,
+            action="request_merge",
+            actor=actor,
+        )
+
+        # Read authoritative depends_on directly from the pinned roadmap on the board.
+        try:
+            overlay = self.get_board(
+                repo=clean_repo,
+                mission_id=clean_mission,
+                expected_roadmap_sha256=pin.roadmap_sha256,
+                expected_mission_md_sha256=pin.mission_md_sha256,
+            )
+        except RoadmapPinError as exc:
+            self._audit(
+                "roadmap_pin_mismatch",
+                actor=actor,
+                mission_id=clean_mission,
+                detail={"item_id": clean_item, "blocked_action": "request_merge", "detail": str(exc)},
+            )
+            await self.escalate(
+                mission_id=clean_mission,
+                item_id=clean_item,
+                reason="roadmap_pin_mismatch during request_merge",
+                evidence=str(exc),
+                actor="daemon:roadmap-pin",
+            )
+            raise
         item_row = next((it for it in overlay["items"] if it["id"] == clean_item), None)
         if item_row is None:
             raise BlackboardError(f"item {clean_item!r} not found on mission {clean_mission!r}")
         deps = list(item_row.get("depends_on") or [])
 
-        tool = BbMergeTool()
+        # Inject daemon-side pin store & digest via constructor (never model-visible input).
+        tool = BbMergeTool(
+            pin_store=self._pin_store,
+            expected_roadmap_sha256=pin.roadmap_sha256,
+        )
         merge_args = BbMergeInput(
             repo=str(clean_repo),
             branch=clean_branch,
@@ -607,6 +926,21 @@ class BlackboardManager:
             ToolExecutionContext(cwd=clean_repo),
         )
         meta = dict(result.metadata or {})
+        if result.is_error and meta.get("roadmap_pin_error"):
+            self._audit(
+                "roadmap_pin_mismatch",
+                actor=actor,
+                mission_id=clean_mission,
+                detail={"item_id": clean_item, "blocked_action": "acceptance", "detail": result.output},
+            )
+            await self.escalate(
+                mission_id=clean_mission,
+                item_id=clean_item,
+                reason="roadmap_pin_mismatch during acceptance",
+                evidence=result.output,
+                actor="daemon:roadmap-pin",
+            )
+            raise RoadmapPinError(f"roadmap_pin_mismatch: {result.output}")
         parsed_out: dict[str, Any] = {}
         try:
             maybe_parsed = json.loads(result.output)
@@ -764,6 +1098,8 @@ class BlackboardManager:
 
 __all__ = [
     "ActiveMissionRun",
+    "BlackboardConfinementRefused",
     "BlackboardManager",
+    "BlackboardPolicyError",
     "blackboard_routes_enabled",
 ]

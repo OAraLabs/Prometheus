@@ -232,6 +232,13 @@ def init_mission(
             f"failed to create integration branch {integrate_branch}: {upd.stderr.strip()}"
         )
 
+    import hashlib
+    canonical_roadmap = json.dumps(
+        json.loads(roadmap_json), sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    roadmap_sha256 = hashlib.sha256(canonical_roadmap).hexdigest()
+    mission_md_sha256 = hashlib.sha256(init_files["mission.md"].encode("utf-8")).hexdigest()
+
     return {
         "mission_id": clean_mission,
         "board_ref": ref,
@@ -239,6 +246,8 @@ def init_mission(
         "integration_branch": integrate_branch,
         "base_sha": base_sha,
         "items_count": len(items),
+        "roadmap_sha256": roadmap_sha256,
+        "mission_md_sha256": mission_md_sha256,
     }
 
 
@@ -483,6 +492,13 @@ def amend_roadmap(
         if new_items_by_id[iid] != old_items_by_id[iid]
     )
 
+    import hashlib
+
+    canonical_new_roadmap = json.dumps(
+        json.loads(new_json), sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    new_roadmap_sha256 = hashlib.sha256(canonical_new_roadmap).hexdigest()
+
     return {
         "mission_id": clean_mission,
         "amended_by": clean_actor,
@@ -492,6 +508,7 @@ def amend_roadmap(
         "added_items": added,
         "changed_items": changed,
         "removed_items": removed,
+        "roadmap_sha256": new_roadmap_sha256,
     }
 
 
@@ -725,6 +742,8 @@ def compute_overlay(
     amended_items: Iterable[str] = (),
     escalated_items: Iterable[str] = (),
     board_ref: str = _DEFAULT_BOARD_REF,
+    expected_roadmap_sha256: str | None = None,
+    expected_mission_md_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Compute the authoritative open Blackboard status overlay (§3, §7, D4).
 
@@ -746,35 +765,67 @@ def compute_overlay(
     if tip_proc.returncode != 0:
         raise BlackboardError(f"mission board not found: {ref}")
     board_commit = tip_proc.stdout.strip()
+    if not _HEX40_RE.fullmatch(board_commit):
+        raise BlackboardError(f"invalid board commit for {ref}: {board_commit!r}")
 
-    raw_roadmap_json = read_board_file(
-        clean_repo, mission_id=clean_mission, rel_path="roadmap.json", board_ref=board_ref
-    )
+    def _show_at_commit(rel_path: str) -> str | None:
+        p = _git(clean_repo, "show", f"{board_commit}:{rel_path}")
+        return p.stdout if p.returncode == 0 else None
+
+    raw_roadmap_json = _show_at_commit("roadmap.json")
     if raw_roadmap_json is None:
+        if expected_roadmap_sha256 is not None:
+            from prometheus.blackboard.pins import RoadmapPinError
+
+            raise RoadmapPinError(f"no roadmap.json on {ref}")
         raise BlackboardError(f"no roadmap.json on {ref}")
     try:
         doc = json.loads(raw_roadmap_json)
     except json.JSONDecodeError as exc:
+        if expected_roadmap_sha256 is not None:
+            from prometheus.blackboard.pins import RoadmapPinError
+
+            raise RoadmapPinError(f"roadmap.json on {ref} is invalid JSON: {exc}") from exc
         raise BlackboardError(f"roadmap.json on {ref} is invalid JSON: {exc}") from exc
+
+    if expected_roadmap_sha256 is not None:
+        import hashlib
+        import hmac
+
+        from prometheus.blackboard.pins import RoadmapPinError
+
+        if not isinstance(doc, (dict, list)):
+            raise RoadmapPinError(f"roadmap.json on {ref}: expected JSON object or list")
+        actual_r = hashlib.sha256(
+            json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if not hmac.compare_digest(actual_r, expected_roadmap_sha256.strip().lower()):
+            raise RoadmapPinError(
+                f"roadmap.json digest mismatch on {ref} "
+                f"(expected {expected_roadmap_sha256[:12]}..., actual {actual_r[:12]}...)"
+            )
+
     raw_items = doc.get("items") if isinstance(doc, dict) else doc
     if not isinstance(raw_items, list):
         raise BlackboardError(f"roadmap.json on {ref}: expected list of items")
 
-    mission_md = (
-        read_board_file(
-            clean_repo, mission_id=clean_mission, rel_path="mission.md", board_ref=board_ref
-        )
-        or ""
-    )
-    interpretations_md = (
-        read_board_file(
-            clean_repo,
-            mission_id=clean_mission,
-            rel_path="interpretations.md",
-            board_ref=board_ref,
-        )
-        or ""
-    )
+    raw_mission_md = _show_at_commit("mission.md")
+    if expected_mission_md_sha256 is not None:
+        import hashlib
+        import hmac
+
+        from prometheus.blackboard.pins import RoadmapPinError
+
+        if raw_mission_md is None or not raw_mission_md.strip():
+            raise RoadmapPinError(f"mission.md missing on {ref}")
+        actual_m = hashlib.sha256((raw_mission_md.rstrip() + "\n").encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(actual_m, expected_mission_md_sha256.strip().lower()):
+            raise RoadmapPinError(
+                f"mission.md constitution digest mismatch on {ref} "
+                f"(expected {expected_mission_md_sha256[:12]}..., actual {actual_m[:12]}...)"
+            )
+    mission_md = raw_mission_md or ""
+    interpretations_md = _show_at_commit("interpretations.md") or ""
 
     integrate_branch = _integration_branch_name(clean_mission)
     integrate_ref = f"refs/heads/{integrate_branch}"
