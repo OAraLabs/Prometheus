@@ -1327,3 +1327,478 @@ async def test_review1_regressions_plan_bypasses_task_id_workspace_cross_task_an
     guard = BotRunGuard()
     with pytest.raises(ValueError, match="positive integer"):
         await guard.run(ok_bot_ws, lambda sid, mt: asyncio.sleep(0), requested_max_turns=2.5)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Review #2: Route-access-style tool classification ratchet + bidirectional
+# main-memory read/write isolation (prompt, recall, and every classified tool)
+# ---------------------------------------------------------------------------
+
+EXPECTED_MAIN_MEMORY_TOOLS = frozenset({
+    "lcm_describe",
+    "lcm_expand",
+    "lcm_expand_query",
+    "lcm_grep",
+    "memory",
+    "sessions_list",
+    "vault_read",
+    "vault_search",
+    "wiki_compile",
+    "wiki_lint",
+    "wiki_query",
+})
+
+
+def test_b2_every_registered_tool_is_classified_once_for_bot_memory_isolation(
+    tmp_path: Path,
+) -> None:
+    """Route-access-style ratchet: every registered tool is classified exactly once
+    as either main-memory-reading/writing (and must check bot context) or memory-neutral.
+    A new tool registered without classification fails here."""
+    import inspect
+
+    from prometheus.__main__ import create_tool_registry
+    from prometheus.tools import bot_memory_access
+
+    # 1. Exact pin of MAIN_MEMORY_TOOLS (like EXPECTED_SCOPED_ALLOWED in test_route_access.py).
+    assert bot_memory_access.MAIN_MEMORY_TOOLS == EXPECTED_MAIN_MEMORY_TOOLS
+
+    # 2. Sets must be strictly disjoint (every tool classified at most once).
+    overlap = bot_memory_access.MAIN_MEMORY_TOOLS & bot_memory_access.MEMORY_NEUTRAL_TOOLS
+    assert overlap == set(), f"Tools classified in BOTH sets: {sorted(overlap)}"
+
+    # 3. Build the real tool registry (+ daemon-only tools) and verify 100% coverage.
+    gate = SecurityGate(workspace_root=str(tmp_path))
+    registry = create_tool_registry(
+        {"workspace": str(tmp_path)},
+        security_gate=gate,
+        memory_extraction=True,
+    )
+    registered_tools = {t.name: t for t in registry.list_tools()}
+    # Include tools registered conditionally by daemon.py so they are covered by the ratchet too.
+    daemon_extra_names = {"audit_query", "bb_merge", "lsp", "mcp_status"}
+    all_registered = set(registered_tools.keys()) | daemon_extra_names
+    all_classified = bot_memory_access.MAIN_MEMORY_TOOLS | bot_memory_access.MEMORY_NEUTRAL_TOOLS
+
+    unclassified = all_registered - all_classified
+    assert not unclassified, (
+        f"Unclassified registered tool(s): {sorted(unclassified)}. "
+        "Add each to MAIN_MEMORY_TOOLS (with is_bot_run_context enforcement) or MEMORY_NEUTRAL_TOOLS "
+        "in src/prometheus/tools/bot_memory_access.py."
+    )
+    stale = all_classified - all_registered
+    assert not stale, f"Stale tool name(s) in bot_memory_access.py not found in registry: {sorted(stale)}"
+
+    # 4. Every tool classified in MAIN_MEMORY_TOOLS must actually enforce bot context in its module.
+    for tool_name in sorted(bot_memory_access.MAIN_MEMORY_TOOLS):
+        tool_obj = registered_tools[tool_name]
+        mod = inspect.getmodule(type(tool_obj))
+        assert mod is not None
+        src = inspect.getsource(mod)
+        assert (
+            "is_bot_run_context" in src or "_bot_lcm_" in src
+        ), f"Tool {tool_name!r} ({mod.__name__}) is in MAIN_MEMORY_TOOLS but has no bot-context guard!"
+
+
+@pytest.mark.asyncio
+async def test_b2_b3_owner_facts_invisible_to_isolated_bot_and_read_main_is_read_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end planted-fact proof for the main -> bot read & write half of B-2 / B-3:
+    - Owner facts in MEMORY.md, USER.md, owner LCM session/summary, main wiki, Brain Vault,
+      and background tasks are invisible to an isolated bot run via BOTH the system prompt
+      (run_loop + MemoryRecall) AND every classified tool in MAIN_MEMORY_TOOLS.
+    - A bot's memory-tool write writes ONLY to its own namespace, never owner's MEMORY.md.
+    - A malformed bot: session gets zero memory in the prompt and fails closed across all tools.
+    - An internal read_main bot keeps its prompt memory section on its own namespace, can READ
+      main memory via tools and passive recall (still never another bot's LCM), and can NEVER
+      write main memory or main wiki.
+    """
+    from prometheus.context.prompt_assembler import memory_section
+    from prometheus.engine.agent_loop import LoopContext, run_loop
+    from prometheus.engine.messages import ConversationMessage, TextBlock
+    from prometheus.engine.tool_context import APPROVED_CARD, OWNER_APPROVED
+    from prometheus.memory.hermes_memory_tool import (
+        MemoryTool,
+        MemoryToolInput,
+        format_memory_for_prompt,
+    )
+    from prometheus.memory.lcm_engine import LCMEngine
+    from prometheus.memory.lcm_types import SummaryNode
+    from prometheus.memory.recall import MemoryRecall, RecallConfig
+    from prometheus.providers.base import (
+        ApiMessageCompleteEvent,
+        ApiTextDeltaEvent,
+    )
+    from prometheus.sentinel.wiki_lint import WikiLinter
+    from prometheus.tools.builtin import sessions_list as sessions_list_mod
+    from prometheus.tools.builtin.lcm_describe import LCMDescribeInput, LCMDescribeTool
+    from prometheus.tools.builtin.lcm_expand import LCMExpandInput, LCMExpandTool
+    from prometheus.tools.builtin.lcm_expand_query import LCMExpandQueryInput, LCMExpandQueryTool
+    from prometheus.tools.builtin.lcm_grep import LCMGrepInput, LCMGrepTool, set_lcm_engine
+    from prometheus.tools.builtin.vault import (
+        VaultReadInput,
+        VaultReadTool,
+        VaultSearchInput,
+        VaultSearchTool,
+    )
+    from prometheus.tools.builtin.wiki_compile import (
+        WikiCompileInput,
+        WikiCompileTool,
+        set_wiki_compiler,
+    )
+    from prometheus.tools.builtin.wiki_lint_tool import (
+        WikiLintInput,
+        WikiLintTool,
+        set_wiki_linter,
+    )
+    from prometheus.tools.builtin.wiki_query import WikiQueryInput, WikiQueryTool
+
+    # Isolate PROMETHEUS_CONFIG_DIR, PROMETHEUS_DATA_DIR, and Brain Vault under tmp_path.
+    cfg_dir = tmp_path / "prom_cfg"
+    data_dir = tmp_path / "prom_data"
+    vault_dir = tmp_path / "brain_vault"
+    cfg_dir.mkdir()
+    data_dir.mkdir()
+    (vault_dir / "wiki").mkdir(parents=True)
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("PROMETHEUS_VAULT", str(vault_dir))
+
+    owner_mem_fact = "OwnerMemoryFactAlpha11"
+    owner_user_fact = "OwnerUserFactBeta22"
+    owner_lcm_fact = "OwnerLcmFactGamma33"
+    owner_wiki_fact = "OwnerWikiFactDelta44"
+    owner_vault_fact = "OwnerVaultFactEpsilon55"
+    owner_task_fact = "OwnerTaskSecretZeta66"
+    other_bot_lcm_fact = "OtherBotSecretTheta77"
+    bot_own_fact = "BotOwnFactOmega99"
+
+    # Plant owner MEMORY.md & USER.md
+    (cfg_dir / "MEMORY.md").write_text(f"{owner_mem_fact} belongs only to the owner.\n", encoding="utf-8")
+    (cfg_dir / "USER.md").write_text(f"{owner_user_fact} is the owner's private preference.\n", encoding="utf-8")
+
+    # Plant owner main MemoryStore (for MemoryRecall + wiki_compile) & main wiki
+    main_store = MemoryStore(data_dir / "memory.db")
+    for idx in range(2):
+        main_store.persist_memory(
+            entity_type="concept",
+            entity_name=owner_wiki_fact,
+            relationship="owns",
+            fact=f"{owner_wiki_fact} main memory store secret detail {idx}.",
+            confidence=0.95,
+            source_event_ids=[f"ev-owner-{idx}"],
+        )
+    main_wiki_dir = cfg_dir / "wiki"
+    main_wiki_compiler = WikiCompiler(main_store, wiki_root=main_wiki_dir)
+    main_wiki_compiler.regenerate_all()
+    assert (main_wiki_dir / "index.md").exists()
+    assert owner_wiki_fact in (main_wiki_dir / "index.md").read_text(encoding="utf-8")
+
+    # Plant owner Brain Vault page
+    (vault_dir / "wiki" / "owner_note.md").write_text(
+        f"# Owner Vault Note\n\n{owner_vault_fact} is confidential owner vault text.\n",
+        encoding="utf-8",
+    )
+
+    # Plant owner, bot-a, and bot-b LCM messages & summaries
+    lcm = LCMEngine(provider=SimpleNamespace(), db_path=data_dir / "lcm.db")
+    owner_msg_id = await lcm.ingest("desktop:main", "user", f"Owner secret {owner_lcm_fact}.", is_trusted=True)
+    bot_a_msg_id = await lcm.ingest("bot:bot-a:main", "user", f"Bot A note {bot_own_fact}.", is_trusted=True)
+    bot_b_msg_id = await lcm.ingest("bot:bot-b:main", "user", f"Bot B note {other_bot_lcm_fact}.", is_trusted=True)
+
+    owner_sum = SummaryNode(
+        source_message_ids=[owner_msg_id],
+        summary_text=f"Owner LCM summary {owner_lcm_fact}.",
+        depth=0,
+        token_count=10,
+        is_leaf=True,
+    )
+    lcm.summary_store.add_summary("desktop:main", owner_sum)
+    bot_a_sum = SummaryNode(
+        source_message_ids=[bot_a_msg_id],
+        summary_text=f"Bot A LCM summary {bot_own_fact}.",
+        depth=0,
+        token_count=10,
+        is_leaf=True,
+    )
+    lcm.summary_store.add_summary("bot:bot-a:main", bot_a_sum)
+    bot_b_sum = SummaryNode(
+        source_message_ids=[bot_b_msg_id],
+        summary_text=f"Bot B LCM summary {other_bot_lcm_fact}.",
+        depth=0,
+        token_count=10,
+        is_leaf=True,
+    )
+    lcm.summary_store.add_summary("bot:bot-b:main", bot_b_sum)
+
+    # Wire global tool singletons (like daemon boot)
+    set_lcm_engine(lcm)
+    set_wiki_compiler(main_wiki_compiler, main_store)
+    set_wiki_linter(WikiLinter(wiki_root=main_wiki_dir))
+
+    # Fake task manager holding owner task + bot-a task + bot-b task
+    class _FakeTasks:
+        def list_tasks(self, status: str | None = None) -> list[Any]:
+            del status
+            return [
+                SimpleNamespace(id="t-owner", type="agent", status="running", description=owner_task_fact, session_id="desktop:main"),
+                SimpleNamespace(id="t-bot-a", type="agent", status="running", description=bot_own_fact, session_id="bot:bot-a:main"),
+                SimpleNamespace(id="t-bot-b", type="agent", status="running", description=other_bot_lcm_fact, session_id="bot:bot-b:main"),
+            ]
+
+    monkeypatch.setattr(sessions_list_mod, "get_task_manager", lambda: _FakeTasks())
+
+    # Build bot-a (isolated) and bot-reader (internal read_main) manifests + seed bot-a's own namespace.
+    bot_a_ws = tmp_path / "bot_a_ws"
+    bot_a_ws.mkdir()
+    bot_a_manifest = parse_bot_manifest(
+        _valid_manifest_data(bot_a_ws, id="bot-a", exposure="internet-facing", memory="isolated")
+    )
+    bot_a_ns = bot_a_manifest.memory_namespace()
+    bot_a_ns.memory_dir.mkdir(parents=True, exist_ok=True)
+    bot_a_ns.memory_md.write_text(f"{bot_own_fact} lives inside bot-a.\n", encoding="utf-8")
+    bot_a_store = MemoryStore(bot_a_ns.memory_db)
+    for idx in range(2):
+        bot_a_store.persist_memory(
+            entity_type="concept",
+            entity_name=bot_own_fact,
+            relationship="tracks",
+            fact=f"{bot_own_fact} bot wiki item {idx}.",
+            confidence=0.95,
+            source_event_ids=[f"ev-bota-{idx}"],
+        )
+    WikiCompiler(bot_a_store, wiki_root=bot_a_ns.wiki_dir, allow_bot_id="bot-a").regenerate_all()
+    bot_a_store.close()
+
+    bot_reader_ws = tmp_path / "bot_reader_ws"
+    bot_reader_ws.mkdir()
+    bot_reader_manifest = parse_bot_manifest(
+        _valid_manifest_data(bot_reader_ws, id="bot-reader", exposure="internal", memory="read_main")
+    )
+    bot_reader_ns = bot_reader_manifest.memory_namespace()
+    bot_reader_ns.memory_dir.mkdir(parents=True, exist_ok=True)
+    bot_reader_ns.memory_md.write_text("BotReaderLocalEntry\n", encoding="utf-8")
+
+    # Helper: run one real run_loop turn and capture the exact system_prompt sent to the provider.
+    boot_mem = memory_section(format_memory_for_prompt())
+    assert boot_mem is not None and owner_mem_fact in boot_mem and owner_user_fact in boot_mem
+    base_sys_prompt = f"You are Prometheus.\n\n{boot_mem}"
+    recall = MemoryRecall(main_store, config=RecallConfig(enabled=True))
+
+    async def _capture_prompt(sid: str) -> str:
+        captured: list[str] = []
+
+        class _CapProvider:
+            async def stream_message(self, req: Any) -> Any:
+                captured.append(str(req.system_prompt or ""))
+                yield ApiTextDeltaEvent(text="ok")
+                yield ApiMessageCompleteEvent(
+                    message=ConversationMessage(role="assistant", content=[TextBlock(text="ok")]),
+                    usage=None,
+                    stop_reason="end_turn",
+                )
+
+        loop_ctx = LoopContext(
+            provider=_CapProvider(),
+            model="test-model",
+            system_prompt=base_sys_prompt,
+            max_tokens=1024,
+            boot_memory_prompt=boot_mem,
+            memory_prompt_builder=lambda: memory_section(format_memory_for_prompt()),
+            memory_recall=recall,
+            max_turns=1,
+        )
+        msg = ConversationMessage(
+            role="user",
+            content=[TextBlock(text=f"Tell me about {owner_wiki_fact}")],
+        )
+        async for _ev, _usage in run_loop(loop_ctx, [msg], session_id=sid):
+            pass
+        assert len(captured) == 1
+        return captured[0]
+
+    tool_ctx = ToolExecutionContext(cwd=str(bot_a_ws))
+    mem_tool = MemoryTool()
+    wiki_q = WikiQueryTool(files_back=True)
+    wiki_c = WikiCompileTool()
+    wiki_l = WikiLintTool()
+    lcm_g = LCMGrepTool()
+    lcm_eq = LCMExpandQueryTool()
+    lcm_e = LCMExpandTool()
+    lcm_d = LCMDescribeTool()
+    v_search = VaultSearchTool()
+    v_read = VaultReadTool()
+    s_list = sessions_list_mod.SessionsListTool()
+
+    try:
+        # =====================================================================
+        # A. ISOLATED BOT (bot-a): owner facts invisible in prompt AND all tools
+        # =====================================================================
+        guard = BotRunGuard()
+
+        async def _check_isolated(sid: str, _mt: int) -> None:
+            prompt = await _capture_prompt(sid)
+            assert owner_mem_fact not in prompt
+            assert owner_user_fact not in prompt
+            assert owner_wiki_fact not in prompt  # MemoryRecall suppressed
+            assert bot_own_fact in prompt  # bot's own MEMORY.md is loaded
+
+            # memory tool: list sees ONLY bot's own memory, never owner's
+            list_mem = await mem_tool.execute(MemoryToolInput(operation="list", target="memory"), tool_ctx)
+            list_usr = await mem_tool.execute(MemoryToolInput(operation="list", target="user"), tool_ctx)
+            assert owner_mem_fact not in list_mem.output
+            assert bot_own_fact in list_mem.output
+            assert owner_user_fact not in list_usr.output
+
+            # memory tool: write targets ONLY bot's own MEMORY.md, never owner's MEMORY.md
+            add_input = MemoryToolInput(operation="add", target="memory", entry="BotIsolatedWrite123")
+            card = mem_tool.requires_owner_approval(add_input)
+            assert card is not None and owner_mem_fact not in card
+            t_app = OWNER_APPROVED.set(True)
+            t_card = APPROVED_CARD.set(card)
+            try:
+                add_res = await mem_tool.execute(add_input, tool_ctx)
+            finally:
+                OWNER_APPROVED.reset(t_app)
+                APPROVED_CARD.reset(t_card)
+            assert add_res.is_error is False
+            assert "BotIsolatedWrite123" in bot_a_ns.memory_md.read_text(encoding="utf-8")
+            assert "BotIsolatedWrite123" not in (cfg_dir / "MEMORY.md").read_text(encoding="utf-8")
+
+            # wiki tools: owner wiki invisible, bot wiki visible, compile/lint confined to bot
+            wq_owner = await wiki_q.execute(WikiQueryInput(query=owner_wiki_fact), tool_ctx)
+            assert owner_wiki_fact not in wq_owner.output
+            wq_own = await wiki_q.execute(WikiQueryInput(query=bot_own_fact), tool_ctx)
+            assert bot_own_fact in wq_own.output
+            wc_res = await wiki_c.execute(WikiCompileInput(), tool_ctx)
+            assert wc_res.is_error is False
+            wl_res = await wiki_l.execute(WikiLintInput(), tool_ctx)
+            assert owner_wiki_fact not in wl_res.output
+
+            # LCM tools: owner & bot-b LCM invisible, bot-a own LCM visible
+            lg_owner = await lcm_g.execute(LCMGrepInput(query=owner_lcm_fact, search_target="both"), tool_ctx)
+            assert owner_lcm_fact not in lg_owner.output and "(no matches)" in lg_owner.output
+            lg_explicit = await lcm_g.execute(
+                LCMGrepInput(query=owner_lcm_fact, session_id="desktop:main", search_target="both"),
+                tool_ctx,
+            )
+            assert "(no matches)" in lg_explicit.output
+            lg_own = await lcm_g.execute(LCMGrepInput(query=bot_own_fact, search_target="both"), tool_ctx)
+            assert bot_own_fact in lg_own.output
+
+            leq_owner = await lcm_eq.execute(LCMExpandQueryInput(query=owner_lcm_fact), tool_ctx)
+            assert leq_owner.output.startswith("No relevant history found")
+
+            le_owner = await lcm_e.execute(LCMExpandInput(summary_id=owner_sum.id), tool_ctx)
+            assert le_owner.is_error is True and owner_lcm_fact not in le_owner.output
+            le_own = await lcm_e.execute(LCMExpandInput(summary_id=bot_a_sum.id), tool_ctx)
+            assert le_own.is_error is False and bot_own_fact in le_own.output
+
+            ld_owner = await lcm_d.execute(LCMDescribeInput(summary_id=owner_sum.id), tool_ctx)
+            assert ld_owner.is_error is True and owner_lcm_fact not in ld_owner.output
+            ld_stats = await lcm_d.execute(LCMDescribeInput(), tool_ctx)
+            assert "total_messages:     1" in ld_stats.output  # ONLY bot-a's 1 message, not owner/bot-b
+
+            # Brain Vault tools: refused for isolated bot
+            vs_res = await v_search.execute(VaultSearchInput(query=owner_vault_fact), tool_ctx)
+            vr_res = await v_read.execute(VaultReadInput(path="wiki/owner_note.md"), tool_ctx)
+            assert vs_res.is_error is True and owner_vault_fact not in vs_res.output
+            assert vr_res.is_error is True and owner_vault_fact not in vr_res.output
+
+            # sessions_list: sees ONLY bot-a tasks
+            sl_res = await s_list.execute(sessions_list_mod.SessionsListInput(), tool_ctx)
+            assert owner_task_fact not in sl_res.output
+            assert other_bot_lcm_fact not in sl_res.output
+            assert bot_own_fact in sl_res.output
+
+        await guard.run(bot_a_manifest, _check_isolated)
+
+        # =====================================================================
+        # B. MALFORMED bot: SESSION — fails closed with ZERO memory everywhere
+        # =====================================================================
+        tok_bad = RUN_SESSION.set("bot:INVALID SPACE")
+        try:
+            bad_prompt = await _capture_prompt("bot:INVALID SPACE")
+            assert owner_mem_fact not in bad_prompt
+            assert owner_user_fact not in bad_prompt
+            assert owner_wiki_fact not in bad_prompt
+            assert bot_own_fact not in bad_prompt
+
+            assert (await mem_tool.execute(MemoryToolInput(operation="list", target="memory"), tool_ctx)).output == "(no entries)"
+            bad_write = await mem_tool.execute(
+                MemoryToolInput(operation="add", target="memory", entry="BadBotWrite"),
+                tool_ctx,
+            )
+            assert bad_write.is_error is True
+            assert owner_wiki_fact not in (await wiki_q.execute(WikiQueryInput(query=owner_wiki_fact), tool_ctx)).output
+            assert (await wiki_c.execute(WikiCompileInput(), tool_ctx)).is_error is True
+            assert (await wiki_l.execute(WikiLintInput(), tool_ctx)).is_error is True
+            assert "(no matches)" in (await lcm_g.execute(LCMGrepInput(query=owner_lcm_fact), tool_ctx)).output
+            assert (await lcm_e.execute(LCMExpandInput(summary_id=owner_sum.id), tool_ctx)).is_error is True
+            assert (await lcm_d.execute(LCMDescribeInput(summary_id=owner_sum.id), tool_ctx)).is_error is True
+            assert (await v_search.execute(VaultSearchInput(query=owner_vault_fact), tool_ctx)).is_error is True
+            assert (await s_list.execute(sessions_list_mod.SessionsListInput(), tool_ctx)).output == "No active sessions."
+        finally:
+            RUN_SESSION.reset(tok_bad)
+
+        # =====================================================================
+        # C. INTERNAL read_main BOT — may READ main memory, NEVER WRITES it
+        # =====================================================================
+        async def _check_read_main(sid: str, _mt: int) -> None:
+            # Prompt memory section is STILL the bot's own namespace (never owner's MEMORY.md/USER.md),
+            # while passive MemoryRecall MAY read main memory.
+            prompt = await _capture_prompt(sid)
+            assert owner_mem_fact not in prompt
+            assert owner_user_fact not in prompt
+            assert "BotReaderLocalEntry" in prompt
+            assert owner_wiki_fact in prompt  # passive MemoryRecall allowed for internal read_main
+
+            # READS succeed across main MEMORY.md, USER.md, main wiki, owner LCM, and Brain Vault
+            rm_mem = await mem_tool.execute(MemoryToolInput(operation="list", target="memory"), tool_ctx)
+            rm_usr = await mem_tool.execute(MemoryToolInput(operation="list", target="user"), tool_ctx)
+            assert owner_mem_fact in rm_mem.output and "BotReaderLocalEntry" in rm_mem.output
+            assert owner_user_fact in rm_usr.output
+
+            rm_wq = await wiki_q.execute(WikiQueryInput(query=owner_wiki_fact), tool_ctx)
+            assert owner_wiki_fact in rm_wq.output
+            # wiki_query must NEVER file back any query note into owner's main wiki/queries/
+            assert list((main_wiki_dir / "queries").glob("*.md")) == []
+
+            rm_lg_owner = await lcm_g.execute(LCMGrepInput(query=owner_lcm_fact, search_target="both"), tool_ctx)
+            assert owner_lcm_fact in rm_lg_owner.output
+            # Still CANNOT read another bot's (bot-b) LCM sessions or summaries!
+            rm_lg_other = await lcm_g.execute(LCMGrepInput(query=other_bot_lcm_fact, search_target="both"), tool_ctx)
+            assert other_bot_lcm_fact not in rm_lg_other.output
+            rm_le_other = await lcm_e.execute(LCMExpandInput(summary_id=bot_b_sum.id), tool_ctx)
+            assert rm_le_other.is_error is True
+
+            rm_vs = await v_search.execute(VaultSearchInput(query=owner_vault_fact), tool_ctx)
+            assert rm_vs.is_error is False and owner_vault_fact in rm_vs.output
+
+            # WRITES never touch main memory or main wiki
+            add_rm = MemoryToolInput(operation="add", target="memory", entry="BotReaderWrite456")
+            card_rm = mem_tool.requires_owner_approval(add_rm)
+            t_app = OWNER_APPROVED.set(True)
+            t_card = APPROVED_CARD.set(card_rm)
+            try:
+                res_rm = await mem_tool.execute(add_rm, tool_ctx)
+            finally:
+                OWNER_APPROVED.reset(t_app)
+                APPROVED_CARD.reset(t_card)
+            assert res_rm.is_error is False
+            assert "BotReaderWrite456" in bot_reader_ns.memory_md.read_text(encoding="utf-8")
+            assert "BotReaderWrite456" not in (cfg_dir / "MEMORY.md").read_text(encoding="utf-8")
+
+            # wiki_lint auto_fix refused on main wiki; read-only lint allowed
+            assert (await wiki_l.execute(WikiLintInput(auto_fix=True), tool_ctx)).is_error is True
+            assert (await wiki_l.execute(WikiLintInput(auto_fix=False), tool_ctx)).is_error is False
+
+        await guard.run(bot_reader_manifest, _check_read_main)
+    finally:
+        set_lcm_engine(None)
+        set_wiki_compiler(None, None)  # type: ignore[arg-type]
+        set_wiki_linter(None)  # type: ignore[arg-type]
+        lcm.close()
+        main_store.close()

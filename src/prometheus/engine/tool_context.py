@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from typing import Any, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator, Literal
 
 #: The name of the tool whose ``execute`` is running, or None.
 TOOL_EXECUTION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -156,6 +158,37 @@ RUN_BOT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("prometh
 RUN_EXTRA_CRITICAL: contextvars.ContextVar[Any] = contextvars.ContextVar("prometheus_run_extra_critical", default=None)
 
 
+@dataclass(frozen=True)
+class BotMemoryScope:
+    """Runtime memory/wiki/LCM confinement descriptor for an active bot run (WP-X.48 / B-2, B-3).
+
+    Lives in ``tool_context`` (zero imports from ``prometheus.bots``) so core loop
+    and memory/wiki/LCM tools can enforce bot isolation without importing the bots
+    package at daemon boot.
+    """
+
+    bot_id: str
+    memory_dir: Path
+    memory_md: Path
+    user_md: Path
+    wiki_dir: Path
+    memory_db: Path
+    lcm_db: Path
+    can_read_main_memory: bool = False
+    can_write_main_memory: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.can_write_main_memory:
+            raise ValueError("BotMemoryScope.can_write_main_memory must always be False")
+
+
+#: Active bot memory namespace for the current run, or ``None`` (non-bot run, or unscoped/malformed bot run).
+RUN_BOT_MEMORY_SCOPE: contextvars.ContextVar[BotMemoryScope | None] = contextvars.ContextVar(
+    "prometheus_run_bot_memory_scope",
+    default=None,
+)
+
+
 def active_bot_id() -> str | None:
     """Return the active bot id for the current run context, or ``None`` for non-bot runs.
 
@@ -179,19 +212,57 @@ def is_bot_run_context() -> bool:
     return is_bot_session(RUN_SESSION.get())
 
 
+def active_bot_memory_scope() -> BotMemoryScope | None:
+    """Return the active bot's validated :class:`BotMemoryScope`, or ``None``.
+
+    Fails closed: if ``is_bot_run_context()`` is True and this returns ``None``
+    (e.g. a malformed ``bot:`` session id or a bot run without a bound namespace),
+    callers MUST grant zero access to main memory.
+    """
+    if not is_bot_run_context():
+        return None
+    bid = active_bot_id()
+    if bid is None:
+        return None
+    scope = RUN_BOT_MEMORY_SCOPE.get()
+    if scope is not None and scope.bot_id == bid:
+        return scope
+    return None
+
+
+def bot_can_read_main_memory() -> bool:
+    """True iff the current run is a valid bot explicitly granted read-only access to main memory."""
+    scope = active_bot_memory_scope()
+    return bool(scope is not None and scope.can_read_main_memory)
+
+
 @contextlib.contextmanager
-def bot_run_context(bot_id: str, extra_critical: Any = None) -> Iterator[None]:
-    """Scope the enclosed block to *bot_id* and optional additive *extra_critical* rules."""
+def bot_run_context(
+    bot_id: str,
+    extra_critical: Any = None,
+    *,
+    memory_scope: BotMemoryScope | None = None,
+) -> Iterator[None]:
+    """Scope the enclosed block to *bot_id*, additive *extra_critical*, and optional *memory_scope*."""
     from prometheus.memory.session_kind import BOT_ID_PATTERN
 
     if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
         raise ValueError(f"invalid bot_id for bot_run_context: {bot_id!r}")
     clean_bot_id = bot_id.strip()
+    if memory_scope is not None and memory_scope.bot_id != clean_bot_id:
+        raise ValueError(
+            f"memory_scope.bot_id ({memory_scope.bot_id!r}) does not match bot_id ({clean_bot_id!r})"
+        )
     bot_tok = RUN_BOT_ID.set(clean_bot_id)
     crit_tok = RUN_EXTRA_CRITICAL.set(extra_critical)
+    scope_tok = RUN_BOT_MEMORY_SCOPE.set(memory_scope)
     try:
         yield
     finally:
+        try:
+            RUN_BOT_MEMORY_SCOPE.reset(scope_tok)
+        except ValueError:
+            RUN_BOT_MEMORY_SCOPE.set(None)
         try:
             RUN_BOT_ID.reset(bot_tok)
         except ValueError:

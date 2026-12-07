@@ -86,29 +86,44 @@ class WikiQueryTool(BaseTool):
     async def execute(
         self, arguments: WikiQueryInput, context: ToolExecutionContext
     ) -> ToolResult:
-        wiki_root = get_wiki_root()
-        index_path = wiki_root / "index.md"
+        from prometheus.engine.tool_context import active_bot_memory_scope, is_bot_run_context
 
-        if not index_path.exists():
+        in_bot = is_bot_run_context()
+        bot_scope = active_bot_memory_scope() if in_bot else None
+
+        if in_bot:
+            if bot_scope is None:
+                return ToolResult(output="No relevant wiki pages found for this query.")
+            roots: list[tuple[Path, bool]] = [(bot_scope.wiki_dir, False)]
+            if bot_scope.can_read_main_memory:
+                roots.append((get_wiki_root(), True))
+        else:
+            roots = [(get_wiki_root(), True)]
+
+        existing_roots = [(r, is_main) for r, is_main in roots if (r / "index.md").exists()]
+        if not existing_roots:
+            if in_bot:
+                return ToolResult(output="No relevant wiki pages found for this query.")
             return ToolResult(
                 output="Wiki not found. Run wiki_compile first to build the wiki.",
                 is_error=True,
             )
 
-        index_text = index_path.read_text(encoding="utf-8")
         query_words = set(arguments.query.lower().split())
 
-        # Score each entry by keyword overlap
-        scored: list[tuple[int, str, str]] = []
-        for line in index_text.splitlines():
-            m = re.match(r"^- \[(.+?)\]\((.+?)\)\s*(?:—\s*(.*))?$", line)
-            if not m:
-                continue
-            name, rel_path, summary = m.group(1), m.group(2), m.group(3) or ""
-            entry_words = set((name + " " + summary).lower().split())
-            overlap = len(query_words & entry_words)
-            if overlap > 0:
-                scored.append((overlap, name, rel_path))
+        # Score each entry across the allowed root(s) by keyword overlap
+        scored: list[tuple[int, str, str, Path, bool]] = []
+        for root_dir, is_main in existing_roots:
+            index_text = (root_dir / "index.md").read_text(encoding="utf-8")
+            for line in index_text.splitlines():
+                m = re.match(r"^- \[(.+?)\]\((.+?)\)\s*(?:—\s*(.*))?$", line)
+                if not m:
+                    continue
+                name, rel_path, summary = m.group(1), m.group(2), m.group(3) or ""
+                entry_words = set((name + " " + summary).lower().split())
+                overlap = len(query_words & entry_words)
+                if overlap > 0:
+                    scored.append((overlap, name, rel_path, root_dir, is_main))
 
         if not scored:
             return ToolResult(output="No relevant wiki pages found for this query.")
@@ -117,17 +132,17 @@ class WikiQueryTool(BaseTool):
         # ahead of ambient pages), then by keyword overlap. This is priority
         # WITHIN the size budget below — not an exemption from it.
         scored.sort(
-            key=lambda t: (_page_is_manual(wiki_root / t[2]), t[0]),
+            key=lambda t: (_page_is_manual(t[3] / t[2]), t[0]),
             reverse=True,
         )
         top = scored[:5]
 
         # Resolve which of the top-ranked entries actually have page files.
-        candidates: list[tuple[str, Path]] = []
-        for _score, name, rel_path in top:
-            page_path = wiki_root / rel_path
+        candidates: list[tuple[str, Path, bool]] = []
+        for _score, name, rel_path, root_dir, is_main in top:
+            page_path = root_dir / rel_path
             if page_path.exists():
-                candidates.append((name, page_path))
+                candidates.append((name, page_path, is_main))
 
         if not candidates:
             return ToolResult(output="Found index entries but page files are missing.")
@@ -141,17 +156,20 @@ class WikiQueryTool(BaseTool):
         content_parts: list[str] = []
         used = 0
         truncated = False
-        for name, page_path in candidates:
+        read_any_main = False
+        for name, page_path, is_main in candidates:
             block = f"### {name}\n{page_path.read_text(encoding='utf-8')}"
             sep_cost = len(separator) if content_parts else 0
             if used + sep_cost + len(block) <= page_budget:
                 content_parts.append(block)
                 used += sep_cost + len(block)
+                read_any_main = read_any_main or is_main
             elif not content_parts:
                 marker = "\n\n[truncated: page exceeds the wiki_query size budget]"
                 keep = max(0, page_budget - len(marker))
                 content_parts.append(block[:keep] + marker)
                 truncated = True
+                read_any_main = read_any_main or is_main
                 break
             else:
                 break
@@ -170,15 +188,19 @@ class WikiQueryTool(BaseTool):
         )
         output = f"{notice}\n\n{combined}"
 
-        # File-back: save substantial multi-page results to queries/. Files the
-        # bounded page content (not the notice). The index.md write here is the
-        # Phase-4 carve-out — left untouched.
+        # File-back: save substantial multi-page results to queries/.
+        # B-2 / B-3: bots NEVER file back into the owner's main wiki; an isolated
+        # bot may file back only into its own wiki_dir.
         if (
             self.files_back
             and pages_read >= _MIN_PAGES_FOR_FILEBACK
             and len(combined) >= _MIN_CONTENT_LEN_FOR_FILEBACK
         ):
-            self._file_back(wiki_root, arguments.query, combined)
+            if in_bot:
+                if bot_scope is not None and not read_any_main:
+                    self._file_back(bot_scope.wiki_dir, arguments.query, combined)
+            else:
+                self._file_back(get_wiki_root(), arguments.query, combined)
 
         return ToolResult(output=output)
 

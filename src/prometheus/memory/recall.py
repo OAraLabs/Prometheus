@@ -115,6 +115,14 @@ class MemoryRecall:
         cfg = self._config
         if not cfg.enabled or not query:
             return ""
+        from prometheus.engine.tool_context import (
+            bot_can_read_main_memory,
+            is_bot_run_context,
+        )
+
+        # B-2 / B-3: isolated or malformed bot runs never passively recall main memory.
+        if is_bot_run_context() and not bot_can_read_main_memory():
+            return ""
         keywords = self._extract_keywords(query)
         if not keywords:
             return ""

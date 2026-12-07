@@ -55,6 +55,38 @@ class WikiLintTool(BaseTool):
     async def execute(
         self, arguments: WikiLintInput, context: ToolExecutionContext
     ) -> ToolResult:
+        from prometheus.engine.tool_context import active_bot_memory_scope, is_bot_run_context
+
+        if is_bot_run_context():
+            bot_scope = active_bot_memory_scope()
+            if bot_scope is None:
+                return ToolResult(
+                    output="wiki_lint refused: bot wiki namespace is unavailable.",
+                    is_error=True,
+                )
+            if not bot_scope.can_read_main_memory:
+                if not bot_scope.wiki_dir.exists():
+                    return ToolResult(output="No wiki pages found in bot workspace.")
+                from prometheus.sentinel.wiki_lint import WikiLinter
+
+                bot_linter = WikiLinter(wiki_root=bot_scope.wiki_dir)
+                result = bot_linter.lint()
+                issues = result.issues
+                if arguments.severity:
+                    issues = [i for i in issues if i.severity == arguments.severity]
+                fixed = 0
+                if arguments.auto_fix and result.has_issues:
+                    fixed = bot_linter.auto_fix(result)
+                output = bot_linter.summary(issues)
+                if fixed:
+                    output += f"\n\nAuto-fixed {fixed} issue(s)."
+                return ToolResult(output=output)
+            if arguments.auto_fix:
+                return ToolResult(
+                    output="wiki_lint refused: bots may not auto-fix the owner's main wiki.",
+                    is_error=True,
+                )
+
         if _wiki_linter is None:
             return ToolResult(
                 output="WikiLinter not initialised. Is the daemon running with sentinel enabled?",

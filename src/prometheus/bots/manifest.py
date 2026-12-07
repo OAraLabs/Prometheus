@@ -137,6 +137,22 @@ class BotMemoryNamespace:
     can_read_main_memory: bool
     can_write_main_memory: Literal[False] = False
 
+    def to_scope(self) -> Any:
+        """Convert to a runtime :class:`prometheus.engine.tool_context.BotMemoryScope`."""
+        from prometheus.engine.tool_context import BotMemoryScope
+
+        return BotMemoryScope(
+            bot_id=self.bot_id,
+            memory_dir=self.memory_dir,
+            memory_md=self.memory_md,
+            user_md=self.user_md,
+            wiki_dir=self.wiki_dir,
+            memory_db=self.memory_db,
+            lcm_db=self.lcm_db,
+            can_read_main_memory=self.can_read_main_memory,
+            can_write_main_memory=False,
+        )
+
 
 @dataclass(frozen=True)
 class BotManifest:

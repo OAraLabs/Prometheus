@@ -2210,7 +2210,45 @@ async def _run_loop(
             "loaded" if session_section else "none found",
             len(session_section or ""), "replacing" if swapped else "appended after",
         )
-    if context.memory_prompt_builder is not None and _hold is None:
+    from prometheus.engine.tool_context import (
+        active_bot_memory_scope as _active_bot_memory_scope,
+        bot_can_read_main_memory as _bot_can_read_main_memory,
+        is_bot_run_context as _is_bot_run_context,
+    )
+    from prometheus.memory.session_kind import (
+        bot_id_from_session as _bot_id_from_session,
+        is_bot_session as _is_bot_session,
+    )
+
+    _in_bot_run = (
+        _is_bot_run_context()
+        or _is_bot_session(session_id)
+        or _is_bot_session(effective_session_id)
+    )
+    _malformed_bot_session = (
+        (_is_bot_session(session_id) and _bot_id_from_session(session_id) is None)
+        or (_is_bot_session(effective_session_id) and _bot_id_from_session(effective_session_id) is None)
+    )
+    if _in_bot_run:
+        # B-2 / B-3: in a bot run, the system prompt's memory section is ALWAYS
+        # the bot's own namespace (or empty for an unscoped/malformed bot) —
+        # NEVER the owner's MEMORY.md / USER.md, even when memory_prompt_builder is None.
+        def _bot_memory_builder() -> str:
+            if _hold is not None or _malformed_bot_session:
+                return ""
+            scope = _active_bot_memory_scope()
+            if scope is None:
+                return ""
+            from prometheus.context.prompt_assembler import memory_section
+            from prometheus.memory.hermes_memory_tool import format_memory_files_for_prompt
+
+            body = format_memory_files_for_prompt(scope.memory_md, scope.user_md)
+            return memory_section(body) or ""
+
+        active_system_prompt = _refresh_memory_section(
+            active_system_prompt, context.boot_memory_prompt, _bot_memory_builder,
+        )
+    elif context.memory_prompt_builder is not None and _hold is None:
         active_system_prompt = _refresh_memory_section(
             active_system_prompt, context.boot_memory_prompt, context.memory_prompt_builder,
         )
@@ -2259,7 +2297,8 @@ async def _run_loop(
     # nudge — recalled facts committed to durable history would be
     # re-extracted on the next memory cycle (a feedback loop). Fail-open:
     # a recall error must never block the turn.
-    if context.memory_recall is not None and _hold is None:
+    _recall_allowed = (not _in_bot_run) or (not _malformed_bot_session and _bot_can_read_main_memory())
+    if context.memory_recall is not None and _hold is None and _recall_allowed:
         _latest_user_text = next(
             (m.text for m in reversed(messages) if m.role == "user" and m.text),
             None,

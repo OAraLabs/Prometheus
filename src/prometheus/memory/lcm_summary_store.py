@@ -313,18 +313,19 @@ class LCMSummaryStore:
         session_id: str | None = None,
         limit: int = 20,
         include_bots: bool = False,
+        bot_id: str | None = None,
+        allow_bot_id: str | None = None,
     ) -> list[SummaryNode]:
         """Full-text search across summary text.
 
         If *session_id* is given, only summaries whose ``source_message_ids``
         include at least one message belonging to that session are returned.
-        (The summary table itself has no session column; the filter joins
-        against ``lcm_messages`` via the JSON-encoded id list — same pattern
-        as :meth:`get_children` uses for parent ids.)
 
         Cross-session searches (``session_id=None``) exclude summaries from
         ``bot:*`` sessions by default so bot facts never leak into main LCM
-        recall (WP-X.48 / B-2).
+        recall (WP-X.48 / B-2). ``bot_id`` restricts results strictly to that
+        bot's own summaries; ``allow_bot_id`` allows owner (non-bot) summaries
+        plus that exact bot's summaries (excluding all other bots).
 
         An empty or all-punctuation query returns an empty list.
         """
@@ -332,7 +333,45 @@ class LCMSummaryStore:
         if not safe_query:
             return []
 
-        if session_id is None and include_bots:
+        s_trim = "LOWER(LTRIM(s.session_id, char(9, 10, 11, 12, 13, 32)))"
+        m_trim = "LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32)))"
+
+        def _bot_patterns(bid: str) -> tuple[str, str]:
+            clean = bid.strip().lower()
+            esc = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            return (f"bot:{clean}", f"bot:{esc}:%")
+
+        if bot_id is not None:
+            from prometheus.memory.session_kind import bot_id_from_session
+
+            if session_id is not None:
+                if bot_id_from_session(session_id) != bot_id.strip():
+                    return []
+                rows = self._conn.execute(
+                    "SELECT DISTINCT s.*, fts.rank AS _rank FROM lcm_summaries s"
+                    " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
+                    " JOIN lcm_messages m"
+                    "   ON s.source_message_ids LIKE '%\"' || m.id || '\"%'"
+                    " WHERE lcm_summaries_fts MATCH ? AND m.session_id = ?"
+                    " ORDER BY _rank LIMIT ?",
+                    (safe_query, session_id, limit),
+                ).fetchall()
+            else:
+                exact_bot, prefix_bot = _bot_patterns(bot_id)
+                rows = self._conn.execute(
+                    "SELECT s.* FROM lcm_summaries s"
+                    " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
+                    " WHERE lcm_summaries_fts MATCH ?"
+                    f" AND ((s.session_id IS NOT NULL AND ({s_trim} = ? OR {s_trim} LIKE ? ESCAPE '\\'))"
+                    "  OR EXISTS ("
+                    "    SELECT 1 FROM lcm_messages m"
+                    f"    WHERE ({m_trim} = ? OR {m_trim} LIKE ? ESCAPE '\\')"
+                    "    AND s.source_message_ids LIKE '%\"' || m.id || '\"%'"
+                    "  ))"
+                    " ORDER BY fts.rank LIMIT ?",
+                    (safe_query, exact_bot, prefix_bot, exact_bot, prefix_bot, limit),
+                ).fetchall()
+        elif session_id is None and include_bots:
             rows = self._conn.execute(
                 "SELECT s.* FROM lcm_summaries s"
                 " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
@@ -340,15 +379,32 @@ class LCMSummaryStore:
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, limit),
             ).fetchall()
+        elif session_id is None and allow_bot_id is not None:
+            exact_bot, prefix_bot = _bot_patterns(allow_bot_id)
+            rows = self._conn.execute(
+                "SELECT s.* FROM lcm_summaries s"
+                " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
+                " WHERE lcm_summaries_fts MATCH ?"
+                f" AND (s.session_id IS NULL OR {s_trim} NOT LIKE 'bot:%'"
+                f"      OR {s_trim} = ? OR {s_trim} LIKE ? ESCAPE '\\')"
+                " AND NOT EXISTS ("
+                "   SELECT 1 FROM lcm_messages m"
+                f"   WHERE {m_trim} LIKE 'bot:%'"
+                f"   AND NOT ({m_trim} = ? OR {m_trim} LIKE ? ESCAPE '\\')"
+                "   AND s.source_message_ids LIKE '%\"' || m.id || '\"%'"
+                " )"
+                " ORDER BY fts.rank LIMIT ?",
+                (safe_query, exact_bot, prefix_bot, exact_bot, prefix_bot, limit),
+            ).fetchall()
         elif session_id is None:
             rows = self._conn.execute(
                 "SELECT s.* FROM lcm_summaries s"
                 " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
                 " WHERE lcm_summaries_fts MATCH ?"
-                " AND (s.session_id IS NULL OR LOWER(LTRIM(s.session_id, char(9, 10, 11, 12, 13, 32))) NOT LIKE 'bot:%')"
+                f" AND (s.session_id IS NULL OR {s_trim} NOT LIKE 'bot:%')"
                 " AND NOT EXISTS ("
                 "   SELECT 1 FROM lcm_messages m"
-                "   WHERE LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32))) LIKE 'bot:%'"
+                f"   WHERE {m_trim} LIKE 'bot:%'"
                 "   AND s.source_message_ids LIKE '%\"' || m.id || '\"%'"
                 " )"
                 " ORDER BY fts.rank LIMIT ?",
