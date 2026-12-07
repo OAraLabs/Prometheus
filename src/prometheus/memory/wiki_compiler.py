@@ -100,18 +100,25 @@ class WikiCompiler:
         else:
             # Fail closed on non-string or blank bot_id markers.
             return False
-        source_session = fact.get("session_id") or fact.get("source_session")
-        if source_session is not None and not isinstance(source_session, str):
-            return False
-        source_session_str = source_session if isinstance(source_session, str) else None
+
+        # Inspect both ``session_id`` and ``source_session`` independently (including non-string falsy values).
+        session_values: list[str] = []
+        for key in ("session_id", "source_session"):
+            if key in fact and fact[key] is not None:
+                val = fact[key]
+                if not isinstance(val, str):
+                    return False
+                session_values.append(val)
+
         if self._allow_bot_id is None:
-            if fact_bot is not None or is_bot_session(source_session_str):
+            if fact_bot is not None or any(is_bot_session(s) for s in session_values):
                 return False
             return True
         if fact_bot is not None and fact_bot != self._allow_bot_id:
             return False
-        if is_bot_session(source_session_str) and bot_id_from_session(source_session_str) != self._allow_bot_id:
-            return False
+        for s in session_values:
+            if is_bot_session(s) and bot_id_from_session(s) != self._allow_bot_id:
+                return False
         return True
 
     def compile(self, new_facts: list[dict]) -> None:
@@ -336,7 +343,8 @@ class WikiCompiler:
         el = entity_name.lower()
         return [
             r for r in results
-            if (r.get("entity_name") or "").lower() == el
+            if self._fact_allowed(r)
+            and (r.get("entity_name") or "").lower() == el
             and classify_fact(
                 r.get("entity_name"),
                 r.get("fact"),
@@ -358,7 +366,9 @@ class WikiCompiler:
         canonical page absorbs every spelling's facts. Without this grouping the
         compiler manufactures one page per case variant. (wiki-dedupe 2026-08)
         """
-        return self.page_entities_for(self._store.get_all_memories(limit=1_000_000))
+        return self.page_entities_for(
+            r for r in self._store.get_all_memories(limit=1_000_000) if self._fact_allowed(r)
+        )
 
     @staticmethod
     def page_entities_for(memories: Iterable[dict]) -> dict[str, str]:

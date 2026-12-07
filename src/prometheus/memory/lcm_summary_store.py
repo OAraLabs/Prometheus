@@ -345,10 +345,10 @@ class LCMSummaryStore:
                 "SELECT s.* FROM lcm_summaries s"
                 " JOIN lcm_summaries_fts fts ON s.rowid = fts.rowid"
                 " WHERE lcm_summaries_fts MATCH ?"
-                " AND (s.session_id IS NULL OR LOWER(LTRIM(s.session_id)) NOT LIKE 'bot:%')"
+                " AND (s.session_id IS NULL OR LOWER(LTRIM(s.session_id, char(9, 10, 11, 12, 13, 32))) NOT LIKE 'bot:%')"
                 " AND NOT EXISTS ("
                 "   SELECT 1 FROM lcm_messages m"
-                "   WHERE LOWER(LTRIM(m.session_id)) LIKE 'bot:%'"
+                "   WHERE LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32))) LIKE 'bot:%'"
                 "   AND s.source_message_ids LIKE '%\"' || m.id || '\"%'"
                 " )"
                 " ORDER BY fts.rank LIMIT ?",
@@ -406,9 +406,9 @@ class LCMSummaryStore:
             params.extend([session_id, session_id])
         elif not include_bots:
             where += (
-                " AND (s.session_id IS NULL OR LOWER(LTRIM(s.session_id)) NOT LIKE 'bot:%')"
+                " AND (s.session_id IS NULL OR LOWER(LTRIM(s.session_id, char(9, 10, 11, 12, 13, 32))) NOT LIKE 'bot:%')"
                 " AND NOT EXISTS ("
-                " SELECT 1 FROM lcm_messages m WHERE LOWER(LTRIM(m.session_id)) LIKE 'bot:%'"
+                " SELECT 1 FROM lcm_messages m WHERE LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32))) LIKE 'bot:%'"
                 " AND s.source_message_ids LIKE '%\"' || m.id || '\"%')"
             )
         params.append(limit)

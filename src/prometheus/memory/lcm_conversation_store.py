@@ -760,7 +760,7 @@ class LCMConversationStore:
                 "SELECT m.* FROM lcm_messages m"
                 " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
                 " WHERE lcm_messages_fts MATCH ?"
-                " AND LOWER(LTRIM(m.session_id)) NOT LIKE 'bot:%'"
+                " AND LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32))) NOT LIKE 'bot:%'"
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, limit),
             ).fetchall()
@@ -798,7 +798,7 @@ class LCMConversationStore:
             where += " AND m.session_id = ?"
             params.append(session_id)
         elif not include_bots:
-            where += " AND LOWER(LTRIM(m.session_id)) NOT LIKE 'bot:%'"
+            where += " AND LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32))) NOT LIKE 'bot:%'"
         params.append(limit)
 
         rows = self._conn.execute(

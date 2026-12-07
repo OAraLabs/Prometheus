@@ -182,7 +182,12 @@ def is_bot_run_context() -> bool:
 @contextlib.contextmanager
 def bot_run_context(bot_id: str, extra_critical: Any = None) -> Iterator[None]:
     """Scope the enclosed block to *bot_id* and optional additive *extra_critical* rules."""
-    bot_tok = RUN_BOT_ID.set(bot_id)
+    from prometheus.memory.session_kind import BOT_ID_PATTERN
+
+    if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
+        raise ValueError(f"invalid bot_id for bot_run_context: {bot_id!r}")
+    clean_bot_id = bot_id.strip()
+    bot_tok = RUN_BOT_ID.set(clean_bot_id)
     crit_tok = RUN_EXTRA_CRITICAL.set(extra_critical)
     try:
         yield

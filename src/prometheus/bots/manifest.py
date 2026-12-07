@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -28,7 +29,9 @@ from prometheus.permissions.critical import CriticalRules
 from prometheus.providers.plans import (
     PROVIDER_PLANS,
     TERMS_INTERACTIVE,
+    Plan,
     active_plan,
+    endpoint_env_for,
     plan_by_id,
     plan_for_endpoint,
     plans_for,
@@ -223,6 +226,39 @@ def _resolve_service_id(backend: str) -> str | None:
     return service_for_provider(key)
 
 
+def _normalize_endpoint_url(raw_url: str) -> str:
+    """Canonicalize an endpoint URL for comparison (case-folded scheme/host, default ports stripped)."""
+    text = raw_url.strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if not parsed.scheme or not parsed.hostname:
+        return text.rstrip("/")
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return text.rstrip("/")
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    netloc = f"{host}:{port}" if (port is not None and port != default_port) else host
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _interactive_plan_for_url(raw_url: str) -> tuple[str, Plan] | None:
+    """Return ``(service_id, plan)`` if *raw_url* matches ANY interactive-only plan endpoint."""
+    norm = _normalize_endpoint_url(raw_url)
+    if not norm:
+        return None
+    for svc_id, svc_plans in PROVIDER_PLANS.items():
+        for plan in svc_plans:
+            if plan.terms == TERMS_INTERACTIVE and plan.endpoint:
+                if _normalize_endpoint_url(plan.endpoint) == norm:
+                    return svc_id, plan
+    return None
+
+
 def check_unattended_plan_eligibility(
     model_spec: BotModelSpec,
     *,
@@ -231,11 +267,25 @@ def check_unattended_plan_eligibility(
 ) -> None:
     """Verify that *model_spec* is eligible for unattended bot execution (B-5).
 
-    Raises :class:`BotManifestError` when the resolved provider/plan is marked
-    ``terms == "interactive"`` (for example, coding or token subscription plans
-    restricted by their provider to interactive human use) or when an unknown
-    plan id is named for a provider with a fixed plan list.
+    Raises :class:`BotManifestError` when the resolved provider/plan or endpoint
+    is marked ``terms == "interactive"`` (for example, coding or token
+    subscription plans restricted by their provider to interactive human use),
+    when ``base_url`` contradicts a declared ``plan``, or when an unknown plan
+    id is named for a provider with a fixed plan list.
     """
+    # 1. Always screen an explicit base_url against EVERY interactive-only endpoint
+    #    across all providers (catches openai_compatible + interactive URL, contradictory
+    #    plan + interactive base_url, uppercase hostnames, and default :443/:80 ports).
+    if model_spec.base_url:
+        hit = _interactive_plan_for_url(model_spec.base_url)
+        if hit is not None:
+            _hit_svc, hit_plan = hit
+            raise BotManifestError(
+                f"backend {model_spec.backend!r} endpoint matches plan {hit_plan.id!r} "
+                f"({hit_plan.label}), which is restricted to interactive use and cannot run "
+                f"unattended bots; choose a metered or local backend"
+            )
+
     service_id = _resolve_service_id(model_spec.backend)
     if service_id is None:
         return  # Local or single-host metered provider without interactive-only plans.
@@ -246,17 +296,48 @@ def check_unattended_plan_eligibility(
 
     resolved_plan_id: str | None
     if model_spec.plan:
-        plan = plan_by_id(service_id, model_spec.plan)
-        if plan is None:
+        declared = plan_by_id(service_id, model_spec.plan)
+        if declared is None:
             valid = ", ".join(p.id for p in service_plans)
             raise BotManifestError(
                 f"unknown plan {model_spec.plan!r} for backend {model_spec.backend!r} "
                 f"(known plans: {valid})"
             )
-        resolved_plan_id = plan.id
+        if (
+            model_spec.base_url
+            and declared.endpoint
+            and _normalize_endpoint_url(model_spec.base_url) != _normalize_endpoint_url(declared.endpoint)
+        ):
+            raise BotManifestError(
+                f"backend {model_spec.backend!r} base_url contradicts declared plan {declared.id!r}"
+            )
+        resolved_plan_id = declared.id
     elif model_spec.base_url:
-        resolved_plan_id = plan_for_endpoint(service_id, model_spec.base_url)
+        resolved_plan_id = plan_for_endpoint(service_id, _normalize_endpoint_url(model_spec.base_url))
     else:
+        # Check the raw config/env endpoint through the normalized URL matcher first so
+        # uppercase hostnames or explicit :443 ports cannot bypass as "custom".
+        user_entry = ((config or {}).get("slash_commands") or {}).get(service_id) or {}
+        pinned = user_entry.get("base_url")
+        if pinned:
+            hit = _interactive_plan_for_url(str(pinned))
+            if hit is not None:
+                _hit_svc, hit_plan = hit
+                raise BotManifestError(
+                    f"backend {model_spec.backend!r} plan {hit_plan.id!r} ({hit_plan.label}) is restricted "
+                    f"to interactive use and cannot run unattended bots; choose a metered or local backend"
+                )
+        else:
+            environ = os.environ if env is None else env
+            env_url = environ.get(endpoint_env_for(service_id), "")
+            if env_url:
+                hit = _interactive_plan_for_url(env_url)
+                if hit is not None:
+                    _hit_svc, hit_plan = hit
+                    raise BotManifestError(
+                        f"backend {model_spec.backend!r} plan {hit_plan.id!r} ({hit_plan.label}) is restricted "
+                        f"to interactive use and cannot run unattended bots; choose a metered or local backend"
+                    )
         resolved_plan_id = active_plan(service_id, config=config, env=env)
 
     plan = plan_by_id(service_id, resolved_plan_id or "")
@@ -273,6 +354,9 @@ def _validate_workspace(
     config: Mapping[str, Any] | None = None,
 ) -> Path:
     """Validate and resolve a bot workspace path, refusing sensitive host roots and denied paths."""
+    from prometheus.config.paths import config_dir_path, data_dir_path
+    from prometheus.security.path_guard import denying_entry, fold_component, volume_folds_case
+
     if not isinstance(raw_workspace, str) or not raw_workspace.strip():
         raise BotManifestError("workspace must be a non-empty path string")
     text = raw_workspace.strip()
@@ -283,36 +367,62 @@ def _validate_workspace(
         raise BotManifestError("workspace must be an absolute path (or start with ~)")
     try:
         resolved = candidate.resolve()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise BotManifestError(f"workspace path is invalid: {exc}") from exc
 
     home = Path.home().resolve()
     if resolved == Path(resolved.anchor) or resolved == home:
         raise BotManifestError(f"workspace may not be {resolved}")
 
-    # Refuse the daemon's own data root (e.g. ~/.prometheus) and its main wiki/memory dirs,
-    # while allowing dedicated bot subdirectories like ~/.prometheus/bots/<id>/workspace.
-    prom_root = (home / ".prometheus").resolve()
-    if resolved in {prom_root, prom_root / "wiki", prom_root / "config"}:
+    def _same_path(a: Path, b: Path) -> bool:
+        if a == b:
+            return True
+        if volume_folds_case(b.parent if b.parent != b else b):
+            return tuple(fold_component(p) for p in a.parts) == tuple(
+                fold_component(p) for p in b.parts
+            )
+        return False
+
+    # Refuse Prometheus's data directory (and every subtree under it: lcm.db, devices.db, tasks.db, etc.).
+    try:
+        data_root = data_dir_path().expanduser().resolve()
+    except (OSError, RuntimeError):
+        data_root = None
+    if data_root is not None and denying_entry(resolved, [str(data_root)]) is not None:
         raise BotManifestError(
-            f"workspace may not target Prometheus's shared state directory ({resolved})"
+            f"workspace may not target Prometheus's shared data directory ({resolved})"
         )
 
-    env_data_dir = os.environ.get("PROMETHEUS_DATA_DIR", "").strip()
-    if env_data_dir:
-        try:
-            data_root = Path(env_data_dir).expanduser().resolve()
-            if resolved in {data_root, data_root / "wiki", data_root / "config"}:
-                raise BotManifestError(
-                    f"workspace may not target Prometheus's shared data directory ({resolved})"
-                )
-        except OSError:
-            pass
+    # Refuse Prometheus's config/state roots (~/.prometheus and PROMETHEUS_CONFIG_DIR) and all
+    # subtrees (wiki/*, config/*, data/*, skills/*, etc.), allowing ONLY dedicated bot directories
+    # strictly inside <config_root>/bots/<subpath>.
+    config_roots: list[Path] = [(home / ".prometheus").resolve()]
+    try:
+        cfg_root = config_dir_path().expanduser().resolve()
+        if cfg_root not in config_roots:
+            config_roots.append(cfg_root)
+    except (OSError, RuntimeError):
+        pass
 
-    for rel in _FORBIDDEN_WORKSPACE_SUBTREES:
-        forbidden = (home / rel).resolve()
-        if resolved == forbidden or forbidden in resolved.parents:
-            raise BotManifestError(f"workspace may not reside in sensitive directory {forbidden}")
+    for state_root in config_roots:
+        if denying_entry(resolved, [str(state_root)]) is not None:
+            bots_subdir = (state_root / "bots").resolve()
+            under_bots = (
+                denying_entry(resolved, [str(bots_subdir)]) is not None
+                and not _same_path(resolved, bots_subdir)
+            )
+            if not under_bots:
+                raise BotManifestError(
+                    f"workspace may not target Prometheus's shared state directory ({resolved})"
+                )
+
+    # Refuse sensitive user subtrees (case-aware on case-insensitive filesystems like APFS).
+    forbidden_entries = {str((home / rel).resolve()): rel for rel in _FORBIDDEN_WORKSPACE_SUBTREES}
+    sensitive_hit = denying_entry(resolved, forbidden_entries)
+    if sensitive_hit is not None:
+        raise BotManifestError(
+            f"workspace may not reside in sensitive directory {sensitive_hit}"
+        )
 
     # Enforce the shared daemon workspace & denied-paths rules (same matcher as every other surface).
     security_cfg: dict[str, Any] = {}
@@ -330,7 +440,7 @@ def _validate_workspace(
         resolved = validated
     else:
         from prometheus.config.shipped_defaults import resolve_denied_paths
-        from prometheus.security.path_guard import denied_entry_matches, denying_entry
+        from prometheus.security.path_guard import denied_entry_matches
 
         raw_entries = resolve_denied_paths(security_cfg)
         resolved_str = str(resolved)

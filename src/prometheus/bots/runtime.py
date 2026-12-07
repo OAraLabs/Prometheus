@@ -147,16 +147,30 @@ class BotRegistry:
         if not self._bots_dir.exists() or not self._bots_dir.is_dir():
             return {}
 
+        bots_root = self._bots_dir.resolve()
         candidates: list[Path] = []
         for entry in sorted(self._bots_dir.iterdir()):
+            target: Path | None = None
             if entry.is_file() and entry.suffix in (".yaml", ".yml"):
-                candidates.append(entry)
+                target = entry
             elif entry.is_dir():
                 for name in ("bot.yaml", "bot.yml"):
                     nested = entry / name
                     if nested.is_file():
-                        candidates.append(nested)
+                        target = nested
                         break
+            if target is None:
+                continue
+            try:
+                resolved_target = target.resolve()
+                resolved_target.relative_to(bots_root)
+            except (OSError, ValueError, RuntimeError):
+                self._errors[str(target)] = (
+                    f"manifest path {target} resolves outside bots_dir ({bots_root})"
+                )
+                log.warning("BotRegistry: refused symlink/path outside bots_dir: %s", target)
+                continue
+            candidates.append(target)
 
         for path in candidates:
             try:
@@ -242,7 +256,7 @@ class BotRunGuard:
         # 4. Cap max_turns to the manifest's ceiling.
         effective_max_turns = manifest.limits.max_turns_per_run
         if requested_max_turns is not None:
-            if isinstance(requested_max_turns, bool) or requested_max_turns < 1:
+            if isinstance(requested_max_turns, bool) or not isinstance(requested_max_turns, int) or requested_max_turns < 1:
                 raise ValueError("requested_max_turns must be a positive integer")
             effective_max_turns = min(effective_max_turns, requested_max_turns)
 

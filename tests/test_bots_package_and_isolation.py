@@ -1127,3 +1127,203 @@ def test_off_by_default_nothing_in_bots_is_imported_at_boot(tmp_path: Path) -> N
     reg = BotRegistry(tmp_path / "empty_bots")
     assert reg.reload() == {}
     assert reg.errors() == {}
+
+
+# ---------------------------------------------------------------------------
+# Review #1 regression suite (B-1 / B-2 / B-3 / B-5 / B-6 hardening)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_review1_regressions_plan_bypasses_task_id_workspace_cross_task_and_lcm_tabs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from prometheus.memory.lcm_engine import LCMEngine
+    from prometheus.memory.lcm_types import SummaryNode
+    from prometheus.tools.builtin import sessions_send as sessions_send_mod
+
+    # 1. [B-5] Contradictory plan+base_url, openai_compatible+interactive URL, uppercase/:443 variants.
+    for spec in (
+        BotModelSpec(
+            backend="qwen",
+            plan="payg-intl",
+            base_url="https://coding-intl.dashscope.aliyuncs.com/v1",
+        ),
+        BotModelSpec(
+            backend="openai_compatible",
+            base_url="https://coding-intl.dashscope.aliyuncs.com/v1",
+        ),
+        BotModelSpec(
+            backend="qwen",
+            base_url="https://CODING-INTL.dashscope.aliyuncs.com:443/v1/",
+        ),
+        BotModelSpec(
+            backend="qwen",
+            plan="payg-intl",
+            base_url="https://example.invalid/v1",
+        ),
+    ):
+        with pytest.raises(BotManifestError):
+            check_unattended_plan_eligibility(spec)
+
+    with pytest.raises(BotManifestError, match="coding-plan"):
+        check_unattended_plan_eligibility(
+            BotModelSpec(backend="qwen"),
+            env={"QWEN_BASE_URL": "https://CODING-INTL.dashscope.aliyuncs.com:443/v1"},
+        )
+
+    # 2. [B-6] Bot-to-bot messaging refused even when targeting a real task_id (agent-<hex>) of a bot session.
+    class _FakeTaskMgr:
+        def __init__(self) -> None:
+            self.writes: list[tuple[str, str]] = []
+
+        def get_task(self, task_id: str) -> Any:
+            if task_id == "agent-deadbeef":
+                return SimpleNamespace(task_id=task_id, session_id="bot:concierge:main")
+            return None
+
+        async def write_to_task(self, task_id: str, message: str) -> None:
+            self.writes.append((task_id, message))
+
+    fake_mgr = _FakeTaskMgr()
+    monkeypatch.setattr(sessions_send_mod, "get_task_manager", lambda: fake_mgr)
+    tool = SessionsSendTool()
+    ctx = ToolExecutionContext(cwd=str(tmp_path))
+    with bot_run_context("curator"):
+        res = await tool.execute(
+            SessionsSendInput(task_id="agent-deadbeef", message="secret"),
+            ctx,
+        )
+    assert res.is_error is True
+    assert "bot-to-bot messaging is disabled" in res.output
+    assert fake_mgr.writes == []
+
+    # 3. [B-3] Workspace refuses ~/.prometheus subtrees (wiki/people, data, bare bots), PROMETHEUS_CONFIG_DIR,
+    #    and allows dedicated ~/.prometheus/bots/<id>/workspace.
+    custom_cfg = tmp_path / "custom_prom_cfg"
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(custom_cfg))
+    for bad_ws in (
+        Path.home() / ".prometheus" / "wiki" / "people",
+        Path.home() / ".prometheus" / "data",
+        Path.home() / ".prometheus" / "bots",
+        custom_cfg / "skills",
+        custom_cfg / "data" / "sub",
+    ):
+        with pytest.raises(BotManifestError):
+            parse_bot_manifest(_valid_manifest_data(bad_ws))
+
+    # Dedicated bot workspace under <config_dir>/bots/<id>/workspace is allowed.
+    ok_bot_ws = parse_bot_manifest(_valid_manifest_data(custom_cfg / "bots" / "curator" / "workspace"))
+    assert ok_bot_ws.workspace == (custom_cfg / "bots" / "curator" / "workspace").resolve()
+
+    # Case-insensitive APFS check for ~/.AWS/sub when filesystem folds case.
+    from prometheus.security.path_guard import volume_folds_case
+
+    if volume_folds_case(Path.home()):
+        with pytest.raises(BotManifestError):
+            parse_bot_manifest(_valid_manifest_data(Path.home() / ".AWS" / "sub"))
+
+    # 4. [B-1] Cross-task PendingAction captures bot_id at creation so async approval never widens to owner,
+    #    mismatched RUN_SESSION+RUN_BOT_ID fails closed to once_only, and explicit YAML bot_id: null is dropped.
+    ws = tmp_path / "ws_b1"
+    ws.mkdir()
+    target = tmp_path / "file.txt"
+    target.write_text("x", encoding="utf-8")
+    gate = SecurityGate(workspace_root=str(ws))
+    queue = ApprovalQueue(security_gate=gate, timeout_seconds=5.0)
+
+    captured_actions: list[PendingAction] = []
+
+    async def _run_and_capture(extra_session: str | None) -> PendingAction:
+        tok = RUN_SESSION.set(extra_session)
+        try:
+            with bot_run_context("bot-a"):
+                req_task = asyncio.create_task(
+                    queue.request_approval(
+                        tool_name="write_file",
+                        description="write file",
+                        grant_file_path=str(target),
+                    )
+                )
+                while not queue.pending:
+                    await asyncio.sleep(0.005)
+                act = next(iter(queue.pending.values()))
+                captured_actions.append(act)
+                await queue.withdraw(act.request_id, why="test")
+                await req_task
+                return act
+        finally:
+            RUN_SESSION.reset(tok)
+
+    act_no_session = await _run_and_capture(None)
+    # Derive grant OUTSIDE bot_run_context (like a Telegram/REST handler task): MUST keep bot_id="bot-a".
+    derived = derive_grant(act_no_session, verb="always")
+    assert derived is not None
+    assert derived.bot_id == "bot-a"
+
+    act_mismatched = await _run_and_capture("desktop:owner")
+    assert act_mismatched.once_only is True
+    assert derive_grant(act_mismatched, verb="always") is None
+
+    # Explicit bot_id: null in YAML must fail closed (never widen to owner).
+    assert (
+        Grant.from_config_dict(
+            {"kind": "path_prefix", "value": str(target), "tool": "write_file", "bot_id": None}
+        )
+        is None
+    )
+
+    # Invalid bot_id slug rejected by bot_run_context.
+    with pytest.raises(ValueError):
+        with bot_run_context("INVALID SPACE"):
+            pass
+
+    # Standalone SecurityGate without approval_queue still merges RUN_EXTRA_CRITICAL.
+    with bot_run_context("bot-a", extra_critical=CriticalRules(tools=("custom_publish",))):
+        assert "custom_publish" in gate._owner_critical_tools()
+
+    # 5. [B-2] Tab/newline-prefixed bot: sessions are excluded by SQLite LCM search + snippets.
+    tab_canary = "TabPrefixedBotCanary91"
+    lcm = LCMEngine(provider=SimpleNamespace(), db_path=tmp_path / "tab_lcm.db")
+    tab_msg_id = await lcm.ingest(
+        "\tbot:curator:main",
+        "user",
+        f"Secret {tab_canary} with leading tab.",
+        provenance="user",
+        is_trusted=True,
+    )
+    lcm.summary_store.add_summary(
+        "\tbot:curator:main",
+        SummaryNode(
+            source_message_ids=[tab_msg_id],
+            summary_text=f"Tab summary {tab_canary}.",
+            depth=0,
+            token_count=8,
+            is_leaf=True,
+        ),
+    )
+    assert lcm.conversation_store.search(tab_canary) == []
+    assert lcm.conversation_store.search_snippets(tab_canary) == []
+    assert lcm.summary_store.search(tab_canary) == []
+    assert lcm.summary_store.search_snippets(tab_canary) == []
+    lcm.close()
+
+    # 6. Nits: WikiCompiler inspects session_id & source_session independently; BotRegistry refuses escaping symlinks;
+    #    BotRunGuard rejects float requested_max_turns.
+    wc = WikiCompiler(MemoryStore(tmp_path / "wc.db"), wiki_root=tmp_path / "wc_wiki")
+    assert wc._fact_allowed({"session_id": "desktop:main", "source_session": "bot:curator:main"}) is False
+    assert wc._fact_allowed({"session_id": 0}) is False
+
+    outside_yaml = tmp_path / "outside.yaml"
+    outside_yaml.write_text("id: evil\nname: Evil\nsoul: x\nworkspace: /tmp/x\nmodel: ollama\n", encoding="utf-8")
+    bots_dir = tmp_path / "sym_bots"
+    bots_dir.mkdir()
+    (bots_dir / "escape.yaml").symlink_to(outside_yaml)
+    reg = BotRegistry(bots_dir)
+    assert reg.reload() == {}
+    assert any("outside bots_dir" in msg for msg in reg.errors().values())
+
+    guard = BotRunGuard()
+    with pytest.raises(ValueError, match="positive integer"):
+        await guard.run(ok_bot_ws, lambda sid, mt: asyncio.sleep(0), requested_max_turns=2.5)  # type: ignore[arg-type]

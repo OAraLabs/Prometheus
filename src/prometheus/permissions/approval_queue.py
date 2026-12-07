@@ -115,6 +115,10 @@ class PendingAction:
     #: wire (``serialize_pending`` still adds it only for a desktop prompt): it is
     #: how a scoped device is shown, and may answer, only its own sessions' calls.
     session_id: str | None = None
+    #: Bot id captured at request creation time (WP-X.48 / B-1) so async approval
+    #: handlers (Telegram/REST/Beacon tasks where ``RUN_BOT_ID`` is ``None``) still
+    #: stamp the exact bot scope on any derived grant and never widen to owner scope.
+    bot_id: str | None = None
     #: APPROVE-ONCE ONLY. A door prompt never offers a lasting scope: one
     #: "always" on "Click the push button 'Send'" would mint a grant for every
     #: session, surface and origin, and outlive the binding (W2). The binding
@@ -243,18 +247,30 @@ def derive_grant(
     """
     from pathlib import Path as _Path
 
-    from prometheus.engine.tool_context import RUN_BOT_ID
-    from prometheus.memory.session_kind import bot_id_from_session, is_bot_session
+    from prometheus.memory.session_kind import BOT_ID_PATTERN, bot_id_from_session, is_bot_session
     from prometheus.permissions.checker import Grant, is_single_invocation
     from prometheus.permissions.computer_extent import COMPUTER_ACTION_KIND
 
+    if action.once_only:
+        return None
+    session_bot: str | None = None
     if is_bot_session(action.session_id):
-        grant_bot_id = bot_id_from_session(action.session_id)
-        if grant_bot_id is None:
+        session_bot = bot_id_from_session(action.session_id)
+        if session_bot is None:
             # Fail closed: never mint an unscoped owner grant for a malformed bot: session id.
             return None
-    else:
-        grant_bot_id = RUN_BOT_ID.get() if action.session_id is None else None
+    action_bot: str | None = None
+    if action.bot_id is not None:
+        if not isinstance(action.bot_id, str) or not BOT_ID_PATTERN.fullmatch(action.bot_id.strip()):
+            return None
+        action_bot = action.bot_id.strip()
+    if action_bot is not None and session_bot is not None and action_bot != session_bot:
+        # Fail closed on conflicting bot identity.
+        return None
+    if action_bot is not None and action.session_id is not None and session_bot is None:
+        # Fail closed: bot_id set on a non-bot session must never mint a grant.
+        return None
+    grant_bot_id = action_bot or session_bot
 
     extent = action.grant_computer_action
     if extent is not None:
@@ -777,6 +793,25 @@ class ApprovalQueue:
         rendered = render_arguments(arguments, wire=worker_task_id is not None,
                                     desktop=grant_computer_action is not None)
         view = rendered.view
+        from prometheus.engine.tool_context import RUN_BOT_ID
+        from prometheus.memory.session_kind import bot_id_from_session, bot_session_id, is_bot_session
+
+        effective_session = session_id or RUN_SESSION.get()
+        ambient_bot = RUN_BOT_ID.get()
+        captured_bot_id: str | None = None
+        effective_once_only = once_only
+        if ambient_bot:
+            captured_bot_id = ambient_bot
+            if effective_session is None:
+                effective_session = bot_session_id(ambient_bot)
+            elif bot_id_from_session(effective_session) != ambient_bot:
+                # Mismatched session vs RUN_BOT_ID: fail closed to approve-once only.
+                effective_once_only = True
+        elif is_bot_session(effective_session):
+            captured_bot_id = bot_id_from_session(effective_session)
+            if captured_bot_id is None:
+                effective_once_only = True
+
         action = PendingAction(
             request_id=request_id,
             tool_name=tool_name,
@@ -797,8 +832,9 @@ class ApprovalQueue:
             arguments_cut=view_was_cut(view),
             arguments_left_out=rendered.left_out,
             critical_matches=self._critical_rules().matches(tool_name, arguments, grant_file_path),
-            session_id=session_id or RUN_SESSION.get(),
-            once_only=once_only,
+            session_id=effective_session,
+            bot_id=captured_bot_id,
+            once_only=effective_once_only,
             worker_task_id=worker_task_id,
             notify_chat=chat_id or self._default_chat_id,
         )

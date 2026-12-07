@@ -820,12 +820,12 @@ class Grant:
                     value,
                 )
                 return None
-        # Fail closed on malformed bot_id: never widen a corrupt bot grant into an unscoped owner grant.
-        raw_bot_id = d.get("bot_id")
+        # Fail closed on malformed or explicit-null bot_id: never widen a corrupt bot grant into an owner grant.
         parsed_bot_id: str | None = None
-        if raw_bot_id is not None:
+        if "bot_id" in d:
             from prometheus.memory.session_kind import BOT_ID_PATTERN
 
+            raw_bot_id = d.get("bot_id")
             if not isinstance(raw_bot_id, str) or not BOT_ID_PATTERN.fullmatch(raw_bot_id.strip()):
                 return None
             parsed_bot_id = raw_bot_id.strip()
@@ -2211,9 +2211,12 @@ class SecurityGate:
         except Exception:                                  # noqa: BLE001 - a queue without lists has none
             rules = None
         if rules is None:
+            from prometheus.engine.tool_context import RUN_EXTRA_CRITICAL
             from prometheus.permissions.critical import DEFAULT_CRITICAL_TOOLS
 
-            return tuple(DEFAULT_CRITICAL_TOOLS)
+            extra = RUN_EXTRA_CRITICAL.get()
+            extra_tools = tuple(getattr(extra, "tools", ()) or ()) if extra is not None else ()
+            return tuple(dict.fromkeys((*DEFAULT_CRITICAL_TOOLS, *extra_tools)))
         return tuple(getattr(rules, "tools", ()) or ())
 
     def attach_extension_registry(self, registry: Any) -> None:
