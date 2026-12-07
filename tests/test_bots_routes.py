@@ -226,13 +226,11 @@ def test_bots_routes_r1_security_hardening(tmp_path: Path, monkeypatch: pytest.M
     (bots_dir / "escape.yaml").symlink_to(outside_yaml)
 
     api_token = "test-bots-r1-owner-token-123456"
-    cfg: dict[str, object] = {
-        "web": {"api_token": api_token},
-        "blackboard": {"routes": {"enabled": True}},
-    }
+    cfg: dict[str, object] = {"web": {"api_token": api_token}}
     store = DeviceStore(tmp_path / "devices.db")
     marked_dev = store.mint("marked-tablet", "ios")
     store.set_computer(marked_dev["id"], True, by="owner")
+    pillar_dev = store.mint("r1-test-pillar", "pillar:blackboard")
 
     gate = SecurityGate()
     curator_grant = Grant(kind="tool", value="web_fetch", tool_name="web_fetch", scope="session", bot_id="curator")
@@ -244,11 +242,7 @@ def test_bots_routes_r1_security_hardening(tmp_path: Path, monkeypatch: pytest.M
     client = TestClient(app)
     op_hdr = {"Authorization": f"Bearer {api_token}"}
     marked_hdr = {"Authorization": f"Bearer {marked_dev['token']}"}
-
-    # Mint a blackboard pillar token so we prove pillars are also refused 403 on /api/bots*.
-    r_mint = client.post("/api/blackboard/pillars", headers=op_hdr, json={"name": "r1-test-pillar"})
-    assert r_mint.status_code == 201, r_mint.text
-    pillar_hdr = {"Authorization": f"Bearer {r_mint.json()['pillar']['token']}"}
+    pillar_hdr = {"Authorization": f"Bearer {pillar_dev['token']}"}
 
     routes = (
         ("GET", "/api/bots"),
