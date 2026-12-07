@@ -7612,6 +7612,14 @@ def create_app(
         devices_provider=_devices_or_create,
     )
 
+    # ── Declarative Bots roster routes (WP-X.48, operator-only) ──
+    from prometheus.web.bots_routes import register_bots_routes
+
+    register_bots_routes(
+        app,
+        config_provider=lambda: config,
+    )
+
     # ── OpenAI-compatible surface (item 2, 2026-09-01) ─────────────────────
     # Registered BEFORE the static catch-all below, like every route.
     from prometheus.web.openai_api import register_openai_routes

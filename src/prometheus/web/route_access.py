@@ -367,6 +367,11 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/blackboard/missions/{mission_id}/amend"),
     ("POST", "/api/blackboard/pillars"),
     ("DELETE", "/api/blackboard/pillars/{pillar_id}"),
+    # /api/bots (WP-X.48: owner-only Bots roster inspection & per-bot grant revocation)
+    ("GET", "/api/bots"),
+    ("POST", "/api/bots/reload"),
+    ("GET", "/api/bots/{bot_id}"),
+    ("DELETE", "/api/bots/{bot_id}/grants"),
 })
 
 #: D22 limited scope for a Blackboard coordination pillar credential (``platform == "pillar:blackboard"``).

@@ -1093,12 +1093,18 @@ def test_off_by_default_nothing_in_bots_is_imported_at_boot(tmp_path: Path) -> N
 
     src_root = Path(__file__).resolve().parents[1] / "src" / "prometheus"
     offenders: list[str] = []
+    # web/bots_routes.py is the owner-only REST adapter; it may ONLY import
+    # prometheus.bots lazily inside a function body (never at module top level).
+    lazy_only_adapters = {Path("web") / "bots_routes.py"}
     for py_file in sorted(src_root.rglob("*.py")):
         rel = py_file.relative_to(src_root)
         if rel.parts and rel.parts[0] == "bots":
             continue
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
+        nodes_to_check: list[ast.AST] = (
+            list(tree.body) if rel in lazy_only_adapters else list(ast.walk(tree))
+        )
+        for node in nodes_to_check:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == "prometheus.bots" or alias.name.startswith("prometheus.bots."):
@@ -1108,15 +1114,19 @@ def test_off_by_default_nothing_in_bots_is_imported_at_boot(tmp_path: Path) -> N
                     offenders.append(f"{rel}:{node.lineno}")
     assert offenders == [], f"Unexpected prometheus.bots imports outside bots/: {offenders}"
 
-    # Clean subprocess check: importing daemon + core modules loads zero prometheus.bots modules.
+    # Clean subprocess check: importing daemon + web server + creating app loads zero prometheus.bots modules.
     env = dict(os.environ)
     env["PYTHONPATH"] = str(src_root.parent)
+    env["PROMETHEUS_DATA_DIR"] = str(tmp_path / "data")
+    env["PROMETHEUS_CONFIG_DIR"] = str(tmp_path / "config")
     code = (
         "import sys; "
         "import prometheus.daemon, prometheus.engine.agent_loop, "
         "prometheus.permissions.approval_queue, prometheus.permissions.checker, "
         "prometheus.memory.extractor, prometheus.memory.wiki_compiler, "
-        "prometheus.memory.lcm_conversation_store, prometheus.memory.lcm_summary_store; "
+        "prometheus.memory.lcm_conversation_store, prometheus.memory.lcm_summary_store, "
+        "prometheus.web.server; "
+        "prometheus.web.server.create_app({'web': {'api_token': 't'}}); "
         "loaded = [m for m in sys.modules if m == 'prometheus.bots' or m.startswith('prometheus.bots.')]; "
         "assert not loaded, f'Loaded bots modules at boot: {loaded}'"
     )
