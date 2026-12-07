@@ -38,6 +38,8 @@ Source: novel code for Prometheus, 2026-11-26.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import re
@@ -160,13 +162,22 @@ def board_ref_for(board_ref: str, mission: str) -> str:
     return f"{prefix}/{clean_mission}"
 
 
-def read_roadmap_item(repo: Path, *, mission: str, item_id: str,
-                      board_ref: str = "refs/blackboard") -> dict[str, Any]:
+def read_roadmap_item(
+    repo: Path,
+    *,
+    mission: str,
+    item_id: str,
+    board_ref: str = "refs/blackboard",
+    expected_roadmap_sha256: str | None = None,
+) -> dict[str, Any]:
     """One item from roadmap.json on the board — never a checkout.
 
     The roadmap generator (§3, its own PR) emits either a top-level list
     of items or {"items": [...]}; both are read here. A malformed roadmap
-    or a missing item is a named error, never a partial parse.
+    or a missing item is a named error, never a partial parse. When
+    ``expected_roadmap_sha256`` is supplied, the canonical SHA-256 digest of
+    ``roadmap.json`` is verified before returning the item (fail closed on
+    mismatch so tampered acceptance commands can never run).
     """
     ref = board_ref_for(board_ref, mission)
     show = _git(repo, "show", f"{ref}:roadmap.json")
@@ -176,6 +187,17 @@ def read_roadmap_item(repo: Path, *, mission: str, item_id: str,
         doc = json.loads(show.stdout)
     except json.JSONDecodeError as exc:
         raise AcceptanceError(f"roadmap.json on {ref} is not valid JSON: {exc}") from exc
+    if expected_roadmap_sha256 is not None:
+        if not isinstance(doc, (dict, list)):
+            raise AcceptanceError(f"roadmap.json on {ref}: expected JSON object or list")
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        actual = hashlib.sha256(canonical).hexdigest()
+        expected = expected_roadmap_sha256.strip().lower()
+        if len(expected) != 64 or not hmac.compare_digest(actual, expected):
+            raise AcceptanceError(
+                f"roadmap digest mismatch on {ref} "
+                f"(expected {expected[:12]}..., actual {actual[:12]}...)"
+            )
     items = doc.get("items") if isinstance(doc, dict) else doc
     if not isinstance(items, list):
         raise AcceptanceError(f"roadmap.json on {ref}: expected a list of items")
@@ -196,6 +218,7 @@ def run_post_merge_acceptance(
     timeout_seconds: float = _ACCEPT_TIMEOUT,
     sandbox_backend: str | None = None,
     intent: dict[str, str] | None = None,
+    expected_roadmap_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run the item's acceptance command on the integration ref's tip; record it.
 
@@ -222,7 +245,13 @@ def run_post_merge_acceptance(
         or any(ch in _BAD_REF_CHARS or ord(ch) < 32 for ch in clean_int_ref)
     ):
         raise AcceptanceError(f"invalid integration ref: {integration_ref!r}")
-    item = read_roadmap_item(repo, mission=clean_mission, item_id=clean_item_id, board_ref=board_ref)
+    item = read_roadmap_item(
+        repo,
+        mission=clean_mission,
+        item_id=clean_item_id,
+        board_ref=board_ref,
+        expected_roadmap_sha256=expected_roadmap_sha256,
+    )
     acceptance = item.get("acceptance")
     if isinstance(acceptance, dict):
         command = acceptance.get("command")

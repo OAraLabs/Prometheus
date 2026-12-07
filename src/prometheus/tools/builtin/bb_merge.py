@@ -103,6 +103,10 @@ class BbMergeInput(BaseModel):
         description="Item ids that must already have a green post-merge result on the board",
     )
     mission: str = Field(default="", description="Mission id; defaults to the branch's bb/<mission>/ segment")
+    expected_roadmap_sha256: str | None = Field(
+        default=None,
+        description="Optional daemon-pinned canonical SHA-256 of roadmap.json verified before merge/acceptance",
+    )
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -283,7 +287,11 @@ class BbMergeTool(BaseTool):
         # alongside any caller-supplied depends_on so a caller cannot omit them.
         try:
             roadmap_item = read_roadmap_item(
-                repo, mission=mission, item_id=item_id, board_ref=_BOARD_REF
+                repo,
+                mission=mission,
+                item_id=item_id,
+                board_ref=_BOARD_REF,
+                expected_roadmap_sha256=args.expected_roadmap_sha256,
             )
         except AcceptanceError as exc:
             return ToolResult(output=str(exc), is_error=True)
@@ -401,6 +409,7 @@ class BbMergeTool(BaseTool):
                     repo, item_id=item_id, mission=mission,
                     integration_ref=pin, merge_id=merge_id, board_ref=_BOARD_REF,
                     intent=intent_obj,
+                    expected_roadmap_sha256=args.expected_roadmap_sha256,
                 )
             except AcceptanceError as exc:
                 return ToolResult(

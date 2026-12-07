@@ -29,7 +29,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from prometheus.blackboard.board import BlackboardError
-from prometheus.blackboard.manager import BlackboardManager, blackboard_routes_enabled
+from prometheus.blackboard.confinement import BlackboardConfinementRefused
+from prometheus.blackboard.manager import (
+    BlackboardManager,
+    BlackboardPolicyError,
+    blackboard_routes_enabled,
+)
+from prometheus.blackboard.pins import MissionPinStore, RoadmapPinError
 from prometheus.blackboard.task_composer import TaskSpecLockedError
 
 log = logging.getLogger(__name__)
@@ -94,9 +100,66 @@ def register_blackboard_routes(
         existing = getattr(app.state, "blackboard_manager", None)
         if isinstance(existing, BlackboardManager):
             return existing
+        base = Path(data_dir)
+        # Reuse the exact #1015 folder-bound EgressPolicy store for ACP worker checks.
+        handoff_mgr = getattr(app.state, "handoff_manager", None)
+        egress_policy = getattr(handoff_mgr, "_egress", None) if handoff_mgr is not None else None
+        if egress_policy is None:
+            from prometheus.handoffs.manager import EgressPolicy
+
+            cfg = config_provider() or {}
+            raw_hcfg = cfg.get("handoffs")
+            hcfg: dict[str, Any] = raw_hcfg if isinstance(raw_hcfg, dict) else {}
+            raw_rp = hcfg.get("restricted_projects")
+            restricted_projects = (
+                tuple(str(p) for p in raw_rp if isinstance(p, str) and p.strip())
+                if isinstance(raw_rp, (list, tuple))
+                else ()
+            )
+            raw_rpaths = hcfg.get("restricted_paths")
+            restricted_paths = (
+                tuple(str(p) for p in raw_rpaths if isinstance(p, str) and p.strip())
+                if isinstance(raw_rpaths, (list, tuple))
+                else ()
+            )
+
+            def _chat_project_folder(project_id: str) -> str | None:
+                svc = getattr(app.state, "chat_projects", None)
+                if svc is None:
+                    return None
+                store_fn = getattr(svc, "store", None)
+                store = store_fn() if callable(store_fn) else None
+                if store is None:
+                    return None
+                raw = (project_id or "").strip()
+                if not raw:
+                    return None
+                proj = store.get(raw)
+                if proj is not None:
+                    return str(proj.folder)
+                norm = raw.lower()
+                for p in store.all():
+                    if p.id.strip().lower() == norm:
+                        return str(p.folder)
+                return None
+
+            egress_policy = EgressPolicy(
+                base / "handoff_egress.json",
+                restricted_projects=restricted_projects,
+                restricted_paths=restricted_paths,
+                security_config_provider=lambda: (
+                    sec
+                    if isinstance((sec := (config_provider() or {}).get("security")), dict)
+                    else None
+                ),
+                chat_project_folder_resolver=_chat_project_folder,
+            )
+
         mgr = BlackboardManager(
             config_provider=config_provider,
-            audit_path=Path(data_dir) / "blackboard_audit.jsonl",
+            audit_path=base / "blackboard_audit.jsonl",
+            pin_store=MissionPinStore(base / "blackboard_pins.json"),
+            egress_policy=egress_policy,
             run_event_emitter=getattr(app.state, "run_event_emitter", None),
         )
         app.state.blackboard_manager = mgr
@@ -172,6 +235,12 @@ def register_blackboard_routes(
             )
         except TaskSpecLockedError as exc:
             return JSONResponse(status_code=409, content={"error": str(exc)})
+        except RoadmapPinError as exc:
+            return JSONResponse(status_code=409, content={"error": "roadmap_pin_mismatch", "detail": str(exc)})
+        except BlackboardPolicyError as exc:
+            return JSONResponse(status_code=403, content={"error": "blackboard_policy_refused", "detail": str(exc)})
+        except BlackboardConfinementRefused as exc:
+            return JSONResponse(status_code=503, content={"error": "confinement_unavailable", "detail": str(exc)})
         except BlackboardError as exc:
             status = 409 if str(exc).startswith("paused:") else 400
             return JSONResponse(status_code=status, content={"error": str(exc)})
@@ -220,6 +289,8 @@ def register_blackboard_routes(
                 intent=intent,
                 actor=_actor_label(request),
             )
+        except RoadmapPinError as exc:
+            return JSONResponse(status_code=409, content={"error": "roadmap_pin_mismatch", "detail": str(exc)})
         except BlackboardError as exc:
             status = 409 if str(exc).startswith("paused:") else 400
             return JSONResponse(status_code=status, content={"error": str(exc)})
@@ -292,12 +363,24 @@ def register_blackboard_routes(
         if not isinstance(body, dict):
             return JSONResponse(status_code=400, content={"error": "JSON object expected"})
         try:
+            raw_allowed = body.get("allowed_acp_agents")
+            if raw_allowed is None:
+                allowed_acp_agents: list[str] = []
+            elif isinstance(raw_allowed, list) and all(isinstance(a, str) for a in raw_allowed):
+                allowed_acp_agents = raw_allowed
+            else:
+                raise BlackboardError("field 'allowed_acp_agents' must be a list of strings")
+            raw_proj = body.get("project_id")
+            if raw_proj is not None and not isinstance(raw_proj, str):
+                raise BlackboardError("field 'project_id' must be a string")
             mission = _manager().create_mission(
                 repo=_req_str(body, "repo"),
                 mission_id=_req_str(body, "mission_id"),
                 mission_md=_req_str(body, "mission_md"),
                 roadmap_md=_req_str(body, "roadmap_md"),
                 base_ref=_req_str(body, "base_ref", default="HEAD"),
+                allowed_acp_agents=allowed_acp_agents,
+                project_id=raw_proj,
                 actor=_actor_label(request),
             )
         except BlackboardError as exc:
@@ -315,12 +398,26 @@ def register_blackboard_routes(
         if not isinstance(body, dict):
             return JSONResponse(status_code=400, content={"error": "JSON object expected"})
         try:
+            raw_allowed = body.get("allowed_acp_agents")
+            if raw_allowed is None:
+                allowed_acp_agents_opt: list[str] | None = None
+            elif isinstance(raw_allowed, list) and all(isinstance(a, str) for a in raw_allowed):
+                allowed_acp_agents_opt = raw_allowed
+            else:
+                raise BlackboardError("field 'allowed_acp_agents' must be a list of strings")
+            raw_proj = body.get("project_id")
+            if raw_proj is not None and not isinstance(raw_proj, str):
+                raise BlackboardError("field 'project_id' must be a string")
             result = await _manager().amend_mission_roadmap(
                 repo=_req_str(body, "repo"),
                 mission_id=mission_id,
                 new_roadmap_md=_req_str(body, "roadmap_md"),
+                allowed_acp_agents=allowed_acp_agents_opt,
+                project_id=raw_proj,
                 actor=_actor_label(request),
             )
+        except RoadmapPinError as exc:
+            return JSONResponse(status_code=409, content={"error": "roadmap_pin_mismatch", "detail": str(exc)})
         except BlackboardError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
         return {"ok": True, "amendment": result}
