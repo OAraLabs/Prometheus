@@ -48,6 +48,8 @@ from __future__ import annotations
 
 import os
 import re
+import sys
+from collections.abc import Mapping, Sequence
 
 #: Name shapes that are secrets, or that point at one. Matched case-insensitively
 #: against the whole variable name.
@@ -126,7 +128,7 @@ def scrubbed_env(
     }
 
 
-def scrubbed_names(base: "os._Environ[str] | dict[str, str] | None" = None) -> list[str]:
+def scrubbed_names(base: "os._Environ[str] | Mapping[str, str] | None" = None) -> list[str]:
     """The secret-shaped names present in *base*, sorted.
 
     NAMES only — never values. For a log line or a test assertion that the right
@@ -134,3 +136,69 @@ def scrubbed_names(base: "os._Environ[str] | dict[str, str] | None" = None) -> l
     """
     src = os.environ if base is None else base
     return sorted(k for k in src if is_secret_name(k))
+
+
+#: Secret-shaped variable NAMES observed in the daemon's initial launch
+#: environment (before ``load_env_file()`` runs), or ``None`` if not recorded yet.
+#: NAMES ONLY — never values.
+_LAUNCH_ENV_SECRET_NAMES: tuple[str, ...] | None = None
+
+
+def record_launch_env_secrets(
+    base: "os._Environ[str] | Mapping[str, str] | None" = None,
+) -> tuple[str, ...]:
+    """Snapshot ONLY the NAMES (never values) of secret-shaped variables in the
+    process's initial launch environment, BEFORE ``load_env_file()`` runs.
+
+    On macOS, XNU's ``sysctl(CTL_KERN, KERN_PROCARGS2)`` exposes a same-UID
+    process's initial ``execve`` ``envp`` (not variables added to ``os.environ``
+    after launch by ``load_env_file()``). Recording the launch-time secret names
+    lets macOS outside-agent confinement refuse to launch while any secret was
+    exported in the launch environment.
+    """
+    global _LAUNCH_ENV_SECRET_NAMES
+    names = tuple(scrubbed_names(base))
+    _LAUNCH_ENV_SECRET_NAMES = names
+    return names
+
+
+def launch_env_secret_names() -> tuple[str, ...]:
+    """Return secret-shaped variable NAMES observed in the launch environment.
+
+    Returns the boot-time snapshot recorded by :func:`record_launch_env_secrets`
+    when available; otherwise inspects ``os.environ`` directly (fail-closed for
+    non-daemon callers).
+    """
+    if _LAUNCH_ENV_SECRET_NAMES is not None:
+        return _LAUNCH_ENV_SECRET_NAMES
+    return tuple(scrubbed_names(os.environ))
+
+
+def reset_launch_env_secrets(names: Sequence[str] | None = None) -> None:
+    """Clear or override the recorded launch-env secret names (intended for tests)."""
+    global _LAUNCH_ENV_SECRET_NAMES
+    _LAUNCH_ENV_SECRET_NAMES = None if names is None else tuple(sorted(set(names)))
+
+
+def macos_launch_env_refusal(subject: str = "outside agent") -> str | None:
+    """Return an operator-facing refusal on macOS when secret-shaped variable
+    names were present in the launch environment, else ``None``.
+
+    Names ONLY the variable names (never values) and states the exact fix:
+    move them to ``~/.config/prometheus/env`` and unset them from the launch
+    environment / shell profile.
+    """
+    if sys.platform != "darwin":
+        return None
+    leaked = launch_env_secret_names()
+    if not leaked:
+        return None
+    shown = ", ".join(leaked)
+    return (
+        f"refusing to launch {subject} on macOS: secret-shaped environment "
+        f"variable(s) were present in the launch environment ({shown}). "
+        f"On macOS, any same-user process can read a non-hardened process's "
+        f"initial launch environment via KERN_PROCARGS2. Move these secrets to "
+        f"~/.config/prometheus/env, unset them from your shell profile or launch "
+        f"environment, and restart Prometheus."
+    )

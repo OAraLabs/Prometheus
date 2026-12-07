@@ -2361,12 +2361,60 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
                 )
                 assert r_bb.is_error is True and "denied" in r_bb.content.lower()
 
-                # 7. bash on macOS -> refused until F1c lands
+                # 7. bash on macOS:
+                #    (a) dirty launch env -> refused naming variable and ~/.config/prometheus/env
+                #    (b) clean launch env -> runs LIVE under macOS Seatbelt on darwin (blocks owner
+                #        USER.md and writes outside bot_ws, allows read/write inside bot_ws)
+                from prometheus.security import env_scrub as _env_scrub
+
+                real_platform = sys.platform
                 monkeypatch.setattr(sys, "platform", "darwin")
-                r_bash_mac = await _dispatch(ctx_iso, "bash", {"command": f"cat {owner_user_md}"})
-                assert r_bash_mac.is_error is True
-                assert "f1c" in r_bash_mac.content.lower() or "macos" in r_bash_mac.content.lower()
-                assert owner_user_fact not in r_bash_mac.content
+                monkeypatch.setattr(_env_scrub.sys, "platform", "darwin")
+                _env_scrub.reset_launch_env_secrets(("OPENAI_API_KEY",))
+                try:
+                    r_bash_mac_dirty = await _dispatch(ctx_iso, "bash", {"command": f"cat {owner_user_md}"})
+                    assert r_bash_mac_dirty.is_error is True
+                    assert "OPENAI_API_KEY" in r_bash_mac_dirty.content
+                    assert "~/.config/prometheus/env" in r_bash_mac_dirty.content
+                    assert owner_user_fact not in r_bash_mac_dirty.content
+                finally:
+                    _env_scrub.reset_launch_env_secrets(())
+
+                if real_platform == "darwin":
+                    other_bot_secret_file = prom_dir / "bots" / "bot-reader" / "workspace" / "other_secret.txt"
+                    other_bot_secret_file.write_text("OtherBotMacSecret919\n", encoding="utf-8")
+                    monkeypatch.setenv("SSH_AUTH_SOCK", "/private/tmp/fake-ssh-agent.sock")
+                    try:
+                        r_bash_mac_owner = await _dispatch(ctx_iso, "bash", {"command": f"cat {owner_user_md}"})
+                        assert r_bash_mac_owner.is_error is True
+                        assert owner_user_fact not in r_bash_mac_owner.content
+
+                        r_bash_mac_other = await _dispatch(
+                            ctx_iso, "bash", {"command": f"cat {other_bot_secret_file}"}
+                        )
+                        assert r_bash_mac_other.is_error is True
+                        assert "OtherBotMacSecret919" not in r_bash_mac_other.content
+
+                        r_bash_mac_ssh_env = await _dispatch(
+                            ctx_iso, "bash", {"command": 'printf "SOCK=%s" "${SSH_AUTH_SOCK:-}"'}
+                        )
+                        assert r_bash_mac_ssh_env.is_error is False
+                        assert r_bash_mac_ssh_env.content.strip() == "SOCK="
+
+                        r_bash_mac_ro = await _dispatch(ctx_iso, "bash", {"command": f"touch {prom_dir / 'mac_pwn.txt'}"})
+                        assert r_bash_mac_ro.is_error is True
+                        assert not (prom_dir / "mac_pwn.txt").exists()
+
+                        r_bash_mac_ok = await _dispatch(
+                            ctx_iso, "bash", {"command": "echo MacSeatbeltBotOK > mac_ok.txt && cat mac_ok.txt"}
+                        )
+                        assert r_bash_mac_ok.is_error is False
+                        assert "MacSeatbeltBotOK" in r_bash_mac_ok.content
+                        assert (bot_iso_ws / "mac_ok.txt").read_text(encoding="utf-8").strip() == "MacSeatbeltBotOK"
+                    finally:
+                        _env_scrub.reset_launch_env_secrets(None)
+                else:
+                    _env_scrub.reset_launch_env_secrets(None)
 
                 # 8. bash on Linux -> invokes apply_outside_agent_floor with ~/.prometheus + private_paths hidden
                 #    and bot_ws rebound writable (rebind_writable=(bot_ws,))

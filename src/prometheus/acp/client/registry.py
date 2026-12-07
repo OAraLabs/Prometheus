@@ -76,13 +76,18 @@ class OutsideAgent:
 
 
 def _forbidden_state_roots() -> tuple[Path, ...]:
-    """Directories an outside agent must NEVER be granted write access to."""
+    """Directories an outside agent must NEVER be granted write (or read) access to."""
+    from prometheus.config.local_pairing import pairing_dir
+
     home = Path.home().resolve()
     roots = [
         home / ".prometheus",
         home / ".ssh",
         home / ".gnupg",
         home / ".config" / "prometheus",
+        home / "Library" / "Application Support" / "Prometheus" / "pairing",
+        home / ".local" / "share" / "prometheus" / "pairing",
+        pairing_dir().expanduser().resolve(),
         config_dir_path().expanduser().resolve(),
         data_dir_path().expanduser().resolve(),
         node_dir_path().expanduser().resolve(),
@@ -129,6 +134,8 @@ def validate_state_dirs(raw: Any) -> tuple[tuple[str, ...] | None, str | None]:
         return (), None
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         return None, "state_dirs must be a list of directory paths"
+    from prometheus.permissions.confinement import _path_is_relative_to, _paths_equal
+
     home = Path.home().resolve()
     fs_root = Path("/")
     forbidden = _forbidden_state_roots()
@@ -140,14 +147,14 @@ def validate_state_dirs(raw: Any) -> tuple[tuple[str, ...] | None, str | None]:
         if not expanded.is_absolute():
             return None, f"state_dir {item!r} must be an absolute or ~-prefixed path"
         resolved = expanded.resolve(strict=False)
-        if resolved == fs_root:
+        if _paths_equal(resolved, fs_root):
             return None, f"state_dir {item!r} resolves to filesystem root '/'"
-        if resolved == home:
+        if _paths_equal(resolved, home):
             return None, f"state_dir {item!r} resolves to $HOME"
         for bad in forbidden:
-            if resolved == bad or resolved.is_relative_to(bad):
+            if _paths_equal(resolved, bad) or _path_is_relative_to(resolved, bad):
                 return None, f"state_dir {item!r} resolves into forbidden directory {bad}"
-            if bad.is_relative_to(resolved):
+            if _path_is_relative_to(bad, resolved):
                 return None, f"state_dir {item!r} encompasses forbidden directory {bad}"
         resolved_str = str(resolved)
         if resolved_str not in out:

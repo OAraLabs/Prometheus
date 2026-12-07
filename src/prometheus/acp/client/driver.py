@@ -47,8 +47,10 @@ import glob as _glob
 import logging
 import os
 import shlex
+import shutil
 import signal
 import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -115,14 +117,14 @@ def _validate_cwd(cwd: Path | str | None, *, private_paths: Sequence[Path] = ())
         raise DriverRefused(f"cwd is not a directory: {path}")
     resolved = path.resolve()
     home = Path.home().resolve()
-    if resolved == Path("/"):
+    if _CONFINE._paths_equal(resolved, Path("/")):
         raise DriverRefused("cwd must not be '/'")
-    if resolved == home:
+    if _CONFINE._paths_equal(resolved, home):
         raise DriverRefused("cwd must not be $HOME")
     for bad in (*_forbidden_state_roots(), *private_paths):
-        if resolved == bad or resolved.is_relative_to(bad):
+        if _CONFINE._paths_equal(resolved, bad) or _CONFINE._path_is_relative_to(resolved, bad):
             raise DriverRefused(f"cwd must not resolve into sensitive/Prometheus directory ({bad})")
-        if bad.is_relative_to(resolved):
+        if _CONFINE._path_is_relative_to(bad, resolved):
             raise DriverRefused(f"cwd must not encompass sensitive/Prometheus directory ({bad})")
     return resolved
 
@@ -192,7 +194,7 @@ def _outside_agent_settings_pins(
     for sd_str in state_dirs:
         sd = Path(sd_str)
         if not sd.exists():
-            if sd.is_relative_to(resolved_cwd):
+            if _CONFINE._path_is_relative_to(sd, resolved_cwd):
                 raise DriverRefused(
                     f"refusing to launch outside agent: state_dir {sd} inside worktree must "
                     "exist before launch so its permission settings can be pinned read-only"
@@ -201,7 +203,8 @@ def _outside_agent_settings_pins(
         if not sd.is_dir():
             continue
         for entry in sorted(sd.iterdir(), key=lambda p: p.name):
-            if not (entry.name.startswith("settings") and entry.name.endswith(".json")):
+            lower_name = entry.name.lower()
+            if not (lower_name.startswith("settings") and lower_name.endswith(".json")):
                 continue
             if entry.is_symlink():
                 raise DriverRefused(
@@ -282,7 +285,10 @@ def _outside_agent_git_pins(
             writable_resolved.append(Path(w))
 
     def _under_writable(target: Path) -> bool:
-        return any(target == w or target.is_relative_to(w) for w in writable_resolved)
+        return any(
+            _CONFINE._paths_equal(target, w) or _CONFINE._path_is_relative_to(target, w)
+            for w in writable_resolved
+        )
 
     def _resolve_git_dir_target(base: Path, raw_target: str, label: str) -> Path:
         """Resolve a ``gitdir:`` or ``commondir`` target in kernel component order
@@ -475,16 +481,10 @@ def _read_floor_refusal_message(state: str) -> str:
             f"~/.prometheus, ~/.ssh, ~/.gnupg, env files, and daemon /proc stay hidden."
         )
     if sys.platform == "darwin":
-        mech = _CONFINE.read_floor_mechanism()
-        if mech == _CONFINE.MECHANISM_SEATBELT:
-            return (
-                f"refusing to launch outside agent: the Seatbelt read floor (sandbox-exec) is not active "
-                f"(state={state!r}). sandbox-exec ships with macOS; verify /usr/bin/sandbox-exec works "
-                f"and security.bash_confinement is not off."
-            )
         return (
-            "refusing to launch outside agent: there is no outside-agent confinement floor on macOS yet "
-            f"(read floor state={state!r})."
+            f"refusing to launch outside agent: the macOS Seatbelt outside-agent floor (/usr/bin/sandbox-exec) "
+            f"is not active (read floor state={state!r}). Verify /usr/bin/sandbox-exec works "
+            f"and security.bash_confinement is not off."
         )
     return (
         f"refusing to launch outside agent: the shell READ floor is unsupported on this host "
@@ -495,12 +495,6 @@ def _read_floor_refusal_message(state: str) -> str:
 def _write_floor_refusal_message(state: str) -> str:
     """Operator-facing refusal naming the real reason when the write floor is inactive."""
     if state == _CONFINE.WRITE_MODE_OFF:
-        if sys.platform == "darwin":
-            return (
-                "refusing to launch outside agent: the shell WRITE floor is off "
-                "(security.bash_write_confinement: off), and there is no outside-agent "
-                "confinement floor on macOS yet."
-            )
         return (
             "refusing to launch outside agent: the shell WRITE floor is off "
             "(security.bash_write_confinement: off). Set security.bash_write_confinement to "
@@ -508,9 +502,9 @@ def _write_floor_refusal_message(state: str) -> str:
         )
     if sys.platform == "darwin":
         return (
-            "refusing to launch outside agent: there is no outside-agent confinement floor on macOS yet "
-            f"(write floor state={state!r}). Outside agents require both a read floor and a write floor "
-            "and cannot run on macOS until a macOS outside-agent floor is implemented."
+            f"refusing to launch outside agent: the macOS Seatbelt outside-agent floor (/usr/bin/sandbox-exec) "
+            f"is not active (write floor state={state!r}). Verify /usr/bin/sandbox-exec works "
+            f"and security.bash_write_confinement is not off."
         )
     return (
         f"refusing to launch outside agent: the shell WRITE floor (bubblewrap / bwrap) is not active "
@@ -597,6 +591,7 @@ class OutsideAgentDriver:
         self._close_lock = asyncio.Lock()
         self._ephemeral_mountpoint_dirs: list[Path] = []
         self._ephemeral_mountpoint_files: list[Path] = []
+        self._private_tmp_dir: Path | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -643,11 +638,25 @@ class OutsideAgentDriver:
         exec_line = "exec " + shlex.join(self._agent.command)
         ephemeral_dirs: list[Path] = []
         ephemeral_files: list[Path] = []
-        if sys.platform.startswith("linux"):
-            # On Linux, outside agents use a dedicated bubblewrap namespace for BOTH
-            # read hiding (--tmpfs / --ro-bind /dev/null), write confinement (--ro-bind / /),
-            # private scratch (/tmp, /var/tmp), read-only settings pins, and PID isolation.
-            # Outside agents never inherit security.bash_write_allow or host ~/.cache.
+        private_tmp_dir: Path | None = None
+        if sys.platform.startswith("linux") or sys.platform == "darwin":
+            is_macos = sys.platform == "darwin"
+            if is_macos:
+                # F1c macOS launch-environment enforcement: on macOS, any same-UID
+                # process can read a non-hardened process's initial execve envp via
+                # KERN_PROCARGS2 (variables loaded later from ~/.config/prometheus/env
+                # are not exposed). Refuse to launch while secret-shaped variable names
+                # were present in the launch environment.
+                from prometheus.security.env_scrub import macos_launch_env_refusal
+
+                launch_refusal = macos_launch_env_refusal("outside agent")
+                if launch_refusal is not None:
+                    raise DriverRefused(launch_refusal)
+
+            # Dedicated outside-agent floor (Linux bubblewrap or macOS Seatbelt):
+            # read hiding, write confinement strictly to worktree + declared state_dirs
+            # (never inheriting security.bash_write_allow or host ~/.cache), read-only
+            # permission settings and git metadata pins, and process-info/PID isolation.
             writable_list: list[Path] = [resolved_cwd]
             for sd_str in state_dirs:
                 sd_path = Path(sd_str)
@@ -655,29 +664,41 @@ class OutsideAgentDriver:
                     writable_list.append(sd_path)
             writable = tuple(writable_list)
             hidden_dirs, hidden_files = _outside_agent_hidden_targets(private_path_objs)
-            readonly_dirs, readonly_files, ephemeral_dirs, ephemeral_files = (
+            readonly_dirs, readonly_files, settings_ephem_dirs, settings_ephem_files = (
                 _outside_agent_settings_pins(resolved_cwd, state_dirs)
             )
-            git_ro_dirs, git_ro_files, git_ephemeral_dirs = _outside_agent_git_pins(
+            git_ro_dirs, git_ro_files, git_ephem_dirs = _outside_agent_git_pins(
                 resolved_cwd, writable
             )
             readonly_dirs = (*readonly_dirs, *git_ro_dirs)
             readonly_files = (*readonly_files, *git_ro_files)
-            ephemeral_dirs = [*ephemeral_dirs, *git_ephemeral_dirs]
+            if not is_macos:
+                ephemeral_dirs = [*settings_ephem_dirs, *git_ephem_dirs]
+                ephemeral_files = settings_ephem_files
+            else:
+                private_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-acp-tmp-"))
+            settings_pin_dirs = tuple(Path(sd) for sd in state_dirs) if is_macos else ()
             # Run preflight + floor wrapping off the event loop so first-launch probe
             # subprocesses never stall the asyncio loop.
-            floors = await asyncio.to_thread(
-                _CONFINE.apply_outside_agent_floor,
-                ("/bin/sh", "-c", exec_line),
-                read_mode=base_floor.read_mode,
-                write_mode=base_floor.write_mode,
-                writable=writable,
-                hidden_dirs=hidden_dirs,
-                hidden_files=hidden_files,
-                readonly_dirs=readonly_dirs,
-                readonly_files=readonly_files,
-                cwd=resolved_cwd,
-            )
+            try:
+                floors = await asyncio.to_thread(
+                    _CONFINE.apply_outside_agent_floor,
+                    ("/bin/sh", "-c", exec_line),
+                    read_mode=base_floor.read_mode,
+                    write_mode=base_floor.write_mode,
+                    writable=writable,
+                    hidden_dirs=hidden_dirs,
+                    hidden_files=hidden_files,
+                    readonly_dirs=readonly_dirs,
+                    readonly_files=readonly_files,
+                    settings_pin_dirs=settings_pin_dirs,
+                    temp_dirs=(private_tmp_dir,) if private_tmp_dir is not None else (),
+                    cwd=resolved_cwd,
+                )
+            except BaseException:
+                if private_tmp_dir is not None:
+                    shutil.rmtree(private_tmp_dir, ignore_errors=True)
+                raise
             argv = list(floors.argv)
         else:
             # Outside agents send what they read to a third-party provider, so never inherit
@@ -697,26 +718,32 @@ class OutsideAgentDriver:
                     floor=floor,
                 )
             except ShellFloorRefused as exc:
-                if sys.platform == "darwin":
-                    if exc.write_floor == "not-reached":
-                        raise DriverRefused(_read_floor_refusal_message("refused")) from exc
-                    raise DriverRefused(_write_floor_refusal_message("refused")) from exc
                 raise DriverRefused(f"shell floor refused outside agent launch: {exc}") from exc
 
         if floors.read_floor == _CONFINE.MODE_OFF:
+            if private_tmp_dir is not None:
+                shutil.rmtree(private_tmp_dir, ignore_errors=True)
             raise DriverRefused(_read_floor_refusal_message(floors.read_floor))
         if floors.write_floor == _CONFINE.WRITE_MODE_OFF:
+            if private_tmp_dir is not None:
+                shutil.rmtree(private_tmp_dir, ignore_errors=True)
             raise DriverRefused(_write_floor_refusal_message(floors.write_floor))
         if floors.read_floor != _CONFINE.READ_ACTIVE:
+            if private_tmp_dir is not None:
+                shutil.rmtree(private_tmp_dir, ignore_errors=True)
             raise DriverRefused(_read_floor_refusal_message(floors.read_floor))
         if floors.write_floor != _CONFINE.STATE_ACTIVE:
+            if private_tmp_dir is not None:
+                shutil.rmtree(private_tmp_dir, ignore_errors=True)
             raise DriverRefused(_write_floor_refusal_message(floors.write_floor))
 
-        env = _build_confined_env(self._agent, env_names)
         self._ephemeral_mountpoint_dirs = ephemeral_dirs
         self._ephemeral_mountpoint_files = ephemeral_files
-
+        self._private_tmp_dir = private_tmp_dir
         try:
+            env = _build_confined_env(self._agent, env_names)
+            if private_tmp_dir is not None:
+                env["TMPDIR"] = str(private_tmp_dir)
             self._proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
@@ -802,40 +829,43 @@ class OutsideAgentDriver:
                 await conn.close()
             proc = self._proc
             pgid = self._pgid
-            if proc is not None and pgid is not None:
-                try:
-                    deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
-                    _kill_process_group(pgid, signal.SIGTERM)
-                    if proc.returncode is None:
-                        remaining = max(0.0, deadline - time.monotonic())
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=remaining)
-                        except asyncio.TimeoutError:
-                            pass
-                    # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
-                    while _group_alive(pgid) and time.monotonic() < deadline:
-                        await asyncio.sleep(0.05)
-                    if _group_alive(pgid) or proc.returncode is None:
-                        _kill_process_group(pgid, signal.SIGKILL)
+            try:
+                if proc is not None and pgid is not None:
+                    try:
+                        deadline = time.monotonic() + _GROUP_TERM_GRACE_SECONDS
+                        _kill_process_group(pgid, signal.SIGTERM)
                         if proc.returncode is None:
+                            remaining = max(0.0, deadline - time.monotonic())
                             try:
-                                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                                await asyncio.wait_for(proc.wait(), timeout=remaining)
                             except asyncio.TimeoutError:
                                 pass
-                        # Brief reap poll so child PIDs are gone when close() returns.
-                        kill_deadline = time.monotonic() + 1.0
-                        while _group_alive(pgid) and time.monotonic() < kill_deadline:
-                            await asyncio.sleep(0.02)
-                except BaseException:
-                    # Never leave a live process group behind if close() is cancelled mid-grace.
-                    _kill_process_group(pgid, signal.SIGKILL)
-                    raise
-                self._proc = None
-                self._pgid = None
-            else:
-                self._proc = None
-                self._pgid = None
-            self._cleanup_ephemeral_mountpoints()
+                        # Also wait briefly for any grandchildren in the process group to exit cleanly on SIGTERM.
+                        while _group_alive(pgid) and time.monotonic() < deadline:
+                            await asyncio.sleep(0.05)
+                        if _group_alive(pgid) or proc.returncode is None:
+                            _kill_process_group(pgid, signal.SIGKILL)
+                            if proc.returncode is None:
+                                try:
+                                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                                except asyncio.TimeoutError:
+                                    pass
+                            # Brief reap poll so child PIDs are gone when close() returns.
+                            kill_deadline = time.monotonic() + 1.0
+                            while _group_alive(pgid) and time.monotonic() < kill_deadline:
+                                await asyncio.sleep(0.02)
+                    except BaseException:
+                        # Never leave a live process group behind if close() is cancelled mid-grace.
+                        _kill_process_group(pgid, signal.SIGKILL)
+                        raise
+                    finally:
+                        self._proc = None
+                        self._pgid = None
+                else:
+                    self._proc = None
+                    self._pgid = None
+            finally:
+                self._cleanup_ephemeral_mountpoints()
 
     def _cleanup_ephemeral_mountpoints(self) -> None:
         """Remove empty mountpoint stubs created by bwrap for paths that were absent before launch."""
@@ -852,6 +882,9 @@ class OutsideAgentDriver:
             except OSError:
                 pass
         self._ephemeral_mountpoint_dirs = []
+        if self._private_tmp_dir is not None:
+            shutil.rmtree(self._private_tmp_dir, ignore_errors=True)
+            self._private_tmp_dir = None
 
     async def _on_notification(self, method: str, params: dict[str, Any] | None) -> None:
         if method == "session/update" and self._observer is not None and params is not None:

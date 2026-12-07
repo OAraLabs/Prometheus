@@ -1,0 +1,1 @@
+- Security: macOS outside-agent floor (F1c) via Seatbelt (`sandbox-exec`) with launch-environment secret-name enforcement (`~/.config/prometheus/env` required for secrets on macOS), unlocking macOS outside-agent handoffs and confined `bash` execution for Bots.
