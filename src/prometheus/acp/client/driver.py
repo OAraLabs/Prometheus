@@ -194,7 +194,7 @@ def _outside_agent_settings_pins(
     for sd_str in state_dirs:
         sd = Path(sd_str)
         if not sd.exists():
-            if sd.is_relative_to(resolved_cwd):
+            if _CONFINE._path_is_relative_to(sd, resolved_cwd):
                 raise DriverRefused(
                     f"refusing to launch outside agent: state_dir {sd} inside worktree must "
                     "exist before launch so its permission settings can be pinned read-only"

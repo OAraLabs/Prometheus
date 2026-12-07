@@ -2616,10 +2616,18 @@ def outside_agent_seatbelt_profile(
                 rename_parents.append(anc_dir)
 
     base = _sb_string(real_home)
-    docker_sockets = (
+    docker_sockets: list[str] = []
+    for ds in (
         "/private/var/run/docker.sock",
+        "/var/run/docker.sock",
         os.path.join(real_home, ".docker", "run", "docker.sock"),
-    )
+    ):
+        if ds not in docker_sockets:
+            docker_sockets.append(ds)
+        if os.path.lexists(ds):
+            resolved_ds = os.path.realpath(ds)
+            if resolved_ds not in docker_sockets:
+                docker_sockets.append(resolved_ds)
     lines: list[str] = [
         "(version 1)",
         "(allow default)",
@@ -2642,10 +2650,13 @@ def outside_agent_seatbelt_profile(
         lines.append("(allow file-read-metadata")
         lines.extend(f'  (literal "{_sb_string(anc)}")' for anc in scratch_ancestors)
         lines.append(")")
+    if allowed_writes:
+        lines.extend([
+            "(allow file-read* file-write*",
+            *(f'  (subpath "{_sb_string(d)}")' for d in allowed_writes),
+            ")",
+        ])
     lines.extend([
-        "(allow file-read* file-write*",
-        *(f'  (subpath "{_sb_string(d)}")' for d in allowed_writes),
-        ")",
         "(allow file-write*",
         '  (literal "/dev/null")',
         '  (literal "/dev/zero")',
@@ -2763,13 +2774,16 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
     host_tmp_secret = f"OASB_HOST_TMP_SECRET_{os.getpid()}"
 
     # Host /private/tmp file + Unix domain socket canary (matches Linux TMP_SOCK_BLOCKED).
-    host_tmp_file = Path(f"/private/tmp/prom-oasb-probe-{os.getpid()}.txt")
-    host_tmp_sock = Path(f"/private/tmp/prom-oasb-probe-{os.getpid()}.sock")
+    # Use a private mkdtemp directory under /private/tmp to eliminate predictable-path races.
+    host_tmp_dir: Path | None = None
+    host_tmp_file: Path | None = None
+    host_tmp_sock: Path | None = None
     host_sock_server: socket.socket | None = None
     try:
+        host_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-oasb-host-", dir="/private/tmp"))
+        host_tmp_file = host_tmp_dir / "probe.txt"
+        host_tmp_sock = host_tmp_dir / "probe.sock"
         host_tmp_file.write_text(host_tmp_secret, encoding="utf-8")
-        if host_tmp_sock.exists():
-            host_tmp_sock.unlink()
         host_sock_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         host_sock_server.bind(str(host_tmp_sock))
         host_sock_server.listen(1)
@@ -2884,8 +2898,8 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
                     str(ws), str(state_dir), str(private_tmp),
                     str(prom / "USER.md"), str(bot_ws),
                     str(pair_dir / "pair.secret"), str(sibling_tmp / "sib.txt"),
-                    str(host_tmp_file),
-                    str(host_tmp_sock) if host_sock_server is not None else "-",
+                    str(host_tmp_file) if host_tmp_file is not None else "-",
+                    str(host_tmp_sock) if host_sock_server is not None and host_tmp_sock is not None else "-",
                 ],
                 writable=(ws, state_dir, bot_ws),
                 hidden_dirs=(hidden_dir, prom),
@@ -2910,11 +2924,8 @@ def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
     finally:
         if host_sock_server is not None:
             host_sock_server.close()
-        for sp in (host_tmp_file, host_tmp_sock):
-            try:
-                sp.unlink()
-            except OSError:
-                pass
+        if host_tmp_dir is not None:
+            shutil.rmtree(host_tmp_dir, ignore_errors=True)
 
     out = proc.stdout or ""
     stderr = (proc.stderr or "").strip()[:200]

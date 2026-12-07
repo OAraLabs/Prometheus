@@ -2369,6 +2369,7 @@ async def test_f1c_review1_apfs_case_folding_pairing_setup_mode_and_cancel_clean
     - B5: OutsideAgentDriver.close() cleans up _private_tmp_dir even if cancelled during shutdown grace.
     """
     import os
+    import subprocess
 
     from prometheus import daemon as daemon_mod
     from prometheus.acp.client import driver as drv
@@ -2399,9 +2400,33 @@ async def test_f1c_review1_apfs_case_folding_pairing_setup_mode_and_cancel_clean
     prof_pair = C.outside_agent_seatbelt_profile(writable=(root / "ok_ws",), home=fake_home)
     assert str(pair_dir) in prof_pair
 
-    # B3: APFS uppercase bypasses rejected
+    # B3 & B6: APFS uppercase bypasses rejected, and empty allowed_writes NEVER emits
+    # a filterless `(allow file-read* file-write*)` that would disable the write floor.
     prof_tmp = C.outside_agent_seatbelt_profile(writable=(Path("/PRIVATE/TMP"),), home=fake_home)
     assert '(allow file-read* file-write*\n  (subpath "/PRIVATE/TMP")' not in prof_tmp
+    assert "(allow file-read* file-write*\n)" not in prof_tmp
+    if sys.platform == "darwin" and os.path.exists(C.SANDBOX_EXEC):
+        out_probe = root / "b6_outside"
+        out_probe.mkdir(parents=True)
+        b6_cmd = C.outside_agent_seatbelt_wrap_argv(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib, sys\n"
+                "try:\n"
+                "    (pathlib.Path(sys.argv[1]) / 'x').write_text('escape')\n"
+                "    print('WROTE_ESCAPE')\n"
+                "except OSError:\n"
+                "    print('WRITE_BLOCKED')\n",
+                str(out_probe),
+            ],
+            writable=(Path("/PRIVATE/TMP"),),
+            home=fake_home,
+        )
+        b6_proc = subprocess.run(b6_cmd, capture_output=True, text=True, timeout=10)
+        assert "WRITE_BLOCKED" in b6_proc.stdout
+        assert "WROTE_ESCAPE" not in b6_proc.stdout
+        assert not (out_probe / "x").exists()
     with pytest.raises(ValueError, match="overly broad temp_dir"):
         C.outside_agent_seatbelt_profile(
             writable=(ws,), temp_dirs=(Path("/PRIVATE/TMP"),), home=fake_home
