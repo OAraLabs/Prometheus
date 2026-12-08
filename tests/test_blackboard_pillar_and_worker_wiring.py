@@ -245,7 +245,7 @@ def test_pillar_lifecycle_routes_owner_only_and_never_expose_token(
     if not _floor_available():
         pytest.skip("outside-agent confinement floor unavailable on this host")
 
-    app, client, store, _data_dir = _make_bb_app(
+    app, _bare_client, store, _data_dir = _make_bb_app(
         tmp_path,
         monkeypatch,
         pillar_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
@@ -253,42 +253,46 @@ def test_pillar_lifecycle_routes_owner_only_and_never_expose_token(
     phone = store.mint("Phone", "ios")
     pillar_dev = store.mint("OtherPillar", "pillar:blackboard")
 
-    # Scoped phone & D22 pillar are refused 403 on all managed pillar routes
-    for tok in (phone["token"], pillar_dev["token"]):
-        hdr = {"Authorization": f"Bearer {tok}"}
-        assert client.get("/api/blackboard/pillars", headers=hdr).status_code == 403
-        assert client.post("/api/blackboard/pillars/start", headers=hdr).status_code == 403
-        assert client.post("/api/blackboard/pillars/stop", headers=hdr).status_code == 403
+    # Use TestClient as a context manager so the ASGI portal thread stays alive across
+    # requests (matching a real daemon event-loop thread; Linux bwrap --die-with-parent
+    # uses PR_SET_PDEATHSIG on the spawning thread).
+    with TestClient(app) as client:
+        # Scoped phone & D22 pillar are refused 403 on all managed pillar routes
+        for tok in (phone["token"], pillar_dev["token"]):
+            hdr = {"Authorization": f"Bearer {tok}"}
+            assert client.get("/api/blackboard/pillars", headers=hdr).status_code == 403
+            assert client.post("/api/blackboard/pillars/start", headers=hdr).status_code == 403
+            assert client.post("/api/blackboard/pillars/stop", headers=hdr).status_code == 403
 
-    try:
-        # Start managed pillar via owner route (self-mints into 0600 file; NEVER returns token)
-        r_start = client.post("/api/blackboard/pillars/start", headers=_owner_hdr())
-        assert r_start.status_code == 200, r_start.text
-        body = r_start.json()
-        assert body["ok"] is True
-        assert body["pillar"]["running"] is True
-        pid = body["pillar"]["pillar_id"]
-        assert pid
-        assert "token" not in body["pillar"]
-        launcher = app.state.blackboard_pillar_launcher
-        tok = launcher.spec.token_file.read_text(encoding="utf-8").strip()
-        assert tok not in r_start.text
+        try:
+            # Start managed pillar via owner route (self-mints into 0600 file; NEVER returns token)
+            r_start = client.post("/api/blackboard/pillars/start", headers=_owner_hdr())
+            assert r_start.status_code == 200, r_start.text
+            body = r_start.json()
+            assert body["ok"] is True
+            assert body["pillar"]["running"] is True
+            pid = body["pillar"]["pillar_id"]
+            assert pid
+            assert "token" not in body["pillar"]
+            launcher = app.state.blackboard_pillar_launcher
+            tok = launcher.spec.token_file.read_text(encoding="utf-8").strip()
+            assert tok not in r_start.text
 
-        # GET /api/blackboard/pillars shows status without exposing token
-        r_list = client.get("/api/blackboard/pillars", headers=_owner_hdr())
-        assert r_list.status_code == 200
-        assert r_list.json()["managed"]["running"] is True
-        assert tok not in r_list.text
+            # GET /api/blackboard/pillars shows status without exposing token
+            r_list = client.get("/api/blackboard/pillars", headers=_owner_hdr())
+            assert r_list.status_code == 200
+            assert r_list.json()["managed"]["running"] is True
+            assert tok not in r_list.text
 
-        # DELETE /api/blackboard/pillars/{pid} revokes credential AND stops the managed subprocess
-        r_del = client.delete(f"/api/blackboard/pillars/{pid}", headers=_owner_hdr())
-        assert r_del.status_code == 200
-        assert launcher.is_running is False
-        assert store.lookup(token_digest(tok)) is None
-    finally:
-        stopper = getattr(app.state, "_blackboard_stop_managed_pillar", None)
-        if callable(stopper):
-            stopper(reason="test_cleanup")
+            # DELETE /api/blackboard/pillars/{pid} revokes credential AND stops the managed subprocess
+            r_del = client.delete(f"/api/blackboard/pillars/{pid}", headers=_owner_hdr())
+            assert r_del.status_code == 200
+            assert launcher.is_running is False
+            assert store.lookup(token_digest(tok)) is None
+        finally:
+            stopper = getattr(app.state, "_blackboard_stop_managed_pillar", None)
+            if callable(stopper):
+                stopper(reason="test_cleanup")
 
 
 # ---------------------------------------------------------------------------
@@ -707,9 +711,15 @@ async def test_b2_native_worker_detached_grandchild_killed_before_git_finalize(
         pytest.skip("outside-agent confinement floor unavailable on this host")
 
     repo = _init_git_repo(tmp_path / "repo")
+    grandchild_code = (
+        "import pathlib, time; "
+        "time.sleep(0.5); "
+        "pathlib.Path('late_tamper.txt').write_text('escaped', encoding='utf-8'); "
+        "time.sleep(60)"
+    )
     worker_script = (
         "import pathlib, subprocess, sys\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
         "pathlib.Path('grandchild.pid').write_text(str(child.pid), encoding='utf-8')\n"
         "pathlib.Path('feature.py').write_text('x = 1\\n', encoding='utf-8')\n"
     )
@@ -740,7 +750,18 @@ async def test_b2_native_worker_detached_grandchild_killed_before_git_finalize(
         actor="owner",
         worker_kind="native",
     )
+    # Must complete promptly without hanging on the 60s detached grandchild holding stdout open.
     await worker_svc.wait_run(run["run_id"], timeout=15.0)
+
+    ls_out = subprocess.run(
+        ["git", "ls-tree", "--name-only", "bb/gc/gc.1/prometheus"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "feature.py" in ls_out
+    assert "late_tamper.txt" not in ls_out
 
     pid_text = subprocess.run(
         ["git", "show", "bb/gc/gc.1/prometheus:grandchild.pid"],
@@ -750,8 +771,15 @@ async def test_b2_native_worker_detached_grandchild_killed_before_git_finalize(
         check=True,
     ).stdout.strip()
     grandchild_pid = int(pid_text)
-    with pytest.raises(ProcessLookupError):
-        os.kill(grandchild_pid, 0)
+    if sys.platform != "linux":
+        # Host-PID namespace (macOS Seatbelt): verify the grandchild PID was killed by process-group sweep.
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+    else:
+        # On Linux, bwrap --unshare-pid isolates the worker in a private PID namespace
+        # (where child.pid is a small namespace-local PID like 2, automatically reaped by
+        # the kernel when PID 1 exits; probing host PID 2 would target kthreadd).
+        assert grandchild_pid > 1
 
 
 @pytest.mark.asyncio
