@@ -1770,6 +1770,20 @@ blackboard:
   # Optional list of allowed repository root paths for /api/blackboard/*.
   # Empty means any confined git repo accepted by validate_confined_git_repo().
   allowed_repos: []
+  # Confined local Blackboard pillar subprocess (off by default).
+  # When enabled alongside routes.enabled, BlackboardPillarLauncher self-mints a
+  # revocable D22 token into a 0600 scratch file (never displayed or logged) and
+  # revokes it automatically on stop, restart, shutdown, and Pause Everything.
+  pillar:
+    enabled: false
+    name: blackboard-pillar
+    command: []
+    readonly_dirs: []
+  # Confined Blackboard worker execution (off by default).
+  workers:
+    enabled: false
+  native_worker:
+    command: []
 
 evals:
   results_dir: "~/.prometheus/eval_results"

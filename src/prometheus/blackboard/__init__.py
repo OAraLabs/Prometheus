@@ -49,11 +49,16 @@ from prometheus.blackboard.task_composer import (
     compose_task_md,
     write_task_md,
 )
+from prometheus.blackboard.workers import (
+    BlackboardWorkerService,
+    blackboard_workers_enabled,
+)
 
 __all__ = [
     "BlackboardConfinementRefused",
     "BlackboardError",
     "BlackboardPillarLauncher",
+    "BlackboardWorkerService",
     "ConfinedLaunchSpec",
     "MissionPin",
     "MissionPinStore",
@@ -63,6 +68,7 @@ __all__ = [
     "TaskSpecLockedError",
     "amend_roadmap",
     "append_interpretation",
+    "blackboard_workers_enabled",
     "compose_task_md",
     "compute_mission_digest",
     "compute_overlay",

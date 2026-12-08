@@ -30,9 +30,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from prometheus.blackboard.board import BlackboardError
 from prometheus.permissions.confinement import (
@@ -414,26 +416,56 @@ def prepare_blackboard_pillar_floor(
 class BlackboardPillarLauncher:
     """Lifecycle manager for a confined local Blackboard pillar subprocess.
 
-    Launches via :func:`prepare_blackboard_pillar_floor`, registers with
-    ``prometheus.engine.pause.register_on_pause``, and terminates the entire
-    process group + wipes the ``0600`` token file on ``close()``, restart, or Pause.
+    Production path (``device_store=...``):
+    - Self-mints a revocable D22 ``pillar:blackboard`` credential inside ``start()``
+      (never displayed, never returned, never logged).
+    - Delivers the token strictly via a ``0600`` file in its own ``0700`` scratch dir
+      (``PROMETHEUS_BLACKBOARD_TOKEN_FILE``) under :func:`prepare_blackboard_pillar_floor`.
+    - Revokes the D22 credential in ``device_store``, kills the entire process group,
+      and zero-fills + unlinks the ``0600`` token file on ``close()``, ``restart()``,
+      launch failure, daemon shutdown, and Pause Everything.
     """
 
     def __init__(
         self,
         command: Sequence[str],
         *,
-        pillar_token: str,
+        pillar_token: str | None = None,
+        device_store: Any | None = None,
+        pillar_name: str = "blackboard-pillar",
         readonly_dirs: Sequence[str | Path] = (),
         extra_env: dict[str, str] | None = None,
+        on_audit: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
-        self._command = tuple(command)
+        cmd_tuple = tuple(command)
+        if not cmd_tuple or not all(isinstance(a, str) and a and "\x00" not in a for a in cmd_tuple):
+            raise BlackboardConfinementRefused("pillar command must be a non-empty sequence of strings")
+        if cmd_tuple[0].startswith("-"):
+            raise BlackboardConfinementRefused("pillar command[0] must not start with '-'")
+        if device_store is not None and pillar_token is not None:
+            raise BlackboardConfinementRefused(
+                "pass either device_store (self-minting) or pillar_token, not both"
+            )
+        if device_store is None and (pillar_token is None or not pillar_token.strip()):
+            raise BlackboardConfinementRefused(
+                "BlackboardPillarLauncher requires device_store (self-minting) or pillar_token"
+            )
+        clean_name = (pillar_name or "").strip()
+        if not clean_name or len(clean_name) > 80:
+            raise BlackboardConfinementRefused("pillar_name must be 1-80 characters")
+
+        self._command = cmd_tuple
         self._pillar_token = pillar_token
+        self._device_store = device_store
+        self._pillar_name = clean_name
         self._readonly_dirs = tuple(readonly_dirs)
         self._extra_env = dict(extra_env) if extra_env else None
+        self._on_audit = on_audit
         self._spec: ConfinedLaunchSpec | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._unreg_pause: Callable[[], None] | None = None
+        self._minted_pillar_id: str | None = None
+        self._started_at: float | None = None
 
     @property
     def spec(self) -> ConfinedLaunchSpec | None:
@@ -442,6 +474,54 @@ class BlackboardPillarLauncher:
     @property
     def proc(self) -> subprocess.Popen[bytes] | None:
         return self._proc
+
+    @property
+    def pillar_id(self) -> str | None:
+        return self._minted_pillar_id
+
+    @property
+    def pillar_name(self) -> str:
+        return self._pillar_name
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def status(self) -> dict[str, Any]:
+        """Return safe status metadata (NEVER includes any token or token file path)."""
+        from prometheus.engine import pause as _pause
+
+        running = self.is_running
+        return {
+            "running": running,
+            "pid": self._proc.pid if (running and self._proc is not None) else None,
+            "pillar_id": self._minted_pillar_id if running else None,
+            "pillar_name": self._pillar_name,
+            "started_at": self._started_at if running else None,
+            "paused": _pause.current() is not None,
+        }
+
+    def _emit_audit(self, event: str, detail: dict[str, Any]) -> None:
+        if self._on_audit is None:
+            return
+        try:
+            self._on_audit(event, detail)
+        except Exception:  # noqa: BLE001
+            log.debug("BlackboardPillarLauncher audit hook failed", exc_info=True)
+
+    def _revoke_minted_credential(self, *, reason: str) -> None:
+        pid = self._minted_pillar_id
+        self._minted_pillar_id = None
+        if pid is None or self._device_store is None:
+            return
+        try:
+            self._device_store.revoke(pid)
+        except Exception:  # noqa: BLE001
+            log.warning("failed to revoke Blackboard pillar credential %s", pid, exc_info=True)
+        self._emit_audit(
+            "pillar_credential_revoked",
+            {"pillar_id": pid, "pillar_name": self._pillar_name, "reason": reason},
+        )
 
     def start(self) -> subprocess.Popen[bytes]:
         from prometheus.engine import pause as _pause
@@ -452,17 +532,44 @@ class BlackboardPillarLauncher:
             )
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        # Clean up any exited prior run's pipes, pause callback, 0600 token file, and scratch dir
-        # before creating a new ConfinedLaunchSpec (prevents restart leaks).
-        if self._proc is not None or self._spec is not None or self._unreg_pause is not None:
-            self.close()
+        # Clean up any exited prior run's pipes, pause callback, D22 credential, 0600 token file,
+        # and scratch dir before creating a new ConfinedLaunchSpec (prevents restart leaks).
+        if (
+            self._proc is not None
+            or self._spec is not None
+            or self._unreg_pause is not None
+            or self._minted_pillar_id is not None
+        ):
+            self.close(reason="restart_cleanup")
 
-        spec = prepare_blackboard_pillar_floor(
-            self._command,
-            pillar_token=self._pillar_token,
-            readonly_dirs=self._readonly_dirs,
-            extra_env=self._extra_env,
-        )
+        token_for_launch: str
+        if self._device_store is not None:
+            minted = self._device_store.mint(self._pillar_name, "pillar:blackboard")
+            self._minted_pillar_id = str(minted["id"])
+            token_for_launch = str(minted["token"])
+            self._emit_audit(
+                "pillar_credential_minted",
+                {
+                    "pillar_id": self._minted_pillar_id,
+                    "pillar_name": self._pillar_name,
+                    "self_minted": True,
+                },
+            )
+        else:
+            assert self._pillar_token is not None
+            token_for_launch = self._pillar_token
+
+        try:
+            spec = prepare_blackboard_pillar_floor(
+                self._command,
+                pillar_token=token_for_launch,
+                readonly_dirs=self._readonly_dirs,
+                extra_env=self._extra_env,
+            )
+        except BaseException:
+            self._revoke_minted_credential(reason="launch_preflight_failed")
+            raise
+
         self._spec = spec
         try:
             proc = subprocess.Popen(
@@ -477,24 +584,35 @@ class BlackboardPillarLauncher:
         except BaseException:
             spec.cleanup()
             self._spec = None
+            self._revoke_minted_credential(reason="spawn_failed")
             raise
 
         self._proc = proc
+        self._started_at = time.time()
         try:
             async def _on_pause() -> None:
-                self.close()
+                self.close(reason="pause_everything")
 
             self._unreg_pause = _pause.register_on_pause(_on_pause)
         except Exception:  # noqa: BLE001
             log.warning("failed to register BlackboardPillarLauncher pause hook", exc_info=True)
         return proc
 
-    def close(self) -> None:
+    def restart(self) -> subprocess.Popen[bytes]:
+        """Stop the pillar, revoke its prior D22 token, and launch fresh with a new token."""
+        self.close(reason="restart")
+        return self.start()
+
+    def close(self, *, reason: str = "stop") -> None:
         if self._unreg_pause is not None:
             self._unreg_pause()
             self._unreg_pause = None
+        # Revoke the D22 credential FIRST so any in-flight HTTP call from the dying
+        # pillar process is immediately rejected with 401 before SIGTERM completes.
+        self._revoke_minted_credential(reason=reason)
         proc = self._proc
         self._proc = None
+        self._started_at = None
         if proc is not None:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
