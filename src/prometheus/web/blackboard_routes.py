@@ -533,6 +533,20 @@ def register_blackboard_routes(
     async def blackboard_list_pillars():
         if (denied := _disabled_response()) is not None:
             return denied
+        # Check launcher.status() FIRST so any crashed pillar auto-revokes before we list active pillars.
+        launcher = getattr(app.state, "blackboard_pillar_launcher", None)
+        managed_status = (
+            launcher.status()
+            if isinstance(launcher, BlackboardPillarLauncher)
+            else {
+                "running": False,
+                "pid": None,
+                "pillar_id": None,
+                "pillar_name": str(_pillar_cfg().get("name") or "blackboard-pillar"),
+                "started_at": None,
+                "paused": _pause.current() is not None,
+            }
+        )
         store = devices_provider()
         active_pillars = [
             {
@@ -547,19 +561,6 @@ def register_blackboard_routes(
             if d.platform == PILLAR_BLACKBOARD_PLATFORM
             and getattr(d, "revoked_at", None) is None
         ]
-        launcher = getattr(app.state, "blackboard_pillar_launcher", None)
-        managed_status = (
-            launcher.status()
-            if isinstance(launcher, BlackboardPillarLauncher)
-            else {
-                "running": False,
-                "pid": None,
-                "pillar_id": None,
-                "pillar_name": str(_pillar_cfg().get("name") or "blackboard-pillar"),
-                "started_at": None,
-                "paused": _pause.current() is not None,
-            }
-        )
         return {
             "ok": True,
             "enabled": _pillar_cfg().get("enabled") is True,

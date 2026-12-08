@@ -70,7 +70,9 @@ _MAX_WORKER_OUTPUT_BYTES: int = 2 * 1024 * 1024  # 2 MiB hard output cap (NB4)
 _DEFAULT_WORKER_TIMEOUT_SECONDS: float = 1800.0
 _DEFAULT_ACCEPTANCE_TIMEOUT_SECONDS: float = 300.0
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-_WORKER_BRANCH_RE = re.compile(r"^bb/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
+_WORKER_BRANCH_RE = re.compile(
+    r"^bb/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"
+)
 
 
 def blackboard_workers_enabled(config: Mapping[str, Any] | None) -> bool:
@@ -303,23 +305,24 @@ def _inspect_staged_entries_safe(
             i += 1
             continue
         if not meta.startswith(":"):
-            i += 1
-            continue
+            raise BlackboardError(f"unexpected git diff --raw metadata token: {meta!r}")
         parts = meta[1:].split(" ")
         if len(parts) < 5 or i + 1 >= len(tokens):
-            break
+            raise BlackboardError(f"malformed git diff --raw entry: {meta!r}")
         new_mode = parts[1]
         status = parts[4]
         path_str = tokens[i + 1]
         i += 2
-        if status.startswith(("R", "C")) and i < len(tokens):
+        if status.startswith(("R", "C")):
+            if i >= len(tokens):
+                raise BlackboardError(f"truncated rename/copy path in git diff --raw entry: {meta!r}")
             path_str = tokens[i]
             i += 1
         if status == "D":
             continue
         if new_mode == "160000":
             raise BlackboardError(f"refusing staged gitlink/submodule entry: {path_str!r}")
-        if Path(path_str).name == ".gitmodules" or path_str == ".gitmodules":
+        if Path(path_str).name.lower() == ".gitmodules" or path_str.lower() == ".gitmodules":
             raise BlackboardError("refusing staged .gitmodules file from worker")
         if new_mode == "120000":
             link_path = wt_root / path_str
