@@ -1,14 +1,16 @@
-"""Validated owner-only CRUD and power-widening guards for declarative Bots (WP-X.48).
+"""Owner-only declarative Bot CRUD with strict folder confinement and atomic 0600 writes.
 
-Every create/update/enable/disable write:
-1. Validates the full manifest through :func:`prometheus.bots.manifest.parse_bot_manifest`
-   (B-3 exposure/memory isolation, B-4 additive-only ``extra_critical``, B-5 unattended
-   plan eligibility, valid 5-field cron schedules for routines).
-2. Enforces strict per-bot folder containment: the manifest, soul file, and workspace
-   MUST resolve inside ``<bots_dir>/<bot_id>/`` with no traversal and no symlinks out.
-3. Writes files atomically with ``0600`` permissions (refusing symlink targets).
-4. Refuses power-widening edits (and ``DELETE`` with ``purge: true``) unless the caller
-   supplies explicit ``confirm: true``.
+Every write passes through the exact same :func:`parse_bot_manifest` validation as load:
+- ``internet-facing`` bots cannot use ``memory: read_main``.
+- ``extra_critical`` is additive-only (never relaxes critical rules).
+- Interactive-only model plans are refused (B-5).
+- ``workspace`` must resolve strictly inside ``<bots_dir>/<id>/`` as a subdirectory
+  (never ``<bots_dir>/<id>`` itself — so a bot can never edit its own ``bot.yaml`` or ``SOUL.md``).
+- ``soul`` paths must resolve strictly inside ``<bots_dir>/<id>/`` and outside ``workspace``
+  (no ``..`` traversal, no symlinks out).
+- Power-widening edits require explicit ``confirm=True``.
+- ``delete_bot`` revokes strictly that bot's grants and preserves its data folder unless
+  ``purge=True`` with ``confirm=True``.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from __future__ import annotations
 import os
 import secrets
 import shutil
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -26,77 +29,101 @@ from prometheus.bots.manifest import (
     load_bot_manifest,
     looks_like_soul_path,
     parse_bot_manifest,
+    resolve_bot_soul,
     serialize_manifest_yaml,
 )
 from prometheus.memory.session_kind import BOT_ID_PATTERN
 
 
+_CRUD_LOCKS_GUARD = threading.Lock()
+_CRUD_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+
+
+def _bot_lock(bots_root: Path, bot_id: str) -> threading.RLock:
+    key = (str(bots_root), bot_id)
+    with _CRUD_LOCKS_GUARD:
+        lock = _CRUD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CRUD_LOCKS[key] = lock
+        return lock
+
+
 class BotNotFoundError(LookupError):
-    """Raised when a requested bot manifest does not exist."""
+    """Raised when a target bot does not exist."""
 
 
 class BotAlreadyExistsError(FileExistsError):
-    """Raised when attempting to create a bot whose id already exists."""
+    """Raised when creating a bot whose id already exists."""
 
 
-class BotConfirmationRequiredError(ValueError):
-    """Raised when a power-widening edit or purge requires explicit ``confirm: true``."""
+class BotConfirmationRequiredError(PermissionError):
+    """Raised when a power-widening edit or data purge lacks explicit ``confirm=True``."""
 
     def __init__(self, code: str, reasons: list[str]) -> None:
         self.code = code
-        self.reasons = list(reasons)
+        self.reasons = tuple(reasons)
         super().__init__(f"{code}: {'; '.join(reasons)}")
 
 
 def _assert_no_symlink_components(path: Path, stop_at: Path) -> None:
-    """Refuse any symlink component from *path* up to (not including) *stop_at*."""
-    stop_resolved = stop_at.resolve()
+    """Reject any symlink component along *path* down to *stop_at*."""
+    stop = stop_at.resolve()
     cur = path
     while True:
         if cur.is_symlink():
-            raise BotManifestError(f"path {path} traverses symlink {cur}")
-        try:
-            if cur.resolve() == stop_resolved:
-                break
-        except OSError:
-            pass
-        if cur.parent == cur:
+            raise BotManifestError(f"symlink component refused in bot path: {cur}")
+        if cur == stop or cur == cur.parent:
             break
         cur = cur.parent
 
 
-def _resolve_strictly_inside(target: Path, root: Path, label: str) -> Path:
-    """Resolve *target* and require it lies strictly inside *root* with no symlink escape."""
+def _resolve_strictly_inside(
+    target: Path,
+    root: Path,
+    label: str,
+    *,
+    allow_equal: bool = False,
+) -> Path:
+    """Resolve *target* and assert it stays strictly inside *root* with no traversal/symlinks."""
+    if "\x00" in str(target):
+        raise BotManifestError(f"{label} may not contain NUL bytes")
+    if ".." in target.parts:
+        raise BotManifestError(f"{label} may not contain path traversal ('..')")
     root_resolved = root.resolve()
-    if target.is_symlink():
-        raise BotManifestError(f"{label} must not be a symlink: {target}")
+    _assert_no_symlink_components(target, root_resolved)
     try:
         resolved = target.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise BotManifestError(f"{label} could not be resolved: {exc}") from exc
+    try:
         resolved.relative_to(root_resolved)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except ValueError as exc:
         raise BotManifestError(
-            f"{label} ({target}) must resolve inside the bot's own folder ({root_resolved})"
+            f"{label} must resolve inside the bot's own folder ({root_resolved})"
         ) from exc
-    _assert_no_symlink_components(target, root_resolved)
+    if not allow_equal and resolved == root_resolved:
+        raise BotManifestError(
+            f"{label} must be inside the bot's own folder, not the bot root itself"
+        )
     return resolved
 
 
 def _bot_folder(bots_dir: Path, bot_id: str) -> tuple[Path, Path]:
-    """Return ``(bots_root_resolved, bot_dir)`` after validating *bot_id* and containment."""
     if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
-        raise BotManifestError(f"invalid bot_id: {bot_id!r}")
-    bots_dir_path = Path(bots_dir).expanduser()
-    if bots_dir_path.is_symlink():
-        raise BotManifestError(f"bots_dir must not be a symlink: {bots_dir_path}")
-    bots_dir_path.mkdir(parents=True, exist_ok=True)
-    bots_root = bots_dir_path.resolve()
+        raise BotManifestError(
+            "id must be a lowercase slug of letters, digits, hyphens, or underscores"
+        )
+    bots_root = bots_dir.expanduser().resolve()
+    if bots_dir.is_symlink():
+        raise BotManifestError("bots_dir may not be a symlink")
     bot_dir = bots_root / bot_id
     if bot_dir.is_symlink():
-        raise BotManifestError(f"bot folder must not be a symlink: {bot_dir}")
+        raise BotManifestError(f"bot folder {bot_dir} may not be a symlink")
     try:
         bot_dir.resolve().relative_to(bots_root)
     except (OSError, ValueError, RuntimeError) as exc:
-        raise BotManifestError(f"bot folder resolves outside bots_dir: {bot_dir}") from exc
+        raise BotManifestError(f"bot folder resolves outside bots_dir: {bot_id!r}") from exc
     return bots_root, bot_dir
 
 
@@ -104,7 +131,7 @@ def atomic_write_0600(path: Path, text: str) -> None:
     """Atomically write UTF-8 *text* to *path* with mode ``0600``, refusing symlinks."""
     if path.is_symlink():
         raise BotManifestError(f"refusing to write symlink target: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
@@ -139,11 +166,18 @@ def atomic_write_0600(path: Path, text: str) -> None:
         pass
 
 
-def detect_power_widening(old: BotManifest, new: BotManifest) -> list[str]:
-    """Return human-readable reasons if *new* widens *old*'s security posture or caps.
+def detect_power_widening(
+    old: BotManifest,
+    new: BotManifest,
+    *,
+    old_soul_text: str | None = None,
+    new_soul_text: str | None = None,
+) -> list[str]:
+    """Return human-readable reasons if *new* widens *old*'s security posture, capabilities, or caps.
 
-    Organization-only edits (``name``, ``group``, ``tags``, ``enabled``, routine
-    edits that do not widen model/caps, or tightening limits/rules) return ``[]``.
+    Organization-only and tightening edits (``name``, ``group``, ``tags``, disabling the bot
+    or a routine, removing a routine, lowering spend/turn caps, narrowing ``allowed_tools``,
+    or adding ``extra_critical`` entries) return ``[]``.
     """
     reasons: list[str] = []
 
@@ -188,11 +222,40 @@ def detect_power_widening(old: BotManifest, new: BotManifest) -> list[str]:
     if new.workspace.resolve() != old.workspace.resolve():
         reasons.append("workspace path changed")
 
+    if new.deployment != old.deployment:
+        reasons.append(f"deployment changed from {old.deployment!r} to {new.deployment!r}")
+
+    if new.model != old.model:
+        reasons.append(
+            f"model configuration changed ({old.model.backend}/{old.model.plan or 'default'}/"
+            f"{old.model.model or 'default'} -> {new.model.backend}/{new.model.plan or 'default'}/"
+            f"{new.model.model or 'default'})"
+        )
+
+    if new.soul != old.soul or (
+        old_soul_text is not None
+        and new_soul_text is not None
+        and old_soul_text.strip() != new_soul_text.strip()
+    ):
+        reasons.append("soul persona/instructions modified")
+
+    old_routines = {r.id: r for r in old.routines}
+    for r in new.routines:
+        prev = old_routines.get(r.id)
+        if prev is None:
+            if r.enabled:
+                reasons.append(f"enabled routine added: {r.id!r}")
+        else:
+            if not prev.enabled and r.enabled:
+                reasons.append(f"routine enabled: {r.id!r}")
+            elif r.enabled and (r.schedule != prev.schedule or r.prompt != prev.prompt):
+                reasons.append(f"enabled routine modified: {r.id!r}")
+
     return reasons
 
 
-def _find_existing_manifest_path(bots_dir: Path, bot_id: str) -> Path | None:
-    """Locate an existing manifest file for *bot_id* inside *bots_dir* (folder or flat YAML)."""
+def _find_all_existing_manifest_paths(bots_dir: Path, bot_id: str) -> list[Path]:
+    """Locate ALL existing manifest files for *bot_id* inside *bots_dir*."""
     bots_root = bots_dir.expanduser().resolve()
     candidates = (
         bots_root / bot_id / "bot.yaml",
@@ -200,6 +263,7 @@ def _find_existing_manifest_path(bots_dir: Path, bot_id: str) -> Path | None:
         bots_root / f"{bot_id}.yaml",
         bots_root / f"{bot_id}.yml",
     )
+    found: list[Path] = []
     for cand in candidates:
         if cand.is_symlink():
             raise BotManifestError(f"refusing symlink manifest path: {cand}")
@@ -208,8 +272,21 @@ def _find_existing_manifest_path(bots_dir: Path, bot_id: str) -> Path | None:
                 cand.resolve().relative_to(bots_root)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise BotManifestError(f"manifest resolves outside bots_dir: {cand}") from exc
-            return cand
-    return None
+            found.append(cand)
+    return found
+
+
+def _find_existing_manifest_path(bots_dir: Path, bot_id: str) -> Path | None:
+    found = _find_all_existing_manifest_paths(bots_dir, bot_id)
+    return found[0] if found else None
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _prepare_bot_paths_and_soul(
@@ -218,20 +295,24 @@ def _prepare_bot_paths_and_soul(
     *,
     existing: BotManifest | None = None,
 ) -> tuple[Path, str, str | None]:
-    """Validate and resolve workspace + soul strictly inside *bot_dir*.
+    """Validate and resolve workspace + soul strictly inside *bot_dir* WITHOUT touching disk.
+
+    Enforces B-1:
+    - ``workspace`` must be a strict subdirectory of ``bot_dir`` (never ``bot_dir`` itself).
+    - ``soul`` path must be inside ``bot_dir`` and strictly OUTSIDE ``workspace``.
 
     Returns ``(workspace_path, manifest_soul_value, soul_file_text_to_write)``.
     """
     raw_ws = payload.get("workspace")
     if raw_ws is None or (isinstance(raw_ws, str) and not raw_ws.strip()):
-        ws_target = (existing.workspace if existing is not None else (bot_dir / "workspace"))
+        ws_target = existing.workspace if existing is not None else (bot_dir / "workspace")
     elif isinstance(raw_ws, str):
         cand = Path(raw_ws.strip()).expanduser()
         ws_target = cand if cand.is_absolute() else (bot_dir / cand)
     else:
         raise BotManifestError("workspace must be a path string")
 
-    resolved_ws = _resolve_strictly_inside(ws_target, bot_dir, "workspace")
+    resolved_ws = _resolve_strictly_inside(ws_target, bot_dir, "workspace", allow_equal=False)
 
     raw_soul_text = payload.get("soul_text")
     raw_soul = payload.get("soul")
@@ -239,8 +320,9 @@ def _prepare_bot_paths_and_soul(
     if raw_soul_text is not None:
         if not isinstance(raw_soul_text, str) or not raw_soul_text.strip():
             raise BotManifestError("soul_text must be a non-empty string")
-        soul_path = _resolve_strictly_inside(bot_dir / "SOUL.md", bot_dir, "soul")
-        _ = soul_path
+        soul_path = _resolve_strictly_inside(bot_dir / "SOUL.md", bot_dir, "soul", allow_equal=False)
+        if _is_within(soul_path, resolved_ws):
+            raise BotManifestError("soul file may not reside inside the bot's writable workspace")
         return resolved_ws, "SOUL.md", raw_soul_text.strip() + "\n"
 
     if raw_soul is None:
@@ -256,14 +338,18 @@ def _prepare_bot_paths_and_soul(
     if looks_like_soul_path(soul_clean):
         cand = Path(soul_clean).expanduser()
         soul_target = cand if cand.is_absolute() else (bot_dir / cand)
-        resolved_soul = _resolve_strictly_inside(soul_target, bot_dir, "soul")
-        # Store clean relative path inside bot_dir when possible.
+        resolved_soul = _resolve_strictly_inside(soul_target, bot_dir, "soul", allow_equal=False)
+        if _is_within(resolved_soul, resolved_ws):
+            raise BotManifestError("soul file may not reside inside the bot's writable workspace")
+        if resolved_soul.name in ("bot.yaml", "bot.yml"):
+            raise BotManifestError("soul may not point at the bot manifest file")
         rel = str(resolved_soul.relative_to(bot_dir.resolve()))
         return resolved_ws, rel, None
 
-    # Inline persona text: write atomically into <bot_dir>/SOUL.md so the bot
-    # folder is self-contained and clean to edit.
-    _resolve_strictly_inside(bot_dir / "SOUL.md", bot_dir, "soul")
+    # Inline persona text: write atomically into <bot_dir>/SOUL.md (outside workspace/).
+    soul_path = _resolve_strictly_inside(bot_dir / "SOUL.md", bot_dir, "soul", allow_equal=False)
+    if _is_within(soul_path, resolved_ws):
+        raise BotManifestError("soul file may not reside inside the bot's writable workspace")
     return resolved_ws, "SOUL.md", soul_clean + "\n"
 
 
@@ -331,40 +417,40 @@ def create_bot(
         raise BotManifestError(
             "id must be a lowercase slug of letters, digits, hyphens, or underscores"
         )
-    _bots_root, bot_dir = _bot_folder(bots_dir, raw_id)
-    if _find_existing_manifest_path(bots_dir, raw_id) is not None:
-        raise BotAlreadyExistsError(f"bot {raw_id!r} already exists")
+    bots_root, bot_dir = _bot_folder(bots_dir, raw_id)
+    with _bot_lock(bots_root, raw_id):
+        if _find_existing_manifest_path(bots_dir, raw_id) is not None:
+            raise BotAlreadyExistsError(f"bot {raw_id!r} already exists")
 
-    bot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    ws_path, soul_value, soul_file_text = _prepare_bot_paths_and_soul(bot_dir, payload)
+        # Validate paths, soul, and full manifest BEFORE creating any directories on disk.
+        ws_path, soul_value, soul_file_text = _prepare_bot_paths_and_soul(bot_dir, payload)
+        doc: dict[str, Any] = {
+            k: v for k, v in payload.items() if k not in ("confirm", "soul_text")
+        }
+        doc["id"] = raw_id
+        doc["workspace"] = str(ws_path)
+        doc["soul"] = soul_value
 
-    doc: dict[str, Any] = {
-        k: v for k, v in payload.items() if k not in ("confirm", "soul_text")
-    }
-    doc["id"] = raw_id
-    doc["workspace"] = str(ws_path)
-    doc["soul"] = soul_value
+        manifest_path = bot_dir / "bot.yaml"
+        manifest = parse_bot_manifest(
+            doc,
+            source_path=manifest_path,
+            config=config,
+            env=env,
+            enforce_unattended_plan=True,
+        )
 
-    # Full manifest validation BEFORE touching disk.
-    manifest_path = bot_dir / "bot.yaml"
-    manifest = parse_bot_manifest(
-        doc,
-        source_path=manifest_path,
-        config=config,
-        env=env,
-        enforce_unattended_plan=True,
-    )
+        if soul_file_text is None:
+            soul_target = (bot_dir / manifest.soul).resolve()
+            if not soul_target.is_file():
+                raise BotManifestError(f"soul file does not exist inside bot folder: {manifest.soul!r}")
 
-    ws_path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if soul_file_text is not None:
-        atomic_write_0600(bot_dir / "SOUL.md", soul_file_text)
-    else:
-        # Verify referenced soul file exists strictly inside bot_dir.
-        soul_target = (bot_dir / manifest.soul).resolve()
-        if not soul_target.is_file():
-            raise BotManifestError(f"soul file does not exist inside bot folder: {manifest.soul!r}")
-    atomic_write_0600(manifest_path, serialize_manifest_yaml(manifest))
-    return manifest
+        bot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ws_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if soul_file_text is not None:
+            atomic_write_0600(bot_dir / "SOUL.md", soul_file_text)
+        atomic_write_0600(manifest_path, serialize_manifest_yaml(manifest))
+        return manifest
 
 
 def update_bot(
@@ -375,57 +461,79 @@ def update_bot(
     confirm: bool = False,
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
-) -> BotManifest:
-    """Validate and atomically update an existing bot manifest (requiring confirm on widening)."""
+) -> tuple[BotManifest, list[str]]:
+    """Validate and atomically update an existing bot manifest (requiring confirm on widening).
+
+    Returns ``(updated_manifest, widening_reasons)``.
+    """
     if not isinstance(payload, Mapping):
         raise BotManifestError("request body must be a JSON object")
-    _bots_root, bot_dir = _bot_folder(bots_dir, bot_id)
-    existing_path = _find_existing_manifest_path(bots_dir, bot_id)
-    if existing_path is None:
-        raise BotNotFoundError(f"unknown bot: {bot_id!r}")
+    bots_root, bot_dir = _bot_folder(bots_dir, bot_id)
+    with _bot_lock(bots_root, bot_id):
+        existing_path = _find_existing_manifest_path(bots_dir, bot_id)
+        if existing_path is None:
+            raise BotNotFoundError(f"unknown bot: {bot_id!r}")
 
-    existing = load_bot_manifest(
-        existing_path,
-        config=config,
-        env=env,
-        enforce_unattended_plan=False,
-    )
-    merged = _merge_update_payload(existing, payload)
-    bot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    ws_path, soul_value, soul_file_text = _prepare_bot_paths_and_soul(
-        bot_dir, payload, existing=existing
-    )
-    merged["workspace"] = str(ws_path)
-    merged["soul"] = soul_value
+        existing = load_bot_manifest(
+            existing_path,
+            config=config,
+            env=env,
+            enforce_unattended_plan=False,
+        )
+        try:
+            old_soul_text: str | None = resolve_bot_soul(
+                existing,
+                bot_root=bot_dir if bot_dir.is_dir() else None,
+            )
+        except Exception:  # noqa: BLE001
+            old_soul_text = None
 
-    target_manifest_path = (
-        existing_path
-        if existing_path.parent.resolve() == bot_dir.resolve()
-        else (bot_dir / "bot.yaml")
-    )
-    updated = parse_bot_manifest(
-        merged,
-        source_path=target_manifest_path,
-        config=config,
-        env=env,
-        enforce_unattended_plan=True,
-    )
+        merged = _merge_update_payload(existing, payload)
+        ws_path, soul_value, soul_file_text = _prepare_bot_paths_and_soul(
+            bot_dir, payload, existing=existing
+        )
+        merged["workspace"] = str(ws_path)
+        merged["soul"] = soul_value
 
-    reasons = detect_power_widening(existing, updated)
-    if reasons and confirm is not True:
-        raise BotConfirmationRequiredError("power_widening_requires_confirm", reasons)
+        target_manifest_path = (
+            existing_path
+            if existing_path.parent.resolve() == bot_dir.resolve()
+            else (bot_dir / "bot.yaml")
+        )
+        updated = parse_bot_manifest(
+            merged,
+            source_path=target_manifest_path,
+            config=config,
+            env=env,
+            enforce_unattended_plan=True,
+        )
 
-    ws_path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if soul_file_text is not None:
-        atomic_write_0600(bot_dir / "SOUL.md", soul_file_text)
-    elif looks_like_soul_path(updated.soul):
-        soul_target = (bot_dir / updated.soul).resolve()
-        if not soul_target.is_file():
-            raise BotManifestError(f"soul file does not exist inside bot folder: {updated.soul!r}")
-    atomic_write_0600(target_manifest_path, serialize_manifest_yaml(updated))
-    if target_manifest_path.resolve() != existing_path.resolve():
-        existing_path.unlink(missing_ok=True)
-    return updated
+        new_soul_text: str | None
+        if soul_file_text is not None:
+            new_soul_text = soul_file_text
+        else:
+            soul_target = (bot_dir / updated.soul).resolve()
+            if not soul_target.is_file():
+                raise BotManifestError(f"soul file does not exist inside bot folder: {updated.soul!r}")
+            new_soul_text = soul_target.read_text(encoding="utf-8")
+
+        reasons = detect_power_widening(
+            existing,
+            updated,
+            old_soul_text=old_soul_text,
+            new_soul_text=new_soul_text,
+        )
+        if reasons and confirm is not True:
+            raise BotConfirmationRequiredError("power_widening_requires_confirm", reasons)
+
+        bot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ws_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if soul_file_text is not None:
+            atomic_write_0600(bot_dir / "SOUL.md", soul_file_text)
+        atomic_write_0600(target_manifest_path, serialize_manifest_yaml(updated))
+        if target_manifest_path.resolve() != existing_path.resolve():
+            existing_path.unlink(missing_ok=True)
+        return updated, reasons
 
 
 def set_bot_enabled(
@@ -437,26 +545,27 @@ def set_bot_enabled(
     env: Mapping[str, str] | None = None,
 ) -> BotManifest:
     """Toggle a bot's ``enabled`` flag atomically (mode ``0600``)."""
-    _bots_root, _bot_dir = _bot_folder(bots_dir, bot_id)
-    existing_path = _find_existing_manifest_path(bots_dir, bot_id)
-    if existing_path is None:
-        raise BotNotFoundError(f"unknown bot: {bot_id!r}")
-    existing = load_bot_manifest(
-        existing_path,
-        config=config,
-        env=env,
-        enforce_unattended_plan=enabled,
-    )
-    merged = _merge_update_payload(existing, {"enabled": bool(enabled)})
-    updated = parse_bot_manifest(
-        merged,
-        source_path=existing_path,
-        config=config,
-        env=env,
-        enforce_unattended_plan=enabled,
-    )
-    atomic_write_0600(existing_path, serialize_manifest_yaml(updated))
-    return updated
+    bots_root, _bot_dir = _bot_folder(bots_dir, bot_id)
+    with _bot_lock(bots_root, bot_id):
+        existing_path = _find_existing_manifest_path(bots_dir, bot_id)
+        if existing_path is None:
+            raise BotNotFoundError(f"unknown bot: {bot_id!r}")
+        existing = load_bot_manifest(
+            existing_path,
+            config=config,
+            env=env,
+            enforce_unattended_plan=enabled,
+        )
+        merged = _merge_update_payload(existing, {"enabled": bool(enabled)})
+        updated = parse_bot_manifest(
+            merged,
+            source_path=existing_path,
+            config=config,
+            env=env,
+            enforce_unattended_plan=enabled,
+        )
+        atomic_write_0600(existing_path, serialize_manifest_yaml(updated))
+        return updated
 
 
 def delete_bot(
@@ -469,48 +578,49 @@ def delete_bot(
 ) -> dict[str, Any]:
     """Delete a bot manifest, revoke strictly its grants, and keep data unless ``purge=True`` + ``confirm=True``."""
     bots_root, bot_dir = _bot_folder(bots_dir, bot_id)
-    existing_path = _find_existing_manifest_path(bots_dir, bot_id)
-    if existing_path is None and not bot_dir.exists():
-        raise BotNotFoundError(f"unknown bot: {bot_id!r}")
+    with _bot_lock(bots_root, bot_id):
+        existing_paths = _find_all_existing_manifest_paths(bots_dir, bot_id)
+        if not existing_paths and not bot_dir.exists():
+            raise BotNotFoundError(f"unknown bot: {bot_id!r}")
 
-    if purge and confirm is not True:
-        raise BotConfirmationRequiredError(
-            "purge_requires_confirm",
-            [f"purge permanently deletes bot {bot_id!r}'s workspace and memory folder"],
-        )
+        if purge and confirm is not True:
+            raise BotConfirmationRequiredError(
+                "purge_requires_confirm",
+                [f"purge permanently deletes bot {bot_id!r}'s workspace and memory folder"],
+            )
 
-    # Always revoke strictly this bot's remembered grants (never owner or other bots' grants).
-    revoked_ids: list[str] = []
-    if gate is not None and hasattr(gate, "list_grants"):
-        matching = [g for g in gate.list_grants() if getattr(g, "bot_id", None) == bot_id]
-        for g in matching:
-            if gate.remove_grant(g.grant_id):
-                revoked_ids.append(g.grant_id)
+        # Always revoke strictly this bot's remembered grants (never owner or other bots' grants).
+        revoked_ids: list[str] = []
+        if gate is not None and hasattr(gate, "list_grants"):
+            matching = [g for g in gate.list_grants() if getattr(g, "bot_id", None) == bot_id]
+            for g in matching:
+                if gate.remove_grant(g.grant_id):
+                    revoked_ids.append(g.grant_id)
 
-    if existing_path is not None and existing_path.exists():
-        if existing_path.is_symlink():
-            raise BotManifestError(f"refusing to delete symlink manifest: {existing_path}")
-        existing_path.unlink()
+        for existing_path in existing_paths:
+            if existing_path.is_symlink():
+                raise BotManifestError(f"refusing to delete symlink manifest: {existing_path}")
+            existing_path.unlink(missing_ok=True)
 
-    purged = False
-    if purge and bot_dir.exists():
-        if bot_dir.is_symlink():
-            raise BotManifestError(f"refusing to purge symlink bot folder: {bot_dir}")
-        resolved_dir = bot_dir.resolve()
-        try:
-            resolved_dir.relative_to(bots_root)
-        except ValueError as exc:
-            raise BotManifestError(f"bot folder resolves outside bots_dir: {bot_dir}") from exc
-        if resolved_dir == bots_root:
-            raise BotManifestError("refusing to purge bots_dir root")
-        shutil.rmtree(resolved_dir)
-        purged = True
+        purged = False
+        if purge and bot_dir.exists():
+            if bot_dir.is_symlink():
+                raise BotManifestError(f"refusing to purge symlink bot folder: {bot_dir}")
+            resolved_dir = bot_dir.resolve()
+            try:
+                resolved_dir.relative_to(bots_root)
+            except ValueError as exc:
+                raise BotManifestError(f"bot folder resolves outside bots_dir: {bot_dir}") from exc
+            if resolved_dir == bots_root:
+                raise BotManifestError("refusing to purge bots_dir root")
+            shutil.rmtree(resolved_dir)
+            purged = True
 
-    return {
-        "ok": True,
-        "bot_id": bot_id,
-        "revoked_count": len(revoked_ids),
-        "revoked_ids": revoked_ids,
-        "purged": purged,
-        "data_preserved": (not purged) and bot_dir.exists(),
-    }
+        return {
+            "ok": True,
+            "bot_id": bot_id,
+            "revoked_count": len(revoked_ids),
+            "revoked_ids": revoked_ids,
+            "purged": purged,
+            "data_preserved": (not purged) and bot_dir.exists(),
+        }

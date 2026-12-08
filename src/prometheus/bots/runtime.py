@@ -101,6 +101,34 @@ CREATE INDEX IF NOT EXISTS idx_bot_spend_bot_day
 """
 
 
+_LOCAL_BACKENDS: frozenset[str] = frozenset(
+    {"local", "llama_cpp", "llama-cpp", "ollama", "mlx", "lmstudio", "vllm"}
+)
+# Conservative fail-closed fallback USD/1M rate when a metered/cloud model is absent
+# from telemetry.cost.price_for so unpriced cloud models never silently bill $0.00.
+_UNKNOWN_METERED_INPUT_USD_PER_M: float = 15.0
+_UNKNOWN_METERED_OUTPUT_USD_PER_M: float = 75.0
+
+
+def _chmod_ledger_files(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        try:
+            if p.exists() and not p.is_symlink():
+                os.chmod(p, 0o600)
+        except OSError:
+            pass
+
+
+def _assert_no_ledger_symlinks(db_path: Path) -> None:
+    if db_path.parent.is_symlink():
+        raise RuntimeError(f"bot spend ledger parent directory must not be a symlink: {db_path.parent}")
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.is_symlink():
+            raise RuntimeError(f"bot spend ledger path must not be a symlink: {p}")
+
+
 class BotSpendLedger:
     """Thread-safe UTC-day spend tracker enforcing ``limits.spend_daily_usd`` per bot.
 
@@ -125,21 +153,27 @@ class BotSpendLedger:
             return None
         if self._conn is not None:
             return self._conn
-        if self._db_path.is_symlink():
-            raise RuntimeError(f"bot spend ledger path must not be a symlink: {self._db_path}")
+        _assert_no_ledger_symlinks(self._db_path)
         if not create and not self._db_path.exists():
             return None
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        existed = self._db_path.exists()
+        _assert_no_ledger_symlinks(self._db_path)
+        if not self._db_path.exists():
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(str(self._db_path), flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
         conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SPEND_SCHEMA_SQL)
         conn.commit()
-        if not existed:
-            try:
-                os.chmod(self._db_path, 0o600)
-            except OSError:
-                pass
+        _chmod_ledger_files(self._db_path)
         self._conn = conn
         return conn
 
@@ -209,6 +243,8 @@ class BotSpendLedger:
                     ),
                 )
                 conn.commit()
+                if self._db_path is not None:
+                    _chmod_ledger_files(self._db_path)
                 row = conn.execute(
                     "SELECT COALESCE(SUM(usd), 0.0) FROM bot_spend_entries WHERE bot_id = ? AND utc_day = ?",
                     (bot_id, day),
@@ -258,13 +294,27 @@ class BotSpendLedger:
                 stamped_mode, _marker = billing_stamp_full(model, provider_obj)
         if stamped_mode is None:
             stamped_mode = billing_for(model or "")[0]
+        # Never misclassify an explicitly remote/cloud backend (e.g. openrouter "vendor/model")
+        # as "local" solely because the model string contains a slash.
+        if (
+            stamped_mode == "local"
+            and stamped_provider
+            and stamped_provider.strip().lower() not in _LOCAL_BACKENDS
+        ):
+            stamped_mode = "api"
 
         if stamped_mode in ("local", "subscription"):
             cost_usd = 0.0
         else:
             pricing = price_for(model or "", prompt_tokens=in_tok)
             if pricing is None:
-                cost_usd = 0.0
+                if in_tok > 0 or out_tok > 0:
+                    cost_usd = (
+                        in_tok * _UNKNOWN_METERED_INPUT_USD_PER_M
+                        + out_tok * _UNKNOWN_METERED_OUTPUT_USD_PER_M
+                    ) / 1_000_000.0
+                else:
+                    cost_usd = 0.0
             else:
                 input_price, output_price = pricing
                 cost_usd = (in_tok * input_price + out_tok * output_price) / 1_000_000.0

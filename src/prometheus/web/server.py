@@ -1815,6 +1815,17 @@ def create_app(
                 },
             )
 
+        from prometheus.web.session_scope import DAEMON_GATEWAYS as _DAEMON_GATEWAYS
+
+        if gateway.lower() in _DAEMON_GATEWAYS and not _scope(request).unrestricted:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "operator_only",
+                    "detail": f"gateway {gateway.lower()!r} is reserved for the daemon/operator",
+                },
+            )
+
         sid = f"{gateway.lower()}:{uuid.uuid4()}"
         # A device that mints a session owns it from this moment, before its
         # first message — nobody else can be handed the id in between.
@@ -1969,6 +1980,11 @@ def create_app(
         blocks = None
         refs_raw = body.get("references")
         if refs_raw is not None:
+            if _is_bot_session(session_id):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "file/diff/url references are not supported on bot sessions", "kind": "bad_request"},
+                )
             from prometheus.web.references import ReferenceRefused, parse_references
             from prometheus.web.slash_router import parse_slash as _parse_slash
 

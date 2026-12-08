@@ -853,3 +853,372 @@ def test_enable_disable_and_pause_423_on_run_route(
         assert r_paused.json()["error"] == "paused"
     finally:
         _pause.install(None)
+
+
+# ---------------------------------------------------------------------------
+# 8. R1 Security Hardening Regressions (B-1 through B-6, NB-1 through NB-6)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_b1_workspace_cannot_equal_bot_root_or_contain_soul_and_no_ghost_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, client, bots_dir, _store, _gate, _queue = _make_app(tmp_path, monkeypatch)
+
+    # workspace == "." (equals bot_dir -> would put bot.yaml inside writable workspace)
+    r_dot = client.post(
+        "/api/bots",
+        json=_base_bot_payload("selfmod", workspace="."),
+        headers=_owner_headers(),
+    )
+    assert r_dot.status_code == 400
+    assert not (bots_dir / "selfmod").exists()  # NB-5: no ghost dir on validation failure
+
+    # workspace == absolute <bots_dir>/<id>
+    r_abs = client.post(
+        "/api/bots",
+        json=_base_bot_payload("selfmod2", workspace=str(bots_dir / "selfmod2")),
+        headers=_owner_headers(),
+    )
+    assert r_abs.status_code == 400
+    assert not (bots_dir / "selfmod2").exists()
+
+    # soul inside writable workspace refused
+    r_soul_in_ws = client.post(
+        "/api/bots",
+        json=_base_bot_payload("soulws", soul="workspace/SOUL.md"),
+        headers=_owner_headers(),
+    )
+    assert r_soul_in_ws.status_code == 400
+    assert not (bots_dir / "soulws").exists()
+
+    # Single-line prose containing "/" (Nit #1) succeeds cleanly
+    r_cicd = client.post(
+        "/api/bots",
+        json=_base_bot_payload("cicd", soul="You are a CI/CD assistant."),
+        headers=_owner_headers(),
+    )
+    assert r_cicd.status_code == 201, r_cicd.text
+    assert r_cicd.json()["bot"]["soul_text"] == "You are a CI/CD assistant."
+
+
+def test_r1_b2_bot_context_clears_router_fallback_caps_cloud_and_checks_provider_b5(
+    tmp_path: Path,
+) -> None:
+    from prometheus.bots.manifest import BotPlanNotAllowedError
+    from prometheus.engine.agent_loop import LoopContext
+
+    manifest = parse_bot_manifest(
+        _base_bot_payload("routed", workspace=str(tmp_path / "ws"), limits={"spend_daily_usd": 5.0, "max_turns_per_run": 4}),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    safe_ctx = LoopContext(
+        provider=SimpleNamespace(base_url="https://api.anthropic.com"),  # type: ignore[arg-type]
+        model="claude-sonnet-4-6",
+        system_prompt="owner prompt",
+        max_tokens=1024,
+        cwd=tmp_path,
+        max_tool_iterations=25,
+        max_tool_iterations_cloud=50,
+        model_router=object(),
+        fallback=object(),
+    )
+    bot_ctx = build_bot_loop_context(
+        safe_ctx,
+        manifest,
+        session_id="bot:routed:main",
+        effective_max_turns=4,
+        soul_text="Custom Bot Soul",
+    )
+    assert bot_ctx.model_router is None
+    assert bot_ctx.fallback is None
+    assert bot_ctx.max_tool_iterations == 4
+    assert bot_ctx.max_tool_iterations_cloud == 4
+    assert "Custom Bot Soul" in bot_ctx.system_prompt
+
+    # Interactive-only daemon provider endpoint must be refused (B-2 / B-5)
+    bad_ctx = LoopContext(
+        provider=SimpleNamespace(base_url="https://api.z.ai/api/coding/paas/v4"),  # type: ignore[arg-type]
+        model="glm-5.3",
+        system_prompt="owner prompt",
+        max_tokens=1024,
+        cwd=tmp_path,
+    )
+    with pytest.raises(BotPlanNotAllowedError):
+        build_bot_loop_context(
+            bad_ctx,
+            manifest,
+            session_id="bot:routed:main",
+            effective_max_turns=4,
+            soul_text="Custom Bot Soul",
+        )
+
+
+def test_r1_b3_scoped_device_cannot_mint_bot_session_via_post_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prometheus.web.session_scope import Scope, SessionAccess
+
+    _app, client, _bots_dir, store, _gate, _queue = _make_app(tmp_path, monkeypatch)
+    phone = store.mint("ScopedPhone", "ios")
+    hdrs = {"Authorization": f"Bearer {phone['token']}"}
+
+    r_bot = client.post("/api/sessions", json={"gateway": "bot"}, headers=hdrs)
+    assert r_bot.status_code == 403
+    assert r_bot.json()["error"] == "operator_only"
+
+    r_tg = client.post("/api/sessions", json={"gateway": "telegram"}, headers=hdrs)
+    assert r_tg.status_code == 403
+
+    # Direct SessionAccess.mint also refuses reserved daemon gateways for scoped devices
+    access = SessionAccess(lambda: store, lambda _sid: False)
+    assert access.mint(Scope(phone["id"]), "bot:fake-uuid") is False
+
+    # Owner CAN still mint ordinary sessions
+    r_owner = client.post("/api/sessions", json={"gateway": "desktop"}, headers=_owner_headers())
+    assert r_owner.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_r1_b4_b5_concurrent_cap_serialization_unpriced_model_and_scheduler_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prometheus.bots import BotBudgetExceededError, create_bot
+    from prometheus.permissions.checker import _ALWAYS_WRITE_DENIED_PATHS
+    from prometheus.permissions.confinement import DATA_TRUSTED_FILES
+
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+
+    # Spend ledger protected in confinement & checker trusted-state lists
+    assert "bot_spend_ledger.db" in DATA_TRUSTED_FILES
+    assert any("bot_spend_ledger.db" in p for p in _ALWAYS_WRITE_DENIED_PATHS)
+
+    # Unpriced cloud model bills non-zero conservative fallback rather than $0.00
+    ledger = BotSpendLedger(db_path=tmp_path / "data" / "bot_spend_ledger.db")
+    cost = ledger.record_usage_row(
+        "unpriced",
+        model="vendor/brand-new-cloud-model",
+        input_tokens=100_000,
+        output_tokens=10_000,
+        provider="openrouter",
+        plan="api",
+    )
+    assert cost > 0.0
+    assert stat.S_IMODE((tmp_path / "data" / "bot_spend_ledger.db").stat().st_mode) == 0o600
+
+    # Concurrent turns for same bot serialize on per-bot lock -> second sees cap exceeded
+    bots_dir = tmp_path / "config" / "bots"
+    create_bot(
+        bots_dir,
+        _base_bot_payload("racebot", limits={"spend_daily_usd": 0.05, "max_turns_per_run": 4}),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "bot-a",
+            routines=[{"id": "r1", "schedule": "* * * * *", "prompt": "slow-a", "enabled": True}],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "bot-b",
+            routines=[{"id": "r1", "schedule": "* * * * *", "prompt": "fast-b", "enabled": True}],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    reg = BotRegistry(bots_dir=bots_dir, env={"ANTHROPIC_API_KEY": "sk-test"})
+    reg.reload()
+
+    a_started = asyncio.Event()
+
+    async def _exec(
+        manifest: BotManifest, session_id: str, prompt: str, max_turns: int, soul_text: str
+    ) -> BotTurnExecution:
+        if manifest.id == "racebot":
+            await asyncio.sleep(0.05)
+            return BotTurnExecution(
+                reply="spent",
+                model="claude-sonnet-4-6",
+                input_tokens=10_000,
+                output_tokens=2_000,
+                provider="anthropic",
+                plan="api",
+                billing_mode="api",
+            )
+        if manifest.id == "bot-a":
+            a_started.set()
+            await asyncio.sleep(30)
+        return BotTurnExecution(reply="b-ok", model="claude-sonnet-4-6")
+
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=ledger,
+        env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+        turn_executor=_exec,
+    )
+    res1, res2 = await asyncio.gather(
+        runner.run_turn("racebot", "p1"),
+        runner.run_turn("racebot", "p2"),
+        return_exceptions=True,
+    )
+    outcomes = [res1, res2]
+    assert sum(1 for o in outcomes if isinstance(o, BotBudgetExceededError)) == 1
+    assert sum(1 for o in outcomes if not isinstance(o, Exception)) == 1
+
+    # B-5: Cancelling bot-a mid-routine does NOT kill BotRoutineScheduler or stop bot-b
+    sched = BotRoutineScheduler(runner)
+    t0 = datetime(2026, 6, 1, 12, 0, 10, tzinfo=timezone.utc)
+    t1 = datetime(2026, 6, 1, 12, 1, 10, tzinfo=timezone.utc)
+    await sched.tick(now=t0, seed_only=True)
+
+    tick_task = asyncio.create_task(sched.tick(now=t1))
+    await asyncio.wait_for(a_started.wait(), timeout=2.0)
+    assert runner.cancel_bot("bot-a") == 1
+    entries = await asyncio.wait_for(tick_task, timeout=2.0)
+    by_bot = {e["bot_id"]: e["status"] for e in entries}
+    assert by_bot["bot-a"] == "cancelled"
+    assert by_bot["bot-b"] == "completed"
+    ledger.close()
+
+
+def test_r1_b6_and_nb4_widening_covers_model_deployment_soul_routines_and_strict_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _app, client, _bots_dir, _store, _gate, _queue = _make_app(tmp_path, monkeypatch)
+    assert client.post("/api/bots", json=_base_bot_payload("widen"), headers=_owner_headers()).status_code == 201
+
+    for label, patch in (
+        ("deployment", {"deployment": "heavy"}),
+        ("model", {"model": {"backend": "anthropic", "plan": "api", "model": "claude-opus-4-6"}}),
+        ("soul_text", {"soul_text": "Completely new instructions."}),
+        (
+            "add_routine",
+            {
+                "routines": [
+                    {"id": "morning", "schedule": "0 9 * * *", "prompt": "Summarize open items.", "enabled": True},
+                    {"id": "nightly", "schedule": "0 2 * * *", "prompt": "New routine", "enabled": True},
+                ]
+            },
+        ),
+        (
+            "edit_routine",
+            {
+                "routines": [
+                    {"id": "morning", "schedule": "* * * * *", "prompt": "Changed prompt", "enabled": True},
+                ]
+            },
+        ),
+    ):
+        r = client.put("/api/bots/widen", json=patch, headers=_owner_headers())
+        assert r.status_code == 409, f"{label} should require confirm: {r.text}"
+        assert r.json()["code"] == "power_widening_requires_confirm"
+
+    # Disabling a routine is tightening and needs NO confirm
+    r_tight = client.put(
+        "/api/bots/widen",
+        json={
+            "routines": [
+                {"id": "morning", "schedule": "0 9 * * *", "prompt": "Summarize open items.", "enabled": False}
+            ]
+        },
+        headers=_owner_headers(),
+    )
+    assert r_tight.status_code == 200, r_tight.text
+
+    # NB-4: query string confirm/purge flags are rejected outright (400 strict query); JSON body only
+    r_mix = client.request(
+        "DELETE",
+        "/api/bots/widen?confirm=true",
+        json={"purge": True},
+        headers=_owner_headers(),
+    )
+    assert r_mix.status_code == 400
+
+    r_yes = client.delete("/api/bots/widen?purge=true&confirm=yes", headers=_owner_headers())
+    assert r_yes.status_code == 400
+
+    r_str_confirm = client.request(
+        "DELETE",
+        "/api/bots/widen",
+        json={"purge": True, "confirm": "true"},
+        headers=_owner_headers(),
+    )
+    assert r_str_confirm.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_r1_nb1_nb2_nb6_bot_slash_refused_refs_refused_and_short_pause_no_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prometheus.bots import create_bot
+    from prometheus.web.ws_server import WebSocketBridge
+
+    _app, client, bots_dir, _store, _gate, _queue = _make_app(tmp_path, monkeypatch)
+    create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "shortpause",
+            routines=[{"id": "min", "schedule": "* * * * *", "prompt": "go", "enabled": True}],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+
+    # NB-1: slash commands on bot:* refused in WS _handle_send_message
+    bridge = WebSocketBridge()
+    frames: list[dict[str, Any]] = []
+
+    async def _cap(frame: dict[str, Any]) -> None:
+        frames.append(frame)
+
+    bridge.broadcast = _cap  # type: ignore[method-assign]
+    await bridge._handle_send_message("  bot:shortpause:main  ", "/status", operator=True)
+    assert any(f.get("payload", {}).get("kind") == "bot_slash_refused" for f in frames)
+
+    # NB-6: @-references refused on bot:* in POST /api/chat/send
+    r_ref = client.post(
+        "/api/chat/send",
+        json={
+            "session_id": "bot:shortpause:main",
+            "message": "check file",
+            "references": [{"type": "file", "target": "README.md"}],
+        },
+        headers=_owner_headers(),
+    )
+    assert r_ref.status_code in (400, 503)  # 400 when bridge wired, or before bridge if refused
+
+    # NB-2: Short pause that begins & ends between two scheduler ticks does NOT replay missed tick
+    pause_state = _pause.PauseState(path=tmp_path / "data" / "pause.json")
+    _pause.install(pause_state)
+    try:
+        reg = BotRegistry(bots_dir=bots_dir, env={"ANTHROPIC_API_KEY": "sk-test"})
+        reg.reload()
+        ledger = BotSpendLedger(db_path=tmp_path / "data" / "sp2.db")
+        calls: list[str] = []
+
+        async def _ok_exec(*_a: Any) -> BotTurnExecution:
+            calls.append("ran")
+            return BotTurnExecution(reply="ok", model="claude-sonnet-4-6")
+
+        runner = BotRunner(
+            registry=reg,
+            spend_ledger=ledger,
+            env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+            turn_executor=_ok_exec,
+        )
+        sched = BotRoutineScheduler(runner)
+        # Seed at now - 90s, pause and resume, then tick AFTER resume -> missed slot <= resumed_at is skipped
+        t_seed = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 90, tz=timezone.utc)
+        await sched.tick(now=t_seed, seed_only=True)
+        pause_state.pause(by="owner", reason="brief")
+        pause_state.resume(by="owner")
+        dispatched = await sched.tick(now=datetime.now(timezone.utc))
+        assert dispatched == []
+        assert calls == []
+        ledger.close()
+    finally:
+        _pause.install(None)

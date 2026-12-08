@@ -373,10 +373,27 @@ def check_unattended_plan_eligibility(
         )
 
 
+def assert_provider_unattended_eligible(provider_obj: object | None) -> None:
+    """Refuse live provider objects whose endpoint matches an interactive-only plan (B-5)."""
+    if provider_obj is None:
+        return
+    for attr in ("base_url", "_base_url", "api_base", "endpoint"):
+        raw = getattr(provider_obj, attr, None)
+        if isinstance(raw, str) and raw.strip():
+            hit = _interactive_plan_for_url(raw)
+            if hit is not None:
+                _svc, hit_plan = hit
+                raise BotPlanNotAllowedError(
+                    f"active provider endpoint matches interactive-only plan {hit_plan.id!r} "
+                    f"({hit_plan.label}), which cannot run unattended bots"
+                )
+
+
 def _validate_workspace(
     raw_workspace: Any,
     *,
     config: Mapping[str, Any] | None = None,
+    source_path: Path | None = None,
 ) -> Path:
     """Validate and resolve a bot workspace path, refusing sensitive host roots and denied paths."""
     from prometheus.config.paths import config_dir_path, data_dir_path
@@ -479,6 +496,20 @@ def _validate_workspace(
         if hit is not None:
             raise BotManifestError(
                 f"workspace refused: {resolved} is under denied path {entries[hit]}"
+            )
+
+    # B-1: a bot's writable workspace must NEVER contain its own manifest file (or equal its
+    # package root folder), otherwise the bot could edit bot.yaml and escalate privileges.
+    if source_path is not None:
+        try:
+            src_resolved = source_path.expanduser().resolve()
+        except (OSError, RuntimeError):
+            src_resolved = source_path
+        if _is_within(src_resolved, resolved):
+            raise BotManifestError("workspace may not contain the bot's own manifest file")
+        if source_path.name in ("bot.yaml", "bot.yml") and _same_path(resolved, src_resolved.parent):
+            raise BotManifestError(
+                "workspace must be a subdirectory inside the bot folder, not the bot root itself"
             )
 
     return resolved
@@ -660,10 +691,15 @@ def looks_like_soul_path(soul: str) -> bool:
     text = soul.strip()
     if not text or "\n" in text:
         return False
-    if text.startswith(("/", "~", "./", "../")) or "/" in text or "\\" in text:
+    if text.startswith(("/", "~", "./", "../")):
         return True
     lower = text.lower()
-    return lower.endswith((".md", ".txt", ".prompt"))
+    if lower.endswith((".md", ".txt", ".prompt")):
+        return True
+    # Single-token relative path like "prompts/soul" (prose like "CI/CD assistant" has spaces).
+    if ("/" in text or "\\" in text) and not any(ch.isspace() for ch in text):
+        return True
+    return False
 
 
 def resolve_bot_soul(manifest: BotManifest, *, bot_root: Path | None = None) -> str:
@@ -839,7 +875,7 @@ def parse_bot_manifest(
     if enforce_unattended_plan:
         check_unattended_plan_eligibility(model, config=config, env=env)
 
-    workspace = _validate_workspace(data.get("workspace"), config=config)
+    workspace = _validate_workspace(data.get("workspace"), config=config, source_path=source_path)
     limits = _parse_limits(data.get("limits"))
     extra_critical = _parse_extra_critical(data.get("extra_critical"))
     routines = _parse_routines(data.get("routines"))

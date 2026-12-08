@@ -2164,7 +2164,7 @@ async def _run_loop(
 
     # Sprint 3: format tools + system prompt for the target model
     active_system_prompt = context.system_prompt
-    if _hold is not None:
+    if _hold is not None and not getattr(_hold, "bot_owned", False):
         # A run the operator HOLDS to a profile is not the owner's: it gets the profile's own bootstrap files (and the
         # connecting client's instructions, on the OpenAI-compatible route), never the owner's prompt. That prompt is built once
         # at boot for the owner: persona, instructions, the machine and network summary, memory, project files.

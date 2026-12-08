@@ -158,12 +158,6 @@ def _serialize_bot(
     return payload
 
 
-def _parse_bool_query(raw: str | None) -> bool:
-    if raw is None:
-        return False
-    return raw.strip().lower() in ("1", "true", "yes")
-
-
 def register_bots_routes(
     app: FastAPI,
     *,
@@ -243,15 +237,17 @@ def register_bots_routes(
     async def _run_bot_session_turn(
         session_id: str,
         base_ctx: Any,
-        coro_factory: Callable[[Any], Awaitable[tuple[Any, Any]]],
+        coro_factory: Callable[[Any, dict[str, Any]], Awaitable[tuple[Any, Any]]],
     ) -> Any:
         """Lazy hook attached to ``app.state`` and ``ws_bridge`` for ``bot:<id>:*`` chats.
 
         Runs the owner's chat turn strictly inside :class:`BotRunGuard`, builds a per-bot
         isolated ``LoopContext`` (persona soul, workspace, held profile ∩ allowed_tools),
-        and persists real token usage into the daemon's ``BotSpendLedger``.
+        and persists real multi-round token usage into the daemon's ``BotSpendLedger``
+        even on error, turn cap, or cancellation.
         """
-        bid = bot_id_from_session(session_id)
+        clean_sid = session_id.strip() if isinstance(session_id, str) else ""
+        bid = bot_id_from_session(clean_sid)
         if bid is None:
             from prometheus.bots import BotManifestError
 
@@ -265,6 +261,7 @@ def register_bots_routes(
             soul_text: str,
             effective_max_turns: int,
             guarded_sid: str,
+            partial_usage: dict[str, Any],
         ) -> tuple[Any, BotTurnExecution]:
             manifest.workspace.mkdir(parents=True, exist_ok=True)
             bot_ctx = (
@@ -279,24 +276,35 @@ def register_bots_routes(
                 if base_ctx is not None
                 else None
             )
-            result = await coro_factory(bot_ctx)
+            if bot_ctx is not None:
+                partial_usage["model"] = str(getattr(bot_ctx, "model", "") or manifest.model.model or "")
+                partial_usage["provider_obj"] = getattr(bot_ctx, "provider", None)
+            result = await coro_factory(bot_ctx, partial_usage)
             reply_text = ""
             usage = None
             if isinstance(result, tuple) and len(result) >= 2:
                 reply_text = str(result[0] or "")
                 usage = result[1]
-            in_tok = max(0, int(getattr(usage, "input_tokens", 0) or 0)) if usage is not None else 0
-            out_tok = max(0, int(getattr(usage, "output_tokens", 0) or 0)) if usage is not None else 0
+            acc_in = max(0, int(partial_usage.get("input_tokens") or 0))
+            acc_out = max(0, int(partial_usage.get("output_tokens") or 0))
+            if acc_in == 0 and acc_out == 0 and usage is not None:
+                acc_in = max(0, int(getattr(usage, "input_tokens", 0) or 0))
+                acc_out = max(0, int(getattr(usage, "output_tokens", 0) or 0))
             execution = BotTurnExecution(
                 reply=reply_text,
-                model=str(getattr(bot_ctx, "model", "") or manifest.model.model or ""),
-                input_tokens=in_tok,
-                output_tokens=out_tok,
+                model=str(
+                    partial_usage.get("model")
+                    or getattr(bot_ctx, "model", "")
+                    or manifest.model.model
+                    or ""
+                ),
+                input_tokens=acc_in,
+                output_tokens=acc_out,
                 provider_obj=getattr(bot_ctx, "provider", None) if bot_ctx is not None else None,
             )
             return result, execution
 
-        return await runner.run_guarded_session_turn(bid, session_id, _inner)
+        return await runner.run_guarded_session_turn(bid, clean_sid, _inner)
 
     app.state.run_bot_session_turn = _run_bot_session_turn
     app.state.start_bot_routine_scheduler = _ensure_scheduler_running
@@ -427,15 +435,13 @@ def register_bots_routes(
             BotManifestError,
             BotNotFoundError,
             BotPlanNotAllowedError,
-            detect_power_widening,
             update_bot,
         )
 
         reg, ledger = _registry_and_ledger(reload_manifests=True)
-        old_manifest = reg.get(bot_id)
         cfg = config_provider() or {}
         try:
-            manifest = update_bot(
+            manifest, widening = update_bot(
                 reg.bots_dir,
                 bot_id,
                 body,
@@ -458,8 +464,6 @@ def register_bots_routes(
             return JSONResponse(status_code=422, content={"error": str(exc), "code": "plan_not_allowed"})
         except BotManifestError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
-
-        widening = detect_power_widening(old_manifest, manifest) if old_manifest is not None else []
 
         reg.reload(config=cfg, env=os.environ)
         if manifest.routines and manifest.enabled:
@@ -485,24 +489,23 @@ def register_bots_routes(
         if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
             return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
 
-        purge = _parse_bool_query(request.query_params.get("purge"))
-        confirm = _parse_bool_query(request.query_params.get("confirm"))
+        purge = False
+        confirm = False
         raw_body = await request.body()
         if raw_body.strip():
+            # purge & confirm are accepted strictly as booleans in the JSON body (never query strings).
             try:
                 body = await request.json()
             except Exception:
                 return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
             if not isinstance(body, dict):
                 return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
-            if "purge" in body:
-                if not isinstance(body["purge"], bool):
-                    return JSONResponse(status_code=400, content={"error": "purge must be a boolean"})
-                purge = body["purge"]
-            if "confirm" in body:
-                if not isinstance(body["confirm"], bool):
-                    return JSONResponse(status_code=400, content={"error": "confirm must be a boolean"})
-                confirm = body["confirm"]
+            purge = body.get("purge", False)
+            confirm = body.get("confirm", False)
+            if not isinstance(purge, bool):
+                return JSONResponse(status_code=400, content={"error": "purge must be a boolean"})
+            if not isinstance(confirm, bool):
+                return JSONResponse(status_code=400, content={"error": "confirm must be a boolean"})
 
         from prometheus.bots import (
             BotConfirmationRequiredError,
@@ -674,7 +677,11 @@ def register_bots_routes(
         runner = _get_runner(reload_manifests=True)
         try:
             if routine_id:
-                result = await runner.run_routine(bot_id, routine_id.strip())
+                result = await runner.run_routine(
+                    bot_id,
+                    routine_id.strip(),
+                    requested_max_turns=requested_max_turns,
+                )
             else:
                 if not isinstance(prompt, str) or not prompt.strip():
                     return JSONResponse(

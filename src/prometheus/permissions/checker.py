@@ -216,6 +216,7 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
 _ALWAYS_WRITE_DENIED_PATHS: tuple[str, ...] = (
     "/*/.prometheus/data/job-python",
     "/*/.prometheus/data/lcm.db*",
+    "/*/.prometheus/data/bot_spend_ledger.db*",
     "/*/.prometheus/config_pins.yaml",
     "/*/.prometheus/checkpoints",
 )
