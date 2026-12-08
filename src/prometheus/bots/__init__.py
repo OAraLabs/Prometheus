@@ -13,6 +13,17 @@ that can run either:
 
 from __future__ import annotations
 
+from prometheus.bots.crud import (
+    BotAlreadyExistsError,
+    BotConfirmationRequiredError,
+    BotNotFoundError,
+    atomic_write_0600,
+    create_bot,
+    delete_bot,
+    detect_power_widening,
+    set_bot_enabled,
+    update_bot,
+)
 from prometheus.bots.manifest import (
     BotExtraCritical,
     BotLimits,
@@ -20,10 +31,20 @@ from prometheus.bots.manifest import (
     BotManifestError,
     BotMemoryNamespace,
     BotModelSpec,
+    BotPlanNotAllowedError,
     BotRoutineSpec,
     check_unattended_plan_eligibility,
     load_bot_manifest,
     parse_bot_manifest,
+    resolve_bot_soul,
+    serialize_manifest_yaml,
+)
+from prometheus.bots.runner import (
+    BotRoutineScheduler,
+    BotRunner,
+    BotTurnExecution,
+    BotTurnResult,
+    build_bot_loop_context,
 )
 from prometheus.bots.runtime import (
     BotBudgetExceededError,
@@ -32,10 +53,13 @@ from prometheus.bots.runtime import (
     BotRunGuard,
     BotSpendLedger,
     assert_no_bot_to_bot_message,
+    default_spend_ledger_path,
 )
 
 __all__ = [
+    "BotAlreadyExistsError",
     "BotBudgetExceededError",
+    "BotConfirmationRequiredError",
     "BotExtraCritical",
     "BotLimits",
     "BotManifest",
@@ -43,12 +67,28 @@ __all__ = [
     "BotMemoryNamespace",
     "BotMessagingRefusedError",
     "BotModelSpec",
+    "BotNotFoundError",
+    "BotPlanNotAllowedError",
     "BotRegistry",
+    "BotRoutineScheduler",
     "BotRoutineSpec",
     "BotRunGuard",
+    "BotRunner",
     "BotSpendLedger",
+    "BotTurnExecution",
+    "BotTurnResult",
     "assert_no_bot_to_bot_message",
+    "atomic_write_0600",
+    "build_bot_loop_context",
     "check_unattended_plan_eligibility",
+    "create_bot",
+    "default_spend_ledger_path",
+    "delete_bot",
+    "detect_power_widening",
     "load_bot_manifest",
     "parse_bot_manifest",
+    "resolve_bot_soul",
+    "serialize_manifest_yaml",
+    "set_bot_enabled",
+    "update_bot",
 ]

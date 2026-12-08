@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -31,6 +33,7 @@ from prometheus.bots.manifest import (
     check_unattended_plan_eligibility,
     load_bot_manifest,
 )
+from prometheus.config.paths import data_dir_path
 from prometheus.engine import pause as _pause
 from prometheus.engine.tool_context import (
     RUN_SESSION,
@@ -73,25 +76,245 @@ def _utc_day(ts: float | None = None) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(time.time() if ts is None else ts))
 
 
-class BotSpendLedger:
-    """Thread-safe in-memory UTC-day spend tracker enforcing ``limits.spend_daily_usd`` per bot."""
+def default_spend_ledger_path() -> Path:
+    """Default durable SQLite path for persisted per-bot daily spend (creates nothing)."""
+    return data_dir_path() / "bot_spend_ledger.db"
 
-    def __init__(self) -> None:
+
+_SPEND_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS bot_spend_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    utc_day TEXT NOT NULL,
+    usd REAL NOT NULL,
+    provider TEXT,
+    plan TEXT,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    billing_mode TEXT,
+    run_id TEXT,
+    ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_spend_bot_day
+    ON bot_spend_entries (bot_id, utc_day);
+"""
+
+
+class BotSpendLedger:
+    """Thread-safe UTC-day spend tracker enforcing ``limits.spend_daily_usd`` per bot.
+
+    When ``db_path`` is supplied, entries persist in SQLite (``0600``) keyed by
+    ``(bot_id, utc_day)`` with real provider/plan/model/token metadata so a
+    daemon restart never resets a bot's daily cap. When ``db_path`` is ``None``,
+    tracks spend in memory (for lightweight unit tests).
+    """
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
         self._lock = threading.Lock()
+        self._db_path: Path | None = Path(db_path).expanduser() if db_path is not None else None
+        self._conn: sqlite3.Connection | None = None
         self._daily_usd: dict[tuple[str, str], float] = {}
 
-    def spent_today(self, bot_id: str, *, now: float | None = None) -> float:
-        with self._lock:
-            return self._daily_usd.get((bot_id, _utc_day(now)), 0.0)
+    @property
+    def db_path(self) -> Path | None:
+        return self._db_path
 
-    def record_spend(self, bot_id: str, usd: float, *, now: float | None = None) -> float:
+    def _ensure_conn_locked(self, *, create: bool) -> sqlite3.Connection | None:
+        if self._db_path is None:
+            return None
+        if self._conn is not None:
+            return self._conn
+        if self._db_path.is_symlink():
+            raise RuntimeError(f"bot spend ledger path must not be a symlink: {self._db_path}")
+        if not create and not self._db_path.exists():
+            return None
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        existed = self._db_path.exists()
+        conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SPEND_SCHEMA_SQL)
+        conn.commit()
+        if not existed:
+            try:
+                os.chmod(self._db_path, 0o600)
+            except OSError:
+                pass
+        self._conn = conn
+        return conn
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def spent_today(self, bot_id: str, *, now: float | None = None) -> float:
+        day = _utc_day(now)
+        with self._lock:
+            conn = self._ensure_conn_locked(create=False)
+            if conn is not None:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(usd), 0.0) FROM bot_spend_entries WHERE bot_id = ? AND utc_day = ?",
+                    (bot_id, day),
+                ).fetchone()
+                total = float(row[0]) if row and row[0] is not None else 0.0
+                self._daily_usd[(bot_id, day)] = total
+                return total
+            return self._daily_usd.get((bot_id, day), 0.0)
+
+    def record_spend(
+        self,
+        bot_id: str,
+        usd: float,
+        *,
+        now: float | None = None,
+        provider: str | None = None,
+        plan: str | None = None,
+        model: str | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        billing_mode: str | None = None,
+        run_id: str | None = None,
+    ) -> float:
         if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(float(usd)) or usd < 0:
             raise ValueError("usd spend delta must be a finite non-negative number")
-        key = (bot_id, _utc_day(now))
+        ts = time.time() if now is None else float(now)
+        day = _utc_day(ts)
+        delta = float(usd)
         with self._lock:
-            updated = self._daily_usd.get(key, 0.0) + float(usd)
-            self._daily_usd[key] = updated
+            conn = self._ensure_conn_locked(create=True)
+            if conn is not None:
+                conn.execute(
+                    """
+                    INSERT INTO bot_spend_entries
+                      (bot_id, utc_day, usd, provider, plan, model,
+                       input_tokens, output_tokens, billing_mode, run_id, ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        bot_id,
+                        day,
+                        delta,
+                        provider,
+                        plan,
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        billing_mode,
+                        run_id,
+                        ts,
+                    ),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(usd), 0.0) FROM bot_spend_entries WHERE bot_id = ? AND utc_day = ?",
+                    (bot_id, day),
+                ).fetchone()
+                updated = float(row[0]) if row and row[0] is not None else 0.0
+                self._daily_usd[(bot_id, day)] = updated
+                return updated
+            updated = self._daily_usd.get((bot_id, day), 0.0) + delta
+            self._daily_usd[(bot_id, day)] = updated
             return updated
+
+    def record_usage_row(
+        self,
+        bot_id: str,
+        *,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        provider: str | None = None,
+        plan: str | None = None,
+        billing_mode: str | None = None,
+        provider_obj: object | None = None,
+        run_id: str | None = None,
+        now: float | None = None,
+    ) -> float:
+        """Compute USD cost from real usage tokens + provider/plan (#987) and persist it."""
+        from prometheus.telemetry.cost import (
+            billing_for,
+            billing_stamp_full,
+            price_for,
+            provider_plan_stamp,
+        )
+
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+
+        stamped_provider = provider
+        stamped_plan = plan
+        stamped_mode = billing_mode
+        if provider_obj is not None:
+            p_id, p_plan = provider_plan_stamp(provider_obj)
+            if stamped_provider is None:
+                stamped_provider = p_id
+            if stamped_plan is None:
+                stamped_plan = p_plan
+            if stamped_mode is None:
+                stamped_mode, _marker = billing_stamp_full(model, provider_obj)
+        if stamped_mode is None:
+            stamped_mode = billing_for(model or "")[0]
+
+        if stamped_mode in ("local", "subscription"):
+            cost_usd = 0.0
+        else:
+            pricing = price_for(model or "", prompt_tokens=in_tok)
+            if pricing is None:
+                cost_usd = 0.0
+            else:
+                input_price, output_price = pricing
+                cost_usd = (in_tok * input_price + out_tok * output_price) / 1_000_000.0
+
+        self.record_spend(
+            bot_id,
+            cost_usd,
+            now=now,
+            provider=stamped_provider,
+            plan=stamped_plan,
+            model=model or None,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            billing_mode=stamped_mode,
+            run_id=run_id,
+        )
+        return cost_usd
+
+    def recent_entries(self, bot_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent persisted spend entries for *bot_id* (empty for in-memory ledgers)."""
+        with self._lock:
+            conn = self._ensure_conn_locked(create=False)
+            if conn is None:
+                return []
+            rows = conn.execute(
+                """
+                SELECT utc_day, usd, provider, plan, model, input_tokens, output_tokens,
+                       billing_mode, run_id, ts
+                FROM bot_spend_entries
+                WHERE bot_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (bot_id, max(1, int(limit))),
+            ).fetchall()
+        return [
+            {
+                "utc_day": r[0],
+                "usd": float(r[1]),
+                "provider": r[2],
+                "plan": r[3],
+                "model": r[4],
+                "input_tokens": r[5],
+                "output_tokens": r[6],
+                "billing_mode": r[7],
+                "run_id": r[8],
+                "ts": float(r[9]),
+            }
+            for r in rows
+        ]
 
     def remaining_usd(
         self,

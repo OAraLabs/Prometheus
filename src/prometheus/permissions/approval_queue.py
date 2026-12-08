@@ -672,6 +672,10 @@ class ApprovalQueue:
             **({"worker_task_id": action.worker_task_id, "session_id": action.session_id,
                 "once_only": True}
                if action.worker_task_id is not None else {}),
+            # A Bot run's approval request: labeled with bot_id in NEEDS YOU
+            # so the owner always knows which bot asked. ABSENT for non-bot requests.
+            **({"bot_id": action.bot_id, "session_id": action.session_id}
+               if action.bot_id is not None else {}),
             # Owner-only structured card payload supplied by an Extension.
             **({"card": action.card}
                if include_card and action.card is not None else {}),

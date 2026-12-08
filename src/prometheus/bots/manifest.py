@@ -73,6 +73,10 @@ class BotManifestError(ValueError):
     """Raised when a bot manifest violates schema or security invariants."""
 
 
+class BotPlanNotAllowedError(BotManifestError):
+    """Raised when a bot attempts to use an interactive-only model plan (B-5)."""
+
+
 @dataclass(frozen=True)
 class BotModelSpec:
     """Declared model backend and plan for a bot."""
@@ -173,6 +177,8 @@ class BotManifest:
     limits: BotLimits = field(default_factory=BotLimits)
     extra_critical: BotExtraCritical = field(default_factory=BotExtraCritical)
     enabled: bool = True
+    group: str | None = None
+    tags: tuple[str, ...] = ()
     source_path: Path | None = None
 
     def session_id(self, suffix: str = "main") -> str:
@@ -230,6 +236,8 @@ class BotManifest:
             },
             "routines_count": len(self.routines),
             "enabled": self.enabled,
+            "group": self.group,
+            "tags": list(self.tags),
         }
 
 
@@ -297,7 +305,7 @@ def check_unattended_plan_eligibility(
         hit = _interactive_plan_for_url(model_spec.base_url)
         if hit is not None:
             _hit_svc, hit_plan = hit
-            raise BotManifestError(
+            raise BotPlanNotAllowedError(
                 f"backend {model_spec.backend!r} endpoint matches plan {hit_plan.id!r} "
                 f"({hit_plan.label}), which is restricted to interactive use and cannot run "
                 f"unattended bots; choose a metered or local backend"
@@ -340,7 +348,7 @@ def check_unattended_plan_eligibility(
             hit = _interactive_plan_for_url(str(pinned))
             if hit is not None:
                 _hit_svc, hit_plan = hit
-                raise BotManifestError(
+                raise BotPlanNotAllowedError(
                     f"backend {model_spec.backend!r} plan {hit_plan.id!r} ({hit_plan.label}) is restricted "
                     f"to interactive use and cannot run unattended bots; choose a metered or local backend"
                 )
@@ -351,7 +359,7 @@ def check_unattended_plan_eligibility(
                 hit = _interactive_plan_for_url(env_url)
                 if hit is not None:
                     _hit_svc, hit_plan = hit
-                    raise BotManifestError(
+                    raise BotPlanNotAllowedError(
                         f"backend {model_spec.backend!r} plan {hit_plan.id!r} ({hit_plan.label}) is restricted "
                         f"to interactive use and cannot run unattended bots; choose a metered or local backend"
                     )
@@ -359,7 +367,7 @@ def check_unattended_plan_eligibility(
 
     plan = plan_by_id(service_id, resolved_plan_id or "")
     if plan is not None and plan.terms == TERMS_INTERACTIVE:
-        raise BotManifestError(
+        raise BotPlanNotAllowedError(
             f"backend {model_spec.backend!r} plan {plan.id!r} ({plan.label}) is restricted "
             f"to interactive use and cannot run unattended bots; choose a metered or local backend"
         )
@@ -583,6 +591,12 @@ def _parse_routines(raw: Any) -> tuple[BotRoutineSpec, ...]:
         seen_ids.add(rid)
         if not isinstance(schedule, str) or not schedule.strip():
             raise BotManifestError(f"routines[{i}].schedule must be a non-empty string")
+        from prometheus.gateway.cron_service import validate_cron_expression
+
+        if not validate_cron_expression(schedule.strip()):
+            raise BotManifestError(
+                f"routines[{i}].schedule must be a valid 5-field cron expression, got {schedule!r}"
+            )
         if not isinstance(prompt, str) or not prompt.strip():
             raise BotManifestError(f"routines[{i}].prompt must be a non-empty string")
         if not isinstance(enabled, bool):
@@ -596,6 +610,162 @@ def _parse_routines(raw: Any) -> tuple[BotRoutineSpec, ...]:
             )
         )
     return tuple(out)
+
+
+def _parse_group(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise BotManifestError("group must be a string")
+    clean = raw.strip()
+    if not clean:
+        return None
+    if len(clean) > 64:
+        raise BotManifestError("group must be at most 64 characters")
+    return clean
+
+
+def _parse_tags(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise BotManifestError("tags must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise BotManifestError(f"tags[{i}] must be a non-empty string")
+        clean = item.strip()
+        if len(clean) > 48:
+            raise BotManifestError(f"tags[{i}] must be at most 48 characters")
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    if len(out) > 20:
+        raise BotManifestError("tags may contain at most 20 entries")
+    return tuple(out)
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def looks_like_soul_path(soul: str) -> bool:
+    """True when *soul* looks like a filesystem path rather than inline persona prose."""
+    text = soul.strip()
+    if not text or "\n" in text:
+        return False
+    if text.startswith(("/", "~", "./", "../")) or "/" in text or "\\" in text:
+        return True
+    lower = text.lower()
+    return lower.endswith((".md", ".txt", ".prompt"))
+
+
+def resolve_bot_soul(manifest: BotManifest, *, bot_root: Path | None = None) -> str:
+    """Resolve a bot's soul text safely.
+
+    If ``manifest.soul`` references a file path, it MUST resolve strictly inside
+    the bot's own folder (``bot_root`` or ``manifest.workspace``) with no
+    traversal and no symlinks resolving outside. Otherwise, inline persona text
+    is returned directly.
+    """
+    raw = manifest.soul.strip()
+    allowed_roots: list[Path] = []
+    if bot_root is not None:
+        allowed_roots.append(bot_root)
+    elif manifest.source_path is not None and manifest.source_path.name in ("bot.yaml", "bot.yml"):
+        allowed_roots.append(manifest.source_path.parent)
+    allowed_roots.append(manifest.workspace)
+
+    if not looks_like_soul_path(raw):
+        return raw
+
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        base = allowed_roots[0]
+        candidate = base / candidate
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise BotManifestError(f"bot {manifest.id!r} soul file not found: {raw!r}") from exc
+
+    if not any(_is_within(resolved, root) for root in allowed_roots):
+        raise BotManifestError(
+            f"bot {manifest.id!r} soul path {raw!r} resolves outside the bot's own folder"
+        )
+    if not resolved.is_file():
+        raise BotManifestError(f"bot {manifest.id!r} soul path {raw!r} is not a regular file")
+    try:
+        text = resolved.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise BotManifestError(f"could not read soul file {raw!r}: {exc}") from exc
+    if not text:
+        raise BotManifestError(f"bot {manifest.id!r} soul file {raw!r} is empty")
+    return text
+
+
+def serialize_manifest_yaml(manifest: BotManifest) -> str:
+    """Serialize a validated :class:`BotManifest` to canonical YAML."""
+    model_dict: dict[str, Any] = {"backend": manifest.model.backend}
+    if manifest.model.plan:
+        model_dict["plan"] = manifest.model.plan
+    if manifest.model.model:
+        model_dict["model"] = manifest.model.model
+    if manifest.model.base_url:
+        model_dict["base_url"] = manifest.model.base_url
+
+    doc: dict[str, Any] = {
+        "id": manifest.id,
+        "name": manifest.name,
+        "soul": manifest.soul,
+        "profile": manifest.profile,
+        "workspace": str(manifest.workspace),
+        "deployment": manifest.deployment,
+        "exposure": manifest.exposure,
+        "memory": manifest.memory,
+        "enabled": manifest.enabled,
+        "model": model_dict,
+        "limits": {
+            "spend_daily_usd": manifest.limits.spend_daily_usd,
+            "max_turns_per_run": manifest.limits.max_turns_per_run,
+        },
+    }
+    if manifest.group:
+        doc["group"] = manifest.group
+    if manifest.tags:
+        doc["tags"] = list(manifest.tags)
+    if manifest.allowed_tools:
+        doc["allowed_tools"] = list(manifest.allowed_tools)
+    if (
+        manifest.extra_critical.tools
+        or manifest.extra_critical.commands
+        or manifest.extra_critical.paths
+    ):
+        ec: dict[str, list[str]] = {}
+        if manifest.extra_critical.tools:
+            ec["tools"] = list(manifest.extra_critical.tools)
+        if manifest.extra_critical.commands:
+            ec["commands"] = list(manifest.extra_critical.commands)
+        if manifest.extra_critical.paths:
+            ec["paths"] = list(manifest.extra_critical.paths)
+        doc["extra_critical"] = ec
+    if manifest.routines:
+        doc["routines"] = [
+            {
+                "id": r.id,
+                "schedule": r.schedule,
+                "prompt": r.prompt,
+                "enabled": r.enabled,
+            }
+            for r in manifest.routines
+        ]
+    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
 
 
 def parse_bot_manifest(
@@ -679,6 +849,9 @@ def parse_bot_manifest(
     if not isinstance(enabled, bool):
         raise BotManifestError("enabled must be a boolean")
 
+    group = _parse_group(data.get("group"))
+    tags = _parse_tags(data.get("tags"))
+
     return BotManifest(
         id=bot_id,
         name=name.strip(),
@@ -694,6 +867,8 @@ def parse_bot_manifest(
         limits=limits,
         extra_critical=extra_critical,
         enabled=enabled,
+        group=group,
+        tags=tags,
         source_path=source_path,
     )
 

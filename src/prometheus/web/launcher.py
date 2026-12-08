@@ -274,6 +274,11 @@ async def launch_web(
     from prometheus.web.blackboard_routes import attach_blackboard_lifecycle
 
     attach_blackboard_lifecycle(app)
+    # Declarative Bots (WP-X.48): attaches the lazy bot-session guard hook to the bridge and
+    # starts the daemon-side routine scheduler only if bot manifests exist on disk (zero boot import).
+    from prometheus.web.bots_routes import attach_bridge as attach_bots_bridge
+
+    attach_bots_bridge(app, bridge)
     # POST /api/restart: the daemon's own restart, when it was started as the daemon.
     if request_restart is not None:
         app.state.request_restart = request_restart

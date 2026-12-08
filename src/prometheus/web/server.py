@@ -1914,6 +1914,14 @@ def create_app(
                 content={"error": "message is required and must be non-empty"},
             )
 
+        from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+        if _is_bot_session(session_id) and not _scope(request).unrestricted:
+            return JSONResponse(
+                status_code=403,
+                content={"error": "operator_only", "detail": "bot sessions are owner-only"},
+            )
+
         bridge = getattr(app.state, "ws_bridge", None)
         if bridge is None or not hasattr(bridge, "dispatch_user_message"):
             return JSONResponse(
@@ -1922,6 +1930,12 @@ def create_app(
                     "error": "chat dispatch unavailable — ws_bridge not wired",
                 },
             )
+        if (
+            _is_bot_session(session_id)
+            and getattr(bridge, "bot_session_runner", None) is None
+            and getattr(app.state, "run_bot_session_turn", None) is not None
+        ):
+            bridge.bot_session_runner = app.state.run_bot_session_turn
 
         import uuid as _uuid
 
@@ -5918,6 +5932,20 @@ def create_app(
         content = body.get("content", "")
         if not session_id or not content:
             return JSONResponse(status_code=400, content={"error": "session_id and content required"})
+        from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+        if _is_bot_session(str(session_id).strip()):
+            if not _scope(request).unrestricted:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "operator_only", "detail": "bot sessions are owner-only"},
+                )
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "bot sessions must use POST /api/bots/{bot_id}/run or POST /api/chat/send",
+                },
+            )
         # Headers for named MCP servers, for THIS turn only (a caller's user-bound
         # token for its own tool server). Checked before anything runs: one that
         # cannot be delivered is refused, never dropped. Never stored or logged.

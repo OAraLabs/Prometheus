@@ -34,12 +34,11 @@ from typing import Any
 from prometheus.memory.session_kind import MACHINE_SESSION_IDS
 
 #: Namespaces the daemon writes into on its own account: the gateway adapters
-#: (``gateway.config.Platform``), the managed coding runs (``coding:<task id>``)
-#: and the ACP agent gateway (``acp:<uuid>``, minted by acp/gateway.py — not a
-#: messaging Platform, so it is named here directly).
+#: (``gateway.config.Platform``), the managed coding runs (``coding:<task id>``),
+#: the ACP agent gateway (``acp:<uuid>``), and declarative bot sessions (``bot:<id>:*``).
 #: A device cannot claim an id here, even one that does not exist yet.
-#: ``tests/test_device_session_scoping_rest.py`` pins this to ``Platform``.
-DAEMON_GATEWAYS = frozenset({"telegram", "slack", "discord", "cli", "api", "coding", "acp"})
+#: ``tests/test_device_session_scoping_routes.py`` pins this to ``Platform``.
+DAEMON_GATEWAYS = frozenset({"telegram", "slack", "discord", "cli", "api", "coding", "acp", "bot"})
 
 
 @dataclass(frozen=True)

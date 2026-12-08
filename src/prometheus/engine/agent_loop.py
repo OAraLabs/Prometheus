@@ -2245,7 +2245,7 @@ async def _run_loop(
         # NEVER the owner's MEMORY.md / USER.md, even when memory_prompt_builder is None
         # or the bot's own memory file is corrupt/unreadable (never fail open to boot memory).
         def _bot_memory_builder() -> str:
-            if _hold is not None or _malformed_bot_session:
+            if (_hold is not None and not getattr(_hold, "bot_owned", False)) or _malformed_bot_session:
                 return ""
             scope = _active_bot_memory_scope()
             if scope is None:
