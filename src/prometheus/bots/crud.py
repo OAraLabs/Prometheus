@@ -75,6 +75,11 @@ def _assert_no_symlink_components(path: Path, stop_at: Path) -> None:
             raise BotManifestError(f"symlink component refused in bot path: {cur}")
         if cur == stop or cur == cur.parent:
             break
+        try:
+            if cur.resolve() == stop:
+                break
+        except OSError:
+            pass
         cur = cur.parent
 
 
@@ -233,9 +238,8 @@ def detect_power_widening(
         )
 
     if new.soul != old.soul or (
-        old_soul_text is not None
-        and new_soul_text is not None
-        and old_soul_text.strip() != new_soul_text.strip()
+        new_soul_text is not None
+        and (old_soul_text is None or old_soul_text.strip() != new_soul_text.strip())
     ):
         reasons.append("soul persona/instructions modified")
 

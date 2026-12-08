@@ -488,6 +488,11 @@ def register_bots_routes(
     async def delete_bot_route(bot_id: str, request: Request) -> Any:
         if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
             return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        if "purge" in request.query_params or "confirm" in request.query_params:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "purge and confirm must be passed as booleans in the JSON body, not query parameters"},
+            )
 
         purge = False
         confirm = False
