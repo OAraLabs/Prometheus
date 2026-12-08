@@ -23,6 +23,7 @@ pillar process are launched:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -413,6 +414,57 @@ def prepare_blackboard_pillar_floor(
     )
 
 
+def _group_alive(pgid: int) -> bool:
+    """True if at least one process in *pgid* still exists (including detached grandchildren)."""
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _kill_pgid_sync(pgid: int, proc: subprocess.Popen[bytes] | None) -> None:
+    """Terminate an entire process group (leader + grandchildren) BEFORE reaping *proc*."""
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and _group_alive(pgid):
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(0.05)
+    if _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        kill_deadline = time.monotonic() + 1.5
+        while time.monotonic() < kill_deadline and _group_alive(pgid):
+            time.sleep(0.05)
+    if proc is not None and proc.returncode is None:
+        try:
+            proc.wait(timeout=1.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 class BlackboardPillarLauncher:
     """Lifecycle manager for a confined local Blackboard pillar subprocess.
 
@@ -421,9 +473,10 @@ class BlackboardPillarLauncher:
       (never displayed, never returned, never logged).
     - Delivers the token strictly via a ``0600`` file in its own ``0700`` scratch dir
       (``PROMETHEUS_BLACKBOARD_TOKEN_FILE``) under :func:`prepare_blackboard_pillar_floor`.
-    - Revokes the D22 credential in ``device_store``, kills the entire process group,
-      and zero-fills + unlinks the ``0600`` token file on ``close()``, ``restart()``,
-      launch failure, daemon shutdown, and Pause Everything.
+    - Revokes the D22 credential in ``device_store``, kills the entire process group
+      (including detached grandchildren before reaping), and zero-fills + unlinks the
+      ``0600`` token file on ``close()``, ``restart()``, launch failure, daemon shutdown,
+      crashed-process cleanup, and Pause Everything.
     """
 
     def __init__(
@@ -436,6 +489,7 @@ class BlackboardPillarLauncher:
         readonly_dirs: Sequence[str | Path] = (),
         extra_env: dict[str, str] | None = None,
         on_audit: Callable[[str, dict[str, Any]], None] | None = None,
+        capture_output: bool | None = None,
     ) -> None:
         cmd_tuple = tuple(command)
         if not cmd_tuple or not all(isinstance(a, str) and a and "\x00" not in a for a in cmd_tuple):
@@ -461,8 +515,14 @@ class BlackboardPillarLauncher:
         self._readonly_dirs = tuple(readonly_dirs)
         self._extra_env = dict(extra_env) if extra_env else None
         self._on_audit = on_audit
+        # Managed daemon pillars (device_store != None) default to DEVNULL so an unread
+        # stdout/stderr pipe can never fill the 64 KiB OS buffer and deadlock the pillar.
+        self._capture_output = (
+            bool(capture_output) if capture_output is not None else (device_store is None)
+        )
         self._spec: ConfinedLaunchSpec | None = None
         self._proc: subprocess.Popen[bytes] | None = None
+        self._pgid: int | None = None
         self._unreg_pause: Callable[[], None] | None = None
         self._minted_pillar_id: str | None = None
         self._started_at: float | None = None
@@ -488,8 +548,15 @@ class BlackboardPillarLauncher:
         return self._proc is not None and self._proc.poll() is None
 
     def status(self) -> dict[str, Any]:
-        """Return safe status metadata (NEVER includes any token or token file path)."""
+        """Return safe status metadata (NEVER includes any token or token file path).
+
+        If the pillar process exited unexpectedly, revokes its orphaned D22 credential
+        and wipes its scratch token file immediately.
+        """
         from prometheus.engine import pause as _pause
+
+        if self._proc is not None and self._proc.poll() is not None:
+            self.close(reason="process_exited")
 
         running = self.is_running
         return {
@@ -509,7 +576,7 @@ class BlackboardPillarLauncher:
         except Exception:  # noqa: BLE001
             log.debug("BlackboardPillarLauncher audit hook failed", exc_info=True)
 
-    def _revoke_minted_credential(self, *, reason: str) -> None:
+    def _revoke_minted_credential(self, *, reason: str, actor: str | None = None) -> None:
         pid = self._minted_pillar_id
         self._minted_pillar_id = None
         if pid is None or self._device_store is None:
@@ -518,10 +585,14 @@ class BlackboardPillarLauncher:
             self._device_store.revoke(pid)
         except Exception:  # noqa: BLE001
             log.warning("failed to revoke Blackboard pillar credential %s", pid, exc_info=True)
-        self._emit_audit(
-            "pillar_credential_revoked",
-            {"pillar_id": pid, "pillar_name": self._pillar_name, "reason": reason},
-        )
+        detail: dict[str, Any] = {
+            "pillar_id": pid,
+            "pillar_name": self._pillar_name,
+            "reason": reason,
+        }
+        if actor:
+            detail["actor_override"] = actor
+        self._emit_audit("pillar_credential_revoked", detail)
 
     def start(self) -> subprocess.Popen[bytes]:
         from prometheus.engine import pause as _pause
@@ -532,10 +603,9 @@ class BlackboardPillarLauncher:
             )
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
-        # Clean up any exited prior run's pipes, pause callback, D22 credential, 0600 token file,
-        # and scratch dir before creating a new ConfinedLaunchSpec (prevents restart leaks).
         if (
             self._proc is not None
+            or self._pgid is not None
             or self._spec is not None
             or self._unreg_pause is not None
             or self._minted_pillar_id is not None
@@ -572,13 +642,14 @@ class BlackboardPillarLauncher:
 
         self._spec = spec
         try:
+            stdio_target = subprocess.PIPE if self._capture_output else subprocess.DEVNULL
             proc = subprocess.Popen(
                 list(spec.argv),
                 cwd=str(spec.scratch_dir),
                 env=spec.env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                stdout=stdio_target,
+                stderr=stdio_target,
                 start_new_session=True,
             )
         except BaseException:
@@ -588,14 +659,27 @@ class BlackboardPillarLauncher:
             raise
 
         self._proc = proc
+        self._pgid = proc.pid
         self._started_at = time.time()
         try:
             async def _on_pause() -> None:
-                self.close(reason="pause_everything")
+                # Revoke token immediately on the event loop, then offload blocking group wait.
+                self._revoke_minted_credential(reason="pause_everything", actor="pause_everything")
+                await asyncio.to_thread(self.close, reason="pause_everything", actor="pause_everything")
 
             self._unreg_pause = _pause.register_on_pause(_on_pause)
-        except Exception:  # noqa: BLE001
-            log.warning("failed to register BlackboardPillarLauncher pause hook", exc_info=True)
+        except BaseException as exc:
+            self.close(reason="pause_hook_failed")
+            raise BlackboardConfinementRefused(
+                f"failed to register Pause Everything hook for Blackboard pillar: {exc}"
+            ) from exc
+
+        # Post-spawn pause re-check (closes TOCTOU window if Pause fired during Popen).
+        if _pause.current() is not None:
+            self.close(reason="pause_race")
+            raise BlackboardConfinementRefused(
+                "paused: Pause Everything engaged while launching Blackboard pillar"
+            )
         return proc
 
     def restart(self) -> subprocess.Popen[bytes]:
@@ -603,51 +687,21 @@ class BlackboardPillarLauncher:
         self.close(reason="restart")
         return self.start()
 
-    def close(self, *, reason: str = "stop") -> None:
+    def close(self, *, reason: str = "stop", actor: str | None = None) -> None:
         if self._unreg_pause is not None:
             self._unreg_pause()
             self._unreg_pause = None
-        # Revoke the D22 credential FIRST so any in-flight HTTP call from the dying
-        # pillar process is immediately rejected with 401 before SIGTERM completes.
-        self._revoke_minted_credential(reason=reason)
+        # Revoke the D22 credential FIRST so any in-flight HTTP call is immediately rejected 401.
+        self._revoke_minted_credential(reason=reason, actor=actor)
         proc = self._proc
+        pgid = self._pgid
         self._proc = None
+        self._pgid = None
         self._started_at = None
-        if proc is not None:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            if proc.returncode is None:
-                # proc was launched with start_new_session=True, so pgid == proc.pid.
-                # Signal the process group BEFORE reaping so surviving grandchildren
-                # are also terminated without any PID-reuse race.
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except OSError:
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    if proc.returncode is None:
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
-                if proc.returncode is None:
-                    try:
-                        proc.wait(timeout=1.5)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
+        if pgid is not None:
+            _kill_pgid_sync(pgid, proc)
+        elif proc is not None and proc.returncode is None:
+            _kill_pgid_sync(proc.pid, proc)
         spec = self._spec
         self._spec = None
         if spec is not None:

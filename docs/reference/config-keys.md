@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **514** of
+Every key in `config/prometheus.yaml.default` — **515** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -486,6 +486,7 @@ none either — the key is documented so its absence is visible.
 | `blackboard.workers.enabled` | `False` |
 | `blackboard.native_worker` | *(section)* |
 | `blackboard.native_worker.command` | `[]` |
+| `blackboard.native_worker.timeout_seconds` | `1800` |
 | `evals` | *(section)* |
 | `evals.results_dir` | `~/.prometheus/eval_results` |
 | `evals.skip_network_tasks` | `True` |

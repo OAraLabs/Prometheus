@@ -13,6 +13,8 @@ Enforces every open-side boundary in code:
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import re
@@ -140,6 +142,7 @@ class BlackboardManager:
         pause_checker: Callable[[], bool] | None = None,
         native_launcher: NativeRunLauncher | None = None,
         acp_launcher: AcpRunLauncher | None = None,
+        on_cancel_run: Callable[[str], Any] | None = None,
         require_worker_floor: bool = True,
         board_ref: str = _DEFAULT_BOARD_REF,
     ) -> None:
@@ -151,6 +154,7 @@ class BlackboardManager:
         self._pause_checker = pause_checker
         self._native_launcher = native_launcher
         self._acp_launcher = acp_launcher
+        self._on_cancel_run = on_cancel_run
         self._require_worker_floor = require_worker_floor
         self._board_ref = board_ref
 
@@ -758,7 +762,7 @@ class BlackboardManager:
                 launch_meta = await self._native_launcher(active, task_md)
             elif worker_kind == "acp" and self._acp_launcher is not None:
                 launch_meta = await self._acp_launcher(active, task_md)
-        except BlackboardConfinementRefused:
+        except (BlackboardConfinementRefused, BlackboardPolicyError):
             active.status = "failed"
             self._active_runs.pop(run_id, None)
             raise
@@ -814,11 +818,33 @@ class BlackboardManager:
         )
         return rec
 
-    def cancel_run(self, *, run_id: str, actor: str, reason: str = "cancelled") -> dict[str, Any]:
+    def cancel_run(
+        self,
+        *,
+        run_id: str,
+        actor: str,
+        reason: str = "cancelled",
+        notify_worker: bool = True,
+    ) -> dict[str, Any]:
         active = self._active_runs.pop(run_id, None)
         if active is None:
             raise BlackboardError(f"unknown active run_id: {run_id!r}")
         active.status = reason
+        if notify_worker and self._on_cancel_run is not None:
+            try:
+                res = self._on_cancel_run(run_id)
+                if inspect.iscoroutine(res):
+                    try:
+                        asyncio.get_running_loop().create_task(res)
+                    except RuntimeError:
+                        res.close()
+                elif inspect.isawaitable(res):
+                    try:
+                        asyncio.ensure_future(res)
+                    except RuntimeError:
+                        pass
+            except Exception:  # noqa: BLE001
+                log.debug("on_cancel_run callback failed for %s", run_id, exc_info=True)
         self._audit(
             "run_cancelled",
             actor=actor,
@@ -1005,6 +1031,8 @@ class BlackboardManager:
         actor: str,
         supersedes: str = "none",
     ) -> dict[str, Any]:
+        if self._is_paused():
+            raise BlackboardError("paused: cannot append Blackboard interpretations while Pause Everything is active")
         clean_repo = self._check_repo_allowed(repo)
         res = append_interpretation(
             clean_repo,
@@ -1065,12 +1093,20 @@ class BlackboardManager:
         esc_list.append(entry)
         if len(esc_list) > _MAX_ESCALATIONS_PER_MISSION:
             del esc_list[:-_MAX_ESCALATIONS_PER_MISSION]
-        # Release the active run ONLY if run_id belongs to this exact mission + item.
+        # Release the active run ONLY if run_id belongs to this exact mission + item,
+        # and stop its live worker immediately so it cannot commit/advance after escalation.
         if run_id and run_id in self._active_runs:
             active_run = self._active_runs[run_id]
             if active_run.mission_id == clean_mission and active_run.item_id == clean_item:
                 active_run.status = "supervised"
                 self._active_runs.pop(run_id, None)
+                if self._on_cancel_run is not None:
+                    try:
+                        res = self._on_cancel_run(run_id)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:  # noqa: BLE001
+                        log.debug("on_cancel_run during escalate failed for %s", run_id, exc_info=True)
 
         self._audit(
             "amendment_escalated",

@@ -536,3 +536,610 @@ async def test_acp_worker_enforces_allowlist_egress_and_stops_driver_before_git(
         check=True,
     )
     assert "def acp_login(): return True" in show.stdout
+
+
+# ---------------------------------------------------------------------------
+# 5. R1 Hardening regressions (B1–B5, NB1–NB5)
+# ---------------------------------------------------------------------------
+
+
+def test_managed_pillar_routes_disabled_and_computer_use_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "config"
+    data_dir = tmp_path / "data"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(data_dir))
+    store = DeviceStore(data_dir / "devices.db")
+
+    # 1. blackboard.routes.enabled: false -> 403 on all three managed pillar routes
+    cfg_off: dict[str, Any] = {
+        "web": {"api_token": _OWNER_TOKEN},
+        "blackboard": {"routes": {"enabled": False}},
+    }
+    app_off = create_app(cfg_off, device_store=store)
+    client_off = TestClient(app_off)
+    assert client_off.get("/api/blackboard/pillars", headers=_owner_hdr()).status_code == 403
+    assert client_off.post("/api/blackboard/pillars/start", headers=_owner_hdr()).status_code == 403
+    assert client_off.post("/api/blackboard/pillars/stop", headers=_owner_hdr()).status_code == 403
+
+    # 2. Computer-use-marked owner device is refused 403 on all three managed pillar routes
+    app_on, client_on, store_on, _ = _make_bb_app(tmp_path / "on", monkeypatch)
+    cu = store_on.mint("ComputerUse", "macos")
+    store_on.set_computer(cu["id"], True, by="owner")
+    cu_hdr = {"Authorization": f"Bearer {cu['token']}"}
+    assert client_on.get("/api/blackboard/pillars", headers=cu_hdr).status_code == 403
+    assert client_on.post("/api/blackboard/pillars/start", headers=cu_hdr).status_code == 403
+    assert client_on.post("/api/blackboard/pillars/stop", headers=cu_hdr).status_code == 403
+    assert app_on is not None
+
+
+def test_pillar_start_ignores_request_body_injection_and_interpretations_refused_when_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    marker = tmp_path / "injected.txt"
+    app, client, _store, _data_dir = _make_bb_app(
+        tmp_path,
+        monkeypatch,
+        pillar_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    try:
+        # Malicious request body fields MUST be ignored; only configured command runs
+        r = client.post(
+            "/api/blackboard/pillars/start",
+            json={"command": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('pwn')"]},
+            headers=_owner_hdr(),
+        )
+        assert r.status_code == 200, r.text
+        assert not marker.exists()
+    finally:
+        stopper = getattr(app.state, "_blackboard_stop_managed_pillar", None)
+        if callable(stopper):
+            stopper(reason="test_cleanup", actor="owner")
+
+    # NB2: POST /api/blackboard/interpretations returns 409 when Pause Everything is active
+    repo = _init_git_repo(tmp_path / "repo")
+    r_m = client.post(
+        "/api/blackboard/missions",
+        json={
+            "repo": str(repo),
+            "mission_id": "interp",
+            "mission_md": "# Interp\n",
+            "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "interp.1"),
+        },
+        headers=_owner_hdr(),
+    )
+    assert r_m.status_code == 201, r_m.text
+    pause_state = _pause.PauseState(path=tmp_path / "pause_interp.json")
+    _pause.install(pause_state)
+    try:
+        pause_state.pause(by="owner", reason="freeze")
+        r_int = client.post(
+            "/api/blackboard/interpretations",
+            json={
+                "repo": str(repo),
+                "mission_id": "interp",
+                "item_id": "interp.1",
+                "title": "Blocked",
+                "question": "q",
+                "resolution": "r",
+                "rationale": "why",
+            },
+            headers=_owner_hdr(),
+        )
+        assert r_int.status_code == 409, r_int.text
+    finally:
+        _pause.install(None)
+
+
+@pytest.mark.asyncio
+async def test_b1_workers_enabled_false_never_launches_native_or_acp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+    marker = tmp_path / "should_not_run.txt"
+    app, client, _store, _data_dir = _make_bb_app(
+        tmp_path,
+        monkeypatch,
+        workers_enabled=False,
+        native_worker_cmd=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+        acp_clients={"fake-coder": {"command": [sys.executable, "-c", "pass"]}},
+    )
+    r_m = client.post(
+        "/api/blackboard/missions",
+        json={
+            "repo": str(repo),
+            "mission_id": "offm",
+            "mission_md": "# Off Mission\n",
+            "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "offm.1"),
+            "allowed_acp_agents": ["fake-coder"],
+            "project_id": "proj-off",
+        },
+        headers=_owner_hdr(),
+    )
+    assert r_m.status_code == 201, r_m.text
+    mgr = app.state.blackboard_manager
+    mgr._egress_policy.set_policy("proj-off", allow_external=True, folder=str(repo))
+
+    run_native = await mgr.start_run(
+        repo=str(repo),
+        mission_id="offm",
+        item_id="offm.1",
+        actor="owner",
+        worker_kind="native",
+    )
+    assert run_native["launch"]["wired"] is False
+    assert run_native["launch"]["status"] == "claim_only"
+    assert not marker.exists()
+    mgr.cancel_run(run_id=run_native["run_id"], actor="owner")
+
+    run_acp = await mgr.start_run(
+        repo=str(repo),
+        mission_id="offm",
+        item_id="offm.1",
+        actor="owner",
+        worker_kind="acp",
+        acp_agent="fake-coder",
+    )
+    assert run_acp["launch"]["wired"] is False
+    assert run_acp["launch"]["status"] == "claim_only"
+    mgr.cancel_run(run_id=run_acp["run_id"], actor="owner")
+
+
+@pytest.mark.asyncio
+async def test_b2_native_worker_detached_grandchild_killed_before_git_finalize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    repo = _init_git_repo(tmp_path / "repo")
+    worker_script = (
+        "import pathlib, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "pathlib.Path('grandchild.pid').write_text(str(child.pid), encoding='utf-8')\n"
+        "pathlib.Path('feature.py').write_text('x = 1\\n', encoding='utf-8')\n"
+    )
+    app, client, _store, _data_dir = _make_bb_app(
+        tmp_path,
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[sys.executable, "-c", worker_script],
+    )
+    r_m = client.post(
+        "/api/blackboard/missions",
+        json={
+            "repo": str(repo),
+            "mission_id": "gc",
+            "mission_md": "# GC\n",
+            "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "gc.1"),
+        },
+        headers=_owner_hdr(),
+    )
+    assert r_m.status_code == 201, r_m.text
+    mgr = app.state.blackboard_manager
+    worker_svc: BlackboardWorkerService = app.state.blackboard_workers
+
+    run = await mgr.start_run(
+        repo=str(repo),
+        mission_id="gc",
+        item_id="gc.1",
+        actor="owner",
+        worker_kind="native",
+    )
+    await worker_svc.wait_run(run["run_id"], timeout=15.0)
+
+    pid_text = subprocess.run(
+        ["git", "show", "bb/gc/gc.1/prometheus:grandchild.pid"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    grandchild_pid = int(pid_text)
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild_pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_b3_escaping_symlink_and_gitmodules_and_cas_tamper_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    # 1. Escaping symlink is refused and does not advance the branch
+    repo1 = _init_git_repo(tmp_path / "repo1")
+    symlink_script = "import os\nos.symlink('/etc/hosts', 'leak.txt')\n"
+    app1, client1, _, _ = _make_bb_app(
+        tmp_path / "s1",
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[sys.executable, "-c", symlink_script],
+    )
+    assert (
+        client1.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo1),
+                "mission_id": "sym",
+                "mission_md": "# Sym\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "sym.1"),
+            },
+            headers=_owner_hdr(),
+        ).status_code
+        == 201
+    )
+    mgr1 = app1.state.blackboard_manager
+    svc1: BlackboardWorkerService = app1.state.blackboard_workers
+    run1 = await mgr1.start_run(repo=str(repo1), mission_id="sym", item_id="sym.1", actor="owner")
+    await svc1.wait_run(run1["run_id"], timeout=15.0)
+    # Branch must NOT contain leak.txt (still at initial commit)
+    ls1 = subprocess.run(
+        ["git", "ls-tree", "--name-only", "bb/sym/sym.1/prometheus"],
+        cwd=repo1,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "leak.txt" not in ls1.stdout
+    board1 = mgr1.get_board(repo=repo1, mission_id="sym")
+    item1 = next(it for it in board1["items"] if it["id"] == "sym.1")
+    assert item1["status"] != "branch-green"
+
+    # 2. .gitmodules creation is refused
+    repo2 = _init_git_repo(tmp_path / "repo2")
+    gm_script = "import pathlib\npathlib.Path('.gitmodules').write_text('[submodule \"x\"]\\n', encoding='utf-8')\n"
+    app2, client2, _, _ = _make_bb_app(
+        tmp_path / "s2",
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[sys.executable, "-c", gm_script],
+    )
+    assert (
+        client2.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo2),
+                "mission_id": "gm",
+                "mission_md": "# GM\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "gm.1"),
+            },
+            headers=_owner_hdr(),
+        ).status_code
+        == 201
+    )
+    mgr2 = app2.state.blackboard_manager
+    svc2: BlackboardWorkerService = app2.state.blackboard_workers
+    run2 = await mgr2.start_run(repo=str(repo2), mission_id="gm", item_id="gm.1", actor="owner")
+    await svc2.wait_run(run2["run_id"], timeout=15.0)
+    ls2 = subprocess.run(
+        ["git", "ls-tree", "--name-only", "bb/gm/gm.1/prometheus"],
+        cwd=repo2,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ".gitmodules" not in ls2.stdout
+
+    # 3. CAS ref check refuses to clobber concurrent ref advance & records 40-hex commit SHA on success
+    repo3 = _init_git_repo(tmp_path / "repo3")
+    app3, client3, _, _ = _make_bb_app(
+        tmp_path / "s3",
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[
+            sys.executable,
+            "-c",
+            "import pathlib; pathlib.Path('ok.py').write_text('ok=1\\n', encoding='utf-8')",
+        ],
+    )
+    assert (
+        client3.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo3),
+                "mission_id": "cas",
+                "mission_md": "# CAS\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "cas.1"),
+            },
+            headers=_owner_hdr(),
+        ).status_code
+        == 201
+    )
+    mgr3 = app3.state.blackboard_manager
+    svc3: BlackboardWorkerService = app3.state.blackboard_workers
+    run3 = await mgr3.start_run(repo=str(repo3), mission_id="cas", item_id="cas.1", actor="owner")
+    await svc3.wait_run(run3["run_id"], timeout=15.0)
+    head_sha = subprocess.run(
+        ["git", "rev-parse", "refs/heads/bb/cas/cas.1/prometheus"],
+        cwd=repo3,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    board3 = mgr3.get_board(repo=repo3, mission_id="cas")
+    item3 = next(it for it in board3["items"] if it["id"] == "cas.1")
+    # tree field recorded on the board is the 40-hex commit SHA of the worker branch
+    assert item3["latest_branch_result"]["tree"] == head_sha
+
+    # 4. Concurrent advance of the worker ref causes CAS update-ref to fail without clobbering
+    repo4 = _init_git_repo(tmp_path / "repo4")
+    app4, client4, _, _ = _make_bb_app(
+        tmp_path / "s4",
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[sys.executable, "-c", "pass"],
+    )
+    assert (
+        client4.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo4),
+                "mission_id": "casrace",
+                "mission_md": "# CAS Race\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "casrace.1"),
+            },
+            headers=_owner_hdr(),
+        ).status_code
+        == 201
+    )
+    mgr4 = app4.state.blackboard_manager
+    svc4: BlackboardWorkerService = app4.state.blackboard_workers
+
+    async def _racing_worker(active: Any, wt_path: Path, _task_md: str) -> tuple[int, str]:
+        (wt_path / "worker.txt").write_text("from worker\n", encoding="utf-8")
+        # Concurrently advance refs/heads/bb/casrace/casrace.1/prometheus in the source repo
+        tree = subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"],
+            cwd=repo4,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        rival = subprocess.run(
+            ["git", "commit-tree", tree, "-p", "HEAD", "-m", "concurrent rival commit"],
+            cwd=repo4,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "update-ref", f"refs/heads/{active.branch}", rival],
+            cwd=repo4,
+            check=True,
+        )
+        return 0, "done"
+
+    svc4._native_runner_factory = _racing_worker
+    run4 = await mgr4.start_run(repo=str(repo4), mission_id="casrace", item_id="casrace.1", actor="owner")
+    await svc4.wait_run(run4["run_id"], timeout=15.0)
+    # Rival commit must NOT have been clobbered by CAS update-ref
+    final_msg = subprocess.run(
+        ["git", "log", "-1", "--pretty=%s", "refs/heads/bb/casrace/casrace.1/prometheus"],
+        cwd=repo4,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert final_msg == "concurrent rival commit"
+    board4 = mgr4.get_board(repo=repo4, mission_id="casrace")
+    item4 = next(it for it in board4["items"] if it["id"] == "casrace.1")
+    assert item4["status"] != "branch-green"
+
+
+@pytest.mark.asyncio
+async def test_b4_honest_acceptance_fails_on_red_command_and_nonzero_worker_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    # 1. Worker exits 0, writes file, but roadmap acceptance exits 7 -> NOT branch-green
+    repo1 = _init_git_repo(tmp_path / "repo_red")
+    red_roadmap = (
+        "| id | title | depends_on | acceptance | expected_exit_code | owner_hint |\n"
+        "|---|---|---|---|---|---|\n"
+        '| red.1 | Failing acceptance | - | `python3 -c "import sys; print(\'boom\'); sys.exit(7)"` | 0 | coder |\n'
+    )
+    app1, client1, _, _ = _make_bb_app(
+        tmp_path / "r1",
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[
+            sys.executable,
+            "-c",
+            "import pathlib; pathlib.Path('work.py').write_text('a=1\\n', encoding='utf-8')",
+        ],
+    )
+    assert (
+        client1.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo1),
+                "mission_id": "red",
+                "mission_md": "# Red\n",
+                "roadmap_md": red_roadmap,
+            },
+            headers=_owner_hdr(),
+        ).status_code
+        == 201
+    )
+    mgr1 = app1.state.blackboard_manager
+    svc1: BlackboardWorkerService = app1.state.blackboard_workers
+    run1 = await mgr1.start_run(repo=str(repo1), mission_id="red", item_id="red.1", actor="owner")
+    await svc1.wait_run(run1["run_id"], timeout=15.0)
+    board1 = mgr1.get_board(repo=repo1, mission_id="red")
+    item1 = next(it for it in board1["items"] if it["id"] == "red.1")
+    assert item1["status"] != "branch-green"
+    assert item1["latest_branch_result"]["passed"] is False
+    assert item1["latest_branch_result"]["exit_code"] == 7
+    assert item1["latest_branch_result"]["source"] == "daemon-run"
+
+    # 2. Worker exits non-zero -> fails run cleanly without fabricating branch-green
+    repo2 = _init_git_repo(tmp_path / "repo_crash")
+    app2, client2, _, _ = _make_bb_app(
+        tmp_path / "r2",
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[
+            sys.executable,
+            "-c",
+            "import pathlib, sys; pathlib.Path('half.py').write_text('bad\\n', encoding='utf-8'); sys.exit(2)",
+        ],
+    )
+    assert (
+        client2.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo2),
+                "mission_id": "crash",
+                "mission_md": "# Crash\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "crash.1"),
+            },
+            headers=_owner_hdr(),
+        ).status_code
+        == 201
+    )
+    mgr2 = app2.state.blackboard_manager
+    svc2: BlackboardWorkerService = app2.state.blackboard_workers
+    run2 = await mgr2.start_run(repo=str(repo2), mission_id="crash", item_id="crash.1", actor="owner")
+    await svc2.wait_run(run2["run_id"], timeout=15.0)
+    board2 = mgr2.get_board(repo=repo2, mission_id="crash")
+    item2 = next(it for it in board2["items"] if it["id"] == "crash.1")
+    assert item2["status"] != "branch-green"
+    assert item2.get("latest_branch_result") is None
+
+
+@pytest.mark.asyncio
+async def test_b5_escalate_and_cancel_run_stop_live_worker_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    import asyncio
+
+    repo = _init_git_repo(tmp_path / "repo")
+    app, client, _, _ = _make_bb_app(
+        tmp_path,
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    assert (
+        client.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo),
+                "mission_id": "esc",
+                "mission_md": "# Esc\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "esc.1"),
+            },
+            headers=_owner_hdr(),
+        ).status_code
+        == 201
+    )
+    mgr = app.state.blackboard_manager
+    svc: BlackboardWorkerService = app.state.blackboard_workers
+
+    # 1. Escalate with run_id cancels active worker immediately
+    run1 = await mgr.start_run(repo=str(repo), mission_id="esc", item_id="esc.1", actor="owner")
+    assert run1["run_id"] in svc._tasks
+    await asyncio.sleep(0.15)
+    await mgr.escalate(
+        mission_id="esc",
+        item_id="esc.1",
+        reason="operator stop",
+        evidence="test escalation",
+        actor="owner",
+        run_id=run1["run_id"],
+    )
+    assert run1["run_id"] not in svc._tasks
+    assert run1["run_id"] not in mgr._active_runs
+
+    # 2. Direct cancel_run stops active worker immediately
+    run2 = await mgr.start_run(repo=str(repo), mission_id="esc", item_id="esc.1", actor="owner")
+    assert run2["run_id"] in svc._tasks
+    await asyncio.sleep(0.15)
+    mgr.cancel_run(run_id=run2["run_id"], actor="owner")
+    # Allow the scheduled worker cancellation coroutine to finish
+    for _ in range(40):
+        if run2["run_id"] not in svc._tasks:
+            break
+        await asyncio.sleep(0.05)
+    assert run2["run_id"] not in svc._tasks
+    assert run2["run_id"] not in mgr._active_runs
+
+
+def test_lifecycle_startup_shutdown_and_approval_queues_unwrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    # 1. Auto-start on startup, stop & revoke on shutdown
+    app, _client, store, _ = _make_bb_app(
+        tmp_path / "boot",
+        monkeypatch,
+        pillar_enabled=True,
+        pillar_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    with TestClient(app) as tc:
+        r = tc.get("/api/blackboard/pillars", headers=_owner_hdr())
+        assert r.status_code == 200
+        managed = r.json()["managed"]
+        assert managed["running"] is True
+        pid = managed["pillar_id"]
+        assert pid
+        assert any(d.id == pid and getattr(d, "revoked_at", None) is None for d in store.list_devices())
+    # After shutdown, pillar is stopped and its credential is revoked
+    launcher = app.state.blackboard_pillar_launcher
+    assert launcher.is_running is False
+    assert launcher.pillar_id is None
+    assert all(getattr(d, "revoked_at", None) is not None for d in store.list_devices())
+
+    # 2. Startup skips auto-start when Pause Everything is active
+    pause_state = _pause.PauseState(path=tmp_path / "boot_pause.json")
+    _pause.install(pause_state)
+    try:
+        pause_state.pause(by="owner", reason="paused before boot")
+        app_p, _c, store_p, _ = _make_bb_app(
+            tmp_path / "boot_paused",
+            monkeypatch,
+            pillar_enabled=True,
+            pillar_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+        )
+        with TestClient(app_p):
+            assert getattr(app_p.state, "blackboard_pillar_launcher", None) is None
+            assert store_p.list_devices() == []
+    finally:
+        _pause.install(None)
+
+    # 3. NB3: ApprovalQueues container is unwrapped via worker_queue()
+    from prometheus.permissions.approval_queue import ApprovalQueue, ApprovalQueues
+
+    app_q, client_q, _, _ = _make_bb_app(tmp_path / "aq", monkeypatch)
+    fake_gate = SimpleNamespace()
+    app_q.state.approval_queue = ApprovalQueues(ApprovalQueue(security_gate=fake_gate))  # type: ignore[arg-type]
+    app_q.state.blackboard_manager = None
+    app_q.state.blackboard_workers = None
+    # Trigger _manager() creation via a route
+    repo_q = _init_git_repo(tmp_path / "repo_q")
+    r_mq = client_q.post(
+        "/api/blackboard/missions",
+        json={
+            "repo": str(repo_q),
+            "mission_id": "aqm",
+            "mission_md": "# AQ\n",
+            "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "aqm.1"),
+        },
+        headers=_owner_hdr(),
+    )
+    assert r_mq.status_code == 201, r_mq.text
+    assert hasattr(app_q.state.blackboard_workers._approval_queue, "request_approval")

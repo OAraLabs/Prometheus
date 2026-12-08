@@ -1,23 +1,34 @@
 """Wired Blackboard worker launchers (native confined workers + outside ACP workers).
 
-Connects :meth:`BlackboardManager.start_run` to real isolated worktree execution:
+Connects :meth:`BlackboardManager.start_run` to real isolated worktree execution
+(off by default — requires ``blackboard.workers.enabled: true``):
 
-1. **Worktree isolation (`#1013`):** Every worker runs in its own managed run worktree
+1. **Off-by-default kill switch (B1):** Neither native nor ACP workers launch unless
+   ``blackboard.workers.enabled`` is literally ``True``.
+2. **Worktree isolation (`#1013`):** Every worker runs in its own managed run worktree
    checked out at ``refs/heads/bb/<mission>/<item>/<agent>`` under ``WorktreeManager``
-   caps.
-2. **Required write floor & read-only ``.git``:**
+   caps, recording the branch's ``expected_old_oid`` for CAS advance.
+3. **Required write floor & read-only ``.git``:**
    - Native workers wrap their command through :func:`prepare_blackboard_worker_floor`
      (write floor REQUIRED, ``.git`` + source ``.git/config`` + ``.git/hooks`` read-only).
-   - Outside ACP workers run through :class:`OutsideAgentDriver` (which enforces the
-     Linux ``bwrap`` / macOS F1c Seatbelt floor + read-only ``.git`` + ``acp.private_paths``
-     + ``handoffs.restricted_paths``) AFTER ``BlackboardManager.start_run`` has verified
+   - Outside ACP workers run through :class:`OutsideAgentDriver` (Linux ``bwrap`` /
+     macOS F1c Seatbelt + read-only ``.git`` + ``acp.private_paths`` +
+     ``handoffs.restricted_paths``) AFTER ``BlackboardManager.start_run`` verifies
      the roadmap pin, mission ``allowed_acp_agents``, and ``#1015`` folder-bound egress.
-3. **Stop-before-git invariant:** Every worker's process group is completely terminated
-   and reaped BEFORE any daemon-side ``run_hardened_git`` command touches its worktree.
-4. **Roadmap pin re-check:** Before committing worker output and recording completion,
-   the daemon re-verifies the mission's pinned ``roadmap.json`` + ``mission.md`` digests.
-5. **Pause Everything & shutdown:** Cancels every active worker, terminates its process
-   group, disposes its worktree cleanly, and never auto-restarts on resume.
+4. **Grandchild-safe stop-before-git invariant (B2):** Every worker's process group
+   (leader + any detached grandchildren) is terminated and verified dead via
+   ``_group_alive(pgid)`` BEFORE reaping and BEFORE any daemon-side git runs.
+5. **Hardened CAS finalization (B3):** Verifies bidirectional ``validated_worktree_gitdir``,
+   refuses staged gitlinks (``160000``), ``.gitmodules``, and escaping symlinks (``120000``),
+   advances ``refs/heads/bb/<mission>/<item>/<agent>`` with CAS ``old_oid``, and records
+   the 40-hex commit SHA.
+6. **Honest daemon-run acceptance (B4 / D4):** Never stamps ``branch-green`` from a
+   worker's exit code or hardcoded ``0``; after stopping the worker and verifying the
+   roadmap pin, runs the pinned roadmap item's actual ``acceptance`` command inside a
+   fresh confined sandbox and records its real exit code.
+7. **Cancellation, escalation & Pause Everything (B5):** Stops live workers on
+   ``cancel_run``, ``escalate``, shutdown, and Pause Everything; never commits or
+   advances a cancelled/escalated/paused run; serializes finalize vs worktree disposal.
 """
 
 from __future__ import annotations
@@ -25,7 +36,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import signal
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -34,10 +47,16 @@ from prometheus.blackboard.board import BlackboardError
 from prometheus.blackboard.confinement import (
     BlackboardConfinementRefused,
     ConfinedLaunchSpec,
+    _group_alive,
     prepare_blackboard_worker_floor,
 )
 from prometheus.blackboard.manager import ActiveMissionRun, BlackboardPolicyError
-from prometheus.coding.worktrees import WorktreeCapExceeded, WorktreeManager
+from prometheus.coding.acceptance import read_roadmap_item
+from prometheus.coding.worktrees import (
+    WorktreeCapExceeded,
+    WorktreeManager,
+    validated_worktree_gitdir,
+)
 from prometheus.engine import pause as _pause
 from prometheus.security.git_hardened import (
     HardenedGitError,
@@ -46,6 +65,12 @@ from prometheus.security.git_hardened import (
 )
 
 log = logging.getLogger(__name__)
+
+_MAX_WORKER_OUTPUT_BYTES: int = 2 * 1024 * 1024  # 2 MiB hard output cap (NB4)
+_DEFAULT_WORKER_TIMEOUT_SECONDS: float = 1800.0
+_DEFAULT_ACCEPTANCE_TIMEOUT_SECONDS: float = 300.0
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_WORKER_BRANCH_RE = re.compile(r"^bb/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
 
 
 def blackboard_workers_enabled(config: Mapping[str, Any] | None) -> bool:
@@ -82,33 +107,235 @@ def _native_worker_command(config: Mapping[str, Any] | None) -> tuple[str, ...] 
     return cmd
 
 
-async def _kill_async_process_group(proc: asyncio.subprocess.Process | None) -> None:
-    """Terminate an entire ``start_new_session=True`` async subprocess group cleanly before reaping."""
-    if proc is None or proc.returncode is not None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except OSError:
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            return
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=1.0)
-    except asyncio.TimeoutError:
-        pass
-    if proc.returncode is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+def _native_worker_timeout(config: Mapping[str, Any] | None) -> float:
+    if not isinstance(config, Mapping):
+        return _DEFAULT_WORKER_TIMEOUT_SECONDS
+    bb = config.get("blackboard")
+    nw = bb.get("native_worker") if isinstance(bb, Mapping) else None
+    raw = nw.get("timeout_seconds") if isinstance(nw, Mapping) else None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw)
+    return _DEFAULT_WORKER_TIMEOUT_SECONDS
+
+
+async def _read_bounded_stream(
+    stream: asyncio.StreamReader | None,
+    *,
+    max_bytes: int = _MAX_WORKER_OUTPUT_BYTES,
+) -> bytes:
+    """Read *stream* to EOF while capping retained bytes to prevent OOM DoS."""
+    if stream is None:
+        return b""
+    chunks: list[bytes] = []
+    kept = 0
+    truncated = False
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if kept < max_bytes:
+            take = chunk[: max_bytes - kept]
+            chunks.append(take)
+            kept += len(take)
+            if len(take) < len(chunk):
+                truncated = True
+        else:
+            truncated = True
+    out = b"".join(chunks)
+    if truncated:
+        out += b"\n[output truncated]\n"
+    return out
+
+
+async def _teardown_async_process_group(
+    proc: asyncio.subprocess.Process | None,
+    pgid: int | None,
+    *,
+    grace_seconds: float = 1.0,
+) -> int:
+    """Guarantee an entire process group (leader + grandchildren) is dead BEFORE reaping.
+
+    Shielded from caller cancellation internally so daemon-side git never runs while
+    any worker process or detached grandchild is still alive (B2).
+    """
+    if proc is None and pgid is None:
+        return -1
+    eff_pgid = pgid if pgid is not None else (proc.pid if proc is not None else None)
+
+    async def _do_teardown() -> int:
+        if eff_pgid is not None and _group_alive(eff_pgid):
             try:
-                proc.kill()
-            except ProcessLookupError:
-                return
+                os.killpg(eff_pgid, signal.SIGTERM)
+            except OSError:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+            deadline = time.monotonic() + grace_seconds
+            while time.monotonic() < deadline and _group_alive(eff_pgid):
+                await asyncio.sleep(0.05)
+            if _group_alive(eff_pgid):
+                try:
+                    os.killpg(eff_pgid, signal.SIGKILL)
+                except OSError:
+                    if proc is not None and proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                kill_deadline = time.monotonic() + 1.5
+                while time.monotonic() < kill_deadline and _group_alive(eff_pgid):
+                    await asyncio.sleep(0.05)
+        if proc is not None:
+            if proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+            return int(proc.returncode if proc.returncode is not None else -1)
+        return 0
+
+    task = asyncio.create_task(_do_teardown())
+    was_cancelled = False
+    while not task.done():
         try:
-            await asyncio.wait_for(proc.wait(), timeout=1.5)
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            was_cancelled = True
+            continue
+    code = task.result()
+    if was_cancelled:
+        raise asyncio.CancelledError
+    return code
+
+
+async def _run_confined_subprocess(
+    spec: ConfinedLaunchSpec,
+    *,
+    cwd: Path,
+    stdin_text: str | None = None,
+    timeout_seconds: float = _DEFAULT_ACCEPTANCE_TIMEOUT_SECONDS,
+) -> tuple[int, str]:
+    """Run one confined subprocess with bounded output, timeout, and grandchild-safe teardown."""
+    proc = await asyncio.create_subprocess_exec(
+        *spec.argv,
+        cwd=str(cwd),
+        env=spec.env,
+        stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        start_new_session=True,
+    )
+    pgid = proc.pid
+    output_bytes = b""
+    timed_out = False
+    reader_task = asyncio.create_task(_read_bounded_stream(proc.stdout))
+    try:
+        if stdin_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        try:
+            # Wait for the leader process to exit (polling proc.returncode rather than
+            # awaiting proc.wait(), because asyncio's proc.wait() also waits for stdout/stderr
+            # pipe EOF and would hang if a detached grandchild inherits the pipe!) (B2).
+            deadline = time.monotonic() + timeout_seconds
+            while proc.returncode is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                await asyncio.sleep(min(0.05, remaining))
         except asyncio.TimeoutError:
-            pass
+            timed_out = True
+    finally:
+        # ALWAYS sweep the entire process group (killing any detached grandchildren even when
+        # the leader already exited 0) BEFORE collecting output or running daemon-side git (B2).
+        exit_code = await _teardown_async_process_group(proc, pgid)
+        try:
+            output_bytes = await asyncio.wait_for(reader_task, timeout=2.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+            reader_task.cancel()
+            try:
+                await reader_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+    text = output_bytes.decode("utf-8", errors="replace")
+    if timed_out:
+        return 124, (text + "\n[process timed out]").strip()
+    return exit_code, text
+
+
+def _inspect_staged_entries_safe(
+    *,
+    source_repo: Path,
+    worktree_path: Path,
+    wt_git_dir: Path,
+) -> None:
+    """Refuse staged gitlinks (160000), .gitmodules, or escaping symlinks (120000) (B3)."""
+    diff = run_hardened_git(
+        source_repo,
+        "diff",
+        "--cached",
+        "--raw",
+        "-z",
+        git_dir=wt_git_dir,
+        work_tree=worktree_path,
+    )
+    if diff.returncode != 0:
+        raise BlackboardError(f"failed to inspect staged worker changes: {diff.stderr.strip()}")
+    tokens = diff.stdout.split("\x00")
+    wt_root = worktree_path.resolve()
+    i = 0
+    while i < len(tokens):
+        meta = tokens[i]
+        if not meta:
+            i += 1
+            continue
+        if not meta.startswith(":"):
+            i += 1
+            continue
+        parts = meta[1:].split(" ")
+        if len(parts) < 5 or i + 1 >= len(tokens):
+            break
+        new_mode = parts[1]
+        status = parts[4]
+        path_str = tokens[i + 1]
+        i += 2
+        if status.startswith(("R", "C")) and i < len(tokens):
+            path_str = tokens[i]
+            i += 1
+        if status == "D":
+            continue
+        if new_mode == "160000":
+            raise BlackboardError(f"refusing staged gitlink/submodule entry: {path_str!r}")
+        if Path(path_str).name == ".gitmodules" or path_str == ".gitmodules":
+            raise BlackboardError("refusing staged .gitmodules file from worker")
+        if new_mode == "120000":
+            link_path = wt_root / path_str
+            try:
+                raw_target = os.readlink(link_path)
+            except OSError as exc:
+                raise BlackboardError(f"unreadable staged symlink {path_str!r}: {exc}") from exc
+            if os.path.isabs(raw_target):
+                raise BlackboardError(f"refusing staged absolute symlink {path_str!r} -> {raw_target!r}")
+            resolved = (link_path.parent / raw_target).resolve()
+            try:
+                resolved.relative_to(wt_root)
+            except ValueError as exc:
+                raise BlackboardError(
+                    f"refusing staged symlink escaping worktree: {path_str!r} -> {raw_target!r}"
+                ) from exc
 
 
 def _finalize_worktree_to_branch(
@@ -116,50 +343,100 @@ def _finalize_worktree_to_branch(
     source_repo: Path,
     worktree_path: Path,
     branch: str,
+    expected_old_oid: str,
+    mission_id: str,
     item_id: str,
     acting_agent: str,
-) -> tuple[str, str]:
-    """Commit any worker edits inside *worktree_path* via ``run_hardened_git`` and advance *branch*.
+) -> str:
+    """Commit verified worker edits via ``run_hardened_git`` and CAS-advance *branch* (B3).
 
-    MUST ONLY BE CALLED AFTER the worker's process group has completely exited.
-    Returns ``(commit_sha, tree_sha)``.
+    MUST ONLY BE CALLED AFTER the worker's process group (including grandchildren) is dead.
+    Returns the 40-hex ``commit_sha``.
     """
-    st = run_hardened_git(worktree_path, "status", "--porcelain")
+    if not _WORKER_BRANCH_RE.fullmatch(branch) or branch.endswith("/integrate"):
+        raise BlackboardError(f"refusing to advance invalid worker branch: {branch!r}")
+    if not branch.startswith(f"bb/{mission_id}/{item_id}/"):
+        raise BlackboardError(
+            f"worker branch {branch!r} does not match mission={mission_id!r} item={item_id!r}"
+        )
+    if not _HEX40_RE.fullmatch(expected_old_oid):
+        raise BlackboardError(f"invalid expected_old_oid for CAS branch update: {expected_old_oid!r}")
+
+    wt_git_dir = validated_worktree_gitdir(source_repo, worktree_path)
+    if wt_git_dir is None:
+        raise BlackboardError(f"worker worktree failed bidirectional gitdir verification: {worktree_path}")
+
+    st = run_hardened_git(
+        source_repo,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+        git_dir=wt_git_dir,
+        work_tree=worktree_path,
+    )
     if st.returncode != 0:
         raise BlackboardError(f"failed to inspect worker worktree status: {st.stderr.strip()}")
     if st.stdout.strip():
-        add = run_hardened_git(worktree_path, "add", "-A")
+        add = run_hardened_git(
+            source_repo,
+            "add",
+            "-A",
+            git_dir=wt_git_dir,
+            work_tree=worktree_path,
+        )
         if add.returncode != 0:
             raise BlackboardError(f"failed to stage worker changes: {add.stderr.strip()}")
-        commit = run_hardened_git(
-            worktree_path,
-            "-c",
-            "user.name=Prometheus Blackboard Worker",
-            "-c",
-            "user.email=blackboard-worker@prometheus.local",
-            "commit",
-            "--no-verify",
-            "-m",
-            f"blackboard({item_id}): worker output from {acting_agent}",
+        _inspect_staged_entries_safe(
+            source_repo=source_repo,
+            worktree_path=worktree_path,
+            wt_git_dir=wt_git_dir,
         )
-        if commit.returncode != 0:
-            raise BlackboardError(f"failed to commit worker changes: {commit.stderr.strip()}")
+        has_staged = run_hardened_git(
+            source_repo,
+            "diff",
+            "--cached",
+            "--quiet",
+            git_dir=wt_git_dir,
+            work_tree=worktree_path,
+        )
+        if has_staged.returncode == 1:
+            commit = run_hardened_git(
+                source_repo,
+                "-c",
+                "user.name=Prometheus Blackboard Worker",
+                "-c",
+                "user.email=blackboard-worker@prometheus.local",
+                "commit",
+                "--no-verify",
+                "-m",
+                f"blackboard({item_id}): worker output from {acting_agent}",
+                git_dir=wt_git_dir,
+                work_tree=worktree_path,
+            )
+            if commit.returncode != 0:
+                raise BlackboardError(f"failed to commit worker changes: {commit.stderr.strip()}")
 
-    rev_head = run_hardened_git(worktree_path, "rev-parse", "--verify", "HEAD")
+    rev_head = run_hardened_git(
+        source_repo,
+        "rev-parse",
+        "--verify",
+        "HEAD",
+        git_dir=wt_git_dir,
+        work_tree=worktree_path,
+    )
     if rev_head.returncode != 0:
         raise BlackboardError(f"failed to resolve worker HEAD: {rev_head.stderr.strip()}")
     commit_sha = rev_head.stdout.strip()
-
-    rev_tree = run_hardened_git(worktree_path, "rev-parse", "--verify", "HEAD^{tree}")
-    if rev_tree.returncode != 0:
-        raise BlackboardError(f"failed to resolve worker tree SHA: {rev_tree.stderr.strip()}")
-    tree_sha = rev_tree.stdout.strip()
+    if not _HEX40_RE.fullmatch(commit_sha):
+        raise BlackboardError(f"unexpected non-40-hex commit SHA: {commit_sha!r}")
 
     branch_ref = f"refs/heads/{branch}"
-    upd = run_hardened_git(source_repo, "update-ref", branch_ref, commit_sha)
+    # CAS update-ref with expected_old_oid so concurrent runs / tampering cannot clobber the branch.
+    upd = run_hardened_git(source_repo, "update-ref", branch_ref, commit_sha, expected_old_oid)
     if upd.returncode != 0:
-        raise BlackboardError(f"failed to advance worker branch {branch}: {upd.stderr.strip()}")
-    return commit_sha, tree_sha
+        raise BlackboardError(f"CAS update-ref failed for worker branch {branch}: {upd.stderr.strip()}")
+    return commit_sha
 
 
 class BlackboardWorkerService:
@@ -204,26 +481,42 @@ class BlackboardWorkerService:
         from prometheus.acp.client.registry import current_acp_private_paths
 
         raw_hcfg = config.get("handoffs")
+        if raw_hcfg is not None and not isinstance(raw_hcfg, Mapping):
+            raise BlackboardConfinementRefused("handoffs section in config must be a mapping")
         hcfg = raw_hcfg if isinstance(raw_hcfg, Mapping) else {}
         raw_rpaths = hcfg.get("restricted_paths")
-        restricted = (
-            tuple(str(p) for p in raw_rpaths if isinstance(p, str) and p.strip())
-            if isinstance(raw_rpaths, (list, tuple))
-            else ()
-        )
-        if not restricted:
+        if raw_rpaths is None or raw_rpaths == []:
             return None
+        if isinstance(raw_rpaths, (str, bytes)) or not isinstance(raw_rpaths, (list, tuple)):
+            raise BlackboardConfinementRefused(
+                "handoffs.restricted_paths must be a list of non-empty path strings"
+            )
+        if not all(isinstance(p, str) and p.strip() for p in raw_rpaths):
+            raise BlackboardConfinementRefused(
+                "handoffs.restricted_paths entries must be non-empty path strings"
+            )
+        restricted = tuple(p.strip() for p in raw_rpaths)
         try:
             base_private = current_acp_private_paths()
         except ValueError as exc:
             raise BlackboardConfinementRefused(f"invalid acp.private_paths in config: {exc}") from exc
         return (*base_private, *restricted)
 
-    def _create_worker_worktree(self, active: ActiveMissionRun) -> tuple[Path, WorktreeManager, Path]:
+    def _create_worker_worktree(
+        self, active: ActiveMissionRun
+    ) -> tuple[Path, WorktreeManager, Path, str]:
         try:
             source_repo = validate_confined_git_repo(active.repo)
         except HardenedGitError as exc:
             raise BlackboardError(f"invalid git repository for worker run: {exc}") from exc
+
+        branch_ref = f"refs/heads/{active.branch}"
+        rev = run_hardened_git(source_repo, "rev-parse", "--verify", "--quiet", "--end-of-options", branch_ref)
+        if rev.returncode != 0:
+            raise BlackboardError(f"worker branch ref not found: {active.branch!r}")
+        expected_old_oid = rev.stdout.strip()
+        if not _HEX40_RE.fullmatch(expected_old_oid):
+            raise BlackboardError(f"unexpected branch tip OID for {active.branch!r}: {expected_old_oid!r}")
 
         wt_mgr = WorktreeManager(source_repo, self._worktree_base_for(source_repo))
         try:
@@ -232,7 +525,7 @@ class BlackboardWorkerService:
                 owner_id=active.run_id,
                 name=f"bb-{active.run_id}",
                 branch=None,
-                start_point=f"refs/heads/{active.branch}",
+                start_point=expected_old_oid,
             )
         except WorktreeCapExceeded as exc:
             raise BlackboardError(str(exc)) from exc
@@ -240,7 +533,49 @@ class BlackboardWorkerService:
             raise BlackboardError(f"failed to create blackboard worker worktree: {exc}") from exc
         wt_path = Path(wt_rec.path)
         active.worktree_path = str(wt_path)
-        return source_repo, wt_mgr, wt_path
+        return source_repo, wt_mgr, wt_path, expected_old_oid
+
+    async def _run_confined_branch_acceptance(
+        self,
+        *,
+        source_repo: Path,
+        wt_path: Path,
+        mission_id: str,
+        item_id: str,
+        expected_roadmap_sha256: str,
+        board_ref: str,
+    ) -> tuple[int, str]:
+        """Run the pinned roadmap item's actual ``acceptance`` command inside a fresh confined floor (B4)."""
+        item = read_roadmap_item(
+            source_repo,
+            mission=mission_id,
+            item_id=item_id,
+            board_ref=board_ref,
+            expected_roadmap_sha256=expected_roadmap_sha256,
+        )
+        acceptance = item.get("acceptance")
+        if isinstance(acceptance, dict):
+            raw_cmd = acceptance.get("command")
+        elif isinstance(acceptance, str):
+            raw_cmd = acceptance
+        else:
+            raw_cmd = None
+        acc_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
+        if not acc_cmd:
+            raise BlackboardError(f"roadmap item {item_id!r} has an empty acceptance command")
+        acc_spec = prepare_blackboard_worker_floor(
+            ["/bin/sh", "-c", acc_cmd],
+            worktree=wt_path,
+        )
+        try:
+            return await _run_confined_subprocess(
+                acc_spec,
+                cwd=wt_path,
+                stdin_text=None,
+                timeout_seconds=_DEFAULT_ACCEPTANCE_TIMEOUT_SECONDS,
+            )
+        finally:
+            acc_spec.cleanup()
 
     async def _finalize_and_complete(
         self,
@@ -248,38 +583,55 @@ class BlackboardWorkerService:
         active: ActiveMissionRun,
         source_repo: Path,
         wt_path: Path,
-        exit_code: int,
-        output: str,
-        source_label: str,
+        expected_old_oid: str,
+        finalize_lock: asyncio.Lock,
     ) -> None:
         mgr = self._manager_provider() if self._manager_provider is not None else None
         if mgr is None:
             return
-        if _pause.current() is not None:
-            return
-        # Re-verify pinned roadmap before committing worker output & recording acceptance.
-        await mgr._verify_pin_or_escalate(
-            repo=source_repo,
-            mission_id=active.mission_id,
-            item_id=active.item_id,
-            action="complete_run",
-            actor=active.acting_agent,
-        )
-        _commit_sha, tree_sha = await asyncio.to_thread(
-            _finalize_worktree_to_branch,
-            source_repo=source_repo,
-            worktree_path=wt_path,
-            branch=active.branch,
-            item_id=active.item_id,
-            acting_agent=active.acting_agent,
-        )
-        if active.run_id in getattr(mgr, "_active_runs", {}):
+        async with finalize_lock:
+            # B5: Never commit/advance a cancelled, escalated, or paused run.
+            if _pause.current() is not None or active.run_id not in getattr(mgr, "_active_runs", {}):
+                return
+            pin = await mgr._verify_pin_or_escalate(
+                repo=source_repo,
+                mission_id=active.mission_id,
+                item_id=active.item_id,
+                action="complete_run",
+                actor=active.acting_agent,
+            )
+            if _pause.current() is not None or active.run_id not in getattr(mgr, "_active_runs", {}):
+                return
+            commit_sha = await asyncio.to_thread(
+                _finalize_worktree_to_branch,
+                source_repo=source_repo,
+                worktree_path=wt_path,
+                branch=active.branch,
+                expected_old_oid=expected_old_oid,
+                mission_id=active.mission_id,
+                item_id=active.item_id,
+                acting_agent=active.acting_agent,
+            )
+            if _pause.current() is not None or active.run_id not in getattr(mgr, "_active_runs", {}):
+                return
+            # B4 / D4: Always run the pinned roadmap item's REAL acceptance command in a fresh
+            # confined sandbox on the committed tree rather than fabricating branch-green.
+            acc_exit, acc_output = await self._run_confined_branch_acceptance(
+                source_repo=source_repo,
+                wt_path=wt_path,
+                mission_id=active.mission_id,
+                item_id=active.item_id,
+                expected_roadmap_sha256=pin.roadmap_sha256,
+                board_ref=getattr(mgr, "_board_ref", "refs/blackboard"),
+            )
+            if _pause.current() is not None or active.run_id not in getattr(mgr, "_active_runs", {}):
+                return
             mgr.complete_run(
                 run_id=active.run_id,
-                tree_sha=tree_sha,
-                exit_code=exit_code,
-                output=output,
-                source=source_label,
+                tree_sha=commit_sha,
+                exit_code=acc_exit,
+                output=acc_output,
+                source="daemon-run",
             )
 
     async def launch_native(self, active: ActiveMissionRun, task_md: str) -> dict[str, Any]:
@@ -288,16 +640,19 @@ class BlackboardWorkerService:
             raise BlackboardError("paused: refusing to launch native worker while Pause Everything is active")
 
         cfg = self._config_provider() or {}
-        cmd = _native_worker_command(cfg)
-        workers_on = blackboard_workers_enabled(cfg)
-        if cmd is None and self._native_runner_factory is None:
-            if workers_on:
-                raise BlackboardConfinementRefused(
-                    "blackboard.workers.enabled is true but blackboard.native_worker.command is not configured"
-                )
+        # B1: hard off-by-default kill switch unless blackboard.workers.enabled is literally True.
+        if not blackboard_workers_enabled(cfg):
             return {"wired": False, "status": "claim_only"}
 
-        source_repo, wt_mgr, wt_path = await asyncio.to_thread(self._create_worker_worktree, active)
+        cmd = _native_worker_command(cfg)
+        if cmd is None and self._native_runner_factory is None:
+            raise BlackboardConfinementRefused(
+                "blackboard.workers.enabled is true but blackboard.native_worker.command is not configured"
+            )
+
+        source_repo, wt_mgr, wt_path, expected_old_oid = await asyncio.to_thread(
+            self._create_worker_worktree, active
+        )
         spec: ConfinedLaunchSpec | None = None
         if cmd is not None:
             try:
@@ -320,53 +675,57 @@ class BlackboardWorkerService:
             await asyncio.to_thread(wt_mgr.dispose, active.run_id, disposition="run_end")
             raise BlackboardError("paused: daemon paused before native worker started")
 
-        proc_box: dict[str, asyncio.subprocess.Process | None] = {"proc": None}
+        finalize_lock = asyncio.Lock()
         disposed = False
+        timeout_s = _native_worker_timeout(cfg)
 
         async def _stop_and_dispose() -> None:
             nonlocal disposed
-            if proc_box["proc"] is not None:
-                await _kill_async_process_group(proc_box["proc"])
-                proc_box["proc"] = None
-            if spec is not None:
-                spec.cleanup()
-            if not disposed:
-                disposed = True
-                try:
-                    await asyncio.to_thread(wt_mgr.dispose, active.run_id, disposition="run_end")
-                except Exception:  # noqa: BLE001
-                    log.debug("native worker worktree disposal failed for %s", active.run_id, exc_info=True)
+            async with finalize_lock:
+                if spec is not None:
+                    spec.cleanup()
+                if not disposed:
+                    disposed = True
+                    try:
+                        await asyncio.to_thread(wt_mgr.dispose, active.run_id, disposition="run_end")
+                    except Exception:  # noqa: BLE001
+                        log.debug("native worker worktree disposal failed for %s", active.run_id, exc_info=True)
 
         async def _run_native() -> None:
             try:
                 if self._native_runner_factory is not None:
-                    exit_code, output = await self._native_runner_factory(active, wt_path, task_md)
+                    worker_exit, _worker_out = await self._native_runner_factory(active, wt_path, task_md)
                 else:
                     assert spec is not None
-                    proc = await asyncio.create_subprocess_exec(
-                        *spec.argv,
-                        cwd=str(wt_path),
-                        env=spec.env,
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                        start_new_session=True,
+                    worker_exit, _worker_out = await _run_confined_subprocess(
+                        spec,
+                        cwd=wt_path,
+                        stdin_text=task_md,
+                        timeout_seconds=timeout_s,
                     )
-                    proc_box["proc"] = proc
-                    out_bytes, _ = await proc.communicate(input=task_md.encode("utf-8"))
-                    exit_code = int(proc.returncode or 0)
-                    output = out_bytes.decode("utf-8", errors="replace")
-                    # Guarantee process group is completely dead before daemon-side git touches worktree.
-                    await _kill_async_process_group(proc)
-                    proc_box["proc"] = None
+                # B4: a crashing / failing worker process must fail the run, never record acceptance.
+                if worker_exit != 0:
+                    log.warning(
+                        "blackboard native worker %s exited with non-zero code %d",
+                        active.run_id,
+                        worker_exit,
+                    )
+                    mgr = self._manager_provider() if self._manager_provider is not None else None
+                    if mgr is not None and active.run_id in getattr(mgr, "_active_runs", {}):
+                        mgr.cancel_run(
+                            run_id=active.run_id,
+                            actor="daemon:worker",
+                            reason="failed",
+                            notify_worker=False,
+                        )
+                    return
 
                 await self._finalize_and_complete(
                     active=active,
                     source_repo=source_repo,
                     wt_path=wt_path,
-                    exit_code=exit_code,
-                    output=output,
-                    source_label="daemon-run",
+                    expected_old_oid=expected_old_oid,
+                    finalize_lock=finalize_lock,
                 )
             except asyncio.CancelledError:
                 raise
@@ -374,7 +733,12 @@ class BlackboardWorkerService:
                 log.warning("blackboard native worker %s failed: %s", active.run_id, exc)
                 mgr = self._manager_provider() if self._manager_provider is not None else None
                 if mgr is not None and active.run_id in getattr(mgr, "_active_runs", {}):
-                    mgr.cancel_run(run_id=active.run_id, actor="daemon:worker", reason="failed")
+                    mgr.cancel_run(
+                        run_id=active.run_id,
+                        actor="daemon:worker",
+                        reason="failed",
+                        notify_worker=False,
+                    )
             finally:
                 await _stop_and_dispose()
                 self._tasks.pop(active.run_id, None)
@@ -400,25 +764,26 @@ class BlackboardWorkerService:
             raise BlackboardError("paused: refusing to launch ACP worker while Pause Everything is active")
 
         cfg = self._config_provider() or {}
-        workers_on = blackboard_workers_enabled(cfg)
-        agent_name = active.acp_agent or ""
+        # B1: hard off-by-default kill switch unless blackboard.workers.enabled is literally True.
+        if not blackboard_workers_enabled(cfg):
+            return {"wired": False, "status": "claim_only"}
 
+        agent_name = active.acp_agent or ""
         from prometheus.acp.client.registry import UnknownAgent, registry_from_config, resolve
 
         reg = registry_from_config(cfg)
         if agent_name not in reg and self._acp_driver_factory is None:
-            if workers_on:
-                raise BlackboardPolicyError(
-                    f"acp_agent {agent_name!r} is not registered in acp.clients"
-                )
-            return {"wired": False, "status": "claim_only"}
-
+            raise BlackboardPolicyError(
+                f"acp_agent {agent_name!r} is not registered in acp.clients"
+            )
         try:
             agent_spec = resolve(reg, agent_name) if agent_name in reg else None
         except UnknownAgent as exc:
             raise BlackboardPolicyError(str(exc)) from exc
 
-        source_repo, wt_mgr, wt_path = await asyncio.to_thread(self._create_worker_worktree, active)
+        source_repo, wt_mgr, wt_path, expected_old_oid = await asyncio.to_thread(
+            self._create_worker_worktree, active
+        )
 
         try:
             if self._acp_driver_factory is not None:
@@ -444,6 +809,7 @@ class BlackboardWorkerService:
             await asyncio.to_thread(wt_mgr.dispose, active.run_id, disposition="run_end")
             raise BlackboardError("paused: daemon paused before ACP worker started")
 
+        finalize_lock = asyncio.Lock()
         close_task: asyncio.Task[Any] | None = None
         disposed = False
 
@@ -472,23 +838,19 @@ class BlackboardWorkerService:
             nonlocal disposed
             # Always stop the outside agent's process group BEFORE any daemon-side git runs.
             await _close_driver()
-            if not disposed:
-                disposed = True
-                try:
-                    await asyncio.to_thread(wt_mgr.dispose, active.run_id, disposition="run_end")
-                except Exception:  # noqa: BLE001
-                    log.debug("ACP worker worktree disposal failed for %s", active.run_id, exc_info=True)
+            async with finalize_lock:
+                if not disposed:
+                    disposed = True
+                    try:
+                        await asyncio.to_thread(wt_mgr.dispose, active.run_id, disposition="run_end")
+                    except Exception:  # noqa: BLE001
+                        log.debug("ACP worker worktree disposal failed for %s", active.run_id, exc_info=True)
 
         async def _run_acp() -> None:
             try:
                 sid = await driver.start(session_id=f"blackboard:{active.run_id}")
-                reply_text = ""
                 if hasattr(driver, "prompt"):
-                    res = await driver.prompt(task_md)
-                    if isinstance(res, str):
-                        reply_text = res
-                    elif res is not None:
-                        reply_text = str(getattr(res, "text", None) or getattr(res, "stop_reason", "") or "")
+                    await driver.prompt(task_md)
                 _ = sid
                 # Stop the outside agent's process group COMPLETELY before any daemon-side git!
                 await _close_driver(propagate_cancel=True)
@@ -496,9 +858,8 @@ class BlackboardWorkerService:
                     active=active,
                     source_repo=source_repo,
                     wt_path=wt_path,
-                    exit_code=0,
-                    output=reply_text,
-                    source_label="agent-report",
+                    expected_old_oid=expected_old_oid,
+                    finalize_lock=finalize_lock,
                 )
             except asyncio.CancelledError:
                 raise
@@ -506,7 +867,12 @@ class BlackboardWorkerService:
                 log.warning("blackboard ACP worker %s failed: %s", active.run_id, exc)
                 mgr = self._manager_provider() if self._manager_provider is not None else None
                 if mgr is not None and active.run_id in getattr(mgr, "_active_runs", {}):
-                    mgr.cancel_run(run_id=active.run_id, actor="daemon:worker", reason="failed")
+                    mgr.cancel_run(
+                        run_id=active.run_id,
+                        actor="daemon:worker",
+                        reason="failed",
+                        notify_worker=False,
+                    )
             finally:
                 await _stop_and_dispose()
                 self._tasks.pop(active.run_id, None)
@@ -541,7 +907,7 @@ class BlackboardWorkerService:
         task = self._tasks.pop(run_id, None)
         closer = self._closers.pop(run_id, None)
         found = task is not None or closer is not None
-        if task is not None and not task.done():
+        if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
             try:
                 await task

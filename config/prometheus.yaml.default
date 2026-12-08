@@ -1770,10 +1770,12 @@ blackboard:
   # Optional list of allowed repository root paths for /api/blackboard/*.
   # Empty means any confined git repo accepted by validate_confined_git_repo().
   allowed_repos: []
-  # Confined local Blackboard pillar subprocess (off by default).
-  # When enabled alongside routes.enabled, BlackboardPillarLauncher self-mints a
-  # revocable D22 token into a 0600 scratch file (never displayed or logged) and
-  # revokes it automatically on stop, restart, shutdown, and Pause Everything.
+  # Confined local Blackboard pillar subprocess (auto-start on boot is off by
+  # default; set enabled: true alongside routes.enabled to auto-start on daemon
+  # startup. Owners can also start/stop on demand via POST /api/blackboard/pillars/start|stop
+  # once command is configured). BlackboardPillarLauncher self-mints a revocable
+  # D22 token into a 0600 scratch file (never displayed or logged) and revokes
+  # it automatically on stop, restart, shutdown, and Pause Everything.
   pillar:
     enabled: false
     name: blackboard-pillar
@@ -1784,6 +1786,7 @@ blackboard:
     enabled: false
   native_worker:
     command: []
+    timeout_seconds: 1800
 
 evals:
   results_dir: "~/.prometheus/eval_results"
