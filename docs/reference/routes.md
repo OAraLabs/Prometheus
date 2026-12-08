@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 178 paths
+## Daemon app — 182 paths
 
 | Path | Methods |
 |---|---|
@@ -35,6 +35,10 @@ one is the explanation.
 | `/api/blackboard/pillars` | POST |
 | `/api/blackboard/pillars/{pillar_id}` | DELETE |
 | `/api/blackboard/run` | POST |
+| `/api/bots` | GET |
+| `/api/bots/reload` | POST |
+| `/api/bots/{bot_id}` | GET |
+| `/api/bots/{bot_id}/grants` | DELETE |
 | `/api/chat` | POST |
 | `/api/chat-project-suggestions` | GET |
 | `/api/chat-projects` | GET, POST |
