@@ -557,6 +557,20 @@ def create_app(
                 from prometheus.web.route_access import is_blackboard_pillar_allowed
 
                 if _req_plat == "pillar:blackboard" and is_blackboard_pillar_allowed(request.method, path):
+                    # Defense in depth: refuse any managed pillar token whose subprocess is no longer running.
+                    _bb_launcher = getattr(app.state, "blackboard_pillar_launcher", None)
+                    if (
+                        _bb_launcher is not None
+                        and getattr(_bb_launcher, "owns_pillar_id", lambda _pid: False)(identity.id)
+                        and not getattr(_bb_launcher, "is_running", False)
+                    ):
+                        return JSONResponse(
+                            status_code=401,
+                            content={
+                                "error": "pillar_not_running",
+                                "detail": "Managed Blackboard pillar subprocess is no longer running",
+                            },
+                        )
                     return await call_next(request)
                 return JSONResponse(status_code=403, content={
                     "error": "pillar_scope_refused",

@@ -26,11 +26,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -175,7 +177,13 @@ def _require_floor_available(context_label: str) -> None:
         )
 
 
-def _collect_hidden_targets() -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
+_GIT_SECRET_LINE_RE = re.compile(r"^\s*(extraheader|password|token)\s*=", re.IGNORECASE)
+
+
+def _collect_hidden_targets(
+    extra_private_paths: Sequence[str | Path] = (),
+) -> tuple[tuple[Path, ...], tuple[Path, ...], tuple[Path, ...]]:
     from prometheus.acp.client.driver import (
         _outside_agent_hidden_targets,
         current_acp_private_paths,
@@ -186,12 +194,197 @@ def _collect_hidden_targets() -> tuple[tuple[Path, ...], tuple[Path, ...], tuple
         raw_private = list(current_acp_private_paths())
     except Exception as exc:  # noqa: BLE001
         raise BlackboardConfinementRefused(f"invalid acp.private_paths in config: {exc}") from exc
+    for ep in extra_private_paths:
+        s = str(ep).strip()
+        if s and s not in raw_private:
+            raw_private.append(s)
     validated_private, err = validate_private_paths(raw_private)
     if err or validated_private is None:
         raise BlackboardConfinementRefused(f"invalid acp.private_paths: {err or 'invalid value'}")
     private_objs = tuple(Path(p) for p in validated_private)
     hidden_dirs, hidden_files = _outside_agent_hidden_targets(private_objs)
     return private_objs, hidden_dirs, hidden_files
+
+
+def _symlink_hops(path: Path) -> list[Path]:
+    """Return all intermediate symlink paths traversed when resolving *path*."""
+    out: list[Path] = []
+    cur = path
+    seen: set[str] = set()
+    for _ in range(16):
+        s = str(cur)
+        if s in seen:
+            break
+        seen.add(s)
+        acc = Path(cur.anchor) if cur.is_absolute() else Path(".")
+        jumped = False
+        parts = cur.parts[1:] if cur.is_absolute() else cur.parts
+        for part in parts:
+            acc = acc / part
+            if acc.is_symlink():
+                if acc not in out:
+                    out.append(acc)
+                try:
+                    target = os.readlink(acc)
+                except OSError:
+                    return out
+                rest = cur.relative_to(acc)
+                nxt = (acc.parent / target) if not os.path.isabs(target) else Path(target)
+                cur = nxt / rest if str(rest) != "." else nxt
+                jumped = True
+                break
+        if not jumped:
+            break
+    return out
+
+
+def _toolchain_read_targets(
+    argv: Sequence[str],
+    *,
+    deny_roots: Sequence[Path] = (),
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Collect minimal read-only toolchain dirs & files needed to execute *argv*.
+
+    Never allows ``/``, ``$HOME``, ``/Users``, ``/tmp``, ``source_repo``,
+    ``worktree_base_dir``, or any hidden directory.
+    """
+    home_res = Path.home().resolve()
+    blocked_exact = {
+        Path("/"),
+        home_res,
+        Path("/Users"),
+        Path("/Volumes"),
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/var/tmp"),
+        Path("/private/var/tmp"),
+    }
+    deny_resolved: list[Path] = []
+    for dr in deny_roots:
+        try:
+            deny_resolved.append(Path(dr).expanduser().resolve())
+        except OSError:
+            pass
+
+    def _safe_dir(p: Path) -> bool:
+        try:
+            res = p.expanduser().resolve()
+        except OSError:
+            return False
+        if not res.is_dir() or res in blocked_exact:
+            return False
+        for dr in deny_resolved:
+            if res == dr or res.is_relative_to(dr) or dr.is_relative_to(res):
+                return False
+        return True
+
+    read_dirs: list[Path] = []
+    read_files: list[Path] = []
+
+    def _add_dir(p: Path) -> None:
+        if _safe_dir(p):
+            res = p.expanduser().resolve()
+            if res not in read_dirs:
+                read_dirs.append(res)
+
+    def _add_file(p: Path) -> None:
+        try:
+            res = p.expanduser().resolve()
+        except OSError:
+            return
+        if not res.is_file():
+            return
+        for dr in deny_resolved:
+            if res == dr or res.is_relative_to(dr):
+                return
+        if res not in read_files:
+            read_files.append(res)
+        for hop in _symlink_hops(p):
+            if hop not in read_files:
+                read_files.append(hop)
+
+    # Include active Python prefix/base_prefix (e.g. .venv and uv-managed CPython)
+    # so both venv-launched workers and acceptance commands can import stdlib/packages
+    # WITHOUT exposing the enclosing repo or $HOME.
+    for py_root in (sys.prefix, sys.base_prefix):
+        if py_root:
+            _add_dir(Path(py_root))
+    for py_exe in (sys.executable,):
+        if py_exe:
+            for hop in _symlink_hops(Path(py_exe)):
+                if hop not in read_files:
+                    read_files.append(hop)
+
+    if argv:
+        exe_raw = argv[0]
+        exe_found = exe_raw if os.path.isabs(exe_raw) else shutil.which(exe_raw)
+        if exe_found:
+            exe_p = Path(exe_found)
+            _add_file(exe_p)
+            # If exe lives in a dedicated toolchain bin dir (e.g. <venv>/bin/tool),
+            # expose its toolchain prefix (<venv>) only if it passes _safe_dir.
+            if exe_p.parent.name == "bin":
+                _add_dir(exe_p.parent.parent)
+                try:
+                    real_exe = exe_p.resolve()
+                    if real_exe.parent.name == "bin":
+                        _add_dir(real_exe.parent.parent)
+                except OSError:
+                    pass
+        # Allow any explicit script file path passed on argv (file only, never parent dir).
+        for arg in argv[1:]:
+            if not arg or arg.startswith("-") or "\n" in arg or len(arg) > 512:
+                continue
+            cand = Path(arg)
+            if cand.is_absolute() and cand.exists() and cand.is_file():
+                _add_file(cand)
+
+    return tuple(read_dirs), tuple(read_files)
+
+
+def _sanitize_git_config_text(raw: str) -> str:
+    """Strip URL userinfo credentials and auth header lines from a git config file."""
+    cleaned_lines: list[str] = []
+    for line in raw.splitlines():
+        if _GIT_SECRET_LINE_RE.match(line):
+            continue
+        cleaned_lines.append(_URL_USERINFO_RE.sub(r"\1", line))
+    return "\n".join(cleaned_lines) + ("\n" if cleaned_lines else "")
+
+
+def _build_sanitized_git_config_replacements(
+    git_ro_files: Sequence[Path],
+    scratch_dir: Path,
+) -> tuple[tuple[tuple[Path, Path], ...], tuple[Path, ...]]:
+    """For each pinned ``.git/config`` file, prepare a userinfo-stripped replacement.
+
+    Returns ``(file_replacements_for_linux, hidden_config_files_for_macos)``.
+    On Linux ``bwrap`` binds the sanitized read-only copy over ``.git/config``.
+    On macOS Seatbelt (which has no file bind-mounts), ``.git/config`` is added
+    to ``hidden_files`` so credentials in remote URLs or headers are never readable.
+    """
+    replacements: list[tuple[Path, Path]] = []
+    hidden_on_macos: list[Path] = []
+    idx = 0
+    for fpath in git_ro_files:
+        if fpath.name not in ("config", "config.worktree"):
+            continue
+        if not fpath.is_file():
+            continue
+        hidden_on_macos.append(fpath)
+        if sys.platform != "darwin":
+            try:
+                raw = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            sanitized = _sanitize_git_config_text(raw)
+            out_path = scratch_dir / f"git_config_sanitized_{idx}"
+            idx += 1
+            fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(sanitized)
+            replacements.append((out_path, fpath))
+    return tuple(replacements), tuple(hidden_on_macos)
 
 
 def _find_parent_git_root(path: Path) -> Path | None:
@@ -207,24 +400,41 @@ def prepare_blackboard_worker_floor(
     worktree: str | Path,
     extra_writable: Sequence[Path] = (),
     extra_env: dict[str, str] | None = None,
+    extra_private_paths: Sequence[str | Path] = (),
+    source_repo: Path | None = None,
+    worktree_base_dir: Path | None = None,
+    allow_network: bool = False,
+    strict_read_allowlist: bool = True,
 ) -> ConfinedLaunchSpec:
-    """Wrap a Blackboard worker (native or ACP) in the write floor with read-only ``.git``.
+    """Wrap a Blackboard worker (native or acceptance) in a deny-by-default confinement floor.
 
-    Fails closed (:class:`BlackboardConfinementRefused`) if the write floor is
-    unavailable, if macOS launch-env secrets are present, if ``worktree`` is not
-    a git repository/worktree root, or if ``.git`` is a symlink / malformed pointer.
+    Enforces:
+    - Required write floor (writable ONLY inside *worktree* + private scratch).
+    - Read-only ``.git`` pins (with ``.git/config`` sanitized on Linux and hidden on macOS).
+    - Deny-by-default reads (``strict_read_allowlist=True``): worker sees ONLY its own
+      worktree, OS/toolchain roots, and pinned gitdir — NEVER owner checkout, sibling repos,
+      sibling worktrees, ``$HOME``, or ``handoffs.restricted_paths``.
+    - Network OFF by default (``allow_network=False`` -> Linux ``--unshare-net`` / macOS
+      ``(deny network*)``); enabled ONLY when a mission explicitly opts in.
     """
     if not argv or not all(isinstance(a, str) and a and "\x00" not in a for a in argv):
         raise BlackboardConfinementRefused("worker argv must be a non-empty sequence of strings")
 
     sanitized_extra = _sanitize_extra_env(extra_env)
     _require_floor_available("blackboard worker")
-    private_objs, hidden_dirs, hidden_files = _collect_hidden_targets()
+    private_objs, hidden_dirs, hidden_files = _collect_hidden_targets(
+        extra_private_paths=extra_private_paths,
+    )
 
     from prometheus.acp.client.driver import _outside_agent_git_pins, _validate_cwd
+    from prometheus.permissions.confinement import _path_is_relative_to
 
     try:
-        resolved_wt = _validate_cwd(worktree, private_paths=private_objs)
+        resolved_wt = _validate_cwd(
+            worktree,
+            private_paths=private_objs,
+            allow_rebind_under=worktree_base_dir,
+        )
     except Exception as exc:  # noqa: BLE001
         raise BlackboardConfinementRefused(str(exc)) from exc
 
@@ -282,22 +492,52 @@ def prepare_blackboard_worker_floor(
     git_ro_files = tuple(ro_files_merged)
 
     is_macos = sys.platform == "darwin"
-    scratch: Path | None = None
-    if is_macos:
-        scratch = Path(os.path.realpath(tempfile.mkdtemp(prefix="prom-bot-tmp-bbw-")))
-        os.chmod(scratch, 0o700)
+    scratch = Path(os.path.realpath(tempfile.mkdtemp(prefix="prom-bot-tmp-bbw-")))
+    os.chmod(scratch, 0o700)
     try:
+        file_replacements, macos_hidden_git_configs = _build_sanitized_git_config_replacements(
+            git_ro_files, scratch
+        )
+        eff_hidden_files = list(hidden_files)
+        if is_macos:
+            for cfg_f in macos_hidden_git_configs:
+                if cfg_f not in eff_hidden_files:
+                    eff_hidden_files.append(cfg_f)
+
+        deny_roots: list[Path] = [*hidden_dirs]
+        if source_repo is not None:
+            deny_roots.append(Path(source_repo))
+        if worktree_base_dir is not None:
+            deny_roots.append(Path(worktree_base_dir))
+        extra_read_dirs, extra_read_files = (
+            _toolchain_read_targets(argv, deny_roots=deny_roots)
+            if strict_read_allowlist
+            else ((), ())
+        )
+
+        rebind_writable: tuple[Path, ...] = (
+            (resolved_wt,)
+            if any(_path_is_relative_to(resolved_wt, hd) for hd in hidden_dirs)
+            else ()
+        )
+
         floor = apply_outside_agent_floor(
             argv,
             read_mode=MODE_REQUIRED,
             write_mode=WRITE_MODE_REQUIRED,
             writable=writable_tuple,
             hidden_dirs=hidden_dirs,
-            hidden_files=hidden_files,
+            hidden_files=tuple(eff_hidden_files),
             readonly_dirs=git_ro_dirs,
             readonly_files=git_ro_files,
-            temp_dirs=(scratch,) if scratch is not None else (),
+            rebind_writable=rebind_writable,
+            temp_dirs=(scratch,) if is_macos else (),
             cwd=resolved_wt,
+            allow_network=allow_network,
+            strict_read_allowlist=strict_read_allowlist,
+            extra_readonly_read_dirs=extra_read_dirs,
+            extra_readonly_read_files=extra_read_files,
+            file_replacements=file_replacements,
         )
         if floor.write_floor != STATE_ACTIVE or floor.read_floor != READ_ACTIVE or not floor.argv:
             raise BlackboardConfinementRefused(
@@ -305,8 +545,7 @@ def prepare_blackboard_worker_floor(
                 f"(read={floor.read_floor}, write={floor.write_floor})"
             )
     except BaseException:
-        if scratch is not None:
-            shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
         for ep in ephemeral_merged:
             try:
                 if ep.is_dir() and not any(ep.iterdir()):
@@ -318,8 +557,12 @@ def prepare_blackboard_worker_floor(
     return ConfinedLaunchSpec(
         argv=floor.argv,
         env=_minimal_env(
-            tmpdir=str(scratch) if scratch is not None else "/tmp",
+            tmpdir=str(scratch) if is_macos else "/tmp",
             extra=sanitized_extra,
+            locked={
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            },
         ),
         scratch_dir=scratch,
         readonly_dirs=git_ro_dirs,
@@ -526,6 +769,10 @@ class BlackboardPillarLauncher:
         self._unreg_pause: Callable[[], None] | None = None
         self._minted_pillar_id: str | None = None
         self._started_at: float | None = None
+        self._lock = threading.RLock()
+        self._close_lock = threading.Lock()
+        self._managed_pillar_ids: set[str] = set()
+        self._watcher: threading.Thread | None = None
 
     @property
     def spec(self) -> ConfinedLaunchSpec | None:
@@ -537,36 +784,47 @@ class BlackboardPillarLauncher:
 
     @property
     def pillar_id(self) -> str | None:
-        return self._minted_pillar_id
+        with self._lock:
+            return self._minted_pillar_id
 
     @property
     def pillar_name(self) -> str:
         return self._pillar_name
 
+    def owns_pillar_id(self, pillar_id: str | None) -> bool:
+        """True if *pillar_id* was minted by this managed launcher instance."""
+        if not pillar_id:
+            return False
+        with self._lock:
+            return pillar_id in self._managed_pillar_ids
+
     @property
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
 
     def status(self) -> dict[str, Any]:
         """Return safe status metadata (NEVER includes any token or token file path).
 
-        If the pillar process exited unexpectedly, revokes its orphaned D22 credential
-        and wipes its scratch token file immediately.
+        If the pillar process exited unexpectedly, ensures cleanup/revocation has completed.
         """
         from prometheus.engine import pause as _pause
 
-        if self._proc is not None and self._proc.poll() is not None:
-            self.close(reason="process_exited")
+        with self._lock:
+            dead_proc = self._proc if (self._proc is not None and self._proc.poll() is not None) else None
+        if dead_proc is not None:
+            self.close(reason="process_exited", _expected_proc=dead_proc)
 
-        running = self.is_running
-        return {
-            "running": running,
-            "pid": self._proc.pid if (running and self._proc is not None) else None,
-            "pillar_id": self._minted_pillar_id if running else None,
-            "pillar_name": self._pillar_name,
-            "started_at": self._started_at if running else None,
-            "paused": _pause.current() is not None,
-        }
+        with self._lock:
+            running = self._proc is not None and self._proc.poll() is None
+            return {
+                "running": running,
+                "pid": self._proc.pid if (running and self._proc is not None) else None,
+                "pillar_id": self._minted_pillar_id if running else None,
+                "pillar_name": self._pillar_name,
+                "started_at": self._started_at if running else None,
+                "paused": _pause.current() is not None,
+            }
 
     def _emit_audit(self, event: str, detail: dict[str, Any]) -> None:
         if self._on_audit is None:
@@ -577,8 +835,9 @@ class BlackboardPillarLauncher:
             log.debug("BlackboardPillarLauncher audit hook failed", exc_info=True)
 
     def _revoke_minted_credential(self, *, reason: str, actor: str | None = None) -> None:
-        pid = self._minted_pillar_id
-        self._minted_pillar_id = None
+        with self._lock:
+            pid = self._minted_pillar_id
+            self._minted_pillar_id = None
         if pid is None or self._device_store is None:
             return
         try:
@@ -594,6 +853,17 @@ class BlackboardPillarLauncher:
             detail["actor_override"] = actor
         self._emit_audit("pillar_credential_revoked", detail)
 
+    def _watch_process(self, proc: subprocess.Popen[bytes]) -> None:
+        """Block on *proc.wait()* and immediately revoke + wipe + sweep grandchildren on exit."""
+        try:
+            proc.wait()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.close(reason="process_exited", actor="daemon:watcher", _expected_proc=proc)
+        except Exception:  # noqa: BLE001
+            log.debug("BlackboardPillarLauncher crash watcher cleanup failed", exc_info=True)
+
     def start(self) -> subprocess.Popen[bytes]:
         from prometheus.engine import pause as _pause
 
@@ -601,26 +871,31 @@ class BlackboardPillarLauncher:
             raise BlackboardConfinementRefused(
                 "paused: refusing to launch Blackboard pillar while Pause Everything is active"
             )
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
-        if (
-            self._proc is not None
-            or self._pgid is not None
-            or self._spec is not None
-            or self._unreg_pause is not None
-            or self._minted_pillar_id is not None
-        ):
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            needs_cleanup = (
+                self._proc is not None
+                or self._pgid is not None
+                or self._spec is not None
+                or self._unreg_pause is not None
+                or self._minted_pillar_id is not None
+            )
+        if needs_cleanup:
             self.close(reason="restart_cleanup")
 
         token_for_launch: str
         if self._device_store is not None:
             minted = self._device_store.mint(self._pillar_name, "pillar:blackboard")
-            self._minted_pillar_id = str(minted["id"])
+            minted_id = str(minted["id"])
+            with self._lock:
+                self._minted_pillar_id = minted_id
+                self._managed_pillar_ids.add(minted_id)
             token_for_launch = str(minted["token"])
             self._emit_audit(
                 "pillar_credential_minted",
                 {
-                    "pillar_id": self._minted_pillar_id,
+                    "pillar_id": minted_id,
                     "pillar_name": self._pillar_name,
                     "self_minted": True,
                 },
@@ -640,7 +915,8 @@ class BlackboardPillarLauncher:
             self._revoke_minted_credential(reason="launch_preflight_failed")
             raise
 
-        self._spec = spec
+        with self._lock:
+            self._spec = spec
         try:
             stdio_target = subprocess.PIPE if self._capture_output else subprocess.DEVNULL
             proc = subprocess.Popen(
@@ -654,20 +930,24 @@ class BlackboardPillarLauncher:
             )
         except BaseException:
             spec.cleanup()
-            self._spec = None
+            with self._lock:
+                self._spec = None
             self._revoke_minted_credential(reason="spawn_failed")
             raise
 
-        self._proc = proc
-        self._pgid = proc.pid
-        self._started_at = time.time()
+        with self._lock:
+            self._proc = proc
+            self._pgid = proc.pid
+            self._started_at = time.time()
         try:
             async def _on_pause() -> None:
                 # Revoke token immediately on the event loop, then offload blocking group wait.
                 self._revoke_minted_credential(reason="pause_everything", actor="pause_everything")
                 await asyncio.to_thread(self.close, reason="pause_everything", actor="pause_everything")
 
-            self._unreg_pause = _pause.register_on_pause(_on_pause)
+            unreg = _pause.register_on_pause(_on_pause)
+            with self._lock:
+                self._unreg_pause = unreg
         except BaseException as exc:
             self.close(reason="pause_hook_failed")
             raise BlackboardConfinementRefused(
@@ -680,6 +960,18 @@ class BlackboardPillarLauncher:
             raise BlackboardConfinementRefused(
                 "paused: Pause Everything engaged while launching Blackboard pillar"
             )
+
+        # Start immediate crash watcher so an unexpected exit revokes the D22 credential,
+        # kills any detached grandchildren, and deletes pillar.token without waiting for status().
+        watcher = threading.Thread(
+            target=self._watch_process,
+            args=(proc,),
+            name=f"bb-pillar-watch-{proc.pid}",
+            daemon=True,
+        )
+        with self._lock:
+            self._watcher = watcher
+        watcher.start()
         return proc
 
     def restart(self) -> subprocess.Popen[bytes]:
@@ -687,32 +979,49 @@ class BlackboardPillarLauncher:
         self.close(reason="restart")
         return self.start()
 
-    def close(self, *, reason: str = "stop", actor: str | None = None) -> None:
-        if self._unreg_pause is not None:
-            self._unreg_pause()
-            self._unreg_pause = None
-        # Revoke the D22 credential FIRST so any in-flight HTTP call is immediately rejected 401.
-        self._revoke_minted_credential(reason=reason, actor=actor)
-        proc = self._proc
-        pgid = self._pgid
-        self._proc = None
-        self._pgid = None
-        self._started_at = None
-        if pgid is not None:
-            _kill_pgid_sync(pgid, proc)
-        elif proc is not None and proc.returncode is None:
-            _kill_pgid_sync(proc.pid, proc)
-        if proc is not None:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-        spec = self._spec
-        self._spec = None
-        if spec is not None:
-            spec.cleanup()
+    def close(
+        self,
+        *,
+        reason: str = "stop",
+        actor: str | None = None,
+        _expected_proc: subprocess.Popen[bytes] | None = None,
+    ) -> None:
+        # Serialize full teardown (revoke -> kill pgid -> wipe token file) so concurrent
+        # watcher + explicit close() never return before pillar.token is wiped on disk.
+        with self._close_lock:
+            with self._lock:
+                if _expected_proc is not None and self._proc is not _expected_proc:
+                    return
+                unreg = self._unreg_pause
+                self._unreg_pause = None
+                proc = self._proc
+                pgid = self._pgid
+                spec = self._spec
+                self._proc = None
+                self._pgid = None
+                self._started_at = None
+                self._spec = None
+
+            if unreg is not None:
+                try:
+                    unreg()
+                except Exception:  # noqa: BLE001
+                    pass
+            # Revoke the D22 credential FIRST so any in-flight HTTP call is immediately rejected 401.
+            self._revoke_minted_credential(reason=reason, actor=actor)
+            if pgid is not None:
+                _kill_pgid_sync(pgid, proc)
+            elif proc is not None and proc.returncode is None:
+                _kill_pgid_sync(proc.pid, proc)
+            if proc is not None:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+            if spec is not None:
+                spec.cleanup()
 
 
 __all__ = [

@@ -23,6 +23,7 @@ Credential tiers:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from pathlib import Path
@@ -178,6 +179,7 @@ def register_blackboard_routes(
             )
             worker_svc = BlackboardWorkerService(
                 config_provider=config_provider,
+                worktree_base_dir=base / "blackboard_worktrees",
                 gate=gate,
                 approval_queue=approval_q,
                 manager_provider=lambda: getattr(app.state, "blackboard_manager", None),
@@ -267,7 +269,38 @@ def register_blackboard_routes(
         launcher.close(reason=reason, actor=actor)
         return was_running, launcher.status()
 
+    async def _start_managed_pillar_async(*, actor: str) -> dict[str, Any]:
+        if _pause.current() is not None:
+            raise BlackboardError("paused: cannot start Blackboard pillar while Pause Everything is active")
+        cmd, pillar_name, ro_dirs = _validated_pillar_launch_params()
+        existing = getattr(app.state, "blackboard_pillar_launcher", None)
+        if isinstance(existing, BlackboardPillarLauncher):
+            await asyncio.to_thread(existing.close, reason="restart", actor=actor)
+        # Warm outside-agent preflight off the event loop so probe subprocesses never stall asyncio,
+        # while spawning the new pillar Popen on the persistent event-loop thread (so Linux bwrap
+        # --die-with-parent binds PR_SET_PDEATHSIG to the daemon loop thread, not a threadpool worker).
+        from prometheus.permissions.confinement import outside_agent_preflight
+
+        await asyncio.to_thread(outside_agent_preflight)
+
+        def _audit_hook(event: str, detail: dict[str, Any]) -> None:
+            payload = dict(detail)
+            audit_actor = str(payload.pop("actor_override", None) or actor)
+            _manager()._audit(event, actor=audit_actor, mission_id="*", detail=payload)
+
+        launcher = BlackboardPillarLauncher(
+            cmd,
+            device_store=devices_provider(),
+            pillar_name=pillar_name,
+            readonly_dirs=ro_dirs,
+            on_audit=_audit_hook,
+        )
+        launcher.start()
+        app.state.blackboard_pillar_launcher = launcher
+        return launcher.status()
+
     app.state._blackboard_start_managed_pillar = _start_managed_pillar
+    app.state._blackboard_start_managed_pillar_async = _start_managed_pillar_async
     app.state._blackboard_stop_managed_pillar = _stop_managed_pillar
     app.state._blackboard_config_provider = config_provider
 
@@ -480,6 +513,9 @@ def register_blackboard_routes(
             raw_proj = body.get("project_id")
             if raw_proj is not None and not isinstance(raw_proj, str):
                 raise BlackboardError("field 'project_id' must be a string")
+            raw_net = body.get("allow_network", False)
+            if not isinstance(raw_net, bool):
+                raise BlackboardError("field 'allow_network' must be a boolean")
             mission = _manager().create_mission(
                 repo=_req_str(body, "repo"),
                 mission_id=_req_str(body, "mission_id"),
@@ -488,6 +524,7 @@ def register_blackboard_routes(
                 base_ref=_req_str(body, "base_ref", default="HEAD"),
                 allowed_acp_agents=allowed_acp_agents,
                 project_id=raw_proj,
+                allow_network=raw_net,
                 actor=_actor_label(request),
             )
         except BlackboardError as exc:
@@ -515,12 +552,16 @@ def register_blackboard_routes(
             raw_proj = body.get("project_id")
             if raw_proj is not None and not isinstance(raw_proj, str):
                 raise BlackboardError("field 'project_id' must be a string")
+            raw_net_opt = body.get("allow_network")
+            if raw_net_opt is not None and not isinstance(raw_net_opt, bool):
+                raise BlackboardError("field 'allow_network' must be a boolean")
             result = await _manager().amend_mission_roadmap(
                 repo=_req_str(body, "repo"),
                 mission_id=mission_id,
                 new_roadmap_md=_req_str(body, "roadmap_md"),
                 allowed_acp_agents=allowed_acp_agents_opt,
                 project_id=raw_proj,
+                allow_network=raw_net_opt,
                 actor=_actor_label(request),
             )
         except RoadmapPinError as exc:
@@ -573,7 +614,7 @@ def register_blackboard_routes(
         if (denied := _disabled_response()) is not None:
             return denied
         try:
-            status = _start_managed_pillar(actor=_actor_label(request))
+            status = await _start_managed_pillar_async(actor=_actor_label(request))
         except BlackboardConfinementRefused as exc:
             status_code = 409 if str(exc).startswith("paused:") else 503
             return JSONResponse(status_code=status_code, content={"error": "confinement_unavailable", "detail": str(exc)})
@@ -587,7 +628,9 @@ def register_blackboard_routes(
     async def blackboard_stop_pillar(request: Request):
         if (denied := _disabled_response()) is not None:
             return denied
-        stopped, status = _stop_managed_pillar(reason="owner_stop", actor=_actor_label(request))
+        stopped, status = await asyncio.to_thread(
+            _stop_managed_pillar, reason="owner_stop", actor=_actor_label(request)
+        )
         return {"ok": True, "stopped": stopped, "pillar": status}
 
     @app.post("/api/blackboard/pillars", status_code=201)
@@ -646,7 +689,9 @@ def register_blackboard_routes(
         # If revoking the managed launcher's active credential, stop the subprocess & wipe its scratch file too.
         launcher = getattr(app.state, "blackboard_pillar_launcher", None)
         if isinstance(launcher, BlackboardPillarLauncher) and launcher.pillar_id == pillar_id:
-            launcher.close(reason="credential_revoked", actor=_actor_label(request))
+            await asyncio.to_thread(
+                launcher.close, reason="credential_revoked", actor=_actor_label(request)
+            )
         else:
             store.revoke(pillar_id)
             _manager()._audit(
@@ -673,8 +718,14 @@ def attach_blackboard_lifecycle(app: FastAPI) -> None:
         if _pause.current() is not None:
             log.info("Blackboard pillar startup skipped because Pause Everything is active")
             return
+        starter_async = getattr(app.state, "_blackboard_start_managed_pillar_async", None)
         starter = getattr(app.state, "_blackboard_start_managed_pillar", None)
-        if callable(starter):
+        if callable(starter_async):
+            try:
+                await starter_async(actor="daemon:startup")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Blackboard pillar failed to auto-start on boot: %s", exc)
+        elif callable(starter):
             try:
                 starter(actor="daemon:startup")
             except Exception as exc:  # noqa: BLE001
@@ -684,7 +735,7 @@ def attach_blackboard_lifecycle(app: FastAPI) -> None:
         stopper = getattr(app.state, "_blackboard_stop_managed_pillar", None)
         if callable(stopper):
             try:
-                stopper(reason="daemon_shutdown", actor="daemon:shutdown")
+                await asyncio.to_thread(stopper, reason="daemon_shutdown", actor="daemon:shutdown")
             except Exception:  # noqa: BLE001
                 log.debug("Blackboard pillar shutdown cleanup failed", exc_info=True)
         workers = getattr(app.state, "blackboard_workers", None)

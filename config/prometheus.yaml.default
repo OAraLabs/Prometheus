@@ -1782,6 +1782,10 @@ blackboard:
     command: []
     readonly_dirs: []
   # Confined Blackboard worker execution (off by default).
+  # Workers are deny-by-default for reads (own worktree + OS/toolchain only;
+  # owner checkout, sibling repos, sibling worktrees, $HOME, and .git/config
+  # credentials are hidden/stripped) and network is OFF by default unless a
+  # mission explicitly opts in with allow_network: true.
   workers:
     enabled: false
   native_worker:

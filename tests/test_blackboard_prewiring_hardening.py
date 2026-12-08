@@ -637,12 +637,16 @@ print(json.dumps(res))
         readonly_dirs=(repo,),
     )
     proc = launcher.start()
+    token_path = None
+    scratch_dir = None
     try:
         assert launcher.spec is not None
         assert launcher.spec.token_file is not None
-        assert launcher.spec.token_file.parent == launcher.spec.scratch_dir
-        assert stat.S_IMODE(launcher.spec.scratch_dir.stat().st_mode) == 0o700
-        assert stat.S_IMODE(launcher.spec.token_file.stat().st_mode) == 0o600
+        token_path = launcher.spec.token_file
+        scratch_dir = launcher.spec.scratch_dir
+        assert token_path.parent == scratch_dir
+        assert stat.S_IMODE(scratch_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
         # Verify token never appears in host-side argv or env passed to Popen.
         assert all(token not in a for a in launcher.spec.argv)
         assert all(token not in v for v in launcher.spec.env.values())
@@ -651,8 +655,6 @@ print(json.dumps(res))
         assert proc.returncode == 0, f"stderr={err!r} stdout={out!r}"
         results = json.loads(out.decode("utf-8").strip())
     finally:
-        token_path = launcher.spec.token_file if launcher.spec else None
-        scratch_dir = launcher.spec.scratch_dir if launcher.spec else None
         launcher.close()
 
     assert results["token_read"] == token
@@ -1286,20 +1288,20 @@ async def test_review1_b4_b5_unwired_floor_extra_writable_env_and_pillar_restart
         _pause._installed = _pause.PauseState(tmp_path / "b5_pause.json")
         cb_before = len(_pause.pause_callbacks())
         launcher = BlackboardPillarLauncher(
-            [sys.executable, "-c", "pass"],
+            [sys.executable, "-c", "import time; time.sleep(30)"],
             pillar_token="test-pillar-restart-token-123",
         )
         try:
             p1 = launcher.start()
-            p1.wait(timeout=10)
+            assert p1.poll() is None
             assert launcher.spec is not None
             first_token = launcher.spec.token_file
             first_scratch = launcher.spec.scratch_dir
             assert first_token is not None and first_token.exists()
 
             # Restart WITHOUT calling close() first -> must clean up first token/scratch & not stack callbacks!
-            p2 = launcher.start()
-            p2.wait(timeout=10)
+            p2 = launcher.restart()
+            assert p2.poll() is None
             assert not first_token.exists()
             assert first_scratch is not None and not first_scratch.exists()
             assert len(_pause.pause_callbacks()) == cb_before + 1

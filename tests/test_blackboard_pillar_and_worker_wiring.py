@@ -1179,3 +1179,477 @@ def test_lifecycle_startup_shutdown_and_approval_queues_unwrap(
     )
     assert r_mq.status_code == 201, r_mq.text
     assert hasattr(app_q.state.blackboard_workers._approval_queue, "request_approval")
+
+
+# ---------------------------------------------------------------------------
+# 6. Review #2 regression tests (Findings #1 - #5)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_f1_staged_blob_symlink_and_macos_lsof_survivor_refused(tmp_path: Path) -> None:
+    """Review #2 #1: Symlink inspection reads the staged git blob (immune to worktree swap),
+    and macOS refuses finalize if an escaped setsid() process still holds the worktree."""
+    from prometheus.blackboard.board import BlackboardError
+    from prometheus.blackboard.workers import (
+        _assert_no_process_holding_worktree,
+        _finalize_worktree_to_branch,
+        _inspect_staged_entries_safe,
+    )
+    from prometheus.coding.worktrees import WorktreeManager, validated_worktree_gitdir
+
+    repo = _init_git_repo(tmp_path / "repo")
+    base_oid = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    branch = "bb/r2f1/item.1/prometheus"
+    subprocess.run(["git", "branch", branch, base_oid], cwd=repo, check=True)
+
+    wt_mgr = WorktreeManager(repo, tmp_path / "wts")
+    wt = Path(wt_mgr.create(kind="run", owner_id="r2f1", name="bb-r2f1", branch=None, start_point=base_oid).path)
+    try:
+        # 1. Stage an escaping symlink in the index, then SWAP the live worktree symlink to a benign target.
+        escape_link = wt / "swap_link"
+        escape_link.symlink_to("../../outside_secret.txt")
+        subprocess.run(["git", "add", "swap_link"], cwd=wt, check=True)
+        escape_link.unlink()
+        escape_link.symlink_to("README.md")  # benign in worktree, escaping in staged index blob!
+
+        wt_git_dir = validated_worktree_gitdir(repo, wt)
+        assert wt_git_dir is not None
+        with pytest.raises(BlackboardError, match="escaping worktree"):
+            _inspect_staged_entries_safe(source_repo=repo, worktree_path=wt, wt_git_dir=wt_git_dir)
+
+        # Clean up index for macOS survivor check
+        subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=wt, check=True)
+        escape_link.unlink(missing_ok=True)
+
+        # 2. On macOS, spawn a detached setsid() process whose cwd is inside the worktree and
+        #    verify _assert_no_process_holding_worktree / _finalize_worktree_to_branch refuses & kills it.
+        if sys.platform == "darwin":
+            survivor = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=str(wt),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                with pytest.raises(BlackboardError, match="surviving process"):
+                    _finalize_worktree_to_branch(
+                        source_repo=repo,
+                        worktree_path=wt,
+                        branch=branch,
+                        expected_old_oid=base_oid,
+                        mission_id="r2f1",
+                        item_id="item.1",
+                        acting_agent="prometheus:coder",
+                    )
+                # Survivor was killed by the fail-closed check
+                survivor.wait(timeout=5)
+                assert survivor.poll() is not None
+                # Once dead, check succeeds cleanly
+                _assert_no_process_holding_worktree(wt)
+            finally:
+                if survivor.poll() is None:
+                    survivor.kill()
+                    survivor.wait(timeout=5)
+    finally:
+        wt_mgr.dispose("r2f1", disposition="run_end")
+
+
+@pytest.mark.asyncio
+async def test_r2_f2_ignored_file_refused_and_acceptance_runs_on_clean_commit_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review #2 #2: Ignored files left behind by a worker are refused, and acceptance runs
+    in a brand-new detached checkout of the exact committed commit_sha."""
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    # Part A: Worker tries to hide an uncommitted file via .gitignore -> MUST be refused!
+    repo_a = _init_git_repo(tmp_path / "repo_a")
+    cheat_script = (
+        "import pathlib\n"
+        "pathlib.Path('.gitignore').write_text('secret_pass.txt\\n', encoding='utf-8')\n"
+        "pathlib.Path('secret_pass.txt').write_text('CHEAT_PASS\\n', encoding='utf-8')\n"
+        "pathlib.Path('real.py').write_text('x = 1\\n', encoding='utf-8')\n"
+    )
+    roadmap_a = (
+        "| id | title | depends_on | acceptance | expected_exit_code | owner_hint |\n"
+        "|---|---|---|---|---|---|\n"
+        "| igm.1 | Ignored cheat check | - | `test -f secret_pass.txt` | 0 | coder |\n"
+    )
+    app_a, client_a, _, _ = _make_bb_app(
+        tmp_path / "app_a",
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[sys.executable, "-c", cheat_script],
+    )
+    r_ma = client_a.post(
+        "/api/blackboard/missions",
+        json={
+            "repo": str(repo_a),
+            "mission_id": "igm",
+            "mission_md": "# Ignored test\n",
+            "roadmap_md": roadmap_a,
+        },
+        headers=_owner_hdr(),
+    )
+    assert r_ma.status_code == 201, r_ma.text
+    mgr_a = app_a.state.blackboard_manager
+    svc_a: BlackboardWorkerService = app_a.state.blackboard_workers
+    run_a = await mgr_a.start_run(repo=str(repo_a), mission_id="igm", item_id="igm.1", actor="owner")
+    await svc_a.wait_run(run_a["run_id"], timeout=20.0)
+    board_a = mgr_a.get_board(repo=repo_a, mission_id="igm")
+    item_a = next(it for it in board_a["items"] if it["id"] == "igm.1")
+    assert item_a["status"] != "branch-green"
+
+    # Part B: Clean worker commits real.py; acceptance runs in a FRESH detached bb-acc-* checkout of commit_sha
+    repo_b = _init_git_repo(tmp_path / "repo_b")
+    clean_script = (
+        "import pathlib\n"
+        "pathlib.Path('real.py').write_text('VALUE = 42\\n', encoding='utf-8')\n"
+    )
+    roadmap_b = (
+        "| id | title | depends_on | acceptance | expected_exit_code | owner_hint |\n"
+        "|---|---|---|---|---|---|\n"
+        '| clm.1 | Clean checkout check | - | `python3 -c "import os, pathlib; assert \'bb-acc-\' in os.getcwd() and \'VALUE = 42\' in pathlib.Path(\'real.py\').read_text()"` | 0 | coder |\n'
+    )
+    app_b, client_b, _, _ = _make_bb_app(
+        tmp_path / "app_b",
+        monkeypatch,
+        workers_enabled=True,
+        native_worker_cmd=[sys.executable, "-c", clean_script],
+    )
+    r_mb = client_b.post(
+        "/api/blackboard/missions",
+        json={
+            "repo": str(repo_b),
+            "mission_id": "clm",
+            "mission_md": "# Clean acceptance test\n",
+            "roadmap_md": roadmap_b,
+        },
+        headers=_owner_hdr(),
+    )
+    assert r_mb.status_code == 201, r_mb.text
+    mgr_b = app_b.state.blackboard_manager
+    svc_b: BlackboardWorkerService = app_b.state.blackboard_workers
+    run_b = await mgr_b.start_run(repo=str(repo_b), mission_id="clm", item_id="clm.1", actor="owner")
+    await svc_b.wait_run(run_b["run_id"], timeout=20.0)
+    board_b = mgr_b.get_board(repo=repo_b, mission_id="clm")
+    item_b = next(it for it in board_b["items"] if it["id"] == "clm.1")
+    assert item_b["status"] == "branch-green"
+
+
+@pytest.mark.asyncio
+async def test_r2_f3_worker_deny_by_default_reads_sanitized_git_config_and_network_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review #2 #3 (Will's decision): Workers are deny-by-default for reads (own worktree +
+    toolchain only; owner checkout, sibling repo, restricted paths, and .git/config credentials
+    are hidden/sanitized) and network is OFF by default unless a mission explicitly opts in."""
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    import socket
+    import threading
+
+    repo = _init_git_repo(tmp_path / "owner_repo")
+    # Plant owner untracked secret, sibling repo secret, restricted path secret, and credentialed remote URL
+    owner_secret = repo / "owner_untracked_secret.txt"
+    owner_secret.write_text("OWNER_UNTRACKED_CANARY", encoding="utf-8")
+    sib_repo = tmp_path / "sibling_repo"
+    sib_repo.mkdir()
+    sib_secret = sib_repo / "sib_secret.txt"
+    sib_secret.write_text("SIBLING_REPO_CANARY", encoding="utf-8")
+    restricted_dir = tmp_path / "restricted_secrets"
+    restricted_dir.mkdir()
+    restricted_file = restricted_dir / "vault.txt"
+    restricted_file.write_text("RESTRICTED_PATH_CANARY", encoding="utf-8")
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://alice:SUPER_SECRET_PAT@example.com/org/repo.git"],
+        cwd=repo,
+        check=True,
+    )
+
+    # Start a local loopback TCP listener to prove network is blocked by default & allowed on opt-in
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    port = srv.getsockname()[1]
+    stop_srv = threading.Event()
+
+    def _accept_loop() -> None:
+        srv.settimeout(0.2)
+        while not stop_srv.is_set():
+            try:
+                conn, _ = srv.accept()
+                conn.sendall(b"PONG")
+                conn.close()
+            except OSError:
+                continue
+
+    t = threading.Thread(target=_accept_loop, daemon=True)
+    t.start()
+    try:
+        probe_script = (
+            "import json, pathlib, socket, sys\n"
+            f"owner_f = pathlib.Path({str(owner_secret)!r})\n"
+            f"sib_f = pathlib.Path({str(sib_secret)!r})\n"
+            f"rest_f = pathlib.Path({str(restricted_file)!r})\n"
+            f"git_cfg = pathlib.Path({str(repo / '.git' / 'config')!r})\n"
+            "res = {}\n"
+            "for k, p in [('owner', owner_f), ('sib', sib_f), ('restricted', rest_f)]:\n"
+            "    try:\n"
+            "        res[k] = 'LEAK:' + p.read_text()\n"
+            "    except OSError:\n"
+            "        res[k] = 'BLOCKED'\n"
+            "try:\n"
+            "    txt = git_cfg.read_text()\n"
+            "    res['git_cfg'] = 'LEAK_PAT' if 'SUPER_SECRET_PAT' in txt else 'SANITIZED'\n"
+            "except OSError:\n"
+            "    res['git_cfg'] = 'HIDDEN'\n"
+            "try:\n"
+            "    s = socket.create_connection(('127.0.0.1', " + str(port) + "), timeout=1.0)\n"
+            "    data = s.recv(16)\n"
+            "    s.close()\n"
+            "    res['net'] = 'CONNECTED:' + data.decode()\n"
+            "except OSError:\n"
+            "    res['net'] = 'NET_BLOCKED'\n"
+            "pathlib.Path('probe_result.json').write_text(json.dumps(res), encoding='utf-8')\n"
+        )
+
+        app, client, _, data_dir = _make_bb_app(
+            tmp_path / "app",
+            monkeypatch,
+            workers_enabled=True,
+            native_worker_cmd=[sys.executable, "-c", probe_script],
+        )
+        # Add handoffs.restricted_paths to config to prove native workers enforce it too
+        app.state._blackboard_config_provider()["handoffs"] = {"restricted_paths": [str(restricted_dir)]}
+
+        # Non-bool allow_network is rejected 400
+        bad_m = client.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo),
+                "mission_id": "badnet",
+                "mission_md": "# Bad\n",
+                "roadmap_md": _SAMPLE_ROADMAP,
+                "allow_network": "yes",
+            },
+            headers=_owner_hdr(),
+        )
+        assert bad_m.status_code == 400
+
+        # 1. Default mission (allow_network=False): ALL reads outside worktree & network are BLOCKED
+        r1 = client.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo),
+                "mission_id": "netoff",
+                "mission_md": "# Net Off\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "netoff.1"),
+            },
+            headers=_owner_hdr(),
+        )
+        assert r1.status_code == 201, r1.text
+        assert r1.json()["mission"]["allow_network"] is False
+        mgr = app.state.blackboard_manager
+        svc: BlackboardWorkerService = app.state.blackboard_workers
+        run1 = await mgr.start_run(repo=str(repo), mission_id="netoff", item_id="netoff.1", actor="owner")
+        # Worktrees live under daemon data_dir, never next to owner repo!
+        assert str(data_dir.resolve() / "blackboard_worktrees") in run1["launch"]["worktree"]
+        await svc.wait_run(run1["run_id"], timeout=20.0)
+        res1 = json.loads(
+            subprocess.run(
+                ["git", "show", "bb/netoff/netoff.1/prometheus:probe_result.json"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        assert res1["owner"] == "BLOCKED"
+        assert res1["sib"] == "BLOCKED"
+        assert res1["restricted"] == "BLOCKED"
+        assert res1["git_cfg"] in ("HIDDEN", "SANITIZED")
+        assert res1["net"] == "NET_BLOCKED"
+
+        # 2. Explicit opt-in mission (allow_network=True): network works, reads STAY deny-by-default!
+        r2 = client.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo),
+                "mission_id": "neton",
+                "mission_md": "# Net On\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "neton.1"),
+                "allow_network": True,
+            },
+            headers=_owner_hdr(),
+        )
+        assert r2.status_code == 201, r2.text
+        assert r2.json()["mission"]["allow_network"] is True
+        run2 = await mgr.start_run(repo=str(repo), mission_id="neton", item_id="neton.1", actor="owner")
+        await svc.wait_run(run2["run_id"], timeout=20.0)
+        res2 = json.loads(
+            subprocess.run(
+                ["git", "show", "bb/neton/neton.1/prometheus:probe_result.json"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        assert res2["owner"] == "BLOCKED"
+        assert res2["sib"] == "BLOCKED"
+        assert res2["restricted"] == "BLOCKED"
+        assert res2["git_cfg"] in ("HIDDEN", "SANITIZED")
+        assert res2["net"] == "CONNECTED:PONG"
+    finally:
+        stop_srv.set()
+        srv.close()
+        t.join(timeout=2)
+
+
+def test_r2_f4_crashed_pillar_immediately_revokes_token_and_wipes_file_without_status_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review #2 #4: A crashing pillar's D22 token is revoked and its pillar.token deleted
+    immediately by the crash watcher WITHOUT calling status() or GET /api/blackboard/pillars;
+    and middleware refuses 401 for a managed pillar whose process is not running."""
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    import time
+
+    store = DeviceStore(tmp_path / "devices.db")
+    launcher = BlackboardPillarLauncher(
+        [sys.executable, "-c", "import time; time.sleep(0.2); raise SystemExit(1)"],
+        device_store=store,
+        pillar_name="crash-pillar",
+    )
+    try:
+        launcher.start()
+        assert launcher.spec is not None and launcher.spec.token_file is not None
+        tok_file = launcher.spec.token_file
+        tok = tok_file.read_text(encoding="utf-8").strip()
+        assert store.lookup(token_digest(tok)) is not None
+
+        # Do NOT call launcher.status()! Watcher must revoke + unlink automatically on crash.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if store.lookup(token_digest(tok)) is None and not tok_file.exists():
+                break
+            time.sleep(0.05)
+        assert store.lookup(token_digest(tok)) is None, "D22 token was not revoked immediately by crash watcher"
+        assert not tok_file.exists(), "pillar.token was not deleted immediately by crash watcher"
+    finally:
+        launcher.close()
+
+    # Defense-in-depth middleware test: managed pillar credential whose launcher is not running -> 401.
+    app, client, store2, _ = _make_bb_app(tmp_path / "mw", monkeypatch)
+    minted = store2.mint("dead-managed", "pillar:blackboard")
+    fake_stopped_launcher = SimpleNamespace(
+        owns_pillar_id=lambda pid: pid == minted["id"],
+        is_running=False,
+    )
+    app.state.blackboard_pillar_launcher = fake_stopped_launcher
+    r = client.get(
+        "/api/blackboard/board?repo=/tmp&mission_id=m1",
+        headers={"Authorization": f"Bearer {minted['token']}"},
+    )
+    assert r.status_code == 401
+    assert r.json()["error"] == "pillar_not_running"
+
+
+@pytest.mark.asyncio
+async def test_r2_f5_checked_out_branch_refused_and_acp_worker_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review #2 #5 (Lows): Refuse CAS update when owner has the worker branch checked out,
+    and enforce configured timeout_seconds on ACP worker prompt()."""
+    import asyncio
+    from prometheus.blackboard.board import BlackboardError
+    from prometheus.blackboard.workers import _finalize_worktree_to_branch
+    from prometheus.coding.worktrees import WorktreeManager
+
+    # 1. Checked-out branch in owner repo -> refused cleanly (owner working tree never left stale)
+    repo = _init_git_repo(tmp_path / "repo")
+    base_oid = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    branch = "bb/r2f5/item.1/prometheus"
+    subprocess.run(["git", "checkout", "-q", "-b", branch], cwd=repo, check=True)
+    wt_mgr = WorktreeManager(repo, tmp_path / "wts")
+    wt = Path(wt_mgr.create(kind="run", owner_id="r2f5", name="bb-r2f5", branch=None, start_point=base_oid).path)
+    try:
+        (wt / "edit.txt").write_text("hi\n", encoding="utf-8")
+        with pytest.raises(BlackboardError, match="currently checked out"):
+            _finalize_worktree_to_branch(
+                source_repo=repo,
+                worktree_path=wt,
+                branch=branch,
+                expected_old_oid=base_oid,
+                mission_id="r2f5",
+                item_id="item.1",
+                acting_agent="prometheus:coder",
+            )
+    finally:
+        wt_mgr.dispose("r2f5", disposition="run_end")
+
+    # 2. ACP worker prompt() honors timeout_seconds instead of hanging for 3600s
+    repo2 = _init_git_repo(tmp_path / "repo2")
+    closed = False
+
+    class _HangingAcpDriver:
+        async def start(self, *, session_id: str | None = None) -> str:
+            return session_id or "sid"
+
+        async def prompt(self, _text: str) -> None:
+            await asyncio.sleep(30)
+
+        async def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    app, client, _, _ = _make_bb_app(
+        tmp_path / "acp_t",
+        monkeypatch,
+        workers_enabled=True,
+    )
+    app.state._blackboard_config_provider()["blackboard"]["native_worker"]["timeout_seconds"] = 0.25
+    assert (
+        client.post(
+            "/api/blackboard/missions",
+            json={
+                "repo": str(repo2),
+                "mission_id": "acpt",
+                "mission_md": "# ACP Timeout\n",
+                "roadmap_md": _SAMPLE_ROADMAP.replace("auth.1", "acpt.1"),
+                "allowed_acp_agents": ["fake-agent"],
+                "project_id": "proj-acpt",
+            },
+            headers=_owner_hdr(),
+        ).status_code
+        == 201
+    )
+    mgr = app.state.blackboard_manager
+    mgr._egress_policy.set_policy("proj-acpt", allow_external=True, folder=str(repo2))
+    svc: BlackboardWorkerService = app.state.blackboard_workers
+    svc._acp_driver_factory = lambda *_a, **_kw: _HangingAcpDriver()
+    mgr._require_worker_floor = False
+
+    run = await mgr.start_run(
+        repo=str(repo2),
+        mission_id="acpt",
+        item_id="acpt.1",
+        actor="owner",
+        worker_kind="acp",
+        acp_agent="fake-agent",
+    )
+    await svc.wait_run(run["run_id"], timeout=5.0)
+    assert closed is True
+    assert run["run_id"] not in mgr._active_runs
+

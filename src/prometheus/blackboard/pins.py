@@ -99,6 +99,7 @@ class MissionPin:
     mission_md_sha256: str
     allowed_acp_agents: tuple[str, ...] = ()
     project_id: str | None = None
+    allow_network: bool = False
     pinned_by: str = "owner"
     pinned_at: float = 0.0
 
@@ -110,6 +111,7 @@ class MissionPin:
             "mission_md_sha256": self.mission_md_sha256,
             "allowed_acp_agents": list(self.allowed_acp_agents),
             "project_id": self.project_id,
+            "allow_network": self.allow_network,
             "pinned_by": self.pinned_by,
             "pinned_at": self.pinned_at,
         }
@@ -133,6 +135,9 @@ class MissionPin:
         raw_proj = raw.get("project_id")
         if raw_proj is not None and not isinstance(raw_proj, str):
             raise RoadmapPinError("corrupt project_id in blackboard_pins.json")
+        raw_net = raw.get("allow_network", False)
+        if not isinstance(raw_net, bool):
+            raise RoadmapPinError("corrupt allow_network in blackboard_pins.json")
         return cls(
             mission_id=mission_id.strip(),
             repo=repo.strip(),
@@ -140,6 +145,7 @@ class MissionPin:
             mission_md_sha256=mission_sha,
             allowed_acp_agents=tuple(a.strip().lower() for a in raw_agents if a.strip()),
             project_id=raw_proj.strip() if isinstance(raw_proj, str) and raw_proj.strip() else None,
+            allow_network=raw_net,
             pinned_by=str(raw.get("pinned_by") or "owner"),
             pinned_at=float(raw.get("pinned_at") or 0.0),
         )
@@ -215,6 +221,7 @@ class MissionPinStore:
         mission_md_sha256: str | None = None,
         allowed_acp_agents: Sequence[str] = (),
         project_id: str | None = None,
+        allow_network: bool = False,
         pinned_by: str = "owner",
     ) -> MissionPin:
         resolved_repo = str(Path(repo).expanduser().resolve())
@@ -246,6 +253,7 @@ class MissionPinStore:
             mission_md_sha256=m_digest,
             allowed_acp_agents=tuple(dedup_agents),
             project_id=clean_proj,
+            allow_network=bool(allow_network),
             pinned_by=pinned_by,
             pinned_at=time.time(),
         )

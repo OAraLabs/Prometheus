@@ -98,6 +98,7 @@ class ActiveMissionRun:
     started_at: float = field(default_factory=time.time)
     worktree_path: str | None = None
     acp_agent: str | None = None
+    allow_network: bool = False
     status: str = "running"
 
     def to_dict(self) -> dict[str, Any]:
@@ -114,6 +115,7 @@ class ActiveMissionRun:
             "started_at": self.started_at,
             "worktree_path": self.worktree_path,
             "acp_agent": self.acp_agent,
+            "allow_network": self.allow_network,
             "status": self.status,
         }
 
@@ -269,6 +271,7 @@ class BlackboardManager:
         base_ref: str = "HEAD",
         allowed_acp_agents: Sequence[str] = (),
         project_id: str | None = None,
+        allow_network: bool = False,
         actor: str = "owner",
     ) -> dict[str, Any]:
         clean_repo = self._check_repo_allowed(repo)
@@ -290,12 +293,14 @@ class BlackboardManager:
             mission_md_sha256=res["mission_md_sha256"],
             allowed_acp_agents=validated_agents,
             project_id=clean_proj,
+            allow_network=bool(allow_network),
             pinned_by=actor,
         )
         res["roadmap_sha256"] = pin.roadmap_sha256
         res["mission_md_sha256"] = pin.mission_md_sha256
         res["allowed_acp_agents"] = list(pin.allowed_acp_agents)
         res["project_id"] = pin.project_id
+        res["allow_network"] = pin.allow_network
         self._audit(
             "mission_init",
             actor=actor,
@@ -307,6 +312,7 @@ class BlackboardManager:
                 "mission_md_sha256": pin.mission_md_sha256,
                 "allowed_acp_agents": list(pin.allowed_acp_agents),
                 "project_id": pin.project_id,
+                "allow_network": pin.allow_network,
             },
         )
         return res
@@ -319,6 +325,7 @@ class BlackboardManager:
         new_roadmap_md: str,
         allowed_acp_agents: Sequence[str] | None = None,
         project_id: str | None = None,
+        allow_network: bool | None = None,
         actor: str = "owner",
     ) -> dict[str, Any]:
         clean_repo = self._check_repo_allowed(repo)
@@ -366,6 +373,7 @@ class BlackboardManager:
             eff_proj: str | None = project_id.strip() or None
         else:
             eff_proj = existing_pin.project_id
+        eff_allow_network = existing_pin.allow_network if allow_network is None else bool(allow_network)
 
         res = amend_roadmap(
             clean_repo,
@@ -382,12 +390,14 @@ class BlackboardManager:
             mission_md_sha256=existing_pin.mission_md_sha256,
             allowed_acp_agents=eff_agents,
             project_id=eff_proj,
+            allow_network=eff_allow_network,
             pinned_by=actor,
         )
         res["roadmap_sha256"] = pin.roadmap_sha256
         res["mission_md_sha256"] = pin.mission_md_sha256
         res["allowed_acp_agents"] = list(pin.allowed_acp_agents)
         res["project_id"] = pin.project_id
+        res["allow_network"] = pin.allow_network
         touched = set(res["added_items"]) | set(res["changed_items"])
         self._amended_items.setdefault(res["mission_id"], set()).update(touched)
         self._audit(
@@ -735,6 +745,7 @@ class BlackboardManager:
             delegated_by=actor,
             task_md_path=task_path,
             acp_agent=validated_acp_agent,
+            allow_network=pin.allow_network,
         )
         self._active_runs[run_id] = active
         self._sync_pause_hook()

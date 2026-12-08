@@ -36,8 +36,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import posixpath
 import re
+import shutil
 import signal
+import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -278,18 +283,76 @@ async def _run_confined_subprocess(
     return exit_code, text
 
 
+def _worktree_holder_pids(worktree_path: Path) -> list[int]:
+    """Return PIDs (excluding current process) holding any open file or cwd inside *worktree_path*."""
+    resolved = str(worktree_path.resolve())
+    lsof_bin = shutil.which("lsof") or "/usr/sbin/lsof"
+    if not os.path.exists(lsof_bin):
+        return []
+    try:
+        proc = subprocess.run(
+            [lsof_bin, "-n", "-P", "-F", "p", "+D", resolved],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BlackboardError(f"failed to verify worktree has no surviving processes via lsof: {exc}") from exc
+    # lsof exits 1 with empty stdout when no process holds any file under +D.
+    if proc.returncode not in (0, 1):
+        raise BlackboardError(
+            f"lsof worktree survivor check failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+    my_pid = os.getpid()
+    pids: list[int] = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+            if pid != my_pid and pid not in pids:
+                pids.append(pid)
+    return pids
+
+
+def _assert_no_process_holding_worktree(worktree_path: Path) -> None:
+    """On macOS (no PID namespace), verify no escaped/setsid process still holds *worktree_path*.
+
+    If any surviving PID is detected after process-group teardown, kill those survivors
+    and fail closed by raising :class:`BlackboardError` before any daemon-side git runs.
+    """
+    if sys.platform != "darwin":
+        return
+    survivors = _worktree_holder_pids(worktree_path)
+    if not survivors:
+        return
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    raise BlackboardError(
+        f"refusing to finalize worktree {worktree_path}: surviving process(es) {survivors} "
+        "escaped process-group teardown and still held the worktree"
+    )
+
+
 def _inspect_staged_entries_safe(
     *,
     source_repo: Path,
     worktree_path: Path,
     wt_git_dir: Path,
 ) -> None:
-    """Refuse staged gitlinks (160000), .gitmodules, or escaping symlinks (120000) (B3)."""
+    """Refuse staged gitlinks (160000), .gitmodules, or escaping symlinks (120000) (B3).
+
+    Always inspects the **staged git blob** (``git cat-file blob <new_oid>``),
+    NEVER ``os.readlink`` on the live worktree, eliminating index-vs-worktree TOCTOU.
+    """
     diff = run_hardened_git(
         source_repo,
         "diff",
         "--cached",
         "--raw",
+        "--no-abbrev",
         "-z",
         git_dir=wt_git_dir,
         work_tree=worktree_path,
@@ -297,7 +360,6 @@ def _inspect_staged_entries_safe(
     if diff.returncode != 0:
         raise BlackboardError(f"failed to inspect staged worker changes: {diff.stderr.strip()}")
     tokens = diff.stdout.split("\x00")
-    wt_root = worktree_path.resolve()
     i = 0
     while i < len(tokens):
         meta = tokens[i]
@@ -310,6 +372,7 @@ def _inspect_staged_entries_safe(
         if len(parts) < 5 or i + 1 >= len(tokens):
             raise BlackboardError(f"malformed git diff --raw entry: {meta!r}")
         new_mode = parts[1]
+        new_oid = parts[3]
         status = parts[4]
         path_str = tokens[i + 1]
         i += 2
@@ -325,20 +388,64 @@ def _inspect_staged_entries_safe(
         if Path(path_str).name.lower() == ".gitmodules" or path_str.lower() == ".gitmodules":
             raise BlackboardError("refusing staged .gitmodules file from worker")
         if new_mode == "120000":
-            link_path = wt_root / path_str
-            try:
-                raw_target = os.readlink(link_path)
-            except OSError as exc:
-                raise BlackboardError(f"unreadable staged symlink {path_str!r}: {exc}") from exc
-            if os.path.isabs(raw_target):
+            if not _HEX40_RE.fullmatch(new_oid):
+                raise BlackboardError(f"unexpected non-40-hex staged symlink blob OID {new_oid!r} for {path_str!r}")
+            blob = run_hardened_git(
+                source_repo,
+                "cat-file",
+                "blob",
+                new_oid,
+                git_dir=wt_git_dir,
+            )
+            if blob.returncode != 0:
+                raise BlackboardError(
+                    f"failed to read staged symlink blob {new_oid} for {path_str!r}: {blob.stderr.strip()}"
+                )
+            raw_target = blob.stdout
+            if not raw_target or "\x00" in raw_target:
+                raise BlackboardError(f"refusing empty or NUL-containing staged symlink {path_str!r}")
+            if raw_target.startswith("/") or os.path.isabs(raw_target):
                 raise BlackboardError(f"refusing staged absolute symlink {path_str!r} -> {raw_target!r}")
-            resolved = (link_path.parent / raw_target).resolve()
-            try:
-                resolved.relative_to(wt_root)
-            except ValueError as exc:
+            # Purely lexical containment check against the worktree root (immune to swapped worktree files).
+            parent_rel = posixpath.dirname(path_str)
+            joined = posixpath.join(parent_rel, raw_target) if parent_rel else raw_target
+            normalized = posixpath.normpath(joined)
+            if (
+                normalized == ".."
+                or normalized.startswith("../")
+                or normalized.startswith("/")
+            ):
                 raise BlackboardError(
                     f"refusing staged symlink escaping worktree: {path_str!r} -> {raw_target!r}"
-                ) from exc
+                )
+
+
+def _check_no_ignored_files(
+    *,
+    source_repo: Path,
+    worktree_path: Path,
+    wt_git_dir: Path,
+) -> str:
+    """Inspect worktree status including ignored files; refuse if any ignored file exists."""
+    st = run_hardened_git(
+        source_repo,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=none",
+        git_dir=wt_git_dir,
+        work_tree=worktree_path,
+    )
+    if st.returncode != 0:
+        raise BlackboardError(f"failed to inspect worker worktree status: {st.stderr.strip()}")
+    ignored = [line[3:] for line in st.stdout.splitlines() if line.startswith("!! ")]
+    if ignored:
+        sample = ", ".join(ignored[:5])
+        raise BlackboardError(
+            f"refusing worker output with ignored/uncommitted file(s) in worktree: {sample}"
+        )
+    return st.stdout
 
 
 def _finalize_worktree_to_branch(
@@ -365,24 +472,32 @@ def _finalize_worktree_to_branch(
     if not _HEX40_RE.fullmatch(expected_old_oid):
         raise BlackboardError(f"invalid expected_old_oid for CAS branch update: {expected_old_oid!r}")
 
+    # macOS stop-before-git guarantee: verify zero escaped processes still hold the worktree.
+    _assert_no_process_holding_worktree(worktree_path)
+
     wt_git_dir = validated_worktree_gitdir(source_repo, worktree_path)
     if wt_git_dir is None:
         raise BlackboardError(f"worker worktree failed bidirectional gitdir verification: {worktree_path}")
 
-    st = run_hardened_git(
-        source_repo,
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=all",
-        "--ignore-submodules=none",
-        git_dir=wt_git_dir,
-        work_tree=worktree_path,
+    branch_ref = f"refs/heads/{branch}"
+    # Never advance a ref that is currently checked out as HEAD in the owner's repo
+    # (update-ref would leave the owner's working tree stale).
+    head_sym = run_hardened_git(source_repo, "symbolic-ref", "--quiet", "HEAD")
+    if head_sym.returncode == 0 and head_sym.stdout.strip() == branch_ref:
+        raise BlackboardError(
+            f"refusing to advance branch {branch!r}: it is currently checked out in the owner repository"
+        )
+
+    status_out = _check_no_ignored_files(
+        source_repo=source_repo,
+        worktree_path=worktree_path,
+        wt_git_dir=wt_git_dir,
     )
-    if st.returncode != 0:
-        raise BlackboardError(f"failed to inspect worker worktree status: {st.stderr.strip()}")
-    if st.stdout.strip():
+    if status_out.strip():
         add = run_hardened_git(
             source_repo,
+            "-c",
+            "core.attributesFile=/dev/null",
             "add",
             "-A",
             git_dir=wt_git_dir,
@@ -390,6 +505,12 @@ def _finalize_worktree_to_branch(
         )
         if add.returncode != 0:
             raise BlackboardError(f"failed to stage worker changes: {add.stderr.strip()}")
+        # Re-check after staging (in case a worker-committed .gitignore hid files from git add -A).
+        _check_no_ignored_files(
+            source_repo=source_repo,
+            worktree_path=worktree_path,
+            wt_git_dir=wt_git_dir,
+        )
         _inspect_staged_entries_safe(
             source_repo=source_repo,
             worktree_path=worktree_path,
@@ -406,6 +527,8 @@ def _finalize_worktree_to_branch(
         if has_staged.returncode == 1:
             commit = run_hardened_git(
                 source_repo,
+                "-c",
+                "core.attributesFile=/dev/null",
                 "-c",
                 "user.name=Prometheus Blackboard Worker",
                 "-c",
@@ -434,7 +557,6 @@ def _finalize_worktree_to_branch(
     if not _HEX40_RE.fullmatch(commit_sha):
         raise BlackboardError(f"unexpected non-40-hex commit SHA: {commit_sha!r}")
 
-    branch_ref = f"refs/heads/{branch}"
     # CAS update-ref with expected_old_oid so concurrent runs / tampering cannot clobber the branch.
     upd = run_hardened_git(source_repo, "update-ref", branch_ref, commit_sha, expected_old_oid)
     if upd.returncode != 0:
@@ -542,13 +664,17 @@ class BlackboardWorkerService:
         self,
         *,
         source_repo: Path,
-        wt_path: Path,
+        commit_sha: str,
         mission_id: str,
         item_id: str,
         expected_roadmap_sha256: str,
         board_ref: str,
+        allow_network: bool = False,
     ) -> tuple[int, str]:
-        """Run the pinned roadmap item's actual ``acceptance`` command inside a fresh confined floor (B4)."""
+        """Run the pinned roadmap item's actual ``acceptance`` command inside a fresh confined floor
+        on a **brand-new detached checkout** of the exact committed ``commit_sha`` (B4 / Review #2 #2)."""
+        if not _HEX40_RE.fullmatch(commit_sha):
+            raise BlackboardError(f"refusing acceptance on non-40-hex commit SHA: {commit_sha!r}")
         item = read_roadmap_item(
             source_repo,
             mission=mission_id,
@@ -566,19 +692,56 @@ class BlackboardWorkerService:
         acc_cmd = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
         if not acc_cmd:
             raise BlackboardError(f"roadmap item {item_id!r} has an empty acceptance command")
-        acc_spec = prepare_blackboard_worker_floor(
-            ["/bin/sh", "-c", acc_cmd],
-            worktree=wt_path,
-        )
+
+        cfg = self._config_provider() or {}
+        wt_base = self._worktree_base_for(source_repo)
+        wt_base.mkdir(parents=True, exist_ok=True)
+        clean_parent = Path(os.path.realpath(tempfile.mkdtemp(prefix="bb-acc-", dir=str(wt_base))))
+        os.chmod(clean_parent, 0o700)
+        clean_wt = clean_parent / "tree"
+
+        def _checkout_clean() -> None:
+            res = run_hardened_git(
+                source_repo, "worktree", "add", "--detach", str(clean_wt), commit_sha
+            )
+            if res.returncode != 0:
+                raise BlackboardError(
+                    f"failed to create clean detached acceptance checkout of {commit_sha}: {res.stderr.strip()}"
+                )
+
+        def _cleanup_clean() -> None:
+            try:
+                run_hardened_git(source_repo, "worktree", "remove", "--force", str(clean_wt))
+            except Exception:  # noqa: BLE001
+                pass
+            shutil.rmtree(clean_parent, ignore_errors=True)
+            try:
+                run_hardened_git(source_repo, "worktree", "prune")
+            except Exception:  # noqa: BLE001
+                pass
+
+        await asyncio.to_thread(_checkout_clean)
+        acc_spec: ConfinedLaunchSpec | None = None
         try:
+            acc_spec = prepare_blackboard_worker_floor(
+                ["/bin/sh", "-c", acc_cmd],
+                worktree=clean_wt,
+                extra_private_paths=self._merged_private_paths(cfg) or (),
+                source_repo=source_repo,
+                worktree_base_dir=wt_base,
+                allow_network=allow_network,
+                strict_read_allowlist=True,
+            )
             return await _run_confined_subprocess(
                 acc_spec,
-                cwd=wt_path,
+                cwd=clean_wt,
                 stdin_text=None,
                 timeout_seconds=_DEFAULT_ACCEPTANCE_TIMEOUT_SECONDS,
             )
         finally:
-            acc_spec.cleanup()
+            if acc_spec is not None:
+                acc_spec.cleanup()
+            await asyncio.to_thread(_cleanup_clean)
 
     async def _finalize_and_complete(
         self,
@@ -617,15 +780,16 @@ class BlackboardWorkerService:
             )
             if _pause.current() is not None or active.run_id not in getattr(mgr, "_active_runs", {}):
                 return
-            # B4 / D4: Always run the pinned roadmap item's REAL acceptance command in a fresh
-            # confined sandbox on the committed tree rather than fabricating branch-green.
+            # B4 / D4 / Review #2 #2: Always run the pinned roadmap item's REAL acceptance command
+            # in a fresh confined sandbox on a clean detached checkout of exact commit_sha.
             acc_exit, acc_output = await self._run_confined_branch_acceptance(
                 source_repo=source_repo,
-                wt_path=wt_path,
+                commit_sha=commit_sha,
                 mission_id=active.mission_id,
                 item_id=active.item_id,
                 expected_roadmap_sha256=pin.roadmap_sha256,
                 board_ref=getattr(mgr, "_board_ref", "refs/blackboard"),
+                allow_network=pin.allow_network,
             )
             if _pause.current() is not None or active.run_id not in getattr(mgr, "_active_runs", {}):
                 return
@@ -667,6 +831,11 @@ class BlackboardWorkerService:
                         "PROMETHEUS_BLACKBOARD_ITEM": active.item_id,
                         "PROMETHEUS_BLACKBOARD_RUN_ID": active.run_id,
                     },
+                    extra_private_paths=self._merged_private_paths(cfg) or (),
+                    source_repo=source_repo,
+                    worktree_base_dir=self._worktree_base_for(source_repo),
+                    allow_network=active.allow_network,
+                    strict_read_allowlist=True,
                 )
             except BaseException:
                 await asyncio.to_thread(wt_mgr.dispose, active.run_id, disposition="run_end")
@@ -801,6 +970,9 @@ class BlackboardWorkerService:
                     approval_queue=self._approval_queue,
                     cwd=str(wt_path),
                     private_paths=self._merged_private_paths(cfg),
+                    allow_network=active.allow_network,
+                    strict_read_allowlist=True,
+                    rebind_cwd_under=self._worktree_base_for(source_repo),
                 )
         except Exception as exc:  # noqa: BLE001
             await asyncio.to_thread(wt_mgr.dispose, active.run_id, disposition="run_end")
@@ -849,11 +1021,13 @@ class BlackboardWorkerService:
                     except Exception:  # noqa: BLE001
                         log.debug("ACP worker worktree disposal failed for %s", active.run_id, exc_info=True)
 
+        timeout_s = _native_worker_timeout(cfg)
+
         async def _run_acp() -> None:
             try:
                 sid = await driver.start(session_id=f"blackboard:{active.run_id}")
                 if hasattr(driver, "prompt"):
-                    await driver.prompt(task_md)
+                    await asyncio.wait_for(driver.prompt(task_md), timeout=timeout_s)
                 _ = sid
                 # Stop the outside agent's process group COMPLETELY before any daemon-side git!
                 await _close_driver(propagate_cancel=True)
