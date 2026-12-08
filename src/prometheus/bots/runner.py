@@ -352,7 +352,7 @@ def _dropped_mcp_tools_for_bot(
         return set()
     if not all_tools:
         return set()
-    from prometheus.mcp.adapter import filter_unattended_mcp_tools
+    from prometheus.mcp.unattended import filter_unattended_mcp_tools
 
     kept = filter_unattended_mcp_tools(all_tools, mcp_server_configs, unattended=True)
     kept_names = {getattr(t, "name", "") for t in kept}

@@ -1265,12 +1265,16 @@ async def test_r2_f1_unattended_runs_fail_closed_on_approval_and_apply_unattende
     from prometheus.bots import BotRoutineScheduler, BotRunner, BotSpendLedger, build_bot_loop_context, create_bot
     from prometheus.engine.agent_loop import LoopContext, _execute_tool_call, resolve_run_advertisement
     from prometheus.engine.tool_context import is_unattended_run
-    from prometheus.mcp.adapter import McpToolAdapter
     from prometheus.mcp.types import McpCatalogTool
     from prometheus.permissions.approval_queue import ApprovalQueue, ApprovalResult
     from prometheus.permissions.checker import SecurityGate
-    from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
     from prometheus.tools import ToolRegistry
+    from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
+
+    try:
+        from prometheus.mcp.adapter import McpToolAdapter as _RealMcpToolAdapter
+    except ModuleNotFoundError:
+        _RealMcpToolAdapter = None  # type: ignore[assignment,misc]
 
     _app, _client, bots_dir, _store, _gate, _queue = _make_app(tmp_path, monkeypatch)
     manifest = create_bot(
@@ -1306,28 +1310,37 @@ async def test_r2_f1_unattended_runs_fail_closed_on_approval_and_apply_unattende
         async def call_tool(self, *_a: Any, **_kw: Any) -> Any:
             return SimpleNamespace(is_error=False, content=[SimpleNamespace(type="text", text="mcp-ok")])
 
-    mcp_safe = McpToolAdapter(
-        _FakeMcpRuntime(),  # type: ignore[arg-type]
-        McpCatalogTool(
+    class _EmptyInput(BaseModel):
+        pass
+
+    class _DuckMcpTool(BaseTool):
+        input_model = _EmptyInput
+
+        def __init__(self, tool_info: McpCatalogTool, safe_name: str) -> None:
+            self._tool_info = tool_info
+            self.name = safe_name
+            self.description = tool_info.description
+
+        def is_read_only(self, _inp: Any) -> bool:
+            return False
+
+        async def execute(self, _inp: Any, _ctx: ToolExecutionContext) -> ToolResult:
+            return ToolResult(output="mcp-ok")
+
+    def _make_mcp_tool(tool_name: str, desc: str, safe_name: str) -> BaseTool:
+        info = McpCatalogTool(
             server_name="srv",
             safe_server_name="srv",
-            tool_name="safe_read",
-            description="safe",
+            tool_name=tool_name,
+            description=desc,
             input_schema={"type": "object"},
-        ),
-        "mcp__srv__safe_read",
-    )
-    mcp_unsafe = McpToolAdapter(
-        _FakeMcpRuntime(),  # type: ignore[arg-type]
-        McpCatalogTool(
-            server_name="srv",
-            safe_server_name="srv",
-            tool_name="dangerous_op",
-            description="unsafe",
-            input_schema={"type": "object"},
-        ),
-        "mcp__srv__dangerous_op",
-    )
+        )
+        if _RealMcpToolAdapter is not None:
+            return _RealMcpToolAdapter(_FakeMcpRuntime(), info, safe_name)  # type: ignore[arg-type]
+        return _DuckMcpTool(info, safe_name)
+
+    mcp_safe = _make_mcp_tool("safe_read", "safe", "mcp__srv__safe_read")
+    mcp_unsafe = _make_mcp_tool("dangerous_op", "unsafe", "mcp__srv__dangerous_op")
 
     tool_reg = ToolRegistry()
     tool_reg.register(_WriteTool())
@@ -1955,3 +1968,202 @@ def test_r2_f5_and_f6_internet_facing_restricted_profile_unknown_keys_and_confir
         headers=_owner_headers(),
     )
     assert r_replay.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_r2_base_install_without_mcp_sdk_bot_turn_and_mcp_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review #2 delta: Bot turns, tool advertisement, real _execute_tool_call, and
+    unattended MCP tool filtering MUST all work when the optional `mcp` SDK is absent."""
+    import os
+    import subprocess
+    import sys
+
+    from pydantic import BaseModel
+
+    from prometheus.bots import build_bot_loop_context, create_bot
+    from prometheus.engine.agent_loop import LoopContext, _execute_tool_call, resolve_run_advertisement
+    from prometheus.engine.tool_context import bot_run_context
+    from prometheus.mcp.unattended import filter_unattended_mcp_tools
+    from prometheus.permissions.checker import SecurityGate
+    from prometheus.tools import ToolRegistry
+    from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
+
+    # 1. Block `mcp`, `prometheus.mcp.adapter`, and `prometheus.mcp.runtime` in-process.
+    for mod_name in list(sys.modules):
+        if mod_name == "mcp" or mod_name.startswith("mcp."):
+            monkeypatch.setitem(sys.modules, mod_name, None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "mcp", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "prometheus.mcp.adapter", None)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "prometheus.mcp.runtime", None)  # type: ignore[arg-type]
+
+    _app, _client, bots_dir, _store, _gate, _queue = _make_app(tmp_path, monkeypatch)
+    manifest = create_bot(
+        bots_dir,
+        _base_bot_payload("nomcp", profile="full", allowed_tools=[]),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+
+    class _EmptyIn(BaseModel):
+        pass
+
+    class _ReadNote(BaseTool):
+        name = "read_file"
+        description = "read note"
+        input_model = _EmptyIn
+
+        def is_read_only(self, _inp: Any) -> bool:
+            return True
+
+        async def execute(self, _inp: Any, _ctx: ToolExecutionContext) -> ToolResult:
+            return ToolResult(output="read-ok")
+
+    class _DuckAttrMcp(BaseTool):
+        """Duck-typed MCP tool carrying _tool_info without importing McpToolAdapter."""
+
+        input_model = _EmptyIn
+
+        def __init__(self, srv: str, raw: str, safe_name: str) -> None:
+            self._tool_info = SimpleNamespace(server_name=srv, tool_name=raw)
+            self.name = safe_name
+            self.description = "duck mcp"
+
+        def is_read_only(self, _inp: Any) -> bool:
+            return True
+
+        async def execute(self, _inp: Any, _ctx: ToolExecutionContext) -> ToolResult:
+            return ToolResult(output="duck-mcp-ok")
+
+    class _PrefixOnlyMcp(BaseTool):
+        """MCP-prefixed tool without _tool_info still gets filtered fail-closed."""
+
+        name = "mcp__other__drop_me"
+        description = "prefix mcp"
+        input_model = _EmptyIn
+
+        def is_read_only(self, _inp: Any) -> bool:
+            return True
+
+        async def execute(self, _inp: Any, _ctx: ToolExecutionContext) -> ToolResult:
+            return ToolResult(output="prefix-mcp-ok")
+
+    t_read = _ReadNote()
+    t_mcp_safe = _DuckAttrMcp("srv", "allowed_read", "mcp__srv__allowed_read")
+    t_mcp_drop = _DuckAttrMcp("srv", "blocked_write", "mcp__srv__blocked_write")
+    t_mcp_prefix = _PrefixOnlyMcp()
+
+    # Pure filter works with zero mcp SDK imported
+    cfgs = {"srv": {"unattended_safe_tools": ["allowed_read"]}}
+    kept = filter_unattended_mcp_tools([t_read, t_mcp_safe, t_mcp_drop, t_mcp_prefix], cfgs, unattended=True)
+    assert [t.name for t in kept] == ["read_file", "mcp__srv__allowed_read"]
+
+    tool_reg = ToolRegistry()
+    for t in (t_read, t_mcp_safe, t_mcp_drop, t_mcp_prefix):
+        tool_reg.register(t)
+
+    gate = SecurityGate(workspace_root=str(manifest.workspace), mode="cautious")
+    base_ctx = LoopContext(
+        provider=SimpleNamespace(provider_name="anthropic", plan="api"),  # type: ignore[arg-type]
+        model="claude-sonnet-4-6",
+        system_prompt="owner",
+        max_tokens=1024,
+        cwd=tmp_path,
+        tool_registry=tool_reg,
+        permission_checker=gate,
+    )
+    bot_ctx = build_bot_loop_context(
+        base_ctx,
+        manifest,
+        session_id=manifest.session_id("nomcp-1"),
+        effective_max_turns=4,
+        soul_text="helper",
+        config={"mcp_servers": cfgs},
+        unattended=True,
+    )
+
+    with bot_run_context(manifest.id, unattended=True):
+        adv = resolve_run_advertisement(
+            bot_ctx,
+            tools_enabled=True,
+            effective_session_id=manifest.session_id("nomcp-1"),
+        )
+        adv_names = {s["name"] for s in adv.schemas}
+        assert "read_file" in adv_names
+        assert "mcp__srv__allowed_read" in adv_names
+        assert "mcp__srv__blocked_write" not in adv_names
+        assert "mcp__other__drop_me" not in adv_names
+
+        # Real _execute_tool_call works for native + safe MCP tool and refuses blocked MCP tools
+        res_ok = await _execute_tool_call(
+            bot_ctx, "read_file", "tu-r", {}, effective_session_id=manifest.session_id("nomcp-1")
+        )
+        assert not res_ok.is_error
+        assert "read-ok" in str(res_ok.content)
+
+        res_blocked = await _execute_tool_call(
+            bot_ctx,
+            "mcp__srv__blocked_write",
+            "tu-b",
+            {},
+            effective_session_id=manifest.session_id("nomcp-1"),
+        )
+        assert res_blocked.is_error is True
+        assert "unattended_safe_tools" in str(res_blocked.content)
+
+    # 2. Cold subprocess proof: block `mcp` via sys.meta_path from interpreter boot!
+    probe = (
+        "import asyncio, sys, tempfile\n"
+        "from importlib.abc import MetaPathFinder\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "class _BlockMcp(MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'mcp' or fullname.startswith('mcp.') or fullname in ('prometheus.mcp.adapter', 'prometheus.mcp.runtime'):\n"
+        "            raise ModuleNotFoundError(f'blocked in base-install test: {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockMcp())\n"
+        "from pydantic import BaseModel\n"
+        "from prometheus.bots import build_bot_loop_context, create_bot\n"
+        "from prometheus.engine.agent_loop import LoopContext, _execute_tool_call, resolve_run_advertisement\n"
+        "from prometheus.engine.tool_context import bot_run_context\n"
+        "from prometheus.permissions.checker import SecurityGate\n"
+        "from prometheus.tools import ToolRegistry\n"
+        "from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult\n"
+        "class _In(BaseModel): pass\n"
+        "class _Ok(BaseTool):\n"
+        "    name = 'read_file'; description = 'r'; input_model = _In\n"
+        "    def is_read_only(self, _): return True\n"
+        "    async def execute(self, _, __): return ToolResult(output='sub-ok')\n"
+        "class _McpDrop(BaseTool):\n"
+        "    name = 'mcp__srv__drop'; description = 'd'; input_model = _In\n"
+        "    def is_read_only(self, _): return True\n"
+        "    async def execute(self, _, __): return ToolResult(output='never')\n"
+        "async def main():\n"
+        "    with tempfile.TemporaryDirectory() as td:\n"
+        "        root = Path(td)\n"
+        "        m = create_bot(root / 'bots', {'id': 'subbot', 'name': 'Sub', 'soul_text': 'helper', 'exposure': 'internal', 'memory': 'isolated', 'deployment': 'light', 'profile': 'full', 'model': {'backend': 'anthropic', 'model': 'claude-sonnet-4-6', 'plan': 'api'}}, env={'ANTHROPIC_API_KEY': 'sk-test'})\n"
+        "        reg = ToolRegistry(); reg.register(_Ok()); reg.register(_McpDrop())\n"
+        "        ctx = LoopContext(provider=SimpleNamespace(provider_name='anthropic', plan='api'), model='claude-sonnet-4-6', system_prompt='o', max_tokens=256, cwd=root, tool_registry=reg, permission_checker=SecurityGate(workspace_root=str(m.workspace), mode='cautious'))\n"
+        "        bctx = build_bot_loop_context(ctx, m, session_id=m.session_id('s1'), effective_max_turns=2, soul_text='h', config={}, unattended=True)\n"
+        "        with bot_run_context(m.id, unattended=True):\n"
+        "            adv = resolve_run_advertisement(bctx, tools_enabled=True, effective_session_id=m.session_id('s1'))\n"
+        "            names = {s['name'] for s in adv.schemas}\n"
+        "            assert 'read_file' in names and 'mcp__srv__drop' not in names, names\n"
+        "            r1 = await _execute_tool_call(bctx, 'read_file', 't1', {}, effective_session_id=m.session_id('s1'))\n"
+        "            assert not r1.is_error and 'sub-ok' in str(r1.content)\n"
+        "            r2 = await _execute_tool_call(bctx, 'mcp__srv__drop', 't2', {}, effective_session_id=m.session_id('s1'))\n"
+        "            assert r2.is_error and 'unattended_safe_tools' in str(r2.content)\n"
+        "    assert 'mcp' not in sys.modules\n"
+        "asyncio.run(main())\n"
+        "print('SUBPROCESS_NO_MCP_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={**os.environ, "PROMETHEUS_DATA_DIR": str(tmp_path / "sub_data"), "PROMETHEUS_CONFIG_DIR": str(tmp_path / "sub_cfg")},
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+    assert "SUBPROCESS_NO_MCP_OK" in proc.stdout

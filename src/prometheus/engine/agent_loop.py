@@ -1135,7 +1135,7 @@ def _unattended_dropped_mcp_tool_names(context: "LoopContext") -> set[str]:
     server_configs: dict[str, dict[str, object]] = (
         raw_servers if isinstance(raw_servers, dict) else {}
     )
-    from prometheus.mcp.adapter import filter_unattended_mcp_tools
+    from prometheus.mcp.unattended import filter_unattended_mcp_tools
 
     kept = filter_unattended_mcp_tools(all_tools, server_configs, unattended=True)
     kept_names = {getattr(t, "name", "") for t in kept}

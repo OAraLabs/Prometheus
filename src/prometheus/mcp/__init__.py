@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 # public name -> the submodule that defines it
 _EXPORTS = {
     "McpToolAdapter": "adapter",
+    "filter_unattended_mcp_tools": "unattended",
     "register_mcp_tools": "adapter",
     "build_safe_tool_name": "names",
     "sanitize_server_name": "names",
@@ -50,6 +51,7 @@ __all__ = [
     "ResolvedStdioTransport",
     "build_safe_tool_name",
     "create_config_fingerprint",
+    "filter_unattended_mcp_tools",
     "register_mcp_tools",
     "resolve_transport",
     "sanitize_server_name",
@@ -67,6 +69,7 @@ if TYPE_CHECKING:
     from prometheus.mcp.adapter import McpToolAdapter, register_mcp_tools
     from prometheus.mcp.names import build_safe_tool_name, sanitize_server_name
     from prometheus.mcp.runtime import McpConnectionError, McpRuntime
+    from prometheus.mcp.unattended import filter_unattended_mcp_tools
     from prometheus.mcp.transport import (
         ResolvedHttpTransport,
         ResolvedStdioTransport,
