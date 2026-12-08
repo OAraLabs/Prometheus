@@ -14,12 +14,16 @@ Credential tiers:
 - **Operator-only** (global token or owner device; refused to pillars and scoped phones):
   - ``POST /api/blackboard/missions`` (initialize mission + ``bb/<mission>/integrate``)
   - ``POST /api/blackboard/missions/{mission_id}/amend`` (human roadmap amendment)
+  - ``GET  /api/blackboard/pillars`` (list active D22 pillar credentials & managed pillar status)
+  - ``POST /api/blackboard/pillars/start`` (start confined managed pillar; self-mints 0600 scratch token)
+  - ``POST /api/blackboard/pillars/stop`` (stop managed pillar & revoke its credential)
   - ``POST /api/blackboard/pillars`` (mint revocable D22 pillar credential)
-  - ``DELETE /api/blackboard/pillars/{pillar_id}`` (revoke D22 pillar credential)
+  - ``DELETE /api/blackboard/pillars/{pillar_id}`` (revoke D22 pillar credential & stop if managed)
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from pathlib import Path
@@ -29,7 +33,10 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from prometheus.blackboard.board import BlackboardError
-from prometheus.blackboard.confinement import BlackboardConfinementRefused
+from prometheus.blackboard.confinement import (
+    BlackboardConfinementRefused,
+    BlackboardPillarLauncher,
+)
 from prometheus.blackboard.manager import (
     BlackboardManager,
     BlackboardPolicyError,
@@ -37,6 +44,8 @@ from prometheus.blackboard.manager import (
 )
 from prometheus.blackboard.pins import MissionPinStore, RoadmapPinError
 from prometheus.blackboard.task_composer import TaskSpecLockedError
+from prometheus.blackboard.workers import BlackboardWorkerService
+from prometheus.engine import pause as _pause
 
 log = logging.getLogger(__name__)
 
@@ -155,15 +164,145 @@ def register_blackboard_routes(
                 chat_project_folder_resolver=_chat_project_folder,
             )
 
+        worker_svc = getattr(app.state, "blackboard_workers", None)
+        if not isinstance(worker_svc, BlackboardWorkerService):
+            raw_approval_q = getattr(app.state, "approval_queue", None)
+            approval_q = raw_approval_q
+            if raw_approval_q is not None and not hasattr(raw_approval_q, "request_approval"):
+                from prometheus.permissions.approval_queue import worker_queue
+
+                approval_q = worker_queue(raw_approval_q)
+            gate = (
+                getattr(app.state, "security_gate", None)
+                or getattr(approval_q, "_security_gate", None)
+                or getattr(raw_approval_q, "_security_gate", None)
+            )
+            worker_svc = BlackboardWorkerService(
+                config_provider=config_provider,
+                worktree_base_dir=base / "blackboard_worktrees",
+                gate=gate,
+                approval_queue=approval_q,
+                manager_provider=lambda: getattr(app.state, "blackboard_manager", None),
+            )
+            app.state.blackboard_workers = worker_svc
+
         mgr = BlackboardManager(
             config_provider=config_provider,
             audit_path=base / "blackboard_audit.jsonl",
             pin_store=MissionPinStore(base / "blackboard_pins.json"),
             egress_policy=egress_policy,
+            native_launcher=worker_svc.launch_native,
+            acp_launcher=worker_svc.launch_acp,
+            on_cancel_run=worker_svc.cancel_run,
             run_event_emitter=getattr(app.state, "run_event_emitter", None),
         )
         app.state.blackboard_manager = mgr
         return mgr
+
+    def _pillar_cfg() -> dict[str, Any]:
+        cfg = config_provider() or {}
+        bb = cfg.get("blackboard") if isinstance(cfg, dict) else None
+        raw = bb.get("pillar") if isinstance(bb, dict) else None
+        return raw if isinstance(raw, dict) else {}
+
+    def _validated_pillar_launch_params() -> tuple[tuple[str, ...], str, tuple[str, ...]]:
+        pcfg = _pillar_cfg()
+        raw_cmd = pcfg.get("command")
+        if not isinstance(raw_cmd, (list, tuple)) or not raw_cmd:
+            raise BlackboardError(
+                "blackboard.pillar.command must be configured in prometheus.yaml before starting the pillar"
+            )
+        if not all(isinstance(a, str) and a and "\x00" not in a for a in raw_cmd):
+            raise BlackboardError("blackboard.pillar.command must contain non-empty strings")
+        if raw_cmd[0].startswith("-"):
+            raise BlackboardError("blackboard.pillar.command[0] must not start with '-'")
+        raw_name = pcfg.get("name", "blackboard-pillar")
+        if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 80:
+            raise BlackboardError("blackboard.pillar.name must be 1-80 characters")
+        raw_ro = pcfg.get("readonly_dirs", [])
+        if raw_ro is None:
+            raw_ro = []
+        if not isinstance(raw_ro, (list, tuple)) or not all(isinstance(p, str) and p.strip() for p in raw_ro):
+            raise BlackboardError("blackboard.pillar.readonly_dirs must be a list of directory paths")
+        return tuple(raw_cmd), raw_name.strip(), tuple(p.strip() for p in raw_ro)
+
+    def _start_managed_pillar(*, actor: str) -> dict[str, Any]:
+        if _pause.current() is not None:
+            raise BlackboardError("paused: cannot start Blackboard pillar while Pause Everything is active")
+        cmd, pillar_name, ro_dirs = _validated_pillar_launch_params()
+        existing = getattr(app.state, "blackboard_pillar_launcher", None)
+        if isinstance(existing, BlackboardPillarLauncher):
+            existing.close(reason="restart", actor=actor)
+
+        def _audit_hook(event: str, detail: dict[str, Any]) -> None:
+            payload = dict(detail)
+            audit_actor = str(payload.pop("actor_override", None) or actor)
+            _manager()._audit(event, actor=audit_actor, mission_id="*", detail=payload)
+
+        launcher = BlackboardPillarLauncher(
+            cmd,
+            device_store=devices_provider(),
+            pillar_name=pillar_name,
+            readonly_dirs=ro_dirs,
+            on_audit=_audit_hook,
+        )
+        launcher.start()
+        app.state.blackboard_pillar_launcher = launcher
+        return launcher.status()
+
+    def _stop_managed_pillar(
+        *,
+        reason: str = "owner_stop",
+        actor: str | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        launcher = getattr(app.state, "blackboard_pillar_launcher", None)
+        if not isinstance(launcher, BlackboardPillarLauncher):
+            return False, {
+                "running": False,
+                "pid": None,
+                "pillar_id": None,
+                "pillar_name": str(_pillar_cfg().get("name") or "blackboard-pillar"),
+                "started_at": None,
+                "paused": _pause.current() is not None,
+            }
+        was_running = launcher.is_running or launcher.pillar_id is not None
+        launcher.close(reason=reason, actor=actor)
+        return was_running, launcher.status()
+
+    async def _start_managed_pillar_async(*, actor: str) -> dict[str, Any]:
+        if _pause.current() is not None:
+            raise BlackboardError("paused: cannot start Blackboard pillar while Pause Everything is active")
+        cmd, pillar_name, ro_dirs = _validated_pillar_launch_params()
+        existing = getattr(app.state, "blackboard_pillar_launcher", None)
+        if isinstance(existing, BlackboardPillarLauncher):
+            await asyncio.to_thread(existing.close, reason="restart", actor=actor)
+        # Warm outside-agent preflight off the event loop so probe subprocesses never stall asyncio,
+        # while spawning the new pillar Popen on the persistent event-loop thread (so Linux bwrap
+        # --die-with-parent binds PR_SET_PDEATHSIG to the daemon loop thread, not a threadpool worker).
+        from prometheus.permissions.confinement import outside_agent_preflight
+
+        await asyncio.to_thread(outside_agent_preflight)
+
+        def _audit_hook(event: str, detail: dict[str, Any]) -> None:
+            payload = dict(detail)
+            audit_actor = str(payload.pop("actor_override", None) or actor)
+            _manager()._audit(event, actor=audit_actor, mission_id="*", detail=payload)
+
+        launcher = BlackboardPillarLauncher(
+            cmd,
+            device_store=devices_provider(),
+            pillar_name=pillar_name,
+            readonly_dirs=ro_dirs,
+            on_audit=_audit_hook,
+        )
+        launcher.start()
+        app.state.blackboard_pillar_launcher = launcher
+        return launcher.status()
+
+    app.state._blackboard_start_managed_pillar = _start_managed_pillar
+    app.state._blackboard_start_managed_pillar_async = _start_managed_pillar_async
+    app.state._blackboard_stop_managed_pillar = _stop_managed_pillar
+    app.state._blackboard_config_provider = config_provider
 
     # ── D22 Pillar-accessible routes (also callable by operator) ─────────
 
@@ -320,7 +459,8 @@ def register_blackboard_routes(
                 supersedes=_req_str(body, "supersedes", default="none"),
             )
         except BlackboardError as exc:
-            return JSONResponse(status_code=400, content={"error": str(exc)})
+            status = 409 if str(exc).startswith("paused:") else 400
+            return JSONResponse(status_code=status, content={"error": str(exc)})
         return JSONResponse(status_code=201, content={"ok": True, "interpretation": entry})
 
     @app.post("/api/blackboard/escalate", status_code=201)
@@ -373,6 +513,9 @@ def register_blackboard_routes(
             raw_proj = body.get("project_id")
             if raw_proj is not None and not isinstance(raw_proj, str):
                 raise BlackboardError("field 'project_id' must be a string")
+            raw_net = body.get("allow_network", False)
+            if not isinstance(raw_net, bool):
+                raise BlackboardError("field 'allow_network' must be a boolean")
             mission = _manager().create_mission(
                 repo=_req_str(body, "repo"),
                 mission_id=_req_str(body, "mission_id"),
@@ -381,6 +524,7 @@ def register_blackboard_routes(
                 base_ref=_req_str(body, "base_ref", default="HEAD"),
                 allowed_acp_agents=allowed_acp_agents,
                 project_id=raw_proj,
+                allow_network=raw_net,
                 actor=_actor_label(request),
             )
         except BlackboardError as exc:
@@ -408,12 +552,16 @@ def register_blackboard_routes(
             raw_proj = body.get("project_id")
             if raw_proj is not None and not isinstance(raw_proj, str):
                 raise BlackboardError("field 'project_id' must be a string")
+            raw_net_opt = body.get("allow_network")
+            if raw_net_opt is not None and not isinstance(raw_net_opt, bool):
+                raise BlackboardError("field 'allow_network' must be a boolean")
             result = await _manager().amend_mission_roadmap(
                 repo=_req_str(body, "repo"),
                 mission_id=mission_id,
                 new_roadmap_md=_req_str(body, "roadmap_md"),
                 allowed_acp_agents=allowed_acp_agents_opt,
                 project_id=raw_proj,
+                allow_network=raw_net_opt,
                 actor=_actor_label(request),
             )
         except RoadmapPinError as exc:
@@ -421,6 +569,69 @@ def register_blackboard_routes(
         except BlackboardError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
         return {"ok": True, "amendment": result}
+
+    @app.get("/api/blackboard/pillars")
+    async def blackboard_list_pillars():
+        if (denied := _disabled_response()) is not None:
+            return denied
+        # Check launcher.status() FIRST so any crashed pillar auto-revokes before we list active pillars.
+        launcher = getattr(app.state, "blackboard_pillar_launcher", None)
+        managed_status = (
+            launcher.status()
+            if isinstance(launcher, BlackboardPillarLauncher)
+            else {
+                "running": False,
+                "pid": None,
+                "pillar_id": None,
+                "pillar_name": str(_pillar_cfg().get("name") or "blackboard-pillar"),
+                "started_at": None,
+                "paused": _pause.current() is not None,
+            }
+        )
+        store = devices_provider()
+        active_pillars = [
+            {
+                "id": d.id,
+                "name": d.name,
+                "platform": d.platform,
+                "created_at": getattr(d, "created_at", None),
+                "last_seen": getattr(d, "last_seen_at", None),
+                "scope": "blackboard/0 (D22)",
+            }
+            for d in store.list_devices()
+            if d.platform == PILLAR_BLACKBOARD_PLATFORM
+            and getattr(d, "revoked_at", None) is None
+        ]
+        return {
+            "ok": True,
+            "enabled": _pillar_cfg().get("enabled") is True,
+            "managed": managed_status,
+            "pillars": active_pillars,
+        }
+
+    @app.post("/api/blackboard/pillars/start")
+    async def blackboard_start_pillar(request: Request):
+        if (denied := _disabled_response()) is not None:
+            return denied
+        try:
+            status = await _start_managed_pillar_async(actor=_actor_label(request))
+        except BlackboardConfinementRefused as exc:
+            status_code = 409 if str(exc).startswith("paused:") else 503
+            return JSONResponse(status_code=status_code, content={"error": "confinement_unavailable", "detail": str(exc)})
+        except BlackboardError as exc:
+            status_code = 409 if str(exc).startswith("paused:") else 400
+            return JSONResponse(status_code=status_code, content={"error": str(exc)})
+        # NEVER return or log any pillar token; the launcher delivers it exclusively via a 0600 scratch file.
+        return {"ok": True, "pillar": status}
+
+    @app.post("/api/blackboard/pillars/stop")
+    async def blackboard_stop_pillar(request: Request):
+        if (denied := _disabled_response()) is not None:
+            return denied
+        stopped, status = await asyncio.to_thread(
+            _stop_managed_pillar, reason="owner_stop", actor=_actor_label(request)
+        )
+        return {"ok": True, "stopped": stopped, "pillar": status}
 
     @app.post("/api/blackboard/pillars", status_code=201)
     async def blackboard_mint_pillar(request: Request):
@@ -475,11 +686,70 @@ def register_blackboard_routes(
         )
         if target is None:
             return JSONResponse(status_code=404, content={"error": "unknown blackboard pillar credential"})
-        store.revoke(pillar_id)
-        _manager()._audit(
-            "pillar_credential_revoked",
-            actor=_actor_label(request),
-            mission_id="*",
-            detail={"pillar_id": pillar_id, "pillar_name": target.name},
-        )
+        # If revoking the managed launcher's active credential, stop the subprocess & wipe its scratch file too.
+        launcher = getattr(app.state, "blackboard_pillar_launcher", None)
+        if isinstance(launcher, BlackboardPillarLauncher) and launcher.pillar_id == pillar_id:
+            await asyncio.to_thread(
+                launcher.close, reason="credential_revoked", actor=_actor_label(request)
+            )
+        else:
+            store.revoke(pillar_id)
+            _manager()._audit(
+                "pillar_credential_revoked",
+                actor=_actor_label(request),
+                mission_id="*",
+                detail={"pillar_id": pillar_id, "pillar_name": target.name},
+            )
         return {"ok": True, "revoked": pillar_id}
+
+
+def attach_blackboard_lifecycle(app: FastAPI) -> None:
+    """Attach daemon startup/shutdown lifecycle hooks for confined Blackboard pillar & workers."""
+
+    async def _on_startup() -> None:
+        cfg_fn = getattr(app.state, "_blackboard_config_provider", None)
+        cfg = cfg_fn() if callable(cfg_fn) else {}
+        if not blackboard_routes_enabled(cfg):
+            return
+        bb = cfg.get("blackboard") if isinstance(cfg, dict) else None
+        pcfg = bb.get("pillar") if isinstance(bb, dict) else None
+        if not (isinstance(pcfg, dict) and pcfg.get("enabled") is True):
+            return
+        if _pause.current() is not None:
+            log.info("Blackboard pillar startup skipped because Pause Everything is active")
+            return
+        starter_async = getattr(app.state, "_blackboard_start_managed_pillar_async", None)
+        starter = getattr(app.state, "_blackboard_start_managed_pillar", None)
+        if callable(starter_async):
+            try:
+                await starter_async(actor="daemon:startup")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Blackboard pillar failed to auto-start on boot: %s", exc)
+        elif callable(starter):
+            try:
+                starter(actor="daemon:startup")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Blackboard pillar failed to auto-start on boot: %s", exc)
+
+    async def _on_shutdown() -> None:
+        stopper = getattr(app.state, "_blackboard_stop_managed_pillar", None)
+        if callable(stopper):
+            try:
+                await asyncio.to_thread(stopper, reason="daemon_shutdown", actor="daemon:shutdown")
+            except Exception:  # noqa: BLE001
+                log.debug("Blackboard pillar shutdown cleanup failed", exc_info=True)
+        workers = getattr(app.state, "blackboard_workers", None)
+        if isinstance(workers, BlackboardWorkerService):
+            try:
+                await workers.close_all()
+            except Exception:  # noqa: BLE001
+                log.debug("Blackboard worker shutdown cleanup failed", exc_info=True)
+        mgr = getattr(app.state, "blackboard_manager", None)
+        if isinstance(mgr, BlackboardManager):
+            try:
+                mgr.close()
+            except Exception:  # noqa: BLE001
+                log.debug("Blackboard manager shutdown cleanup failed", exc_info=True)
+
+    app.router.add_event_handler("startup", _on_startup)
+    app.router.add_event_handler("shutdown", _on_shutdown)

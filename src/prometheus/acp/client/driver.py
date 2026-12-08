@@ -94,14 +94,22 @@ class DriverRefused(Exception):
     """The driver will not run this request (machine session, paused, bad cwd, floor unavailable, …)."""
 
 
-def _validate_cwd(cwd: Path | str | None, *, private_paths: Sequence[Path] = ()) -> Path:
+def _validate_cwd(
+    cwd: Path | str | None,
+    *,
+    private_paths: Sequence[Path] = (),
+    allow_rebind_under: Path | None = None,
+) -> Path:
     """Validate and resolve the required worktree/workspace directory.
 
     Must be an explicit absolute (or ``~``-prefixed) existing directory that
     neither equals, resides inside, nor encompasses ``/``, ``$HOME``, or any
     forbidden sensitive/Prometheus root (``~/.prometheus``, ``~/.ssh``,
     ``~/.gnupg``, ``~/.config/prometheus``, or the daemon config/data/node dirs)
-    or any configured ``acp.private_paths`` entry.
+    or any configured ``acp.private_paths`` entry — unless *allow_rebind_under*
+    explicitly authorizes a managed worktree child directory inside the daemon
+    data dir (which is then isolated via ``rebind_writable`` while every sibling
+    file in the state dir stays hidden).
     """
     if cwd is None or (isinstance(cwd, str) and not cwd.strip()):
         raise DriverRefused("cwd is required to launch an outside agent")
@@ -121,8 +129,27 @@ def _validate_cwd(cwd: Path | str | None, *, private_paths: Sequence[Path] = ())
         raise DriverRefused("cwd must not be '/'")
     if _CONFINE._paths_equal(resolved, home):
         raise DriverRefused("cwd must not be $HOME")
+
+    rebind_root: Path | None = None
+    if allow_rebind_under is not None:
+        rb_cand = Path(allow_rebind_under).expanduser().resolve()
+        if (
+            _CONFINE._path_is_relative_to(resolved, rb_cand)
+            and not _CONFINE._paths_equal(resolved, rb_cand)
+        ):
+            rebind_root = rb_cand
+
     for bad in (*_forbidden_state_roots(), *private_paths):
-        if _CONFINE._paths_equal(resolved, bad) or _CONFINE._path_is_relative_to(resolved, bad):
+        if _CONFINE._paths_equal(resolved, bad):
+            raise DriverRefused(f"cwd must not resolve into sensitive/Prometheus directory ({bad})")
+        if _CONFINE._path_is_relative_to(resolved, bad):
+            # Allow strictly when rebind_root is inside this daemon state root (never private_paths!).
+            if (
+                rebind_root is not None
+                and bad not in private_paths
+                and _CONFINE._path_is_relative_to(rebind_root, bad)
+            ):
+                continue
             raise DriverRefused(f"cwd must not resolve into sensitive/Prometheus directory ({bad})")
         if _CONFINE._path_is_relative_to(bad, resolved):
             raise DriverRefused(f"cwd must not encompass sensitive/Prometheus directory ({bad})")
@@ -576,6 +603,9 @@ class OutsideAgentDriver:
         observer: UpdateObserver | None = None,
         cwd: Path | str | None = None,
         private_paths: Sequence[str | Path] | None = None,
+        allow_network: bool = True,
+        strict_read_allowlist: bool = False,
+        rebind_cwd_under: Path | None = None,
     ) -> None:
         self._agent = agent
         self._gate = gate
@@ -583,6 +613,9 @@ class OutsideAgentDriver:
         self._observer = observer
         self._cwd = cwd
         self._private_paths = private_paths
+        self._allow_network = bool(allow_network)
+        self._strict_read_allowlist = bool(strict_read_allowlist)
+        self._rebind_cwd_under = rebind_cwd_under
         self._conn: AcpClientConnection | None = None
         self._session_id: str | None = None
         self._proc: asyncio.subprocess.Process | None = None
@@ -625,7 +658,11 @@ class OutsideAgentDriver:
             raise DriverRefused(f"invalid acp.private_paths: {private_err}")
         private_path_objs = tuple(Path(p) for p in validated_private)
 
-        resolved_cwd = _validate_cwd(self._cwd, private_paths=private_path_objs)
+        resolved_cwd = _validate_cwd(
+            self._cwd,
+            private_paths=private_path_objs,
+            allow_rebind_under=self._rebind_cwd_under,
+        )
 
         env_names, env_err = validate_env_names(self._agent.env)
         if env_err is not None or env_names is None:
@@ -678,6 +715,33 @@ class OutsideAgentDriver:
             else:
                 private_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-acp-tmp-"))
             settings_pin_dirs = tuple(Path(sd) for sd in state_dirs) if is_macos else ()
+            extra_read_dirs: tuple[Path, ...] = ()
+            extra_read_files: tuple[Path, ...] = ()
+            file_replacements: tuple[tuple[Path, Path], ...] = ()
+            eff_hidden_files = list(hidden_files)
+            if self._strict_read_allowlist:
+                from prometheus.blackboard.confinement import (
+                    _build_sanitized_git_config_replacements,
+                    _toolchain_read_targets,
+                )
+
+                extra_read_dirs, extra_read_files = _toolchain_read_targets(
+                    self._agent.command, deny_roots=hidden_dirs
+                )
+                if private_tmp_dir is None:
+                    private_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-acp-tmp-"))
+                file_replacements, macos_hidden_cfgs = _build_sanitized_git_config_replacements(
+                    git_ro_files, private_tmp_dir
+                )
+                if is_macos:
+                    for cf in macos_hidden_cfgs:
+                        if cf not in eff_hidden_files:
+                            eff_hidden_files.append(cf)
+            rebind_writable: tuple[Path, ...] = (
+                (resolved_cwd,)
+                if any(_CONFINE._path_is_relative_to(resolved_cwd, hd) for hd in hidden_dirs)
+                else ()
+            )
             # Run preflight + floor wrapping off the event loop so first-launch probe
             # subprocesses never stall the asyncio loop.
             try:
@@ -688,12 +752,18 @@ class OutsideAgentDriver:
                     write_mode=base_floor.write_mode,
                     writable=writable,
                     hidden_dirs=hidden_dirs,
-                    hidden_files=hidden_files,
+                    hidden_files=tuple(eff_hidden_files),
                     readonly_dirs=readonly_dirs,
                     readonly_files=readonly_files,
                     settings_pin_dirs=settings_pin_dirs,
-                    temp_dirs=(private_tmp_dir,) if private_tmp_dir is not None else (),
+                    rebind_writable=rebind_writable,
+                    temp_dirs=(private_tmp_dir,) if (is_macos and private_tmp_dir is not None) else (),
                     cwd=resolved_cwd,
+                    allow_network=self._allow_network,
+                    strict_read_allowlist=self._strict_read_allowlist,
+                    extra_readonly_read_dirs=extra_read_dirs,
+                    extra_readonly_read_files=extra_read_files,
+                    file_replacements=file_replacements,
                 )
             except BaseException:
                 if private_tmp_dir is not None:

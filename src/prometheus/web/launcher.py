@@ -268,6 +268,12 @@ async def launch_web(
     from prometheus.web.git_routes import attach_bridge as attach_git_watch
 
     attach_git_watch(app, bridge)
+    # Blackboard pillar & worker lifecycle (blackboard/0): auto-starts the confined pillar ONLY if
+    # blackboard.routes.enabled and blackboard.pillar.enabled are true; stops pillar + revokes its
+    # self-minted D22 token + cancels active workers on shutdown.
+    from prometheus.web.blackboard_routes import attach_blackboard_lifecycle
+
+    attach_blackboard_lifecycle(app)
     # POST /api/restart: the daemon's own restart, when it was started as the daemon.
     if request_restart is not None:
         app.state.request_restart = request_restart

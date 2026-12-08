@@ -13,6 +13,8 @@ Enforces every open-side boundary in code:
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import re
@@ -96,6 +98,7 @@ class ActiveMissionRun:
     started_at: float = field(default_factory=time.time)
     worktree_path: str | None = None
     acp_agent: str | None = None
+    allow_network: bool = False
     status: str = "running"
 
     def to_dict(self) -> dict[str, Any]:
@@ -112,6 +115,7 @@ class ActiveMissionRun:
             "started_at": self.started_at,
             "worktree_path": self.worktree_path,
             "acp_agent": self.acp_agent,
+            "allow_network": self.allow_network,
             "status": self.status,
         }
 
@@ -140,6 +144,7 @@ class BlackboardManager:
         pause_checker: Callable[[], bool] | None = None,
         native_launcher: NativeRunLauncher | None = None,
         acp_launcher: AcpRunLauncher | None = None,
+        on_cancel_run: Callable[[str], Any] | None = None,
         require_worker_floor: bool = True,
         board_ref: str = _DEFAULT_BOARD_REF,
     ) -> None:
@@ -151,6 +156,7 @@ class BlackboardManager:
         self._pause_checker = pause_checker
         self._native_launcher = native_launcher
         self._acp_launcher = acp_launcher
+        self._on_cancel_run = on_cancel_run
         self._require_worker_floor = require_worker_floor
         self._board_ref = board_ref
 
@@ -159,15 +165,25 @@ class BlackboardManager:
         self._amended_items: dict[str, set[str]] = {}
         self._escalations: dict[str, list[dict[str, Any]]] = {}
         self._unregister_pause: Callable[[], None] | None = None
+
+    def _sync_pause_hook(self) -> None:
+        """Keep the Pause Everything callback registered ONLY while active runs exist."""
         try:
             from prometheus.engine import pause as _pause
+        except Exception:  # noqa: BLE001
+            return
+        has_active = bool(self._active_runs)
+        if has_active and self._unregister_pause is None:
+            try:
+                async def _on_pause() -> None:
+                    self.pause_all()
 
-            async def _on_pause() -> None:
-                self.pause_all()
-
-            self._unregister_pause = _pause.register_on_pause(_on_pause)
-        except Exception:  # noqa: BLE001 - best-effort hook registration
-            log.warning("failed to register BlackboardManager pause callback", exc_info=True)
+                self._unregister_pause = _pause.register_on_pause(_on_pause)
+            except Exception:  # noqa: BLE001
+                log.warning("failed to register BlackboardManager pause callback", exc_info=True)
+        elif not has_active and self._unregister_pause is not None:
+            self._unregister_pause()
+            self._unregister_pause = None
 
     def close(self) -> None:
         if self._unregister_pause is not None:
@@ -255,6 +271,7 @@ class BlackboardManager:
         base_ref: str = "HEAD",
         allowed_acp_agents: Sequence[str] = (),
         project_id: str | None = None,
+        allow_network: bool = False,
         actor: str = "owner",
     ) -> dict[str, Any]:
         clean_repo = self._check_repo_allowed(repo)
@@ -276,12 +293,14 @@ class BlackboardManager:
             mission_md_sha256=res["mission_md_sha256"],
             allowed_acp_agents=validated_agents,
             project_id=clean_proj,
+            allow_network=bool(allow_network),
             pinned_by=actor,
         )
         res["roadmap_sha256"] = pin.roadmap_sha256
         res["mission_md_sha256"] = pin.mission_md_sha256
         res["allowed_acp_agents"] = list(pin.allowed_acp_agents)
         res["project_id"] = pin.project_id
+        res["allow_network"] = pin.allow_network
         self._audit(
             "mission_init",
             actor=actor,
@@ -293,6 +312,7 @@ class BlackboardManager:
                 "mission_md_sha256": pin.mission_md_sha256,
                 "allowed_acp_agents": list(pin.allowed_acp_agents),
                 "project_id": pin.project_id,
+                "allow_network": pin.allow_network,
             },
         )
         return res
@@ -305,6 +325,7 @@ class BlackboardManager:
         new_roadmap_md: str,
         allowed_acp_agents: Sequence[str] | None = None,
         project_id: str | None = None,
+        allow_network: bool | None = None,
         actor: str = "owner",
     ) -> dict[str, Any]:
         clean_repo = self._check_repo_allowed(repo)
@@ -352,6 +373,7 @@ class BlackboardManager:
             eff_proj: str | None = project_id.strip() or None
         else:
             eff_proj = existing_pin.project_id
+        eff_allow_network = existing_pin.allow_network if allow_network is None else bool(allow_network)
 
         res = amend_roadmap(
             clean_repo,
@@ -368,12 +390,14 @@ class BlackboardManager:
             mission_md_sha256=existing_pin.mission_md_sha256,
             allowed_acp_agents=eff_agents,
             project_id=eff_proj,
+            allow_network=eff_allow_network,
             pinned_by=actor,
         )
         res["roadmap_sha256"] = pin.roadmap_sha256
         res["mission_md_sha256"] = pin.mission_md_sha256
         res["allowed_acp_agents"] = list(pin.allowed_acp_agents)
         res["project_id"] = pin.project_id
+        res["allow_network"] = pin.allow_network
         touched = set(res["added_items"]) | set(res["changed_items"])
         self._amended_items.setdefault(res["mission_id"], set()).update(touched)
         self._audit(
@@ -721,8 +745,10 @@ class BlackboardManager:
             delegated_by=actor,
             task_md_path=task_path,
             acp_agent=validated_acp_agent,
+            allow_network=pin.allow_network,
         )
         self._active_runs[run_id] = active
+        self._sync_pause_hook()
         # Clear amended marker once a fresh run starts for the item.
         self._amended_items.get(clean_mission, set()).discard(clean_item)
 
@@ -758,13 +784,15 @@ class BlackboardManager:
                 launch_meta = await self._native_launcher(active, task_md)
             elif worker_kind == "acp" and self._acp_launcher is not None:
                 launch_meta = await self._acp_launcher(active, task_md)
-        except BlackboardConfinementRefused:
+        except (BlackboardConfinementRefused, BlackboardPolicyError):
             active.status = "failed"
             self._active_runs.pop(run_id, None)
+            self._sync_pause_hook()
             raise
         except Exception as exc:  # noqa: BLE001 - release claim on launch failure
             active.status = "failed"
             self._active_runs.pop(run_id, None)
+            self._sync_pause_hook()
             raise BlackboardError(f"worker launch failed for {clean_item}: {exc}") from exc
 
         out = active.to_dict()
@@ -786,6 +814,7 @@ class BlackboardManager:
         active = self._active_runs.pop(run_id, None)
         if active is None:
             raise BlackboardError(f"unknown active run_id: {run_id!r}")
+        self._sync_pause_hook()
         active.status = "completed"
         effective_source = source or ("agent-report" if active.worker_kind == "acp" else "daemon-run")
         rec = record_branch_acceptance(
@@ -814,11 +843,34 @@ class BlackboardManager:
         )
         return rec
 
-    def cancel_run(self, *, run_id: str, actor: str, reason: str = "cancelled") -> dict[str, Any]:
+    def cancel_run(
+        self,
+        *,
+        run_id: str,
+        actor: str,
+        reason: str = "cancelled",
+        notify_worker: bool = True,
+    ) -> dict[str, Any]:
         active = self._active_runs.pop(run_id, None)
         if active is None:
             raise BlackboardError(f"unknown active run_id: {run_id!r}")
+        self._sync_pause_hook()
         active.status = reason
+        if notify_worker and self._on_cancel_run is not None:
+            try:
+                res = self._on_cancel_run(run_id)
+                if inspect.iscoroutine(res):
+                    try:
+                        asyncio.get_running_loop().create_task(res)
+                    except RuntimeError:
+                        res.close()
+                elif inspect.isawaitable(res):
+                    try:
+                        asyncio.ensure_future(res)
+                    except RuntimeError:
+                        pass
+            except Exception:  # noqa: BLE001
+                log.debug("on_cancel_run callback failed for %s", run_id, exc_info=True)
         self._audit(
             "run_cancelled",
             actor=actor,
@@ -1005,6 +1057,8 @@ class BlackboardManager:
         actor: str,
         supersedes: str = "none",
     ) -> dict[str, Any]:
+        if self._is_paused():
+            raise BlackboardError("paused: cannot append Blackboard interpretations while Pause Everything is active")
         clean_repo = self._check_repo_allowed(repo)
         res = append_interpretation(
             clean_repo,
@@ -1065,12 +1119,21 @@ class BlackboardManager:
         esc_list.append(entry)
         if len(esc_list) > _MAX_ESCALATIONS_PER_MISSION:
             del esc_list[:-_MAX_ESCALATIONS_PER_MISSION]
-        # Release the active run ONLY if run_id belongs to this exact mission + item.
+        # Release the active run ONLY if run_id belongs to this exact mission + item,
+        # and stop its live worker immediately so it cannot commit/advance after escalation.
         if run_id and run_id in self._active_runs:
             active_run = self._active_runs[run_id]
             if active_run.mission_id == clean_mission and active_run.item_id == clean_item:
                 active_run.status = "supervised"
                 self._active_runs.pop(run_id, None)
+                self._sync_pause_hook()
+                if self._on_cancel_run is not None:
+                    try:
+                        res = self._on_cancel_run(run_id)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:  # noqa: BLE001
+                        log.debug("on_cancel_run during escalate failed for %s", run_id, exc_info=True)
 
         self._audit(
             "amendment_escalated",
@@ -1093,6 +1156,7 @@ class BlackboardManager:
             active = self._active_runs.pop(run_id)
             active.status = "paused"
             count += 1
+        self._sync_pause_hook()
         return count
 
 
