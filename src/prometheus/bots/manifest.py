@@ -46,6 +46,44 @@ _VALID_MEMORY_MODES = frozenset({"isolated", "read_main"})
 _VALID_EXPOSURE_MODES = frozenset({"internal", "internet-facing"})
 _VALID_DEPLOYMENT_MODES = frozenset({"light", "heavy"})
 
+#: Allowed restricted profiles for ``exposure: internet-facing`` bots (never ``full`` or owner profiles).
+INTERNET_FACING_ALLOWED_PROFILES: frozenset[str] = frozenset({"minimal", "research", "coder"})
+
+#: Documented safe tool allowlist for ``exposure: internet-facing`` bots (no bash, computer-use,
+#: owner messaging, vault, audit_query, cron, sessions_send, sessions_spawn, or arbitrary MCP tools).
+INTERNET_FACING_SAFE_TOOLS: frozenset[str] = frozenset({
+    "read_file",
+    "write_file",
+    "edit_file",
+    "grep",
+    "glob",
+    "web_search",
+    "web_fetch",
+    "todo_write",
+    "memory",
+    "wiki_query",
+})
+
+#: Strict allowlist of top-level bot manifest keys so unknown fields can never bypass validation or widening checks.
+KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
+    "id",
+    "name",
+    "soul",
+    "profile",
+    "workspace",
+    "deployment",
+    "exposure",
+    "memory",
+    "enabled",
+    "group",
+    "tags",
+    "allowed_tools",
+    "model",
+    "limits",
+    "extra_critical",
+    "routines",
+})
+
 #: Forbidden manifest keys that would attempt to weaken or replace the security gate's critical list.
 _FORBIDDEN_CRITICAL_RELAXATION_KEYS = frozenset({
     "remove_critical",
@@ -373,8 +411,74 @@ def check_unattended_plan_eligibility(
         )
 
 
+_BACKEND_ALIASES: dict[str, str] = {
+    "llama_cpp": "local",
+    "llama-cpp": "local",
+    "llamacpp": "local",
+    "local": "local",
+    "ollama": "ollama",
+    "anthropic": "anthropic",
+    "claude": "anthropic",
+    "openai": "openai",
+    "openrouter": "openrouter",
+    "google": "google",
+    "gemini": "google",
+    "xai": "xai",
+    "grok": "xai",
+    "deepseek": "deepseek",
+    "minimax": "minimax",
+    "moonshot": "moonshot",
+    "kimi": "moonshot",
+    "zhipu": "zhipu",
+    "glm": "zhipu",
+    "openai_compat": "openai_compatible",
+    "openai-compatible": "openai_compatible",
+    "openai_compatible": "openai_compatible",
+}
+
+
+def normalize_backend_name(name: str | None) -> str:
+    """Canonicalize a backend/provider identifier for manifest-vs-live-provider matching."""
+    raw = (name or "").strip().lower()
+    if not raw:
+        return ""
+    return _BACKEND_ALIASES.get(raw, raw)
+
+
+def _live_provider_identity(provider_obj: object) -> tuple[str, str | None, str | None]:
+    """Return ``(normalized_backend, plan_id, base_url)`` for a live provider object."""
+    from prometheus.telemetry.cost import provider_plan_stamp
+
+    p_id, p_plan = provider_plan_stamp(provider_obj)
+    if not p_id:
+        raw_name = getattr(provider_obj, "provider_name", None)
+        if isinstance(raw_name, str) and raw_name.strip():
+            p_id = raw_name.strip()
+        else:
+            cls_name = type(provider_obj).__name__.lower()
+            if "anthropic" in cls_name:
+                p_id = "anthropic"
+            elif "ollama" in cls_name:
+                p_id = "ollama"
+            elif "llama" in cls_name:
+                p_id = "local"
+            elif "stub" in cls_name:
+                p_id = "stub"
+    if not p_plan:
+        raw_plan = getattr(provider_obj, "plan", None) or getattr(provider_obj, "plan_id", None)
+        if isinstance(raw_plan, str) and raw_plan.strip():
+            p_plan = raw_plan.strip()
+    live_url: str | None = None
+    for attr in ("base_url", "_base_url", "api_base", "endpoint"):
+        raw = getattr(provider_obj, attr, None)
+        if isinstance(raw, str) and raw.strip():
+            live_url = raw.strip()
+            break
+    return normalize_backend_name(p_id), p_plan, live_url
+
+
 def assert_provider_unattended_eligible(provider_obj: object | None) -> None:
-    """Refuse live provider objects whose endpoint matches an interactive-only plan (B-5)."""
+    """Refuse live provider objects whose endpoint, plan, or billing mode is interactive-only (B-5)."""
     if provider_obj is None:
         return
     for attr in ("base_url", "_base_url", "api_base", "endpoint"):
@@ -387,13 +491,110 @@ def assert_provider_unattended_eligible(provider_obj: object | None) -> None:
                     f"active provider endpoint matches interactive-only plan {hit_plan.id!r} "
                     f"({hit_plan.label}), which cannot run unattended bots"
                 )
+    live_backend, live_plan, _live_url = _live_provider_identity(provider_obj)
+    if live_plan:
+        svc = _resolve_service_id(live_backend) if live_backend else None
+        if svc is not None:
+            plan_obj = plan_by_id(svc, live_plan)
+            if plan_obj is not None and plan_obj.terms == TERMS_INTERACTIVE:
+                raise BotPlanNotAllowedError(
+                    f"active provider plan {plan_obj.id!r} ({plan_obj.label}) is restricted "
+                    f"to interactive use and cannot run unattended bots"
+                )
+        else:
+            # Check all services if backend name was generic (e.g. openai_compatible).
+            for _svc_id, svc_plans in PROVIDER_PLANS.items():
+                for plan_obj in svc_plans:
+                    if plan_obj.id == live_plan and plan_obj.terms == TERMS_INTERACTIVE:
+                        raise BotPlanNotAllowedError(
+                            f"active provider plan {plan_obj.id!r} ({plan_obj.label}) is restricted "
+                            f"to interactive use and cannot run unattended bots"
+                        )
+    # Also refuse explicit interactive/subscription flags on custom provider objects.
+    terms_attr = getattr(provider_obj, "plan_terms", None) or getattr(provider_obj, "terms", None)
+    if isinstance(terms_attr, str) and terms_attr.strip().lower() == TERMS_INTERACTIVE:
+        raise BotPlanNotAllowedError(
+            "active provider is marked interactive-only and cannot run unattended bots"
+        )
+    billing_attr = getattr(provider_obj, "billing_mode", None)
+    if isinstance(billing_attr, str) and billing_attr.strip().lower() == "subscription":
+        raise BotPlanNotAllowedError(
+            "active provider uses an interactive subscription billing mode and cannot run unattended bots"
+        )
+
+
+def assert_provider_matches_manifest(
+    manifest: BotManifest,
+    provider_obj: object | None,
+) -> None:
+    """Verify the live provider actually serves ``manifest.model`` (backend, plan, base_url); refuse on mismatch."""
+    assert_provider_unattended_eligible(provider_obj)
+    if provider_obj is None:
+        return
+    declared_backend = normalize_backend_name(manifest.model.backend)
+    live_backend, live_plan, live_url = _live_provider_identity(provider_obj)
+    # Allow explicit test stubs/fakes only when backend is stub/local or live_backend is empty & no mismatch.
+    if live_backend and live_backend != "stub" and declared_backend != live_backend:
+        # Allow openai_compatible to match any OpenAI-compat provider when explicit base_url matches.
+        compat_match = (
+            declared_backend == "openai_compatible"
+            and live_backend in ("openai_compatible", "openai")
+            and manifest.model.base_url is not None
+            and bool(manifest.model.base_url)
+            and live_url is not None
+            and bool(live_url)
+            and _normalize_endpoint_url(manifest.model.base_url) == _normalize_endpoint_url(live_url)
+        )
+        if not compat_match:
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, "
+                f"but active provider is {live_backend!r}; refusing to run on mismatched backend"
+            )
+    if manifest.model.plan:
+        if live_backend != "stub" and live_plan and live_plan.strip().lower() != manifest.model.plan.strip().lower():
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares model.plan={manifest.model.plan!r}, "
+                f"but active provider plan is {live_plan!r}; refusing to run on mismatched plan"
+            )
+        if live_backend != "stub" and not live_plan:
+            svc = _resolve_service_id(manifest.model.backend)
+            if svc is not None and plans_for(svc):
+                raise BotPlanNotAllowedError(
+                    f"bot {manifest.id!r} declares model.plan={manifest.model.plan!r}, "
+                    f"but active provider has no verified plan; refusing to run unverified"
+                )
+    if manifest.model.base_url and live_url:
+        if _normalize_endpoint_url(manifest.model.base_url) != _normalize_endpoint_url(live_url):
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares base_url={manifest.model.base_url!r}, "
+                f"but active provider endpoint is {live_url!r}; refusing to run on mismatched endpoint"
+            )
+
+
+def _assert_no_symlink_in_subpath(path: Path, anchor: Path, label: str) -> None:
+    """Reject any symlink component in *path* down to *anchor*."""
+    stop = anchor.resolve()
+    cur = path
+    while True:
+        if cur.is_symlink():
+            raise BotManifestError(f"{label} may not contain symlink component: {cur}")
+        if cur == stop or cur == cur.parent:
+            break
+        try:
+            if cur.resolve() == stop:
+                break
+        except OSError:
+            pass
+        cur = cur.parent
 
 
 def _validate_workspace(
     raw_workspace: Any,
     *,
+    bot_id: str,
     config: Mapping[str, Any] | None = None,
     source_path: Path | None = None,
+    bots_dir: Path | None = None,
 ) -> Path:
     """Validate and resolve a bot workspace path, refusing sensitive host roots and denied paths."""
     from prometheus.config.paths import config_dir_path, data_dir_path
@@ -449,14 +650,36 @@ def _validate_workspace(
     for state_root in config_roots:
         if denying_entry(resolved, [str(state_root)]) is not None:
             bots_subdir = (state_root / "bots").resolve()
-            under_bots = (
-                denying_entry(resolved, [str(bots_subdir)]) is not None
-                and not _same_path(resolved, bots_subdir)
+            own_bot_dir = (bots_subdir / bot_id).resolve()
+            under_own_bot = (
+                denying_entry(resolved, [str(own_bot_dir)]) is not None
+                and not _same_path(resolved, own_bot_dir)
             )
-            if not under_bots:
+            if not under_own_bot:
                 raise BotManifestError(
-                    f"workspace may not target Prometheus's shared state directory ({resolved})"
+                    f"workspace under Prometheus state must reside strictly inside the bot's own folder "
+                    f"({own_bot_dir}/<subdir>), got {resolved}"
                 )
+
+    # Enforce strict bot-folder confinement whenever loaded from a bots_dir or folder manifest
+    # (matching CRUD identically so hand-written manifests cannot plant files under sibling bots).
+    if bots_dir is not None:
+        bots_root = bots_dir.expanduser().resolve()
+        own_folder = (bots_root / bot_id).resolve()
+        _assert_no_symlink_in_subpath(candidate, own_folder, "workspace")
+        if not _is_within(resolved, own_folder) or _same_path(resolved, own_folder):
+            raise BotManifestError(
+                f"workspace must resolve strictly inside the bot's own folder ({own_folder}/<subdir>), "
+                f"got {resolved}"
+            )
+    elif source_path is not None and source_path.name in ("bot.yaml", "bot.yml"):
+        own_folder = source_path.expanduser().resolve().parent
+        _assert_no_symlink_in_subpath(candidate, own_folder, "workspace")
+        if not _is_within(resolved, own_folder) or _same_path(resolved, own_folder):
+            raise BotManifestError(
+                f"workspace must resolve strictly inside the bot's own folder ({own_folder}/<subdir>), "
+                f"got {resolved}"
+            )
 
     # Refuse sensitive user subtrees (case-aware on case-insensitive filesystems like APFS).
     forbidden_entries = {str((home / rel).resolve()): rel for rel in _FORBIDDEN_WORKSPACE_SUBTREES}
@@ -706,35 +929,54 @@ def resolve_bot_soul(manifest: BotManifest, *, bot_root: Path | None = None) -> 
     """Resolve a bot's soul text safely.
 
     If ``manifest.soul`` references a file path, it MUST resolve strictly inside
-    the bot's own folder (``bot_root`` or ``manifest.workspace``) with no
-    traversal and no symlinks resolving outside. Otherwise, inline persona text
-    is returned directly.
+    the bot's own folder (``bot_root`` or ``manifest.source_path.parent``) and
+    STRICTLY OUTSIDE ``manifest.workspace`` (so a bot can never rewrite its own
+    persona instructions), with no traversal and no symlinks resolving outside.
+    Otherwise, inline persona text is returned directly.
     """
     raw = manifest.soul.strip()
-    allowed_roots: list[Path] = []
-    if bot_root is not None:
-        allowed_roots.append(bot_root)
-    elif manifest.source_path is not None and manifest.source_path.name in ("bot.yaml", "bot.yml"):
-        allowed_roots.append(manifest.source_path.parent)
-    allowed_roots.append(manifest.workspace)
-
     if not looks_like_soul_path(raw):
         return raw
 
+    if "\x00" in raw or ".." in Path(raw).parts:
+        raise BotManifestError(f"bot {manifest.id!r} soul path contains forbidden traversal: {raw!r}")
+
+    effective_root: Path | None = None
+    if bot_root is not None:
+        effective_root = bot_root.expanduser().resolve()
+    elif manifest.source_path is not None:
+        src_parent = manifest.source_path.expanduser().resolve().parent
+        if manifest.source_path.name in ("bot.yaml", "bot.yml"):
+            effective_root = src_parent
+        else:
+            effective_root = (src_parent / manifest.id).resolve()
+
+    if effective_root is None:
+        raise BotManifestError(
+            f"bot {manifest.id!r} soul path {raw!r} cannot be resolved without a confined bot folder"
+        )
+
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
-        base = allowed_roots[0]
-        candidate = base / candidate
+        candidate = effective_root / candidate
+
+    _assert_no_symlink_in_subpath(candidate, effective_root, "soul")
 
     try:
         resolved = candidate.resolve(strict=True)
     except OSError as exc:
         raise BotManifestError(f"bot {manifest.id!r} soul file not found: {raw!r}") from exc
 
-    if not any(_is_within(resolved, root) for root in allowed_roots):
+    if not _is_within(resolved, effective_root):
         raise BotManifestError(
             f"bot {manifest.id!r} soul path {raw!r} resolves outside the bot's own folder"
         )
+    if _is_within(resolved, manifest.workspace):
+        raise BotManifestError(
+            f"bot {manifest.id!r} soul path {raw!r} may not reside inside the bot's writable workspace"
+        )
+    if resolved.name in ("bot.yaml", "bot.yml"):
+        raise BotManifestError(f"bot {manifest.id!r} soul path {raw!r} may not target a bot manifest")
     if not resolved.is_file():
         raise BotManifestError(f"bot {manifest.id!r} soul path {raw!r} is not a regular file")
     try:
@@ -808,6 +1050,7 @@ def parse_bot_manifest(
     data: Mapping[str, Any],
     *,
     source_path: Path | None = None,
+    bots_dir: Path | None = None,
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
     enforce_unattended_plan: bool = True,
@@ -824,12 +1067,35 @@ def parse_bot_manifest(
             f"(forbidden key(s): {', '.join(sorted(bad_top))})"
         )
 
+    # Reject unknown top-level keys so unvalidated fields can never bypass schema or widening checks.
+    unknown_top = set(data.keys()) - KNOWN_MANIFEST_KEYS
+    if unknown_top:
+        raise BotManifestError(
+            f"unknown key(s) in bot manifest: {', '.join(sorted(str(k) for k in unknown_top))}"
+        )
+
     bot_id = data.get("id")
     if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
         raise BotManifestError(
             "id must be a lowercase slug of letters, digits, hyphens, or underscores"
         )
     bot_id = bot_id.strip()
+
+    # Bind manifest path (folder name or flat file stem) strictly to manifest.id so a planted
+    # manifest can never hijack another bot's id, remembered grants, or spend ledger.
+    if source_path is not None:
+        if source_path.is_symlink():
+            raise BotManifestError(f"bot manifest path may not be a symlink: {source_path}")
+        if source_path.name in ("bot.yaml", "bot.yml"):
+            if source_path.parent.name != bot_id:
+                raise BotManifestError(
+                    f"bot folder name {source_path.parent.name!r} must match manifest id {bot_id!r}"
+                )
+        elif source_path.suffix in (".yaml", ".yml"):
+            if source_path.stem != bot_id:
+                raise BotManifestError(
+                    f"bot manifest filename {source_path.name!r} must match manifest id {bot_id!r}"
+                )
 
     name = data.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -842,6 +1108,7 @@ def parse_bot_manifest(
     profile = data.get("profile", "minimal")
     if not isinstance(profile, str) or not profile.strip():
         raise BotManifestError("profile must be a non-empty string")
+    profile_clean = profile.strip()
 
     memory_raw = str(data.get("memory", "isolated")).strip()
     if memory_raw not in _VALID_MEMORY_MODES:
@@ -857,12 +1124,32 @@ def parse_bot_manifest(
         )
     exposure: ExposureMode = "internal" if exposure_raw == "internal" else "internet-facing"
 
-    # B-3: internet-facing bots MUST use completely isolated memory.
-    if exposure == "internet-facing" and memory != "isolated":
-        raise BotManifestError(
-            "internet-facing bots must use memory: isolated "
-            "(main memory read access is refused for internet-facing exposure)"
-        )
+    allowed_tools = _string_tuple(data.get("allowed_tools"), "allowed_tools")
+
+    # B-3 + Review #2 #5: internet-facing bots MUST use isolated memory, a restricted profile
+    # (never full or owner profiles), and a non-empty explicit allowed_tools allowlist drawn
+    # strictly from INTERNET_FACING_SAFE_TOOLS.
+    if exposure == "internet-facing":
+        if memory != "isolated":
+            raise BotManifestError(
+                "internet-facing bots must use memory: isolated "
+                "(main memory read access is refused for internet-facing exposure)"
+            )
+        if profile_clean not in INTERNET_FACING_ALLOWED_PROFILES:
+            raise BotManifestError(
+                f"internet-facing bots require a restricted profile "
+                f"({', '.join(sorted(INTERNET_FACING_ALLOWED_PROFILES))}), got {profile_clean!r}"
+            )
+        if not allowed_tools:
+            raise BotManifestError(
+                "internet-facing bots must declare an explicit non-empty allowed_tools allowlist "
+                f"from {sorted(INTERNET_FACING_SAFE_TOOLS)}"
+            )
+        disallowed = sorted(set(allowed_tools) - INTERNET_FACING_SAFE_TOOLS)
+        if disallowed:
+            raise BotManifestError(
+                f"internet-facing bots may not allow privileged/owner tool(s): {', '.join(disallowed)}"
+            )
 
     deployment_raw = str(data.get("deployment", "light")).strip()
     if deployment_raw not in _VALID_DEPLOYMENT_MODES:
@@ -875,11 +1162,51 @@ def parse_bot_manifest(
     if enforce_unattended_plan:
         check_unattended_plan_eligibility(model, config=config, env=env)
 
-    workspace = _validate_workspace(data.get("workspace"), config=config, source_path=source_path)
+    workspace = _validate_workspace(
+        data.get("workspace"),
+        bot_id=bot_id,
+        config=config,
+        source_path=source_path,
+        bots_dir=bots_dir,
+    )
+
+    # Enforce soul-path confinement at load time too (matching CRUD: never inside workspace,
+    # never escaping the bot's own folder, no traversal/symlinks).
+    soul_clean = soul.strip()
+    if looks_like_soul_path(soul_clean):
+        if "\x00" in soul_clean or ".." in Path(soul_clean).parts:
+            raise BotManifestError(f"soul path contains forbidden traversal: {soul_clean!r}")
+        soul_root: Path | None = None
+        if bots_dir is not None:
+            soul_root = (bots_dir.expanduser().resolve() / bot_id).resolve()
+        elif source_path is not None:
+            sp_parent = source_path.expanduser().resolve().parent
+            soul_root = sp_parent if source_path.name in ("bot.yaml", "bot.yml") else (sp_parent / bot_id).resolve()
+        soul_cand = Path(soul_clean).expanduser()
+        if not soul_cand.is_absolute():
+            if soul_root is None:
+                # Without a folder root, check relative to workspace so "workspace/SOUL.md" is still caught.
+                soul_cand = workspace.parent / soul_cand
+            else:
+                soul_cand = soul_root / soul_cand
+        if soul_root is not None:
+            _assert_no_symlink_in_subpath(soul_cand, soul_root, "soul")
+        try:
+            resolved_soul = soul_cand.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise BotManifestError(f"soul path is invalid: {exc}") from exc
+        if _is_within(resolved_soul, workspace):
+            raise BotManifestError("soul file may not reside inside the bot's writable workspace")
+        if soul_root is not None and not _is_within(resolved_soul, soul_root):
+            raise BotManifestError(
+                f"soul path {soul_clean!r} must resolve inside the bot's own folder ({soul_root})"
+            )
+        if resolved_soul.name in ("bot.yaml", "bot.yml"):
+            raise BotManifestError("soul may not point at the bot manifest file")
+
     limits = _parse_limits(data.get("limits"))
     extra_critical = _parse_extra_critical(data.get("extra_critical"))
     routines = _parse_routines(data.get("routines"))
-    allowed_tools = _string_tuple(data.get("allowed_tools"), "allowed_tools")
 
     enabled = data.get("enabled", True)
     if not isinstance(enabled, bool):
@@ -891,8 +1218,8 @@ def parse_bot_manifest(
     return BotManifest(
         id=bot_id,
         name=name.strip(),
-        soul=soul.strip(),
-        profile=profile.strip(),
+        soul=soul_clean,
+        profile=profile_clean,
         model=model,
         workspace=workspace,
         memory=memory,
@@ -912,12 +1239,15 @@ def parse_bot_manifest(
 def load_bot_manifest(
     path: str | Path,
     *,
+    bots_dir: Path | None = None,
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
     enforce_unattended_plan: bool = True,
 ) -> BotManifest:
     """Load and validate a Bot YAML manifest from *path*."""
     manifest_path = Path(path).expanduser()
+    if manifest_path.is_symlink():
+        raise BotManifestError(f"bot manifest {manifest_path} may not be a symlink")
     try:
         raw_text = manifest_path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -931,6 +1261,7 @@ def load_bot_manifest(
     return parse_bot_manifest(
         loaded,
         source_path=manifest_path,
+        bots_dir=bots_dir,
         config=config,
         env=env,
         enforce_unattended_plan=enforce_unattended_plan,

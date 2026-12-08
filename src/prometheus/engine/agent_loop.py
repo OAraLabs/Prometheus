@@ -1119,6 +1119,33 @@ class RunAdvertisement:
     catalog_mode: str
 
 
+def _unattended_dropped_mcp_tool_names(context: "LoopContext") -> set[str]:
+    """Return MCP tool names excluded by ``unattended_safe_tools`` for bot/unattended runs."""
+    registry = getattr(context, "tool_registry", None)
+    if registry is None or not hasattr(registry, "list_tools"):
+        return set()
+    try:
+        all_tools = list(registry.list_tools())
+    except Exception:  # noqa: BLE001
+        return set()
+    if not all_tools:
+        return set()
+    meta = getattr(context, "tool_metadata", None)
+    raw_servers = meta.get("mcp_server_configs") if isinstance(meta, dict) else None
+    server_configs: dict[str, dict[str, object]] = (
+        raw_servers if isinstance(raw_servers, dict) else {}
+    )
+    from prometheus.mcp.adapter import filter_unattended_mcp_tools
+
+    kept = filter_unattended_mcp_tools(all_tools, server_configs, unattended=True)
+    kept_names = {getattr(t, "name", "") for t in kept}
+    return {
+        str(getattr(t, "name", ""))
+        for t in all_tools
+        if getattr(t, "name", "") not in kept_names
+    }
+
+
 def resolve_run_advertisement(
     context: "LoopContext",
     *,
@@ -1210,6 +1237,21 @@ def resolve_run_advertisement(
         # it. Returned (and set by run_loop) after the empty-filter fallback above, so a profile that
         # matches no tool limits neither.
 
+    # Enforce unattended_safe_tools on EVERY bot or unattended run path (fail closed).
+    from prometheus.engine.tool_context import is_bot_run_context as _adv_is_bot
+    from prometheus.engine.tool_context import is_unattended_run as _adv_is_unattended
+    from prometheus.memory.session_kind import is_bot_session as _adv_is_bot_session
+
+    _enforce_unattended_mcp = (
+        _adv_is_bot()
+        or _adv_is_unattended()
+        or _adv_is_bot_session(effective_session_id)
+        or _adv_is_bot_session(record_session_id)
+    )
+    _dropped_mcp = _unattended_dropped_mcp_tool_names(context) if _enforce_unattended_mcp else set()
+    if _dropped_mcp and tool_schema:
+        tool_schema = [s for s in tool_schema if s.get("name") not in _dropped_mcp]
+
     # A deferred local run offers EVERY tool (audit 2026-10-16, fix 3): the
     # most-used in full, the rest as skeletons, sorted, frozen for the run
     # (context/tool_stubs.py). tools.deferred_loading.local_catalog "names"
@@ -1222,6 +1264,8 @@ def resolve_run_advertisement(
         _every = context.tool_loader.schemas_for_run(False)  # type: ignore[union-attr]
         if active_profile is not None:
             _every = _profiled_or_all(_every, active_profile)
+        if _dropped_mcp:
+            _every = [s for s in _every if s.get("name") not in _dropped_mcp]
         tool_schema, _undescribed = _catalog(_every)
 
     return RunAdvertisement(
@@ -6372,7 +6416,60 @@ async def _execute_tool_call(
             # its arguments shown (GHSA-f68r-xfv4-83fr: the memory tool's changes to MEMORY.md and USER.md).
             from prometheus.permissions.checker import PermissionDecision
             decision = PermissionDecision.approve(_owner_reason)
+        from prometheus.engine.tool_context import (
+            is_bot_run_context as _call_is_bot,
+            is_unattended_run as _call_is_unattended,
+        )
+
+        # Fail closed on MCP tools not explicitly allowlisted in unattended_safe_tools
+        # across EVERY bot or unattended run path (even if invoked by exact name).
+        if (_call_is_bot() or _call_is_unattended()) and tool_name in _unattended_dropped_mcp_tool_names(context):
+            if context.telemetry is not None:
+                context.telemetry.record(
+                    model=_serving_model(context),
+                    tool_name=tool_name,
+                    success=False,
+                    error_type="permission_denied",
+                    error_detail=f"MCP tool {tool_name} is not in unattended_safe_tools",
+                    repairs=len(repair_log),
+                    served_model=served_model,
+                    parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                    session_id=_row_session,
+                    **_v2_call(tool_name, tool_use_id, success=False,
+                               repair_log=repair_log, raw_call=_raw_call),
+                )
+            return ToolResultBlock(
+                tool_use_id=tool_use_id,
+                content=f"Permission denied for {tool_name} (not listed in unattended_safe_tools)",
+                is_error=True,
+            )
+
         if not decision.allowed:
+            # Unattended runs (scheduled routines, unattended bot turns) NEVER wait for approval,
+            # NEVER enqueue into NEEDS YOU, and NEVER mint standing grants — APPROVE becomes DENY.
+            if _call_is_unattended():
+                if context.telemetry is not None:
+                    context.telemetry.record(
+                        model=_serving_model(context),
+                        tool_name=tool_name,
+                        success=False,
+                        error_type="permission_denied",
+                        error_detail=f"Unattended run refused approval-required tool {tool_name}: {decision.reason}",
+                        repairs=len(repair_log),
+                        served_model=served_model,
+                        parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                        session_id=_row_session,
+                        **_v2_call(tool_name, tool_use_id, success=False,
+                                   repair_log=repair_log, raw_call=_raw_call),
+                    )
+                return ToolResultBlock(
+                    tool_use_id=tool_use_id,
+                    content=(
+                        f"Permission denied for {tool_name}: unattended runs fail closed "
+                        f"on approval-required actions"
+                    ),
+                    is_error=True,
+                )
             # The gate's own queue is the fallback prompt. Resolved HERE, in
             # the one function every surface goes through, rather than wired
             # at each construction site — that is CROSS-CUTTING §2's lesson,

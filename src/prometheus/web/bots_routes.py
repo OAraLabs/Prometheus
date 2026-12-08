@@ -196,6 +196,27 @@ def register_bots_routes(
             app.state.bot_spend_ledger = ledger
         return reg, ledger
 
+    def _get_confirm_store() -> Any:
+        from prometheus.bots import BotConfirmTokenStore
+
+        store = getattr(app.state, "bot_confirm_tokens", None)
+        if not isinstance(store, BotConfirmTokenStore):
+            store = BotConfirmTokenStore()
+            app.state.bot_confirm_tokens = store
+        return store
+
+    def _confirm_409(exc: Any) -> JSONResponse:
+        content: dict[str, Any] = {
+            "error": str(exc),
+            "code": exc.code,
+            "reasons": list(exc.reasons),
+        }
+        tok = getattr(exc, "confirm_token", None)
+        if tok:
+            content["confirm_token"] = tok
+            content["confirm_expires_in_seconds"] = getattr(exc, "expires_in_seconds", 300)
+        return JSONResponse(status_code=409, content=content)
+
     def _get_runner(*, reload_manifests: bool = False) -> Any:
         from prometheus.bots import BotRunner
 
@@ -272,13 +293,20 @@ def register_bots_routes(
                     effective_max_turns=effective_max_turns,
                     soul_text=soul_text,
                     delegated_by="owner",
+                    spend_ledger=partial_usage.get("spend_ledger"),
+                    run_id=partial_usage.get("run_id"),
+                    config=partial_usage.get("config"),
+                    unattended=False,
                 )
                 if base_ctx is not None
                 else None
             )
             if bot_ctx is not None:
+                prov = getattr(bot_ctx, "provider", None)
+                is_proxied = prov is not None and hasattr(prov, "recorded_cost_usd") and hasattr(prov, "_provider")
                 partial_usage["model"] = str(getattr(bot_ctx, "model", "") or manifest.model.model or "")
-                partial_usage["provider_obj"] = getattr(bot_ctx, "provider", None)
+                partial_usage["provider_obj"] = getattr(prov, "_provider", prov) if is_proxied else prov
+                partial_usage["billed_by_proxy"] = False
             result = await coro_factory(bot_ctx, partial_usage)
             reply_text = ""
             usage = None
@@ -290,18 +318,38 @@ def register_bots_routes(
             if acc_in == 0 and acc_out == 0 and usage is not None:
                 acc_in = max(0, int(getattr(usage, "input_tokens", 0) or 0))
                 acc_out = max(0, int(getattr(usage, "output_tokens", 0) or 0))
-            execution = BotTurnExecution(
-                reply=reply_text,
-                model=str(
-                    partial_usage.get("model")
-                    or getattr(bot_ctx, "model", "")
-                    or manifest.model.model
-                    or ""
-                ),
-                input_tokens=acc_in,
-                output_tokens=acc_out,
-                provider_obj=getattr(bot_ctx, "provider", None) if bot_ctx is not None else None,
+            prov_after = getattr(bot_ctx, "provider", None) if bot_ctx is not None else None
+            proxy_billed = bool(
+                prov_after is not None and int(getattr(prov_after, "calls_billed", 0) or 0) > 0
             )
+            partial_usage["billed_by_proxy"] = proxy_billed
+            if proxy_billed and prov_after is not None:
+                execution = BotTurnExecution(
+                    reply=reply_text,
+                    model=str(
+                        partial_usage.get("model")
+                        or getattr(bot_ctx, "model", "")
+                        or manifest.model.model
+                        or ""
+                    ),
+                    input_tokens=int(getattr(prov_after, "recorded_input_tokens", 0) or acc_in),
+                    output_tokens=int(getattr(prov_after, "recorded_output_tokens", 0) or acc_out),
+                    provider_obj=getattr(prov_after, "_provider", prov_after),
+                    cost_usd_override=float(getattr(prov_after, "recorded_cost_usd", 0.0)),
+                )
+            else:
+                execution = BotTurnExecution(
+                    reply=reply_text,
+                    model=str(
+                        partial_usage.get("model")
+                        or getattr(bot_ctx, "model", "")
+                        or manifest.model.model
+                        or ""
+                    ),
+                    input_tokens=acc_in,
+                    output_tokens=acc_out,
+                    provider_obj=getattr(prov_after, "_provider", prov_after) if prov_after is not None else None,
+                )
             return result, execution
 
         return await runner.run_guarded_session_turn(bid, clean_sid, _inner)
@@ -430,6 +478,8 @@ def register_bots_routes(
             return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
 
         confirm = body.get("confirm") is True
+        raw_token = body.get("confirm_token")
+        confirm_token = raw_token if isinstance(raw_token, str) else None
         from prometheus.bots import (
             BotConfirmationRequiredError,
             BotManifestError,
@@ -446,20 +496,15 @@ def register_bots_routes(
                 bot_id,
                 body,
                 confirm=confirm,
+                confirm_token=confirm_token,
+                confirm_store=_get_confirm_store(),
                 config=cfg,
                 env=os.environ,
             )
         except BotNotFoundError as exc:
             return JSONResponse(status_code=404, content={"error": str(exc)})
         except BotConfirmationRequiredError as exc:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "error": str(exc),
-                    "code": exc.code,
-                    "reasons": list(exc.reasons),
-                },
-            )
+            return _confirm_409(exc)
         except BotPlanNotAllowedError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc), "code": "plan_not_allowed"})
         except BotManifestError as exc:
@@ -496,9 +541,10 @@ def register_bots_routes(
 
         purge = False
         confirm = False
+        confirm_token: str | None = None
         raw_body = await request.body()
         if raw_body.strip():
-            # purge & confirm are accepted strictly as booleans in the JSON body (never query strings).
+            # purge, confirm & confirm_token are accepted strictly in the JSON body (never query strings).
             try:
                 body = await request.json()
             except Exception:
@@ -507,10 +553,14 @@ def register_bots_routes(
                 return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
             purge = body.get("purge", False)
             confirm = body.get("confirm", False)
+            raw_tok = body.get("confirm_token")
             if not isinstance(purge, bool):
                 return JSONResponse(status_code=400, content={"error": "purge must be a boolean"})
             if not isinstance(confirm, bool):
                 return JSONResponse(status_code=400, content={"error": "confirm must be a boolean"})
+            if raw_tok is not None and not isinstance(raw_tok, str):
+                return JSONResponse(status_code=400, content={"error": "confirm_token must be a string"})
+            confirm_token = raw_tok
 
         from prometheus.bots import (
             BotConfirmationRequiredError,
@@ -528,19 +578,14 @@ def register_bots_routes(
                 bot_id,
                 purge=purge,
                 confirm=confirm,
+                confirm_token=confirm_token,
+                confirm_store=_get_confirm_store(),
                 gate=gate,
             )
         except BotNotFoundError as exc:
             return JSONResponse(status_code=404, content={"error": str(exc)})
         except BotConfirmationRequiredError as exc:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "error": str(exc),
-                    "code": exc.code,
-                    "reasons": list(exc.reasons),
-                },
-            )
+            return _confirm_409(exc)
         except BotManifestError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
@@ -551,10 +596,30 @@ def register_bots_routes(
         return result
 
     @app.post("/api/bots/{bot_id}/enable")
-    async def enable_bot_route(bot_id: str) -> Any:
+    async def enable_bot_route(bot_id: str, request: Request) -> Any:
         if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
             return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        confirm = False
+        confirm_token: str | None = None
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
+            raw_confirm = body.get("confirm", False)
+            if not isinstance(raw_confirm, bool):
+                return JSONResponse(status_code=400, content={"error": "confirm must be a boolean"})
+            confirm = raw_confirm
+            raw_tok = body.get("confirm_token")
+            if raw_tok is not None and not isinstance(raw_tok, str):
+                return JSONResponse(status_code=400, content={"error": "confirm_token must be a string"})
+            confirm_token = raw_tok
+
         from prometheus.bots import (
+            BotConfirmationRequiredError,
             BotManifestError,
             BotNotFoundError,
             BotPlanNotAllowedError,
@@ -568,11 +633,16 @@ def register_bots_routes(
                 reg.bots_dir,
                 bot_id,
                 enabled=True,
+                confirm=confirm,
+                confirm_token=confirm_token,
+                confirm_store=_get_confirm_store(),
                 config=cfg,
                 env=os.environ,
             )
         except BotNotFoundError as exc:
             return JSONResponse(status_code=404, content={"error": str(exc)})
+        except BotConfirmationRequiredError as exc:
+            return _confirm_409(exc)
         except BotPlanNotAllowedError as exc:
             return JSONResponse(status_code=422, content={"error": str(exc), "code": "plan_not_allowed"})
         except BotManifestError as exc:
@@ -661,11 +731,14 @@ def register_bots_routes(
         prompt = body.get("prompt")
         session_suffix = body.get("session_suffix") or "main"
         requested_max_turns = body.get("max_turns")
+        attended = body.get("attended", False)
 
         if routine_id is not None and (not isinstance(routine_id, str) or not routine_id.strip()):
             return JSONResponse(status_code=400, content={"error": "routine_id must be a non-empty string"})
         if not isinstance(session_suffix, str) or not session_suffix.strip():
             return JSONResponse(status_code=400, content={"error": "session_suffix must be a non-empty string"})
+        if not isinstance(attended, bool):
+            return JSONResponse(status_code=400, content={"error": "attended must be a boolean"})
         if requested_max_turns is not None and (
             isinstance(requested_max_turns, bool)
             or not isinstance(requested_max_turns, int)
@@ -698,6 +771,7 @@ def register_bots_routes(
                     prompt.strip(),
                     session_suffix=session_suffix.strip(),
                     requested_max_turns=requested_max_turns,
+                    unattended=not attended,
                 )
         except _pause.Paused as exc:
             return JSONResponse(status_code=423, content={"error": "paused", "detail": str(exc)})

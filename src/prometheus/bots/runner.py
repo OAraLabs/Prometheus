@@ -18,20 +18,23 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import copy
 import dataclasses
 import json
 import logging
 import os
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from prometheus.bots.manifest import (
+    INTERNET_FACING_SAFE_TOOLS,
     BotManifest,
     BotManifestError,
+    assert_provider_matches_manifest,
     assert_provider_unattended_eligible,
     resolve_bot_soul,
 )
@@ -125,6 +128,230 @@ def _extract_usage_tokens(usage: Any) -> tuple[int, int]:
 _BOT_FORBIDDEN_TOOLS: frozenset[str] = frozenset(
     {"cron_create", "cron_list", "cron_delete", "sessions_spawn"}
 )
+_DEFAULT_UNATTENDED_RUN_TIMEOUT_SECONDS: float = 300.0
+_CONSERVATIVE_CANCELLED_OUTPUT_TOKENS: int = 64
+
+
+def _estimate_request_input_tokens(request: Any) -> int:
+    """Conservative character-based input-token estimate for cancelled/unreported rounds."""
+    chars = 0
+    sys_p = getattr(request, "system", None) or getattr(request, "system_prompt", None)
+    if isinstance(sys_p, str):
+        chars += len(sys_p)
+    msgs = getattr(request, "messages", None)
+    if isinstance(msgs, (list, tuple)):
+        for m in msgs:
+            content = getattr(m, "content", None) if not isinstance(m, Mapping) else m.get("content")
+            if isinstance(content, str):
+                chars += len(content)
+            elif isinstance(content, (list, tuple)):
+                for b in content:
+                    txt = getattr(b, "text", None) if not isinstance(b, Mapping) else b.get("text")
+                    if isinstance(txt, str):
+                        chars += len(txt)
+                    else:
+                        chars += len(str(b))
+    return max(1, chars // 4)
+
+
+class _BotBudgetProviderProxy:
+    """Per-call spend-enforcing proxy wrapping a bot's main and side-model providers.
+
+    Security invariants (Review #2 #4 & #6):
+    - Checks ``spend_ledger.check_budget(manifest)`` BEFORE every single model call (fail closed
+      on budget exhaustion AND on any ledger/SQLite error).
+    - Records usage per call inside ``finally`` (stamped at record time, NEVER run start time),
+      including cancelled/errored rounds and providers that omit usage (conservative estimate).
+    - Fails closed if writing to the spend ledger raises an error.
+    """
+
+    def __init__(
+        self,
+        provider: Any,
+        *,
+        manifest: BotManifest,
+        spend_ledger: BotSpendLedger,
+        run_id: str,
+        now_provider: Callable[[], float | None] | None = None,
+    ) -> None:
+        self._provider = provider
+        self._manifest = manifest
+        self._spend_ledger = spend_ledger
+        self._run_id = run_id
+        self._now_provider = now_provider
+        self.recorded_cost_usd: float = 0.0
+        self.recorded_input_tokens: int = 0
+        self.recorded_output_tokens: int = 0
+        self.calls_billed: int = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._provider, name)
+
+    def _current_now(self) -> float | None:
+        return self._now_provider() if self._now_provider is not None else None
+
+    def _bill_call(
+        self,
+        *,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> float:
+        cost = self._spend_ledger.record_usage_row(
+            self._manifest.id,
+            model=model or self._manifest.model.model or "",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            provider=self._manifest.model.backend,
+            plan=self._manifest.model.plan,
+            provider_obj=self._provider,
+            run_id=self._run_id,
+            now=self._current_now(),
+        )
+        self.recorded_cost_usd += float(cost)
+        self.recorded_input_tokens += max(0, int(input_tokens))
+        self.recorded_output_tokens += max(0, int(output_tokens))
+        self.calls_billed += 1
+        return float(cost)
+
+    async def stream_message(self, request: Any) -> AsyncIterator[Any]:
+        # Pre-call budget check: fails closed on budget exhaustion OR ledger error.
+        self._spend_ledger.check_budget(self._manifest, now=self._current_now())
+        req_model = str(getattr(request, "model", None) or self._manifest.model.model or "")
+        reported_in = 0
+        reported_out = 0
+        streamed_chars = 0
+        call_started = False
+        try:
+            call_started = True
+            async for event in self._provider.stream_message(request):
+                txt = getattr(event, "text", None)
+                if isinstance(txt, str) and txt:
+                    streamed_chars += len(txt)
+                usage = getattr(event, "usage", None)
+                if usage is not None:
+                    in_t, out_t = _extract_usage_tokens(usage)
+                    if in_t > 0 or out_t > 0:
+                        reported_in += in_t
+                        reported_out += out_t
+                ev_model = getattr(event, "model", None)
+                if isinstance(ev_model, str) and ev_model:
+                    req_model = ev_model
+                yield event
+        finally:
+            if call_started:
+                if reported_in > 0 or reported_out > 0:
+                    bill_in, bill_out = reported_in, reported_out
+                else:
+                    # Cancelled mid-stream, errored, or provider omitted usage: conservative estimate.
+                    bill_in = _estimate_request_input_tokens(request)
+                    bill_out = max(_CONSERVATIVE_CANCELLED_OUTPUT_TOKENS, streamed_chars // 4)
+                # Fail closed on ledger write error: never swallow and allow unbilled rounds.
+                self._bill_call(model=req_model, input_tokens=bill_in, output_tokens=bill_out)
+
+    async def complete(self, *args: Any, **kwargs: Any) -> Any:
+        """Proxy non-streaming side-model calls (e.g. compactor summaries) under the same cap."""
+        self._spend_ledger.check_budget(self._manifest, now=self._current_now())
+        reported_in = 0
+        reported_out = 0
+        model_name = str(kwargs.get("model") or self._manifest.model.model or "")
+        resp = None
+        try:
+            resp = await self._provider.complete(*args, **kwargs)
+            usage = getattr(resp, "usage", None)
+            if usage is not None:
+                reported_in, reported_out = _extract_usage_tokens(usage)
+            rm = getattr(resp, "model", None)
+            if isinstance(rm, str) and rm:
+                model_name = rm
+            return resp
+        finally:
+            if reported_in <= 0 and reported_out <= 0:
+                prompt_text = " ".join(str(a) for a in args) + str(kwargs.get("prompt") or kwargs.get("messages") or "")
+                reported_in = max(1, len(prompt_text) // 4)
+                resp_text = str(getattr(resp, "text", "") or getattr(resp, "content", "") or "")
+                reported_out = max(_CONSERVATIVE_CANCELLED_OUTPUT_TOKENS, len(resp_text) // 4)
+            self._bill_call(model=model_name, input_tokens=reported_in, output_tokens=reported_out)
+
+
+def _wrap_side_model_compactor(
+    compactor: Any | None,
+    *,
+    manifest: BotManifest,
+    spend_ledger: BotSpendLedger,
+    run_id: str,
+    now_provider: Callable[[], float | None] | None = None,
+) -> Any | None:
+    """Wrap any side-model provider inside *compactor* with the budget proxy, or disable if unwrappable."""
+    if compactor is None:
+        return None
+    for attr in ("provider", "_provider", "llm_provider", "summary_provider"):
+        inner = getattr(compactor, attr, None)
+        if inner is not None and (hasattr(inner, "stream_message") or hasattr(inner, "complete")):
+            try:
+                cloned = copy.copy(compactor)
+                setattr(
+                    cloned,
+                    attr,
+                    _BotBudgetProviderProxy(
+                        inner,
+                        manifest=manifest,
+                        spend_ledger=spend_ledger,
+                        run_id=run_id,
+                        now_provider=now_provider,
+                    ),
+                )
+                return cloned
+            except Exception:  # noqa: BLE001
+                # Fail closed: never allow an unbudgeted side-model compactor to run.
+                return None
+    return compactor
+
+
+def _mcp_server_configs_from(config: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    cfg_dict = dict(config) if isinstance(config, Mapping) else {}
+    try:
+        from prometheus.mcp.store import McpServerStore, merged_server_configs
+
+        merged = merged_server_configs(cfg_dict, McpServerStore())
+        return {
+            str(k): dict(v)
+            for k, v in merged.items()
+            if isinstance(k, str) and isinstance(v, Mapping)
+        }
+    except Exception:  # noqa: BLE001
+        raw_servers = cfg_dict.get("mcp_servers")
+        if not isinstance(raw_servers, Mapping):
+            return {}
+        return {
+            str(k): dict(v)
+            for k, v in raw_servers.items()
+            if isinstance(k, str) and isinstance(v, Mapping)
+        }
+
+
+def _dropped_mcp_tools_for_bot(
+    base_ctx: Any | None,
+    mcp_server_configs: dict[str, dict[str, Any]],
+) -> set[str]:
+    registry = getattr(base_ctx, "tool_registry", None) if base_ctx is not None else None
+    if registry is None or not hasattr(registry, "list_tools"):
+        return set()
+    try:
+        all_tools = list(registry.list_tools())
+    except Exception:  # noqa: BLE001
+        return set()
+    if not all_tools:
+        return set()
+    from prometheus.mcp.adapter import filter_unattended_mcp_tools
+
+    kept = filter_unattended_mcp_tools(all_tools, mcp_server_configs, unattended=True)
+    kept_names = {getattr(t, "name", "") for t in kept}
+    return {
+        str(getattr(t, "name", ""))
+        for t in all_tools
+        if getattr(t, "name", "") not in kept_names
+    }
 
 
 def _lookup_profile_store(base_ctx: Any | None) -> Any | None:
@@ -141,8 +368,17 @@ def _lookup_profile_store(base_ctx: Any | None) -> Any | None:
     return store
 
 
-def _build_bot_profile(manifest: BotManifest, base_ctx: Any | None = None) -> Any:
-    """Build a held, bot-owned ``AgentProfile`` intersecting profile + allowed_tools - forbidden tools."""
+def _build_bot_profile(
+    manifest: BotManifest,
+    base_ctx: Any | None = None,
+    *,
+    mcp_server_configs: dict[str, dict[str, Any]] | None = None,
+) -> Any:
+    """Build a held, bot-owned ``AgentProfile`` intersecting profile + allowed_tools - forbidden tools.
+
+    Always applies ``filter_unattended_mcp_tools`` (``unattended_safe_tools``) fail-closed and, for
+    ``exposure: internet-facing``, intersects strictly with :data:`INTERNET_FACING_SAFE_TOOLS`.
+    """
     from prometheus.config.profiles import _BUILTINS, AgentProfile
 
     # Check live ProfileStore first so custom YAML overrides of builtin profiles apply (NB-3).
@@ -159,6 +395,8 @@ def _build_bot_profile(manifest: BotManifest, base_ctx: Any | None = None) -> An
     exclude = set(_BOT_FORBIDDEN_TOOLS)
     if base_profile is not None and getattr(base_profile, "exclude_tools", None):
         exclude.update(base_profile.exclude_tools)
+    # Apply unattended_safe_tools fail-closed on EVERY bot path.
+    exclude.update(_dropped_mcp_tools_for_bot(base_ctx, mcp_server_configs or {}))
 
     base_tools: list[str] | None
     if base_profile is None:
@@ -180,6 +418,15 @@ def _build_bot_profile(manifest: BotManifest, base_ctx: Any | None = None) -> An
         else:
             effective_tools = [t for t in base_tools if t not in exclude]
 
+    # Defense in depth: internet-facing bots may NEVER receive any tool outside INTERNET_FACING_SAFE_TOOLS.
+    if manifest.exposure == "internet-facing":
+        if effective_tools is None:
+            effective_tools = sorted(t for t in INTERNET_FACING_SAFE_TOOLS if t not in exclude)
+        else:
+            effective_tools = [
+                t for t in effective_tools if t in INTERNET_FACING_SAFE_TOOLS and t not in exclude
+            ]
+
     return AgentProfile(
         name=f"bot:{manifest.id}:{manifest.profile}",
         description=f"Bot manifest hold for {manifest.id}",
@@ -199,19 +446,31 @@ def build_bot_loop_context(
     effective_max_turns: int,
     soul_text: str,
     delegated_by: str = "owner",
+    spend_ledger: BotSpendLedger | None = None,
+    run_id: str | None = None,
+    config: Mapping[str, Any] | None = None,
+    unattended: bool = False,
+    now_provider: Callable[[], float | None] | None = None,
+    provider_override: Any | None = None,
 ) -> Any:
     """Clone *base_ctx* into an isolated per-bot ``LoopContext`` without mutating *base_ctx*.
 
-    Security invariants (B-2):
-    - Verifies ``base_ctx.provider`` does not point at an interactive-only plan endpoint (B-5).
-    - Clears ``model_router`` and ``fallback`` so ``route_turn`` can never silently swap the bot
-      onto an interactive subscription plan or unapproved fallback provider.
+    Security invariants:
+    - Verifies the live provider actually matches ``manifest.model`` (backend/plan/base_url) and is
+      not an interactive-only plan (refusing fail-closed on mismatch).
+    - Wraps the provider and any side-model compactor provider in :class:`_BotBudgetProviderProxy`
+      so the daily spend cap is enforced BEFORE every model call and billed per call in ``finally``.
+    - Clears ``model_router`` and ``fallback`` so ``route_turn`` can never swap the bot onto an
+      interactive plan or unapproved fallback provider.
     - Caps ``max_turns``, ``max_tool_iterations``, AND ``max_tool_iterations_cloud``.
-    - Holds tools to ``manifest.profile ∩ manifest.allowed_tools \\ _BOT_FORBIDDEN_TOOLS`` via a
-      ``bot_owned=True`` held profile (preserving the bot's persona and isolated memory).
+    - Applies ``unattended_safe_tools`` on every bot path and disables interactive approval prompts
+      when ``unattended=True``.
     """
-    assert_provider_unattended_eligible(getattr(base_ctx, "provider", None))
+    raw_provider = provider_override if provider_override is not None else getattr(base_ctx, "provider", None)
+    assert_provider_unattended_eligible(raw_provider)
+    assert_provider_matches_manifest(manifest, raw_provider)
 
+    mcp_server_configs = _mcp_server_configs_from(config)
     bot_prompt = (
         f"# Bot Persona: {manifest.name} (`{manifest.id}`)\n\n"
         f"{soul_text}\n\n"
@@ -220,7 +479,25 @@ def build_bot_loop_context(
         f"- Memory mode: `{manifest.memory}` (main memory is never writable by bots).\n"
         f"- Cron management and bot-to-bot messaging are disabled.\n"
     )
-    bot_profile = _build_bot_profile(manifest, base_ctx=base_ctx)
+    bot_profile = _build_bot_profile(
+        manifest,
+        base_ctx=base_ctx,
+        mcp_server_configs=mcp_server_configs,
+    )
+    existing_meta = getattr(base_ctx, "tool_metadata", None)
+    merged_meta: dict[str, Any] = dict(existing_meta) if isinstance(existing_meta, Mapping) else {}
+    merged_meta["mcp_server_configs"] = mcp_server_configs
+
+    effective_provider = raw_provider
+    if spend_ledger is not None and raw_provider is not None:
+        effective_provider = _BotBudgetProviderProxy(
+            raw_provider,
+            manifest=manifest,
+            spend_ledger=spend_ledger,
+            run_id=run_id or uuid.uuid4().hex,
+            now_provider=now_provider,
+        )
+
     updates: dict[str, Any] = {
         "system_prompt": bot_prompt,
         "cwd": manifest.workspace,
@@ -232,6 +509,20 @@ def build_bot_loop_context(
         "acting_agent": f"bot:{manifest.id}",
         "delegated_by": delegated_by,
     }
+    if hasattr(base_ctx, "provider") and effective_provider is not None:
+        updates["provider"] = effective_provider
+    if hasattr(base_ctx, "tool_metadata"):
+        updates["tool_metadata"] = merged_meta
+    if unattended and hasattr(base_ctx, "permission_prompt"):
+        updates["permission_prompt"] = None
+    if hasattr(base_ctx, "compactor") and spend_ledger is not None:
+        updates["compactor"] = _wrap_side_model_compactor(
+            getattr(base_ctx, "compactor", None),
+            manifest=manifest,
+            spend_ledger=spend_ledger,
+            run_id=run_id or uuid.uuid4().hex,
+            now_provider=now_provider,
+        )
     if hasattr(base_ctx, "max_tool_iterations_cloud"):
         cloud_cap = getattr(base_ctx, "max_tool_iterations_cloud", None)
         if cloud_cap is not None:
@@ -262,11 +553,17 @@ async def default_app_turn_executor(
     *,
     delegated_by: str = "owner",
     partial_usage: dict[str, Any] | None = None,
+    spend_ledger: BotSpendLedger | None = None,
+    run_id: str | None = None,
+    config: Mapping[str, Any] | None = None,
+    unattended: bool = True,
+    now_provider: Callable[[], float | None] | None = None,
 ) -> BotTurnExecution:
     """Execute one bot turn through the daemon's real ``run_loop`` + ``session_mgr``.
 
-    Updates *partial_usage* (if provided) on every completed round so that even on
-    ``MaxTurnsExhausted``, provider error, or ``CancelledError``, spent tokens are persisted.
+    When *spend_ledger* is provided, wraps the live provider (and any side-model compactor
+    provider) in :class:`_BotBudgetProviderProxy` so every round and side-model call checks
+    and writes spend in real time.
     """
     from prometheus.engine.agent_loop import run_loop
 
@@ -289,6 +586,11 @@ async def default_app_turn_executor(
         effective_max_turns=effective_max_turns,
         soul_text=soul_text,
         delegated_by=delegated_by,
+        spend_ledger=spend_ledger,
+        run_id=run_id,
+        config=config,
+        unattended=unattended,
+        now_provider=now_provider,
     )
 
     session = None
@@ -308,9 +610,14 @@ async def default_app_turn_executor(
     served_model = str(getattr(bot_ctx, "model", "") or manifest.model.model or "")
     total_in = 0
     total_out = 0
+    proxied_provider = getattr(bot_ctx, "provider", None)
+    budget_proxy = proxied_provider if isinstance(proxied_provider, _BotBudgetProviderProxy) else None
     if partial_usage is not None:
         partial_usage["model"] = served_model
-        partial_usage["provider_obj"] = getattr(bot_ctx, "provider", None)
+        partial_usage["provider_obj"] = (
+            budget_proxy._provider if budget_proxy is not None else proxied_provider
+        )
+        partial_usage["billed_by_proxy"] = budget_proxy is not None
 
     try:
         async for event, usage in run_loop(
@@ -349,14 +656,28 @@ async def default_app_turn_executor(
                 session.persist_loop_result(original_len)
             except Exception:  # noqa: BLE001
                 log.debug("bot turn persist_loop_result failed for %s", session_id, exc_info=True)
+        if budget_proxy is not None and partial_usage is not None:
+            partial_usage["billed_by_proxy"] = budget_proxy.calls_billed > 0
+            partial_usage["proxy_cost_usd"] = budget_proxy.recorded_cost_usd
+            partial_usage["proxy_input_tokens"] = budget_proxy.recorded_input_tokens
+            partial_usage["proxy_output_tokens"] = budget_proxy.recorded_output_tokens
 
     reply = final_text or "".join(reply_chunks)
+    if budget_proxy is not None:
+        return BotTurnExecution(
+            reply=reply,
+            model=served_model,
+            input_tokens=budget_proxy.recorded_input_tokens or total_in,
+            output_tokens=budget_proxy.recorded_output_tokens or total_out,
+            provider_obj=budget_proxy._provider,
+            cost_usd_override=budget_proxy.recorded_cost_usd,
+        )
     return BotTurnExecution(
         reply=reply,
         model=served_model,
         input_tokens=total_in,
         output_tokens=total_out,
-        provider_obj=getattr(bot_ctx, "provider", None),
+        provider_obj=proxied_provider,
     )
 
 
@@ -509,8 +830,15 @@ class BotRunner:
         routine_id: str | None = None,
         requested_max_turns: int | None = None,
         now: float | None = None,
+        unattended: bool = True,
+        timeout_seconds: float | None = _DEFAULT_UNATTENDED_RUN_TIMEOUT_SECONDS,
     ) -> BotTurnResult:
-        """Run one guarded bot turn (manual run-now or routine) and persist real usage spend."""
+        """Run one guarded bot turn (manual run-now or routine) and persist real usage spend.
+
+        Defaults to ``unattended=True`` (approvals fail closed with zero wait and a wall-clock
+        timeout prevents a run from holding the per-bot lock indefinitely). Spend is stamped at
+        record time (``now=None`` unless an explicit clock override is supplied).
+        """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
         manifest = self._resolve_manifest(bot_id)
@@ -520,12 +848,15 @@ class BotRunner:
             soul_text = resolve_bot_soul(manifest, bot_root=self._bot_root_for(manifest))
             run_id = uuid.uuid4().hex
             delegated_by = f"bot_routine:{routine_id}" if routine_id else "owner"
+            effective_unattended = True if routine_id else bool(unattended)
             partial_usage: dict[str, Any] = {
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "model": manifest.model.model or "",
                 "provider_obj": None,
+                "billed_by_proxy": False,
             }
+            now_fn = (lambda: now) if now is not None else None
 
             async def _execute(session_id: str, effective_max_turns: int) -> BotTurnExecution:
                 if self._turn_executor is not None:
@@ -542,6 +873,11 @@ class BotRunner:
                         soul_text,
                         delegated_by=delegated_by,
                         partial_usage=partial_usage,
+                        spend_ledger=self.spend_ledger,
+                        run_id=run_id,
+                        config=self._config_provider() or {},
+                        unattended=effective_unattended,
+                        now_provider=now_fn,
                     )
                 raise RuntimeError("no bot turn executor wired")
 
@@ -554,12 +890,16 @@ class BotRunner:
                     session_suffix=session_suffix,
                     requested_max_turns=requested_max_turns,
                     now=now,
+                    unattended=effective_unattended,
                 )
             )
             bucket = self._track_task(manifest.id, child_task)
             execution: BotTurnExecution | None = None
             try:
-                execution = await child_task
+                if effective_unattended and timeout_seconds is not None and timeout_seconds > 0:
+                    execution = await asyncio.wait_for(child_task, timeout=timeout_seconds)
+                else:
+                    execution = await child_task
             except BaseException:
                 if not child_task.done():
                     child_task.cancel()
@@ -570,15 +910,17 @@ class BotRunner:
                 raise
             finally:
                 bucket.discard(child_task)
-                if execution is None:
-                    try:
-                        self._record_partial_usage_if_any(
-                            manifest, partial_usage, run_id=run_id, now=now
-                        )
-                    except Exception:  # noqa: BLE001
-                        log.warning("failed to persist partial spend for bot %s", manifest.id, exc_info=True)
+                if execution is None and not partial_usage.get("billed_by_proxy"):
+                    # Stamp at record time (now=None unless explicit test override) and fail closed
+                    # on ledger errors (never silently swallow spend-ledger corruption).
+                    self._record_partial_usage_if_any(
+                        manifest, partial_usage, run_id=run_id, now=now
+                    )
 
-            cost_usd = self._record_turn_usage(manifest, execution, run_id=run_id, now=now)
+            if partial_usage.get("billed_by_proxy"):
+                cost_usd = float(partial_usage.get("proxy_cost_usd") or 0.0)
+            else:
+                cost_usd = self._record_turn_usage(manifest, execution, run_id=run_id, now=now)
             spent_today = self.spend_ledger.spent_today(manifest.id, now=now)
             remaining = self.spend_ledger.remaining_usd(
                 manifest.id, manifest.limits.spend_daily_usd, now=now
@@ -606,8 +948,9 @@ class BotRunner:
         *,
         requested_max_turns: int | None = None,
         now: float | None = None,
+        timeout_seconds: float | None = _DEFAULT_UNATTENDED_RUN_TIMEOUT_SECONDS,
     ) -> BotTurnResult:
-        """Execute a declared routine for *bot_id* through :meth:`run_turn`."""
+        """Execute a declared routine for *bot_id* strictly unattended through :meth:`run_turn`."""
         manifest = self._resolve_manifest(bot_id)
         routine = next((r for r in manifest.routines if r.id == routine_id), None)
         if routine is None:
@@ -621,6 +964,8 @@ class BotRunner:
             routine_id=routine.id,
             requested_max_turns=requested_max_turns,
             now=now,
+            unattended=True,
+            timeout_seconds=timeout_seconds,
         )
 
     async def run_guarded_session_turn(
@@ -634,7 +979,7 @@ class BotRunner:
         *,
         now: float | None = None,
     ) -> Any:
-        """Wrap an owner chat turn on ``bot:<id>:<suffix>`` inside :class:`BotRunGuard`."""
+        """Wrap an attended owner chat turn on ``bot:<id>:<suffix>`` inside :class:`BotRunGuard`."""
         clean_sid = session_id.strip()
         manifest = self._resolve_manifest(bot_id)
         async with self._lock_for(manifest.id):
@@ -650,6 +995,10 @@ class BotRunner:
                 "output_tokens": 0,
                 "model": manifest.model.model or "",
                 "provider_obj": None,
+                "billed_by_proxy": False,
+                "run_id": run_id,
+                "spend_ledger": self.spend_ledger,
+                "config": self._config_provider() or {},
             }
 
             async def _wrapped(guarded_sid: str, effective_max_turns: int) -> tuple[Any, BotTurnExecution | None]:
@@ -663,6 +1012,7 @@ class BotRunner:
                     _wrapped,
                     session_suffix=suffix,
                     now=now,
+                    unattended=False,
                 )
             )
             bucket = self._track_task(manifest.id, child_task)
@@ -679,17 +1029,12 @@ class BotRunner:
                 raise
             finally:
                 bucket.discard(child_task)
-                if execution is None:
-                    try:
-                        self._record_partial_usage_if_any(
-                            manifest, partial_usage, run_id=run_id, now=now
-                        )
-                    except Exception:  # noqa: BLE001
-                        log.warning(
-                            "failed to persist partial chat spend for bot %s", manifest.id, exc_info=True
-                        )
+                if execution is None and not partial_usage.get("billed_by_proxy"):
+                    self._record_partial_usage_if_any(
+                        manifest, partial_usage, run_id=run_id, now=now
+                    )
 
-            if execution is not None:
+            if execution is not None and not partial_usage.get("billed_by_proxy"):
                 self._record_turn_usage(manifest, execution, run_id=run_id, now=now)
             return result
 
@@ -748,10 +1093,28 @@ class BotRoutineScheduler:
         self._watermarks: dict[tuple[str, str], str] = {}
         self._seeded: bool = False
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=max(1, history_limit))
+        self._inflight: set[asyncio.Task[dict[str, Any]]] = set()
 
     @property
     def history(self) -> list[dict[str, Any]]:
         return list(self._history)
+
+    async def drain(self, *, timeout: float | None = 10.0) -> list[dict[str, Any]]:
+        """Await all currently dispatched background routine tasks (for tests and graceful shutdown)."""
+        pending = list(self._inflight)
+        if not pending:
+            return []
+        if timeout is not None:
+            done, _ = await asyncio.wait(pending, timeout=timeout)
+            tasks = list(done)
+        else:
+            await asyncio.gather(*pending, return_exceptions=True)
+            tasks = pending
+        out: list[dict[str, Any]] = []
+        for t in tasks:
+            if t.done() and not t.cancelled() and t.exception() is None:
+                out.append(t.result())
+        return out
 
     def _seed_watermarks(self, manifests: list[BotManifest], now_dt: datetime) -> None:
         for m in manifests:
@@ -766,16 +1129,20 @@ class BotRoutineScheduler:
         bot_id: str,
         routine_id: str,
         occ: str,
-        now_ts: float,
+        started_ts: float,
+        *,
+        clock_override: float | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "bot_id": bot_id,
             "routine_id": routine_id,
             "occurrence": occ,
-            "started_at": now_ts,
+            "started_at": started_ts,
         }
         try:
-            result = await self.runner.run_routine(bot_id, routine_id, now=now_ts)
+            # Pass now=clock_override ONLY if the caller injected a synthetic clock; in production
+            # clock_override is None so spend is stamped at record time (never stale tick start time).
+            result = await self.runner.run_routine(bot_id, routine_id, now=clock_override)
             entry["status"] = "completed"
             entry["run_id"] = result.run_id
             entry["cost_usd"] = result.cost_usd
@@ -785,6 +1152,9 @@ class BotRoutineScheduler:
             entry["status"] = "budget_exceeded"
             entry["error"] = str(exc)
             log.warning("BotRoutineScheduler: %s/%s skipped: %s", bot_id, routine_id, exc)
+        except asyncio.TimeoutError:
+            entry["status"] = "timed_out"
+            log.warning("BotRoutineScheduler: %s/%s timed out", bot_id, routine_id)
         except asyncio.CancelledError:
             # Child routine cancelled (e.g. bot disabled/deleted mid-run): record and keep
             # scheduler alive unless the scheduler's own task is being cancelled.
@@ -803,8 +1173,15 @@ class BotRoutineScheduler:
         *,
         now: datetime | None = None,
         seed_only: bool = False,
+        wait: bool = False,
     ) -> list[dict[str, Any]]:
-        """Evaluate all enabled bot routines at *now* and dispatch newly-due occurrences."""
+        """Evaluate all enabled bot routines at *now* and dispatch newly-due occurrences.
+
+        By default (``wait=False``), dispatches each due routine as an independent background task
+        without awaiting it inside ``tick()``, so one slow routine can never stall dispatch for
+        other bots or cause missed watermarks.
+        """
+        clock_override = now.astimezone(timezone.utc).timestamp() if now is not None else None
         now_dt = (
             now.astimezone(timezone.utc)
             if now is not None
@@ -834,6 +1211,17 @@ class BotRoutineScheduler:
 
         resumed_at = _last_resumed_at()
         due_tasks: list[asyncio.Task[dict[str, Any]]] = []
+        dispatched_receipts: list[dict[str, Any]] = []
+
+        def _on_done(t: asyncio.Task[dict[str, Any]]) -> None:
+            self._inflight.discard(t)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                log.warning("BotRoutineScheduler child routine raised unexpectedly", exc_info=exc)
+                return
+            self._history.append(t.result())
 
         for m in manifests:
             if not m.enabled:
@@ -860,12 +1248,34 @@ class BotRoutineScheduler:
                     continue
                 # Remember dispatch BEFORE running so a crash never causes a runaway loop.
                 self._watermarks[key] = occ
-                due_tasks.append(
-                    asyncio.create_task(self._run_one_routine(m.id, r.id, occ, now_ts))
+                task = asyncio.create_task(
+                    self._run_one_routine(
+                        m.id,
+                        r.id,
+                        occ,
+                        now_ts,
+                        clock_override=clock_override,
+                    ),
+                    name=f"bot-routine-{m.id}-{r.id}",
+                )
+                self._inflight.add(task)
+                task.add_done_callback(_on_done)
+                due_tasks.append(task)
+                dispatched_receipts.append(
+                    {
+                        "bot_id": m.id,
+                        "routine_id": r.id,
+                        "occurrence": occ,
+                        "started_at": now_ts,
+                        "status": "dispatched",
+                    }
                 )
 
         if not due_tasks:
             return []
+
+        if not wait:
+            return dispatched_receipts
 
         dispatched: list[dict[str, Any]] = []
         results = await asyncio.gather(*due_tasks, return_exceptions=True)
@@ -875,7 +1285,6 @@ class BotRoutineScheduler:
             if isinstance(item, BaseException):
                 log.warning("BotRoutineScheduler child routine raised unexpectedly", exc_info=item)
                 continue
-            self._history.append(item)
             dispatched.append(item)
         return dispatched
 

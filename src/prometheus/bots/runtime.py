@@ -436,14 +436,34 @@ class BotRegistry:
                 return {}
 
         bots_root = self._bots_dir.resolve()
+        if self._bots_dir.is_symlink():
+            new_errors[str(self._bots_dir)] = "bots_dir may not be a symlink"
+            with self._lock:
+                self._config = effective_config
+                self._env = effective_env
+                self._manifests = {}
+                self._errors = new_errors
+                return {}
+
         candidates: list[tuple[Path, Path]] = []
+        top_entries: list[Path] = []
         for entry in sorted(self._bots_dir.iterdir()):
+            if entry.is_symlink():
+                new_errors[str(entry)] = f"refusing symlink entry under bots_dir: {entry}"
+                log.warning("BotRegistry: refused symlink entry under bots_dir: %s", entry)
+                continue
+            top_entries.append(entry)
             target: Path | None = None
             if entry.is_file() and entry.suffix in (".yaml", ".yml"):
                 target = entry
             elif entry.is_dir():
                 for name in ("bot.yaml", "bot.yml"):
                     nested = entry / name
+                    if nested.is_symlink():
+                        new_errors[str(nested)] = f"refusing symlink manifest: {nested}"
+                        log.warning("BotRegistry: refused symlink manifest: %s", nested)
+                        target = None
+                        break
                     if nested.is_file():
                         target = nested
                         break
@@ -460,10 +480,12 @@ class BotRegistry:
                 continue
             candidates.append((target, resolved_target))
 
+        loaded_by_id: dict[str, list[tuple[Path, BotManifest]]] = {}
         for display_path, resolved_path in candidates:
             try:
                 manifest = load_bot_manifest(
                     resolved_path,
+                    bots_dir=bots_root,
                     config=effective_config,
                     env=effective_env,
                     enforce_unattended_plan=True,
@@ -472,16 +494,67 @@ class BotRegistry:
                 new_errors[str(display_path)] = str(exc)
                 log.warning("BotRegistry: refused manifest %s: %s", display_path, exc)
                 continue
-            if manifest.id in new_manifests:
-                new_errors[str(display_path)] = f"duplicate bot id {manifest.id!r}"
-                log.warning(
-                    "BotRegistry: duplicate bot id %r in %s (keeping %s)",
-                    manifest.id,
-                    display_path,
-                    new_manifests[manifest.id].source_path,
-                )
+            loaded_by_id.setdefault(manifest.id, []).append((display_path, manifest))
+
+        # Quarantine ANY duplicate bot_id (refuse BOTH manifests so neither can hijack grants/ledger).
+        survivors: list[tuple[Path, BotManifest]] = []
+        for bid, items in loaded_by_id.items():
+            if len(items) > 1:
+                for disp, _m in items:
+                    new_errors[str(disp)] = f"ambiguous duplicate bot id {bid!r} (quarantined)"
+                log.warning("BotRegistry: quarantined %d conflicting manifests for bot id %r", len(items), bid)
                 continue
-            new_manifests[manifest.id] = manifest
+            survivors.append(items[0])
+
+        # Enforce zero workspace/folder overlap across bots and across all top-level entries under bots_dir.
+        def _paths_overlap(a: Path, b: Path) -> bool:
+            try:
+                ra, rb = a.resolve(), b.resolve()
+                return ra == rb or ra.is_relative_to(rb) or rb.is_relative_to(ra)
+            except (OSError, ValueError, RuntimeError):
+                return True
+
+        quarantined_ids: set[str] = set()
+        for idx, (disp_a, man_a) in enumerate(survivors):
+            ws_a = man_a.workspace.resolve()
+            own_folder_a = (bots_root / man_a.id).resolve()
+            # Refuse if workspace overlaps any other top-level entry under bots_dir.
+            for other_entry in top_entries:
+                try:
+                    other_res = other_entry.resolve()
+                except OSError:
+                    continue
+                if other_res == own_folder_a:
+                    continue
+                if _paths_overlap(ws_a, other_res):
+                    quarantined_ids.add(man_a.id)
+                    new_errors[str(disp_a)] = (
+                        f"workspace {ws_a} overlaps another entry under bots_dir ({other_res})"
+                    )
+                    break
+            # Refuse folder-style manifest whose folder is inside or equals any bot's workspace.
+            if man_a.source_path is not None and man_a.source_path.name in ("bot.yaml", "bot.yml"):
+                folder_a = man_a.source_path.resolve().parent
+                for _disp_b, man_b in survivors:
+                    ws_b = man_b.workspace.resolve()
+                    if folder_a == ws_b or folder_a.is_relative_to(ws_b):
+                        quarantined_ids.add(man_a.id)
+                        new_errors[str(disp_a)] = (
+                            f"folder-style manifest {disp_a} resides inside bot {man_b.id!r}'s workspace"
+                        )
+                        break
+            # Pairwise workspace overlap check.
+            for disp_b, man_b in survivors[idx + 1 :]:
+                if _paths_overlap(ws_a, man_b.workspace.resolve()):
+                    quarantined_ids.add(man_a.id)
+                    quarantined_ids.add(man_b.id)
+                    msg = f"workspace overlaps between bots {man_a.id!r} and {man_b.id!r}"
+                    new_errors[str(disp_a)] = msg
+                    new_errors[str(disp_b)] = msg
+
+        for _disp, man in survivors:
+            if man.id not in quarantined_ids:
+                new_manifests[man.id] = man
 
         with self._lock:
             self._config = effective_config
@@ -533,6 +606,7 @@ class BotRunGuard:
         session_suffix: str = "main",
         requested_max_turns: int | None = None,
         now: float | None = None,
+        unattended: bool = False,
     ) -> T:
         """Execute *coro_factory(session_id, effective_max_turns)* under all bot guards.
 
@@ -576,6 +650,7 @@ class BotRunGuard:
                     manifest.id,
                     extra_critical=extra_rules,
                     memory_scope=memory_scope,
+                    unattended=unattended,
                 ):
                     return await coro_factory(sid, effective_max_turns)
             finally:

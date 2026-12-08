@@ -15,15 +15,20 @@ Every write passes through the exact same :func:`parse_bot_manifest` validation 
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import os
 import secrets
 import shutil
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from prometheus.bots.manifest import (
+    KNOWN_MANIFEST_KEYS,
     BotManifest,
     BotManifestError,
     load_bot_manifest,
@@ -33,6 +38,9 @@ from prometheus.bots.manifest import (
     serialize_manifest_yaml,
 )
 from prometheus.memory.session_kind import BOT_ID_PATTERN
+
+_ALLOWED_CRUD_EXTRA_KEYS: frozenset[str] = frozenset({"confirm", "confirm_token", "soul_text"})
+_DEFAULT_CONFIRM_TTL_SECONDS: float = 300.0
 
 
 _CRUD_LOCKS_GUARD = threading.Lock()
@@ -58,12 +66,97 @@ class BotAlreadyExistsError(FileExistsError):
 
 
 class BotConfirmationRequiredError(PermissionError):
-    """Raised when a power-widening edit or data purge lacks explicit ``confirm=True``."""
+    """Raised when a power-widening edit, bot enable, or data purge lacks a valid confirmation."""
 
-    def __init__(self, code: str, reasons: list[str]) -> None:
+    def __init__(
+        self,
+        code: str,
+        reasons: list[str],
+        *,
+        confirm_token: str | None = None,
+        expires_in_seconds: int = int(_DEFAULT_CONFIRM_TTL_SECONDS),
+    ) -> None:
         self.code = code
         self.reasons = tuple(reasons)
+        self.confirm_token = confirm_token
+        self.expires_in_seconds = expires_in_seconds
         super().__init__(f"{code}: {'; '.join(reasons)}")
+
+
+class BotConfirmTokenStore:
+    """Short-lived, single-use HMAC confirmation tokens bound to ``(action, bot_id, reasons)``.
+
+    Prevents callers from skipping the power-widening / enable / purge diff by blindly sending
+    ``confirm: true`` on the very first request.
+    """
+
+    def __init__(self, *, ttl_seconds: float = _DEFAULT_CONFIRM_TTL_SECONDS) -> None:
+        self._ttl = max(1.0, float(ttl_seconds))
+        self._secret = secrets.token_bytes(32)
+        self._lock = threading.Lock()
+        # token -> (expires_at, expected_digest)
+        self._tokens: dict[str, tuple[float, str]] = {}
+
+    def _digest(self, action: str, bot_id: str, reasons: list[str] | tuple[str, ...]) -> str:
+        canonical = json.dumps(
+            {"action": action, "bot_id": bot_id, "reasons": sorted(str(r) for r in reasons)},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hmac.new(self._secret, canonical, hashlib.sha256).hexdigest()
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [tok for tok, (exp, _d) in self._tokens.items() if exp <= now]
+        for tok in expired:
+            self._tokens.pop(tok, None)
+
+    def issue(
+        self,
+        action: str,
+        bot_id: str,
+        reasons: list[str] | tuple[str, ...],
+        *,
+        now: float | None = None,
+    ) -> str:
+        ts = time.monotonic() if now is None else float(now)
+        digest = self._digest(action, bot_id, reasons)
+        nonce = secrets.token_hex(16)
+        token = f"{nonce}.{digest[:24]}"
+        with self._lock:
+            self._prune_locked(ts)
+            if len(self._tokens) >= 1024:
+                # Drop oldest entry to cap memory.
+                oldest = next(iter(self._tokens))
+                self._tokens.pop(oldest, None)
+            self._tokens[token] = (ts + self._ttl, digest)
+        return token
+
+    def verify_and_consume(
+        self,
+        token: str | None,
+        *,
+        action: str,
+        bot_id: str,
+        reasons: list[str] | tuple[str, ...],
+        now: float | None = None,
+    ) -> bool:
+        if not isinstance(token, str) or not token.strip():
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        expected = self._digest(action, bot_id, reasons)
+        with self._lock:
+            self._prune_locked(ts)
+            rec = self._tokens.get(token.strip())
+            if rec is None:
+                return False
+            exp, stored_digest = rec
+            if exp <= ts:
+                self._tokens.pop(token.strip(), None)
+                return False
+            if not hmac.compare_digest(stored_digest, expected):
+                return False
+            self._tokens.pop(token.strip(), None)
+            return True
 
 
 def _assert_no_symlink_components(path: Path, stop_at: Path) -> None:
@@ -185,6 +278,9 @@ def detect_power_widening(
     or adding ``extra_critical`` entries) return ``[]``.
     """
     reasons: list[str] = []
+
+    if not old.enabled and new.enabled:
+        reasons.append("bot enabled (activates unattended runs and scheduled routines)")
 
     if old.exposure == "internal" and new.exposure == "internet-facing":
         reasons.append("exposure widened from internal to internet-facing")
@@ -398,8 +494,10 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
         ],
     }
     for key, value in payload.items():
-        if key in ("confirm", "soul_text"):
+        if key in _ALLOWED_CRUD_EXTRA_KEYS:
             continue
+        if key not in KNOWN_MANIFEST_KEYS:
+            raise BotManifestError(f"unknown key in bot update payload: {key!r}")
         if key == "id" and value != existing.id:
             raise BotManifestError("bot id cannot be changed on update")
         base[key] = value
@@ -426,10 +524,16 @@ def create_bot(
         if _find_existing_manifest_path(bots_dir, raw_id) is not None:
             raise BotAlreadyExistsError(f"bot {raw_id!r} already exists")
 
+        # Reject unknown keys explicitly before path/manifest validation.
+        unknown_create = set(payload.keys()) - (KNOWN_MANIFEST_KEYS | _ALLOWED_CRUD_EXTRA_KEYS)
+        if unknown_create:
+            raise BotManifestError(
+                f"unknown key(s) in bot create payload: {', '.join(sorted(str(k) for k in unknown_create))}"
+            )
         # Validate paths, soul, and full manifest BEFORE creating any directories on disk.
         ws_path, soul_value, soul_file_text = _prepare_bot_paths_and_soul(bot_dir, payload)
         doc: dict[str, Any] = {
-            k: v for k, v in payload.items() if k not in ("confirm", "soul_text")
+            k: v for k, v in payload.items() if k not in _ALLOWED_CRUD_EXTRA_KEYS
         }
         doc["id"] = raw_id
         doc["workspace"] = str(ws_path)
@@ -439,6 +543,7 @@ def create_bot(
         manifest = parse_bot_manifest(
             doc,
             source_path=manifest_path,
+            bots_dir=bots_root,
             config=config,
             env=env,
             enforce_unattended_plan=True,
@@ -463,11 +568,15 @@ def update_bot(
     payload: Mapping[str, Any],
     *,
     confirm: bool = False,
+    confirm_token: str | None = None,
+    confirm_store: BotConfirmTokenStore | None = None,
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[BotManifest, list[str]]:
     """Validate and atomically update an existing bot manifest (requiring confirm on widening).
 
+    When *confirm_store* is supplied (all REST routes), widening edits require BOTH
+    ``confirm=True`` AND a valid single-use ``confirm_token`` issued over the exact reason list.
     Returns ``(updated_manifest, widening_reasons)``.
     """
     if not isinstance(payload, Mapping):
@@ -480,6 +589,7 @@ def update_bot(
 
         existing = load_bot_manifest(
             existing_path,
+            bots_dir=bots_root,
             config=config,
             env=env,
             enforce_unattended_plan=False,
@@ -507,6 +617,7 @@ def update_bot(
         updated = parse_bot_manifest(
             merged,
             source_path=target_manifest_path,
+            bots_dir=bots_root,
             config=config,
             env=env,
             enforce_unattended_plan=True,
@@ -527,8 +638,26 @@ def update_bot(
             old_soul_text=old_soul_text,
             new_soul_text=new_soul_text,
         )
-        if reasons and confirm is not True:
-            raise BotConfirmationRequiredError("power_widening_requires_confirm", reasons)
+        if reasons:
+            if confirm_store is not None:
+                if not (
+                    confirm is True
+                    and confirm_store.verify_and_consume(
+                        confirm_token,
+                        action="update",
+                        bot_id=bot_id,
+                        reasons=reasons,
+                    )
+                ):
+                    tok = confirm_store.issue("update", bot_id, reasons)
+                    raise BotConfirmationRequiredError(
+                        "power_widening_requires_confirm",
+                        reasons,
+                        confirm_token=tok,
+                        expires_in_seconds=int(confirm_store._ttl),
+                    )
+            elif confirm is not True:
+                raise BotConfirmationRequiredError("power_widening_requires_confirm", reasons)
 
         bot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         ws_path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -545,10 +674,17 @@ def set_bot_enabled(
     bot_id: str,
     *,
     enabled: bool,
+    confirm: bool = False,
+    confirm_token: str | None = None,
+    confirm_store: BotConfirmTokenStore | None = None,
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> BotManifest:
-    """Toggle a bot's ``enabled`` flag atomically (mode ``0600``)."""
+    """Toggle a bot's ``enabled`` flag atomically (mode ``0600``).
+
+    Enabling a disabled bot activates unattended runs and scheduled routines and therefore
+    requires explicit confirmation (and a valid ``confirm_token`` when *confirm_store* is given).
+    """
     bots_root, _bot_dir = _bot_folder(bots_dir, bot_id)
     with _bot_lock(bots_root, bot_id):
         existing_path = _find_existing_manifest_path(bots_dir, bot_id)
@@ -556,14 +692,40 @@ def set_bot_enabled(
             raise BotNotFoundError(f"unknown bot: {bot_id!r}")
         existing = load_bot_manifest(
             existing_path,
+            bots_dir=bots_root,
             config=config,
             env=env,
             enforce_unattended_plan=enabled,
         )
+        if enabled and not existing.enabled:
+            reasons = [
+                f"enabling bot {bot_id!r} activates unattended runs and {sum(1 for r in existing.routines if r.enabled)} enabled routine(s)"
+            ]
+            if confirm_store is not None:
+                if not (
+                    confirm is True
+                    and confirm_store.verify_and_consume(
+                        confirm_token,
+                        action="enable",
+                        bot_id=bot_id,
+                        reasons=reasons,
+                    )
+                ):
+                    tok = confirm_store.issue("enable", bot_id, reasons)
+                    raise BotConfirmationRequiredError(
+                        "enable_requires_confirm",
+                        reasons,
+                        confirm_token=tok,
+                        expires_in_seconds=int(confirm_store._ttl),
+                    )
+            elif confirm is not True:
+                raise BotConfirmationRequiredError("enable_requires_confirm", reasons)
+
         merged = _merge_update_payload(existing, {"enabled": bool(enabled)})
         updated = parse_bot_manifest(
             merged,
             source_path=existing_path,
+            bots_dir=bots_root,
             config=config,
             env=env,
             enforce_unattended_plan=enabled,
@@ -578,20 +740,38 @@ def delete_bot(
     *,
     purge: bool = False,
     confirm: bool = False,
+    confirm_token: str | None = None,
+    confirm_store: BotConfirmTokenStore | None = None,
     gate: Any | None = None,
 ) -> dict[str, Any]:
-    """Delete a bot manifest, revoke strictly its grants, and keep data unless ``purge=True`` + ``confirm=True``."""
+    """Delete a bot manifest, revoke strictly its grants, and keep data unless ``purge=True`` + confirmed."""
     bots_root, bot_dir = _bot_folder(bots_dir, bot_id)
     with _bot_lock(bots_root, bot_id):
         existing_paths = _find_all_existing_manifest_paths(bots_dir, bot_id)
         if not existing_paths and not bot_dir.exists():
             raise BotNotFoundError(f"unknown bot: {bot_id!r}")
 
-        if purge and confirm is not True:
-            raise BotConfirmationRequiredError(
-                "purge_requires_confirm",
-                [f"purge permanently deletes bot {bot_id!r}'s workspace and memory folder"],
-            )
+        if purge:
+            reasons = [f"purge permanently deletes bot {bot_id!r}'s workspace and memory folder"]
+            if confirm_store is not None:
+                if not (
+                    confirm is True
+                    and confirm_store.verify_and_consume(
+                        confirm_token,
+                        action="purge",
+                        bot_id=bot_id,
+                        reasons=reasons,
+                    )
+                ):
+                    tok = confirm_store.issue("purge", bot_id, reasons)
+                    raise BotConfirmationRequiredError(
+                        "purge_requires_confirm",
+                        reasons,
+                        confirm_token=tok,
+                        expires_in_seconds=int(confirm_store._ttl),
+                    )
+            elif confirm is not True:
+                raise BotConfirmationRequiredError("purge_requires_confirm", reasons)
 
         # Always revoke strictly this bot's remembered grants (never owner or other bots' grants).
         revoked_ids: list[str] = []

@@ -369,6 +369,7 @@ def test_b3_internet_facing_refuses_read_main(tmp_path: Path) -> None:
             exposure="internet-facing",
             memory="isolated",
             deployment="heavy",
+            allowed_tools=["read_file", "web_search"],
         )
     )
     ns = ok_heavy.memory_namespace()
@@ -521,8 +522,8 @@ async def test_b6_bot_to_bot_messaging_refused_in_v1(tmp_path: Path) -> None:
 async def test_b6_pause_everything_and_limits_and_registry(tmp_path: Path) -> None:
     bots_dir = tmp_path / "bots"
     bots_dir.mkdir()
-    ws = tmp_path / "curator_ws"
-    ws.mkdir()
+    ws = bots_dir / "curator" / "workspace"
+    ws.mkdir(parents=True)
 
     # Write one valid light bot and one invalid interactive-plan bot to test BotRegistry.
     (bots_dir / "curator.yaml").write_text(
@@ -544,12 +545,12 @@ async def test_b6_pause_everything_and_limits_and_registry(tmp_path: Path) -> No
         ]),
         encoding="utf-8",
     )
-    (bots_dir / "bad_plan.yaml").write_text(
+    (bots_dir / "bad-bot.yaml").write_text(
         "\n".join([
             "id: bad-bot",
             "name: Bad Bot",
             "soul: ./SOUL.md",
-            f"workspace: {tmp_path / 'bad_ws'}",
+            f"workspace: {bots_dir / 'bad-bot' / 'workspace'}",
             "model:",
             "  backend: glm",
             "  plan: coding-plan",
@@ -1345,7 +1346,7 @@ async def test_review1_regressions_plan_bypasses_task_id_workspace_cross_task_an
     (bots_dir / "escape.yaml").symlink_to(outside_yaml)
     reg = BotRegistry(bots_dir)
     assert reg.reload() == {}
-    assert any("outside bots_dir" in msg for msg in reg.errors().values())
+    assert any("symlink" in msg or "outside bots_dir" in msg for msg in reg.errors().values())
 
     guard = BotRunGuard()
     with pytest.raises(ValueError, match="positive integer"):
@@ -1624,7 +1625,13 @@ async def test_b2_b3_owner_facts_invisible_to_isolated_bot_and_read_main_is_read
     bot_a_ws = tmp_path / "bot_a_ws"
     bot_a_ws.mkdir()
     bot_a_manifest = parse_bot_manifest(
-        _valid_manifest_data(bot_a_ws, id="bot-a", exposure="internet-facing", memory="isolated")
+        _valid_manifest_data(
+            bot_a_ws,
+            id="bot-a",
+            exposure="internet-facing",
+            memory="isolated",
+            allowed_tools=["read_file", "memory"],
+        )
     )
     bot_a_ns = bot_a_manifest.memory_namespace()
     bot_a_ns.memory_dir.mkdir(parents=True, exist_ok=True)
@@ -2184,7 +2191,13 @@ async def test_blocking1_path_scoped_tools_enforced_via_real_execute_tool_call(
     bot_iso_ws = prom_dir / "bots" / "x-curator" / "workspace"
     bot_iso_ws.mkdir(parents=True)
     bot_iso_manifest = parse_bot_manifest(
-        _valid_manifest_data(bot_iso_ws, id="x-curator", exposure="internet-facing", memory="isolated")
+        _valid_manifest_data(
+            bot_iso_ws,
+            id="x-curator",
+            exposure="internet-facing",
+            memory="isolated",
+            allowed_tools=["read_file", "memory"],
+        )
     )
     bot_iso_scope = bot_iso_manifest.memory_namespace().to_scope()
 
@@ -3120,7 +3133,13 @@ async def test_audit_query_refused_in_bot_runs_via_real_execute_tool_call(
     iso_ws.mkdir()
     rm_ws.mkdir()
     iso_scope = parse_bot_manifest(
-        _valid_manifest_data(iso_ws, id="x-curator", exposure="internet-facing", memory="isolated")
+        _valid_manifest_data(
+            iso_ws,
+            id="x-curator",
+            exposure="internet-facing",
+            memory="isolated",
+            allowed_tools=["read_file", "memory"],
+        )
     ).memory_namespace().to_scope()
     rm_scope = parse_bot_manifest(
         _valid_manifest_data(rm_ws, id="bot-reader", exposure="internal", memory="read_main")

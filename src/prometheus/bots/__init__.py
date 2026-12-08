@@ -16,6 +16,7 @@ from __future__ import annotations
 from prometheus.bots.crud import (
     BotAlreadyExistsError,
     BotConfirmationRequiredError,
+    BotConfirmTokenStore,
     BotNotFoundError,
     atomic_write_0600,
     create_bot,
@@ -25,6 +26,9 @@ from prometheus.bots.crud import (
     update_bot,
 )
 from prometheus.bots.manifest import (
+    INTERNET_FACING_ALLOWED_PROFILES,
+    INTERNET_FACING_SAFE_TOOLS,
+    KNOWN_MANIFEST_KEYS,
     BotExtraCritical,
     BotLimits,
     BotManifest,
@@ -33,6 +37,8 @@ from prometheus.bots.manifest import (
     BotModelSpec,
     BotPlanNotAllowedError,
     BotRoutineSpec,
+    assert_provider_matches_manifest,
+    assert_provider_unattended_eligible,
     check_unattended_plan_eligibility,
     load_bot_manifest,
     parse_bot_manifest,
@@ -59,6 +65,7 @@ from prometheus.bots.runtime import (
 __all__ = [
     "BotAlreadyExistsError",
     "BotBudgetExceededError",
+    "BotConfirmTokenStore",
     "BotConfirmationRequiredError",
     "BotExtraCritical",
     "BotLimits",
@@ -77,7 +84,12 @@ __all__ = [
     "BotSpendLedger",
     "BotTurnExecution",
     "BotTurnResult",
+    "INTERNET_FACING_ALLOWED_PROFILES",
+    "INTERNET_FACING_SAFE_TOOLS",
+    "KNOWN_MANIFEST_KEYS",
     "assert_no_bot_to_bot_message",
+    "assert_provider_matches_manifest",
+    "assert_provider_unattended_eligible",
     "atomic_write_0600",
     "build_bot_loop_context",
     "check_unattended_plan_eligibility",
