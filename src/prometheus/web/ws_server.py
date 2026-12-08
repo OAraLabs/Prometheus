@@ -274,6 +274,10 @@ class WebSocketBridge:
         # the daemon; None while computer use is off. interrupt_turn stops a
         # session's desktop tasks through it before any chat turn.
         self.computer_runner: Any = None
+        # Declarative Bots (WP-X.48): lazy hook attached by web/bots_routes.attach_bridge
+        # so every owner chat turn on ``bot:<id>:*`` runs through BotRunGuard without
+        # importing prometheus.bots here (preserves D3 zero-boot-import).
+        self.bot_session_runner: Any | None = None
         # Same secret the REST middleware uses (config.web.api_token /
         # PROMETHEUS_API_TOKEN). Empty/None => auth DISABLED, exactly like
         # the REST side, so dev/no-token setups (and the tokenless static UI)
@@ -1115,10 +1119,15 @@ class WebSocketBridge:
             blocks: list[Any] | None = None
             refs_raw = payload.get("references")
             if refs_raw is not None:
+                from prometheus.memory.session_kind import is_bot_session as _is_bot_session_ref
                 from prometheus.web.references import ReferenceRefused, parse_references
                 from prometheus.web.slash_router import parse_slash as _parse_slash
 
                 try:
+                    if _is_bot_session_ref(str(session_id or "").strip()):
+                        raise ReferenceRefused(
+                            "bad_request", "file/diff/url references are not supported on bot sessions"
+                        )
                     refs = parse_references(refs_raw)
                     if refs and _parse_slash(content) is not None:
                         raise ReferenceRefused(
@@ -1778,12 +1787,29 @@ class WebSocketBridge:
         # runs either (some start model work, such as /compact). Reads go through REST.
         from prometheus.engine import pause as _pause
 
+        if isinstance(session_id, str):
+            session_id = session_id.strip()
         if (_paused := _pause.current()) is not None:
             await self.broadcast({"type": "error", "timestamp": time.time(), "payload": {
                 "session_id": session_id, "client_msg_id": client_msg_id, "kind": "paused",
                 "message": "Prometheus is paused; nothing new runs until a person resumes it.",
                 "since": _paused.since}})
             return
+        from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+        if _is_bot_session(session_id):
+            if not operator:
+                await self.broadcast({"type": "error", "timestamp": time.time(), "payload": {
+                    "session_id": session_id, "client_msg_id": client_msg_id, "kind": "operator_only",
+                    "message": "Bot sessions are owner-only."}})
+                return
+            from prometheus.web.slash_router import parse_slash as _bot_parse_slash
+
+            if not blocks and _bot_parse_slash(content) is not None:
+                await self.broadcast({"type": "error", "timestamp": time.time(), "payload": {
+                    "session_id": session_id, "client_msg_id": client_msg_id, "kind": "bot_slash_refused",
+                    "message": "Slash commands are disabled on bot sessions."}})
+                return
         # Slash commands first — they never become conversation turns. Resolve
         # the active session (non-creating) for /steer & friends, and pass a
         # get_or_create factory for /queue (which fires on a quiet chat).
@@ -2125,6 +2151,51 @@ class WebSocketBridge:
                 reporter = COMPACTION_REPORTER.set(
                     self._compaction_reporter(session_id, msg_id, progress))
                 try:
+                    from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+                    clean_sid = session_id.strip() if isinstance(session_id, str) else session_id
+                    if _is_bot_session(clean_sid):
+                        if not operator:
+                            raise PermissionError("bot sessions are owner-only")
+                        if self.bot_session_runner is None:
+                            raise RuntimeError("bot session guard is not wired; refusing unguarded bot turn")
+
+                        async def _run_guarded_bot(
+                            bot_ctx: Any,
+                            usage_acc: dict[str, Any] | None = None,
+                        ) -> tuple[str, Any]:
+                            return await self._run_agent_locked(
+                                clean_sid, session, mode=mode, tool_choice=tool_choice,
+                                raise_on_error=raise_on_error, msg_id=msg_id,
+                                progress=progress, operator=operator, origin=origin,
+                                override_context=bot_ctx,
+                                usage_accumulator=usage_acc,
+                            )
+
+                        try:
+                            return await self.bot_session_runner(
+                                clean_sid, self.loop_context, _run_guarded_bot,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as bot_exc:
+                            logger.warning(
+                                "guarded bot session turn refused (session=%s): %s",
+                                session_id, bot_exc,
+                            )
+                            await self.broadcast({
+                                "type": "error",
+                                "timestamp": time.time(),
+                                "payload": {
+                                    "session_id": session_id,
+                                    "message": str(bot_exc),
+                                    "kind": "bot_guard_refused",
+                                },
+                            })
+                            if raise_on_error:
+                                raise
+                            return "", None
+
                     return await self._run_agent_locked(
                         session_id, session, mode=mode, tool_choice=tool_choice,
                         raise_on_error=raise_on_error, msg_id=msg_id,
@@ -2195,6 +2266,8 @@ class WebSocketBridge:
         self, session_id: str, session: Any, *, mode: str,
         tool_choice: object | None, raise_on_error: bool,
         msg_id: str, progress: dict, operator: bool = True, origin: str | None = None,
+        override_context: Any | None = None,
+        usage_accumulator: dict[str, Any] | None = None,
     ) -> tuple[str, Any]:
         """Serialized core of :meth:`_run_agent` (holds the session's turn
         lock — same split as the telegram gateway's ``_run_agent_turn`` /
@@ -2219,8 +2292,13 @@ class WebSocketBridge:
         try:
             messages = session.get_messages()
             original_len = len(messages)
+            _effective_ctx = (
+                override_context
+                if override_context is not None
+                else self._turn_context(session_id, operator, origin)
+            )
             async for event, _usage in run_loop(
-                self._turn_context(session_id, operator, origin), messages, mode=mode, session_id=session_id,
+                _effective_ctx, messages, mode=mode, session_id=session_id,
                 tool_choice=tool_choice, surface="beacon",
             ):
                 if _usage is not None:
@@ -2228,6 +2306,17 @@ class WebSocketBridge:
                 event_type = type(event).__name__
 
                 if event_type == "AssistantTurnComplete":
+                    if usage_accumulator is not None and _usage is not None:
+                        usage_accumulator["input_tokens"] = (
+                            int(usage_accumulator.get("input_tokens") or 0)
+                            + max(0, int(getattr(_usage, "input_tokens", 0) or 0))
+                        )
+                        usage_accumulator["output_tokens"] = (
+                            int(usage_accumulator.get("output_tokens") or 0)
+                            + max(0, int(getattr(_usage, "output_tokens", 0) or 0))
+                        )
+                        if getattr(event, "served_model", None):
+                            usage_accumulator["model"] = str(event.served_model)
                     # An ending the LOOP writes (the repeat guard, the iteration
                     # cap, an empty reply twice, the context pre-flight, ...) is
                     # appended to history and yielded here without a single text

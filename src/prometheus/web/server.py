@@ -1815,6 +1815,15 @@ def create_app(
                 },
             )
 
+        if gateway.lower() == "bot" and not _scope(request).unrestricted:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "operator_only",
+                    "detail": "bot sessions are owner-only",
+                },
+            )
+
         sid = f"{gateway.lower()}:{uuid.uuid4()}"
         # A device that mints a session owns it from this moment, before its
         # first message — nobody else can be handed the id in between.
@@ -1914,6 +1923,14 @@ def create_app(
                 content={"error": "message is required and must be non-empty"},
             )
 
+        from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+        if _is_bot_session(session_id) and not _scope(request).unrestricted:
+            return JSONResponse(
+                status_code=403,
+                content={"error": "operator_only", "detail": "bot sessions are owner-only"},
+            )
+
         bridge = getattr(app.state, "ws_bridge", None)
         if bridge is None or not hasattr(bridge, "dispatch_user_message"):
             return JSONResponse(
@@ -1922,6 +1939,12 @@ def create_app(
                     "error": "chat dispatch unavailable — ws_bridge not wired",
                 },
             )
+        if (
+            _is_bot_session(session_id)
+            and getattr(bridge, "bot_session_runner", None) is None
+            and getattr(app.state, "run_bot_session_turn", None) is not None
+        ):
+            bridge.bot_session_runner = app.state.run_bot_session_turn
 
         import uuid as _uuid
 
@@ -1955,6 +1978,11 @@ def create_app(
         blocks = None
         refs_raw = body.get("references")
         if refs_raw is not None:
+            if _is_bot_session(session_id):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "file/diff/url references are not supported on bot sessions", "kind": "bad_request"},
+                )
             from prometheus.web.references import ReferenceRefused, parse_references
             from prometheus.web.slash_router import parse_slash as _parse_slash
 
@@ -5918,6 +5946,20 @@ def create_app(
         content = body.get("content", "")
         if not session_id or not content:
             return JSONResponse(status_code=400, content={"error": "session_id and content required"})
+        from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+        if _is_bot_session(str(session_id).strip()):
+            if not _scope(request).unrestricted:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "operator_only", "detail": "bot sessions are owner-only"},
+                )
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "bot sessions must use POST /api/bots/{bot_id}/run or POST /api/chat/send",
+                },
+            )
         # Headers for named MCP servers, for THIS turn only (a caller's user-bound
         # token for its own tool server). Checked before anything runs: one that
         # cannot be delivered is refused, never dropped. Never stored or logged.

@@ -672,6 +672,10 @@ class ApprovalQueue:
             **({"worker_task_id": action.worker_task_id, "session_id": action.session_id,
                 "once_only": True}
                if action.worker_task_id is not None else {}),
+            # A Bot run's approval request: labeled with bot_id in NEEDS YOU
+            # so the owner always knows which bot asked. ABSENT for non-bot requests.
+            **({"bot_id": action.bot_id, "session_id": action.session_id}
+               if action.bot_id is not None else {}),
             # Owner-only structured card payload supplied by an Extension.
             **({"card": action.card}
                if include_card and action.card is not None else {}),
@@ -783,6 +787,13 @@ class ApprovalQueue:
         is identical to ``/approve`` and is pure noise carrying a multi-request
         verb, so it is omitted rather than described.
         """
+        from prometheus.engine.tool_context import is_unattended_run
+
+        if is_unattended_run():
+            # Unattended runs (scheduled routines, unattended bot turns) fail closed immediately:
+            # never enqueue, never wait holding a lock, never mint standing grants.
+            logger.info("approval for %s denied fail-closed in unattended run", tool_name)
+            return ApprovalResult.DENIED
         if arguments and len(arguments) > MAX_ARGUMENTS:
             # A call with this many arguments cannot be shown to a person, and an agent chooses their names: it is refused,
             # not approved on a view that leaves some out.

@@ -14,23 +14,28 @@ from prometheus.permissions.checker import Grant, SecurityGate
 
 
 def _write_bot_yaml(bots_dir: Path, bot_id: str, *, exposure: str = "internal", memory: str = "isolated", deployment: str = "light") -> Path:
-    bots_dir.mkdir(parents=True, exist_ok=True)
-    ws = bots_dir / f"ws-{bot_id}"
+    bot_dir = bots_dir / bot_id
+    ws = bot_dir / "workspace"
     ws.mkdir(parents=True, exist_ok=True)
-    soul = ws / "SOUL.md"
+    soul = bot_dir / "SOUL.md"
     soul.write_text(f"# {bot_id}\nHelpful bot.\n", encoding="utf-8")
-    p = bots_dir / f"{bot_id}.yaml"
+    p = bot_dir / "bot.yaml"
+    allowed_block = (
+        "allowed_tools:\n  - read_file\n  - web_fetch\n"
+        if exposure == "internet-facing"
+        else ""
+    )
     p.write_text(
         f"""
 id: {bot_id}
 name: "{bot_id.title()} Bot"
-soul: "{soul}"
-profile: default
+soul: "SOUL.md"
+profile: minimal
 workspace: "{ws}"
 deployment: {deployment}
 exposure: {exposure}
 memory: {memory}
-model:
+{allowed_block}model:
   backend: anthropic
   plan: api
   model: claude-sonnet-4-6
@@ -276,11 +281,11 @@ def test_bots_routes_r1_security_hardening(tmp_path: Path, monkeypatch: pytest.M
     assert all("prompt" not in r for r in bot_obj["routines"])
 
     # 4. Runtime config update (newly denying curator's workspace) takes effect on reload!
-    cfg["security"] = {"denied_paths": [str(bots_dir / "ws-curator")]}
+    cfg["security"] = {"denied_paths": [str(bots_dir / "curator" / "workspace")]}
     r_reloaded = client.post("/api/bots/reload", headers=op_hdr)
     assert r_reloaded.status_code == 200
     reloaded_body = r_reloaded.json()
     assert reloaded_body["bots"] == []
-    assert any("curator.yaml" in k for k in reloaded_body["errors"])
+    assert any("curator" in k for k in reloaded_body["errors"])
 
     store.close()

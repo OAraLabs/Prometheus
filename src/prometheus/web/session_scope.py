@@ -34,12 +34,11 @@ from typing import Any
 from prometheus.memory.session_kind import MACHINE_SESSION_IDS
 
 #: Namespaces the daemon writes into on its own account: the gateway adapters
-#: (``gateway.config.Platform``), the managed coding runs (``coding:<task id>``)
-#: and the ACP agent gateway (``acp:<uuid>``, minted by acp/gateway.py — not a
-#: messaging Platform, so it is named here directly).
+#: (``gateway.config.Platform``), the managed coding runs (``coding:<task id>``),
+#: the ACP agent gateway (``acp:<uuid>``), and declarative bot sessions (``bot:<id>:*``).
 #: A device cannot claim an id here, even one that does not exist yet.
-#: ``tests/test_device_session_scoping_rest.py`` pins this to ``Platform``.
-DAEMON_GATEWAYS = frozenset({"telegram", "slack", "discord", "cli", "api", "coding", "acp"})
+#: ``tests/test_device_session_scoping_routes.py`` pins this to ``Platform``.
+DAEMON_GATEWAYS = frozenset({"telegram", "slack", "discord", "cli", "api", "coding", "acp", "bot"})
 
 
 @dataclass(frozen=True)
@@ -157,11 +156,14 @@ class SessionAccess:
 
     def mint(self, scope: Scope, session_id: str) -> bool:
         """Claim an id the SERVER just generated (``<gateway>:<uuid4>``). It cannot collide with
-        anything, so the namespace and existence checks of :meth:`admit` do not apply — a device
-        may ask for any gateway label in a fresh id. Never use this for a client-chosen id."""
+        anything, so existence checks do not apply — however, declarative bot sessions
+        (``bot:*``) are strictly operator-only so scoped devices can never mint or own them.
+        Never use this for a client-chosen id."""
         if scope.unrestricted:
             return True
         if not scope.device_id or not isinstance(session_id, str):
+            return False
+        if gateway_of(session_id) == "bot":
             return False
         return bool(self._devices().claim_session(session_id, scope.device_id))
 

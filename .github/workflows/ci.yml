@@ -237,6 +237,19 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile pyproject.toml --extra full --python-platform aarch64-apple-darwin \
             --python-version 3.14 --only-binary :all: --no-header -o /tmp/wheels-aarch64-apple-darwin-full.txt
 
+      - name: Bots tests with base dependencies only (no optional extras)
+        # Base installs (e.g. `pip install oara-prometheus`, Homebrew) do NOT
+        # ship optional extras like `mcp`. Sync strictly base deps + dev (no
+        # --extra mcp) into a separate venv, assert `mcp` is absent, and run
+        # all bots suites so any optional-extra import fails CI loudly.
+        run: |
+          UV_PROJECT_ENVIRONMENT=/tmp/base-bots-venv uv sync --frozen --group dev
+          /tmp/base-bots-venv/bin/python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('mcp') is None else 'ERROR: mcp extra leaked into base-only venv')"
+          PYTHONPATH=$PWD/src /tmp/base-bots-venv/bin/pytest -q \
+            tests/test_bots_package_and_isolation.py \
+            tests/test_bots_routes.py \
+            tests/test_bots_runner_and_crud.py
+
   # The security floors, actually executed. Until now they SKIPPED on every CI
   # run and had been proven only on the operator's own machine — and the files
   # themselves say "SKIPPED IS NOT PASSED: these are live holes, not covered

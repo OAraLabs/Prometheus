@@ -370,10 +370,16 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/blackboard/pillars/start"),
     ("POST", "/api/blackboard/pillars/stop"),
     ("DELETE", "/api/blackboard/pillars/{pillar_id}"),
-    # /api/bots (WP-X.48: owner-only Bots roster inspection & per-bot grant revocation)
+    # /api/bots (WP-X.48: owner-only Bots roster, CRUD, manual run & per-bot grant revocation)
     ("GET", "/api/bots"),
+    ("POST", "/api/bots"),
     ("POST", "/api/bots/reload"),
     ("GET", "/api/bots/{bot_id}"),
+    ("PUT", "/api/bots/{bot_id}"),
+    ("DELETE", "/api/bots/{bot_id}"),
+    ("POST", "/api/bots/{bot_id}/enable"),
+    ("POST", "/api/bots/{bot_id}/disable"),
+    ("POST", "/api/bots/{bot_id}/run"),
     ("DELETE", "/api/bots/{bot_id}/grants"),
 })
 

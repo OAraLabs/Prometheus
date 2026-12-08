@@ -44,6 +44,10 @@ class AgentProfile:
     # list the owner's persona and instructions (``assistant`` its AGENTS.md); a profile that merely did not say,
     # or a builtin, must not hand them to a restricted caller.
     bootstrap_declared: bool = False
+    # True ONLY on an in-memory profile constructed by ``build_bot_loop_context`` to hold a bot to
+    # ``manifest.profile ∩ manifest.allowed_tools`` (never parsed from YAML). Keeps fail-closed tool
+    # holding while still allowing the bot to read its own isolated memory namespace.
+    bot_owned: bool = False
 
 
 # ------------------------------------------------------------------

@@ -270,6 +270,19 @@ RUN_BOT_MEMORY_SCOPE: contextvars.ContextVar[BotMemoryScope | None] = contextvar
     default=None,
 )
 
+#: True when the current run is unattended (scheduled bot routine, manual unattended bot run).
+#: Unattended runs fail closed on any APPROVE decision (no approval queue entry, no wait, no lock
+#: held, never minting standing grants) and restrict MCP tools strictly to ``unattended_safe_tools``.
+RUN_UNATTENDED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "prometheus_run_unattended",
+    default=False,
+)
+
+
+def is_unattended_run() -> bool:
+    """True iff the current task is executing an unattended run (approvals fail closed)."""
+    return bool(RUN_UNATTENDED.get())
+
 
 def active_bot_id() -> str | None:
     """Return the active bot id for the current run context, or ``None`` for non-bot runs.
@@ -324,8 +337,9 @@ def bot_run_context(
     extra_critical: Any = None,
     *,
     memory_scope: BotMemoryScope | None = None,
+    unattended: bool = False,
 ) -> Iterator[None]:
-    """Scope the enclosed block to *bot_id*, additive *extra_critical*, and optional *memory_scope*."""
+    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, and *unattended*."""
     from prometheus.memory.session_kind import BOT_ID_PATTERN
 
     if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
@@ -338,9 +352,14 @@ def bot_run_context(
     bot_tok = RUN_BOT_ID.set(clean_bot_id)
     crit_tok = RUN_EXTRA_CRITICAL.set(extra_critical)
     scope_tok = RUN_BOT_MEMORY_SCOPE.set(memory_scope)
+    unatt_tok = RUN_UNATTENDED.set(bool(unattended))
     try:
         yield
     finally:
+        try:
+            RUN_UNATTENDED.reset(unatt_tok)
+        except ValueError:
+            RUN_UNATTENDED.set(False)
         try:
             RUN_BOT_MEMORY_SCOPE.reset(scope_tok)
         except ValueError:

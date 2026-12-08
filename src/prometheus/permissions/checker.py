@@ -216,6 +216,7 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
 _ALWAYS_WRITE_DENIED_PATHS: tuple[str, ...] = (
     "/*/.prometheus/data/job-python",
     "/*/.prometheus/data/lcm.db*",
+    "/*/.prometheus/data/bot_spend_ledger.db*",
     "/*/.prometheus/config_pins.yaml",
     "/*/.prometheus/checkpoints",
 )
@@ -267,6 +268,7 @@ def _this_process_state(*, writes: bool) -> list[str]:
                 str(cfg / ACP_CLIENT_DIR_NAME),
                 str(data / MCP_STORE_NAME) + "*", str(cfg / XAI_OAUTH_NAME) + "*"]
     return [str(data / JOB_SHIM_DIR_NAME), str(lcm_db_path().expanduser().resolve()) + "*",
+            str(data / "bot_spend_ledger.db") + "*",
             *(str(cfg / n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS))]
 
 
