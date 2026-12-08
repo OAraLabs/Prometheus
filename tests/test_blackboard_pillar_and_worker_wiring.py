@@ -32,6 +32,14 @@ from prometheus.web.server import create_app
 _OWNER_TOKEN = "owner-bb-wiring-token-12345"
 
 
+@pytest.fixture(autouse=True)
+def _clean_macos_launch_env_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear the cached macOS launch-env secret snapshot so F1c preflight activates cleanly in full-suite runs."""
+    from prometheus.security import env_scrub
+
+    monkeypatch.setattr(env_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
+
+
 def _owner_hdr() -> dict[str, str]:
     return {"Authorization": f"Bearer {_OWNER_TOKEN}"}
 

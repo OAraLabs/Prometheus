@@ -693,6 +693,12 @@ def attach_blackboard_lifecycle(app: FastAPI) -> None:
                 await workers.close_all()
             except Exception:  # noqa: BLE001
                 log.debug("Blackboard worker shutdown cleanup failed", exc_info=True)
+        mgr = getattr(app.state, "blackboard_manager", None)
+        if isinstance(mgr, BlackboardManager):
+            try:
+                mgr.close()
+            except Exception:  # noqa: BLE001
+                log.debug("Blackboard manager shutdown cleanup failed", exc_info=True)
 
     app.router.add_event_handler("startup", _on_startup)
     app.router.add_event_handler("shutdown", _on_shutdown)

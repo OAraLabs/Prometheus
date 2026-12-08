@@ -83,7 +83,7 @@ def blackboard_workers_enabled(config: Mapping[str, Any] | None) -> bool:
     if not isinstance(bb, Mapping):
         return False
     workers = bb.get("workers")
-    return isinstance(workers, Mapping) and workers.get("enabled") is True
+    return isinstance(workers, Mapping) and workers.get("enabled", False) is True
 
 
 def _native_worker_command(config: Mapping[str, Any] | None) -> tuple[str, ...] | None:

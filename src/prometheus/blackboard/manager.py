@@ -163,15 +163,25 @@ class BlackboardManager:
         self._amended_items: dict[str, set[str]] = {}
         self._escalations: dict[str, list[dict[str, Any]]] = {}
         self._unregister_pause: Callable[[], None] | None = None
+
+    def _sync_pause_hook(self) -> None:
+        """Keep the Pause Everything callback registered ONLY while active runs exist."""
         try:
             from prometheus.engine import pause as _pause
+        except Exception:  # noqa: BLE001
+            return
+        has_active = bool(self._active_runs)
+        if has_active and self._unregister_pause is None:
+            try:
+                async def _on_pause() -> None:
+                    self.pause_all()
 
-            async def _on_pause() -> None:
-                self.pause_all()
-
-            self._unregister_pause = _pause.register_on_pause(_on_pause)
-        except Exception:  # noqa: BLE001 - best-effort hook registration
-            log.warning("failed to register BlackboardManager pause callback", exc_info=True)
+                self._unregister_pause = _pause.register_on_pause(_on_pause)
+            except Exception:  # noqa: BLE001
+                log.warning("failed to register BlackboardManager pause callback", exc_info=True)
+        elif not has_active and self._unregister_pause is not None:
+            self._unregister_pause()
+            self._unregister_pause = None
 
     def close(self) -> None:
         if self._unregister_pause is not None:
@@ -727,6 +737,7 @@ class BlackboardManager:
             acp_agent=validated_acp_agent,
         )
         self._active_runs[run_id] = active
+        self._sync_pause_hook()
         # Clear amended marker once a fresh run starts for the item.
         self._amended_items.get(clean_mission, set()).discard(clean_item)
 
@@ -765,10 +776,12 @@ class BlackboardManager:
         except (BlackboardConfinementRefused, BlackboardPolicyError):
             active.status = "failed"
             self._active_runs.pop(run_id, None)
+            self._sync_pause_hook()
             raise
         except Exception as exc:  # noqa: BLE001 - release claim on launch failure
             active.status = "failed"
             self._active_runs.pop(run_id, None)
+            self._sync_pause_hook()
             raise BlackboardError(f"worker launch failed for {clean_item}: {exc}") from exc
 
         out = active.to_dict()
@@ -790,6 +803,7 @@ class BlackboardManager:
         active = self._active_runs.pop(run_id, None)
         if active is None:
             raise BlackboardError(f"unknown active run_id: {run_id!r}")
+        self._sync_pause_hook()
         active.status = "completed"
         effective_source = source or ("agent-report" if active.worker_kind == "acp" else "daemon-run")
         rec = record_branch_acceptance(
@@ -829,6 +843,7 @@ class BlackboardManager:
         active = self._active_runs.pop(run_id, None)
         if active is None:
             raise BlackboardError(f"unknown active run_id: {run_id!r}")
+        self._sync_pause_hook()
         active.status = reason
         if notify_worker and self._on_cancel_run is not None:
             try:
@@ -1100,6 +1115,7 @@ class BlackboardManager:
             if active_run.mission_id == clean_mission and active_run.item_id == clean_item:
                 active_run.status = "supervised"
                 self._active_runs.pop(run_id, None)
+                self._sync_pause_hook()
                 if self._on_cancel_run is not None:
                     try:
                         res = self._on_cancel_run(run_id)
@@ -1129,6 +1145,7 @@ class BlackboardManager:
             active = self._active_runs.pop(run_id)
             active.status = "paused"
             count += 1
+        self._sync_pause_hook()
         return count
 
 
