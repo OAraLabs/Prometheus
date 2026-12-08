@@ -308,26 +308,35 @@ def _wrap_side_model_compactor(
     return compactor
 
 
-def _mcp_server_configs_from(config: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
-    cfg_dict = dict(config) if isinstance(config, Mapping) else {}
-    try:
-        from prometheus.mcp.store import McpServerStore, merged_server_configs
+def _mcp_server_configs_from(
+    config: Mapping[str, Any] | None,
+    base_ctx: Any | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Collect configured MCP server definitions without constructing the boot/REST store.
 
-        merged = merged_server_configs(cfg_dict, McpServerStore())
-        return {
-            str(k): dict(v)
-            for k, v in merged.items()
-            if isinstance(k, str) and isinstance(v, Mapping)
-        }
-    except Exception:  # noqa: BLE001
-        raw_servers = cfg_dict.get("mcp_servers")
-        if not isinstance(raw_servers, Mapping):
-            return {}
-        return {
-            str(k): dict(v)
-            for k, v in raw_servers.items()
-            if isinstance(k, str) and isinstance(v, Mapping)
-        }
+    Merges any live ``McpRuntime._server_configs`` already attached to registered
+    MCP tool adapters with ``config["mcp_servers"]`` (yaml overrides runtime).
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    registry = getattr(base_ctx, "tool_registry", None) if base_ctx is not None else None
+    if registry is not None and hasattr(registry, "list_tools"):
+        try:
+            for tool in registry.list_tools():
+                rt = getattr(tool, "_runtime", None)
+                rt_cfgs = getattr(rt, "_server_configs", None)
+                if isinstance(rt_cfgs, Mapping):
+                    for k, v in rt_cfgs.items():
+                        if isinstance(k, str) and isinstance(v, Mapping):
+                            merged[k] = dict(v)
+        except Exception:  # noqa: BLE001
+            pass
+    if isinstance(config, Mapping):
+        raw_servers = config.get("mcp_servers")
+        if isinstance(raw_servers, Mapping):
+            for k, v in raw_servers.items():
+                if isinstance(k, str) and isinstance(v, Mapping):
+                    merged[k] = dict(v)
+    return merged
 
 
 def _dropped_mcp_tools_for_bot(
@@ -470,7 +479,7 @@ def build_bot_loop_context(
     assert_provider_unattended_eligible(raw_provider)
     assert_provider_matches_manifest(manifest, raw_provider)
 
-    mcp_server_configs = _mcp_server_configs_from(config)
+    mcp_server_configs = _mcp_server_configs_from(config, base_ctx=base_ctx)
     bot_prompt = (
         f"# Bot Persona: {manifest.name} (`{manifest.id}`)\n\n"
         f"{soul_text}\n\n"
