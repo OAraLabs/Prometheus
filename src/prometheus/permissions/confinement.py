@@ -2229,6 +2229,12 @@ def outside_agent_wrap_argv(
         kept_files.append(sock)
         wrapped += ["--ro-bind-try", "/dev/null", str(sock)]
 
+    if strict_read_allowlist:
+        # Remount the empty root tmpfs read-only (non-recursive in Linux mount(2),
+        # so child --bind worktrees and --tmpfs /tmp remain writable while any write
+        # outside the worktree/scratch raises EROFS).
+        wrapped += ["--remount-ro", "/"]
+
     if cwd is not None:
         wrapped += ["--chdir", str(cwd)]
     return [*wrapped, "--", *argv]
