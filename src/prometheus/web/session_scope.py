@@ -156,14 +156,14 @@ class SessionAccess:
 
     def mint(self, scope: Scope, session_id: str) -> bool:
         """Claim an id the SERVER just generated (``<gateway>:<uuid4>``). It cannot collide with
-        anything, so existence checks do not apply — however, reserved daemon namespaces
-        (including ``bot``) remain operator-only so scoped devices can never mint or own them.
+        anything, so existence checks do not apply — however, declarative bot sessions
+        (``bot:*``) are strictly operator-only so scoped devices can never mint or own them.
         Never use this for a client-chosen id."""
         if scope.unrestricted:
             return True
         if not scope.device_id or not isinstance(session_id, str):
             return False
-        if gateway_of(session_id) in DAEMON_GATEWAYS or session_id in MACHINE_SESSION_IDS:
+        if gateway_of(session_id) == "bot":
             return False
         return bool(self._devices().claim_session(session_id, scope.device_id))
 

@@ -1815,14 +1815,12 @@ def create_app(
                 },
             )
 
-        from prometheus.web.session_scope import DAEMON_GATEWAYS as _DAEMON_GATEWAYS
-
-        if gateway.lower() in _DAEMON_GATEWAYS and not _scope(request).unrestricted:
+        if gateway.lower() == "bot" and not _scope(request).unrestricted:
             return JSONResponse(
                 status_code=403,
                 content={
                     "error": "operator_only",
-                    "detail": f"gateway {gateway.lower()!r} is reserved for the daemon/operator",
+                    "detail": "bot sessions are owner-only",
                 },
             )
 

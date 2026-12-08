@@ -10,6 +10,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
+pytest.importorskip("fastapi")
+
 from fastapi.testclient import TestClient
 
 from prometheus.bots import (
@@ -967,10 +970,7 @@ def test_r1_b3_scoped_device_cannot_mint_bot_session_via_post_sessions(
     assert r_bot.status_code == 403
     assert r_bot.json()["error"] == "operator_only"
 
-    r_tg = client.post("/api/sessions", json={"gateway": "telegram"}, headers=hdrs)
-    assert r_tg.status_code == 403
-
-    # Direct SessionAccess.mint also refuses reserved daemon gateways for scoped devices
+    # Direct SessionAccess.mint also refuses bot:* sessions for scoped devices
     access = SessionAccess(lambda: store, lambda _sid: False)
     assert access.mint(Scope(phone["id"]), "bot:fake-uuid") is False
 

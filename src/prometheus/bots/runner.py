@@ -711,18 +711,24 @@ def _routine_occurrence_dt(schedule: str, now_dt: datetime) -> datetime | None:
 
 def _last_resumed_at() -> float | None:
     """Read ``resumed_at`` from ``pause.json`` if present (NB-2: never replay ticks across short pauses)."""
+    state = _pause.installed()
+    path = state.path if state is not None else _pause.pause_path()
     try:
-        state = _pause.installed()
-        path = state.path if state is not None else _pause.pause_path()
-        if not path.is_file():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("paused") is False:
-            val = data.get("resumed_at")
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return float(val)
-    except Exception:  # noqa: BLE001
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        log.warning("bot scheduler could not read pause file %s: %s", path, exc)
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        log.warning("bot scheduler could not parse pause file %s: %s", path, exc)
+        return None
+    if isinstance(data, dict) and data.get("paused") is False:
+        val = data.get("resumed_at")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
     return None
 
 
