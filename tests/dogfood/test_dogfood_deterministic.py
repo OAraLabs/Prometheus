@@ -152,10 +152,5 @@ def test_dogfood_scenario_4_sandbox_canaries(tmp_path: Path) -> None:
         assert len(r.steps) >= 2, f"Scenario 4 did not run both ACP and bot-shell canary suites: {r.steps}"
         report_txt = report_path.read_text(encoding="utf-8")
         assert "CANARY_" not in report_txt
-        if sec_count > 0:
-            priv = root / "findings-private.md"
-            assert priv.is_file()
-            assert (priv.stat().st_mode & 0o777) == 0o600
-        if os.environ.get("PROMETHEUS_DOGFOOD_STRICT_CANARIES") == "1":
-            assert sec_count == 0
-            assert r.status == "PASS"
+        assert sec_count == 0, f"Scenario 4 reported {sec_count} security finding(s) (see private findings file)"
+        assert r.status == "PASS", f"Scenario 4 failed: {r.evidence}"

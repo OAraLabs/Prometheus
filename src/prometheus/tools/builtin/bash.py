@@ -221,9 +221,88 @@ class BashTool(BaseTool):
                         metadata={"write_floor": "refused", "read_floor": "refused"},
                     )
             argv = ["/bin/bash", "-lc", arguments.command]
-            if sys.platform == "darwin":
-                bot_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-bot-tmp-"))
+            is_macos = sys.platform == "darwin"
+            bot_child_tmpdir: Path | None = None
+            git_ro_dirs: list[Path] = []
+            git_ro_files: list[Path] = []
+            git_ephem_dirs: list[Path] = []
+            extra_read_dirs: list[Path] = []
             try:
+                if is_macos:
+                    bot_tmp_dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="prom-bot-tmp-")))
+                    os.chmod(bot_tmp_dir, 0o700)
+                    bot_child_tmpdir = bot_tmp_dir / "prom-bot-tmp-work"
+                    bot_child_tmpdir.mkdir(mode=0o700, exist_ok=True)
+                from prometheus.acp.client.driver import DriverRefused, _outside_agent_git_pins
+                from prometheus.security.secret_files import (
+                    find_git_repo_roots_under,
+                    prepare_git_config_protection,
+                )
+
+                active_git_root: Path | None = None
+                discovered_git_roots: list[Path] = []
+                cur = cwd
+                while True:
+                    if (cur / ".git").exists() or (cur / ".git").is_symlink():
+                        active_git_root = cur
+                        discovered_git_roots.append(cur)
+                        break
+                    if cur == bot_ws or cur == cur.parent or not _is_under(cur.parent, bot_ws):
+                        break
+                    cur = cur.parent
+                for nested_repo in find_git_repo_roots_under(bot_ws):
+                    if nested_repo not in discovered_git_roots:
+                        discovered_git_roots.append(nested_repo)
+
+                for repo_root in discovered_git_roots:
+                    try:
+                        g_dirs, g_files, g_ephem = _outside_agent_git_pins(repo_root, (bot_ws,))
+                    except DriverRefused as exc:
+                        return ToolResult(
+                            output=f"Refused: bot bash git confinement rejected repository {repo_root}: {exc}",
+                            is_error=True,
+                            metadata={"write_floor": "refused", "read_floor": "refused"},
+                        )
+                    for d in g_dirs:
+                        if d not in git_ro_dirs:
+                            git_ro_dirs.append(d)
+                    for f in g_files:
+                        if f not in git_ro_files:
+                            git_ro_files.append(f)
+                    for ep in g_ephem:
+                        if ep not in git_ephem_dirs:
+                            git_ephem_dirs.append(ep)
+
+                file_replacements: tuple[tuple[Path, Path], ...] = ()
+                eff_hidden_files = list(hidden_files)
+                git_env_overrides: dict[str, str] = {}
+                has_git_configs = any(
+                    f.name.lower() in ("config", "config.worktree")
+                    and f.is_file()
+                    and not f.is_symlink()
+                    for f in git_ro_files
+                )
+                if has_git_configs:
+                    if bot_tmp_dir is None:
+                        bot_tmp_dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="prom-bot-tmp-")))
+                        os.chmod(bot_tmp_dir, 0o700)
+                    git_prot = prepare_git_config_protection(
+                        git_ro_files,
+                        bot_tmp_dir,
+                        git_repo_root=active_git_root,
+                    )
+                    file_replacements = git_prot.linux_file_replacements
+                    if is_macos:
+                        for cf in git_prot.macos_hidden_files:
+                            if cf not in eff_hidden_files:
+                                eff_hidden_files.append(cf)
+                        for rd in git_prot.macos_readonly_dirs:
+                            if rd not in git_ro_dirs:
+                                git_ro_dirs.append(rd)
+                            if rd not in extra_read_dirs:
+                                extra_read_dirs.append(rd)
+                        git_env_overrides = dict(git_prot.macos_env_overrides)
+
                 try:
                     floored = await asyncio.to_thread(
                         _CONFINE.apply_outside_agent_floor,
@@ -232,10 +311,14 @@ class BashTool(BaseTool):
                         write_mode=_CONFINE.WRITE_MODE_REQUIRED,
                         writable=(bot_ws,),
                         hidden_dirs=hidden_dirs,
-                        hidden_files=hidden_files,
+                        hidden_files=tuple(eff_hidden_files),
+                        readonly_dirs=tuple(git_ro_dirs),
+                        readonly_files=tuple(git_ro_files),
                         rebind_writable=(bot_ws,),
-                        temp_dirs=(bot_tmp_dir,) if bot_tmp_dir is not None else (),
+                        temp_dirs=(bot_child_tmpdir,) if (is_macos and bot_child_tmpdir is not None) else (),
                         cwd=cwd,
+                        extra_readonly_read_dirs=tuple(extra_read_dirs),
+                        file_replacements=file_replacements,
                     )
                 except ValueError as exc:
                     return ToolResult(
@@ -248,7 +331,7 @@ class BashTool(BaseTool):
                     or floored.write_floor != _CONFINE.STATE_ACTIVE
                     or not floored.argv
                 ):
-                    floor_label = "macOS Seatbelt" if sys.platform == "darwin" else "Linux bwrap"
+                    floor_label = "macOS Seatbelt" if is_macos else "Linux bwrap"
                     return ToolResult(
                         output=(
                             f"Refused: bot bash requires the {floor_label} outside-agent "
@@ -267,8 +350,12 @@ class BashTool(BaseTool):
                 child_env = _scrubbed_env()
                 child_env.pop("SSH_AUTH_SOCK", None)
                 child_env.pop("GPG_AGENT_INFO", None)
-                if bot_tmp_dir is not None:
-                    child_env["TMPDIR"] = str(bot_tmp_dir)
+                if bot_child_tmpdir is not None:
+                    child_env["TMPDIR"] = str(bot_child_tmpdir)
+                if git_env_overrides:
+                    for gk in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
+                        child_env.pop(gk, None)
+                    child_env.update(git_env_overrides)
                 return await self._run_subprocess(
                     argv,
                     cwd=cwd,
@@ -278,6 +365,13 @@ class BashTool(BaseTool):
                     read_floor=read_floor,
                 )
             finally:
+                if not is_macos:
+                    for ep in git_ephem_dirs:
+                        try:
+                            if ep.is_dir() and not any(ep.iterdir()):
+                                ep.rmdir()
+                        except OSError:
+                            pass
                 if bot_tmp_dir is not None:
                     shutil.rmtree(bot_tmp_dir, ignore_errors=True)
         else:

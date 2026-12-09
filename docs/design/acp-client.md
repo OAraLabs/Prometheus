@@ -64,6 +64,16 @@ To keep a confined agent from weakening its own tool-approval policy (for exampl
 
 Note: Linux bind-mount pinning operates on concrete paths rather than filename globs inside a writable `state_dir`, so any agent-specific settings filename outside `settings.json` / `settings.local.json` that does not already exist at launch is not dynamically glob-blocked; the kernel read/write floors remain the hard boundary regardless of what the agent writes inside its own `state_dir`.
 
+### Default secret-file hiding and `.git/config` credential protection
+
+All confined launches sharing `apply_outside_agent_floor` (outside ACP agents, bot `bash` shells, and Blackboard workers) hide secret-named files inside writable roots by default using the single canonical list in `security/secret_files.py` (`.env`, `.env.*`, `id_rsa`, `id_ed25519`, `credentials.json`, `secrets.yaml`, `secrets.yml`, `mcp_servers.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`) — shared directly with handoff `compile_brief`:
+
+- **Linux (`bwrap`):** At launch, Prometheus performs a bounded, no-symlink walk of each writable root (skipping `.git` and `node_modules` contents) and mounts `--ro-bind /dev/null` over every matching file after all writable and rebind mounts. A file the confined process creates *during* the run under one of those names on Linux stays readable to it; that is the agent's own data rather than pre-existing host secrets.
+- **macOS (Seatbelt):** Prometheus emits `(deny file-read-data file-write* (require-all (subpath "<root>") (regex #"/<secret>$")))` across every writable root (including private `temp_dirs` and `rebind_writable` roots) at the end of the profile, keeping caller paths out of regex literals (safe for quotes, backslashes, and regex metacharacters) and blocking reads, overwrites, creates, `mv`, `ln`, and cross-directory moves into `$TMPDIR` while leaving `file-read-metadata` and ordinary files unaffected.
+- **Boundary note:** Default secret-file hiding covers writable roots (plus `~/.config/*/*env`, `~/.prometheus`, `~/.ssh`, `~/.gnupg`, and `acp.private_paths`). Unrelated sibling directories outside the writable root are not walked at launch; list sensitive sibling paths in `acp.private_paths` (or use `strict_read_allowlist=True`, as Blackboard workers do).
+- **Handoff `workspace` preview:** `POST /api/handoffs` and `GET /api/handoffs/{id}` in `isolation="workspace"` report `hidden_files_count`, `hidden_files` (sorted relative paths), and `hidden_files_truncated` so the owner sees exactly which workspace files will be hidden from the outside agent before confirming `brief_sha256`.
+- **`.git/config` credentials:** Across outside agents, bot `bash`, and Blackboard workers (both linked worktrees and standalone repos), URL userinfo credentials and auth-header lines (`extraheader`, `password`, `token`) in `.git/config` / `config.worktree` are stripped into a read-only replacement bind on Linux (`bwrap`) and hidden in Seatbelt on macOS while routing `git` through a read-only sanitized metadata mirror (`GIT_DIR` / `GIT_COMMON_DIR` / `GIT_WORK_TREE`) so `git` commands inside the worktree keep working without exposing embedded credentials.
+
 ## 2. Permission routing (the approval rule, applied)
 
 An ask carries a subject (a command line, or a tool call) and the agent's
