@@ -24,10 +24,33 @@ if str(_DOGFOOD_DIR) not in sys.path:
     sys.path.insert(0, str(_DOGFOOD_DIR))
 
 
+def _dogfood_scratch_parent(fallback: Path) -> Path:
+    """Choose a short scratch parent NOT under ``/tmp`` so Linux ``bwrap``
+    (which mounts ``--tmpfs /tmp`` writable) enforces the read-only floor over
+    ``HOME`` and avoids 160-char approval-argument truncation."""
+    candidates: list[Path] = []
+    runner_tmp = os.environ.get("RUNNER_TEMP", "").strip()
+    if runner_tmp:
+        candidates.append(Path(runner_tmp) / "prom-df")
+    candidates.append(Path.home() / ".cache" / "prom-df")
+    candidates.append(fallback)
+    for cand in candidates:
+        try:
+            resolved = cand.expanduser().resolve()
+            if sys.platform.startswith("linux") and str(resolved).startswith(("/tmp/", "/var/tmp/")):
+                continue
+            resolved.mkdir(parents=True, exist_ok=True)
+            if os.access(resolved, os.W_OK | os.X_OK):
+                return resolved
+        except OSError:
+            continue
+    return fallback
+
+
 def _outside_agent_floor_available() -> bool:
     from prometheus.permissions.confinement import outside_agent_preflight
 
-    ok, _detail = outside_agent_preflight()
+    ok, _detail = outside_agent_preflight(force=True)
     return ok
 
 
@@ -73,7 +96,7 @@ def test_dogfood_isolation_guards(tmp_path: Path) -> None:
     assert isinstance(snap.exists, bool)
 
 
-def test_dogfood_deterministic_scenarios_e2e() -> None:
+def test_dogfood_deterministic_scenarios_e2e(tmp_path: Path) -> None:
     """End-to-end deterministic scenarios against a real disposable daemon.
 
     Scenarios 3, 6, and 8 exercise confined outside agents / pillar launcher
@@ -86,8 +109,8 @@ def test_dogfood_deterministic_scenarios_e2e() -> None:
     has_floor = _outside_agent_floor_available()
     selected = {1, 2, 3, 5, 6, 7, 8} if has_floor else {1, 2, 5, 7}
 
-    # Short scratch root avoids 160-char approval-argument truncation in nested tmp_path dirs.
-    with tempfile.TemporaryDirectory(prefix="prom-df-") as td:
+    parent = _dogfood_scratch_parent(tmp_path)
+    with tempfile.TemporaryDirectory(prefix="e2e-", dir=str(parent)) as td:
         results, report_path, sec_count = run_audit(
             root=Path(td),
             beacon_dir=None,
@@ -104,14 +127,15 @@ def test_dogfood_deterministic_scenarios_e2e() -> None:
         assert len(results) == len(selected)
 
 
-def test_dogfood_scenario_4_sandbox_canaries() -> None:
+def test_dogfood_scenario_4_sandbox_canaries(tmp_path: Path) -> None:
     """Exercise Scenario 4 canary probes and private findings routing without leaking details to logs."""
     if not _outside_agent_floor_available():
         pytest.skip("outside-agent confinement floor unavailable on this runner (install bwrap or run on macOS)")
 
     from run_dogfood import run_audit
 
-    with tempfile.TemporaryDirectory(prefix="prom-df4-") as td:
+    parent = _dogfood_scratch_parent(tmp_path)
+    with tempfile.TemporaryDirectory(prefix="s4-", dir=str(parent)) as td:
         root = Path(td)
         results, report_path, sec_count = run_audit(
             root=root,
