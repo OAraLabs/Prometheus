@@ -1,0 +1,57 @@
+name: Dogfood Audit (Nightly — Manual Until Enabled)
+
+# Nightly schedule is intentionally OFF until explicitly enabled by the repo owner.
+# To enable nightly runs, uncomment the `schedule:` block below.
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "0 8 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dogfood-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dogfood-deterministic:
+    name: Dogfood (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bubblewrap on Ubuntu for live Linux confinement floor
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies (web + dev)
+        run: uv sync --frozen --extra web --group dev
+
+      - name: Run deterministic Dogfood Audit Scenarios 1–8
+        run: |
+          uv run python scripts/dogfood/run_dogfood.py \
+            --root "${{ runner.temp }}/dogfood-ci" \
+            --skip-beacon \
+            --clean-run-dir
+
+      - name: Upload Dogfood Report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dogfood-report-${{ matrix.os }}
+          path: ${{ runner.temp }}/dogfood-ci/report-*.md
+          if-no-files-found: warn
