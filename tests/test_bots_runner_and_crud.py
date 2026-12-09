@@ -2305,13 +2305,25 @@ async def test_grant_run_mode_attended_chat_grant_refused_in_scheduled_routine_u
         permission_prompt=queue.request_approval,
     )
 
+    # Attended bot chat honors the attended grant through the real _execute_tool_call dispatch path.
+    attended_ctx = build_bot_loop_context(
+        base_ctx,
+        manifest,
+        session_id=manifest.session_id("chat-1"),
+        effective_max_turns=3,
+        soul_text="helper",
+        unattended=False,
+    )
     with bot_run_context(manifest.id, unattended=False):
-        dec_attended = gate.evaluate("write_file", file_path=str(outside_target), path_is_write=True)
-        assert dec_attended.action == "ALLOW"
-
-    with bot_run_context(manifest.id, unattended=True):
-        dec_unattended = gate.evaluate("write_file", file_path=str(outside_target), path_is_write=True)
-        assert dec_unattended.action == "APPROVE"
+        attended_res = await _execute_tool_call(
+            attended_ctx,
+            "write_file",
+            "tu-att",
+            {"path": str(outside_target), "content": "from-chat"},
+            effective_session_id=manifest.session_id("chat-1"),
+        )
+        assert not attended_res.is_error
+        assert str(outside_target) in str(attended_res.content)
 
     # Real scheduled routine path via BotRunner.run_routine -> unattended=True -> REFUSED!
     async def _routine_executor(
