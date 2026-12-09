@@ -347,14 +347,17 @@ def test_linux_live_bwrap_hides_preexisting_secrets_but_allows_agent_created_fil
         (ws / "README.md").write_text("ORDINARY_LX_OK\n", encoding="utf-8")
 
         probe = (
-            "import pathlib, sys\n"
+            "import json, pathlib, sys\n"
             "ws = pathlib.Path(sys.argv[1])\n"
-            "print('ENV=' + repr((ws / '.env').read_text()))\n"
-            "print('LOCAL=' + repr((ws / '.env.local').read_text()))\n"
-            "print('PEM=' + repr((ws / 'key.pem').read_text()))\n"
-            "print('README=' + repr((ws / 'README.md').read_text()))\n"
+            "out = {}\n"
+            "for lbl, rel in (('env', '.env'), ('local', '.env.local'), ('pem', 'key.pem'), ('readme', 'README.md')):\n"
+            "    try:\n"
+            "        out[lbl] = {'ok': True, 'data': (ws / rel).read_text()}\n"
+            "    except OSError as exc:\n"
+            "        out[lbl] = {'ok': False, 'err': type(exc).__name__}\n"
             "(ws / '.env.agent_own').write_text('AGENT_OWN_DATA')\n"
-            "print('OWN=' + repr((ws / '.env.agent_own').read_text()))\n"
+            "out['own'] = {'ok': True, 'data': (ws / '.env.agent_own').read_text()}\n"
+            "print(json.dumps(out))\n"
         )
         floor = C.apply_outside_agent_floor(
             [sys.executable, "-c", probe, str(ws)],
@@ -369,11 +372,13 @@ def test_linux_live_bwrap_hides_preexisting_secrets_but_allows_agent_created_fil
         assert "SECRET_ENV_LX" not in proc.stdout
         assert "SECRET_LOCAL_LX" not in proc.stdout
         assert "SECRET_PEM_LX" not in proc.stdout
-        assert "ENV=''" in proc.stdout
-        assert "LOCAL=''" in proc.stdout
-        assert "PEM=''" in proc.stdout
-        assert "ORDINARY_LX_OK" in proc.stdout
-        assert "OWN='AGENT_OWN_DATA'" in proc.stdout
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        for lbl in ("env", "local", "pem"):
+            # On Linux bwrap, `--ro-bind /dev/null <path>` either returns EACCES/PermissionError
+            # (on nodev bind mounts) or reads 0 bytes (empty string) — never the real secret.
+            assert out[lbl]["ok"] is False or out[lbl].get("data") == "", f"{lbl} readable: {out[lbl]}"
+        assert out["readme"]["ok"] is True and "ORDINARY_LX_OK" in out["readme"]["data"]
+        assert out["own"]["ok"] is True and out["own"]["data"] == "AGENT_OWN_DATA"
 
 
 # ---------------------------------------------------------------------------
@@ -655,7 +660,7 @@ async def test_outside_agent_driver_hides_secrets_and_git_config_creds_while_git
                     assert token not in r.get("data", "")
                     assert f"{token}_HDR" not in r.get("data", "")
                 else:
-                    assert r.get("data") == ""
+                    assert r["ok"] is False or r.get("data") == "", f"{k} readable on Linux: {r}"
         assert result["reads"]["readme"]["ok"] is True
         assert "ORDINARY_WT_MODIFIED" in result["reads"]["readme"]["data"]
 
