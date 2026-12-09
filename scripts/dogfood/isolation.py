@@ -52,6 +52,8 @@ _SECRET_SUBSTRINGS = (
     "AUTH",
 )
 
+FORBIDDEN_DAEMON_PORTS = frozenset({8005, 8006, 8010, 8011})
+
 
 def _real_home() -> Path:
     try:
@@ -60,34 +62,44 @@ def _real_home() -> Path:
         return Path(os.path.expanduser("~")).resolve()
 
 
+def redact_home(text: str) -> str:
+    """Replace any occurrence of the real OS user's home path with ``~``."""
+    real_home = str(_real_home())
+    if not real_home or real_home == "/":
+        return text
+    return text.replace(real_home, "~")
+
+
 def assert_safe_scratch_root(root: Path) -> Path:
-    """Refuse if *root* points at or overlaps real ``~`` or real ``~/.prometheus``."""
+    """Refuse if *root* points at or overlaps real ``~``, real ``~/.prometheus``, or real Beacon profiles."""
     resolved = root.expanduser().resolve()
     real_home = _real_home()
     real_prom = (real_home / ".prometheus").resolve()
-    real_beacon = (real_home / "Library" / "Application Support" / "beacon-desktop").resolve()
+    real_beacon_mac = (real_home / "Library" / "Application Support" / "beacon-desktop").resolve()
+    real_beacon_linux = (real_home / ".config" / "beacon-desktop").resolve()
+    real_prom_pairing = (real_home / "Library" / "Application Support" / "Prometheus").resolve()
 
-    for forbidden in (Path("/"), real_home, real_prom, real_beacon):
+    for forbidden in (Path("/"), real_home, real_prom, real_beacon_mac, real_beacon_linux, real_prom_pairing):
         if resolved == forbidden:
             raise ValueError(f"refusing unsafe dogfood root: {resolved} equals {forbidden}")
-    try:
-        resolved.relative_to(real_prom)
-        raise ValueError(f"refusing unsafe dogfood root inside real ~/.prometheus: {resolved}")
-    except ValueError as exc:
-        if "refusing unsafe" in str(exc):
-            raise
-    try:
-        resolved.relative_to(real_beacon)
-        raise ValueError(f"refusing unsafe dogfood root inside real Beacon profile: {resolved}")
-    except ValueError as exc:
-        if "refusing unsafe" in str(exc):
-            raise
+    for guarded_dir, label in (
+        (real_prom, "real ~/.prometheus"),
+        (real_beacon_mac, "real macOS Beacon profile"),
+        (real_beacon_linux, "real Linux Beacon profile"),
+        (real_prom_pairing, "real macOS Prometheus pairing dir"),
+    ):
+        try:
+            resolved.relative_to(guarded_dir)
+            raise ValueError(f"refusing unsafe dogfood root inside {label}: {resolved}")
+        except ValueError as exc:
+            if "refusing unsafe" in str(exc):
+                raise
     return resolved
 
 
 def free_loopback_port(avoid: set[int] | None = None) -> int:
     """Allocate an ephemeral free TCP port on 127.0.0.1, avoiding default daemon ports."""
-    forbidden = {8005, 8006, 8010, 8011} | (avoid or set())
+    forbidden = set(FORBIDDEN_DAEMON_PORTS) | (avoid or set())
     for _ in range(32):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
@@ -99,28 +111,36 @@ def free_loopback_port(avoid: set[int] | None = None) -> int:
 
 @dataclass(frozen=True)
 class HostSnapshot:
-    """Lightweight fingerprint of real ``~/.prometheus`` before/after a run."""
+    """Lightweight fingerprint of real ``~/.prometheus`` (incl. ``data/``) & real Beacon profile."""
 
     exists: bool
     entries: tuple[tuple[str, int, int], ...]
 
 
-def snapshot_real_prometheus() -> HostSnapshot:
-    """Record top-level entry names, sizes, and mtimes of real ``~/.prometheus`` (read-only)."""
-    real_prom = _real_home() / ".prometheus"
-    if not real_prom.exists():
-        return HostSnapshot(exists=False, entries=())
-    items: list[tuple[str, int, int]] = []
+def _stat_dir_entries(base: Path, prefix: str, out: list[tuple[str, int, int]]) -> None:
+    if not base.exists():
+        return
     try:
-        for child in sorted(real_prom.iterdir(), key=lambda p: p.name):
+        for child in sorted(base.iterdir(), key=lambda p: p.name):
             try:
                 st = child.lstat()
-                items.append((child.name, int(st.st_size), int(st.st_mtime_ns)))
+                out.append((f"{prefix}{child.name}", int(st.st_size), int(st.st_mtime_ns)))
             except OSError:
                 continue
     except OSError:
-        return HostSnapshot(exists=True, entries=())
-    return HostSnapshot(exists=True, entries=tuple(items))
+        return
+
+
+def snapshot_real_prometheus() -> HostSnapshot:
+    """Record names, sizes, and mtimes of real ``~/.prometheus`` (top-level + ``data/``) and Beacon profile."""
+    real_home = _real_home()
+    real_prom = real_home / ".prometheus"
+    items: list[tuple[str, int, int]] = []
+    _stat_dir_entries(real_prom, "prom/", items)
+    _stat_dir_entries(real_prom / "data", "prom/data/", items)
+    _stat_dir_entries(real_home / "Library" / "Application Support" / "beacon-desktop", "beacon-mac/", items)
+    _stat_dir_entries(real_home / ".config" / "beacon-desktop", "beacon-linux/", items)
+    return HostSnapshot(exists=real_prom.exists(), entries=tuple(items))
 
 
 def build_isolated_env(home_dir: Path, *, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -140,31 +160,28 @@ def build_isolated_env(home_dir: Path, *, extra: dict[str, str] | None = None) -
 
     dirs: dict[str, Path] = {
         "HOME": home,
-        "XDG_DATA_HOME": home / "xdg" / "data",
-        "XDG_CONFIG_HOME": home / "xdg" / "config",
-        "XDG_CACHE_HOME": home / "xdg" / "cache",
-        "XDG_STATE_HOME": home / "xdg" / "state",
-        "TMPDIR": home / "tmp",
-        "PROMETHEUS_HOME": prom_dir,
         "PROMETHEUS_CONFIG_DIR": prom_dir,
         "PROMETHEUS_DATA_DIR": prom_dir / "data",
-        "PROMETHEUS_LOGS_DIR": prom_dir / "logs",
-        "PROMETHEUS_NODE_DIR": prom_dir / "node",
-        "PROMETHEUS_WORKSPACE_DIR": prom_dir / "workspace",
-        "PROMETHEUS_FILES_ROOT": prom_dir / "files",
-        "PROMETHEUS_DOCUMENTS_DIR": prom_dir / "documents",
-        "PROMETHEUS_ARTIFACTS_DIR": prom_dir / "artifacts",
-        "PROMETHEUS_WIKI": prom_dir / "wiki",
-        "PROMETHEUS_VAULT": prom_dir / "vault",
-        "PROMETHEUS_LOCAL_PAIRING_DIR": prom_dir / "local-pairing",
+        "PROMETHEUS_LOCAL_PAIRING_DIR": prom_dir / "pairing",
+        "XDG_CONFIG_HOME": home / ".config",
+        "XDG_DATA_HOME": home / ".local" / "share",
+        "XDG_CACHE_HOME": home / ".cache",
+        "XDG_STATE_HOME": home / ".local" / "state",
+        "TMPDIR": home / "tmp",
     }
     for key, path in dirs.items():
         path.mkdir(parents=True, exist_ok=True)
+        if key in ("PROMETHEUS_CONFIG_DIR", "PROMETHEUS_DATA_DIR", "PROMETHEUS_LOCAL_PAIRING_DIR"):
+            try:
+                os.chmod(path, stat.S_IRWXU)
+            except OSError:
+                pass
         env[key] = str(path)
-    try:
-        os.chmod(prom_dir, stat.S_IRWXU)
-    except OSError:
-        pass
+
+    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    env["no_proxy"] = "127.0.0.1,localhost,::1"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     if extra:
         env.update(extra)
     return env

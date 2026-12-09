@@ -64,8 +64,21 @@ def main() -> int:
     if str(src_dir) not in sys.path:
         sys.path.insert(0, str(src_dir))
 
-    rest_port = args.rest_port or free_loopback_port()
-    ws_port = args.ws_port or free_loopback_port(avoid={rest_port})
+    from urllib.parse import urlsplit
+
+    stub_parts = urlsplit(args.stub_url)
+    if (stub_parts.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"refusing non-loopback --stub-url in dogfood daemon: {args.stub_url!r}")
+
+    from isolation import FORBIDDEN_DAEMON_PORTS
+
+    if args.rest_port in FORBIDDEN_DAEMON_PORTS or args.ws_port in FORBIDDEN_DAEMON_PORTS:
+        raise ValueError(
+            f"refusing default daemon port in dogfood mode: rest={args.rest_port}, ws={args.ws_port}"
+        )
+
+    rest_port = args.rest_port if args.rest_port > 0 else free_loopback_port()
+    ws_port = args.ws_port if args.ws_port > 0 else free_loopback_port(avoid={rest_port})
 
     prom_dir = home / ".prometheus"
     data_dir = prom_dir / "data"
@@ -296,6 +309,9 @@ def main() -> int:
         serve_task = asyncio.create_task(uv_server.serve(sockets=[sock]))
 
         while not uv_server.started:
+            if serve_task.done():
+                exc = serve_task.exception()
+                raise RuntimeError(f"uvicorn failed during startup: {exc!r}") from exc
             await asyncio.sleep(0.02)
 
         # Exit cleanly when parent closes stdin.

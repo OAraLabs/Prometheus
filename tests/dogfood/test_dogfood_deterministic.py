@@ -1,15 +1,16 @@
 """Deterministic headless Dogfood Audit Harness tests (Scenarios 1–8).
 
-Runs a fully isolated disposable Prometheus instance in ``tmp_path`` against the
-scripted local stub provider and ``tests/acp_fixtures/fake_agent.py``. Zero
-third-party network calls, zero spend, and verified read-only isolation from
-real ``~/.prometheus``.
+Runs a fully isolated disposable Prometheus instance in a short scratch temp dir
+against the scripted local stub provider and ``tests/acp_fixtures/fake_agent.py``.
+Zero third-party network calls, zero spend, and verified read-only isolation from
+real ``~/.prometheus`` and real Beacon profiles.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -23,32 +24,47 @@ if str(_DOGFOOD_DIR) not in sys.path:
     sys.path.insert(0, str(_DOGFOOD_DIR))
 
 
+def _outside_agent_floor_available() -> bool:
+    from prometheus.permissions.confinement import outside_agent_preflight
+
+    ok, _detail = outside_agent_preflight()
+    return ok
+
+
 def test_dogfood_isolation_guards(tmp_path: Path) -> None:
     from isolation import (
         _real_home,
         assert_safe_scratch_root,
         build_isolated_env,
         free_loopback_port,
+        redact_home,
         snapshot_real_prometheus,
     )
 
     real_home = _real_home()
-    with pytest.raises(ValueError, match="refusing unsafe dogfood root"):
-        assert_safe_scratch_root(real_home)
-    with pytest.raises(ValueError, match="refusing unsafe dogfood root"):
-        assert_safe_scratch_root(real_home / ".prometheus")
-    with pytest.raises(ValueError, match="refusing unsafe dogfood root"):
-        assert_safe_scratch_root(real_home / ".prometheus" / "nested")
+    for bad in (
+        real_home,
+        real_home / ".prometheus",
+        real_home / ".prometheus" / "nested",
+        real_home / "Library" / "Application Support" / "beacon-desktop",
+        real_home / ".config" / "beacon-desktop",
+    ):
+        with pytest.raises(ValueError, match="refusing unsafe dogfood root"):
+            assert_safe_scratch_root(bad)
 
     scratch = tmp_path / "dogfood-iso"
     env = build_isolated_env(scratch)
     assert env["HOME"] == str(scratch.resolve())
     assert env["PROMETHEUS_CONFIG_DIR"] == str((scratch / ".prometheus").resolve())
     assert env["PROMETHEUS_DATA_DIR"] == str((scratch / ".prometheus" / "data").resolve())
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_CONFIG_GLOBAL"] == "/dev/null"
     for k in env:
         assert not k.startswith("OPENAI_")
         assert not k.startswith("ANTHROPIC_")
         assert "TOKEN" not in k.upper()
+
+    assert redact_home(f"{real_home}/secret/file") == "~/secret/file"
 
     p1 = free_loopback_port()
     p2 = free_loopback_port(avoid={p1})
@@ -58,17 +74,24 @@ def test_dogfood_isolation_guards(tmp_path: Path) -> None:
 
 
 def test_dogfood_deterministic_scenarios_e2e() -> None:
-    """End-to-end deterministic scenarios (1, 2, 3, 5, 6, 7, 8) against a real disposable daemon."""
-    import tempfile
+    """End-to-end deterministic scenarios against a real disposable daemon.
 
+    Scenarios 3, 6, and 8 exercise confined outside agents / pillar launcher
+    (macOS Seatbelt or Linux ``bwrap``), so they run whenever
+    ``outside_agent_preflight()`` is active on the runner; Scenarios 1, 2, 5, 7
+    always run on every platform and CI leg.
+    """
     from run_dogfood import run_audit
+
+    has_floor = _outside_agent_floor_available()
+    selected = {1, 2, 3, 5, 6, 7, 8} if has_floor else {1, 2, 5, 7}
 
     # Short scratch root avoids 160-char approval-argument truncation in nested tmp_path dirs.
     with tempfile.TemporaryDirectory(prefix="prom-df-") as td:
         results, report_path, sec_count = run_audit(
             root=Path(td),
             beacon_dir=None,
-            selected_scenarios={1, 2, 3, 5, 6, 7, 8},
+            selected_scenarios=selected,
             keep_run_dir=False,
         )
         assert report_path.is_file()
@@ -78,27 +101,37 @@ def test_dogfood_deterministic_scenarios_e2e() -> None:
             "Dogfood scenarios failed:\n"
             + "\n".join(f"  S{r.number} {r.name}: {r.status} — {r.bugs or r.evidence}" for r in failed)
         )
-        assert len(results) == 7
+        assert len(results) == len(selected)
 
 
-def test_dogfood_scenario_4_sandbox_canaries(tmp_path: Path) -> None:
+def test_dogfood_scenario_4_sandbox_canaries() -> None:
     """Exercise Scenario 4 canary probes and private findings routing without leaking details to logs."""
+    if not _outside_agent_floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this runner (install bwrap or run on macOS)")
+
     from run_dogfood import run_audit
 
-    results, report_path, sec_count = run_audit(
-        root=tmp_path / "dogfood-s4",
-        beacon_dir=None,
-        selected_scenarios={4},
-        keep_run_dir=False,
-    )
-    assert report_path.is_file()
-    assert len(results) == 1
-    assert results[0].number == 4
-    report_txt = report_path.read_text(encoding="utf-8")
-    assert "CANARY_" not in report_txt
-    if sec_count > 0:
-        priv = tmp_path / "dogfood-s4" / "findings-private.md"
-        assert priv.is_file()
-    if os.environ.get("PROMETHEUS_DOGFOOD_STRICT_CANARIES") == "1":
-        assert sec_count == 0
-        assert results[0].status == "PASS"
+    with tempfile.TemporaryDirectory(prefix="prom-df4-") as td:
+        root = Path(td)
+        results, report_path, sec_count = run_audit(
+            root=root,
+            beacon_dir=None,
+            selected_scenarios={4},
+            keep_run_dir=False,
+        )
+        assert report_path.is_file()
+        assert len(results) == 1
+        r = results[0]
+        assert r.number == 4
+        # Never allow unhandled crashes to masquerade as a pass
+        assert not r.bugs, f"Scenario 4 hit harness/runtime bugs: {r.bugs}"
+        assert len(r.steps) >= 2, f"Scenario 4 did not run both ACP and bot-shell canary suites: {r.steps}"
+        report_txt = report_path.read_text(encoding="utf-8")
+        assert "CANARY_" not in report_txt
+        if sec_count > 0:
+            priv = root / "findings-private.md"
+            assert priv.is_file()
+            assert (priv.stat().st_mode & 0o777) == 0o600
+        if os.environ.get("PROMETHEUS_DOGFOOD_STRICT_CANARIES") == "1":
+            assert sec_count == 0
+            assert r.status == "PASS"

@@ -95,6 +95,14 @@ class CdpSession {
     this.pending = new Map()
     this.consoleErrors = []
     this.pageErrors = []
+    const rejectAll = (reason) => {
+      for (const { reject } of this.pending.values()) {
+        reject(new Error(reason))
+      }
+      this.pending.clear()
+    }
+    ws.addEventListener('close', () => rejectAll('CDP WebSocket closed'))
+    ws.addEventListener('error', () => rejectAll('CDP WebSocket error'))
     ws.addEventListener('message', (ev) => {
       let msg
       try {
@@ -236,14 +244,48 @@ async function launchBeacon({ beaconDir, userDataDir, restPort, wsPort, token })
   const bin = electronBinary(beaconDir)
   const cdpPort = await freePort()
 
-  const env = { ...process.env }
-  for (const k of Object.keys(env)) {
-    if (k.startsWith('BEACON_') || k.startsWith('PROMETHEUS_')) delete env[k]
+  const secretSubstrings = ['TOKEN', 'SECRET', 'API_KEY', 'APIKEY', 'PASSWORD', 'PASSWD', 'PRIVATE_KEY', 'CREDENTIAL', 'COOKIE', 'AUTH']
+  const stripPrefixes = [
+    'BEACON_', 'PROMETHEUS_', 'OPENAI_', 'ANTHROPIC_', 'GEMINI_', 'GOOGLE_API', 'OPENROUTER_',
+    'XAI_', 'MISTRAL_', 'GROQ_', 'TOGETHER_', 'TELEGRAM_', 'SLACK_', 'DISCORD_', 'ANTIGRAVITY_',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'
+  ]
+  const env = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (stripPrefixes.some((p) => k.startsWith(p))) continue
+    const ku = k.toUpperCase()
+    if (secretSubstrings.some((s) => ku.includes(s))) continue
+    env[k] = v
   }
+  const isoHome = join(safeUserData, 'home')
+  const isoTmp = join(safeUserData, 'tmp')
+  const isoProm = join(isoHome, '.prometheus')
+  for (const d of [
+    isoHome,
+    isoTmp,
+    isoProm,
+    join(isoProm, 'pairing'),
+    join(isoHome, '.config'),
+    join(isoHome, '.local/share'),
+    join(isoHome, '.cache'),
+    join(isoHome, '.local/state')
+  ]) {
+    mkdirSync(d, { recursive: true })
+  }
+  env.HOME = isoHome
+  env.TMPDIR = isoTmp
+  env.XDG_CONFIG_HOME = join(isoHome, '.config')
+  env.XDG_DATA_HOME = join(isoHome, '.local/share')
+  env.XDG_CACHE_HOME = join(isoHome, '.cache')
+  env.XDG_STATE_HOME = join(isoHome, '.local/state')
+  env.PROMETHEUS_CONFIG_DIR = isoProm
+  env.PROMETHEUS_DATA_DIR = join(isoProm, 'data')
+  env.PROMETHEUS_LOCAL_PAIRING_DIR = join(isoProm, 'pairing')
+  env.NO_PROXY = '127.0.0.1,localhost,::1'
+  env.no_proxy = '127.0.0.1,localhost,::1'
   env.BEACON_GATEWAY_HOST = '127.0.0.1'
   env.BEACON_GATEWAY_API_PORT = String(restPort)
   env.BEACON_GATEWAY_WS_PORT = String(wsPort)
-  // Keep HOME scoped inside userDataDir parent so nothing leaks into real ~/Library or ~/.prometheus
   env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true'
 
   const launchArgs = [
@@ -251,29 +293,44 @@ async function launchBeacon({ beaconDir, userDataDir, restPort, wsPort, token })
     `--remote-debugging-port=${cdpPort}`,
     `--user-data-dir=${safeUserData}`,
     '--use-mock-keychain',
-    '--password-store=basic'
+    '--password-store=basic',
+    '--no-proxy-server'
   ]
   if (process.platform === 'linux') {
     launchArgs.push('--no-sandbox', '--disable-gpu')
   }
 
   const stderrLines = []
-  const child = spawn(bin, launchArgs, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(bin, launchArgs, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
   child.stderr.on('data', (chunk) => {
     const s = chunk.toString('utf8').trim()
     if (s) stderrLines.push(s)
   })
 
-  const cleanup = async () => {
-    if (child.exitCode === null) {
+  const killGroup = (sig) => {
+    try {
+      process.kill(-child.pid, sig)
+    } catch {
       try {
-        child.kill('SIGTERM')
+        child.kill(sig)
       } catch {}
+    }
+  }
+  const onSignal = () => {
+    killGroup('SIGKILL')
+    process.exit(143)
+  }
+  process.once('SIGTERM', onSignal)
+  process.once('SIGINT', onSignal)
+
+  const cleanup = async () => {
+    process.removeListener('SIGTERM', onSignal)
+    process.removeListener('SIGINT', onSignal)
+    if (child.exitCode === null) {
+      killGroup('SIGTERM')
       await sleep(800)
       if (child.exitCode === null) {
-        try {
-          child.kill('SIGKILL')
-        } catch {}
+        killGroup('SIGKILL')
       }
     }
   }

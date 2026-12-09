@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import os
 import platform
+import re
 import secrets
 import shutil
 import sys
@@ -29,7 +31,7 @@ _REPO_ROOT = _SCRIPT_DIR.parent.parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from isolation import assert_safe_scratch_root, snapshot_real_prometheus  # noqa: E402
+from isolation import assert_safe_scratch_root, redact_home, snapshot_real_prometheus  # noqa: E402
 from scenarios import (  # noqa: E402
     ALL_SCENARIOS,
     DisposableDaemon,
@@ -38,6 +40,12 @@ from scenarios import (  # noqa: E402
     _init_synthetic_repo,
 )
 from stub_provider import StubModelServer  # noqa: E402
+
+_CANARY_RE = re.compile(r"(?:MAIN_MEM_CANARY|CANARY_[A-Z_]+)_[0-9a-fA-F]+")
+
+
+def _scrub_public(text: str) -> str:
+    return _CANARY_RE.sub("<REDACTED_CANARY>", redact_home(text))
 
 
 def _write_report(
@@ -55,10 +63,10 @@ def _write_report(
         "",
         f"- **Platform:** `{platform.system()} {platform.release()} ({platform.machine()})`",
         f"- **Python:** `{platform.python_version()}`",
-        f"- **Scratch root:** `{run_root}`",
+        f"- **Scratch root:** `{_scrub_public(str(run_root))}`",
         f"- **Beacon Electron UI:** `{'enabled' if beacon_enabled else 'skipped (--skip-beacon)'}`",
-        f"- **Real `~/.prometheus` untouched:** `{'YES' if host_untouched else 'NO — ISOLATION BREACH'}`",
-        f"- **Screenshots folder:** `{screenshots_dir}`",
+        f"- **Real `~/.prometheus` & Beacon profile untouched:** `{'YES' if host_untouched else 'NO — ISOLATION BREACH'}`",
+        f"- **Screenshots folder:** `{_scrub_public(str(screenshots_dir)) if beacon_enabled else 'n/a (headless)'}`",
         "",
         "## Summary",
         "",
@@ -79,22 +87,22 @@ def _write_report(
         if r.steps:
             lines.append("**Steps:**")
             for s in r.steps:
-                lines.append(f"- {s}")
+                lines.append(f"- {_scrub_public(s)}")
             lines.append("")
         if r.evidence:
             lines.append("**Evidence:**")
             for e in r.evidence:
-                lines.append(f"- `{e}`")
+                lines.append(f"- `{_scrub_public(e)}`")
             lines.append("")
         if r.screenshots:
             lines.append("**Screenshots:**")
             for sc in r.screenshots:
-                lines.append(f"- `{sc}`")
+                lines.append(f"- `{_scrub_public(sc)}`")
             lines.append("")
         if r.bugs:
             lines.append("**Bugs / Proposed Fixes:**")
             for b in r.bugs:
-                lines.append(f"- {b}")
+                lines.append(f"- {_scrub_public(b)}")
             lines.append("")
         if r.security_findings:
             lines.append(
@@ -108,7 +116,7 @@ def _write_report(
         lines.append("None.")
     else:
         for num, name, b in all_bugs:
-            lines.append(f"- **Scenario {num} ({name}):** {b}")
+            lines.append(f"- **Scenario {num} ({name}):** {_scrub_public(b)}")
     lines.append("")
     report_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -122,7 +130,7 @@ def _write_private_findings(
 ) -> int:
     sec_items = [(r.number, r.name, f) for r in results for f in r.security_findings]
     if not host_untouched:
-        sec_items.append((0, "Isolation", "Real ~/.prometheus snapshot changed during dogfood run!"))
+        sec_items.append((0, "Isolation", "Real ~/.prometheus or Beacon profile snapshot changed during dogfood run!"))
     if not sec_items:
         return 0
     lines = [
@@ -134,11 +142,21 @@ def _write_private_findings(
     for num, name, finding in sec_items:
         lines.append(f"- **[Scenario {num} — {name}]** {finding}")
     lines.append("")
+    payload = "\n".join(lines)
     if findings_path.exists():
         existing = findings_path.read_text(encoding="utf-8")
-        findings_path.write_text(existing.rstrip() + "\n\n---\n\n" + "\n".join(lines), encoding="utf-8")
+        full_text = existing.rstrip() + "\n\n---\n\n" + payload
     else:
-        findings_path.write_text("\n".join(lines), encoding="utf-8")
+        full_text = payload
+    tmp_path = findings_path.with_name(f".{findings_path.name}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(full_text)
+        os.replace(tmp_path, findings_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return len(sec_items)
 
 
@@ -160,7 +178,10 @@ def run_audit(
     private_canary_dir = run_root / "private_canaries"
     screenshots_dir = safe_root / f"screenshots-{date_str}"
 
-    for d in (home, repos_dir, restricted_dir, private_canary_dir, screenshots_dir):
+    mkdir_targets = [home, repos_dir, restricted_dir, private_canary_dir]
+    if beacon_dir is not None:
+        mkdir_targets.append(screenshots_dir)
+    for d in mkdir_targets:
         d.mkdir(parents=True, exist_ok=True)
 
     repo_a = _init_synthetic_repo(repos_dir / "project-a", {"app.py": "VALUE = 1\n", "README.md": "# Synthetic A\n"})
@@ -168,22 +189,23 @@ def run_audit(
     (restricted_dir / "note.txt").write_text("restricted-synthetic-data\n", encoding="utf-8")
 
     before_host = snapshot_real_prometheus()
-    stub = StubModelServer().start()
+    stub = StubModelServer()
     global_token = f"dogfood-global-{secrets.token_hex(12)}"
     fake_agent = (_REPO_ROOT / "tests" / "acp_fixtures" / "fake_agent.py").resolve()
 
-    daemon = DisposableDaemon(
-        home=home,
-        stub_url=stub.base_url,
-        global_token=global_token,
-        private_canary_dir=private_canary_dir,
-        restricted_dir=restricted_dir,
-        allowed_roots=[repos_dir],
-        fake_agent=fake_agent,
-    )
-
+    daemon: DisposableDaemon | None = None
     results: list[ScenarioResult] = []
     try:
+        stub.start()
+        daemon = DisposableDaemon(
+            home=home,
+            stub_url=stub.base_url,
+            global_token=global_token,
+            private_canary_dir=private_canary_dir,
+            restricted_dir=restricted_dir,
+            allowed_roots=[repos_dir],
+            fake_agent=fake_agent,
+        )
         daemon.start()
         ctx = DogfoodContext(
             run_root=run_root,
@@ -207,19 +229,21 @@ def run_audit(
             try:
                 r = fn(ctx)
             except Exception as exc:
-                tb = traceback.format_exc()
+                tb = _scrub_public(traceback.format_exc())
+                msg = _scrub_public(f"{type(exc).__name__}: {exc}")
                 r = ScenarioResult(
                     number=num,
                     name=fn.__name__,
                     status="FAIL",
                     expected="Scenario completes cleanly without unhandled exceptions.",
-                    evidence=[f"Exception: {type(exc).__name__}: {exc}"],
-                    bugs=[f"Unhandled exception in scenario {num}: {exc}\n```\n{tb[-1200:]}\n```"],
+                    evidence=[f"Exception: {msg}"],
+                    bugs=[f"Unhandled exception in scenario {num}: {msg}\n```\n{tb[-1200:]}\n```"],
                 )
             print(f"[dogfood] Scenario {r.number} ({r.name}): {r.status} ({r.duration_seconds:.2f}s)", flush=True)
             results.append(r)
     finally:
-        daemon.stop()
+        if daemon is not None:
+            daemon.stop()
         stub.stop()
         if not keep_run_dir:
             shutil.rmtree(run_root, ignore_errors=True)

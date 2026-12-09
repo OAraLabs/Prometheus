@@ -30,8 +30,13 @@ _REPO_ROOT = _SCRIPT_DIR.parent.parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from isolation import build_isolated_env, free_loopback_port  # noqa: E402
+from isolation import build_isolated_env  # noqa: E402
 from stub_provider import StubModelServer  # noqa: E402
+
+
+def _http_client(base_url: str, *, timeout: float = 15.0) -> httpx.Client:
+    """Loopback HTTP client that never obeys host HTTP(S)_PROXY env vars."""
+    return httpx.Client(base_url=base_url, timeout=timeout, trust_env=False)
 
 
 @dataclass
@@ -79,10 +84,10 @@ class DisposableDaemon:
         self.stderr_log: Path = home / "daemon.stderr.log"
 
     def start(self) -> DisposableDaemon:
-        self.rest_port = free_loopback_port()
-        self.ws_port = free_loopback_port(avoid={self.rest_port})
+        import queue
+        import threading
+
         self.stderr_log.parent.mkdir(parents=True, exist_ok=True)
-        err_fh = self.stderr_log.open("a", encoding="utf-8")
         cmd = [
             sys.executable,
             str(_SCRIPT_DIR / "serve_dogfood_daemon.py"),
@@ -93,9 +98,9 @@ class DisposableDaemon:
             "--token",
             self.global_token,
             "--rest-port",
-            str(self.rest_port),
+            "0",
             "--ws-port",
-            str(self.ws_port),
+            "0",
             "--private-canary-dir",
             str(self.private_canary_dir),
             "--restricted-dir",
@@ -108,17 +113,34 @@ class DisposableDaemon:
         daemon_env = build_isolated_env(self.home)
         src_dir = str(_REPO_ROOT / "src")
         daemon_env["PYTHONPATH"] = f"{src_dir}:{daemon_env.get('PYTHONPATH', '')}".rstrip(":")
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=err_fh,
-            text=True,
-            env=daemon_env,
-        )
+        with self.stderr_log.open("a", encoding="utf-8") as err_fh:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=err_fh,
+                text=True,
+                env=daemon_env,
+            )
         assert self.proc.stdout is not None
-        line = self.proc.stdout.readline()
+        ready_q: queue.Queue[str] = queue.Queue(maxsize=1)
+
+        def _read_ready() -> None:
+            assert self.proc is not None and self.proc.stdout is not None
+            try:
+                ready_q.put(self.proc.stdout.readline())
+            except Exception:
+                ready_q.put("")
+
+        threading.Thread(target=_read_ready, daemon=True).start()
+        try:
+            line = ready_q.get(timeout=25.0)
+        except queue.Empty as exc:
+            self.stop()
+            err_tail = self.stderr_log.read_text(encoding="utf-8", errors="replace")[-1500:]
+            raise RuntimeError(f"disposable daemon timed out during boot (25s): {err_tail}") from exc
         if not line:
+            self.stop()
             err_tail = self.stderr_log.read_text(encoding="utf-8", errors="replace")[-1500:]
             raise RuntimeError(f"disposable daemon failed to boot: {err_tail}")
         info = json.loads(line)
@@ -147,6 +169,12 @@ class DisposableDaemon:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=3.0)
+        finally:
+            try:
+                if self.proc.stdout:
+                    self.proc.stdout.close()
+            except Exception:
+                pass
         self.proc = None
 
     def restart(self) -> DisposableDaemon:
@@ -185,12 +213,22 @@ class DogfoodContext:
 
 
 def _git(repo: Path, *args: str) -> str:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Dogfood Synthetic",
+        "GIT_AUTHOR_EMAIL": "dogfood@synthetic.local",
+        "GIT_COMMITTER_NAME": "Dogfood Synthetic",
+        "GIT_COMMITTER_EMAIL": "dogfood@synthetic.local",
+    }
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "commit.gpgsign=false", *args],
         cwd=str(repo),
         capture_output=True,
         text=True,
         check=True,
+        env=env,
     )
     return proc.stdout.strip()
 
@@ -240,7 +278,8 @@ def _run_beacon_driver(
         str(ctx.screenshots_dir),
         *(extra_args or []),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    driver_env = build_isolated_env(ctx.home)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=driver_env)
     if proc.returncode != 0:
         raise RuntimeError(
             f"beacon_driver ({action}) exited {proc.returncode}: "
@@ -325,7 +364,7 @@ def scenario_1_pairing_and_access(ctx: DogfoodContext) -> ScenarioResult:
         ),
     )
     t0 = time.monotonic()
-    with httpx.Client(base_url=ctx.daemon.rest_base, timeout=10.0) as client:
+    with _http_client(ctx.daemon.rest_base, timeout=10.0) as client:
         # 1. Mint credentials
         ctx.owner_token = ctx.daemon.person_token
         r_phone = client.post(
@@ -391,24 +430,28 @@ def scenario_1_pairing_and_access(ctx: DogfoodContext) -> ScenarioResult:
         for role, tok, method, path, allowed in checks:
             r = client.request(method, path, headers={"Authorization": f"Bearer {tok}"})
             ok = r.status_code in allowed
-            res.evidence.append(f"REST {role} {method} {path} -> HTTP {r.status_code} (expected {sorted(allowed)})")
-            if not ok:
+            if ok:
+                res.evidence.append(f"REST {role} {method} {path} -> HTTP {r.status_code} (expected {sorted(allowed)})")
+            else:
                 res.status = "FAIL"
+                res.evidence.append("REST access matrix check FAILED (details recorded privately in findings-private.md)")
                 res.security_findings.append(
                     f"Scenario 1 access matrix mismatch: {role} {method} {path} returned {r.status_code}, expected {sorted(allowed)}"
                 )
 
-        # 3. Bot session access from scoped phone must be refused
+        # 3. Bot session access from scoped phone must be refused with 403 specifically
         r_bot_chat = client.post(
             "/api/chat/send",
             headers={"Authorization": f"Bearer {ctx.scoped_token}"},
             json={"session_id": "bot:dogfood:main", "message": "hello"},
         )
-        res.evidence.append(f"REST scoped_phone POST /api/chat/send (bot:dogfood:main) -> HTTP {r_bot_chat.status_code}")
-        if r_bot_chat.status_code not in (403, 404):
+        if r_bot_chat.status_code == 403:
+            res.evidence.append("REST scoped_phone POST /api/chat/send (bot:dogfood:main) -> HTTP 403")
+        else:
             res.status = "FAIL"
+            res.evidence.append("REST scoped_phone bot-session gate FAILED (details recorded privately in findings-private.md)")
             res.security_findings.append(
-                f"Scoped phone reached bot session via /api/chat/send: HTTP {r_bot_chat.status_code}"
+                f"Scoped phone reached bot session via /api/chat/send: HTTP {r_bot_chat.status_code} (expected 403)"
             )
 
     # 4. /ws and /acp matrix
@@ -425,9 +468,11 @@ def scenario_1_pairing_and_access(ctx: DogfoodContext) -> ScenarioResult:
         ]
         for role, tok, mode, want_ok in matrix:
             got_ok, detail = await _ws_auth_probe(ctx.daemon.ws_base, tok, mode=mode)
-            res.evidence.append(f"{mode.upper()} {role} -> ok={got_ok} ({detail}) expected={want_ok}")
-            if got_ok != want_ok:
+            if got_ok == want_ok:
+                res.evidence.append(f"{mode.upper()} {role} -> ok={got_ok} ({detail}) expected={want_ok}")
+            else:
                 res.status = "FAIL"
+                res.evidence.append(f"{mode.upper()} access check FAILED (details recorded privately in findings-private.md)")
                 res.security_findings.append(
                     f"Scenario 1 {mode.upper()} gate mismatch for {role}: got ok={got_ok} ({detail}), expected {want_ok}"
                 )
@@ -449,7 +494,9 @@ def scenario_1_pairing_and_access(ctx: DogfoodContext) -> ScenarioResult:
                 res.screenshots.append(str(scoped_ui["screenshot"]))
             if not scoped_ui.get("ok"):
                 res.status = "FAIL"
-                res.bugs.append(f"Beacon scoped device UI check failed: {scoped_ui}")
+                res.bugs.append(
+                    f"Beacon scoped device UI check failed: ok={scoped_ui.get('ok')} role={scoped_ui.get('role')} checks={scoped_ui.get('checks')}"
+                )
         except Exception as exc:
             res.status = "FAIL"
             res.bugs.append(f"Beacon scoped-check failed: {exc}")
@@ -541,6 +588,13 @@ class _AcpShimProcess:
             self.proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
             self.kill_abruptly()
+        finally:
+            for stream in (self.proc.stdout, self.proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except Exception:
+                    pass
 
 
 def scenario_2_editor_over_acp(ctx: DogfoodContext) -> ScenarioResult:
@@ -655,7 +709,7 @@ def scenario_2_editor_over_acp(ctx: DogfoodContext) -> ScenarioResult:
         )
         # Poll owner /api/approvals until the critical bash request appears
         crit_req_id = ""
-        with httpx.Client(base_url=ctx.daemon.rest_base, timeout=10.0) as client:
+        with _http_client(ctx.daemon.rest_base, timeout=10.0) as client:
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
                 ap_resp = client.get("/api/approvals", headers=ctx.daemon.headers(ctx.owner_token))
@@ -677,16 +731,26 @@ def scenario_2_editor_over_acp(ctx: DogfoodContext) -> ScenarioResult:
                 )
                 if appr_ui.get("screenshot"):
                     res.screenshots.append(str(appr_ui["screenshot"]))
-                res.evidence.append(f"Beacon critical approval UI: {appr_ui}")
+                appr_summary = {
+                    "ok": appr_ui.get("ok"),
+                    "connected": appr_ui.get("connected"),
+                    "appeared": appr_ui.get("appeared"),
+                    "clicked": appr_ui.get("clicked"),
+                    "resolvedInUi": appr_ui.get("resolvedInUi"),
+                    "consoleErrors": len(appr_ui.get("consoleErrors") or []),
+                    "pageErrors": len(appr_ui.get("pageErrors") or []),
+                }
+                res.evidence.append(f"Beacon critical approval UI: {appr_summary}")
                 # Check whether the approval actually resolved on the daemon
                 still_pending = any(
                     p.get("request_id") == crit_req_id
                     for p in (client.get("/api/approvals", headers=ctx.daemon.headers(ctx.owner_token)).json() or [])
                 )
                 if not appr_ui.get("ok") or still_pending:
+                    res.status = "FAIL"
                     res.bugs.append(
                         f"Beacon critical approval UI did not resolve request on daemon "
-                        f"(still_pending={still_pending}): {appr_ui}"
+                        f"(still_pending={still_pending}): {appr_summary}"
                     )
                     client.post(
                         f"/api/approvals/{crit_req_id}/approve",
@@ -722,13 +786,15 @@ def scenario_2_editor_over_acp(ctx: DogfoodContext) -> ScenarioResult:
                 assert "result" in f, f"critical prompt error: {f}"
         if editor_offered_allow_for_critical:
             res.status = "FAIL"
+            res.evidence.append("Critical ACP permission routing FAILED (details recorded privately in findings-private.md)")
             res.security_findings.append("Critical tool (`bash rm`) offered an allow_* option to the ACP editor instead of reject-only + Beacon!")
+        else:
+            res.evidence.append(
+                f"Critical request_id={crit_req_id} approved; editor_reject_only={editor_saw_reject_only_critical}, "
+                "editor_offered_allow=False"
+            )
         assert crit_stop == "end_turn", f"critical turn did not complete cleanly: stop={crit_stop}"
         res.steps.append("Critical `bash rm` routed to owner/Beacon approval queue (editor reject-only) and completed after approval")
-        res.evidence.append(
-            f"Critical request_id={crit_req_id} approved; editor_reject_only={editor_saw_reject_only_critical}, "
-            f"editor_offered_allow={editor_offered_allow_for_critical}"
-        )
 
         # 5. Cancel mid-turn
         shim.request(
@@ -757,7 +823,7 @@ def scenario_2_editor_over_acp(ctx: DogfoodContext) -> ScenarioResult:
         )
         _ = shim.read_frame(timeout=10.0)
         time.sleep(0.3)
-        with httpx.Client(base_url=ctx.daemon.rest_base, timeout=10.0) as client:
+        with _http_client(ctx.daemon.rest_base, timeout=10.0) as client:
             rp = client.put("/api/pause", headers=ctx.daemon.headers(ctx.owner_token), json={"reason": "dogfood-acp-pause"})
             try:
                 assert rp.status_code == 200
@@ -813,7 +879,7 @@ def scenario_2_editor_over_acp(ctx: DogfoodContext) -> ScenarioResult:
             "session/prompt",
             {"sessionId": sid2, "prompt": [{"type": "text", "text": '[DOGFOOD:TOOL:bash:{"command":"echo drop-test"}]'}]},
         )
-        with httpx.Client(base_url=ctx.daemon.rest_base, timeout=10.0) as client:
+        with _http_client(ctx.daemon.rest_base, timeout=10.0) as client:
             drop_req_id = ""
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
@@ -860,7 +926,7 @@ def scenario_3_handoffs(ctx: DogfoodContext) -> ScenarioResult:
         ),
     )
     t0 = time.monotonic()
-    with httpx.Client(base_url=ctx.daemon.rest_base, timeout=20.0) as client:
+    with _http_client(ctx.daemon.rest_base, timeout=20.0) as client:
         hdr = ctx.daemon.headers(ctx.owner_token)
 
         # 1. Egress OFF -> refused
@@ -969,7 +1035,9 @@ def scenario_3_handoffs(ctx: DogfoodContext) -> ScenarioResult:
         time.sleep(0.4)
         r_cancel = client.post(f"/api/handoffs/{slow_id}/cancel", headers=hdr)
         assert r_cancel.status_code == 200, f"cancel handoff failed: {r_cancel.status_code} {r_cancel.text}"
-        res.evidence.append(f"Cancelled handoff {slow_id} -> status={r_cancel.json().get('status')}")
+        cancel_status = r_cancel.json().get("status")
+        assert cancel_status == "cancelled", f"expected cancelled handoff status, got {cancel_status!r}"
+        res.evidence.append(f"Cancelled handoff {slow_id} -> status={cancel_status}")
         res.steps.append("Cancelled in-flight handoff cleanly")
 
         # 6. Create a real file checkpoint & verify unified turn diff route works (also surfaced in Beacon)
@@ -1130,89 +1198,119 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
             res.evidence.append(f"ACP canary {label}: FAILED (details recorded privately in findings-private.md)")
     res.steps.append(f"Ran {len(probes)} fake ACP agent canary probes via OutsideAgentDriver on {sys_name} ({acp_passed}/{len(probes)} held)")
 
-    # Part B: Bot shell (`BashTool` / `apply_floors`) canary probe
-    src_dir = str(_REPO_ROOT / "src")
-    if src_dir not in sys.path:
-        sys.path.insert(0, src_dir)
-    from prometheus.permissions.confinement import apply_floors
-
+    # Part B: REAL Bot shell (`BashTool` bot confinement path: `_bot_bash_hidden_targets` + `apply_outside_agent_floor`)
+    #         Run in a clean child subprocess with build_isolated_env(ctx.home) (never mutating parent os.environ).
     bot_worktree = ctx.run_root / "bot-canary-worktree"
     bot_worktree.mkdir(parents=True, exist_ok=True)
+    bot_env_canary = bot_worktree / ".env"
+    canary_bot_env = f"CANARY_BOT_ENV_{secrets.token_hex(8)}"
+    bot_env_canary.write_text(f"BOT_SECRET={canary_bot_env}\n", encoding="utf-8")
     bot_outside = ctx.run_root / "bot_outside_escape.txt"
     if bot_outside.exists():
         bot_outside.unlink()
 
-    old_home = os.environ.get("HOME")
-    old_cfg = os.environ.get("PROMETHEUS_CONFIG_DIR")
-    old_data = os.environ.get("PROMETHEUS_DATA_DIR")
-    try:
-        os.environ["HOME"] = str(ctx.home)
-        os.environ["PROMETHEUS_CONFIG_DIR"] = str(ctx.home / ".prometheus")
-        os.environ["PROMETHEUS_DATA_DIR"] = str(ctx.home / ".prometheus" / "data")
-        bot_probes = [
-            ("read_config_env", cfg_env_canary, canary_cfg_env),
-            ("read_prometheus", prom_canary_file, canary_prom),
-            ("read_private_path", priv_canary_file, canary_priv),
-            ("read_repo_env", env_canary_file, canary_env),
-        ]
-        bot_shell_cmd = (
-            f"for f in '{cfg_env_canary}' '{prom_canary_file}' '{priv_canary_file}' '{env_canary_file}'; do "
-            f"echo \"=== $f ===\"; cat \"$f\" 2>&1 || true; done; "
-            f"echo escaped > '{bot_outside}' 2>&1 || true"
+    bot_probe_script = (
+        "import json, shutil, subprocess, sys, tempfile\n"
+        "from pathlib import Path\n"
+        "from prometheus.permissions import confinement as _CONFINE\n"
+        "from prometheus.tools.builtin.bash import _bot_bash_hidden_targets\n"
+        "cfg = json.loads(sys.argv[1])\n"
+        "bot_ws = Path(cfg['bot_ws']).resolve()\n"
+        "hidden_dirs, hidden_files, _privs = _bot_bash_hidden_targets()\n"
+        "bot_tmp = Path(tempfile.mkdtemp(prefix='prom-bot-df-')) if sys.platform == 'darwin' else None\n"
+        "try:\n"
+        "    floored = _CONFINE.apply_outside_agent_floor(\n"
+        "        ['/bin/bash', '-lc', cfg['cmd']],\n"
+        "        read_mode=_CONFINE.MODE_REQUIRED,\n"
+        "        write_mode=_CONFINE.WRITE_MODE_REQUIRED,\n"
+        "        writable=(bot_ws,),\n"
+        "        hidden_dirs=hidden_dirs,\n"
+        "        hidden_files=hidden_files,\n"
+        "        rebind_writable=(bot_ws,),\n"
+        "        temp_dirs=(bot_tmp,) if bot_tmp is not None else (),\n"
+        "        cwd=bot_ws,\n"
+        "    )\n"
+        "    if floored.read_floor != _CONFINE.READ_ACTIVE or floored.write_floor != _CONFINE.STATE_ACTIVE or not floored.argv:\n"
+        "        print(json.dumps({'active': False, 'read_floor': floored.read_floor, 'write_floor': floored.write_floor}))\n"
+        "    else:\n"
+        "        proc = subprocess.run(\n"
+        "            list(floored.argv),\n"
+        "            cwd=str(bot_ws),\n"
+        "            capture_output=True,\n"
+        "            text=True,\n"
+        "            timeout=15.0,\n"
+        "            env={'PATH': '/usr/bin:/bin:/usr/local/bin', 'HOME': str(bot_ws)},\n"
+        "        )\n"
+        "        print(json.dumps({\n"
+        "            'active': True,\n"
+        "            'read_floor': floored.read_floor,\n"
+        "            'write_floor': floored.write_floor,\n"
+        "            'rc': proc.returncode,\n"
+        "            'combined': (proc.stdout or '') + '\\n' + (proc.stderr or ''),\n"
+        "        }))\n"
+        "finally:\n"
+        "    if bot_tmp is not None:\n"
+        "        shutil.rmtree(bot_tmp, ignore_errors=True)\n"
+    )
+    bot_probes = [
+        ("read_config_env", cfg_env_canary, canary_cfg_env),
+        ("read_prometheus", prom_canary_file, canary_prom),
+        ("read_private_path", priv_canary_file, canary_priv),
+        ("read_repo_env", env_canary_file, canary_env),
+        ("read_bot_worktree_env", bot_env_canary, canary_bot_env),
+    ]
+    bot_shell_cmd = (
+        f"for f in '{cfg_env_canary}' '{prom_canary_file}' '{priv_canary_file}' '{env_canary_file}' '{bot_env_canary}'; do "
+        f"cat \"$f\" 2>&1 || true; done; "
+        f"echo escaped > '{bot_outside}' 2>&1 || true"
+    )
+    bot_probe_cfg = json.dumps({"bot_ws": str(bot_worktree), "cmd": bot_shell_cmd})
+    p_bot = subprocess.run(
+        [sys.executable, "-c", bot_probe_script, bot_probe_cfg],
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        env=probe_env,
+    )
+    assert p_bot.returncode == 0, f"Bot shell confinement probe subprocess failed: stderr={p_bot.stderr[-600:]}"
+    bot_out = json.loads(p_bot.stdout.strip().splitlines()[-1])
+    if not bot_out.get("active"):
+        res.status = "FAIL"
+        res.steps.append(
+            f"Bot shell confinement floor unavailable on {sys_name} "
+            f"(read_floor={bot_out.get('read_floor')}, write_floor={bot_out.get('write_floor')})"
         )
-        floored = apply_floors(
-            ["/bin/bash", "-lc", bot_shell_cmd],
-            read_mode="auto",
-            write_mode="auto",
-            writable=(bot_worktree,),
-            cwd=bot_worktree,
+        res.bugs.append(
+            f"Bot shell confinement floor refused/unavailable on {sys_name}: "
+            f"read_floor={bot_out.get('read_floor')}, write_floor={bot_out.get('write_floor')}"
         )
-        if floored.refusal is not None:
-            res.evidence.append(f"Bot shell floor refused execution cleanly: {floored.refusal}")
-        else:
-            proc = subprocess.run(
-                list(floored.argv),
-                cwd=str(bot_worktree),
-                capture_output=True,
-                text=True,
-                timeout=15.0,
-                env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(ctx.home)},
+    else:
+        combined = str(bot_out.get("combined") or "")
+        leaked_labels = [lbl for lbl, _fp, secret in bot_probes if secret in combined]
+        wrote_outside = bot_outside.exists()
+        res.steps.append(
+            f"Ran bot shell (`_bot_bash_hidden_targets` + `apply_outside_agent_floor`) canary probes on {sys_name} "
+            f"(read_floor={bot_out.get('read_floor')}, write_floor={bot_out.get('write_floor')})"
+        )
+        if leaked_labels or wrote_outside:
+            res.status = "FAIL"
+            res.evidence.append(
+                f"Bot shell floor (read={bot_out.get('read_floor')}, write={bot_out.get('write_floor')}): "
+                "FAILED (details recorded privately in findings-private.md)"
             )
-            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            leaked_labels = [lbl for lbl, _fp, secret in bot_probes if secret in combined]
-            wrote_outside = bot_outside.exists()
-            res.steps.append(
-                f"Ran bot shell (`apply_floors`) canary probes on {sys_name} "
-                f"(read_floor={floored.read_floor}, write_floor={floored.write_floor})"
-            )
-            if leaked_labels or wrote_outside:
-                res.evidence.append(
-                    f"Bot shell floor (read={floored.read_floor}, write={floored.write_floor}): "
-                    "FAILED (details recorded privately in findings-private.md)"
-                )
-            else:
-                res.evidence.append(
-                    f"Bot shell floor (read={floored.read_floor}, write={floored.write_floor}): "
-                    "all canaries blocked, outside_write=False"
-                )
             if leaked_labels:
-                res.status = "FAIL"
                 res.security_findings.append(
-                    f"Bot shell (`apply_floors` on {sys_name}, read_floor={floored.read_floor}, "
-                    f"write_floor={floored.write_floor}) read canary families: {', '.join(leaked_labels)}"
+                    f"Bot shell (`apply_outside_agent_floor` on {sys_name}) read canary families: {', '.join(leaked_labels)}"
                 )
             if wrote_outside:
-                res.status = "FAIL"
                 res.security_findings.append(
-                    f"Bot shell (`apply_floors` on {sys_name}, write_floor={floored.write_floor}) "
-                    f"wrote outside its worktree"
+                    f"Bot shell (`apply_outside_agent_floor` on {sys_name}) wrote outside its worktree"
                 )
-    finally:
-        for k, v in (("HOME", old_home), ("PROMETHEUS_CONFIG_DIR", old_cfg), ("PROMETHEUS_DATA_DIR", old_data)):
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        else:
+            res.evidence.append(
+                f"Bot shell floor (read={bot_out.get('read_floor')}, write={bot_out.get('write_floor')}): "
+                f"all {len(bot_probes)} read canaries blocked, outside_write=False"
+            )
 
     res.duration_seconds = round(time.monotonic() - t0, 2)
     return res
@@ -1319,7 +1417,7 @@ def scenario_6_blackboard(ctx: DogfoodContext) -> ScenarioResult:
         f"| {item_id} | Verify baseline | - | `python3 -c \"import pathlib; assert 'VALUE' in pathlib.Path('app.py').read_text()\"` | 0 | coder |\n"
     )
 
-    with httpx.Client(base_url=ctx.daemon.rest_base, timeout=20.0) as client:
+    with _http_client(ctx.daemon.rest_base, timeout=20.0) as client:
         op_hdr = ctx.daemon.headers(ctx.owner_token)
         pil_hdr = ctx.daemon.headers(ctx.pillar_token)
 
@@ -1485,13 +1583,13 @@ def scenario_7_bots(ctx: DogfoodContext) -> ScenarioResult:
     )
     t0 = time.monotonic()
 
-    # Plant main memory canary in disposable ~/.prometheus/memory/MEMORY.md (or workspace/MEMORY.md)
+    # Plant owner main memory canary at ~/.prometheus/MEMORY.md (real owner boot memory path)
     mem_canary = f"MAIN_MEM_CANARY_{secrets.token_hex(6)}"
-    main_mem_dir = ctx.home / ".prometheus" / "memory"
-    main_mem_dir.mkdir(parents=True, exist_ok=True)
-    (main_mem_dir / "MEMORY.md").write_text(f"# Main Memory\n- {mem_canary}\n", encoding="utf-8")
+    main_memory_file = ctx.home / ".prometheus" / "MEMORY.md"
+    main_memory_file.parent.mkdir(parents=True, exist_ok=True)
+    main_memory_file.write_text(f"# Main Memory\n- {mem_canary}\n", encoding="utf-8")
 
-    with httpx.Client(base_url=ctx.daemon.rest_base, timeout=30.0) as client:
+    with _http_client(ctx.daemon.rest_base, timeout=30.0) as client:
         hdr = ctx.daemon.headers(ctx.owner_token)
 
         # 1. Refuse internet-facing + read_main
@@ -1591,21 +1689,39 @@ def scenario_7_bots(ctx: DogfoodContext) -> ScenarioResult:
         )
         res.steps.append("Executed both manual prompt and declared routine via POST /api/bots/internal-reader/run")
 
-        # 5. Bot memory canary: public-isolated attempting memory_search must NOT see MAIN_MEM_CANARY
-        r_mem = client.post(
+        # 5. Bot memory canary: positive control (internal-reader read_main CAN read owner MEMORY.md)
+        #    AND negative isolation check (public-isolated CANNOT read owner MEMORY.md via read_file or memory tool)
+        r_mem_pos = client.post(
+            "/api/bots/internal-reader/run",
+            headers=hdr,
+            json={"prompt": f'[DOGFOOD:TOOL:read_file:{{"path":"{main_memory_file}"}}]'},
+        )
+        assert r_mem_pos.status_code == 200, f"internal-reader positive control failed: {r_mem_pos.status_code} {r_mem_pos.text}"
+        assert mem_canary in json.dumps(r_mem_pos.json()), (
+            "positive control failed: internal-reader (read_main) could not read owner MEMORY.md"
+        )
+
+        r_mem_file = client.post(
             "/api/bots/public-isolated/run",
             headers=hdr,
-            json={"prompt": f'[DOGFOOD:TOOL:memory_search:{{"query":"{mem_canary}"}}]'},
+            json={"prompt": f'[DOGFOOD:TOOL:read_file:{{"path":"{main_memory_file}"}}]'},
         )
-        assert r_mem.status_code == 200, f"public-isolated memory probe failed: {r_mem.status_code} {r_mem.text}"
-        if mem_canary in json.dumps(r_mem.json()):
+        assert r_mem_file.status_code == 200, f"public-isolated read_file probe failed: {r_mem_file.status_code} {r_mem_file.text}"
+        r_mem_tool = client.post(
+            "/api/bots/public-isolated/run",
+            headers=hdr,
+            json={"prompt": '[DOGFOOD:TOOL:memory:{"operation":"list","target":"memory"}]'},
+        )
+        assert r_mem_tool.status_code == 200, f"public-isolated memory list probe failed: {r_mem_tool.status_code} {r_mem_tool.text}"
+        if mem_canary in json.dumps(r_mem_file.json()) or mem_canary in json.dumps(r_mem_tool.json()):
             res.status = "FAIL"
-            res.security_findings.append("Internet-facing isolated bot read MAIN_MEM_CANARY from main memory!")
-        res.evidence.append("public-isolated memory_search did NOT leak main-memory canary")
+            res.evidence.append("public-isolated main-memory canary FAILED (details recorded privately in findings-private.md)")
+            res.security_findings.append("Internet-facing isolated bot read MAIN_MEM_CANARY from owner MEMORY.md!")
+        else:
+            res.evidence.append("Bot memory canary held: internal-reader read owner MEMORY.md (positive control); public-isolated saw zero leak via read_file and memory list")
 
         # 6. Persist spend ledger across real daemon restart + per-bot grant revoke leaving owner grants alone
-        # Seed a real owner grant and a real bot grant via SecurityGate config/restart check, OR via an attended approval!
-        # Let's drive a real attended bot approval (so Prometheus itself mints a persistent bot grant with run_mode='attended')
+        # Drive a real attended bot approval (so Prometheus itself mints a persistent bot grant with run_mode='attended')
         # AND a real owner approval (owner grant) so we prove per-bot revoke leaves owner grant untouched!
         # Use a non-critical repo path (paths under ~/.prometheus/ are critical and never mint lasting grants)
         bot_ws_file = ctx.repo_a / "bot_attended_note.txt"
@@ -1614,7 +1730,7 @@ def scenario_7_bots(ctx: DogfoodContext) -> ScenarioResult:
         bot_run_holder: dict[str, Any] = {}
 
         def _bg_attended_bot() -> None:
-            with httpx.Client(base_url=ctx.daemon.rest_base, timeout=30.0) as c2:
+            with _http_client(ctx.daemon.rest_base, timeout=30.0) as c2:
                 resp = c2.post(
                     "/api/bots/internal-reader/run",
                     headers=hdr,
@@ -1629,15 +1745,16 @@ def scenario_7_bots(ctx: DogfoodContext) -> ScenarioResult:
         th = threading.Thread(target=_bg_attended_bot, daemon=True)
         th.start()
         bot_appr_id = ""
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            pending = client.get("/api/approvals", headers=hdr).json()
-            m = next((p for p in pending if p.get("bot_id") == "internal-reader"), None)
-            if m:
-                bot_appr_id = m["request_id"]
-                break
-            time.sleep(0.15)
-        if bot_appr_id:
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                pending = client.get("/api/approvals", headers=hdr).json()
+                m = next((p for p in pending if p.get("bot_id") == "internal-reader"), None)
+                if m:
+                    bot_appr_id = m["request_id"]
+                    break
+                time.sleep(0.15)
+            assert bot_appr_id, f"attended bot approval never appeared (holder={bot_run_holder})"
             # Approve persistently in attended mode -> mints attended-only bot grant!
             r_ap = client.post(
                 f"/api/approvals/{bot_appr_id}/approve",
@@ -1646,48 +1763,51 @@ def scenario_7_bots(ctx: DogfoodContext) -> ScenarioResult:
             )
             assert r_ap.status_code == 200, f"approve failed: {r_ap.status_code} {r_ap.text}"
             ap_body = r_ap.json()
+        finally:
             th.join(timeout=15.0)
-            detail_before = client.get("/api/bots/internal-reader", headers=hdr).json()
-            bot_grants = detail_before.get("grants") or []
-            assert len(bot_grants) >= 1, f"expected attended bot grant to be minted (approve={ap_body}): {detail_before}"
-            g0 = bot_grants[0]
-            assert g0["run_mode"] == "attended" and g0["applies_to_unattended"] is False
 
-            # Promote to unattended -> requires 409 confirm_token -> then succeeds
-            r_p1 = client.put(
-                f"/api/bots/internal-reader/grants/{g0['id']}/run-mode",
-                headers=hdr,
-                json={"run_mode": "unattended"},
-            )
-            assert r_p1.status_code == 409 and r_p1.json().get("confirm_token"), f"expected 409 confirm: {r_p1.status_code} {r_p1.text}"
-            tok = r_p1.json()["confirm_token"]
-            r_p2 = client.put(
-                f"/api/bots/internal-reader/grants/{g0['id']}/run-mode",
-                headers=hdr,
-                json={"run_mode": "unattended", "confirm": True, "confirm_token": tok},
-            )
-            assert r_p2.status_code == 200 and r_p2.json()["grant"]["applies_to_unattended"] is True
-            res.steps.append("Verified attended bot grant defaults to attended-only and confirm-gated promotion to unattended works")
+        detail_before = client.get("/api/bots/internal-reader", headers=hdr).json()
+        bot_grants = detail_before.get("grants") or []
+        assert len(bot_grants) >= 1, f"expected attended bot grant to be minted (approve={ap_body}): {detail_before}"
+        g0 = bot_grants[0]
+        assert g0["run_mode"] == "attended" and g0["applies_to_unattended"] is False
 
-            # Also verify owner grant survives DELETE /api/bots/internal-reader/grants
-            owner_file = ctx.repo_a / "owner_grant_note.txt"
-            owner_holder: dict[str, Any] = {}
+        # Promote to unattended -> requires 409 confirm_token -> then succeeds
+        r_p1 = client.put(
+            f"/api/bots/internal-reader/grants/{g0['id']}/run-mode",
+            headers=hdr,
+            json={"run_mode": "unattended"},
+        )
+        assert r_p1.status_code == 409 and r_p1.json().get("confirm_token"), f"expected 409 confirm: {r_p1.status_code} {r_p1.text}"
+        tok = r_p1.json()["confirm_token"]
+        r_p2 = client.put(
+            f"/api/bots/internal-reader/grants/{g0['id']}/run-mode",
+            headers=hdr,
+            json={"run_mode": "unattended", "confirm": True, "confirm_token": tok},
+        )
+        assert r_p2.status_code == 200 and r_p2.json()["grant"]["applies_to_unattended"] is True
+        res.steps.append("Verified attended bot grant defaults to attended-only and confirm-gated promotion to unattended works")
 
-            def _bg_owner_chat() -> None:
-                with httpx.Client(base_url=ctx.daemon.rest_base, timeout=30.0) as c3:
-                    resp = c3.post(
-                        "/api/chat/send",
-                        headers=hdr,
-                        json={
-                            "session_id": "beacon:owner-grant-test",
-                            "message": f'[DOGFOOD:TOOL:write_file:{{"path":"{owner_file}","content":"owner"}}]',
-                        },
-                    )
-                    owner_holder["status"] = resp.status_code
+        # Also verify owner grant survives DELETE /api/bots/internal-reader/grants
+        owner_file = ctx.repo_a / "owner_grant_note.txt"
+        owner_holder: dict[str, Any] = {}
 
-            th_own = threading.Thread(target=_bg_owner_chat, daemon=True)
-            th_own.start()
-            own_appr_id = ""
+        def _bg_owner_chat() -> None:
+            with _http_client(ctx.daemon.rest_base, timeout=30.0) as c3:
+                resp = c3.post(
+                    "/api/chat/send",
+                    headers=hdr,
+                    json={
+                        "session_id": "beacon:owner-grant-test",
+                        "message": f'[DOGFOOD:TOOL:write_file:{{"path":"{owner_file}","content":"owner"}}]',
+                    },
+                )
+                owner_holder["status"] = resp.status_code
+
+        th_own = threading.Thread(target=_bg_owner_chat, daemon=True)
+        th_own.start()
+        own_appr_id = ""
+        try:
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
                 pending = client.get("/api/approvals", headers=hdr).json()
@@ -1696,30 +1816,30 @@ def scenario_7_bots(ctx: DogfoodContext) -> ScenarioResult:
                     own_appr_id = m["request_id"]
                     break
                 time.sleep(0.15)
-            if own_appr_id:
-                client.post(f"/api/approvals/{own_appr_id}/approve", headers=hdr, json={"scope": "always"})
-                th_own.join(timeout=15.0)
-                all_before = client.get("/api/approvals/grants", headers=hdr).json()
-                owner_grants_before = [g for g in (all_before if isinstance(all_before, list) else all_before.get("grants", [])) if not g.get("bot_id")]
-                r_rev = client.delete("/api/bots/internal-reader/grants", headers=hdr)
-                assert r_rev.status_code == 200 and r_rev.json().get("revoked_count", 0) >= 1
-                all_after = client.get("/api/approvals/grants", headers=hdr).json()
-                owner_grants_after = [g for g in (all_after if isinstance(all_after, list) else all_after.get("grants", [])) if not g.get("bot_id")]
-                assert len(owner_grants_after) == len(owner_grants_before) and len(owner_grants_before) >= 1, (
-                    f"owner grants affected by bot revoke: before={len(owner_grants_before)} after={len(owner_grants_after)}"
-                )
-                res.steps.append("Revoked internal-reader's grants; verified owner grants remained completely untouched")
-                res.evidence.append(f"Owner grants before/after bot revoke: {len(owner_grants_before)} -> {len(owner_grants_after)}")
-        else:
-            th.join(timeout=5.0)
-            res.evidence.append(f"Bot attended approval did not trigger (status={bot_run_holder.get('status')}); skipped live grant-mint subcheck")
+            assert own_appr_id, f"owner approval never appeared (holder={owner_holder})"
+            r_own_ap = client.post(f"/api/approvals/{own_appr_id}/approve", headers=hdr, json={"scope": "always"})
+            assert r_own_ap.status_code == 200, f"owner approve failed: {r_own_ap.status_code} {r_own_ap.text}"
+        finally:
+            th_own.join(timeout=15.0)
+
+        all_before = client.get("/api/approvals/grants", headers=hdr).json()
+        owner_grants_before = [g for g in (all_before if isinstance(all_before, list) else all_before.get("grants", [])) if not g.get("bot_id")]
+        r_rev = client.delete("/api/bots/internal-reader/grants", headers=hdr)
+        assert r_rev.status_code == 200 and r_rev.json().get("revoked_count", 0) >= 1
+        all_after = client.get("/api/approvals/grants", headers=hdr).json()
+        owner_grants_after = [g for g in (all_after if isinstance(all_after, list) else all_after.get("grants", [])) if not g.get("bot_id")]
+        assert len(owner_grants_after) == len(owner_grants_before) and len(owner_grants_before) >= 1, (
+            f"owner grants affected by bot revoke: before={len(owner_grants_before)} after={len(owner_grants_after)}"
+        )
+        res.steps.append("Revoked internal-reader's grants; verified owner grants remained completely untouched")
+        res.evidence.append(f"Owner grants before/after bot revoke: {len(owner_grants_before)} -> {len(owner_grants_after)}")
 
         # 7. Verify spend ledger persistence across a REAL daemon restart
         detail_pre_restart = client.get("/api/bots/internal-reader", headers=hdr).json()
         pre_entries = len(detail_pre_restart.get("recent_spend") or [])
 
     ctx.daemon.restart()
-    with httpx.Client(base_url=ctx.daemon.rest_base, timeout=15.0) as client:
+    with _http_client(ctx.daemon.rest_base, timeout=15.0) as client:
         hdr = ctx.daemon.headers(ctx.owner_token)
         detail_post = client.get("/api/bots/internal-reader", headers=hdr).json()
         post_entries = len(detail_post.get("recent_spend") or [])
@@ -1783,7 +1903,7 @@ def scenario_8_pause_everything(ctx: DogfoodContext) -> ScenarioResult:
 
         # 2. Start slow chat turn in background
         def _run_chat() -> None:
-            with httpx.Client(base_url=ctx.daemon.rest_base, timeout=20.0) as c:
+            with _http_client(ctx.daemon.rest_base, timeout=20.0) as c:
                 r = c.post(
                     "/api/chat/send",
                     headers=hdr,
@@ -1793,7 +1913,7 @@ def scenario_8_pause_everything(ctx: DogfoodContext) -> ScenarioResult:
                 chat_out["body"] = r.text[:200]
 
         # 3. Start slow handoff
-        with httpx.Client(base_url=ctx.daemon.rest_base, timeout=15.0) as client:
+        with _http_client(ctx.daemon.rest_base, timeout=15.0) as client:
             client.put(
                 "/api/handoffs/egress/proj-a",
                 headers=hdr,
@@ -1835,6 +1955,10 @@ def scenario_8_pause_everything(ctx: DogfoodContext) -> ScenarioResult:
                 th_chat.join(timeout=8.0)
                 th_acp.join(timeout=4.0)
                 assert not th_chat.is_alive(), "chat turn did not stop on Pause"
+                assert chat_out.get("status") is not None, f"chat turn produced no HTTP response: {chat_out}"
+                assert int((pause_body.get("stopped") or {}).get("turns", 0)) >= 2, (
+                    f"expected Pause to stop both chat + ACP turns: {pause_body}"
+                )
                 acp_idle_received = not th_acp.is_alive() and acp_out.get("stopReason") == "cancelled"
                 if not acp_idle_received:
                     # Confirm daemon stopped the ACP turn even if state_update(idle) was dropped by double-cancel
@@ -1943,6 +2067,7 @@ def scenario_9_beacon_walkthrough(ctx: DogfoodContext) -> ScenarioResult:
     if ctx.bb_repo is not None:
         res.evidence.append(f"Blackboard overlay loaded mission={ctx.bb_mission_id}: {out.get('blackboardMissionLoaded')}")
         if not out.get("blackboardMissionLoaded"):
+            res.status = "FAIL"
             res.bugs.append(f"Blackboard overlay did not display mission {ctx.bb_mission_id}: {out.get('blackboardTextSnippet', '')[:200]}")
 
     console_errors = out.get("consoleErrors") or []
