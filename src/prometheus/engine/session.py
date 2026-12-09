@@ -511,27 +511,37 @@ class ChatSession:
 
             from prometheus.engine.tool_context import (
                 active_bot_budget_meter,
+                active_bot_id,
                 bot_budget_meter_context,
                 bot_run_context,
-                is_bot_run_context,
             )
             from prometheus.memory.session_kind import bot_id_from_session, is_bot_session
 
             bot_ctx_cm: object = nullcontext()
             meter_cm: object = nullcontext()
-            if is_bot_session(self.session_id) and active_bot_budget_meter() is None:
+            if is_bot_session(self.session_id):
                 bid = bot_id_from_session(self.session_id)
-                factory = self._bot_budget_meter_factory
-                meter = factory(bid) if (bid is not None and callable(factory)) else None
-                if meter is None:
+                if bid is None:
                     log.warning(
-                        "LCM compaction refused for %s: bot budget meter unavailable",
+                        "LCM compaction refused for %s: malformed bot session id",
                         self.session_id,
                     )
                     return
-                if not is_bot_run_context():
-                    bot_ctx_cm = bot_run_context(bid, unattended=True)
-                meter_cm = bot_budget_meter_context(meter)
+                bound = active_bot_budget_meter()
+                bound_bot = getattr(bound, "bot_id", None) if bound is not None else None
+                if bound is None or bound_bot != bid:
+                    factory = self._bot_budget_meter_factory
+                    meter = factory(bid) if callable(factory) else None
+                    meter_bot = getattr(meter, "bot_id", None) if meter is not None else None
+                    if meter is None or meter_bot != bid:
+                        log.warning(
+                            "LCM compaction refused for %s: matching bot budget meter unavailable",
+                            self.session_id,
+                        )
+                        return
+                    if active_bot_id() != bid:
+                        bot_ctx_cm = bot_run_context(bid, unattended=True)
+                    meter_cm = bot_budget_meter_context(meter)
             with bot_ctx_cm, meter_cm:  # type: ignore[union-attr]
                 result = await self._lcm_engine.maybe_compact(self.session_id)
             if result is not None:

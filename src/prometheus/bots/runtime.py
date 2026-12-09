@@ -37,6 +37,7 @@ from prometheus.config.paths import data_dir_path
 from prometheus.engine import pause as _pause
 from prometheus.engine.tool_context import (
     RUN_SESSION,
+    BotGuardRefusalError,
     bot_run_context,
     is_bot_run_context,
 )
@@ -46,7 +47,7 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
-class BotBudgetExceededError(RuntimeError):
+class BotBudgetExceededError(BotGuardRefusalError):
     """Raised when a bot has reached its configured daily spend limit."""
 
 

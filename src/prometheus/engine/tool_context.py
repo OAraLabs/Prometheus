@@ -291,8 +291,12 @@ def is_unattended_run() -> bool:
     return bool(RUN_UNATTENDED.get())
 
 
-class BotBudgetMeterUnavailableError(RuntimeError):
-    """Raised when a model call runs in a bot context (or ``bot:*`` session) with no budget meter bound."""
+class BotGuardRefusalError(RuntimeError):
+    """Base exception for bot budget, meter, and plan refusals (no ``prometheus.bots`` boot import)."""
+
+
+class BotBudgetMeterUnavailableError(BotGuardRefusalError):
+    """Raised when a model call runs in a bot context (or ``bot:*`` session) with no matching budget meter."""
 
 
 def active_bot_budget_meter() -> Any | None:
@@ -308,22 +312,39 @@ def wrap_provider_for_bot_budget(
     """Wrap *provider* with the active bot budget proxy when inside a metered bot run.
 
     Fails closed (raises :class:`BotBudgetMeterUnavailableError`) if called inside a bot run
-    context or for a ``bot:*`` session when no budget meter is bound and *provider* is not
-    already a bot budget proxy.
+    context or for a ``bot:*`` session when no matching budget meter is bound and *provider*
+    is not already a matching bot budget proxy.
     """
     if provider is None:
         return None
+    target_bot_id: str | None = None
+    session_is_bot = False
+    if session_id:
+        from prometheus.memory.session_kind import bot_id_from_session, is_bot_session
+
+        session_is_bot = is_bot_session(session_id)
+        if session_is_bot:
+            target_bot_id = bot_id_from_session(session_id)
     if getattr(provider, "_is_bot_budget_proxy", False):
+        proxy_bot = getattr(provider, "bot_id", None)
+        if session_is_bot and isinstance(proxy_bot, str) and proxy_bot != target_bot_id:
+            raise BotBudgetMeterUnavailableError(
+                f"model call refused: budget proxy for bot {proxy_bot!r} does not match session {session_id!r}"
+            )
         return provider
+    if session_is_bot and target_bot_id is None:
+        raise BotBudgetMeterUnavailableError(
+            "model call refused: malformed bot session id"
+        )
     meter = RUN_BOT_BUDGET_METER.get()
     if meter is not None and hasattr(meter, "wrap_provider"):
+        meter_bot = getattr(meter, "bot_id", None)
+        if target_bot_id is not None and isinstance(meter_bot, str) and meter_bot != target_bot_id:
+            raise BotBudgetMeterUnavailableError(
+                f"model call refused: budget meter for bot {meter_bot!r} does not match session bot {target_bot_id!r}"
+            )
         return meter.wrap_provider(provider)
-    in_bot = is_bot_run_context()
-    if not in_bot and session_id:
-        from prometheus.memory.session_kind import is_bot_session
-
-        in_bot = is_bot_session(session_id)
-    if in_bot:
+    if is_bot_run_context() or session_is_bot:
         raise BotBudgetMeterUnavailableError(
             "model call refused: bot budget meter unavailable"
         )

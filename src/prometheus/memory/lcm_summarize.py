@@ -153,6 +153,7 @@ class LCMSummarizer:
             RuntimeError: If all retries are exhausted (also trips the breaker).
         """
         from prometheus.engine.pause import Paused  # a pause is not a failure: never retried, never counted
+        from prometheus.engine.tool_context import BotGuardRefusalError
 
         prompt = redact_secrets(prompt)
         if self.circuit_open:
@@ -234,15 +235,9 @@ class LCMSummarizer:
                 self._consecutive_failures = 0
                 return full_text.strip()
 
-            except (LCMCircuitBreakerOpen, Paused):
+            except (LCMCircuitBreakerOpen, Paused, BotGuardRefusalError):
                 raise
             except Exception as exc:
-                if type(exc).__name__ in (
-                    "BotBudgetExceededError",
-                    "BotBudgetMeterUnavailableError",
-                    "BotPlanNotAllowedError",
-                ):
-                    raise
                 last_error = exc
                 logger.warning(
                     "LCM summarization attempt %d/%d failed: %s",
