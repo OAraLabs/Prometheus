@@ -23,6 +23,7 @@ from prometheus.bots import (
     BotSpendLedger,
     BotTurnExecution,
     build_bot_loop_context,
+    create_bot,
     default_spend_ledger_path,
     parse_bot_manifest,
 )
@@ -2167,3 +2168,619 @@ async def test_r2_base_install_without_mcp_sdk_bot_turn_and_mcp_filter(
     )
     assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
     assert "SUBPROCESS_NO_MCP_OK" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# Follow-up hardening: grant run-mode scoping, payload-bound confirm tokens,
+# attended manual-run timeout, vision/tts side-call metering, unidentified provider
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_grant_run_mode_attended_chat_grant_refused_in_scheduled_routine_until_confirmed_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Grants minted in attended bot chats never apply to scheduled/unattended runs until owner-confirmed."""
+    fastapi = pytest.importorskip("fastapi")
+    testclient = pytest.importorskip("fastapi.testclient")
+
+    from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
+    from prometheus.engine.tool_context import bot_run_context
+    from prometheus.permissions.approval_queue import ApprovalQueue, PendingAction, derive_grant
+    from prometheus.permissions.checker import (
+        GRANT_RUN_MODE_ATTENDED,
+        GRANT_RUN_MODE_UNATTENDED,
+        Grant,
+        SecurityGate,
+    )
+    from prometheus.tools import ToolRegistry
+    from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
+    from prometheus.web.bots_routes import register_bots_routes
+    from prometheus.web.route_access import OPERATOR_ONLY
+
+    # Route classification check: promotion endpoint is strictly owner-only.
+    assert ("PUT", "/api/bots/{bot_id}/grants/{grant_id}/run-mode") in OPERATOR_ONLY
+
+    bots_dir = tmp_path / "bots"
+    cfg_file = tmp_path / "prometheus.yaml"
+    cfg_file.write_text("security:\n  mode: cautious\n  grants: []\n", encoding="utf-8")
+
+    manifest = create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "schedbot",
+            profile="full",
+            routines=[{"id": "nightly", "schedule": "*/5 * * * *", "prompt": "check", "enabled": True}],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    outside_target = tmp_path / "outside-target.txt"
+    outside_target.write_text("hello", encoding="utf-8")
+
+    gate = SecurityGate(
+        workspace_root=str(manifest.workspace),
+        mode="cautious",
+        config_path=cfg_file,
+    )
+    queue = ApprovalQueue(security_gate=gate)
+
+    # 1. Existing pre-upgrade persisted bot grant (no run_mode key) loads as attended-only.
+    legacy = Grant.from_config_dict(
+        {
+            "kind": "path_prefix",
+            "value": str(outside_target),
+            "tool": "write_file",
+            "id": "legacy000001",
+            "bot_id": "schedbot",
+        }
+    )
+    assert legacy is not None
+    assert legacy.run_mode == GRANT_RUN_MODE_ATTENDED
+
+    # Corrupt run_mode and unscoped unattended grants fail closed on load.
+    assert Grant.from_config_dict({"kind": "tool", "value": "", "tool": "bash", "bot_id": "schedbot", "run_mode": "bogus"}) is None
+    assert Grant.from_config_dict({"kind": "tool", "value": "", "tool": "bash", "run_mode": "unattended"}) is None
+
+    # 2. Mint an "always" grant during an attended bot chat session.
+    action = PendingAction(
+        request_id="req-attended-1",
+        tool_name="write_file",
+        description="outside workspace",
+        arguments={"file_path": str(outside_target), "content": "x"},
+        session_id=manifest.session_id("chat-1"),
+        bot_id=manifest.id,
+        grant_file_path=str(outside_target),
+    )
+    # derive_grant refuses to mint any grant while RUN_UNATTENDED is active.
+    with bot_run_context(manifest.id, unattended=True):
+        assert derive_grant(action, verb="always") is None
+
+    with bot_run_context(manifest.id, unattended=False):
+        minted = derive_grant(action, verb="always")
+    assert minted is not None
+    assert minted.bot_id == manifest.id
+    assert minted.run_mode == GRANT_RUN_MODE_ATTENDED
+    assert minted.scope == "persistent"
+    gate.add_grant(minted)
+    assert gate.persist_grant(minted, config_path=cfg_file) is True
+
+    # Also add an owner grant and another bot's grant to prove strict isolation on promotion.
+    owner_grant = Grant(kind="path_prefix", value=str(outside_target), tool_name="write_file", scope="until_restart")
+    other_bot_grant = Grant(
+        kind="path_prefix", value=str(outside_target), tool_name="write_file", scope="until_restart", bot_id="otherbot"
+    )
+    gate.add_grant(owner_grant)
+    gate.add_grant(other_bot_grant)
+
+    # 3. Attended bot chat honors the attended grant; scheduled/unattended run REFUSES it!
+    from pydantic import BaseModel, Field
+
+    from prometheus.permissions.path_schema import PATH_FIELD_WRITE
+
+    class _WriteIn(BaseModel):
+        path: str = Field(json_schema_extra=PATH_FIELD_WRITE)
+        content: str = "ok"
+
+    class _WriteTool(BaseTool):
+        name = "write_file"
+        description = "write"
+        input_model = _WriteIn
+
+        def is_read_only(self, arguments: BaseModel) -> bool:
+            return False
+
+        async def execute(self, arguments: _WriteIn, context: ToolExecutionContext) -> ToolResult:
+            return ToolResult(output=f"wrote:{arguments.path}")
+
+    tool_reg = ToolRegistry()
+    tool_reg.register(_WriteTool())
+    base_ctx = LoopContext(
+        provider=SimpleNamespace(provider_name="anthropic", plan="api"),  # type: ignore[arg-type]
+        model="claude-sonnet-4-6",
+        system_prompt="owner",
+        max_tokens=512,
+        cwd=manifest.workspace,
+        tool_registry=tool_reg,
+        permission_checker=gate,
+        permission_prompt=queue.request_approval,
+    )
+
+    with bot_run_context(manifest.id, unattended=False):
+        dec_attended = gate.evaluate("write_file", file_path=str(outside_target), path_is_write=True)
+        assert dec_attended.action == "ALLOW"
+
+    with bot_run_context(manifest.id, unattended=True):
+        dec_unattended = gate.evaluate("write_file", file_path=str(outside_target), path_is_write=True)
+        assert dec_unattended.action == "APPROVE"
+
+    # Real scheduled routine path via BotRunner.run_routine -> unattended=True -> REFUSED!
+    async def _routine_executor(
+        m: BotManifest, sid: str, _prompt: str, max_turns: int, soul_text: str
+    ) -> BotTurnExecution:
+        bctx = build_bot_loop_context(
+            base_ctx,
+            m,
+            session_id=sid,
+            effective_max_turns=max_turns,
+            soul_text=soul_text,
+            unattended=True,
+        )
+        res = await _execute_tool_call(
+            bctx,
+            "write_file",
+            "tu-sched",
+            {"path": str(outside_target), "content": "from-routine"},
+            effective_session_id=sid,
+        )
+        return BotTurnExecution(
+            reply="DENIED" if res.is_error else str(res.content),
+            model="claude-sonnet-4-6",
+        )
+
+    reg = BotRegistry(bots_dir=bots_dir, env={"ANTHROPIC_API_KEY": "sk-test"})
+    reg.reload()
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=BotSpendLedger(),
+        env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+        turn_executor=_routine_executor,
+    )
+    refused_turn = await runner.run_routine(manifest.id, "nightly")
+    assert refused_turn.reply == "DENIED"
+    assert queue.list_pending() == []
+
+    # 4. Promote the grant to unattended via owner-only REST route with confirm step.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    app = fastapi.FastAPI()
+    app.state.approval_queue = queue
+    app.state.security_gate = gate
+    register_bots_routes(app, config_provider=lambda: {}, bots_dir=bots_dir)
+    client = testclient.TestClient(app)
+
+    detail = client.get(f"/api/bots/{manifest.id}").json()
+    assert len(detail["grants"]) == 1
+    assert detail["grants"][0]["id"] == minted.grant_id
+    assert detail["grants"][0]["run_mode"] == GRANT_RUN_MODE_ATTENDED
+    assert detail["grants"][0]["applies_to_unattended"] is False
+
+    # Direct SecurityGate.set_grant_run_mode refuses blank/None bot_id (cannot mutate owner grants).
+    with pytest.raises(ValueError):
+        gate.set_grant_run_mode(owner_grant.grant_id, bot_id=None, run_mode=GRANT_RUN_MODE_UNATTENDED)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        gate.set_grant_run_mode(owner_grant.grant_id, bot_id="", run_mode=GRANT_RUN_MODE_UNATTENDED)
+    assert owner_grant.run_mode == GRANT_RUN_MODE_ATTENDED
+
+    # Cannot touch owner grant or another bot's grant.
+    assert client.put(
+        f"/api/bots/{manifest.id}/grants/{owner_grant.grant_id}/run-mode",
+        json={"run_mode": "unattended"},
+    ).status_code == 404
+    assert client.put(
+        f"/api/bots/{manifest.id}/grants/{other_bot_grant.grant_id}/run-mode",
+        json={"run_mode": "unattended"},
+    ).status_code == 404
+
+    # First call without confirm returns 409 + confirm_token.
+    r409 = client.put(
+        f"/api/bots/{manifest.id}/grants/{minted.grant_id}/run-mode",
+        json={"run_mode": "unattended"},
+    )
+    assert r409.status_code == 409
+    body409 = r409.json()
+    assert body409["code"] == "grant_unattended_requires_confirm"
+    tok = body409["confirm_token"]
+    assert isinstance(tok, str) and tok
+
+    # Blind confirm=true without token is refused.
+    r_no_tok = client.put(
+        f"/api/bots/{manifest.id}/grants/{minted.grant_id}/run-mode",
+        json={"run_mode": "unattended", "confirm": True},
+    )
+    assert r_no_tok.status_code == 409
+    tok2 = r_no_tok.json()["confirm_token"]
+
+    # Confirm with valid token succeeds and persists to prometheus.yaml.
+    r_ok = client.put(
+        f"/api/bots/{manifest.id}/grants/{minted.grant_id}/run-mode",
+        json={"run_mode": "unattended", "confirm": True, "confirm_token": tok2},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["grant"]["run_mode"] == GRANT_RUN_MODE_UNATTENDED
+    assert r_ok.json()["grant"]["applies_to_unattended"] is True
+
+    # Reload from prometheus.yaml: run_mode="unattended" survives daemon restart.
+    reloaded_gate = SecurityGate.from_config(cfg_file)
+    reloaded_match = next((g for g in reloaded_gate.list_grants() if g.grant_id == minted.grant_id), None)
+    assert reloaded_match is not None
+    assert reloaded_match.run_mode == GRANT_RUN_MODE_UNATTENDED
+
+    # Now the exact same scheduled routine run SUCCEEDS!
+    allowed_turn = await runner.run_routine(manifest.id, "nightly")
+    assert allowed_turn.reply == f"wrote:{outside_target}"
+
+    # Demoting back to attended tightens permissions (no confirm needed) and blocks routines again.
+    r_demote = client.put(
+        f"/api/bots/{manifest.id}/grants/{minted.grant_id}/run-mode",
+        json={"run_mode": "attended"},
+    )
+    assert r_demote.status_code == 200
+    assert r_demote.json()["grant"]["run_mode"] == GRANT_RUN_MODE_ATTENDED
+    refused_again = await runner.run_routine(manifest.id, "nightly")
+    assert refused_again.reply == "DENIED"
+
+
+def test_confirm_token_binds_proposed_payload_and_soul_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confirm tokens bind the canonical proposed manifest and soul text, not just the reason string."""
+    fastapi = pytest.importorskip("fastapi")
+    testclient = pytest.importorskip("fastapi.testclient")
+    from prometheus.web.bots_routes import register_bots_routes
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    bots_dir = tmp_path / "bots"
+    create_bot(
+        bots_dir,
+        _base_bot_payload("soulbot", soul_text="Original soul", enabled=False),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    app = fastapi.FastAPI()
+    register_bots_routes(app, config_provider=lambda: {}, bots_dir=bots_dir)
+    client = testclient.TestClient(app)
+
+    # 1. Request soul edit A -> get confirm_token_a.
+    r1 = client.put("/api/bots/soulbot", json={"soul_text": "Soul Edit A"})
+    assert r1.status_code == 409
+    tok_a = r1.json()["confirm_token"]
+    assert "soul persona/instructions modified" in r1.json()["reasons"]
+
+    # 2. Replay confirm_token_a against a DIFFERENT soul edit B (identical reason!) -> MUST be refused!
+    r_swap = client.put(
+        "/api/bots/soulbot",
+        json={"soul_text": "Soul Edit B (swapped)", "confirm": True, "confirm_token": tok_a},
+    )
+    assert r_swap.status_code == 409
+    tok_b = r_swap.json()["confirm_token"]
+    assert (bots_dir / "soulbot" / "SOUL.md").read_text(encoding="utf-8").strip() == "Original soul"
+
+    # 3. Replay confirm_token_b with extra changed manifest field -> MUST be refused!
+    r_field_swap = client.put(
+        "/api/bots/soulbot",
+        json={"soul_text": "Soul Edit B (swapped)", "name": "Sneaky Rename", "confirm": True, "confirm_token": tok_b},
+    )
+    assert r_field_swap.status_code == 409
+    assert (bots_dir / "soulbot" / "SOUL.md").read_text(encoding="utf-8").strip() == "Original soul"
+
+    # 4. Submit exact payload B with tok_b (still unconsumed after mismatch? No, re-issue cleanly via r_field_swap's token).
+    r_exact = client.put(
+        "/api/bots/soulbot",
+        json={
+            "soul_text": "Soul Edit B (swapped)",
+            "name": "Sneaky Rename",
+            "confirm": True,
+            "confirm_token": r_field_swap.json()["confirm_token"],
+        },
+    )
+    assert r_exact.status_code == 200
+    assert (bots_dir / "soulbot" / "SOUL.md").read_text(encoding="utf-8").strip() == "Soul Edit B (swapped)"
+
+    # 5. Enable confirm token binds the manifest + soul snapshot: mutating SOUL.md invalidates it.
+    r_en1 = client.post("/api/bots/soulbot/enable", json={})
+    assert r_en1.status_code == 409
+    tok_enable = r_en1.json()["confirm_token"]
+    (bots_dir / "soulbot" / "SOUL.md").write_text("Tampered soul before enable\n", encoding="utf-8")
+    r_en_stale = client.post(
+        "/api/bots/soulbot/enable",
+        json={"confirm": True, "confirm_token": tok_enable},
+    )
+    assert r_en_stale.status_code == 409
+    r_en_ok = client.post(
+        "/api/bots/soulbot/enable",
+        json={"confirm": True, "confirm_token": r_en_stale.json()["confirm_token"]},
+    )
+    assert r_en_ok.status_code == 200
+    assert r_en_ok.json()["bot"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_attended_manual_run_enforces_configurable_wall_clock_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /api/bots/{id}/run with attended:true enforces bots.attended_run_timeout_seconds and frees the lock."""
+    fastapi = pytest.importorskip("fastapi")
+    testclient = pytest.importorskip("fastapi.testclient")
+    from prometheus.bots.runner import _configured_run_timeout
+    from prometheus.web.bots_routes import register_bots_routes
+
+    # Default and invalid values fall back to sane positive defaults.
+    assert _configured_run_timeout({}, unattended=True) == 300.0
+    assert _configured_run_timeout({}, unattended=False) == 600.0
+    assert _configured_run_timeout({"bots": {"attended_run_timeout_seconds": 0}}, unattended=False) == 600.0
+    assert _configured_run_timeout({"bots": {"attended_run_timeout_seconds": -10}}, unattended=False) == 600.0
+    assert _configured_run_timeout({"bots": {"attended_run_timeout_seconds": 45}}, unattended=False) == 45.0
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    bots_dir = tmp_path / "bots"
+    create_bot(
+        bots_dir,
+        _base_bot_payload("hangbot"),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+
+    should_hang = {"value": True}
+
+    async def _executor(
+        _m: BotManifest, _sid: str, prompt: str, _max_turns: int, _soul: str
+    ) -> BotTurnExecution:
+        if should_hang["value"]:
+            await asyncio.sleep(30.0)
+        return BotTurnExecution(reply=f"done:{prompt}", model="claude-sonnet-4-6")
+
+    cfg = {"bots": {"attended_run_timeout_seconds": 0.15}}
+    app = fastapi.FastAPI()
+    register_bots_routes(app, config_provider=lambda: cfg, bots_dir=bots_dir)
+    reg = BotRegistry(bots_dir=bots_dir, config=cfg, env={"ANTHROPIC_API_KEY": "sk-test"})
+    reg.reload()
+    app.state.bot_registry = reg
+    app.state.bot_spend_ledger = BotSpendLedger()
+    app.state.bot_runner = BotRunner(
+        registry=reg,
+        spend_ledger=app.state.bot_spend_ledger,
+        config_provider=lambda: cfg,
+        env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+        turn_executor=_executor,
+    )
+
+    client = testclient.TestClient(app)
+    r_timeout = client.post("/api/bots/hangbot/run", json={"prompt": "wait forever", "attended": True})
+    assert r_timeout.status_code == 504
+    assert r_timeout.json()["error"] == "timeout"
+
+    # Per-bot lock was released cleanly on timeout: immediate follow-up run succeeds.
+    should_hang["value"] = False
+    r_next = client.post("/api/bots/hangbot/run", json={"prompt": "quick", "attended": True})
+    assert r_next.status_code == 200
+    assert r_next.json()["reply"] == "done:quick"
+
+
+@pytest.mark.asyncio
+async def test_vision_and_remote_tts_side_calls_metered_by_bot_budget_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """vision and remote tts side-model calls share the bot's per-call budget proxy and fail closed on cap."""
+    from prometheus.bots.runner import _BotBudgetProviderProxy
+    from prometheus.engine.messages import ConversationMessage, TextBlock
+    from prometheus.engine.tool_context import bot_budget_meter_context, bot_run_context
+    from prometheus.infra.voice_remote import RemoteVoice
+    from prometheus.providers.base import ApiMessageCompleteEvent, ApiTextDeltaEvent, UsageSnapshot
+    from prometheus.tools.base import ToolExecutionContext
+    from prometheus.tools.builtin.tts import TTSInput, TTSTool
+    from prometheus.tools.builtin.vision import VisionInput, VisionTool
+
+    bots_dir = tmp_path / "bots"
+    manifest = create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "mediabot",
+            profile="full",
+            limits={"spend_daily_usd": 0.05, "max_turns_per_run": 5},
+            model={"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    ledger = BotSpendLedger(db_path=tmp_path / "data" / "media_spend.db")
+
+    vision_calls = 0
+
+    class _VisionProvider:
+        provider_name = "anthropic"
+        plan = "api"
+
+        async def stream_message(self, request: Any) -> Any:
+            nonlocal vision_calls
+            vision_calls += 1
+            yield ApiTextDeltaEvent(text="a tiny red dot")
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text="a tiny red dot")]),
+                stop_reason="end_turn",
+                usage=UsageSnapshot(input_tokens=10_000, output_tokens=4_000),
+                served_model="claude-sonnet-4-6",
+            )
+
+    raw_vision_provider = _VisionProvider()
+    proxy = _BotBudgetProviderProxy(
+        raw_vision_provider,
+        manifest=manifest,
+        spend_ledger=ledger,
+        run_id="run-vision",
+    )
+
+    # Create a minimal PNG file for VisionTool.
+    png_path = tmp_path / "sample.png"
+    png_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    vision_tool = VisionTool()
+    with bot_run_context(manifest.id, unattended=True), bot_budget_meter_context(proxy):
+        # Pass the RAW unproxied provider in context.metadata to verify automatic wrapping.
+        res1 = await vision_tool.execute(
+            VisionInput(image_path=str(png_path), question="what is this?"),
+            ToolExecutionContext(cwd=manifest.workspace, metadata={"provider": raw_vision_provider}),
+        )
+        assert not res1.is_error
+        assert "red dot" in res1.output
+        assert vision_calls == 1
+        assert ledger.spent_today("mediabot") > 0.05
+        assert proxy.recorded_cost_usd > 0.05
+
+        # Second vision call is refused BEFORE contacting the underlying provider.
+        res2 = await vision_tool.execute(
+            VisionInput(image_path=str(png_path), question="again?"),
+            ToolExecutionContext(cwd=manifest.workspace, metadata={"provider": raw_vision_provider}),
+        )
+        assert res2.is_error is True
+        assert "daily spend limit" in res2.output
+        assert vision_calls == 1
+
+    # Remote TTS metering: tight budget bot calling a remote cloud TTS endpoint.
+    tts_manifest = create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "ttsbot",
+            profile="full",
+            limits={"spend_daily_usd": 0.00001, "max_turns_per_run": 5},
+            model={"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    tts_proxy = _BotBudgetProviderProxy(
+        raw_vision_provider,
+        manifest=tts_manifest,
+        spend_ledger=ledger,
+        run_id="run-tts",
+    )
+    remote_tts_calls = 0
+
+    async def _fake_synthesize_remote(
+        settings: RemoteVoice, text: str, out_path: str | Path, *, notices: list[str] | None = None
+    ) -> bool:
+        nonlocal remote_tts_calls
+        remote_tts_calls += 1
+        Path(out_path).write_bytes(b"RIFF....WAVEfmt ")
+        return True
+
+    remote_cfg = RemoteVoice(
+        kind="tts",
+        url="https://api.openai.com/v1",
+        api_key_env="OPENAI_API_KEY",
+        model="tts-1-hd",
+        voice="alloy",
+        timeout_seconds=10.0,
+    )
+    monkeypatch.setattr("prometheus.infra.voice_remote.remote_settings", lambda kind, config=None: remote_cfg)
+    monkeypatch.setattr("prometheus.infra.voice_remote.synthesize_remote", _fake_synthesize_remote)
+
+    tts_tool = TTSTool()
+    out1 = tts_manifest.workspace / "clip1.wav"
+    out2 = tts_manifest.workspace / "clip2.wav"
+    with bot_run_context(tts_manifest.id, unattended=True), bot_budget_meter_context(tts_proxy):
+        t1 = await tts_tool.execute(
+            TTSInput(text="A" * 1000, output_path=str(out1)),
+            ToolExecutionContext(cwd=tts_manifest.workspace),
+        )
+        assert not t1.is_error
+        assert remote_tts_calls == 1
+        assert ledger.spent_today("ttsbot") > 0.00001
+        assert tts_proxy.recorded_cost_usd > 0.00001
+
+        # Second remote TTS call is refused BEFORE contacting synthesize_remote (and never falls back locally).
+        t2 = await tts_tool.execute(
+            TTSInput(text="B" * 1000, output_path=str(out2)),
+            ToolExecutionContext(cwd=tts_manifest.workspace),
+        )
+        assert t2.is_error is True
+        assert "daily spend limit" in t2.output
+        assert remote_tts_calls == 1
+        assert not out2.exists()
+
+    # Fail closed if inside a bot run WITHOUT an active budget meter (neither vision nor remote TTS may bypass).
+    with bot_run_context(tts_manifest.id, unattended=True):
+        v_unmetered = await vision_tool.execute(
+            VisionInput(image_path=str(png_path), question="unmetered?"),
+            ToolExecutionContext(cwd=tts_manifest.workspace, metadata={"provider": raw_vision_provider}),
+        )
+        assert v_unmetered.is_error is True
+        assert "budget meter unavailable" in v_unmetered.output
+        assert vision_calls == 1
+
+        t_unmetered = await tts_tool.execute(
+            TTSInput(text="unmetered remote", output_path=str(out2)),
+            ToolExecutionContext(cwd=tts_manifest.workspace),
+        )
+        assert t_unmetered.is_error is True
+        assert "budget meter unavailable" in t_unmetered.output
+        assert remote_tts_calls == 1
+        assert not out2.exists()
+
+
+def test_unattended_run_refuses_unidentified_provider_naming_class(tmp_path: Path) -> None:
+    """In unattended runs, an unidentified live provider fails assert_provider_matches_manifest naming its class."""
+    from prometheus.bots.manifest import BotPlanNotAllowedError, assert_provider_matches_manifest
+    from prometheus.bots.runner import _BotBudgetProviderProxy
+    from prometheus.engine.agent_loop import LoopContext
+    from prometheus.engine.tool_context import bot_run_context
+
+    bots_dir = tmp_path / "bots"
+    manifest = create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "idbot",
+            model={"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+
+    class _MysteryOpaqueProvider:
+        async def stream_message(self, request: Any) -> Any:
+            if False:  # pragma: no cover
+                yield None
+
+    mystery = _MysteryOpaqueProvider()
+
+    # Explicit unattended=True refuses None provider and unidentified provider (naming its class).
+    with pytest.raises(BotPlanNotAllowedError, match="no live provider"):
+        assert_provider_matches_manifest(manifest, None, unattended=True)
+
+    with pytest.raises(BotPlanNotAllowedError) as exc_info:
+        assert_provider_matches_manifest(manifest, mystery, unattended=True)
+    assert "_MysteryOpaqueProvider" in str(exc_info.value)
+
+    # Implicitly via bot_run_context(..., unattended=True) also refuses and names it.
+    with bot_run_context(manifest.id, unattended=True):
+        with pytest.raises(BotPlanNotAllowedError) as exc_info2:
+            assert_provider_matches_manifest(manifest, mystery)
+        assert "_MysteryOpaqueProvider" in str(exc_info2.value)
+
+    # Wrapped inside _BotBudgetProviderProxy unwraps and still names the underlying class.
+    wrapped = _BotBudgetProviderProxy(mystery, manifest=manifest, spend_ledger=BotSpendLedger(), run_id="r1")
+    with pytest.raises(BotPlanNotAllowedError) as exc_info3:
+        assert_provider_matches_manifest(manifest, wrapped, unattended=True)
+    assert "_MysteryOpaqueProvider" in str(exc_info3.value)
+
+    # build_bot_loop_context(..., unattended=True) also refuses it fail-closed.
+    base_ctx = LoopContext(
+        provider=mystery,  # type: ignore[arg-type]
+        model="claude-sonnet-4-6",
+        system_prompt="owner",
+        max_tokens=512,
+        cwd=tmp_path,
+    )
+    with pytest.raises(BotPlanNotAllowedError) as exc_info4:
+        build_bot_loop_context(
+            base_ctx,
+            manifest,
+            session_id=manifest.session_id("unatt-1"),
+            effective_max_turns=3,
+            soul_text="helper",
+            unattended=True,
+        )
+    assert "_MysteryOpaqueProvider" in str(exc_info4.value)

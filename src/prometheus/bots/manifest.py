@@ -449,6 +449,11 @@ def _live_provider_identity(provider_obj: object) -> tuple[str, str | None, str 
     """Return ``(normalized_backend, plan_id, base_url)`` for a live provider object."""
     from prometheus.telemetry.cost import provider_plan_stamp
 
+    if getattr(provider_obj, "_is_bot_budget_proxy", False):
+        inner = getattr(provider_obj, "_provider", None)
+        if inner is not None:
+            provider_obj = inner
+
     p_id, p_plan = provider_plan_stamp(provider_obj)
     if not p_id:
         raw_name = getattr(provider_obj, "provider_name", None)
@@ -526,14 +531,40 @@ def assert_provider_unattended_eligible(provider_obj: object | None) -> None:
 def assert_provider_matches_manifest(
     manifest: BotManifest,
     provider_obj: object | None,
+    *,
+    unattended: bool = False,
 ) -> None:
-    """Verify the live provider actually serves ``manifest.model`` (backend, plan, base_url); refuse on mismatch."""
+    """Verify the live provider actually serves ``manifest.model`` (backend, plan, base_url); refuse on mismatch.
+
+    In unattended runs (``unattended=True`` or active ``RUN_UNATTENDED`` context), a live provider
+    whose backend cannot be positively identified is refused rather than silently passed.
+    """
+    from prometheus.engine.tool_context import is_unattended_run
+
     assert_provider_unattended_eligible(provider_obj)
+    effective_unattended = bool(unattended) or is_unattended_run()
     if provider_obj is None:
+        if effective_unattended:
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, "
+                f"but no live provider is configured (None); refusing unattended run"
+            )
         return
     declared_backend = normalize_backend_name(manifest.model.backend)
     live_backend, live_plan, live_url = _live_provider_identity(provider_obj)
-    # Allow explicit test stubs/fakes only when backend is stub/local or live_backend is empty & no mismatch.
+    if effective_unattended and not live_backend:
+        raw_obj = (
+            getattr(provider_obj, "_provider", provider_obj)
+            if getattr(provider_obj, "_is_bot_budget_proxy", False)
+            else provider_obj
+        )
+        provider_label = f"{type(raw_obj).__module__}.{type(raw_obj).__qualname__}"
+        raise BotPlanNotAllowedError(
+            f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, "
+            f"but active provider {provider_label!r} could not be identified; "
+            f"refusing unattended run on unidentified provider"
+        )
+    # Allow explicit test stubs only when backend is stub; otherwise enforce exact backend match.
     if live_backend and live_backend != "stub" and declared_backend != live_backend:
         # Allow openai_compatible to match any OpenAI-compat provider when explicit base_url matches.
         compat_match = (

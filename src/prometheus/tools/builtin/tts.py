@@ -89,11 +89,45 @@ class TTSTool(BaseTool):
         # it stays with the local engines; the remote speaks with tts.voice.
         notices: list[str] = []
         if arguments.engine is None:
+            from prometheus.engine.tool_context import (
+                active_bot_budget_meter,
+                is_bot_run_context,
+            )
             from prometheus.infra.voice_remote import remote_settings, synthesize_remote
 
             remote = remote_settings("tts")
-            if remote is not None and await synthesize_remote(remote, text, out_path, notices=notices):
-                return _noted(ToolResult(output=f"Audio saved to {out_path}"), notices)
+            if remote is not None:
+                meter = active_bot_budget_meter()
+                if is_bot_run_context() and meter is None:
+                    return ToolResult(
+                        output="TTS refused: bot budget meter unavailable for remote TTS",
+                        is_error=True,
+                    )
+                if meter is not None:
+                    # Fail closed on budget exhaustion or spend-ledger error BEFORE
+                    # contacting the remote TTS API (never fall through unbudgeted).
+                    try:
+                        meter.check_budget()
+                    except Exception as exc:  # noqa: BLE001
+                        return ToolResult(
+                            output=f"TTS refused: {exc}",
+                            is_error=True,
+                        )
+                    called_remote = False
+                    try:
+                        called_remote = True
+                        spoke = await synthesize_remote(remote, text, out_path, notices=notices)
+                    finally:
+                        if called_remote and hasattr(meter, "meter_tts_call"):
+                            meter.meter_tts_call(
+                                text=text,
+                                remote_url=remote.url,
+                                model=remote.model,
+                            )
+                    if spoke:
+                        return _noted(ToolResult(output=f"Audio saved to {out_path}"), notices)
+                elif await synthesize_remote(remote, text, out_path, notices=notices):
+                    return _noted(ToolResult(output=f"Audio saved to {out_path}"), notices)
         return _noted(await _speak_locally(arguments, text, out_path), notices)
 
 

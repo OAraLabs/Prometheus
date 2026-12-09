@@ -278,10 +278,47 @@ RUN_UNATTENDED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     default=False,
 )
 
+#: Active bot per-call budget proxy/meter for side-model calls (vision, remote TTS, summarizers), or ``None``.
+#: Set only during guarded bot runs; zero imports from ``prometheus.bots`` so boot import graph stays clean.
+RUN_BOT_BUDGET_METER: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "prometheus_run_bot_budget_meter",
+    default=None,
+)
+
 
 def is_unattended_run() -> bool:
     """True iff the current task is executing an unattended run (approvals fail closed)."""
     return bool(RUN_UNATTENDED.get())
+
+
+def active_bot_budget_meter() -> Any | None:
+    """Return the active bot per-call budget meter/proxy for the current run, or ``None``."""
+    return RUN_BOT_BUDGET_METER.get()
+
+
+def wrap_provider_for_bot_budget(provider: Any) -> Any:
+    """Wrap *provider* with the active bot budget proxy when inside a metered bot run."""
+    if provider is None:
+        return None
+    if getattr(provider, "_is_bot_budget_proxy", False):
+        return provider
+    meter = RUN_BOT_BUDGET_METER.get()
+    if meter is not None and hasattr(meter, "wrap_provider"):
+        return meter.wrap_provider(provider)
+    return provider
+
+
+@contextlib.contextmanager
+def bot_budget_meter_context(meter: Any) -> Iterator[None]:
+    """Bind *meter* as the active bot budget proxy for side-model calls in the enclosed block."""
+    tok = RUN_BOT_BUDGET_METER.set(meter)
+    try:
+        yield
+    finally:
+        try:
+            RUN_BOT_BUDGET_METER.reset(tok)
+        except ValueError:
+            RUN_BOT_BUDGET_METER.set(None)
 
 
 def active_bot_id() -> str | None:

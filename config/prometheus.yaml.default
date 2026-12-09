@@ -1972,3 +1972,8 @@ acp:
   # (A4-3) are not built yet. Design: docs/design/acp-gateway.md.
   agent:
     enabled: false
+
+# Declarative Bots (WP-X.48): wall-clock caps on guarded bot turns.
+bots:
+  unattended_run_timeout_seconds: 300
+  attended_run_timeout_seconds: 600

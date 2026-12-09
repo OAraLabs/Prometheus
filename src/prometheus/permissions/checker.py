@@ -747,6 +747,14 @@ def build_approval_card(
     return card
 
 
+GRANT_RUN_MODE_ATTENDED: str = "attended"
+GRANT_RUN_MODE_UNATTENDED: str = "unattended"
+VALID_GRANT_RUN_MODES: frozenset[str] = frozenset({
+    GRANT_RUN_MODE_ATTENDED,
+    GRANT_RUN_MODE_UNATTENDED,
+})
+
+
 @dataclass
 class Grant:
     """One remembered approval.
@@ -828,6 +836,11 @@ class Grant:
     # runs of the named bot, never to another bot or owner chats. Conversely,
     # an unscoped daemon grant (``bot_id=None``) NEVER applies to a bot run.
     bot_id: str | None = None
+    # Run-mode scoping: records whether this grant applies to attended runs only
+    # (``"attended"`` — default for all interactive approvals and pre-existing grants)
+    # or has been explicitly approved by the owner for scheduled/unattended bot runs
+    # (``"unattended"``). Unattended bot runs honor ONLY ``run_mode="unattended"``.
+    run_mode: str = GRANT_RUN_MODE_ATTENDED
 
     def __post_init__(self) -> None:
         # Generated here rather than at the call site so EVERY construction
@@ -837,6 +850,12 @@ class Grant:
             self.grant_id = uuid.uuid4().hex[:12]
         if not self.created_at:
             self.created_at = time.time()
+        if not isinstance(self.run_mode, str) or self.run_mode not in VALID_GRANT_RUN_MODES:
+            raise ValueError(
+                f"invalid grant run_mode {self.run_mode!r}; expected 'attended' or 'unattended'"
+            )
+        if self.run_mode == GRANT_RUN_MODE_UNATTENDED and not self.bot_id:
+            raise ValueError("unattended run_mode is only valid on bot-scoped grants")
 
     def matches(
         self,
@@ -936,6 +955,8 @@ class Grant:
                if self.kind == TOOL_TARGET_KIND else {}),
             **({"bot_id": self.bot_id}
                if self.bot_id else {}),
+            **({"run_mode": self.run_mode}
+               if (self.bot_id or self.run_mode != GRANT_RUN_MODE_ATTENDED) else {}),
         }
 
     @classmethod
@@ -989,6 +1010,16 @@ class Grant:
             if not isinstance(raw_bot_id, str) or not BOT_ID_PATTERN.fullmatch(raw_bot_id.strip()):
                 return None
             parsed_bot_id = raw_bot_id.strip()
+        # Run-mode scoping: existing grants without run_mode count as attended-only.
+        # Malformed run_mode values or unattended grants without bot_id fail closed (dropped).
+        parsed_run_mode = GRANT_RUN_MODE_ATTENDED
+        if "run_mode" in d:
+            raw_mode = d.get("run_mode")
+            if not isinstance(raw_mode, str) or raw_mode.strip() not in VALID_GRANT_RUN_MODES:
+                return None
+            parsed_run_mode = raw_mode.strip()
+        if parsed_run_mode == GRANT_RUN_MODE_UNATTENDED and parsed_bot_id is None:
+            return None
         # scope is hardcoded, not read: anything in the config file IS
         # persistent by definition, so a missing or stale value cannot mislabel it.
         return cls(
@@ -1014,6 +1045,7 @@ class Grant:
             ),
             args_digest=(str(d["args_digest"]) if kind == TOOL_TARGET_KIND else ""),
             bot_id=parsed_bot_id,
+            run_mode=parsed_run_mode,
         )
 
     def describe(self) -> str:
@@ -1088,7 +1120,8 @@ class Grant:
         else:  # pragma: no cover - kind is validated at construction
             what = f"{self.kind} {self.value}"
         bot_tag = f" [bot:{self.bot_id}]" if self.bot_id else ""
-        return f"{what}{bot_tag} — {duration}"
+        mode_tag = " [unattended]" if self.run_mode == GRANT_RUN_MODE_UNATTENDED else ""
+        return f"{what}{bot_tag}{mode_tag} — {duration}"
 
 
 
@@ -1784,9 +1817,11 @@ class SecurityGate:
             from prometheus.engine.tool_context import (
                 active_bot_id as _active_bot_id,
                 is_bot_run_context as _is_bot_run_context,
+                is_unattended_run as _is_unattended_run,
             )
 
             current_bot = _active_bot_id()
+            current_unattended = _is_unattended_run()
             # Fail closed: a malformed ``bot:`` session id never falls back to unscoped owner grants.
             grant_lookup_allowed = not (_is_bot_run_context() and current_bot is None)
             # ⚠ ONLY AN EXACT `computer_action` GRANT MAY SILENCE A DESKTOP
@@ -1794,10 +1829,15 @@ class SecurityGate:
             # `security.grants` still loads `kind: tool` rows — matched EVERY
             # call of it by name: any app, and even an extent this gate could
             # not assemble. For an ordinary tool nothing changes.
+            #
+            # Run-mode scoping: scheduled and other unattended runs honor ONLY
+            # grants explicitly marked ``run_mode == "unattended"``. Grants
+            # created in attended chats never apply to unattended runs.
             matched = next(
                 (g for g in self._grants
                  if grant_lookup_allowed
                  and g.bot_id == current_bot
+                 and (not current_unattended or g.run_mode == GRANT_RUN_MODE_UNATTENDED)
                  and g.kind != TOOL_TARGET_KIND
                  and (not is_computer or g.kind == COMPUTER_ACTION_KIND)
                  and g.matches(tool_name, file_path, command,
@@ -1814,6 +1854,7 @@ class SecurityGate:
                 covering = [
                     next((g for g in self._grants
                           if g.bot_id == current_bot
+                          and (not current_unattended or g.run_mode == GRANT_RUN_MODE_UNATTENDED)
                           and g.kind == TOOL_TARGET_KIND
                           and g.matches(tool_name, None, None, tool_target=t, tool_args_digest=tool_args_digest)),
                          None)
@@ -2151,6 +2192,66 @@ class SecurityGate:
 
     def list_grants(self) -> list[Grant]:
         return list(self._grants)
+
+    def set_grant_run_mode(
+        self,
+        grant_id: str,
+        *,
+        bot_id: str,
+        run_mode: str,
+        config_path: str | Path | None = None,
+    ) -> Grant | None:
+        """Update a bot-scoped grant's ``run_mode`` (``attended`` | ``unattended``) in memory and on disk.
+
+        Strictly matches ``grant.bot_id == bot_id`` so an owner grant or another bot's grant
+        can never be modified. Persists the updated entry in-place when ``scope == "persistent"``.
+        """
+        if not isinstance(bot_id, str) or not bot_id.strip():
+            raise ValueError("bot_id must be a non-empty string")
+        clean_bot_id = bot_id.strip()
+        if not isinstance(run_mode, str) or run_mode not in VALID_GRANT_RUN_MODES:
+            raise ValueError(
+                f"invalid grant run_mode {run_mode!r}; expected 'attended' or 'unattended'"
+            )
+        match = next(
+            (g for g in self._grants if g.grant_id == grant_id and g.bot_id == clean_bot_id),
+            None,
+        )
+        if match is None or not match.bot_id:
+            return None
+        if match.run_mode == run_mode:
+            return match
+        previous_mode = match.run_mode
+        match.run_mode = run_mode
+        if match.scope == "persistent":
+            cfg_target = Path(config_path or self._config_path or "").expanduser() if (config_path or self._config_path) else None
+            if cfg_target is not None and cfg_target.exists():
+                if not self._update_persisted_grant(match, config_path):
+                    match.run_mode = previous_mode
+                    raise OSError(f"failed to persist run_mode update for grant {match.grant_id!r}")
+        self._audit_log(
+            match.tool_name,
+            AuditDecision.ALLOW if run_mode == GRANT_RUN_MODE_UNATTENDED else AuditDecision.DENY,
+            f"Grant run_mode updated ({match.kind} {match.value or match.tool_name}, "
+            f"bot={clean_bot_id}, {previous_mode}->{run_mode}, id={match.grant_id})",
+            match.value,
+        )
+        return match
+
+    def _update_persisted_grant(
+        self, grant: Grant, config_path: str | Path | None = None
+    ) -> bool:
+        """Replace one persisted grant entry in ``security.grants`` by id."""
+
+        def _replace(grants: list) -> bool:
+            updated = False
+            for idx, entry in enumerate(grants):
+                if isinstance(entry, dict) and entry.get("id") == grant.grant_id:
+                    grants[idx] = grant.to_config_dict()
+                    updated = True
+            return updated
+
+        return self._rewrite_config_grants(_replace, config_path, grant)
 
     def remove_grant(
         self, grant_id: str, config_path: str | Path | None = None

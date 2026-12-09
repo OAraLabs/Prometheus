@@ -247,11 +247,16 @@ def derive_grant(
     """
     from pathlib import Path as _Path
 
+    from prometheus.engine.tool_context import is_unattended_run
     from prometheus.memory.session_kind import BOT_ID_PATTERN, bot_id_from_session, is_bot_session
-    from prometheus.permissions.checker import Grant, is_single_invocation
+    from prometheus.permissions.checker import (
+        GRANT_RUN_MODE_ATTENDED,
+        Grant,
+        is_single_invocation,
+    )
     from prometheus.permissions.computer_extent import COMPUTER_ACTION_KIND
 
-    if action.once_only:
+    if action.once_only or is_unattended_run():
         return None
     session_bot: str | None = None
     if is_bot_session(action.session_id):
@@ -305,6 +310,7 @@ def derive_grant(
             widened=False,
             scope=stored_scope_for(verb),
             bot_id=grant_bot_id,
+            run_mode=GRANT_RUN_MODE_ATTENDED,
         )
 
     if action.grant_tool_target:
@@ -323,6 +329,7 @@ def derive_grant(
             widened=False,
             scope=stored_scope_for(verb),
             bot_id=grant_bot_id,
+            run_mode=GRANT_RUN_MODE_ATTENDED,
         )
 
     if root:
@@ -336,6 +343,7 @@ def derive_grant(
             widened=True,
             scope=stored_scope_for(verb),
             bot_id=grant_bot_id,
+            run_mode=GRANT_RUN_MODE_ATTENDED,
         )
     if action.grant_file_path:
         # ⚠ resolve() RAISES on a symlink loop (RuntimeError) and can raise
@@ -373,6 +381,7 @@ def derive_grant(
             widened=bool(widen),
             scope=stored_scope_for(verb),
             bot_id=grant_bot_id,
+            run_mode=GRANT_RUN_MODE_ATTENDED,
         )
     if action.grant_command and is_single_invocation(action.grant_command):
         # A chained or substituting command is not offered: Grant.matches refuses it, so "always" would promise a
@@ -386,6 +395,7 @@ def derive_grant(
             granted_by=granted_by,
             scope=stored_scope_for(verb),
             bot_id=grant_bot_id,
+            run_mode=GRANT_RUN_MODE_ATTENDED,
         )
     # SPRINT-CONSENT Phase 1 — RULE 4 PRODUCES NO GRANT.
     #

@@ -22,8 +22,10 @@ import copy
 import dataclasses
 import json
 import logging
+import math
 import os
 import uuid
+from urllib.parse import urlsplit
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -129,7 +131,31 @@ _BOT_FORBIDDEN_TOOLS: frozenset[str] = frozenset(
     {"cron_create", "cron_list", "cron_delete", "sessions_spawn"}
 )
 _DEFAULT_UNATTENDED_RUN_TIMEOUT_SECONDS: float = 300.0
+_DEFAULT_ATTENDED_RUN_TIMEOUT_SECONDS: float = 600.0
+_MAX_BOT_RUN_TIMEOUT_SECONDS: float = 86400.0
 _CONSERVATIVE_CANCELLED_OUTPUT_TOKENS: int = 64
+_TTS_STANDARD_USD_PER_M_CHARS: float = 15.0
+_TTS_CONSERVATIVE_USD_PER_M_CHARS: float = 30.0
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _configured_run_timeout(config: Mapping[str, Any] | None, *, unattended: bool) -> float:
+    """Resolve the wall-clock cap for a bot run from ``bots.*_run_timeout_seconds``."""
+    bots_cfg = config.get("bots", {}) if isinstance(config, Mapping) else {}
+    if not isinstance(bots_cfg, Mapping):
+        bots_cfg = {}
+    if unattended:
+        raw = bots_cfg.get("unattended_run_timeout_seconds", 300)
+        fallback = _DEFAULT_UNATTENDED_RUN_TIMEOUT_SECONDS
+    else:
+        raw = bots_cfg.get("attended_run_timeout_seconds", 600)
+        fallback = _DEFAULT_ATTENDED_RUN_TIMEOUT_SECONDS
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return fallback
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        return fallback
+    return min(val, _MAX_BOT_RUN_TIMEOUT_SECONDS)
 
 
 def _estimate_request_input_tokens(request: Any) -> int:
@@ -157,13 +183,17 @@ def _estimate_request_input_tokens(request: Any) -> int:
 class _BotBudgetProviderProxy:
     """Per-call spend-enforcing proxy wrapping a bot's main and side-model providers.
 
-    Security invariants (Review #2 #4 & #6):
+    Security invariants:
     - Checks ``spend_ledger.check_budget(manifest)`` BEFORE every single model call (fail closed
       on budget exhaustion AND on any ledger/SQLite error).
     - Records usage per call inside ``finally`` (stamped at record time, NEVER run start time),
       including cancelled/errored rounds and providers that omit usage (conservative estimate).
     - Fails closed if writing to the spend ledger raises an error.
+    - Also serves as the active ``RUN_BOT_BUDGET_METER`` so side-model calls (vision, remote TTS,
+      compactor, summarizers) share the exact same per-call cap and spend ledger.
     """
+
+    _is_bot_budget_proxy: bool = True
 
     def __init__(
         self,
@@ -173,12 +203,14 @@ class _BotBudgetProviderProxy:
         spend_ledger: BotSpendLedger,
         run_id: str,
         now_provider: Callable[[], float | None] | None = None,
+        parent: _BotBudgetProviderProxy | None = None,
     ) -> None:
         self._provider = provider
         self._manifest = manifest
         self._spend_ledger = spend_ledger
         self._run_id = run_id
         self._now_provider = now_provider
+        self._parent = parent
         self.recorded_cost_usd: float = 0.0
         self.recorded_input_tokens: int = 0
         self.recorded_output_tokens: int = 0
@@ -190,6 +222,74 @@ class _BotBudgetProviderProxy:
     def _current_now(self) -> float | None:
         return self._now_provider() if self._now_provider is not None else None
 
+    def check_budget(self) -> None:
+        """Verify the bot's daily spend limit has not been exhausted (fails closed)."""
+        self._spend_ledger.check_budget(self._manifest, now=self._current_now())
+
+    def wrap_provider(self, provider: Any) -> Any:
+        """Return a budget-proxied provider sharing this turn's ledger and run_id (no double-wrap)."""
+        if provider is None or getattr(provider, "_is_bot_budget_proxy", False):
+            return provider
+        if provider is self._provider:
+            return self
+        root = self._parent if self._parent is not None else self
+        return _BotBudgetProviderProxy(
+            provider,
+            manifest=self._manifest,
+            spend_ledger=self._spend_ledger,
+            run_id=self._run_id,
+            now_provider=self._now_provider,
+            parent=root,
+        )
+
+    def _accumulate(self, *, cost_usd: float, input_tokens: int, output_tokens: int) -> None:
+        self.recorded_cost_usd += float(cost_usd)
+        self.recorded_input_tokens += max(0, int(input_tokens))
+        self.recorded_output_tokens += max(0, int(output_tokens))
+        self.calls_billed += 1
+        if self._parent is not None:
+            self._parent._accumulate(
+                cost_usd=cost_usd,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+
+    def meter_tts_call(
+        self,
+        *,
+        text: str,
+        remote_url: str,
+        model: str = "",
+    ) -> float:
+        """Record a remote TTS side-model call against the bot's daily spend ledger."""
+        host = (urlsplit((remote_url or "").strip()).hostname or "").lower()
+        char_count = max(1, len(text or ""))
+        if host in _LOOPBACK_HOSTS:
+            billing_mode = "local"
+            cost_usd = 0.0
+        else:
+            billing_mode = "api"
+            clean_model = (model or "").strip().lower()
+            if clean_model in ("tts-1", "gpt-4o-mini-tts"):
+                rate = _TTS_STANDARD_USD_PER_M_CHARS
+            else:
+                rate = _TTS_CONSERVATIVE_USD_PER_M_CHARS
+            cost_usd = (char_count * rate) / 1_000_000.0
+        self._spend_ledger.record_spend(
+            self._manifest.id,
+            cost_usd,
+            now=self._current_now(),
+            provider="tts_remote",
+            plan=self._manifest.model.plan,
+            model=model or "tts",
+            input_tokens=char_count,
+            output_tokens=0,
+            billing_mode=billing_mode,
+            run_id=self._run_id,
+        )
+        self._accumulate(cost_usd=cost_usd, input_tokens=char_count, output_tokens=0)
+        return cost_usd
+
     def _bill_call(
         self,
         *,
@@ -197,21 +297,24 @@ class _BotBudgetProviderProxy:
         input_tokens: int,
         output_tokens: int,
     ) -> float:
+        # Side-model child proxies let record_usage_row stamp provider/plan from the actual side provider_obj.
+        is_side_model = self._parent is not None
         cost = self._spend_ledger.record_usage_row(
             self._manifest.id,
             model=model or self._manifest.model.model or "",
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            provider=self._manifest.model.backend,
-            plan=self._manifest.model.plan,
+            provider=None if is_side_model else self._manifest.model.backend,
+            plan=None if is_side_model else self._manifest.model.plan,
             provider_obj=self._provider,
             run_id=self._run_id,
             now=self._current_now(),
         )
-        self.recorded_cost_usd += float(cost)
-        self.recorded_input_tokens += max(0, int(input_tokens))
-        self.recorded_output_tokens += max(0, int(output_tokens))
-        self.calls_billed += 1
+        self._accumulate(
+            cost_usd=float(cost),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
         return float(cost)
 
     async def stream_message(self, request: Any) -> AsyncIterator[Any]:
@@ -234,7 +337,7 @@ class _BotBudgetProviderProxy:
                     if in_t > 0 or out_t > 0:
                         reported_in += in_t
                         reported_out += out_t
-                ev_model = getattr(event, "model", None)
+                ev_model = getattr(event, "model", None) or getattr(event, "served_model", None)
                 if isinstance(ev_model, str) and ev_model:
                     req_model = ev_model
                 yield event
@@ -281,6 +384,7 @@ def _wrap_side_model_compactor(
     spend_ledger: BotSpendLedger,
     run_id: str,
     now_provider: Callable[[], float | None] | None = None,
+    parent: _BotBudgetProviderProxy | None = None,
 ) -> Any | None:
     """Wrap any side-model provider inside *compactor* with the budget proxy, or disable if unwrappable."""
     if compactor is None:
@@ -299,6 +403,7 @@ def _wrap_side_model_compactor(
                         spend_ledger=spend_ledger,
                         run_id=run_id,
                         now_provider=now_provider,
+                        parent=parent,
                     ),
                 )
                 return cloned
@@ -477,7 +582,7 @@ def build_bot_loop_context(
     """
     raw_provider = provider_override if provider_override is not None else getattr(base_ctx, "provider", None)
     assert_provider_unattended_eligible(raw_provider)
-    assert_provider_matches_manifest(manifest, raw_provider)
+    assert_provider_matches_manifest(manifest, raw_provider, unattended=unattended)
 
     mcp_server_configs = _mcp_server_configs_from(config, base_ctx=base_ctx)
     bot_prompt = (
@@ -498,14 +603,18 @@ def build_bot_loop_context(
     merged_meta["mcp_server_configs"] = mcp_server_configs
 
     effective_provider = raw_provider
+    budget_proxy: _BotBudgetProviderProxy | None = None
     if spend_ledger is not None and raw_provider is not None:
-        effective_provider = _BotBudgetProviderProxy(
+        budget_proxy = _BotBudgetProviderProxy(
             raw_provider,
             manifest=manifest,
             spend_ledger=spend_ledger,
             run_id=run_id or uuid.uuid4().hex,
             now_provider=now_provider,
         )
+        effective_provider = budget_proxy
+    if effective_provider is not None:
+        merged_meta["provider"] = effective_provider
 
     updates: dict[str, Any] = {
         "system_prompt": bot_prompt,
@@ -531,6 +640,7 @@ def build_bot_loop_context(
             spend_ledger=spend_ledger,
             run_id=run_id or uuid.uuid4().hex,
             now_provider=now_provider,
+            parent=budget_proxy,
         )
     if hasattr(base_ctx, "max_tool_iterations_cloud"):
         cloud_cap = getattr(base_ctx, "max_tool_iterations_cloud", None)
@@ -628,37 +738,43 @@ async def default_app_turn_executor(
         )
         partial_usage["billed_by_proxy"] = budget_proxy is not None
 
+    from contextlib import nullcontext
+
+    from prometheus.engine.tool_context import bot_budget_meter_context
+
+    meter_cm = bot_budget_meter_context(budget_proxy) if budget_proxy is not None else nullcontext()
     try:
-        async for event, usage in run_loop(
-            bot_ctx,
-            messages,
-            mode="agent",
-            session_id=session_id,
-            surface="bot",
-        ):
-            ev_name = type(event).__name__
-            if ev_name in ("AssistantTextDelta", "TextDelta"):
-                delta = getattr(event, "text", "") or ""
-                if delta:
-                    reply_chunks.append(delta)
-            elif ev_name == "AssistantTurnComplete":
-                text = getattr(event, "text", None) or getattr(event, "final_text", None) or ""
-                if not text:
-                    msg = getattr(event, "message", None)
-                    if msg is not None and hasattr(msg, "text"):
-                        text = msg.text or ""
-                if text:
-                    final_text = text
-                sm = getattr(event, "served_model", None)
-                if sm:
-                    served_model = str(sm)
-                in_t, out_t = _extract_usage_tokens(usage)
-                total_in += in_t
-                total_out += out_t
-                if partial_usage is not None:
-                    partial_usage["input_tokens"] = total_in
-                    partial_usage["output_tokens"] = total_out
-                    partial_usage["model"] = served_model
+        with meter_cm:
+            async for event, usage in run_loop(
+                bot_ctx,
+                messages,
+                mode="agent",
+                session_id=session_id,
+                surface="bot",
+            ):
+                ev_name = type(event).__name__
+                if ev_name in ("AssistantTextDelta", "TextDelta"):
+                    delta = getattr(event, "text", "") or ""
+                    if delta:
+                        reply_chunks.append(delta)
+                elif ev_name == "AssistantTurnComplete":
+                    text = getattr(event, "text", None) or getattr(event, "final_text", None) or ""
+                    if not text:
+                        msg = getattr(event, "message", None)
+                        if msg is not None and hasattr(msg, "text"):
+                            text = msg.text or ""
+                    if text:
+                        final_text = text
+                    sm = getattr(event, "served_model", None)
+                    if sm:
+                        served_model = str(sm)
+                    in_t, out_t = _extract_usage_tokens(usage)
+                    total_in += in_t
+                    total_out += out_t
+                    if partial_usage is not None:
+                        partial_usage["input_tokens"] = total_in
+                        partial_usage["output_tokens"] = total_out
+                        partial_usage["model"] = served_model
     finally:
         if session is not None and original_len is not None and hasattr(session, "persist_loop_result"):
             try:
@@ -840,13 +956,14 @@ class BotRunner:
         requested_max_turns: int | None = None,
         now: float | None = None,
         unattended: bool = True,
-        timeout_seconds: float | None = _DEFAULT_UNATTENDED_RUN_TIMEOUT_SECONDS,
+        timeout_seconds: float | None = None,
     ) -> BotTurnResult:
         """Run one guarded bot turn (manual run-now or routine) and persist real usage spend.
 
-        Defaults to ``unattended=True`` (approvals fail closed with zero wait and a wall-clock
-        timeout prevents a run from holding the per-bot lock indefinitely). Spend is stamped at
-        record time (``now=None`` unless an explicit clock override is supplied).
+        Defaults to ``unattended=True`` (approvals fail closed with zero wait). Both unattended
+        and attended manual runs enforce a configurable wall-clock cap (``bots.*_run_timeout_seconds``)
+        so a stalled run cannot hold the per-bot lock indefinitely. Spend is stamped at record time
+        (``now=None`` unless an explicit clock override is supplied).
         """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
@@ -858,6 +975,11 @@ class BotRunner:
             run_id = uuid.uuid4().hex
             delegated_by = f"bot_routine:{routine_id}" if routine_id else "owner"
             effective_unattended = True if routine_id else bool(unattended)
+            cfg = self._config_provider() or {}
+            if timeout_seconds is not None and timeout_seconds > 0:
+                effective_timeout = min(float(timeout_seconds), _MAX_BOT_RUN_TIMEOUT_SECONDS)
+            else:
+                effective_timeout = _configured_run_timeout(cfg, unattended=effective_unattended)
             partial_usage: dict[str, Any] = {
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -884,7 +1006,7 @@ class BotRunner:
                         partial_usage=partial_usage,
                         spend_ledger=self.spend_ledger,
                         run_id=run_id,
-                        config=self._config_provider() or {},
+                        config=cfg,
                         unattended=effective_unattended,
                         now_provider=now_fn,
                     )
@@ -905,10 +1027,7 @@ class BotRunner:
             bucket = self._track_task(manifest.id, child_task)
             execution: BotTurnExecution | None = None
             try:
-                if effective_unattended and timeout_seconds is not None and timeout_seconds > 0:
-                    execution = await asyncio.wait_for(child_task, timeout=timeout_seconds)
-                else:
-                    execution = await child_task
+                execution = await asyncio.wait_for(child_task, timeout=effective_timeout)
             except BaseException:
                 if not child_task.done():
                     child_task.cancel()
@@ -957,7 +1076,7 @@ class BotRunner:
         *,
         requested_max_turns: int | None = None,
         now: float | None = None,
-        timeout_seconds: float | None = _DEFAULT_UNATTENDED_RUN_TIMEOUT_SECONDS,
+        timeout_seconds: float | None = None,
     ) -> BotTurnResult:
         """Execute a declared routine for *bot_id* strictly unattended through :meth:`run_turn`."""
         manifest = self._resolve_manifest(bot_id)

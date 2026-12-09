@@ -5832,6 +5832,9 @@ def create_app(
                 "created_at": g.created_at,
                 "request_id": g.request_id,
                 "describes": g.describe(),
+                "run_mode": getattr(g, "run_mode", "attended") or "attended",
+                "applies_to_unattended": (getattr(g, "run_mode", "attended") or "attended") == "unattended",
+                **({"bot_id": g.bot_id} if getattr(g, "bot_id", None) else {}),
             }
             for g in gate.list_grants()
         ]
