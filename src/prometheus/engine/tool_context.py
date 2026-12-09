@@ -291,13 +291,26 @@ def is_unattended_run() -> bool:
     return bool(RUN_UNATTENDED.get())
 
 
+class BotBudgetMeterUnavailableError(RuntimeError):
+    """Raised when a model call runs in a bot context (or ``bot:*`` session) with no budget meter bound."""
+
+
 def active_bot_budget_meter() -> Any | None:
     """Return the active bot per-call budget meter/proxy for the current run, or ``None``."""
     return RUN_BOT_BUDGET_METER.get()
 
 
-def wrap_provider_for_bot_budget(provider: Any) -> Any:
-    """Wrap *provider* with the active bot budget proxy when inside a metered bot run."""
+def wrap_provider_for_bot_budget(
+    provider: Any,
+    *,
+    session_id: str | None = None,
+) -> Any:
+    """Wrap *provider* with the active bot budget proxy when inside a metered bot run.
+
+    Fails closed (raises :class:`BotBudgetMeterUnavailableError`) if called inside a bot run
+    context or for a ``bot:*`` session when no budget meter is bound and *provider* is not
+    already a bot budget proxy.
+    """
     if provider is None:
         return None
     if getattr(provider, "_is_bot_budget_proxy", False):
@@ -305,6 +318,15 @@ def wrap_provider_for_bot_budget(provider: Any) -> Any:
     meter = RUN_BOT_BUDGET_METER.get()
     if meter is not None and hasattr(meter, "wrap_provider"):
         return meter.wrap_provider(provider)
+    in_bot = is_bot_run_context()
+    if not in_bot and session_id:
+        from prometheus.memory.session_kind import is_bot_session
+
+        in_bot = is_bot_session(session_id)
+    if in_bot:
+        raise BotBudgetMeterUnavailableError(
+            "model call refused: bot budget meter unavailable"
+        )
     return provider
 
 

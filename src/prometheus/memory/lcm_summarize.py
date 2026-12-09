@@ -190,11 +190,18 @@ class LCMSummarizer:
                 from prometheus.telemetry.tracker import get_telemetry_handle
 
                 from prometheus.config.ephemeral import recorded_session_id
+                from prometheus.engine.tool_context import wrap_provider_for_bot_budget
 
+                # Bind/verify bot budget metering against the RAW session_id BEFORE
+                # recorded_session_id() blanks ephemeral sessions for telemetry privacy.
+                metered_provider = wrap_provider_for_bot_budget(
+                    self._provider,
+                    session_id=session_id,
+                )
                 envelope = LLMCallEnvelope("lcm_summarizer", telemetry=get_telemetry_handle())
                 full_text = ""
                 # The conversation being compacted, under the loop's rule.
-                async for event in envelope.stream(provider=self._provider, request=request,
+                async for event in envelope.stream(provider=metered_provider, request=request,
                                                    operation="summarize",
                                                    session_id=recorded_session_id(session_id)):
                     from prometheus.providers.base import (
@@ -230,6 +237,12 @@ class LCMSummarizer:
             except (LCMCircuitBreakerOpen, Paused):
                 raise
             except Exception as exc:
+                if type(exc).__name__ in (
+                    "BotBudgetExceededError",
+                    "BotBudgetMeterUnavailableError",
+                    "BotPlanNotAllowedError",
+                ):
+                    raise
                 last_error = exc
                 logger.warning(
                     "LCM summarization attempt %d/%d failed: %s",

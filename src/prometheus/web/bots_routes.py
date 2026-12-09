@@ -368,9 +368,33 @@ def register_bots_routes(
 
         return await runner.run_guarded_session_turn(bid, clean_sid, _inner)
 
+    def _make_bot_compaction_meter(bot_id: str) -> Any | None:
+        """Lazy factory returning a per-bot budget meter for background ``bot:*`` LCM compaction."""
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return None
+        import uuid as _uuid
+
+        from prometheus.bots.runner import _BotBudgetProviderProxy
+
+        reg, ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        if manifest is None or not manifest.enabled:
+            return None
+        return _BotBudgetProviderProxy(
+            None,
+            manifest=manifest,
+            spend_ledger=ledger,
+            run_id=f"compact-{_uuid.uuid4().hex[:12]}",
+        )
+
     app.state.run_bot_session_turn = _run_bot_session_turn
     app.state.start_bot_routine_scheduler = _ensure_scheduler_running
     app.state._bots_dir_resolver = _resolved_bots_dir
+    app.state.bot_budget_meter_factory = _make_bot_compaction_meter
+    for _attr in ("session_mgr", "session_manager"):
+        _sm = getattr(app.state, _attr, None)
+        if _sm is not None and hasattr(_sm, "bot_budget_meter_factory"):
+            _sm.bot_budget_meter_factory = _make_bot_compaction_meter
 
     def _roster_payload(*, reload_manifests: bool) -> dict[str, Any]:
         reg, ledger = _registry_and_ledger(reload_manifests=reload_manifests)
@@ -956,6 +980,15 @@ def attach_bridge(app: FastAPI, bridge: Any) -> None:
     hook = getattr(app.state, "run_bot_session_turn", None)
     if hook is not None:
         bridge.bot_session_runner = hook
+    meter_factory = getattr(app.state, "bot_budget_meter_factory", None)
+    if meter_factory is not None:
+        for _sm in (
+            getattr(bridge, "session_mgr", None),
+            getattr(app.state, "session_mgr", None),
+            getattr(app.state, "session_manager", None),
+        ):
+            if _sm is not None and hasattr(_sm, "bot_budget_meter_factory"):
+                _sm.bot_budget_meter_factory = meter_factory
 
     async def _on_startup() -> None:
         resolver = getattr(app.state, "_bots_dir_resolver", None)

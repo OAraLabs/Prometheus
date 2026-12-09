@@ -2796,3 +2796,262 @@ def test_unattended_run_refuses_unidentified_provider_naming_class(tmp_path: Pat
             unattended=True,
         )
     assert "_MysteryOpaqueProvider" in str(exc_info4.value)
+
+
+@pytest.mark.asyncio
+async def test_routine_lcm_compaction_metered_and_refused_when_exhausted_or_unmetered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LCM compaction on bot sessions runs under the bot's meter; unmetered bot calls fail closed."""
+    fastapi = pytest.importorskip("fastapi")
+
+    from prometheus.engine.agent_loop import LoopContext
+    from prometheus.engine.messages import ConversationMessage, TextBlock
+    from prometheus.engine.session import SessionManager
+    from prometheus.engine.tool_context import (
+        BotBudgetMeterUnavailableError,
+        bot_run_context,
+        wrap_provider_for_bot_budget,
+    )
+    from prometheus.learning.llm_envelope import LLMCallEnvelope
+    from prometheus.memory.lcm_engine import LCMEngine
+    from prometheus.memory.lcm_types import CompactionConfig
+    from prometheus.providers.base import (
+        ApiMessageCompleteEvent,
+        ApiMessageRequest,
+        ApiTextDeltaEvent,
+        UsageSnapshot,
+    )
+    from prometheus.web.bots_routes import attach_bridge, register_bots_routes
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    bots_dir = tmp_path / "bots"
+    manifest = create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "compactbot",
+            limits={"spend_daily_usd": 5.0, "max_turns_per_run": 3},
+            model={"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+            routines=[{"id": "nightly", "schedule": "*/5 * * * *", "prompt": "Summarize status " + ("x" * 240), "enabled": True}],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+
+    main_calls = 0
+    summarizer_calls = 0
+
+    class _MainBotProvider:
+        provider_name = "anthropic"
+        plan = "api"
+
+        async def stream_message(self, request: Any) -> Any:
+            nonlocal main_calls
+            main_calls += 1
+            text = "Status reply " + ("y" * 240)
+            yield ApiTextDeltaEvent(text=text)
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text=text)]),
+                stop_reason="end_turn",
+                usage=UsageSnapshot(input_tokens=500, output_tokens=200),
+                served_model="claude-sonnet-4-6",
+            )
+
+    class _SummarizerProvider:
+        provider_name = "anthropic"
+        plan = "api"
+
+        async def stream_message(self, request: Any) -> Any:
+            nonlocal summarizer_calls
+            summarizer_calls += 1
+            yield ApiTextDeltaEvent(text="Compacted routine summary.")
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text="Compacted routine summary.")]),
+                stop_reason="end_turn",
+                usage=UsageSnapshot(input_tokens=4_000, output_tokens=1_000),
+                served_model="claude-sonnet-4-6",
+            )
+
+    lcm_provider = _SummarizerProvider()
+    lcm_engine = LCMEngine(
+        lcm_provider,  # type: ignore[arg-type]
+        config=CompactionConfig(
+            context_threshold=60,
+            fresh_tail_count=2,
+            compaction_batch_size=2,
+            summary_model="claude-sonnet-4-6",
+        ),
+        db_path=tmp_path / "lcm.db",
+    )
+    session_mgr = SessionManager()
+    session_mgr.lcm_engine = lcm_engine
+
+    base_ctx = LoopContext(
+        provider=_MainBotProvider(),  # type: ignore[arg-type]
+        model="claude-sonnet-4-6",
+        system_prompt="owner",
+        max_tokens=512,
+        cwd=tmp_path,
+    )
+    bridge = SimpleNamespace(loop_context=base_ctx, session_mgr=session_mgr)
+
+    app = fastapi.FastAPI()
+    app.state.ws_bridge = bridge
+    # Use the real server.py attribute name (app.state.session_mgr) to verify register_bots_routes wires it directly.
+    app.state.session_mgr = session_mgr
+    ledger = BotSpendLedger(db_path=tmp_path / "data" / "compact_spend.db")
+    app.state.bot_spend_ledger = ledger
+    register_bots_routes(app, config_provider=lambda: {}, bots_dir=bots_dir)
+    assert callable(session_mgr.bot_budget_meter_factory)
+    attach_bridge(app, bridge)
+    assert callable(session_mgr.bot_budget_meter_factory)
+
+    reg = BotRegistry(bots_dir=bots_dir, env={"ANTHROPIC_API_KEY": "sk-test"})
+    reg.reload()
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=ledger,
+        env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+        app=app,
+    )
+
+    try:
+        # 1. Run routine occurrences until the persistent routine session crosses the LCM compaction threshold.
+        for _ in range(3):
+            await runner.run_routine(manifest.id, "nightly")
+
+        routine_sid = manifest.session_id("routine-nightly")
+        routine_session = session_mgr.get_or_create(routine_sid)
+        if routine_session._compaction_tasks:
+            await asyncio.gather(*list(routine_session._compaction_tasks), return_exceptions=True)
+
+        assert summarizer_calls >= 1
+        entries = ledger.recent_entries(manifest.id, limit=50)
+        # Main turns billed 500/200 tokens; summarizer billed 4000/1000 tokens -> distinct ledger row present!
+        assert any(e["input_tokens"] == 4_000 and e["output_tokens"] == 1_000 and e["usd"] > 0 for e in entries), entries
+
+        # 2. With daily budget exhausted, compaction is refused BEFORE calling the summarizer provider
+        #    and does NOT trip the shared LCM circuit breaker.
+        calls_before_cap = summarizer_calls
+        ledger.record_spend(manifest.id, manifest.limits.spend_daily_usd)
+        routine_session.add_user_message("Extra message after cap " + ("z" * 300))
+        if routine_session._compaction_tasks:
+            await asyncio.gather(*list(routine_session._compaction_tasks), return_exceptions=True)
+        assert summarizer_calls == calls_before_cap
+        assert lcm_engine._summarizer._consecutive_failures == 0
+
+        # 3. Bot chat path: add_user_message outside bot_run_context still compacts under bot_budget_meter_factory
+        #    and charges the bot's ledger!
+        chat_bot = create_bot(
+            bots_dir,
+            _base_bot_payload(
+                "chatbot",
+                limits={"spend_daily_usd": 5.0, "max_turns_per_run": 3},
+                model={"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+            ),
+            env={"ANTHROPIC_API_KEY": "sk-test"},
+        )
+        chat_session = session_mgr.get_or_create(chat_bot.session_id("web-1"))
+        calls_before_chat = summarizer_calls
+        for idx in range(5):
+            chat_session.add_user_message(f"Chat message {idx} " + ("w" * 240))
+            if chat_session._compaction_tasks:
+                await asyncio.gather(*list(chat_session._compaction_tasks), return_exceptions=True)
+        assert summarizer_calls > calls_before_chat
+        chat_entries = ledger.recent_entries(chat_bot.id, limit=20)
+        assert any(e["input_tokens"] == 4_000 and e["usd"] > 0 for e in chat_entries), chat_entries
+
+        # 4. Background task with bot_run_context (or bot:* session_id) and NO meter bound is REFUSED fail-closed!
+        unmetered_calls = 0
+
+        class _UnmeteredProbeProvider:
+            provider_name = "anthropic"
+            plan = "api"
+
+            async def stream_message(self, request: Any) -> Any:
+                nonlocal unmetered_calls
+                unmetered_calls += 1
+                yield ApiTextDeltaEvent(text="should never run")
+
+        raw_prov = _UnmeteredProbeProvider()
+        req = ApiMessageRequest(
+            model="claude-sonnet-4-6",
+            messages=[ConversationMessage(role="user", content=[TextBlock(text="hi")])],
+            max_tokens=64,
+        )
+
+        async def _bg_task_without_meter() -> None:
+            with pytest.raises(BotBudgetMeterUnavailableError):
+                wrap_provider_for_bot_budget(raw_prov)
+
+            env_raise = LLMCallEnvelope("bg_side", on_failure="raise")
+            with pytest.raises(BotBudgetMeterUnavailableError):
+                await env_raise.call(provider=raw_prov, model="claude-sonnet-4-6", prompt="hi")  # type: ignore[arg-type]
+
+            env_none = LLMCallEnvelope("bg_side", on_failure="return_none")
+            assert await env_none.call(provider=raw_prov, model="claude-sonnet-4-6", prompt="hi") is None  # type: ignore[arg-type]
+
+            with pytest.raises(BotBudgetMeterUnavailableError):
+                async for _ev in env_raise.stream(provider=raw_prov, request=req):  # type: ignore[arg-type]
+                    pass
+
+        with bot_run_context(manifest.id, unattended=True):
+            bg = asyncio.create_task(_bg_task_without_meter())
+        await bg
+        assert unmetered_calls == 0
+
+        # Also outside bot_run_context, a call naming a bot:* session_id with no meter is refused fail-closed.
+        with pytest.raises(BotBudgetMeterUnavailableError):
+            async for _ev in LLMCallEnvelope("lcm_summarizer").stream(
+                provider=raw_prov,  # type: ignore[arg-type]
+                request=req,
+                session_id="bot:compactbot:routine-nightly",
+            ):
+                pass
+        assert unmetered_calls == 0
+
+        # 5. Ephemeral bot:* session still refuses unmetered summarization even when recorded_session_id -> None.
+        from prometheus.memory.lcm_summarize import LCMSummarizer
+        from prometheus.memory.lcm_types import MessagePart
+
+        monkeypatch.setattr("prometheus.config.ephemeral.recorded_session_id", lambda _sid: None)
+        eph_summarizer = LCMSummarizer(raw_prov, model="claude-sonnet-4-6")  # type: ignore[arg-type]
+        with pytest.raises(BotBudgetMeterUnavailableError):
+            await eph_summarizer.summarize_messages(
+                [MessagePart(role="user", content="hi", session_id="bot:compactbot:ephemeral", turn_index=0)],
+                session_id="bot:compactbot:ephemeral",
+            )
+        assert unmetered_calls == 0
+        assert eph_summarizer._consecutive_failures == 0
+
+        # 6. Disabled bot compaction returns early in ChatSession._run_lcm_compaction without invoking maybe_compact.
+        disabled_bot = create_bot(
+            bots_dir,
+            _base_bot_payload("offbot", enabled=False),
+            env={"ANTHROPIC_API_KEY": "sk-test"},
+        )
+        calls_before_disabled = summarizer_calls
+        off_session = session_mgr.get_or_create(disabled_bot.session_id("web-1"))
+        for idx in range(5):
+            off_session.add_user_message(f"Off message {idx} " + ("q" * 240))
+            if off_session._compaction_tasks:
+                await asyncio.gather(*list(off_session._compaction_tasks), return_exceptions=True)
+        assert summarizer_calls == calls_before_disabled
+
+        # 7. Interactive-only subscription provider is refused by _BotBudgetProviderProxy.wrap_provider (B-5).
+        from prometheus.bots.manifest import BotPlanNotAllowedError
+        from prometheus.bots.runner import _BotBudgetProviderProxy
+
+        class _InteractiveSubProvider:
+            provider_name = "anthropic"
+            billing_mode = "subscription"
+
+        proxy_meter = _BotBudgetProviderProxy(
+            None,
+            manifest=manifest,
+            spend_ledger=ledger,
+            run_id="compact-b5",
+        )
+        with pytest.raises(BotPlanNotAllowedError):
+            proxy_meter.wrap_provider(_InteractiveSubProvider())
+    finally:
+        lcm_engine.close()

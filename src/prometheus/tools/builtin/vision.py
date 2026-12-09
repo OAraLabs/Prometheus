@@ -102,11 +102,18 @@ class VisionTool(BaseTool):
         # Build multimodal message for the provider
         # The provider must support OpenAI-style multimodal content blocks
         from prometheus.engine.tool_context import (
+            BotBudgetMeterUnavailableError,
             is_bot_run_context,
             wrap_provider_for_bot_budget,
         )
 
-        provider = wrap_provider_for_bot_budget(context.metadata.get("provider"))
+        try:
+            provider = wrap_provider_for_bot_budget(context.metadata.get("provider"))
+        except BotBudgetMeterUnavailableError as exc:
+            return ToolResult(
+                output=f"Vision refused: {exc}",
+                is_error=True,
+            )
         if provider is None:
             return ToolResult(
                 output=f"Image at {path.name}: {path.stat().st_size} bytes. "

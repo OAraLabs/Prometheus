@@ -1668,6 +1668,8 @@ async def test_b2_b3_owner_facts_invisible_to_isolated_bot_and_read_main_is_read
         captured: list[str] = []
 
         class _CapProvider:
+            _is_bot_budget_proxy = True
+
             async def stream_message(self, req: Any) -> Any:
                 captured.append(str(req.system_prompt or ""))
                 yield ApiTextDeltaEvent(text="ok")
@@ -1931,6 +1933,8 @@ async def test_review1_delta_exploits_closed_corrupt_memory_wiki_traversal_tasks
         bot_ctx_seen = False
 
         class _CapProv:
+            _is_bot_budget_proxy = True
+
             async def stream_message(self, req: Any) -> Any:
                 nonlocal bot_ctx_seen
                 bot_ctx_seen = is_bot_run_context()
@@ -2072,6 +2076,8 @@ async def test_review1_delta_exploits_closed_corrupt_memory_wiki_traversal_tasks
     seen_in_eph = False
 
     class _EphProv:
+        _is_bot_budget_proxy = True
+
         async def stream_message(self, req: Any) -> Any:
             nonlocal seen_in_eph
             seen_in_eph = is_bot_run_context()
@@ -2852,6 +2858,8 @@ async def test_blocking2_child_runs_and_cron_stay_confined_to_bot(
     child_turn = 0
 
     class _SubagentProbeProvider:
+        _is_bot_budget_proxy = True
+
         async def stream_message(self, req: Any) -> Any:
             nonlocal child_turn
             child_turn += 1
@@ -3044,6 +3052,8 @@ async def test_blocking2_child_runs_and_cron_stay_confined_to_bot(
     direct_observed: dict[str, Any] = {}
 
     class _DirectProbeProvider:
+        _is_bot_budget_proxy = True
+
         async def stream_message(self, req: Any) -> Any:
             direct_observed["run_session"] = RUN_SESSION.get()
             direct_observed["run_bot_id"] = RUN_BOT_ID.get()

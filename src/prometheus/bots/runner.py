@@ -227,9 +227,14 @@ class _BotBudgetProviderProxy:
         self._spend_ledger.check_budget(self._manifest, now=self._current_now())
 
     def wrap_provider(self, provider: Any) -> Any:
-        """Return a budget-proxied provider sharing this turn's ledger and run_id (no double-wrap)."""
+        """Return a budget-proxied provider sharing this turn's ledger and run_id (no double-wrap).
+
+        Verifies unattended eligibility (B-5) on every wrapped side-model provider so a bot can
+        never invoke an interactive-only subscription provider through side-model compaction/vision.
+        """
         if provider is None or getattr(provider, "_is_bot_budget_proxy", False):
             return provider
+        assert_provider_unattended_eligible(provider)
         if provider is self._provider:
             return self
         root = self._parent if self._parent is not None else self
@@ -695,7 +700,7 @@ async def default_app_turn_executor(
 
     session_mgr = getattr(bridge, "session_mgr", None) if bridge is not None else None
     if session_mgr is None:
-        session_mgr = getattr(app.state, "session_manager", None)
+        session_mgr = getattr(app.state, "session_mgr", None) or getattr(app.state, "session_manager", None)
 
     manifest.workspace.mkdir(parents=True, exist_ok=True)
     bot_ctx = build_bot_loop_context(
@@ -712,17 +717,9 @@ async def default_app_turn_executor(
         now_provider=now_provider,
     )
 
-    session = None
-    original_len: int | None = None
-    if session_mgr is not None:
-        if hasattr(session_mgr, "rehydrate_if_cold"):
-            session_mgr.rehydrate_if_cold(session_id)
-        session = session_mgr.get_or_create(session_id)
-        session.add_user_message(prompt)
-        messages = session.get_messages()
-        original_len = len(messages)
-    else:
-        messages = [{"role": "user", "content": prompt}]
+    from contextlib import nullcontext
+
+    from prometheus.engine.tool_context import bot_budget_meter_context
 
     reply_chunks: list[str] = []
     final_text = ""
@@ -738,13 +735,24 @@ async def default_app_turn_executor(
         )
         partial_usage["billed_by_proxy"] = budget_proxy is not None
 
-    from contextlib import nullcontext
-
-    from prometheus.engine.tool_context import bot_budget_meter_context
-
     meter_cm = bot_budget_meter_context(budget_proxy) if budget_proxy is not None else nullcontext()
-    try:
-        with meter_cm:
+    session = None
+    original_len: int | None = None
+    # Keep the bot budget meter bound across the ENTIRE turn — including add_user_message
+    # and persist_loop_result — so any background LCM compaction task scheduled by session
+    # ingestion inherits RUN_BOT_BUDGET_METER and bills this bot's ledger and cap.
+    with meter_cm:
+        if session_mgr is not None:
+            if hasattr(session_mgr, "rehydrate_if_cold"):
+                session_mgr.rehydrate_if_cold(session_id)
+            session = session_mgr.get_or_create(session_id)
+            session.add_user_message(prompt)
+            messages = session.get_messages()
+            original_len = len(messages)
+        else:
+            messages = [{"role": "user", "content": prompt}]
+
+        try:
             async for event, usage in run_loop(
                 bot_ctx,
                 messages,
@@ -775,17 +783,17 @@ async def default_app_turn_executor(
                         partial_usage["input_tokens"] = total_in
                         partial_usage["output_tokens"] = total_out
                         partial_usage["model"] = served_model
-    finally:
-        if session is not None and original_len is not None and hasattr(session, "persist_loop_result"):
-            try:
-                session.persist_loop_result(original_len)
-            except Exception:  # noqa: BLE001
-                log.debug("bot turn persist_loop_result failed for %s", session_id, exc_info=True)
-        if budget_proxy is not None and partial_usage is not None:
-            partial_usage["billed_by_proxy"] = budget_proxy.calls_billed > 0
-            partial_usage["proxy_cost_usd"] = budget_proxy.recorded_cost_usd
-            partial_usage["proxy_input_tokens"] = budget_proxy.recorded_input_tokens
-            partial_usage["proxy_output_tokens"] = budget_proxy.recorded_output_tokens
+        finally:
+            if session is not None and original_len is not None and hasattr(session, "persist_loop_result"):
+                try:
+                    session.persist_loop_result(original_len)
+                except Exception:  # noqa: BLE001
+                    log.debug("bot turn persist_loop_result failed for %s", session_id, exc_info=True)
+            if budget_proxy is not None and partial_usage is not None:
+                partial_usage["billed_by_proxy"] = budget_proxy.calls_billed > 0
+                partial_usage["proxy_cost_usd"] = budget_proxy.recorded_cost_usd
+                partial_usage["proxy_input_tokens"] = budget_proxy.recorded_input_tokens
+                partial_usage["proxy_output_tokens"] = budget_proxy.recorded_output_tokens
 
     reply = final_text or "".join(reply_chunks)
     if budget_proxy is not None:
