@@ -83,11 +83,17 @@ class BotConfirmationRequiredError(PermissionError):
         super().__init__(f"{code}: {'; '.join(reasons)}")
 
 
-class BotConfirmTokenStore:
-    """Short-lived, single-use HMAC confirmation tokens bound to ``(action, bot_id, reasons)``.
+def canonical_payload_digest(payload: Any) -> str:
+    """Return a deterministic SHA-256 hex digest over canonical JSON of *payload*."""
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
-    Prevents callers from skipping the power-widening / enable / purge diff by blindly sending
-    ``confirm: true`` on the very first request.
+
+class BotConfirmTokenStore:
+    """Short-lived, single-use HMAC confirmation tokens bound to ``(action, bot_id, reasons, payload_digest)``.
+
+    Binding the canonical payload digest ensures a confirmation token issued for one proposed
+    change (including manifest fields and soul text) cannot confirm a different payload.
     """
 
     def __init__(self, *, ttl_seconds: float = _DEFAULT_CONFIRM_TTL_SECONDS) -> None:
@@ -97,9 +103,21 @@ class BotConfirmTokenStore:
         # token -> (expires_at, expected_digest)
         self._tokens: dict[str, tuple[float, str]] = {}
 
-    def _digest(self, action: str, bot_id: str, reasons: list[str] | tuple[str, ...]) -> str:
+    def _digest(
+        self,
+        action: str,
+        bot_id: str,
+        reasons: list[str] | tuple[str, ...],
+        *,
+        payload_digest: str = "",
+    ) -> str:
         canonical = json.dumps(
-            {"action": action, "bot_id": bot_id, "reasons": sorted(str(r) for r in reasons)},
+            {
+                "action": action,
+                "bot_id": bot_id,
+                "reasons": sorted(str(r) for r in reasons),
+                "payload_digest": str(payload_digest),
+            },
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -116,10 +134,11 @@ class BotConfirmTokenStore:
         bot_id: str,
         reasons: list[str] | tuple[str, ...],
         *,
+        payload_digest: str = "",
         now: float | None = None,
     ) -> str:
         ts = time.monotonic() if now is None else float(now)
-        digest = self._digest(action, bot_id, reasons)
+        digest = self._digest(action, bot_id, reasons, payload_digest=payload_digest)
         nonce = secrets.token_hex(16)
         token = f"{nonce}.{digest[:24]}"
         with self._lock:
@@ -138,12 +157,13 @@ class BotConfirmTokenStore:
         action: str,
         bot_id: str,
         reasons: list[str] | tuple[str, ...],
+        payload_digest: str = "",
         now: float | None = None,
     ) -> bool:
         if not isinstance(token, str) or not token.strip():
             return False
         ts = time.monotonic() if now is None else float(now)
-        expected = self._digest(action, bot_id, reasons)
+        expected = self._digest(action, bot_id, reasons, payload_digest=payload_digest)
         with self._lock:
             self._prune_locked(ts)
             rec = self._tokens.get(token.strip())
@@ -640,6 +660,12 @@ def update_bot(
         )
         if reasons:
             if confirm_store is not None:
+                update_digest = canonical_payload_digest(
+                    {
+                        "manifest_yaml": serialize_manifest_yaml(updated),
+                        "soul_text": new_soul_text,
+                    }
+                )
                 if not (
                     confirm is True
                     and confirm_store.verify_and_consume(
@@ -647,9 +673,15 @@ def update_bot(
                         action="update",
                         bot_id=bot_id,
                         reasons=reasons,
+                        payload_digest=update_digest,
                     )
                 ):
-                    tok = confirm_store.issue("update", bot_id, reasons)
+                    tok = confirm_store.issue(
+                        "update",
+                        bot_id,
+                        reasons,
+                        payload_digest=update_digest,
+                    )
                     raise BotConfirmationRequiredError(
                         "power_widening_requires_confirm",
                         reasons,
@@ -702,6 +734,20 @@ def set_bot_enabled(
                 f"enabling bot {bot_id!r} activates unattended runs and {sum(1 for r in existing.routines if r.enabled)} enabled routine(s)"
             ]
             if confirm_store is not None:
+                try:
+                    existing_soul = resolve_bot_soul(
+                        existing,
+                        bot_root=_bot_dir if _bot_dir.is_dir() else None,
+                    )
+                except Exception:  # noqa: BLE001
+                    existing_soul = ""
+                enable_digest = canonical_payload_digest(
+                    {
+                        "manifest_yaml": serialize_manifest_yaml(existing),
+                        "soul_text": existing_soul,
+                        "enabled": True,
+                    }
+                )
                 if not (
                     confirm is True
                     and confirm_store.verify_and_consume(
@@ -709,9 +755,15 @@ def set_bot_enabled(
                         action="enable",
                         bot_id=bot_id,
                         reasons=reasons,
+                        payload_digest=enable_digest,
                     )
                 ):
-                    tok = confirm_store.issue("enable", bot_id, reasons)
+                    tok = confirm_store.issue(
+                        "enable",
+                        bot_id,
+                        reasons,
+                        payload_digest=enable_digest,
+                    )
                     raise BotConfirmationRequiredError(
                         "enable_requires_confirm",
                         reasons,
@@ -754,6 +806,13 @@ def delete_bot(
         if purge:
             reasons = [f"purge permanently deletes bot {bot_id!r}'s workspace and memory folder"]
             if confirm_store is not None:
+                purge_digest = canonical_payload_digest(
+                    {
+                        "bot_id": bot_id,
+                        "purge": True,
+                        "manifest_paths": sorted(str(p) for p in existing_paths),
+                    }
+                )
                 if not (
                     confirm is True
                     and confirm_store.verify_and_consume(
@@ -761,9 +820,15 @@ def delete_bot(
                         action="purge",
                         bot_id=bot_id,
                         reasons=reasons,
+                        payload_digest=purge_digest,
                     )
                 ):
-                    tok = confirm_store.issue("purge", bot_id, reasons)
+                    tok = confirm_store.issue(
+                        "purge",
+                        bot_id,
+                        reasons,
+                        payload_digest=purge_digest,
+                    )
                     raise BotConfirmationRequiredError(
                         "purge_requires_confirm",
                         reasons,

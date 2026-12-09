@@ -14,6 +14,7 @@ Routes:
 - ``POST   /api/bots/{bot_id}/disable`` — disable a bot manifest and cancel active runs
 - ``POST   /api/bots/{bot_id}/run``     — execute one guarded bot turn (manual prompt or declared routine)
 - ``DELETE /api/bots/{bot_id}/grants``  — revoke all remembered grants scoped strictly to ``bot_id``
+- ``PUT    /api/bots/{bot_id}/grants/{grant_id}/run-mode`` — set a bot grant's run mode (``attended`` | ``unattended``; confirm required for ``unattended``)
 
 All imports from :mod:`prometheus.bots` remain lazy inside functions so booting
 Prometheus without bots never imports ``prometheus.bots`` (WP-X.48 D3).
@@ -47,27 +48,31 @@ def _get_gate(app: FastAPI) -> Any | None:
     return getattr(app.state, "security_gate", None)
 
 
+def _serialize_grant(g: Any) -> dict[str, Any]:
+    run_mode = getattr(g, "run_mode", "attended") or "attended"
+    return {
+        "id": g.grant_id,
+        "kind": g.kind,
+        "value": g.value,
+        "tool": g.tool_name,
+        "scope": g.scope,
+        "bot_id": g.bot_id,
+        "run_mode": run_mode,
+        "applies_to_unattended": run_mode == "unattended",
+        "created_at": g.created_at,
+        "request_id": g.request_id,
+        "describes": g.describe(),
+    }
+
+
 def _bot_grants(gate: Any | None, bot_id: str) -> list[dict[str, Any]]:
     if gate is None or not hasattr(gate, "list_grants"):
         return []
-    out: list[dict[str, Any]] = []
-    for g in gate.list_grants():
-        if getattr(g, "bot_id", None) != bot_id:
-            continue
-        out.append(
-            {
-                "id": g.grant_id,
-                "kind": g.kind,
-                "value": g.value,
-                "tool": g.tool_name,
-                "scope": g.scope,
-                "bot_id": g.bot_id,
-                "created_at": g.created_at,
-                "request_id": g.request_id,
-                "describes": g.describe(),
-            }
-        )
-    return out
+    return [
+        _serialize_grant(g)
+        for g in gate.list_grants()
+        if getattr(g, "bot_id", None) == bot_id
+    ]
 
 
 def _has_bot_manifest_files(bots_dir: Path) -> bool:
@@ -301,13 +306,22 @@ def register_bots_routes(
                 if base_ctx is not None
                 else None
             )
+            from contextlib import nullcontext
+
+            from prometheus.engine.tool_context import bot_budget_meter_context
+
+            budget_meter: Any = None
             if bot_ctx is not None:
                 prov = getattr(bot_ctx, "provider", None)
                 is_proxied = prov is not None and hasattr(prov, "recorded_cost_usd") and hasattr(prov, "_provider")
+                if is_proxied:
+                    budget_meter = prov
                 partial_usage["model"] = str(getattr(bot_ctx, "model", "") or manifest.model.model or "")
                 partial_usage["provider_obj"] = getattr(prov, "_provider", prov) if is_proxied else prov
                 partial_usage["billed_by_proxy"] = False
-            result = await coro_factory(bot_ctx, partial_usage)
+            meter_cm = bot_budget_meter_context(budget_meter) if budget_meter is not None else nullcontext()
+            with meter_cm:
+                result = await coro_factory(bot_ctx, partial_usage)
             reply_text = ""
             usage = None
             if isinstance(result, tuple) and len(result) >= 2:
@@ -354,9 +368,33 @@ def register_bots_routes(
 
         return await runner.run_guarded_session_turn(bid, clean_sid, _inner)
 
+    def _make_bot_compaction_meter(bot_id: str) -> Any | None:
+        """Lazy factory returning a per-bot budget meter for background ``bot:*`` LCM compaction."""
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return None
+        import uuid as _uuid
+
+        from prometheus.bots.runner import _BotBudgetProviderProxy
+
+        reg, ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        if manifest is None or not manifest.enabled:
+            return None
+        return _BotBudgetProviderProxy(
+            None,
+            manifest=manifest,
+            spend_ledger=ledger,
+            run_id=f"compact-{_uuid.uuid4().hex[:12]}",
+        )
+
     app.state.run_bot_session_turn = _run_bot_session_turn
     app.state.start_bot_routine_scheduler = _ensure_scheduler_running
     app.state._bots_dir_resolver = _resolved_bots_dir
+    app.state.bot_budget_meter_factory = _make_bot_compaction_meter
+    for _attr in ("session_mgr", "session_manager"):
+        _sm = getattr(app.state, _attr, None)
+        if _sm is not None and hasattr(_sm, "bot_budget_meter_factory"):
+            _sm.bot_budget_meter_factory = _make_bot_compaction_meter
 
     def _roster_payload(*, reload_manifests: bool) -> dict[str, Any]:
         reg, ledger = _registry_and_ledger(reload_manifests=reload_manifests)
@@ -775,6 +813,11 @@ def register_bots_routes(
                 )
         except _pause.Paused as exc:
             return JSONResponse(status_code=423, content={"error": "paused", "detail": str(exc)})
+        except asyncio.TimeoutError:
+            return JSONResponse(
+                status_code=504,
+                content={"error": "timeout", "detail": f"bot {bot_id!r} run timed out"},
+            )
         except BotBudgetExceededError as exc:
             return JSONResponse(status_code=402, content={"error": "budget_exceeded", "detail": str(exc)})
         except BotPlanNotAllowedError as exc:
@@ -815,6 +858,118 @@ def register_bots_routes(
             "revoked_ids": revoked_ids,
         }
 
+    @app.put("/api/bots/{bot_id}/grants/{grant_id}/run-mode")
+    async def set_bot_grant_run_mode_route(bot_id: str, grant_id: str, request: Request) -> Any:
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        clean_grant_id = grant_id.strip() if isinstance(grant_id, str) else ""
+        if not clean_grant_id:
+            return JSONResponse(status_code=400, content={"error": "grant_id is required"})
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
+
+        unknown_keys = set(body.keys()) - {"run_mode", "confirm", "confirm_token"}
+        if unknown_keys:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"unknown key(s): {', '.join(sorted(str(k) for k in unknown_keys))}"},
+            )
+
+        run_mode = body.get("run_mode")
+        if not isinstance(run_mode, str) or run_mode not in ("attended", "unattended"):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "run_mode must be 'attended' or 'unattended'"},
+            )
+        raw_confirm = body.get("confirm", False)
+        if not isinstance(raw_confirm, bool):
+            return JSONResponse(status_code=400, content={"error": "confirm must be a boolean"})
+        raw_tok = body.get("confirm_token")
+        if raw_tok is not None and not isinstance(raw_tok, str):
+            return JSONResponse(status_code=400, content={"error": "confirm_token must be a string"})
+
+        gate = _get_gate(app)
+        if gate is None or not hasattr(gate, "list_grants"):
+            return JSONResponse(status_code=404, content={"error": "security gate unavailable"})
+        match = next(
+            (g for g in gate.list_grants() if g.grant_id == clean_grant_id and getattr(g, "bot_id", None) == bot_id),
+            None,
+        )
+        if match is None:
+            return JSONResponse(
+                status_code=404,
+                content={"error": f"unknown grant {clean_grant_id!r} for bot {bot_id!r}"},
+            )
+
+        current_mode = getattr(match, "run_mode", "attended") or "attended"
+        if run_mode == "unattended" and current_mode != "unattended":
+            from prometheus.bots import BotConfirmationRequiredError, canonical_payload_digest
+
+            reasons = [
+                f"allowing grant {match.grant_id!r} ({match.describe()}) to apply to scheduled and unattended runs of bot {bot_id!r}"
+            ]
+            digest = canonical_payload_digest(
+                {
+                    "bot_id": bot_id,
+                    "grant_id": match.grant_id,
+                    "kind": match.kind,
+                    "value": match.value,
+                    "tool": match.tool_name,
+                    "scope": match.scope,
+                    "args_digest": getattr(match, "args_digest", ""),
+                    "widened": getattr(match, "widened", None),
+                    "run_mode": "unattended",
+                }
+            )
+            store = _get_confirm_store()
+            if not (
+                raw_confirm is True
+                and store.verify_and_consume(
+                    raw_tok,
+                    action="grant_run_mode",
+                    bot_id=bot_id,
+                    reasons=reasons,
+                    payload_digest=digest,
+                )
+            ):
+                tok = store.issue(
+                    "grant_run_mode",
+                    bot_id,
+                    reasons,
+                    payload_digest=digest,
+                )
+                return _confirm_409(
+                    BotConfirmationRequiredError(
+                        "grant_unattended_requires_confirm",
+                        reasons,
+                        confirm_token=tok,
+                        expires_in_seconds=int(store._ttl),
+                    )
+                )
+
+        try:
+            updated = gate.set_grant_run_mode(
+                clean_grant_id,
+                bot_id=bot_id,
+                run_mode=run_mode,
+            )
+        except OSError as exc:
+            return JSONResponse(status_code=500, content={"error": str(exc)})
+        if updated is None:
+            return JSONResponse(
+                status_code=404,
+                content={"error": f"unknown grant {clean_grant_id!r} for bot {bot_id!r}"},
+            )
+        return {
+            "ok": True,
+            "bot_id": bot_id,
+            "grant": _serialize_grant(updated),
+        }
+
 
 def attach_bridge(app: FastAPI, bridge: Any) -> None:
     """Attach the lazy bot-session runner hook to *bridge* and wire lazy scheduler lifecycle.
@@ -825,6 +980,15 @@ def attach_bridge(app: FastAPI, bridge: Any) -> None:
     hook = getattr(app.state, "run_bot_session_turn", None)
     if hook is not None:
         bridge.bot_session_runner = hook
+    meter_factory = getattr(app.state, "bot_budget_meter_factory", None)
+    if meter_factory is not None:
+        for _sm in (
+            getattr(bridge, "session_mgr", None),
+            getattr(app.state, "session_mgr", None),
+            getattr(app.state, "session_manager", None),
+        ):
+            if _sm is not None and hasattr(_sm, "bot_budget_meter_factory"):
+                _sm.bot_budget_meter_factory = meter_factory
 
     async def _on_startup() -> None:
         resolver = getattr(app.state, "_bots_dir_resolver", None)

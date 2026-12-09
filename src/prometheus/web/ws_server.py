@@ -1335,7 +1335,12 @@ class WebSocketBridge:
                     filename,
                 )
 
-            desc = await self._describe_image(cached_path)
+            from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+            if _is_bot_session(session_id):
+                desc = await self._describe_image_for_bot(session_id, cached_path)
+            else:
+                desc = await self._describe_image(cached_path)
             if desc:
                 user_text = image_block(desc)
             else:
@@ -1529,6 +1534,31 @@ class WebSocketBridge:
             logger.warning("upload: refused to describe %r, which is outside the media cache", image_path)
             return None
         return await describe_image(str(resolved), provider=self._get_provider())
+
+    async def _describe_image_for_bot(self, session_id: str, image_path: str) -> str | None:
+        """Describe an uploaded image inside a bot session's budget proxy (never unmetered)."""
+        runner = getattr(self, "bot_session_runner", None)
+        if not callable(runner):
+            return None
+        from prometheus.gateway.media_cache import cached_image
+        from prometheus.gateway.media_services import describe_image
+
+        resolved = cached_image(image_path)
+        if resolved is None:
+            return None
+
+        async def _inner(bot_ctx: Any, _partial_usage: dict[str, Any]) -> tuple[str, Any]:
+            prov = getattr(bot_ctx, "provider", None) if bot_ctx is not None else None
+            text = await describe_image(str(resolved), provider=prov)
+            return text or "", None
+
+        try:
+            res = await runner(session_id, self.loop_context, _inner)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("upload: bot vision analysis refused/failed for %s: %s", session_id, exc)
+            return None
+        text = res[0] if isinstance(res, tuple) and res else ""
+        return str(text) or None
 
     def _get_provider(self):
         """The model provider for vision analysis, off the loop context.

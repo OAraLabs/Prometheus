@@ -122,7 +122,14 @@ class LCMCompactor:
                 # Pause everything (engine/pause.py): stop here; the batches stay uncompacted for the next pass.
                 logger.info("Prometheus is paused -- stopping compaction for session %s", session_id)
                 return result
-            except Exception:
+            except Exception as exc:
+                if type(exc).__name__ in (
+                    "BotBudgetExceededError",
+                    "BotBudgetMeterUnavailableError",
+                    "BotPlanNotAllowedError",
+                ):
+                    logger.info("Bot compaction stopped for session %s: %s", session_id, exc)
+                    return result
                 logger.exception(
                     "Failed to summarize batch of %d messages in session %s",
                     len(batch),
@@ -141,6 +148,15 @@ class LCMCompactor:
             logger.warning("Circuit breaker open during cascade -- skipping")
         except Paused:
             logger.info("Prometheus is paused -- skipping the cascade for session %s", session_id)
+        except Exception as exc:
+            if type(exc).__name__ in (
+                "BotBudgetExceededError",
+                "BotBudgetMeterUnavailableError",
+                "BotPlanNotAllowedError",
+            ):
+                logger.info("Bot compaction cascade stopped for session %s: %s", session_id, exc)
+            else:
+                raise
 
         # Compute tokens saved.
         tokens_after = sum(

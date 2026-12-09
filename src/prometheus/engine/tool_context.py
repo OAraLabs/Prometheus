@@ -278,10 +278,69 @@ RUN_UNATTENDED: contextvars.ContextVar[bool] = contextvars.ContextVar(
     default=False,
 )
 
+#: Active bot per-call budget proxy/meter for side-model calls (vision, remote TTS, summarizers), or ``None``.
+#: Set only during guarded bot runs; zero imports from ``prometheus.bots`` so boot import graph stays clean.
+RUN_BOT_BUDGET_METER: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "prometheus_run_bot_budget_meter",
+    default=None,
+)
+
 
 def is_unattended_run() -> bool:
     """True iff the current task is executing an unattended run (approvals fail closed)."""
     return bool(RUN_UNATTENDED.get())
+
+
+class BotBudgetMeterUnavailableError(RuntimeError):
+    """Raised when a model call runs in a bot context (or ``bot:*`` session) with no budget meter bound."""
+
+
+def active_bot_budget_meter() -> Any | None:
+    """Return the active bot per-call budget meter/proxy for the current run, or ``None``."""
+    return RUN_BOT_BUDGET_METER.get()
+
+
+def wrap_provider_for_bot_budget(
+    provider: Any,
+    *,
+    session_id: str | None = None,
+) -> Any:
+    """Wrap *provider* with the active bot budget proxy when inside a metered bot run.
+
+    Fails closed (raises :class:`BotBudgetMeterUnavailableError`) if called inside a bot run
+    context or for a ``bot:*`` session when no budget meter is bound and *provider* is not
+    already a bot budget proxy.
+    """
+    if provider is None:
+        return None
+    if getattr(provider, "_is_bot_budget_proxy", False):
+        return provider
+    meter = RUN_BOT_BUDGET_METER.get()
+    if meter is not None and hasattr(meter, "wrap_provider"):
+        return meter.wrap_provider(provider)
+    in_bot = is_bot_run_context()
+    if not in_bot and session_id:
+        from prometheus.memory.session_kind import is_bot_session
+
+        in_bot = is_bot_session(session_id)
+    if in_bot:
+        raise BotBudgetMeterUnavailableError(
+            "model call refused: bot budget meter unavailable"
+        )
+    return provider
+
+
+@contextlib.contextmanager
+def bot_budget_meter_context(meter: Any) -> Iterator[None]:
+    """Bind *meter* as the active bot budget proxy for side-model calls in the enclosed block."""
+    tok = RUN_BOT_BUDGET_METER.set(meter)
+    try:
+        yield
+    finally:
+        try:
+            RUN_BOT_BUDGET_METER.reset(tok)
+        except ValueError:
+            RUN_BOT_BUDGET_METER.set(None)
 
 
 def active_bot_id() -> str | None:

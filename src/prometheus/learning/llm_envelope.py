@@ -273,6 +273,10 @@ class LLMCallEnvelope:
         # curator, synthesis). Not a failure of the call, so no silent_failures row; the caller's own policy decides
         # what it gets back.
         from prometheus.engine import pause as _pause
+        from prometheus.engine.tool_context import (
+            BotBudgetMeterUnavailableError,
+            wrap_provider_for_bot_budget,
+        )
 
         if (_paused := _pause.current()) is not None:
             log.info("%s.%s: not called, Prometheus is paused", self._subsystem, operation)
@@ -282,6 +286,15 @@ class LLMCallEnvelope:
                 return None
             return LLMCallResult(text="", error=_pause.Paused(_paused), duration_ms=0.0)
 
+        try:
+            provider = wrap_provider_for_bot_budget(provider, session_id=session_id)
+        except BotBudgetMeterUnavailableError as exc:
+            log.warning("%s.%s: %s", self._subsystem, operation, exc)
+            if self._on_failure == "raise":
+                raise
+            if self._on_failure == "return_none":
+                return None
+            return LLMCallResult(text="", error=exc, duration_ms=0.0)
         started = time.time()
         text_parts: list[str] = []
         usage = None
@@ -380,6 +393,10 @@ class LLMCallEnvelope:
         if (_paused := _pause.current()) is not None:
             log.info("%s.%s: not called, Prometheus is paused", self._subsystem, operation)
             raise _pause.Paused(_paused)
+
+        from prometheus.engine.tool_context import wrap_provider_for_bot_budget
+
+        provider = wrap_provider_for_bot_budget(provider, session_id=session_id)
 
         # Effective thinking flag — record what was actually sent.
         # ApiMessageRequest.suppress_thinking (None = provider default)
