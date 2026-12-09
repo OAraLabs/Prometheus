@@ -216,6 +216,10 @@ class _BotBudgetProviderProxy:
         self.recorded_output_tokens: int = 0
         self.calls_billed: int = 0
 
+    @property
+    def bot_id(self) -> str:
+        return self._manifest.id
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
 
@@ -738,6 +742,7 @@ async def default_app_turn_executor(
     meter_cm = bot_budget_meter_context(budget_proxy) if budget_proxy is not None else nullcontext()
     session = None
     original_len: int | None = None
+    pre_compaction_tasks: set[Any] = set()
     # Keep the bot budget meter bound across the ENTIRE turn — including add_user_message
     # and persist_loop_result — so any background LCM compaction task scheduled by session
     # ingestion inherits RUN_BOT_BUDGET_METER and bills this bot's ledger and cap.
@@ -746,6 +751,7 @@ async def default_app_turn_executor(
             if hasattr(session_mgr, "rehydrate_if_cold"):
                 session_mgr.rehydrate_if_cold(session_id)
             session = session_mgr.get_or_create(session_id)
+            pre_compaction_tasks = set(getattr(session, "_compaction_tasks", ()) or ())
             session.add_user_message(prompt)
             messages = session.get_messages()
             original_len = len(messages)
@@ -789,6 +795,25 @@ async def default_app_turn_executor(
                     session.persist_loop_result(original_len)
                 except Exception:  # noqa: BLE001
                     log.debug("bot turn persist_loop_result failed for %s", session_id, exc_info=True)
+            # Settle any LCM compaction tasks scheduled during this turn before snapshotting
+            # proxy_cost_usd so late compaction spend is included in the turn's reported cost.
+            if session is not None and budget_proxy is not None:
+                cur_task = asyncio.current_task()
+                if cur_task is None or cur_task.cancelling() == 0:
+                    pending_compactions = [
+                        t
+                        for t in list(getattr(session, "_compaction_tasks", ()) or ())
+                        if t not in pre_compaction_tasks and not t.done()
+                    ]
+                    if pending_compactions:
+                        try:
+                            await asyncio.wait(pending_compactions, timeout=30.0)
+                        except Exception:  # noqa: BLE001
+                            log.debug(
+                                "bot turn compaction settle failed for %s",
+                                session_id,
+                                exc_info=True,
+                            )
             if budget_proxy is not None and partial_usage is not None:
                 partial_usage["billed_by_proxy"] = budget_proxy.calls_billed > 0
                 partial_usage["proxy_cost_usd"] = budget_proxy.recorded_cost_usd

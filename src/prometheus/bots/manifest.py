@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from prometheus.engine.tool_context import BotGuardRefusalError
 from prometheus.memory.session_kind import BOT_ID_PATTERN, bot_session_id
 from prometheus.permissions.critical import CriticalRules
 from prometheus.providers.plans import (
@@ -111,7 +112,7 @@ class BotManifestError(ValueError):
     """Raised when a bot manifest violates schema or security invariants."""
 
 
-class BotPlanNotAllowedError(BotManifestError):
+class BotPlanNotAllowedError(BotManifestError, BotGuardRefusalError):
     """Raised when a bot attempts to use an interactive-only model plan (B-5)."""
 
 

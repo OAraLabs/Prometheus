@@ -3055,3 +3055,203 @@ async def test_routine_lcm_compaction_metered_and_refused_when_exhausted_or_unme
             proxy_meter.wrap_provider(_InteractiveSubProvider())
     finally:
         lcm_engine.close()
+
+
+@pytest.mark.asyncio
+async def test_compaction_meter_bot_id_match_isinstance_errors_and_late_compaction_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compaction requires matching bot_id meter, refuses via BotGuardRefusalError isinstance, and includes late compaction cost in proxy_cost_usd."""
+    fastapi = pytest.importorskip("fastapi")
+
+    from prometheus.bots.manifest import BotPlanNotAllowedError
+    from prometheus.bots.runner import _BotBudgetProviderProxy
+    from prometheus.bots.runtime import BotBudgetExceededError
+    from prometheus.engine.agent_loop import LoopContext
+    from prometheus.engine.messages import ConversationMessage, TextBlock
+    from prometheus.engine.session import SessionManager
+    from prometheus.engine.tool_context import (
+        BotBudgetMeterUnavailableError,
+        BotGuardRefusalError,
+        bot_budget_meter_context,
+        bot_run_context,
+        wrap_provider_for_bot_budget,
+    )
+    from prometheus.memory.lcm_engine import LCMEngine
+    from prometheus.memory.lcm_summarize import LCMSummarizer
+    from prometheus.memory.lcm_types import CompactionConfig, MessagePart
+    from prometheus.providers.base import (
+        ApiMessageCompleteEvent,
+        ApiTextDeltaEvent,
+        UsageSnapshot,
+    )
+    from prometheus.web.bots_routes import attach_bridge, register_bots_routes
+
+    # 1. All bot refusal exceptions share BotGuardRefusalError (matched via isinstance, not class name).
+    assert issubclass(BotBudgetExceededError, BotGuardRefusalError)
+    assert issubclass(BotBudgetMeterUnavailableError, BotGuardRefusalError)
+    assert issubclass(BotPlanNotAllowedError, BotGuardRefusalError)
+
+    class _CustomBotRefusal(BotGuardRefusalError):
+        pass
+
+    custom_calls = 0
+
+    class _RefusingProv:
+        _is_bot_budget_proxy = True
+
+        async def stream_message(self, request: Any) -> Any:
+            nonlocal custom_calls
+            custom_calls += 1
+            raise _CustomBotRefusal("custom subclass refusal")
+            if False:  # pragma: no cover
+                yield None
+
+    custom_sum = LCMSummarizer(_RefusingProv(), model="claude-sonnet-4-6")  # type: ignore[arg-type]
+    with pytest.raises(_CustomBotRefusal):
+        await custom_sum.summarize_messages(
+            [MessagePart(role="user", content="hello", session_id="owner", turn_index=0)],
+            session_id="owner",
+        )
+    assert custom_calls == 1  # no retries
+    assert custom_sum._consecutive_failures == 0  # did not trip breaker
+
+    # 2. Cross-bot meter mismatch: bot B's meter bound while compacting bot A's session MUST bill A (not B).
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    bots_dir = tmp_path / "bots"
+    bot_a = create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "bota",
+            limits={"spend_daily_usd": 5.0, "max_turns_per_run": 3},
+            model={"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+            routines=[{"id": "r1", "schedule": "*/5 * * * *", "prompt": "Turn " + ("a" * 240), "enabled": True}],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    bot_b = create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "botb",
+            limits={"spend_daily_usd": 5.0, "max_turns_per_run": 3},
+            model={"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+
+    summarizer_calls = 0
+
+    class _SlowSummarizerProvider:
+        provider_name = "anthropic"
+        plan = "api"
+
+        async def stream_message(self, request: Any) -> Any:
+            nonlocal summarizer_calls
+            await asyncio.sleep(0.05)
+            summarizer_calls += 1
+            yield ApiTextDeltaEvent(text="Delayed summary.")
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text="Delayed summary.")]),
+                stop_reason="end_turn",
+                usage=UsageSnapshot(input_tokens=4_000, output_tokens=1_000),
+                served_model="claude-sonnet-4-6",
+            )
+
+    class _MainProv:
+        provider_name = "anthropic"
+        plan = "api"
+
+        async def stream_message(self, request: Any) -> Any:
+            text = "Reply " + ("r" * 240)
+            yield ApiTextDeltaEvent(text=text)
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text=text)]),
+                stop_reason="end_turn",
+                usage=UsageSnapshot(input_tokens=500, output_tokens=200),
+                served_model="claude-sonnet-4-6",
+            )
+
+    lcm_engine = LCMEngine(
+        _SlowSummarizerProvider(),  # type: ignore[arg-type]
+        config=CompactionConfig(
+            context_threshold=60,
+            fresh_tail_count=2,
+            compaction_batch_size=2,
+            summary_model="claude-sonnet-4-6",
+        ),
+        db_path=tmp_path / "nits_lcm.db",
+    )
+    session_mgr = SessionManager()
+    session_mgr.lcm_engine = lcm_engine
+
+    base_ctx = LoopContext(
+        provider=_MainProv(),  # type: ignore[arg-type]
+        model="claude-sonnet-4-6",
+        system_prompt="owner",
+        max_tokens=512,
+        cwd=tmp_path,
+    )
+    bridge = SimpleNamespace(loop_context=base_ctx, session_mgr=session_mgr)
+    app = fastapi.FastAPI()
+    app.state.ws_bridge = bridge
+    app.state.session_mgr = session_mgr
+    ledger = BotSpendLedger(db_path=tmp_path / "data" / "nits_spend.db")
+    app.state.bot_spend_ledger = ledger
+    register_bots_routes(app, config_provider=lambda: {}, bots_dir=bots_dir)
+    attach_bridge(app, bridge)
+
+    try:
+        meter_b = _BotBudgetProviderProxy(
+            None,
+            manifest=bot_b,
+            spend_ledger=ledger,
+            run_id="wrong-bot-b",
+        )
+        # Envelope-level guard also rejects bot B's meter for bot A's session.
+        with bot_run_context(bot_b.id, unattended=True), bot_budget_meter_context(meter_b):
+            with pytest.raises(BotBudgetMeterUnavailableError, match="does not match"):
+                wrap_provider_for_bot_budget(_MainProv(), session_id=bot_a.session_id("chat"))
+
+        # Compaction on bot A's session while bot B's meter is bound falls back to factory -> bills A, 0 on B!
+        sess_a = session_mgr.get_or_create(bot_a.session_id("cross-check"))
+        with bot_run_context(bot_b.id, unattended=True), bot_budget_meter_context(meter_b):
+            for idx in range(5):
+                sess_a.add_user_message(f"Msg {idx} " + ("m" * 240))
+                if sess_a._compaction_tasks:
+                    await asyncio.gather(*list(sess_a._compaction_tasks), return_exceptions=True)
+        assert ledger.spent_today(bot_a.id) > 0.0
+        assert ledger.spent_today(bot_b.id) == 0.0
+        assert ledger.recent_entries(bot_b.id) == []
+
+        # Without a factory, cross-bot mismatch refuses compaction completely (0 new summarizer calls).
+        calls_before_nofactory = summarizer_calls
+        sess_a.set_bot_budget_meter_factory(None)
+        with bot_run_context(bot_b.id, unattended=True), bot_budget_meter_context(meter_b):
+            sess_a.add_user_message("Extra " + ("e" * 300))
+            if sess_a._compaction_tasks:
+                await asyncio.gather(*list(sess_a._compaction_tasks), return_exceptions=True)
+        assert summarizer_calls == calls_before_nofactory
+        assert ledger.spent_today(bot_b.id) == 0.0
+
+        # 3. Late compaction cost is settled and accounted in BotTurnResult.cost_usd / proxy_cost_usd.
+        reg = BotRegistry(bots_dir=bots_dir, env={"ANTHROPIC_API_KEY": "sk-test"})
+        reg.reload()
+        runner = BotRunner(
+            registry=reg,
+            spend_ledger=ledger,
+            env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+            app=app,
+        )
+        compaction_turn_matched = False
+        for _ in range(3):
+            spent_before = ledger.spent_today(bot_a.id)
+            calls_before = summarizer_calls
+            res = await runner.run_routine(bot_a.id, "r1")
+            spent_delta = ledger.spent_today(bot_a.id) - spent_before
+            if summarizer_calls > calls_before:
+                # Reported turn cost includes BOTH the main turn AND the delayed compaction call!
+                assert res.cost_usd == pytest.approx(spent_delta, rel=1e-4)
+                compaction_turn_matched = True
+        assert compaction_turn_matched is True
+    finally:
+        lcm_engine.close()
