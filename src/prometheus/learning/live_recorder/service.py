@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import shutil
 import time
 from pathlib import Path
@@ -108,7 +109,9 @@ class LiveRecorderService:
         a skill), ``rejected`` (quality gate or verifier refused it), or ``error``
         (pipeline failure).
         """
-        recording_id = f"rec-{int(time.time())}-{abs(hash(str(metadata))) % 10000:04d}"
+        # Random, so two uploads in the same second never share a folder: a failed or rejected upload removes its
+        # own folder, and must never remove another recording's.
+        recording_id = f"rec-{int(time.time())}-{secrets.token_hex(8)}"
         rec_dir = self._recordings_dir / recording_id
         try:
             result = await self._process_upload(events, metadata, screenshots, recording_id, rec_dir)

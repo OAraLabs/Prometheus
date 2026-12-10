@@ -903,12 +903,14 @@ class WebSocketBridge:
         # `null` and an unlisted page are refused. An extension origin is never allowed here: its one route is the
         # REST upload. The page the daemon itself serves (the dashboard on web.api_port) is let in without being
         # listed (web/cors.own_ui_origin).
+        # /acp is for the `prometheus acp` editor shim, which sends no Origin: ANY Origin there is refused, a
+        # listed one and the daemon's own dashboard included.
         origin = _handshake_origin(websocket)
-        if origin is not None and not (
-            self._cors_policy().allows(origin, "/ws")
-            or self._is_own_ui_origin(websocket, origin)
+        if origin is not None and (
+            self._is_acp_path(websocket)
+            or not (self._cors_policy().allows(origin, "/ws") or self._is_own_ui_origin(websocket, origin))
         ):
-            logger.warning("refused a WebSocket handshake from a web page: Origin %r is not in web.cors",
+            logger.warning("refused a WebSocket handshake from a web page: Origin %r is not allowed on this path",
                            origin[:100])
             try:
                 await websocket.close(code=WS_CLOSE_ORIGIN_REFUSED, reason="origin not allowed")

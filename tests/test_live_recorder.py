@@ -259,6 +259,27 @@ async def test_service_rejects_gate_failure(tmp_path: Path, creator: SkillCreato
     assert not list((tmp_path / "auto").glob("*.md"))
 
 
+async def test_a_rejected_upload_in_the_same_second_never_removes_another_recordings_archive(
+    tmp_path: Path, creator: SkillCreator, monkeypatch: pytest.MonkeyPatch,
+):
+    """The recording id is random, not time + a hash of the metadata: a rejected upload removes only its own folder,
+    even when it arrives in the same second with the same metadata as a draft."""
+    from prometheus.learning.live_recorder import service as service_mod
+    from prometheus.learning.skill_drafts import SkillDraftStore
+
+    monkeypatch.setattr(service_mod.time, "time", lambda: 1_700_000_000.0)
+    service = LiveRecorderService(creator, recordings_dir=tmp_path / "recordings",
+                                  draft_store=SkillDraftStore(tmp_path / "drafts"))
+    meta = {"startUrl": METADATA["start_url"], "duration": 6000}
+    kept = await service.handle_upload(_recording_events(), dict(meta))
+    assert kept["status"] == "draft"
+    rejected = await service.handle_upload(_recording_events()[:1], dict(meta))
+    assert rejected["status"] == "rejected"
+    assert (tmp_path / "recordings" / kept["recording_id"] / "events.json").exists()
+    ids = {kept["recording_id"], (await service.handle_upload(_recording_events(), dict(meta)))["recording_id"]}
+    assert len(ids) == 2
+
+
 async def test_service_never_reloads_the_registry(tmp_path: Path, creator: SkillCreator):
     from prometheus.learning.skill_drafts import SkillDraftStore
 

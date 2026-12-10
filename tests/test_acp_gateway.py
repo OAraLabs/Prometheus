@@ -577,3 +577,36 @@ async def test_malformed_replay_from_does_not_mutate_workspace(world, tmp_path):
     assert resp["error"]["code"] == -32602
     assert world.lcm.get_session_workspace(sid) == str(orig_dir.resolve())
     await ws.close()
+
+
+# ── /acp refuses every web page (an Origin), listed or the daemon's own ──────────────────────────────────
+
+
+async def test_acp_refuses_any_origin_listed_or_own_and_no_origin_is_unchanged(tmp_path):
+    from prometheus.web.ws_server import WS_CLOSE_ORIGIN_REFUSED
+
+    listed = "http://localhost:5173"
+    w = World(tmp_path, config={**ACP_ON, "web": {"cors": {"allowed_origins": [listed]}}})
+    w.port = await w.start()
+    try:
+        for origin in (listed, "http://localhost:8005", "http://127.0.0.1:8005", "null", "https://evil.example"):
+            ws = await websockets.connect(uri(w), additional_headers={"Origin": origin})
+            try:
+                # refused at the handshake, before the auth frame: nothing is ever sent to the page
+                with pytest.raises(ConnectionClosed) as exc:
+                    await asyncio.wait_for(ws.recv(), timeout=6.0)
+                assert close_code(exc.value) == WS_CLOSE_ORIGIN_REFUSED, origin
+            finally:
+                await ws.close()
+        # the listed origin still reaches the bridge path; /acp is the only path it is refused on
+        bridge = await websockets.connect(f"ws://127.0.0.1:{w.port}", additional_headers={"Origin": listed})
+        try:
+            await bridge.send(json.dumps({"type": "auth", "token": GLOBAL}))
+            assert json.loads(await asyncio.wait_for(bridge.recv(), timeout=6.0))["type"] == "connected"
+        finally:
+            await bridge.close()
+        # no Origin (the editor shim): unchanged
+        ws = await connect(w, w.client_a["token"])
+        await ws.close()
+    finally:
+        await w.bridge.stop()
