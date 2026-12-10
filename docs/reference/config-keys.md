@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **521** of
+Every key in `config/prometheus.yaml.default` — **526** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -339,6 +339,8 @@ none either — the key is documented so its absence is visible.
 | `sentinel.confidence_decay_rate` | `0.05` |
 | `sentinel.digest_lookback_hours` | `24` |
 | `sentinel.nudge_cooldown_minutes` | `60` |
+| `sentinel.wiki_synthesis_enabled` | `False` |
+| `sentinel.wiki_synthesis_max_pages` | `3` |
 | `memory` | *(section)* |
 | `memory.extraction` | *(section)* |
 | `memory.extraction.enabled` | `True` |
@@ -347,6 +349,9 @@ none either — the key is documented so its absence is visible.
 | `memory.recall.max_facts` | `6` |
 | `memory.recall.max_chars` | `900` |
 | `memory.recall.min_confidence` | `0.6` |
+| `memory.recall.brain_passive_enabled` | `False` |
+| `memory.recall.brain_max_chars` | `1800` |
+| `memory.recall.brain_timeout_s` | `0.25` |
 | `web` | *(section)* |
 | `web.enabled` | `True` |
 | `web.api_port` | `8005` |
