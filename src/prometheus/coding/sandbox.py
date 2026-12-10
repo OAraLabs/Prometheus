@@ -761,7 +761,8 @@ def docker_available() -> bool:
             timeout=10,
         )
         return result.returncode == 0
-    except (FileNotFoundError, OSError):
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        # A daemon that does not answer `docker info` in time is not reachable.
         return False
 
 
