@@ -211,8 +211,10 @@ def test_the_enum_is_built_with_the_description_once_per_run(tmp_path: Path, mon
     assert len(calls) == 1
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def search():
+    # Function scope, so the suite's per-test config and data dirs apply: a module-scoped registry was built before
+    # them and picked up the skills installed on the machine running the tests (an `obsidian` skill outranked it).
     from prometheus.__main__ import create_tool_registry
 
     reg = create_tool_registry({})

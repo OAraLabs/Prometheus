@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -535,8 +536,12 @@ def library_path_problem(
     *,
     home: Path | None = None,
     prometheus_dir: Path | None = None,
+    floor_entries: Iterable[str] | None = None,
 ) -> str | None:
     """Why *path* (resolved, links followed) may not be a reference library, or None.
+
+    *floor_entries* is the read floor to check against (default: ``safe_fs.read_floor_entries()`` as it is now).
+    A caller on a hot path passes the list it already holds, so the compiled deny plan is reused.
 
     Refused: the filesystem root, the home folder and anything above it; a credentials, key, browser or
     Prometheus-state tree (``_FORBIDDEN_HOME_TREES``, ``_FORBIDDEN_SYSTEM_TREES``, the Prometheus config
@@ -566,7 +571,7 @@ def library_path_problem(
     from prometheus.security import safe_fs
     from prometheus.security.path_guard import denying_entry
 
-    entry = denying_entry(resolved, safe_fs.read_floor_entries())
+    entry = denying_entry(resolved, safe_fs.read_floor_entries() if floor_entries is None else floor_entries)
     if entry is not None:
         return f"Prometheus never reads it for a tool ({entry})"
     return None

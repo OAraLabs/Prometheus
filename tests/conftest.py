@@ -47,6 +47,23 @@ def _tripwire_reset():
 
 
 @pytest.fixture(autouse=True)
+def _process_read_floor_reset():
+    """Each test starts from the process read floor it found, and leaves it that way.
+
+    ``safe_fs.register_read_floor`` is process-wide: every SecurityGate a test builds adds its floor, and with a
+    per-test config dir those entries are new each time. Left alone the list grew through the suite (thousands of
+    entries by the vault tests), and every reader that compiles it (``path_guard._plan``) took seconds per call:
+    the suite ran about twice as long on CI.
+    """
+    from prometheus.security import safe_fs
+
+    saved = list(safe_fs._read_floor)
+    yield
+    safe_fs._read_floor[:] = saved
+    safe_fs._identity_cache = None
+
+
+@pytest.fixture(autouse=True)
 def _isolated_state_dirs(tmp_path, monkeypatch):
     """Point ALL live-state roots at per-test tmp dirs.
 

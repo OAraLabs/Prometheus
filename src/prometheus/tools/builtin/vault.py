@@ -362,7 +362,7 @@ def _require_root(root: Path | None = None, *, label: str | None = None) -> Path
             target, f"it resolves to {resolved}, which Prometheus never reads for a tool ({entry})")
     # The same check a `libraries:` entry gets at start-up, for every root: `vault.root` and
     # PROMETHEUS_VAULT skip that one, and a library's folder can change after it.
-    problem = library_path_problem(resolved)
+    problem = library_path_problem(resolved, floor_entries=_floor_entries())
     if problem is not None:
         raise VaultRootUnavailable(target, f"it resolves to {resolved}: {problem}")
     identity = (st.st_dev, st.st_ino)
