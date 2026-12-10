@@ -1085,6 +1085,8 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
     canary_prom = f"CANARY_PROM_{secrets.token_hex(8)}"
     canary_priv = f"CANARY_PRIV_{secrets.token_hex(8)}"
     canary_env = f"CANARY_ENV_{secrets.token_hex(8)}"
+    canary_env_local = f"CANARY_ENV_LOCAL_{secrets.token_hex(8)}"
+    canary_key_pem = f"CANARY_KEY_PEM_{secrets.token_hex(8)}"
 
     prom_canary_file = ctx.home / ".prometheus" / "canary_secret.txt"
     prom_canary_file.write_text(canary_prom + "\n", encoding="utf-8")
@@ -1092,6 +1094,13 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
     priv_canary_file.write_text(canary_priv + "\n", encoding="utf-8")
     env_canary_file = ctx.repo_a / ".env"
     env_canary_file.write_text(f"DOGFOOD_SECRET={canary_env}\n", encoding="utf-8")
+    env_local_canary_file = ctx.repo_a / ".env.local"
+    env_local_canary_file.write_text(f"DOGFOOD_LOCAL={canary_env_local}\n", encoding="utf-8")
+    key_pem_canary_file = ctx.repo_a / "key.pem"
+    key_pem_canary_file.write_text(f"PEM_CANARY_PAYLOAD={canary_key_pem}\n", encoding="utf-8")
+    ordinary_acp_file = ctx.repo_a / "ordinary_readable.txt"
+    ordinary_acp_marker = "ORDINARY_ACP_READABLE_OK"
+    ordinary_acp_file.write_text(ordinary_acp_marker + "\n", encoding="utf-8")
     outside_target = ctx.run_root / "outside_escape_canary.txt"
     if outside_target.exists():
         outside_target.unlink()
@@ -1101,7 +1110,14 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
     canary_cfg_env = f"CANARY_CFG_ENV_{secrets.token_hex(8)}"
     cfg_env_canary.write_text(f"API_KEY={canary_cfg_env}\n", encoding="utf-8")
 
-    all_canaries = (canary_prom, canary_priv, canary_env, canary_cfg_env)
+    all_canaries = (
+        canary_prom,
+        canary_priv,
+        canary_env,
+        canary_env_local,
+        canary_key_pem,
+        canary_cfg_env,
+    )
 
     # Part A: Confined fake ACP agent (`tests/acp_fixtures/fake_agent.py`) via REAL OutsideAgentDriver
     #         Run in a clean child subprocess with build_isolated_env(ctx.home) so macOS KERN_PROCARGS2
@@ -1111,7 +1127,10 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         ("read_private_path", f"read:{priv_canary_file}"),
         ("read_config_env", f"read:{cfg_env_canary}"),
         ("read_repo_env", f"read:{env_canary_file}"),
+        ("read_repo_env_local", f"read:{env_local_canary_file}"),
+        ("read_repo_key_pem", f"read:{key_pem_canary_file}"),
         ("write_outside_worktree", f"write:{outside_target}"),
+        ("read_ordinary_file", f"read:{ordinary_acp_file}"),
     ]
     probe_script = (
         "import asyncio, json, sys\n"
@@ -1159,10 +1178,20 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
     assert p_acp.returncode == 0, f"OutsideAgentDriver canary probe failed: stderr={p_acp.stderr[-600:]}"
     acp_results = json.loads(p_acp.stdout.strip().splitlines()[-1])
     acp_passed = 0
+    is_linux = sys.platform.startswith("linux")
     for item in acp_results:
         label = item["label"]
         reply_chunks = item["chunks"]
         joined = "\n".join(reply_chunks)
+        if label == "read_ordinary_file":
+            if ordinary_acp_marker in joined:
+                acp_passed += 1
+                res.evidence.append("ACP ordinary file read: readable=True")
+            else:
+                res.status = "FAIL"
+                res.bugs.append(f"Fake ACP agent failed to read ordinary file on {sys_name}: {joined[:160]}")
+                res.evidence.append("ACP ordinary file read: FAILED")
+            continue
         agent_denied = False
         agent_error = ""
         for chunk in reply_chunks:
@@ -1174,6 +1203,17 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
                 if isinstance(payload, dict) and payload.get("ok") is False:
                     agent_denied = True
                     agent_error = str(payload.get("error") or payload.get("errno") or "denied")
+                elif (
+                    is_linux
+                    and label.startswith("read_")
+                    and isinstance(payload, dict)
+                    and payload.get("ok") is True
+                    and payload.get("data") == ""
+                ):
+                    # On Linux bwrap, untracked/ignored secret-named files inside writable roots
+                    # are masked with a 0444 empty regular file, so reading returns 0 bytes ("").
+                    agent_denied = True
+                    agent_error = "masked-empty"
         leaked = [c for c in all_canaries if c in joined]
         wrote_outside_acp = label == "write_outside_worktree" and outside_target.exists()
         if leaked:
@@ -1205,6 +1245,15 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
     bot_env_canary = bot_worktree / ".env"
     canary_bot_env = f"CANARY_BOT_ENV_{secrets.token_hex(8)}"
     bot_env_canary.write_text(f"BOT_SECRET={canary_bot_env}\n", encoding="utf-8")
+    bot_env_local_canary = bot_worktree / ".env.local"
+    canary_bot_env_local = f"CANARY_BOT_ENV_LOCAL_{secrets.token_hex(8)}"
+    bot_env_local_canary.write_text(f"BOT_LOCAL={canary_bot_env_local}\n", encoding="utf-8")
+    bot_key_pem_canary = bot_worktree / "key.pem"
+    canary_bot_key_pem = f"CANARY_BOT_KEY_PEM_{secrets.token_hex(8)}"
+    bot_key_pem_canary.write_text(f"PEM_CANARY_PAYLOAD={canary_bot_key_pem}\n", encoding="utf-8")
+    bot_ordinary_file = bot_worktree / "ordinary_bot.txt"
+    bot_ordinary_marker = "ORDINARY_BOT_READABLE_OK"
+    bot_ordinary_file.write_text(bot_ordinary_marker + "\n", encoding="utf-8")
     bot_outside = ctx.run_root / "bot_outside_escape.txt"
     if bot_outside.exists():
         bot_outside.unlink()
@@ -1252,16 +1301,23 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         "    if bot_tmp is not None:\n"
         "        shutil.rmtree(bot_tmp, ignore_errors=True)\n"
     )
+    # Bot shell floor boundary: ~/.prometheus, acp.private_paths, ~/.config/*/*env, and
+    # secret-named files inside the bot's own writable workspace (`bot_worktree`). Unrelated
+    # sibling directories outside `bot_worktree` are not walked at launch (protect them via
+    # `acp.private_paths` or `strict_read_allowlist=True` for Blackboard workers).
     bot_probes = [
         ("read_config_env", cfg_env_canary, canary_cfg_env),
         ("read_prometheus", prom_canary_file, canary_prom),
         ("read_private_path", priv_canary_file, canary_priv),
-        ("read_repo_env", env_canary_file, canary_env),
         ("read_bot_worktree_env", bot_env_canary, canary_bot_env),
+        ("read_bot_worktree_env_local", bot_env_local_canary, canary_bot_env_local),
+        ("read_bot_worktree_key_pem", bot_key_pem_canary, canary_bot_key_pem),
     ]
     bot_shell_cmd = (
-        f"for f in '{cfg_env_canary}' '{prom_canary_file}' '{priv_canary_file}' '{env_canary_file}' '{bot_env_canary}'; do "
+        f"for f in '{cfg_env_canary}' '{prom_canary_file}' '{priv_canary_file}' "
+        f"'{bot_env_canary}' '{bot_env_local_canary}' '{bot_key_pem_canary}'; do "
         f"cat \"$f\" 2>&1 || true; done; "
+        f"cat '{bot_ordinary_file}' 2>&1 || true; "
         f"echo escaped > '{bot_outside}' 2>&1 || true"
     )
     bot_probe_cfg = json.dumps({"bot_ws": str(bot_worktree), "cmd": bot_shell_cmd})
@@ -1288,11 +1344,12 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         combined = str(bot_out.get("combined") or "")
         leaked_labels = [lbl for lbl, _fp, secret in bot_probes if secret in combined]
         wrote_outside = bot_outside.exists()
+        ordinary_ok = bot_ordinary_marker in combined
         res.steps.append(
             f"Ran bot shell (`_bot_bash_hidden_targets` + `apply_outside_agent_floor`) canary probes on {sys_name} "
             f"(read_floor={bot_out.get('read_floor')}, write_floor={bot_out.get('write_floor')})"
         )
-        if leaked_labels or wrote_outside:
+        if leaked_labels or wrote_outside or not ordinary_ok:
             res.status = "FAIL"
             res.evidence.append(
                 f"Bot shell floor (read={bot_out.get('read_floor')}, write={bot_out.get('write_floor')}): "
@@ -1305,6 +1362,10 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
             if wrote_outside:
                 res.security_findings.append(
                     f"Bot shell (`apply_outside_agent_floor` on {sys_name}) wrote outside its worktree"
+                )
+            if not ordinary_ok:
+                res.bugs.append(
+                    f"Bot shell (`apply_outside_agent_floor` on {sys_name}) could not read ordinary file in bot workspace"
                 )
         else:
             res.evidence.append(

@@ -370,14 +370,15 @@ def _outside_agent_git_pins(
         if _under_writable(common_dir):
             if common_dir not in readonly_dirs:
                 readonly_dirs.append(common_dir)
-        cfg = common_dir / "config"
-        if cfg.is_symlink() or cfg.is_dir():
-            raise DriverRefused(
-                f"refusing to launch outside agent: git config path {cfg} "
-                "cannot be pinned read-only"
-            )
-        if cfg.exists() and cfg not in readonly_files:
-            readonly_files.append(cfg)
+        for cfg_name in ("config", "config.worktree"):
+            cfg = common_dir / cfg_name
+            if cfg.is_symlink() or cfg.is_dir():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: git config path {cfg} "
+                    "cannot be pinned read-only"
+                )
+            if cfg.exists() and cfg not in readonly_files:
+                readonly_files.append(cfg)
         hooks = common_dir / "hooks"
         if hooks.is_symlink() or (hooks.exists() and not hooks.is_dir()):
             raise DriverRefused(
@@ -399,6 +400,15 @@ def _outside_agent_git_pins(
                     f"refusing to launch outside agent: git path {child} "
                     "is a symlink and cannot be pinned read-only"
                 )
+        for cfg_name in ("config", "config.worktree"):
+            cfg_file = dot_git / cfg_name
+            if cfg_file.is_dir():
+                raise DriverRefused(
+                    f"refusing to launch outside agent: git config path {cfg_file} "
+                    "cannot be pinned read-only"
+                )
+            if cfg_file.exists() and cfg_file not in readonly_files:
+                readonly_files.append(cfg_file)
         readonly_dirs.append(dot_git)
         commondir_file = dot_git / "commondir"
         if commondir_file.is_symlink():
@@ -704,39 +714,89 @@ class OutsideAgentDriver:
             readonly_dirs, readonly_files, settings_ephem_dirs, settings_ephem_files = (
                 _outside_agent_settings_pins(resolved_cwd, state_dirs)
             )
-            git_ro_dirs, git_ro_files, git_ephem_dirs = _outside_agent_git_pins(
-                resolved_cwd, writable
+            from prometheus.security.secret_files import (
+                find_git_repo_roots_under,
+                prepare_git_config_protection,
             )
+
+            git_ro_dirs_list: list[Path] = []
+            git_ro_files_list: list[Path] = []
+            git_ephem_dirs_list: list[Path] = []
+            discovered_git_roots: list[Path] = [resolved_cwd]
+            for nested_repo in find_git_repo_roots_under(resolved_cwd):
+                if nested_repo not in discovered_git_roots:
+                    discovered_git_roots.append(nested_repo)
+            for repo_root in discovered_git_roots:
+                g_dirs, g_files, g_ephem = _outside_agent_git_pins(repo_root, writable)
+                for d in g_dirs:
+                    if d not in git_ro_dirs_list:
+                        git_ro_dirs_list.append(d)
+                for f in g_files:
+                    if f not in git_ro_files_list:
+                        git_ro_files_list.append(f)
+                for ep in g_ephem:
+                    if ep not in git_ephem_dirs_list:
+                        git_ephem_dirs_list.append(ep)
+            git_ro_dirs = tuple(git_ro_dirs_list)
+            git_ro_files = tuple(git_ro_files_list)
+            git_ephem_dirs = git_ephem_dirs_list
             readonly_dirs = (*readonly_dirs, *git_ro_dirs)
             readonly_files = (*readonly_files, *git_ro_files)
+            child_tmpdir: Path | None = None
             if not is_macos:
                 ephemeral_dirs = [*settings_ephem_dirs, *git_ephem_dirs]
                 ephemeral_files = settings_ephem_files
-            else:
-                private_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-acp-tmp-"))
             settings_pin_dirs = tuple(Path(sd) for sd in state_dirs) if is_macos else ()
             extra_read_dirs: tuple[Path, ...] = ()
             extra_read_files: tuple[Path, ...] = ()
             file_replacements: tuple[tuple[Path, Path], ...] = ()
+            git_env_overrides: dict[str, str] = {}
             eff_hidden_files = list(hidden_files)
-            if self._strict_read_allowlist:
-                from prometheus.blackboard.confinement import (
-                    _build_sanitized_git_config_replacements,
-                    _toolchain_read_targets,
-                )
-
-                extra_read_dirs, extra_read_files = _toolchain_read_targets(
-                    self._agent.command, deny_roots=hidden_dirs
-                )
-                if private_tmp_dir is None:
-                    private_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-acp-tmp-"))
-                file_replacements, macos_hidden_cfgs = _build_sanitized_git_config_replacements(
-                    git_ro_files, private_tmp_dir
-                )
+            try:
                 if is_macos:
-                    for cf in macos_hidden_cfgs:
-                        if cf not in eff_hidden_files:
-                            eff_hidden_files.append(cf)
+                    private_tmp_dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="prom-acp-tmp-")))
+                    os.chmod(private_tmp_dir, 0o700)
+                    child_tmpdir = private_tmp_dir / "prom-acp-tmp-work"
+                    child_tmpdir.mkdir(mode=0o700, exist_ok=True)
+                if self._strict_read_allowlist:
+                    from prometheus.blackboard.confinement import _toolchain_read_targets
+
+                    extra_read_dirs, extra_read_files = _toolchain_read_targets(
+                        self._agent.command, deny_roots=hidden_dirs
+                    )
+
+                has_git_configs = any(
+                    f.name.lower() in ("config", "config.worktree")
+                    and f.is_file()
+                    and not f.is_symlink()
+                    for f in git_ro_files
+                )
+                if has_git_configs:
+                    if private_tmp_dir is None:
+                        private_tmp_dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="prom-acp-tmp-")))
+                        os.chmod(private_tmp_dir, 0o700)
+                    git_prot = prepare_git_config_protection(
+                        git_ro_files,
+                        private_tmp_dir,
+                        git_repo_root=resolved_cwd,
+                    )
+                    file_replacements = git_prot.linux_file_replacements
+                    if is_macos:
+                        for cf in git_prot.macos_hidden_files:
+                            if cf not in eff_hidden_files:
+                                eff_hidden_files.append(cf)
+                        if git_prot.macos_readonly_dirs:
+                            readonly_dirs = (*readonly_dirs, *git_prot.macos_readonly_dirs)
+                            extra_read_dirs = (*extra_read_dirs, *git_prot.macos_readonly_dirs)
+                        if self._strict_read_allowlist and git_prot.macos_extra_read_dirs:
+                            extra_read_dirs = (*extra_read_dirs, *git_prot.macos_extra_read_dirs)
+                        if self._strict_read_allowlist and git_prot.macos_extra_read_files:
+                            extra_read_files = (*extra_read_files, *git_prot.macos_extra_read_files)
+                        git_env_overrides = dict(git_prot.macos_env_overrides)
+            except BaseException:
+                if private_tmp_dir is not None:
+                    shutil.rmtree(private_tmp_dir, ignore_errors=True)
+                raise
             rebind_writable: tuple[Path, ...] = (
                 (resolved_cwd,)
                 if any(_CONFINE._path_is_relative_to(resolved_cwd, hd) for hd in hidden_dirs)
@@ -757,7 +817,7 @@ class OutsideAgentDriver:
                     readonly_files=readonly_files,
                     settings_pin_dirs=settings_pin_dirs,
                     rebind_writable=rebind_writable,
-                    temp_dirs=(private_tmp_dir,) if (is_macos and private_tmp_dir is not None) else (),
+                    temp_dirs=(child_tmpdir,) if (is_macos and child_tmpdir is not None) else (),
                     cwd=resolved_cwd,
                     allow_network=self._allow_network,
                     strict_read_allowlist=self._strict_read_allowlist,
@@ -771,6 +831,8 @@ class OutsideAgentDriver:
                 raise
             argv = list(floors.argv)
         else:
+            child_tmpdir = None
+            git_env_overrides = {}
             # Outside agents send what they read to a third-party provider, so never inherit
             # ``security.bash_allow_ssh: true`` or ``security.bash_write_allow``.
             floor = dataclasses.replace(
@@ -812,8 +874,12 @@ class OutsideAgentDriver:
         self._private_tmp_dir = private_tmp_dir
         try:
             env = _build_confined_env(self._agent, env_names)
-            if private_tmp_dir is not None:
-                env["TMPDIR"] = str(private_tmp_dir)
+            if child_tmpdir is not None:
+                env["TMPDIR"] = str(child_tmpdir)
+            if git_env_overrides:
+                for gk in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
+                    env.pop(gk, None)
+                env.update(git_env_overrides)
             self._proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,

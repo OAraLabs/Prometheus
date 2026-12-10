@@ -1950,10 +1950,10 @@ def test_outside_agent_git_pins_cover_worktree_git_and_source_config_hooks(tmp_p
     assert (str((repo / ".git" / "config").resolve()), str((repo / ".git" / "config").resolve())) in ro_binds
     assert (str((repo / ".git" / "hooks").resolve()), str((repo / ".git" / "hooks").resolve())) in ro_binds
 
-    # 2. Standalone git repo: pins <repo>/.git directory read-only.
+    # 2. Standalone git repo: pins <repo>/.git directory and <repo>/.git/config read-only.
     repo_ro_dirs, repo_ro_files, _ = _outside_agent_git_pins(repo.resolve(), (repo.resolve(),))
     assert (repo / ".git").resolve() in repo_ro_dirs
-    assert repo_ro_files == ()
+    assert (repo / ".git" / "config").resolve() in repo_ro_files
 
     # 3. Symlink at <ws>/.git is refused fail-closed.
     sym_ws = tmp_path / "sym-ws"
@@ -2567,9 +2567,9 @@ async def test_f1c_review1_apfs_case_folding_pairing_setup_mode_and_cancel_clean
         rebind_writable=(ws,),
         home=fake_home,
     )
-    rebind_pos = prof_nested.rfind(f'(subpath "{ws}")')
+    rebind_pos = prof_nested.rfind(f'(allow file-read* file-write*\n  (subpath "{ws}")')
     nested_pos = prof_nested.rfind(f'(subpath "{nested_lower}")')
-    assert nested_pos > rebind_pos
+    assert rebind_pos != -1 and nested_pos > rebind_pos
     # Uppercase ~/.PROMETHEUS refused by validate_state_dirs (uses resolve(strict=False))
     _, upper_err = validate_state_dirs([str(prom).upper()])
     assert upper_err is not None

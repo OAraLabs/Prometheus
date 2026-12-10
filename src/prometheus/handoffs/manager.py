@@ -42,22 +42,17 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from prometheus.engine import pause
+from prometheus.security.secret_files import (
+    SECRET_FILENAMES,
+    SECRET_SUFFIXES,
+    is_secret_filename,
+    partition_secret_files_under_roots,
+)
 
 log = logging.getLogger(__name__)
 
-_SECRET_FILENAMES = frozenset({
-    ".env",
-    ".env.local",
-    ".env.production",
-    ".env.development",
-    "id_rsa",
-    "id_ed25519",
-    "credentials.json",
-    "secrets.yaml",
-    "secrets.yml",
-    "mcp_servers.json",
-})
-_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks")
+_SECRET_FILENAMES = SECRET_FILENAMES
+_SECRET_SUFFIXES = SECRET_SUFFIXES
 _SECRET_VALUE_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
     r"PROMETHEUS_API_TOKEN\s*=\s*\S+)"
@@ -474,13 +469,7 @@ def _assert_safe_brief_file(
         raise HandoffError(f"brief file escapes workspace cwd via symlink: {rel_path!r}")
     if not resolved.is_file():
         raise HandoffError(f"brief path is not a regular file: {rel_path!r}")
-    name_low = resolved.name.lower()
-    if (
-        name_low == ".env"
-        or name_low.startswith(".env.")
-        or name_low in _SECRET_FILENAMES
-        or any(name_low.endswith(s) for s in _SECRET_SUFFIXES)
-    ):
+    if is_secret_filename(resolved.name):
         raise HandoffError(f"refusing to include sensitive/credential file in handoff brief: {rel_path!r}")
     from prometheus.config.shipped_defaults import resolve_denied_paths
     from prometheus.permissions.checker import own_state_entries
@@ -614,6 +603,11 @@ class HandoffRecord:
     worktree_preserved: bool = False
     error: str | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
+    hidden_files_count: int = 0
+    hidden_files: list[str] = field(default_factory=list)
+    hidden_files_truncated: bool = False
+    tracked_secret_files_count: int = 0
+    tracked_secret_files: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -798,6 +792,26 @@ class HandoffManager:
             security_config=security_cfg if isinstance(security_cfg, dict) else None,
         )
 
+        hidden_files: list[str] = []
+        tracked_secret_files: list[dict[str, str]] = []
+        hidden_files_truncated = False
+        if isolation == "workspace":
+            part = partition_secret_files_under_roots((resolved_cwd,))
+            hidden_files = sorted(
+                p.relative_to(resolved_cwd).as_posix() for p in part.hidden_files
+            )
+            tracked_secret_files = [
+                {
+                    "path": rel,
+                    "note": "already in git history, visible to the agent",
+                }
+                for rel in sorted(
+                    p.relative_to(resolved_cwd).as_posix()
+                    for p in part.tracked_secret_files
+                )
+            ]
+            hidden_files_truncated = part.truncated
+
         hid = f"ho-{uuid.uuid4().hex[:10]}"
         rec = HandoffRecord(
             id=hid,
@@ -811,6 +825,11 @@ class HandoffManager:
             sources=compiled.sources,
             delegation_chain=["owner", "prometheus", f"acp:{agent_name}"],
             created_at=time.time(),
+            hidden_files_count=len(hidden_files),
+            hidden_files=hidden_files,
+            hidden_files_truncated=hidden_files_truncated,
+            tracked_secret_files_count=len(tracked_secret_files),
+            tracked_secret_files=tracked_secret_files,
         )
         self._handoffs[hid] = rec
         return rec

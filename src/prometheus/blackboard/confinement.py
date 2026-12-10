@@ -26,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -49,6 +48,10 @@ from prometheus.permissions.confinement import (
     outside_agent_preflight,
 )
 from prometheus.security.env_scrub import macos_launch_env_refusal
+from prometheus.security.secret_files import (
+    prepare_git_config_protection,
+    sanitize_git_config_text,
+)
 
 log = logging.getLogger(__name__)
 
@@ -175,10 +178,6 @@ def _require_floor_available(context_label: str) -> None:
         raise BlackboardConfinementRefused(
             f"refusing to launch {context_label}: required write/read confinement floor is unavailable ({detail})"
         )
-
-
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
-_GIT_SECRET_LINE_RE = re.compile(r"^\s*(extraheader|password|token)\s*=", re.IGNORECASE)
 
 
 def _collect_hidden_targets(
@@ -344,47 +343,16 @@ def _toolchain_read_targets(
 
 def _sanitize_git_config_text(raw: str) -> str:
     """Strip URL userinfo credentials and auth header lines from a git config file."""
-    cleaned_lines: list[str] = []
-    for line in raw.splitlines():
-        if _GIT_SECRET_LINE_RE.match(line):
-            continue
-        cleaned_lines.append(_URL_USERINFO_RE.sub(r"\1", line))
-    return "\n".join(cleaned_lines) + ("\n" if cleaned_lines else "")
+    return sanitize_git_config_text(raw)
 
 
 def _build_sanitized_git_config_replacements(
     git_ro_files: Sequence[Path],
     scratch_dir: Path,
 ) -> tuple[tuple[tuple[Path, Path], ...], tuple[Path, ...]]:
-    """For each pinned ``.git/config`` file, prepare a userinfo-stripped replacement.
-
-    Returns ``(file_replacements_for_linux, hidden_config_files_for_macos)``.
-    On Linux ``bwrap`` binds the sanitized read-only copy over ``.git/config``.
-    On macOS Seatbelt (which has no file bind-mounts), ``.git/config`` is added
-    to ``hidden_files`` so credentials in remote URLs or headers are never readable.
-    """
-    replacements: list[tuple[Path, Path]] = []
-    hidden_on_macos: list[Path] = []
-    idx = 0
-    for fpath in git_ro_files:
-        if fpath.name not in ("config", "config.worktree"):
-            continue
-        if not fpath.is_file():
-            continue
-        hidden_on_macos.append(fpath)
-        if sys.platform != "darwin":
-            try:
-                raw = fpath.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            sanitized = _sanitize_git_config_text(raw)
-            out_path = scratch_dir / f"git_config_sanitized_{idx}"
-            idx += 1
-            fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(sanitized)
-            replacements.append((out_path, fpath))
-    return tuple(replacements), tuple(hidden_on_macos)
+    """Backward-compatible wrapper around :func:`prepare_git_config_protection`."""
+    prot = prepare_git_config_protection(git_ro_files, scratch_dir)
+    return prot.linux_file_replacements, prot.macos_hidden_files
 
 
 def _find_parent_git_root(path: Path) -> Path | None:
@@ -494,15 +462,26 @@ def prepare_blackboard_worker_floor(
     is_macos = sys.platform == "darwin"
     scratch = Path(os.path.realpath(tempfile.mkdtemp(prefix="prom-bot-tmp-bbw-")))
     os.chmod(scratch, 0o700)
+    scratch_tmp: Path | None = None
+    if is_macos:
+        scratch_tmp = scratch / "prom-bot-tmp-bbw-work"
+        scratch_tmp.mkdir(mode=0o700, exist_ok=True)
     try:
-        file_replacements, macos_hidden_git_configs = _build_sanitized_git_config_replacements(
-            git_ro_files, scratch
+        git_prot = prepare_git_config_protection(
+            git_ro_files,
+            scratch,
+            git_repo_root=resolved_wt,
         )
+        file_replacements = git_prot.linux_file_replacements
         eff_hidden_files = list(hidden_files)
+        eff_ro_dirs = list(git_ro_dirs)
         if is_macos:
-            for cfg_f in macos_hidden_git_configs:
+            for cfg_f in git_prot.macos_hidden_files:
                 if cfg_f not in eff_hidden_files:
                     eff_hidden_files.append(cfg_f)
+            for m_dir in git_prot.macos_readonly_dirs:
+                if m_dir not in eff_ro_dirs:
+                    eff_ro_dirs.append(m_dir)
 
         deny_roots: list[Path] = [*hidden_dirs]
         if source_repo is not None:
@@ -514,6 +493,12 @@ def prepare_blackboard_worker_floor(
             if strict_read_allowlist
             else ((), ())
         )
+        if is_macos and git_prot.macos_readonly_dirs:
+            extra_read_dirs = (*extra_read_dirs, *git_prot.macos_readonly_dirs)
+        if is_macos and git_prot.macos_extra_read_dirs:
+            extra_read_dirs = (*extra_read_dirs, *git_prot.macos_extra_read_dirs)
+        if is_macos and git_prot.macos_extra_read_files:
+            extra_read_files = (*extra_read_files, *git_prot.macos_extra_read_files)
 
         rebind_writable: tuple[Path, ...] = (
             (resolved_wt,)
@@ -528,10 +513,10 @@ def prepare_blackboard_worker_floor(
             writable=writable_tuple,
             hidden_dirs=hidden_dirs,
             hidden_files=tuple(eff_hidden_files),
-            readonly_dirs=git_ro_dirs,
+            readonly_dirs=tuple(eff_ro_dirs),
             readonly_files=git_ro_files,
             rebind_writable=rebind_writable,
-            temp_dirs=(scratch,) if is_macos else (),
+            temp_dirs=(scratch_tmp,) if (is_macos and scratch_tmp is not None) else (),
             cwd=resolved_wt,
             allow_network=allow_network,
             strict_read_allowlist=strict_read_allowlist,
@@ -554,18 +539,22 @@ def prepare_blackboard_worker_floor(
                 pass
         raise
 
+    locked_env: dict[str, str] = {
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+    if is_macos and git_prot.macos_env_overrides:
+        locked_env.update(git_prot.macos_env_overrides)
+
     return ConfinedLaunchSpec(
         argv=floor.argv,
         env=_minimal_env(
-            tmpdir=str(scratch) if is_macos else "/tmp",
+            tmpdir=str(scratch_tmp) if (is_macos and scratch_tmp is not None) else "/tmp",
             extra=sanitized_extra,
-            locked={
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": "/dev/null",
-            },
+            locked=locked_env,
         ),
         scratch_dir=scratch,
-        readonly_dirs=git_ro_dirs,
+        readonly_dirs=tuple(eff_ro_dirs),
         readonly_files=git_ro_files,
         _ephemeral_dirs=tuple(ephemeral_merged) if not is_macos else (),
     )
@@ -1013,7 +1002,7 @@ class BlackboardPillarLauncher:
                 _kill_pgid_sync(pgid, proc)
             elif proc is not None and proc.returncode is None:
                 _kill_pgid_sync(proc.pid, proc)
-            if proc is not None:
+            if proc is not None and reason != "process_exited":
                 for stream in (proc.stdout, proc.stderr):
                     if stream is not None:
                         try:
