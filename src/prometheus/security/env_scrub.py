@@ -88,6 +88,10 @@ _SECRET_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
     # The *_FILE indirection: PROMETHEUS_OPENAI_KEY_FILE holds a path to a key.
     # Covered by KEY_FILE above for the key family; TOKEN_FILE for the token one.
     re.compile(r"TOKEN_FILE$", re.IGNORECASE),
+    # Treat git's inline env-config family atomically so related variables are
+    # always scrubbed together while leaving GIT_CONFIG_NOSYSTEM /
+    # GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM intact.
+    re.compile(r"^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)(?:_.*)?)$", re.IGNORECASE),
 )
 
 
