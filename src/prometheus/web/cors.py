@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 import contextvars
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -65,13 +65,16 @@ def own_ui_origin(origin: str, config: Mapping[str, Any] | None, *, local_ip: st
     For the WebSocket handshake only: the dashboard opens ``ws://<its own host>:8010`` and the browser sends the
     page's origin, so that origin must be let in without anyone listing it. It is exactly
 
-    * ``http://<own name>:<web.api_port>``, ``https://<own name>:<web.tls_api_port>`` where *own name* is one the
-      daemon answers to (``web/identity_challenge.is_own_name``: loopback names and addresses in both forms
-      including ``[::1]``, the address the socket arrived on, this machine's names, ``web.identity_hosts``), and
+    * ``http://<own host>:<web.api_port>``, and ``https://<own host>:<web.tls_api_port>`` only while the TLS
+      listener runs (``network.home_network`` on), where *own host* is ``localhost``, ``127.0.0.1``, ``[::1]``, the
+      address the socket arrived on, or a name or address in ``web.identity_hosts``; and
     * the ``tailscale serve`` page, ``https://<web.tailscale name>`` on its REST port.
 
-    A different port on the same host is another program's page and is refused, as is any other host. Never
-    ``null``.
+    Narrower than ``identity_challenge.is_own_name`` on purpose: this machine's host name, its bare label,
+    ``<label>.local`` and the mDNS name are NOT own hosts here, because anyone on the same network can answer for
+    them, and with auth off this check is the only thing between a page and the bridge. Someone who opens the
+    dashboard by such a name lists it in ``web.identity_hosts``. A different port on the same host is another
+    program's page and is refused, as is any other host. Never ``null``.
     """
     normalised = normalise_origin(origin)
     if normalised is None or normalised != origin:
@@ -85,16 +88,42 @@ def own_ui_origin(origin: str, config: Mapping[str, Any] | None, *, local_ip: st
         value = web.get(key, default)
         return value if isinstance(value, int) and not isinstance(value, bool) else default
 
-    from prometheus.web.identity_challenge import identity_hosts, is_own_name
+    from prometheus.web.identity_challenge import identity_hosts
     from prometheus.web.tailscale_serve import serve_settings
 
     serve = serve_settings(config)
     if serve is not None and parts.scheme == "https" and origin == f"https://{serve.origin(serve.rest_port)}":
         return True
-    wanted = {"http": _port("api_port", 8005), "https": _port("tls_api_port", 8006)}.get(parts.scheme)
+    network = (config or {}).get("network") or {}
+    tls_on = isinstance(network, Mapping) and network.get("home_network") is True
+    wanted = {"http": _port("api_port", 8005), "https": _port("tls_api_port", 8006) if tls_on else None}.get(
+        parts.scheme)
     if wanted is None or port != wanted:
         return False
-    return is_own_name(host, local_ip=local_ip, extra_hosts=identity_hosts(config))
+    return _own_ui_host(host, local_ip=local_ip, extra_hosts=identity_hosts(config))
+
+
+def _own_ui_host(host: str, *, local_ip: str | None, extra_hosts: Collection[str]) -> bool:
+    """``localhost``, the loopback literals, the address the connection arrived on, or a listed identity host."""
+    import ipaddress
+
+    def _ip(value: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+        try:
+            return ipaddress.ip_address((value or "").strip("[]"))
+        except ValueError:
+            return None
+
+    if host == "localhost" or host in extra_hosts:
+        return True
+    candidate = _ip(host)
+    if candidate is None or candidate.is_unspecified:
+        return False
+    if candidate in (ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("::1")):
+        return True
+    local = _ip(local_ip)
+    if local is not None and not local.is_unspecified and candidate == local:
+        return True
+    return str(candidate) in extra_hosts
 
 
 class CorsPolicy:

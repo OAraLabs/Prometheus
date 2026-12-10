@@ -491,7 +491,7 @@ def create_app(
     import re as _re
     _PROJECT_FILE_PATH = _re.compile(r"^/api/chat-projects/[^/]+/files/[^/]+$")
     # A skill draft's accept or reject: the owner's to do from an app, never from a web page.
-    _DRAFT_DECISION_PATH = _re.compile(r"^/api/learning/skill-drafts/[^/]+/(?:accept|reject)$")
+    _DRAFT_DECISION_PATH = _re.compile(r"^/api/learning/skill-drafts/.+/(?:accept|reject)$")
 
     @app.middleware("http")
     async def _check_bearer_token(request: Request, call_next):
@@ -545,11 +545,15 @@ def create_app(
             pre_origin = request.headers.get("origin") or ""
             req_method = request.headers.get("access-control-request-method", "").strip().upper()
             effective = "GET" if req_method == "HEAD" else req_method
+            # The same route under another spelling (a trailing or doubled slash) is refused the same way.
+            same = _re.sub(r"/{2,}", "/", path)
+            if len(same) > 1 and same.endswith("/"):
+                same = same[:-1]
             if (
                 is_public_route(effective, path)
-                or (req_method == "POST" and path == "/api/restart")
-                or _DRAFT_DECISION_PATH.match(path) is not None
-                or (path == _RECORDING_UPLOAD_PATH
+                or (req_method == "POST" and same == "/api/restart")
+                or _DRAFT_DECISION_PATH.match(same) is not None
+                or (same == _RECORDING_UPLOAD_PATH
                     and not (pre_origin.startswith("chrome-extension://")
                              and _cors_policy.allows(pre_origin, _RECORDING_UPLOAD_PATH)))
             ):
@@ -5296,22 +5300,25 @@ def create_app(
         # Drafts wait for the owner; a leaked upload credential must not be able to fill the disk with them. The
         # slot is reserved here, before any await, so simultaneous uploads count each other: waiting drafts plus
         # uploads still being processed may not pass the cap.
+        # Always capped: a value that is not a positive whole number falls back to 25 (said in the log), so a typo
+        # never turns the cap off.
         max_pending = lr_cfg.get("max_pending_drafts", 25)
-        capped = isinstance(max_pending, int) and not isinstance(max_pending, bool) and max_pending > 0
-        if capped:
-            waiting = [d for d in _skill_draft_store().list() if d.get("source") == "record_a_skill"]
-            if len(waiting) + _uploads_in_flight[0] >= max_pending:
-                return JSONResponse(status_code=429, content={
-                    "error": "too_many_drafts",
-                    "detail": f"{len(waiting)} recordings are waiting for the owner "
-                              f"({_uploads_in_flight[0]} more arriving); accept or reject some before uploading "
-                              f"more (learning.live_recorder.max_pending_drafts: {max_pending})"})
-            _uploads_in_flight[0] += 1
+        if not (isinstance(max_pending, int) and not isinstance(max_pending, bool) and max_pending > 0):
+            logger.warning("learning.live_recorder.max_pending_drafts=%r is not a positive whole number; using 25",
+                           max_pending)
+            max_pending = 25
+        waiting = [d for d in _skill_draft_store().list() if d.get("source") == "record_a_skill"]
+        if len(waiting) + _uploads_in_flight[0] >= max_pending:
+            return JSONResponse(status_code=429, content={
+                "error": "too_many_drafts",
+                "detail": f"{len(waiting)} recordings are waiting for the owner "
+                          f"({_uploads_in_flight[0]} more arriving); accept or reject some before uploading "
+                          f"more (learning.live_recorder.max_pending_drafts: {max_pending})"})
+        _uploads_in_flight[0] += 1
         try:
             return await _live_upload_body(request)
         finally:
-            if capped:
-                _uploads_in_flight[0] -= 1
+            _uploads_in_flight[0] -= 1
 
     async def _live_upload_body(request: Request):
         try:
@@ -5615,6 +5622,7 @@ def create_app(
             return refused
         store = _skill_draft_store()
         try:
+            _, sidecar = store.get(draft_id)
             store.reject(draft_id)
         except ValueError:
             return JSONResponse(
@@ -5622,6 +5630,14 @@ def create_app(
             )
         except KeyError:
             return JSONResponse(status_code=404, content={"error": f"unknown draft: {draft_id}"})
+        # A rejected recording's archive (up to ~32 MB) goes too: only waiting drafts count against the cap, so
+        # otherwise every cleared queue would leave its recordings behind.
+        provenance = sidecar.get("provenance")
+        if sidecar.get("source") == "record_a_skill" and isinstance(provenance, dict):
+            try:
+                _live_recorder_service().discard_archive(provenance.get("recording_id"))
+            except Exception:  # noqa: BLE001 - the draft is already rejected; a stray archive is not an error
+                logger.warning("could not remove the archive of rejected draft %s", draft_id, exc_info=True)
         await _emit_draft_signal("skill_draft_rejected", {"draft_id": draft_id})
         return {"status": "rejected", "draft_id": draft_id}
 

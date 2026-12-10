@@ -190,3 +190,47 @@ def test_an_exception_while_processing_leaves_no_archive(tmp_path: Path):
     with pytest.raises(RuntimeError, match="provider down"):
         asyncio.run(service.handle_upload(_events(), _metadata(), [b"\xff\xd8jpeg"]))
     assert list((tmp_path / "recordings").glob("*")) == []
+
+
+@pytest.mark.parametrize("bad", [0, -3, "25", True, None, 2.5])
+def test_a_bad_cap_value_falls_back_to_25_never_off(tmp_path: Path, bad, caplog):
+    auto = tmp_path / "auto"
+    auto.mkdir()
+    cfg = {"web": {"api_token": ""}, "learning": {"live_recorder": {"verify_steps": False,
+                                                                     "max_pending_drafts": bad}}}
+    client = TestClient(create_app(cfg, skill_creator=SkillCreator(MagicMock(), auto_dir=auto)))
+    codes = [_upload(client).status_code for _ in range(26)]
+    assert codes[:25] == [200] * 25 and codes[25] == 429
+    assert "max_pending_drafts" in caplog.text
+
+
+def test_rejecting_a_recordings_draft_removes_its_archive(tmp_path: Path):
+    from prometheus.config.paths import get_data_dir
+
+    auto = tmp_path / "auto"
+    auto.mkdir()
+    cfg = {"web": {"api_token": ""}, "learning": {"live_recorder": {"verify_steps": False}}}
+    client = TestClient(create_app(cfg, skill_creator=SkillCreator(MagicMock(), auto_dir=auto)))
+    kept, gone = _upload(client).json(), _upload(client).json()
+    recordings = get_data_dir() / "recordings"
+    assert (recordings / gone["recording_id"]).is_dir() and (recordings / kept["recording_id"]).is_dir()
+    assert client.post(f"/api/learning/skill-drafts/{gone['draft_id']}/reject").status_code == 200
+    assert not (recordings / gone["recording_id"]).exists()
+    assert (recordings / kept["recording_id"] / "events.json").exists()     # another recording is untouched
+
+
+def test_discard_archive_removes_only_a_well_formed_recording_folder(tmp_path: Path):
+    from prometheus.learning.live_recorder.service import LiveRecorderService
+
+    rec = tmp_path / "recordings"
+    service = LiveRecorderService(SkillCreator(MagicMock(), auto_dir=tmp_path), recordings_dir=rec)
+    (rec / "rec-1700000000-0123456789abcdef").mkdir(parents=True)
+    (rec / "notes").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (rec / "rec-1700000000-1234").symlink_to(outside, target_is_directory=True)
+    for bad in ("notes", "../outside", "rec-1700000000-1234", None, 7, "rec-1700000000-0123456789abcdef/.."):
+        service.discard_archive(bad)
+    assert (rec / "notes").is_dir() and outside.is_dir() and (rec / "rec-1700000000-1234").is_symlink()
+    service.discard_archive("rec-1700000000-0123456789abcdef")
+    assert not (rec / "rec-1700000000-0123456789abcdef").exists()

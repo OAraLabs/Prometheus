@@ -201,7 +201,8 @@ def test_with_auth_on_a_preflight_from_an_unlisted_origin_is_refused():
 
 
 @pytest.mark.parametrize("path", ["/api/learning/skill-drafts/abc123/accept", "/api/learning/skill-drafts/abc123/reject",
-                                  UPLOAD])
+                                  UPLOAD, "/api/learning/skill-drafts/abc123/accept/", UPLOAD + "/",
+                                  "/api/learning/skill-drafts/a%2Fb/accept"])
 def test_a_listed_page_gets_no_preflight_answer_on_the_routes_a_page_may_not_drive(path):
     """A listed dev UI may read the API, but never accept or reject a draft or upload a recording: the preflight for
     those routes is refused before the CORS layer, with no CORS header."""
@@ -315,16 +316,33 @@ def _roundtrip_for(tmp_path, config, token=TOKEN):
 
 
 def test_the_dashboard_the_daemon_serves_connects_with_auth_on_and_off(tmp_path):
-    import socket
-
     for token in (TOKEN, ""):
         run, ok, refused = _roundtrip_for(tmp_path, {}, token)
-        own = ["http://localhost:8005", "http://127.0.0.1:8005", "http://[::1]:8005", "https://localhost:8006"]
-        machine = socket.gethostname().strip().lower().rstrip(".")
-        if machine:
-            own.append(f"http://{machine.partition('.')[0]}:8005")
-        got = run(own)
+        got = run(["http://localhost:8005", "http://127.0.0.1:8005", "http://[::1]:8005"])
         assert all(v == ok for v in got.values()), got
+
+
+def test_names_anyone_on_the_network_can_answer_for_are_not_the_dashboards_own(tmp_path):
+    """The machine's host name, its bare label, `<label>.local`, other 127.x addresses, and https while the TLS
+    listener is off: refused unless listed in web.identity_hosts."""
+    import socket
+
+    machine = socket.gethostname().strip().lower().rstrip(".")
+    label = machine.partition(".")[0] if machine else "somehost"
+    names = [f"http://{label}:8005", f"http://{label}.local:8005", "http://127.9.9.9:8005", "https://localhost:8006"]
+    for token in (TOKEN, ""):
+        run, ok, refused = _roundtrip_for(tmp_path, {}, token)
+        got = run(names)
+        assert all(v == refused for v in got.values()), got
+    run, ok, refused = _roundtrip_for(tmp_path, {"web": {"identity_hosts": [label]}})
+    assert run([f"http://{label}:8005"])[f"http://{label}:8005"] == ok
+
+
+def test_https_is_the_dashboards_own_only_while_the_tls_listener_runs(tmp_path):
+    run, ok, refused = _roundtrip_for(tmp_path, {"network": {"home_network": True}})
+    got = run(["https://localhost:8006", "https://127.0.0.1:8006", "https://localhost:8005"])
+    assert got["https://localhost:8006"] == ok and got["https://127.0.0.1:8006"] == ok
+    assert got["https://localhost:8005"] == refused
 
 
 def test_another_port_another_host_or_null_is_refused_even_next_door(tmp_path):
@@ -338,7 +356,8 @@ def test_another_port_another_host_or_null_is_refused_even_next_door(tmp_path):
 
 
 def test_the_configured_ui_port_is_the_own_one(tmp_path):
-    run, ok, refused = _roundtrip_for(tmp_path, {"web": {"api_port": 9005, "tls_api_port": 9006}})
+    run, ok, refused = _roundtrip_for(tmp_path, {"web": {"api_port": 9005, "tls_api_port": 9006},
+                                                 "network": {"home_network": True}})
     got = run(["http://localhost:9005", "https://127.0.0.1:9006", "http://localhost:8005", "https://localhost:8006"])
     assert got["http://localhost:9005"] == ok and got["https://127.0.0.1:9006"] == ok
     assert got["http://localhost:8005"] == refused and got["https://localhost:8006"] == refused

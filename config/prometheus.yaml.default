@@ -1110,7 +1110,8 @@ learning:
     enabled: true
     # How many recordings may wait for the owner at once. Past it an upload
     # is answered 429 until some are accepted or rejected, so a leaked upload
-    # credential cannot fill the disk with drafts.
+    # credential cannot fill the disk with drafts. Always on: a value that is
+    # not a positive whole number is read as 25.
     max_pending_drafts: 25
     # Second-pass model review of extracted steps (advisory; blocks only on
     # "poor" quality with critical issues). Skipped gracefully when the

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 import shutil
 import time
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _RECORDINGS_DIR_NAME = "recordings"
+# A recording id as handle_upload makes it (the older 4-digit form included): nothing else names a folder to remove.
+_RECORDING_ID = re.compile(r"rec-[0-9]{1,20}-(?:[0-9a-f]{16}|[0-9]{4})")
 
 
 class LiveRecorderService:
@@ -249,6 +252,19 @@ class LiveRecorderService:
         except OSError:
             log.warning("Live recorder: failed to archive recording to %s", rec_dir, exc_info=True)
         return screenshot_paths
+
+    def discard_archive(self, recording_id: object) -> None:
+        """Remove the archive of a recording whose draft the owner rejected: nothing will read it again.
+
+        Only a well-formed recording id names a folder, and only a real folder directly under the recordings
+        directory (not a link) is removed.
+        """
+        if not isinstance(recording_id, str) or not _RECORDING_ID.fullmatch(recording_id):
+            return
+        rec_dir = self._recordings_dir / recording_id
+        if rec_dir.is_symlink() or not rec_dir.is_dir():
+            return
+        self._discard(rec_dir)
 
     @staticmethod
     def _discard(rec_dir: Path) -> None:
