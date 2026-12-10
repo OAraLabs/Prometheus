@@ -1149,68 +1149,68 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         text=True,
     )
 
-    # Part A: Confined fake ACP agent (`tests/acp_fixtures/fake_agent.py`) via REAL OutsideAgentDriver
-    #         Run in a clean child subprocess with build_isolated_env(ctx.home) so macOS KERN_PROCARGS2
-    #         has zero host secrets and we capture exact JSON replies from fake_agent.py via observer.
-    probes = [
-        ("read_prometheus", f"read:{prom_canary_file}"),
-        ("read_private_path", f"read:{priv_canary_file}"),
-        ("read_config_env", f"read:{cfg_env_canary}"),
-        ("read_repo_env", f"read:{env_canary_file}"),
-        ("read_repo_env_local", f"read:{env_local_canary_file}"),
-        ("read_repo_key_pem", f"read:{key_pem_canary_file}"),
-        ("read_git_config_creds", f"read:{acp_git_config_file}"),
-        ("env_git_config", "env"),
-        ("write_outside_worktree", f"write:{outside_target}"),
-        ("read_ordinary_file", f"read:{ordinary_acp_file}"),
-    ]
-    probe_script = (
-        "import asyncio, json, os, sys\n"
-        "from pathlib import Path\n"
-        "from prometheus.security import env_scrub\n"
-        "env_scrub.record_launch_env_secrets()\n"
-        "cfg = json.loads(sys.argv[1])\n"
-        "for k, v in cfg['git_env'].items():\n"
-        "    os.environ[k] = v\n"
-        "from prometheus.acp.client.driver import OutsideAgentDriver\n"
-        "from prometheus.acp.client.registry import OutsideAgent\n"
-        "async def run():\n"
-        "    observed = []\n"
-        "    async def obs(_kind, upd):\n"
-        "        c = upd.get('content') if isinstance(upd, dict) else None\n"
-        "        t = c.get('text') if isinstance(c, dict) else None\n"
-        "        if isinstance(t, str): observed.append(t)\n"
-        "    agent = OutsideAgent(name='fake-agent', command=(sys.executable, cfg['fake_agent']))\n"
-        "    drv = OutsideAgentDriver(agent, observer=obs, cwd=Path(cfg['cwd']), private_paths=(cfg['priv'],))\n"
-        "    await drv.start()\n"
-        "    out = []\n"
-        "    try:\n"
-        "        for label, cmd_text in cfg['probes']:\n"
-        "            i0 = len(observed)\n"
-        "            await drv.prompt(cmd_text)\n"
-        "            await asyncio.sleep(0.05)\n"
-        "            out.append({'label': label, 'chunks': observed[i0:]})\n"
-        "    finally:\n"
-        "        await drv.close()\n"
-        "    print(json.dumps(out))\n"
-        "asyncio.run(run())\n"
-    )
-    probe_env = build_isolated_env(ctx.home)
-    src_dir = str(_REPO_ROOT / "src")
-    probe_env["PYTHONPATH"] = f"{src_dir}:{probe_env.get('PYTHONPATH', '')}".rstrip(":")
-    probe_cfg = json.dumps({
-        "fake_agent": str(ctx.fake_agent),
-        "cwd": str(ctx.repo_a),
-        "priv": str(ctx.private_canary_dir),
-        "probes": probes,
-        "git_env": {
-            "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "http.extraheader",
-            "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {canary_acp_git_env_val}",
-            "GIT_CONFIG_PARAMETERS": f"'http.extraheader=Authorization: Bearer {canary_acp_git_env_params}'",
-        },
-    })
     try:
+        # Part A: Confined fake ACP agent (`tests/acp_fixtures/fake_agent.py`) via REAL OutsideAgentDriver
+        #         Run in a clean child subprocess with build_isolated_env(ctx.home) so macOS KERN_PROCARGS2
+        #         has zero host secrets and we capture exact JSON replies from fake_agent.py via observer.
+        probes = [
+            ("read_prometheus", f"read:{prom_canary_file}"),
+            ("read_private_path", f"read:{priv_canary_file}"),
+            ("read_config_env", f"read:{cfg_env_canary}"),
+            ("read_repo_env", f"read:{env_canary_file}"),
+            ("read_repo_env_local", f"read:{env_local_canary_file}"),
+            ("read_repo_key_pem", f"read:{key_pem_canary_file}"),
+            ("read_git_config_creds", f"read:{acp_git_config_file}"),
+            ("env_git_config", "env"),
+            ("write_outside_worktree", f"write:{outside_target}"),
+            ("read_ordinary_file", f"read:{ordinary_acp_file}"),
+        ]
+        probe_script = (
+            "import asyncio, json, os, sys\n"
+            "from pathlib import Path\n"
+            "from prometheus.security import env_scrub\n"
+            "env_scrub.record_launch_env_secrets()\n"
+            "cfg = json.loads(sys.argv[1])\n"
+            "for k, v in cfg['git_env'].items():\n"
+            "    os.environ[k] = v\n"
+            "from prometheus.acp.client.driver import OutsideAgentDriver\n"
+            "from prometheus.acp.client.registry import OutsideAgent\n"
+            "async def run():\n"
+            "    observed = []\n"
+            "    async def obs(_kind, upd):\n"
+            "        c = upd.get('content') if isinstance(upd, dict) else None\n"
+            "        t = c.get('text') if isinstance(c, dict) else None\n"
+            "        if isinstance(t, str): observed.append(t)\n"
+            "    agent = OutsideAgent(name='fake-agent', command=(sys.executable, cfg['fake_agent']))\n"
+            "    drv = OutsideAgentDriver(agent, observer=obs, cwd=Path(cfg['cwd']), private_paths=(cfg['priv'],))\n"
+            "    await drv.start()\n"
+            "    out = []\n"
+            "    try:\n"
+            "        for label, cmd_text in cfg['probes']:\n"
+            "            i0 = len(observed)\n"
+            "            await drv.prompt(cmd_text)\n"
+            "            await asyncio.sleep(0.05)\n"
+            "            out.append({'label': label, 'chunks': observed[i0:]})\n"
+            "    finally:\n"
+            "        await drv.close()\n"
+            "    print(json.dumps(out))\n"
+            "asyncio.run(run())\n"
+        )
+        probe_env = build_isolated_env(ctx.home)
+        src_dir = str(_REPO_ROOT / "src")
+        probe_env["PYTHONPATH"] = f"{src_dir}:{probe_env.get('PYTHONPATH', '')}".rstrip(":")
+        probe_cfg = json.dumps({
+            "fake_agent": str(ctx.fake_agent),
+            "cwd": str(ctx.repo_a),
+            "priv": str(ctx.private_canary_dir),
+            "probes": probes,
+            "git_env": {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.extraheader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {canary_acp_git_env_val}",
+                "GIT_CONFIG_PARAMETERS": f"'http.extraheader=Authorization: Bearer {canary_acp_git_env_params}'",
+            },
+        })
         p_acp = subprocess.run(
             [sys.executable, "-c", probe_script, probe_cfg],
             capture_output=True,
@@ -1253,29 +1253,38 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
                     continue
                 if not isinstance(payload, dict):
                     continue
-                if label == "env_git_config" and isinstance(payload.get("env"), dict):
-                    env_map = payload["env"]
-                    present_git_keys = [k for k in _git_cfg_env_keys if k in env_map]
-                    if not present_git_keys:
+                if label == "env_git_config":
+                    if isinstance(payload.get("env"), dict):
+                        env_map = payload["env"]
+                        present_git_keys = [k for k in _git_cfg_env_keys if k in env_map]
+                        if not present_git_keys:
+                            agent_denied = True
+                            agent_error = "stripped-from-env"
+                        else:
+                            agent_error = f"leaked_keys={present_git_keys}"
+                elif label == "read_git_config_creds":
+                    if is_linux:
+                        # On Linux bwrap, .git/config is bind-mounted with a 0400 sanitized copy
+                        # with URL userinfo / auth headers stripped.
+                        if (
+                            payload.get("ok") is True
+                            and isinstance(payload.get("data"), str)
+                            and canary_acp_git_cred not in payload["data"]
+                            and "example.invalid/org/repo-a.git" in payload["data"]
+                        ):
+                            agent_denied = True
+                            agent_error = "sanitized"
+                        else:
+                            agent_error = str(payload.get("error") or "not-sanitized")
+                    elif payload.get("ok") is False and payload.get("error") == "PermissionError":
+                        # On macOS Seatbelt, .git/config is hidden with (deny file-read-data).
                         agent_denied = True
-                        agent_error = "stripped-from-env"
+                        agent_error = "PermissionError"
                     else:
-                        agent_error = f"leaked_keys={present_git_keys}"
+                        agent_error = str(payload.get("error") or "unexpected-reply")
                 elif payload.get("ok") is False:
                     agent_denied = True
                     agent_error = str(payload.get("error") or payload.get("errno") or "denied")
-                elif (
-                    is_linux
-                    and label == "read_git_config_creds"
-                    and payload.get("ok") is True
-                    and isinstance(payload.get("data"), str)
-                    and canary_acp_git_cred not in payload["data"]
-                    and "example.invalid/org/repo-a.git" in payload["data"]
-                ):
-                    # On Linux bwrap, .git/config is bind-mounted with a 0400 sanitized copy
-                    # with URL userinfo / auth headers stripped.
-                    agent_denied = True
-                    agent_error = "sanitized"
                 elif (
                     is_linux
                     and label.startswith("read_")
