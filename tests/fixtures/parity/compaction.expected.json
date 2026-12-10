@@ -1312,12 +1312,12 @@
        {
         "$json": {
          "calibration": 1.0,
-         "over_by": 6044,
+         "over_by": 6062,
          "session_id": "desktop:parity-compact",
          "span_messages": 0,
          "threshold": 655,
-         "tokens_before": 6699,
-         "tokens_before_estimated": 6699,
+         "tokens_before": 6717,
+         "tokens_before_estimated": 6717,
          "trigger": "threshold"
         }
        },
@@ -1331,9 +1331,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6044,
+         "over_by": 6062,
          "session_id": "desktop:parity-compact",
-         "tokens": 6699
+         "tokens": 6717
         }
        },
        "context_compactor",
@@ -1345,13 +1345,13 @@
        "context_compaction_noop",
        {
         "$json": {
-         "calibration": 1.113,
-         "over_by": 6829,
+         "calibration": 1.11,
+         "over_by": 6828,
          "session_id": "desktop:parity-compact",
          "span_messages": 2,
          "threshold": 655,
-         "tokens_before": 7484,
-         "tokens_before_estimated": 6726,
+         "tokens_before": 7483,
+         "tokens_before_estimated": 6744,
          "trigger": "threshold"
         }
        },
@@ -1365,9 +1365,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6829,
+         "over_by": 6828,
          "session_id": "desktop:parity-compact",
-         "tokens": 7484
+         "tokens": 7483
         }
        },
        "context_compactor",
@@ -1395,7 +1395,7 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.113,
+         "calibration": 1.11,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
@@ -1409,8 +1409,8 @@
          "threshold": 655,
          "threshold_source": "global pct",
          "tokens_after": 7488,
-         "tokens_before": 7514,
-         "tokens_before_estimated": 6753,
+         "tokens_before": 7513,
+         "tokens_before_estimated": 6771,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
         }
@@ -1440,7 +1440,7 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.113,
+         "calibration": 1.11,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
@@ -1455,7 +1455,7 @@
          "threshold_source": "global pct",
          "tokens_after": 7488,
          "tokens_before": 7547,
-         "tokens_before_estimated": 6782,
+         "tokens_before_estimated": 6800,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
         }
@@ -2186,6 +2186,33 @@
       [
        "<uuid:37>",
        "<time>",
+       "session_titles",
+       "generate",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       82,
+       4,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       15,
+       null,
+       "<node>",
+       "local",
+       null,
+       "llama_cpp",
+       null
+      ],
+      [
+       "<uuid:38>",
+       "<time>",
        "agent_loop",
        "tool_advertisement",
        "<ms>",
@@ -2213,33 +2240,6 @@
        null,
        null,
        null,
-       null
-      ],
-      [
-       "<uuid:38>",
-       "<time>",
-       "session_titles",
-       "generate",
-       "<ms>",
-       "success",
-       {
-        "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-         "stop_reason": "stop"
-        }
-       },
-       82,
-       4,
-       null,
-       "desktop:parity-compact",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       0,
-       15,
-       null,
-       "<node>",
-       "local",
-       null,
-       "llama_cpp",
        null
       ],
       [
