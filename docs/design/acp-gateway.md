@@ -23,6 +23,14 @@ approved in design review 2026-11-26 with four changes folded in.
   streaming `session/update` notifications and routing ordinary approvals
   once-only to the editor while keeping critical approvals and persistent
   grants on Beacon (§5–§6).
+- **Trust: a paired editor runs with the owner's full agent powers.** An
+  ACP turn is an ordinary turn of the owner's agent: the owner's persona,
+  memory, `lcm_*` search over every session, wiki, MCP tools, `cron_*` and
+  `sessions_*` are all in reach, and read-only tools need no approval. The
+  device scope limits the API, not the model. **Pair only editors you
+  control.** A held `acp` capability profile (a small tool set, no memory or
+  session search, its own bootstrap) is planned for the next release; until
+  then the gateway stays off by default.
 - **Platform gate:** `/acp` accepts ONLY devices paired with platform
   `acp`. A phone, desktop or owner credential is refused with the named
   error `acp_platform_required` BEFORE any session surface exists.
