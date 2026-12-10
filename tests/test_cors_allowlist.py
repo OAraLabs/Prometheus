@@ -130,19 +130,19 @@ def test_a_listed_extension_gets_its_origin_echoed_on_the_upload_route_only(tmp_
     # ... and the call itself carries the echoed origin, never a star
     got = client.options(UPLOAD, headers={"Origin": origin, "Access-Control-Request-Method": "POST"})
     assert got.headers["access-control-allow-origin"] == origin
-    # every other route: no CORS for an extension (a preflight there is still the bearer gate's 401)
+    # every other route: no CORS for an extension (its preflight there is refused with no CORS header)
     for path in ("/api/skills", "/api/chat", "/api/learning/skill-drafts", "/api/devices"):
         other = _preflight(client, origin, path)
-        assert other.status_code == 401 and other.headers.get("access-control-allow-origin") is None, path
+        assert other.status_code == 400 and other.headers.get("access-control-allow-origin") is None, path
         read = client.get(path, headers={"Origin": origin, "Authorization": f"Bearer {TOKEN}"})
         assert read.headers.get("access-control-allow-origin") is None, path
 
 
-def test_a_preflight_to_the_upload_from_anyone_else_is_still_refused_by_the_gate(tmp_path):
+def test_a_preflight_to_the_upload_from_anyone_else_is_refused(tmp_path):
     client, _, _ = _client_with_extension(tmp_path)
     for origin in (f"chrome-extension://{EXT_B}", "https://evil.example", "null"):
         pre = _preflight(client, origin, UPLOAD)
-        assert pre.status_code == 401 and pre.headers.get("access-control-allow-origin") is None, origin
+        assert pre.status_code == 400 and pre.headers.get("access-control-allow-origin") is None, origin
     # a plain OPTIONS with no Access-Control-Request-Method is not a preflight and is not let through
     plain = client.options(UPLOAD, headers={"Origin": f"chrome-extension://{EXT_A}"})
     assert plain.status_code == 401
@@ -192,11 +192,25 @@ def test_preflight_for_a_listed_extension_with_auth_off_and_for_the_rest(tmp_pat
         "access-control-allow-origin") is None
 
 
-def test_with_auth_on_a_preflight_is_still_refused_before_this_layer():
-    """Unchanged: the bearer gate wraps the CORS layer, so a token-less preflight is a 401 with no CORS header."""
+def test_with_auth_on_a_preflight_from_an_unlisted_origin_is_refused():
+    """With auth on, a token-less preflight goes on to the CORS layer (browsers never send a token on one), which
+    refuses an unlisted origin: a 400 with no CORS header. A listed origin is covered in test_cors_preflight."""
     client = TestClient(create_app({"web": {"api_token": TOKEN}}))
     pre = _preflight(client, "https://evil.example")
-    assert pre.status_code == 401 and pre.headers.get("access-control-allow-origin") is None
+    assert pre.status_code == 400 and pre.headers.get("access-control-allow-origin") is None
+
+
+@pytest.mark.parametrize("path", ["/api/learning/skill-drafts/abc123/accept", "/api/learning/skill-drafts/abc123/reject",
+                                  UPLOAD])
+def test_a_listed_page_gets_no_preflight_answer_on_the_routes_a_page_may_not_drive(path):
+    """A listed dev UI may read the API, but never accept or reject a draft or upload a recording: the preflight for
+    those routes is refused before the CORS layer, with no CORS header."""
+    page = "http://localhost:5173"
+    client = TestClient(create_app({"web": {"api_token": TOKEN, "cors": {"allowed_origins": [page]}}}))
+    assert _preflight(client, page, "/api/skills").headers.get("access-control-allow-origin") == page
+    pre = _preflight(client, page, path)
+    assert pre.status_code == 400 and pre.headers.get("access-control-allow-origin") is None
+    assert pre.json()["error"] == "browser_not_allowed"
 
 
 def _ws_roundtrip_factory(websockets, ConnectionClosed):

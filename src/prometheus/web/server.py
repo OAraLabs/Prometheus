@@ -548,7 +548,7 @@ def create_app(
             if (
                 is_public_route(effective, path)
                 or (req_method == "POST" and path == "/api/restart")
-                or (req_method == "POST" and _DRAFT_DECISION_PATH.match(path) is not None)
+                or _DRAFT_DECISION_PATH.match(path) is not None
                 or (path == _RECORDING_UPLOAD_PATH
                     and not (pre_origin.startswith("chrome-extension://")
                              and _cors_policy.allows(pre_origin, _RECORDING_UPLOAD_PATH)))
