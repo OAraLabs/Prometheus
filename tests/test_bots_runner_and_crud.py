@@ -3255,3 +3255,133 @@ async def test_compaction_meter_bot_id_match_isinstance_errors_and_late_compacti
         assert compaction_turn_matched is True
     finally:
         lcm_engine.close()
+
+
+async def _slow_compaction_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, summarizer_sleep: float, timeout_s: float):
+    """A bot whose routine session crosses the compaction threshold, a summarizer that takes *summarizer_sleep*
+    seconds, and a runner whose unattended run timeout is *timeout_s*."""
+    fastapi = pytest.importorskip("fastapi")
+
+    from prometheus.engine.agent_loop import LoopContext
+    from prometheus.engine.messages import ConversationMessage, TextBlock
+    from prometheus.engine.session import SessionManager
+    from prometheus.memory.lcm_engine import LCMEngine
+    from prometheus.memory.lcm_types import CompactionConfig
+    from prometheus.providers.base import ApiMessageCompleteEvent, ApiTextDeltaEvent, UsageSnapshot
+    from prometheus.web.bots_routes import attach_bridge, register_bots_routes
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    bots_dir = tmp_path / "bots"
+    manifest = create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "slowbot",
+            limits={"spend_daily_usd": 5.0, "max_turns_per_run": 3},
+            model={"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+            routines=[{"id": "r", "schedule": "*/5 * * * *", "prompt": "Summarize status " + ("x" * 240), "enabled": True}],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    counts = {"main": 0, "sum": 0}
+
+    def _provider(key: str, tin: int, tout: int, sleep: float) -> Any:
+        class _P:
+            provider_name = "anthropic"
+            plan = "api"
+
+            async def stream_message(self, request: Any) -> Any:
+                counts[key] += 1
+                if sleep:
+                    await asyncio.sleep(sleep)
+                text = "ok " + ("y" * 240)
+                yield ApiTextDeltaEvent(text=text)
+                yield ApiMessageCompleteEvent(
+                    message=ConversationMessage(role="assistant", content=[TextBlock(text=text)]),
+                    stop_reason="end_turn",
+                    usage=UsageSnapshot(input_tokens=tin, output_tokens=tout),
+                    served_model="claude-sonnet-4-6",
+                )
+
+        return _P()
+
+    lcm_engine = LCMEngine(
+        _provider("sum", 4_000, 1_000, summarizer_sleep),  # type: ignore[arg-type]
+        config=CompactionConfig(context_threshold=60, fresh_tail_count=2, compaction_batch_size=2,
+                                summary_model="claude-sonnet-4-6"),
+        db_path=tmp_path / "lcm.db",
+    )
+    session_mgr = SessionManager()
+    session_mgr.lcm_engine = lcm_engine
+    base_ctx = LoopContext(provider=_provider("main", 500, 200, 0.0), model="claude-sonnet-4-6",  # type: ignore[arg-type]
+                           system_prompt="owner", max_tokens=512, cwd=tmp_path)
+    bridge = SimpleNamespace(loop_context=base_ctx, session_mgr=session_mgr)
+    app = fastapi.FastAPI()
+    app.state.ws_bridge = bridge
+    app.state.session_mgr = session_mgr
+    ledger = BotSpendLedger(db_path=tmp_path / "data" / "slow_spend.db")
+    app.state.bot_spend_ledger = ledger
+    cfg = {"bots": {"unattended_run_timeout_seconds": timeout_s, "attended_run_timeout_seconds": timeout_s}}
+    register_bots_routes(app, config_provider=lambda: cfg, bots_dir=tmp_path / "bots")
+    attach_bridge(app, bridge)
+    reg = BotRegistry(bots_dir=bots_dir, env={"ANTHROPIC_API_KEY": "sk-test"})
+    reg.reload()
+    runner = BotRunner(registry=reg, spend_ledger=ledger, config_provider=lambda: cfg,
+                       env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"}, app=app)
+    return manifest, runner, ledger, session_mgr, lcm_engine, counts
+
+
+@pytest.mark.asyncio
+async def test_slow_compaction_does_not_count_against_the_run_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settle wait for a turn's compaction sits outside the run's wall-clock cap: a finished reply is returned
+    even when the summarizer is slower than the cap, and the reported cost still includes the compaction call."""
+    manifest, runner, ledger, session_mgr, lcm_engine, counts = await _slow_compaction_world(
+        tmp_path, monkeypatch, summarizer_sleep=1.5, timeout_s=1.0
+    )
+    try:
+        compaction_runs = 0
+        for _ in range(4):
+            before = counts["sum"]
+            spent_before = ledger.spent_today(manifest.id)
+            res = await runner.run_routine(manifest.id, "r")   # must not raise TimeoutError
+            assert res.reply.startswith("ok ")
+            if counts["sum"] > before:
+                compaction_runs += 1
+                assert res.cost_usd == pytest.approx(ledger.spent_today(manifest.id) - spent_before, rel=1e-4)
+        assert compaction_runs >= 1, counts
+    finally:
+        sess = session_mgr.get_or_create(manifest.session_id("routine-r"))
+        if sess._compaction_tasks:
+            await asyncio.gather(*list(sess._compaction_tasks), return_exceptions=True)
+        lcm_engine.close()
+
+
+@pytest.mark.asyncio
+async def test_the_compaction_settle_is_bounded_and_the_compaction_still_finishes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A summarizer slower than the settle bound does not hold the turn: the run returns at the bound, and the
+    compaction still completes and bills its own ledger row."""
+    import time
+
+    from prometheus.bots import runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_COMPACTION_SETTLE_SECONDS", 0.2)
+    manifest, runner, ledger, session_mgr, lcm_engine, counts = await _slow_compaction_world(
+        tmp_path, monkeypatch, summarizer_sleep=1.2, timeout_s=30.0
+    )
+    try:
+        slow_return = None
+        for _ in range(4):
+            before = counts["sum"]
+            t0 = time.monotonic()
+            await runner.run_routine(manifest.id, "r")
+            elapsed = time.monotonic() - t0
+            if counts["sum"] > before:
+                slow_return = elapsed
+                break
+        assert slow_return is not None and slow_return < 1.0, slow_return   # returned at ~0.2s, not 1.2s+
+        sess = session_mgr.get_or_create(manifest.session_id("routine-r"))
+        if sess._compaction_tasks:
+            await asyncio.gather(*list(sess._compaction_tasks), return_exceptions=True)
+        rows = [e for e in ledger.recent_entries(manifest.id, limit=50) if e["input_tokens"] == 4_000]
+        assert rows, "the compaction call must still be billed after the turn returned"
+    finally:
+        lcm_engine.close()

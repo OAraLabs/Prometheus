@@ -180,6 +180,12 @@ def _estimate_request_input_tokens(request: Any) -> int:
     return max(1, chars // 4)
 
 
+#: How long the runner waits, after a turn's timed section, for the LCM compaction that turn scheduled, so
+#: the turn's reported cost includes it. Not part of the run timeout; compaction still finishes (and is
+#: billed per call) if it outlasts this.
+_COMPACTION_SETTLE_SECONDS = 30.0
+
+
 class _BotBudgetProviderProxy:
     """Per-call spend-enforcing proxy wrapping a bot's main and side-model providers.
 
@@ -795,25 +801,17 @@ async def default_app_turn_executor(
                     session.persist_loop_result(original_len)
                 except Exception:  # noqa: BLE001
                     log.debug("bot turn persist_loop_result failed for %s", session_id, exc_info=True)
-            # Settle any LCM compaction tasks scheduled during this turn before snapshotting
-            # proxy_cost_usd so late compaction spend is included in the turn's reported cost.
-            if session is not None and budget_proxy is not None:
-                cur_task = asyncio.current_task()
-                if cur_task is None or cur_task.cancelling() == 0:
-                    pending_compactions = [
-                        t
-                        for t in list(getattr(session, "_compaction_tasks", ()) or ())
-                        if t not in pre_compaction_tasks and not t.done()
-                    ]
-                    if pending_compactions:
-                        try:
-                            await asyncio.wait(pending_compactions, timeout=30.0)
-                        except Exception:  # noqa: BLE001
-                            log.debug(
-                                "bot turn compaction settle failed for %s",
-                                session_id,
-                                exc_info=True,
-                            )
+            # Compaction scheduled by this turn runs as a background task. It is NOT awaited here: this
+            # code runs inside the run's wall-clock timeout, and a slow summarizer must never turn a
+            # finished reply into a timeout. The runner settles these tasks after the timed section
+            # (BotRunner._settle_compaction) and then refreshes the cost snapshot from the proxy.
+            if session is not None and budget_proxy is not None and partial_usage is not None:
+                partial_usage["_compaction_tasks"] = [
+                    t
+                    for t in list(getattr(session, "_compaction_tasks", ()) or ())
+                    if t not in pre_compaction_tasks and not t.done()
+                ]
+                partial_usage["_budget_proxy"] = budget_proxy
             if budget_proxy is not None and partial_usage is not None:
                 partial_usage["billed_by_proxy"] = budget_proxy.calls_billed > 0
                 partial_usage["proxy_cost_usd"] = budget_proxy.recorded_cost_usd
@@ -865,6 +863,25 @@ class BotRunner:
         self._app = app
         self._active_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._bot_locks: dict[str, asyncio.Lock] = {}
+
+    @staticmethod
+    async def _settle_compaction(partial_usage: dict[str, Any]) -> None:
+        """Wait (bounded, outside the run timeout) for LCM compaction scheduled by the turn, then refresh the
+        proxy cost snapshot so ``cost_usd`` includes it. Every compaction call is already billed per call in the
+        ledger; this only keeps the reported figure honest."""
+        tasks = partial_usage.pop("_compaction_tasks", None) or []
+        proxy = partial_usage.pop("_budget_proxy", None)
+        pending = [t for t in tasks if not t.done()]
+        if pending:
+            try:
+                await asyncio.wait(pending, timeout=_COMPACTION_SETTLE_SECONDS)
+            except Exception:  # noqa: BLE001
+                log.debug("bot turn compaction settle failed", exc_info=True)
+        if proxy is not None:
+            partial_usage["billed_by_proxy"] = proxy.calls_billed > 0
+            partial_usage["proxy_cost_usd"] = proxy.recorded_cost_usd
+            partial_usage["proxy_input_tokens"] = proxy.recorded_input_tokens
+            partial_usage["proxy_output_tokens"] = proxy.recorded_output_tokens
 
     def _lock_for(self, bot_id: str) -> asyncio.Lock:
         lock = self._bot_locks.get(bot_id)
@@ -1078,6 +1095,7 @@ class BotRunner:
                         manifest, partial_usage, run_id=run_id, now=now
                     )
 
+            await self._settle_compaction(partial_usage)
             if partial_usage.get("billed_by_proxy"):
                 cost_usd = float(partial_usage.get("proxy_cost_usd") or 0.0)
             else:
@@ -1195,6 +1213,7 @@ class BotRunner:
                         manifest, partial_usage, run_id=run_id, now=now
                     )
 
+            await self._settle_compaction(partial_usage)
             if execution is not None and not partial_usage.get("billed_by_proxy"):
                 self._record_turn_usage(manifest, execution, run_id=run_id, now=now)
             return result
