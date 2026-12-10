@@ -1002,7 +1002,7 @@ class BlackboardPillarLauncher:
                 _kill_pgid_sync(pgid, proc)
             elif proc is not None and proc.returncode is None:
                 _kill_pgid_sync(proc.pid, proc)
-            if proc is not None:
+            if proc is not None and reason != "process_exited":
                 for stream in (proc.stdout, proc.stderr):
                     if stream is not None:
                         try:

@@ -58,6 +58,7 @@ import logging
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3037,7 +3038,7 @@ def outside_agent_seatbelt_profile(
         tracked_allow: list[str] = []
         for tf in part.tracked_secret_files:
             try:
-                if tf.is_symlink() or not tf.is_file(follow_symlinks=False):
+                if not stat.S_ISREG(os.lstat(tf).st_mode):
                     continue
             except OSError:
                 continue

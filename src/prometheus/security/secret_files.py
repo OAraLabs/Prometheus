@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -315,7 +316,7 @@ def git_tracked_files_under_roots(roots: Sequence[str | Path]) -> frozenset[Path
             if _has_symlink_between(repo, cand):
                 continue
             try:
-                if not cand.is_file(follow_symlinks=False):
+                if not stat.S_ISREG(os.lstat(cand).st_mode):
                     continue
                 real_cand = Path(os.path.realpath(os.fspath(cand)))
             except OSError:
