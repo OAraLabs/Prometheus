@@ -133,7 +133,7 @@
   {
    "body": "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1796306600,\"id\":\"chatcmpl-n8Pxd5fVfKnWESXngClhbyBztRitlKRE\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"not\"}}],\"created\":1796306600,\"id\":\"chatcmpl-n8Pxd5fVfKnWESXngClhbyBztRitlKRE\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"ed\"}}],\"created\":1796306600,\"id\":\"chatcmpl-n8Pxd5fVfKnWESXngClhbyBztRitlKRE\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}],\"created\":1796306600,\"id\":\"chatcmpl-n8Pxd5fVfKnWESXngClhbyBztRitlKRE\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[],\"created\":1796306600,\"id\":\"chatcmpl-n8Pxd5fVfKnWESXngClhbyBztRitlKRE\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":7454,\"total_tokens\":7457,\"prompt_tokens_details\":{\"cached_tokens\":5410}},\"timings\":{\"cache_n\":5410,\"prompt_n\":2044,\"prompt_ms\":896.381,\"prompt_per_token_ms\":0.43854256360078275,\"prompt_per_second\":2280.280371850809,\"predicted_n\":3,\"predicted_ms\":52.791,\"predicted_per_token_ms\":26.3955,\"predicted_per_second\":37.88524559110455}}\n\ndata: [DONE]\n\n",
    "content_type": "text/event-stream",
-   "fingerprint": "2b765c9aff53db48",
+   "fingerprint": "7ba237e69dd24ac3",
    "method": "POST",
    "path": "/v1/chat/completions",
    "request": {
@@ -1169,10 +1169,13 @@
      },
      {
       "function": {
-       "description": "Read a file from the BRAIN VAULT by its vault-relative path",
+       "description": "Read a file from the BRAIN VAULT or attached library by relative path.",
        "name": "vault_read",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "max_chars": {
           "type": "integer"
          },
@@ -1194,6 +1197,9 @@
        "name": "vault_search",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "query": {
           "type": "string"
          }
@@ -1435,7 +1441,7 @@
   {
    "body": "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1796306601,\"id\":\"chatcmpl-LC5RU1AYFHyxMS8kHSRS8SUF5XDmPwW8\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"not\"}}],\"created\":1796306601,\"id\":\"chatcmpl-LC5RU1AYFHyxMS8kHSRS8SUF5XDmPwW8\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"ed\"}}],\"created\":1796306601,\"id\":\"chatcmpl-LC5RU1AYFHyxMS8kHSRS8SUF5XDmPwW8\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}],\"created\":1796306601,\"id\":\"chatcmpl-LC5RU1AYFHyxMS8kHSRS8SUF5XDmPwW8\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[],\"created\":1796306601,\"id\":\"chatcmpl-LC5RU1AYFHyxMS8kHSRS8SUF5XDmPwW8\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":7484,\"total_tokens\":7487,\"prompt_tokens_details\":{\"cached_tokens\":7456}},\"timings\":{\"cache_n\":7456,\"prompt_n\":28,\"prompt_ms\":230.991,\"prompt_per_token_ms\":8.249678571428571,\"prompt_per_second\":121.21684394630093,\"predicted_n\":3,\"predicted_ms\":53.062,\"predicted_per_token_ms\":26.531,\"predicted_per_second\":37.691756812785044}}\n\ndata: [DONE]\n\n",
    "content_type": "text/event-stream",
-   "fingerprint": "d19995b7cc6a00e6",
+   "fingerprint": "a883802fabe226d9",
    "method": "POST",
    "path": "/v1/chat/completions",
    "request": {
@@ -2479,10 +2485,13 @@
      },
      {
       "function": {
-       "description": "Read a file from the BRAIN VAULT by its vault-relative path",
+       "description": "Read a file from the BRAIN VAULT or attached library by relative path.",
        "name": "vault_read",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "max_chars": {
           "type": "integer"
          },
@@ -2504,6 +2513,9 @@
        "name": "vault_search",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "query": {
           "type": "string"
          }
@@ -2741,7 +2753,7 @@
   {
    "body": "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1796306603,\"id\":\"chatcmpl-SgkzPuphOOesmPVJu372zgiVBmo4dg84\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"not\"}}],\"created\":1796306603,\"id\":\"chatcmpl-SgkzPuphOOesmPVJu372zgiVBmo4dg84\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"ed\"}}],\"created\":1796306603,\"id\":\"chatcmpl-SgkzPuphOOesmPVJu372zgiVBmo4dg84\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}],\"created\":1796306603,\"id\":\"chatcmpl-SgkzPuphOOesmPVJu372zgiVBmo4dg84\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[],\"created\":1796306603,\"id\":\"chatcmpl-SgkzPuphOOesmPVJu372zgiVBmo4dg84\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":7490,\"total_tokens\":7493,\"prompt_tokens_details\":{\"cached_tokens\":5410}},\"timings\":{\"cache_n\":5410,\"prompt_n\":2080,\"prompt_ms\":925.179,\"prompt_per_token_ms\":0.4447975961538461,\"prompt_per_second\":2248.213588937924,\"predicted_n\":3,\"predicted_ms\":52.887,\"predicted_per_token_ms\":26.4435,\"predicted_per_second\":37.816476638871556}}\n\ndata: [DONE]\n\n",
    "content_type": "text/event-stream",
-   "fingerprint": "e1d191242c839214",
+   "fingerprint": "28f391b39484be65",
    "method": "POST",
    "path": "/v1/chat/completions",
    "request": {
@@ -3781,10 +3793,13 @@
      },
      {
       "function": {
-       "description": "Read a file from the BRAIN VAULT by its vault-relative path",
+       "description": "Read a file from the BRAIN VAULT or attached library by relative path.",
        "name": "vault_read",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "max_chars": {
           "type": "integer"
          },
@@ -3806,6 +3821,9 @@
        "name": "vault_search",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "query": {
           "type": "string"
          }
@@ -4043,7 +4061,7 @@
   {
    "body": "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1796306605,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"amber\"}}],\"created\":1796306605,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\",\"}}],\"created\":1796306605,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" bir\"}}],\"created\":1796306605,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"ch\"}}],\"created\":1796306605,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\",\"}}],\"created\":1796306605,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" cob\"}}],\"created\":1796306606,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"alt\"}}],\"created\":1796306606,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}],\"created\":1796306606,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[],\"created\":1796306606,\"id\":\"chatcmpl-1cQVq5zIQkzd7Q0sE4l5sghpCxY6uK5v\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":8,\"prompt_tokens\":7483,\"total_tokens\":7491,\"prompt_tokens_details\":{\"cached_tokens\":5442}},\"timings\":{\"cache_n\":5442,\"prompt_n\":2041,\"prompt_ms\":897.84,\"prompt_per_token_ms\":0.43990200881920627,\"prompt_per_second\":2273.2335382696247,\"predicted_n\":8,\"predicted_ms\":165.16,\"predicted_per_token_ms\":23.594285714285714,\"predicted_per_second\":42.38314361830952}}\n\ndata: [DONE]\n\n",
    "content_type": "text/event-stream",
-   "fingerprint": "4d17b9e4d9b734ba",
+   "fingerprint": "e61f700d495df95c",
    "method": "POST",
    "path": "/v1/chat/completions",
    "request": {
@@ -5083,10 +5101,13 @@
      },
      {
       "function": {
-       "description": "Read a file from the BRAIN VAULT by its vault-relative path",
+       "description": "Read a file from the BRAIN VAULT or attached library by relative path.",
        "name": "vault_read",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "max_chars": {
           "type": "integer"
          },
@@ -5108,6 +5129,9 @@
        "name": "vault_search",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "query": {
           "type": "string"
          }
