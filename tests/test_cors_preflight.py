@@ -7,7 +7,8 @@ authenticated cross-origin request carrying ``Authorization: Bearer ...``.
 Pinned here:
 * CORS preflight ``OPTIONS`` to authenticated ``/api/*`` routes (including
   ``/api/speech/transcribe`` and ``/api/speech/event``) returns 200 with the
-  CORS headers even when bearer auth is enabled;
+  CORS headers even when bearer auth is enabled, for an origin the owner listed in
+  ``web.cors.allowed_origins`` (the API never answers ``*``: an unlisted origin is refused);
 * unauthenticated actual requests (``POST``, ``GET``, ...) and bare ``OPTIONS``
   without preflight headers remain strictly 401;
 * browser-refused routes (public pairing/hello routes and ``POST /api/restart``)
@@ -32,7 +33,7 @@ ORIGIN = "http://192.168.68.58:5173"
 
 @pytest.fixture
 def client() -> TestClient:
-    return TestClient(create_app({"web": {"api_token": TOKEN}}))
+    return TestClient(create_app({"web": {"api_token": TOKEN, "cors": {"allowed_origins": [ORIGIN]}}}))
 
 
 def _cors_headers(response) -> list[str]:
@@ -50,7 +51,7 @@ def test_preflight_to_speech_routes_returns_200_with_cors_headers(client: TestCl
         },
     )
     assert resp.status_code == 200, resp.text
-    assert resp.headers.get("access-control-allow-origin") == "*"
+    assert resp.headers.get("access-control-allow-origin") == ORIGIN
     allow_methods = {m.strip().upper() for m in resp.headers.get("access-control-allow-methods", "").split(",")}
     assert "POST" in allow_methods
     allow_headers = {h.strip().lower() for h in resp.headers.get("access-control-allow-headers", "").split(",")}
@@ -106,3 +107,19 @@ def test_browser_refused_routes_refuse_preflight_without_cors(client: TestClient
     assert resp.status_code == 400
     assert resp.json()["error"] == "browser_not_allowed"
     assert not _cors_headers(resp)
+
+
+@pytest.mark.parametrize("path", ["/api/speech/transcribe", "/api/speech/event"])
+def test_preflight_from_an_unlisted_origin_gets_no_cors_headers(path: str):
+    """The API never answers ``*``: a WebView on an origin the owner did not list gets no allow-origin header."""
+    unlisted = TestClient(create_app({"web": {"api_token": TOKEN}}))
+    resp = unlisted.options(
+        path,
+        headers={
+            "Origin": ORIGIN,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+    assert resp.status_code == 400
+    assert "access-control-allow-origin" not in resp.headers   # the browser blocks the call

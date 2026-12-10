@@ -1282,6 +1282,13 @@ web:
   enabled: true
   api_port: 8005
   ws_port: 8010
+  # Which web pages a browser lets read the REST API. No wildcard, ever: a page is allowed only from an origin
+  # listed here (an exact scheme://host[:port], e.g. a dev UI on http://localhost:3000) or from a registered
+  # browser extension (an id here, or the id of a live upload-only device, which is registered when it is
+  # created). Apps that are not web pages (Beacon's main process, iOS) send no Origin and are unaffected.
+  cors:
+    allowed_origins: []
+    extension_ids: []
   # The home network's TLS ports (pairing PR 5). Only used when network.home_network is on and the bind
   # reaches beyond this machine: the LAN is then served over TLS here, with a self-signed certificate over
   # the instance key (node/instance.crt), and api_port/ws_port above stay plain HTTP on 127.0.0.1 only.

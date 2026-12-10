@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -28,11 +27,12 @@ from fastapi.staticfiles import StaticFiles
 from prometheus.web import hello as hello_mod
 from prometheus.web.bind import DEFAULT_BIND
 from prometheus.web.loopback import is_loopback_host_header, is_same_machine
-from prometheus.web.route_access import is_scoped_allowed
+from prometheus.web.route_access import is_scoped_allowed, is_upload_only_allowed
 from prometheus.web.public_routes import is_public_route
 from prometheus.web.pause_routes import paused_response, register_pause_routes
 from prometheus.web.serving import bound_port
 from prometheus.web.session_scope import (
+    APPROVAL_SIGNAL_TYPES,
     Scope,
     SessionAccess,
     scope_for,
@@ -376,13 +376,19 @@ def create_app(
 
     _start_time = time.time()
 
-    # CORS for dev (next dev on different port)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # CORS: a web page may read this API only from an origin the owner listed (web.cors.allowed_origins) or
+    # from a registered extension (web.cors.extension_ids plus the upload-only devices' extension ids). Never
+    # a wildcard. web/cors.py; the registry is read on every request, so a revoked device drops its origin.
+    from prometheus.web.cors import AllowlistCORSMiddleware, CorsPolicy
+
+    def _registered_extension_ids() -> set[str]:
+        store = _device_store_holder[0]
+        return store.uploader_extension_ids() if store is not None else set()
+
+    _cors_policy = CorsPolicy.from_config(config, registered_extension_ids=_registered_extension_ids)
+    for _problem in _cors_policy.problems:
+        logger.warning("web.cors: %s", _problem)
+    app.add_middleware(AllowlistCORSMiddleware, policy=_cors_policy)
 
     # ── Device registry (GRAFT-MOBILE-BRIDGE 1) ─────────────────────
     # The launcher passes a shared DeviceStore (same instance as the WS
@@ -578,7 +584,14 @@ def create_app(
             # DEFAULT-DENY for a scoped device (web/route_access.py): the global token and an owner device are
             # the operator, and everyone else holds a token that may use only what that module lists. 403, not
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
-            if not identity.is_operator and not is_scoped_allowed(
+            # An UPLOAD-ONLY device (the browser extension's credential) gets exactly one door and not even the
+            # chat client's list: a token that can only upload cannot be turned into a chat session.
+            if identity.upload_only:
+                if not is_upload_only_allowed(request.method, path):
+                    return JSONResponse(status_code=403, content={
+                        "error": "upload_only",
+                        "detail": "this credential may upload a recording and do nothing else"})
+            elif not identity.is_operator and not is_scoped_allowed(
                     request.method, path,
                     marked=lambda: bool(_devices_or_create().computer_allowed(identity.id))):
                 return JSONResponse(status_code=403, content={
@@ -688,6 +701,20 @@ def create_app(
         owner = body.get("owner", False)
         if not isinstance(owner, bool):
             return JSONResponse(status_code=400, content={"error": "owner must be true or false"})
+        upload_only = body.get("upload_only", False)
+        if not isinstance(upload_only, bool):
+            return JSONResponse(status_code=400, content={"error": "upload_only must be true or false"})
+        if upload_only:
+            # The browser extension's credential: it may upload a recording and nothing else, so the extension
+            # never holds the owner token. Registered with the extension's id, which is also the one extension
+            # origin the CORS layer allows for it.
+            if owner:
+                return JSONResponse(status_code=400, content={
+                    "error": "a device is owner or upload_only, never both"})
+            try:
+                return _devices_or_create().mint_uploader(name, str(body.get("extension_id") or ""))
+            except ValueError as exc:
+                return JSONResponse(status_code=400, content={"error": str(exc)})
         # The response is the ONLY copy of the plaintext token that will ever
         # exist — the store keeps a SHA-256.
         if owner:
@@ -722,6 +749,7 @@ def create_app(
         _marked = _store.computer_device_ids()
         _owners = _store.owner_sources(include_revoked=True)  # a tombstone keeps its history
         _held = _store.device_profiles()
+        _uploaders = _store.uploader_devices()
         # An operator (the global token or an owner device) sees every device. A SCOPED device sees itself:
         # a client still finds its own row (is_self, its id, its push state), and learns nothing about who
         # else is enrolled (names, platforms, last seen, the owner flag), which an approved device is
@@ -745,6 +773,9 @@ def create_app(
             "owner_source": _owners.get(d.id),
             # The profile the operator holds this device to (every run under its sessions), or None.
             "profile": _held.get(d.id),
+            # The browser extension's credential: it may upload a recording and nothing else.
+            "upload_only": d.id in _uploaders,
+            "extension_id": _uploaders.get(d.id),
         } for d in _store.list_devices() if _everyone or d.id == self_id]
 
     def _may_manage_push(request: Request, device_id: str):
@@ -4222,6 +4253,26 @@ def create_app(
 
     # ── Events (SignalBus Persistence sprint) ──────────────────────
 
+    def _feed_row_visible(who: Scope, row: dict[str, Any]) -> bool:
+        """May *who* read this stored signal row? The WebSocket's rule, applied to the stored feeds.
+
+        A row that names a session goes to that session's owner. An approval row names none, yet it carries
+        another session's pending call (tool, description, extents, redacted arguments), so it goes through
+        ``SessionAccess.approval_visible`` exactly as the live frame does (GHSA-ff4g-4jxf-f2xr). Fails closed.
+        """
+        event = {"payload": row.get("payload")}
+        try:
+            if not _access.frame_visible(who, event):
+                return False
+            if row.get("signal_type") in APPROVAL_SIGNAL_TYPES:
+                return _access.approval_visible(who, event, getattr(app.state, "approval_queue", None))
+            return True
+        except Exception:
+            logger.warning("device scoping could not decide a stored %s row: withheld",
+                        row.get("signal_type"), exc_info=True)
+            return False
+
+
     @app.get("/api/events/recent")
     async def get_events_recent(
         request: Request,
@@ -4267,8 +4318,8 @@ def create_app(
         # Already shaped as the spec expects (dicts with id, timestamp,
         # signal_type, payload, source_subsystem). A device gets the rows that name
         # its sessions plus the daemon-level ones that name none, so it can come
-        # back with fewer than `limit` rows.
-        return [r for r in rows if _access.frame_visible(who, {"payload": r.get("payload")})]
+        # back with fewer than `limit` rows. An approval row is never daemon-level.
+        return [r for r in rows if _feed_row_visible(who, r)]
 
     # ── Activity feed (Polish sprint WS2) ──────────────────────────
     # Alias for /api/events/recent under the "activity" namespace. The
@@ -4288,7 +4339,7 @@ def create_app(
         # Same rule as /api/events/recent: a device's feed holds only its own sessions' events
         # and the daemon-level ones.
         who = _scope(request)
-        return [r for r in rows if _access.frame_visible(who, {"payload": r.get("payload")})]
+        return [r for r in rows if _feed_row_visible(who, r)]
 
     # ── Persona ────────────────────────────────────────────────────
 
@@ -5131,8 +5182,9 @@ def create_app(
     # Multipart upload from the browser extension: `events` + `metadata`
     # JSON strings plus `screenshot_N` JPEG parts (same field shape as the
     # old skillforge-web /api/live-upload). The deterministic DOM pipeline
-    # turns the trace into a SKILL.md persisted via SkillCreator, so the
-    # skill_created signal / Activity feed / Skills tab light up unchanged.
+    # turns the trace into a SKILL.md that is STAGED as a draft: the text of
+    # the recorded pages ends up in it, so only the owner's Accept (the
+    # skill-drafts routes below) writes skills/auto/ and serves it.
 
     import json as _lr_json
     import logging as _lr_logging
@@ -5193,6 +5245,7 @@ def create_app(
             creator,
             step_verifier=verifier,
             skill_registry=getattr(app.state, "skill_registry", None),
+            draft_store=_skill_draft_store(),
         )
         _live_recorder_cache["service"] = service
         return service
@@ -5265,6 +5318,13 @@ def create_app(
             _lr_log.warning("live recorder: upload processing failed", exc_info=True)
             return JSONResponse(status_code=502, content={"error": f"processing failed: {exc}"})
 
+        if result.get("status") == "draft":
+            # Waiting for the owner: Beacon's Drafts list, and the accept route, take it from here.
+            await _emit_draft_signal("skill_draft_created", {
+                "draft_id": result.get("draft_id"),
+                "title": result.get("title"),
+                "source": "record_a_skill",
+            })
         if result.get("status") == "rejected":
             return JSONResponse(status_code=422, content=result)
         if result.get("status") == "error":

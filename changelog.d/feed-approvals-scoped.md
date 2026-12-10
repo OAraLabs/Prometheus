@@ -1,0 +1,1 @@
+- Security, devices: a paired device with a scoped token could read other sessions' pending approval requests (tool, description, paths and redacted arguments) from `GET /api/events/recent` and `GET /api/activity/recent`. Approval rows in both feeds now follow the WebSocket's rule: a scoped device sees only its own sessions' requests.

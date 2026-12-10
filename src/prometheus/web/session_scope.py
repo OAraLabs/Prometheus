@@ -40,6 +40,10 @@ from prometheus.memory.session_kind import MACHINE_SESSION_IDS
 #: ``tests/test_device_session_scoping_routes.py`` pins this to ``Platform``.
 DAEMON_GATEWAYS = frozenset({"telegram", "slack", "discord", "cli", "api", "coding", "acp", "bot"})
 
+# The signal types that carry an approval request: a scoped device hears of one only through
+# SessionAccess.approval_visible.
+APPROVAL_SIGNAL_TYPES = frozenset({"approval_pending", "approval_resolved"})
+
 
 @dataclass(frozen=True)
 class Scope:
@@ -202,8 +206,37 @@ class SessionAccess:
 
     def frame_visible(self, scope: Scope, event: dict[str, Any]) -> bool:
         """May *scope* receive this frame/event? One that names a session goes only to that
-        session's owner; one that names none is daemon-level and goes to everyone."""
+        session's owner; one that names none is daemon-level and goes to everyone.
+
+        Not enough on its own for an approval frame: see :meth:`approval_visible`."""
         if scope.unrestricted:
             return True
         sid = event_session_id(event)
         return True if sid is None else self.owns(scope, sid)
+
+    def approval_visible(self, scope: Scope, event: dict[str, Any], queue: Any) -> bool:
+        """May *scope* be told about this approval frame or stored approval row?
+
+        An ordinary approval payload names no session (its shape is Beacon's and does not change), so
+        :meth:`frame_visible` calls it daemon-level. It is not: it carries a tool call's name, description,
+        extents and arguments. The operator gets every one; a scoped device gets the ones raised in a session
+        it owns, found through the queue that raised them (``origin_of``). A request the queue does not know
+        (older than its log, or no queue at all) is withheld from a scoped device: unknown is not
+        daemon-level. A frame that does name its session (a desktop prompt) is decided by that name.
+
+        The one rule for every way a device hears of a request: the WebSocket broadcast and the stored
+        feeds (``/api/events/recent``, ``/api/activity/recent``). The feeds used to apply only
+        :meth:`frame_visible`, so a scoped device read every session's pending calls from them
+        (GHSA-ff4g-4jxf-f2xr).
+        """
+        if scope.unrestricted:
+            return True
+        sid = event_session_id(event)
+        if sid is not None:
+            return self.owns(scope, sid)
+        request_id = (event.get("payload") or {}).get("request_id") if isinstance(event.get("payload"), dict) else None
+        origin = queue.origin_of(request_id) if queue is not None and isinstance(request_id, str) else None
+        if origin is None:
+            return False
+        session_id = origin[0]
+        return bool(session_id and self.owns(scope, session_id))

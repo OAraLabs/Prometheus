@@ -1,0 +1,127 @@
+"""Which web pages a browser lets read this API: a list, never ``*``.
+
+The REST app used to answer every origin with ``Access-Control-Allow-Origin: *``. With the bearer token on that is
+mostly inert (a page cannot make an authenticated cross-origin call without the token, and the bearer middleware
+answers a preflight 401 before this layer), but with auth off it let any web page in the owner's browser read and
+drive the daemon on loopback. Now an origin is allowed only when it is
+
+* one the owner listed in ``web.cors.allowed_origins`` (an exact ``scheme://host[:port]``), or
+* a browser extension the owner registered: an id in ``web.cors.extension_ids`` or the id of a live upload-only
+  device (``DeviceStore.mint_uploader``), as ``chrome-extension://<id>``. The registry is asked on every request,
+  so revoking the device drops its origin at once.
+
+Everything else gets no CORS header at all. ``*`` and ``null`` are refused wherever they appear: a wildcard in the
+list is dropped with a boot WARNING (``CorsPolicy.problems``), never honoured. Native clients (Beacon's
+main process, iOS) send no Origin and are not subject to CORS.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from typing import Any
+from urllib.parse import urlsplit
+
+from starlette.middleware.cors import CORSMiddleware
+
+#: The origins a stock install allows with no configuration.
+DEFAULT_ALLOWED_ORIGINS: tuple[str, ...] = ()
+
+_EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
+_EXTENSION_SCHEME = "chrome-extension://"
+
+
+def normalise_origin(value: object) -> str | None:
+    """``scheme://host[:port]`` lowercased, or None when *value* is not one concrete web origin.
+
+    A wildcard, ``null``, a path, a query, userinfo or a missing scheme or host is not an origin.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip().rstrip("/")
+    if not text or "*" in text or text.lower() == "null":
+        return None
+    parts = urlsplit(text)
+    if not parts.scheme or not parts.hostname or parts.path or parts.query or parts.fragment or parts.username:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme.lower()}://{host}" + (f":{port}" if port is not None else "")
+
+
+class CorsPolicy:
+    """The allow-list: configured origins and extension ids, plus the registry's live extension ids."""
+
+    def __init__(
+        self,
+        origins: tuple[str, ...] = (),
+        extension_ids: frozenset[str] = frozenset(),
+        registered_extension_ids: Callable[[], set[str]] | None = None,
+        problems: tuple[str, ...] = (),
+    ) -> None:
+        self._origins = frozenset(origins)
+        self._extension_ids = extension_ids
+        self._registered = registered_extension_ids
+        self.problems = problems
+
+    @classmethod
+    def from_config(
+        cls, config: Mapping[str, Any] | None,
+        registered_extension_ids: Callable[[], set[str]] | None = None,
+    ) -> CorsPolicy:
+        web = (config or {}).get("web") or {}
+        section = web.get("cors") if isinstance(web, Mapping) else None
+        section = section if isinstance(section, Mapping) else {}
+        problems: list[str] = []
+        origins: list[str] = list(DEFAULT_ALLOWED_ORIGINS)
+        for raw in section.get("allowed_origins") or []:
+            origin = normalise_origin(raw)
+            if origin is None:
+                problems.append(
+                    f"allowed_origins entry {raw!r} is not a single origin (scheme://host[:port]; no wildcard, "
+                    "path or null): ignored")
+            else:
+                origins.append(origin)
+        ids: set[str] = set()
+        for raw in section.get("extension_ids") or []:
+            text = str(raw).strip().lower()
+            if _EXTENSION_ID_RE.match(text):
+                ids.add(text)
+            else:
+                problems.append(f"extension_ids entry {raw!r} is not a Chrome extension id (32 letters a to p): ignored")
+        return cls(tuple(origins), frozenset(ids), registered_extension_ids, tuple(problems))
+
+    def allows(self, origin: str) -> bool:
+        if not isinstance(origin, str) or not origin:
+            return False
+        if origin.startswith(_EXTENSION_SCHEME):
+            ext_id = origin[len(_EXTENSION_SCHEME):]
+            if not _EXTENSION_ID_RE.match(ext_id):
+                return False
+            if ext_id in self._extension_ids:
+                return True
+            if self._registered is None:
+                return False
+            try:
+                return ext_id in self._registered()
+            except Exception:  # noqa: BLE001 - a registry that cannot answer allows nobody
+                return False
+        normalised = normalise_origin(origin)
+        return normalised is not None and normalised == origin and normalised in self._origins
+
+
+class AllowlistCORSMiddleware(CORSMiddleware):
+    """Starlette's CORS layer with the origin decision handed to a :class:`CorsPolicy` (asked per request)."""
+
+    def __init__(self, app: Any, policy: CorsPolicy) -> None:
+        # allow_origins stays empty: the wildcard is never turned on, and is_allowed_origin below decides.
+        super().__init__(app, allow_origins=(), allow_methods=("*",), allow_headers=("*",))
+        self._policy = policy
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        return self._policy.allows(origin)

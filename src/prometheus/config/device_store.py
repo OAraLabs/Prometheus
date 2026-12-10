@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import sqlite3
 import time
 import uuid
@@ -27,6 +28,10 @@ logger = logging.getLogger(__name__)
 # last_seen_at is stamped at most this often per device — a hot client must
 # not turn every request into a write.
 LAST_SEEN_THROTTLE_SECONDS = 60.0
+
+
+#: A Chrome extension id: 32 letters, a to p.
+EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
 
 
 def registry_platform(value: object) -> str:
@@ -713,6 +718,67 @@ class DeviceStore:
             "SELECT p.device_id FROM person_devices p JOIN api_devices d "
             "ON d.id = p.device_id WHERE d.revoked_at IS NULL").fetchall()
         return {r["device_id"] for r in rows}
+
+    # ------------------------------------------------------------------
+    # An UPLOAD-ONLY device: the browser extension's credential
+    # ------------------------------------------------------------------
+    #
+    # The Record a Skill extension uploads one thing, a recording, and must never hold the owner's token. Its
+    # device is minted by the master token alone (POST /api/devices with ``upload_only``), carries the
+    # extension's id, and may call exactly the routes in ``web/route_access.UPLOAD_ONLY_ALLOWED``: never chat, never
+    # a session, never the WebSocket. The ids of the live ones are also the extension origins the CORS layer
+    # allows (``web/cors.py``), so revoking the device drops its origin. Its own table, created on the FIRST
+    # mint, like computer_devices: a daemon that never mints one never grows it.
+
+    def _has_uploader_table(self) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='upload_only_devices'").fetchone() is not None
+
+    def mint_uploader(self, name: str, extension_id: str, *, by: str = "global-token") -> dict:
+        """Enrol an upload-only device for the extension *extension_id*; the row and its mark commit together.
+
+        ValueError for an id that is not a Chrome extension id (32 letters a-p). The returned token is the only
+        copy that will ever exist.
+        """
+        if not isinstance(extension_id, str) or not EXTENSION_ID_RE.match(extension_id):
+            raise ValueError("extension_id must be a Chrome extension id: 32 lowercase letters a to p")
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS upload_only_devices (
+              device_id     TEXT PRIMARY KEY,
+              extension_id  TEXT NOT NULL,
+              marked_at     REAL NOT NULL,
+              marked_by     TEXT NOT NULL
+            );
+        """)
+        try:
+            minted = self._new_device(name, "other")
+            self._conn.execute(
+                "INSERT INTO upload_only_devices (device_id, extension_id, marked_at, marked_by) "
+                "VALUES (?, ?, ?, ?)", (minted["id"], extension_id, time.time(), by))
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        minted["extension_id"] = extension_id
+        return minted
+
+    def is_uploader(self, device_id: str) -> bool:
+        """Is this LIVE device an upload-only one? A revoked device never is, whatever its row says."""
+        return device_id in self.uploader_devices()
+
+    def uploader_devices(self) -> dict[str, str]:
+        """``{device_id: extension_id}`` of the LIVE upload-only devices."""
+        if not self._has_uploader_table():
+            return {}
+        rows = self._conn.execute(
+            "SELECT u.device_id, u.extension_id FROM upload_only_devices u JOIN api_devices d "
+            "ON d.id = u.device_id WHERE d.revoked_at IS NULL").fetchall()
+        return {r["device_id"]: r["extension_id"] for r in rows}
+
+    def uploader_extension_ids(self) -> set[str]:
+        """The extension ids of the LIVE upload-only devices (the CORS layer's registered extensions)."""
+        return set(self.uploader_devices().values())
 
     # ------------------------------------------------------------------
     # A profile the operator HOLDS a device to

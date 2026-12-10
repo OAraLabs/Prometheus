@@ -7,11 +7,14 @@ under ``~/.prometheus/data/recordings/<id>/`` (events, screenshots,
 extracted actions, gate + verification results) for provenance and future
 flywheel use.
 
-Trust policy (two-tier): DOM-recorded traces are deterministic ground
-truth, so they may auto-persist once the quality gate passes. The step
-verifier is advisory unless it reports ``poor`` quality with critical
-issues, which blocks persistence. Vision-derived skills (phase 2) never
-take this path — they land as drafts requiring human review.
+Trust policy: a recording is never served on its own. The quality gate and
+the step verifier decide whether it is worth keeping (the verifier is
+advisory unless it reports ``poor`` quality with critical issues), and what
+passes is staged as a DRAFT in ``skills/drafts/``. Only the owner's Accept
+(``POST /api/learning/skill-drafts/{id}/accept``) writes it to
+``skills/auto/`` and reloads the registry: the text of the recorded pages
+ends up in the skill, so a person reads it first. Vision-derived skills
+(phase 2) take the same road.
 """
 
 from __future__ import annotations
@@ -50,6 +53,8 @@ class LiveRecorderService:
             ``reload_user_skills()`` is called after a successful persist so
             the running agent picks the skill up without a restart.
         recordings_dir: Override the provenance archive location.
+        draft_store: The ``SkillDraftStore`` recordings are staged in
+            (default: the one under the config dir).
     """
 
     def __init__(
@@ -59,8 +64,10 @@ class LiveRecorderService:
         step_verifier: StepVerifier | None = None,
         skill_registry: Any | None = None,
         recordings_dir: Path | None = None,
+        draft_store: Any | None = None,
     ) -> None:
         self._skill_creator = skill_creator
+        self._draft_store = draft_store
         self._step_verifier = step_verifier
         self._skill_registry = skill_registry
         self._recordings_dir = recordings_dir or (get_data_dir() / _RECORDINGS_DIR_NAME)
@@ -87,19 +94,6 @@ class LiveRecorderService:
             self._reload_registry()
         return skill_path
 
-    async def persist_or_divert(self, content: str, *, trigger: str) -> Any:
-        """Write a recorded skill, or stage it as a draft when its name is already served.
-
-        ``SkillCreator.persist_or_divert`` with this writer's source; reloads the
-        live SkillRegistry only when a skill was written. Returns the path, a
-        ``DivertedToDraft``, or None (validation refused it).
-        """
-        written = await self._skill_creator.persist_or_divert(
-            content, trigger=trigger, source="record_a_skill")
-        if isinstance(written, Path):
-            self._reload_registry()
-        return written
-
     async def handle_upload(
         self,
         events: list[dict[str, Any]],
@@ -109,9 +103,8 @@ class LiveRecorderService:
         """Run the full pipeline on one uploaded recording.
 
         Returns a JSON-serializable result dict. ``status`` is one of:
-        ``created`` (skill persisted), ``draft`` (a skill with that name is
-        already served, so it waits in ``skills/drafts/`` for a person),
-        ``rejected`` (quality gate or verifier refused it), or ``error``
+        ``draft`` (staged in ``skills/drafts/``; the owner's Accept makes it
+        a skill), ``rejected`` (quality gate or verifier refused it), or ``error``
         (pipeline failure).
         """
         recording_id = f"rec-{int(time.time())}-{abs(hash(str(metadata))) % 10000:04d}"
@@ -168,42 +161,39 @@ class LiveRecorderService:
         draft = build_skill_content(actions, parameters, norm_meta)
 
         trigger = f"browser recording of {norm_meta.get('start_url') or 'unknown site'} ({recording_id})"
-        # A recording whose skill name is already served becomes a draft for a
-        # person (WP-X.43): a second copy under a taken name was hidden, and
-        # nothing machine-written replaces a live skill on its own.
-        from prometheus.learning.skill_creator import DivertedToDraft
-
-        written = await self.persist_or_divert(draft.content, trigger=trigger)
-        if isinstance(written, DivertedToDraft):
-            log.info("Live recorder: %r is already served — recording %s staged as draft %s",
-                     written.skill_name, recording_id, written.draft_id)
-            return {
-                "status": "draft",
-                "reason": "name_already_served",
-                "draft_id": written.draft_id,
-                "skill_name": written.skill_name,
-                "served_by": written.served_by,
-                "title": draft.title,
-                "description": draft.description,
-                "step_count": draft.step_count,
-                "parameter_count": draft.parameter_count,
-                "quality_gate": gate.to_dict(),
-                "verification": verification,
-                "recording_id": recording_id,
-            }
-        if written is None:
+        # A recording is staged, never served: nothing here writes skills/auto/ or touches the registry.
+        # The scanner and the name check run now, so a recording the write path would refuse is refused here.
+        if not self._skill_creator.screen_content(draft.content, trigger=trigger):
             return {
                 "status": "error",
                 "error": "skill persistence rejected the generated content",
                 "recording_id": recording_id,
             }
-        skill_path = written
+        store = self._draft_store
+        if store is None:
+            from prometheus.learning.skill_drafts import SkillDraftStore
 
-        log.info("Live recorder: created skill %s from recording %s", skill_path.name, recording_id)
+            store = self._draft_store = SkillDraftStore()
+        sidecar = store.create(
+            draft.content,
+            source="record_a_skill",
+            provenance={
+                "recording_id": recording_id,
+                "start_url": norm_meta.get("start_url"),
+                "trigger": trigger[:200],
+                "quality_gate": gate.to_dict(),
+                "verification": verification,
+                "step_count": draft.step_count,
+                "parameter_count": draft.parameter_count,
+            },
+        )
+        log.info("Live recorder: recording %s staged as draft %s, waiting for the owner",
+                 recording_id, sidecar["draft_id"])
         return {
-            "status": "created",
-            "skill_name": skill_path.stem,
-            "skill_path": str(skill_path),
+            "status": "draft",
+            "reason": "owner_approval_required",
+            "draft_id": sidecar["draft_id"],
+            "skill_name": sidecar.get("name"),
             "title": draft.title,
             "description": draft.description,
             "step_count": draft.step_count,
