@@ -124,6 +124,13 @@ MARKED_DEVICE_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("PUT", "/api/devices/{device_id}/computer"),          # a person marks; a device un-marks only itself
 })
 
+#: What an UPLOAD-ONLY device (the browser extension's credential, ``DeviceStore.mint_uploader``) may use: this
+#: and nothing else, not even what a chat client may. The route stays in OPERATOR_ONLY for every other scoped
+#: device; this table is the one extra door, judged only for a token that is an upload-only device.
+UPLOAD_ONLY_ALLOWED: frozenset[tuple[str, str]] = frozenset({
+    ("POST", "/api/learning/live-upload"),
+})
+
 #: The slash commands a scoped device may type. A message that is a command is not a conversation turn and runs
 #: with the OPERATOR's authority (``/gate off`` turns the permission gate off for the whole process, ``/revoke``
 #: removes a grant, and a dozen read daemon-wide state), so a scoped device's chat is default-deny here too: this
@@ -412,6 +419,11 @@ def _listed(table: frozenset[tuple[str, str]], method: str, path: str) -> bool:
 
 _OPERATOR_ONLY_LITERALS: frozenset[tuple[str, str]] = frozenset(
     (m, p) for m, p in OPERATOR_ONLY if "{" not in p)
+
+
+def is_upload_only_allowed(method: str, path: str) -> bool:
+    """May an upload-only device call *method* *path* (the ROUTED path)? Only :data:`UPLOAD_ONLY_ALLOWED`."""
+    return _listed(UPLOAD_ONLY_ALLOWED, method, path)
 
 
 def is_scoped_allowed(method: str, path: str, *, marked: Callable[[], bool] | None = None) -> bool:

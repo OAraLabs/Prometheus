@@ -198,7 +198,8 @@ def _recorder():
 
 
 class TestRecordASkill:
-    def test_recording_the_same_workflow_twice_stages_the_second_as_a_draft(self, tmp_path):
+    def test_recordings_are_staged_never_written(self, tmp_path):
+        """Two recordings of one workflow: two drafts for the owner, nothing in auto/, no registry reload."""
         from prometheus.learning.live_recorder.service import LiveRecorderService
 
         rec = _recorder()
@@ -211,16 +212,12 @@ class TestRecordASkill:
         first = asyncio.run(service.handle_upload(rec._recording_events(), meta))
         second = asyncio.run(service.handle_upload(rec._recording_events(), meta))
 
-        assert first["status"] == "created"
-        assert second["status"] == "draft" and second["reason"] == "name_already_served"
-        assert second["served_by"] == [f"auto:{Path(first['skill_path']).name}"]
-        assert [p.name for p in auto.iterdir()] == [Path(first["skill_path"]).name]
-        registry.reload_user_skills.assert_called_once()  # only the write reloads
-        [(sidecar, _)] = _drafts()
-        assert sidecar["draft_id"] == second["draft_id"]
-        assert sidecar["source"] == "record_a_skill"
-        [(result, summary)] = _rows(tmp_path, "divert_to_draft")
-        assert result == "success" and summary["source"] == "record_a_skill"
+        assert first["status"] == "draft" and second["status"] == "draft"
+        assert first["draft_id"] != second["draft_id"]
+        assert list(auto.iterdir()) == []
+        registry.reload_user_skills.assert_not_called()
+        assert {d["draft_id"] for d, _ in _drafts()} == {first["draft_id"], second["draft_id"]}
+        assert all(d["source"] == "record_a_skill" for d, _ in _drafts())
 
     def test_a_failed_staging_writes_nothing_and_is_recorded(self, tmp_path):
         class _Broken:

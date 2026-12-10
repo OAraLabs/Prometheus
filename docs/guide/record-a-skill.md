@@ -5,15 +5,17 @@ feed one funnel, with different trust levels:
 
 | Producer | Signal | Model needed | Trust |
 |---|---|---|---|
-| **Browser recording** (Live DOM path) | DOM events with full element context — deterministic ground truth | none | auto-persists to `skills/auto/` after the quality gate |
+| **Browser recording** (Live DOM path) | DOM events with full element context — deterministic ground truth | none | lands as a **draft** the owner approves (after the quality gate) |
 | **Video ingestion** (screen recording / YouTube) | frames + narration interpreted by a vision model | a VLM from `config/model_registry.yaml` | always lands as a **draft** requiring human review in Beacon |
 
 Both producers converge on the same funnel: structured workflow actions →
-deterministic quality gate → SKILL.md synthesis → persistence through
-`SkillCreator.persist_skill_content()` (frontmatter validation,
-no-overwrite, `skill_created` signal). Beacon's Activity feed and
-Config→Skills tab pick new skills up with no extra wiring, and the live
-`SkillRegistry` is reloaded so the running agent can use them immediately.
+deterministic quality gate → SKILL.md synthesis → a **draft** in
+`skills/drafts/`. Nothing is served until the owner accepts it: Accept
+persists it through `SkillCreator.persist_skill_content()` (frontmatter
+validation, no-overwrite, `skill_created` signal) into `skills/auto/`, and
+the live `SkillRegistry` is reloaded so the running agent can use it from
+then on. Beacon's Drafts list shows what is waiting; Activity and the
+Config→Skills tab pick up the skill once it is accepted.
 
 ## The Live DOM path (phase 1)
 
@@ -26,6 +28,13 @@ Config→Skills tab pick new skills up with no extra wiring, and the live
    → Load unpacked). Its upload endpoint defaults to the local daemon:
    `http://127.0.0.1:8005/api/learning/live-upload`. If your daemon has a
    web API token, paste it in the extension's settings panel (gear icon).
+   Better, give the extension an **upload-only** credential instead of the
+   owner token: `POST /api/devices` with the master token and
+   `{"name": "recorder", "upload_only": true, "extension_id": "<the
+   extension's id>"}` returns a token that can upload a recording and do
+   nothing else (it cannot chat, read skills or accept a draft), and
+   registers the extension's `chrome-extension://<id>` origin. Revoking the
+   device (`DELETE /api/devices/{id}`) drops both.
 2. Record: Start Recording → do the workflow → Stop → Send to Prometheus.
 3. The daemon runs the deterministic pipeline
    (`prometheus/learning/live_recorder/`): noise filtering, input
@@ -40,6 +49,9 @@ Config→Skills tab pick new skills up with no extra wiring, and the live
    for gaps/duplicates/misordering via the provider layer. Advisory —
    it blocks persistence only on `poor` quality with critical issues,
    and degrades to a no-op when no model is reachable.
+6. The upload answers `status: "draft"` with a `draft_id`. Review it in
+   Beacon's Drafts (optionally redline it), then Accept
+   (`POST /api/learning/skill-drafts/{id}/accept`, owner only) or Reject.
 
 Nothing leaves the machine: the trace goes browser → your daemon, and the
 DOM path needs no model at all.

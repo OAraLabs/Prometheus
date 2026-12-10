@@ -405,6 +405,10 @@ class WebSocketBridge:
         from prometheus.config.api_token import verify_token
 
         identity = verify_token(token, self._api_token, self._device_store)
+        if identity is not None and identity.upload_only:
+            # The browser extension's credential uploads a recording over REST and nothing else: it is no chat
+            # client, so it never gets a WebSocket session.
+            return None, "this credential may only upload a recording", None
         if identity is not None:
             return identity, "", None
         revoked = None

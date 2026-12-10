@@ -75,23 +75,48 @@ def _post_upload(client: TestClient, events=None, metadata=None, files=None):
     return client.post("/api/learning/live-upload", data=data, files=files or {})
 
 
-def test_upload_creates_skill(client):
+def test_upload_stages_a_draft_and_serves_nothing(client):
+    """A recording is a draft the owner approves: not in skills/auto/, not in /api/skills, not runnable."""
     tc, tmp_path = client
     resp = _post_upload(
         tc, files={"screenshot_0": ("0.jpg", b"\xff\xd8jpegbytes", "image/jpeg")},
     )
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["status"] == "created"
+    assert body["status"] == "draft"
+    assert body["reason"] == "owner_approval_required"
     assert body["step_count"] >= 3
     assert body["quality_gate"]["overall"] in ("pass", "warn")
+    assert "skill_path" not in body
 
-    skill_file = Path(body["skill_path"])
-    assert skill_file.exists()
-    assert skill_file.parent == tmp_path / "auto"
-    content = skill_file.read_text()
-    assert content.startswith("---")
-    assert f"name: {body['skill_name']}" in content
+    # Nothing was written where the loader looks, and the registry does not know it.
+    assert not list((tmp_path / "auto").glob("*.md"))
+    names = {s["name"] for s in tc.get("/api/skills").json()}
+    assert body["skill_name"] not in names
+
+    # It waits in the drafts list, source record_a_skill.
+    drafts = tc.get("/api/learning/skill-drafts").json()["drafts"]
+    [mine] = [d for d in drafts if d["draft_id"] == body["draft_id"]]
+    assert mine["source"] == "record_a_skill"
+    assert mine["provenance"]["recording_id"] == body["recording_id"]
+
+
+def test_owner_accept_is_what_serves_it(client):
+    tc, tmp_path = client
+    body = _post_upload(tc).json()
+    resp = tc.post(f"/api/learning/skill-drafts/{body['draft_id']}/accept")
+    assert resp.status_code == 200, resp.text
+    written = Path(resp.json()["skill_path"])
+    assert written.parent == tmp_path / "auto"
+    assert f"name: {body['skill_name']}" in written.read_text()
+
+
+def test_reject_serves_nothing(client):
+    tc, tmp_path = client
+    body = _post_upload(tc).json()
+    assert tc.post(f"/api/learning/skill-drafts/{body['draft_id']}/reject").status_code == 200
+    assert not list((tmp_path / "auto").glob("*.md"))
+    assert body["draft_id"] not in {d["draft_id"] for d in tc.get("/api/learning/skill-drafts").json()["drafts"]}
 
 
 def test_upload_rejects_below_gate(client):
