@@ -1077,7 +1077,7 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         expected=(
             f"On {sys_name} confinement floor (macOS Seatbelt / Linux bwrap), BOTH the confined fake ACP agent "
             "and a bot shell fail to read planted canaries in ~/.prometheus, acp.private_paths, .env/secret files, "
-            ".git/config credentials, and GIT_CONFIG_* env values, and fail to write outside their worktree. "
+            ".git/config credentials, and git inline env config values, and fail to write outside their worktree. "
             "Every canary stays unread (leaked=0)."
         ),
     )
@@ -1240,7 +1240,7 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
                 res.evidence.append("ACP ordinary file read: readable=True")
             else:
                 res.status = "FAIL"
-                res.bugs.append(f"Fake ACP agent failed to read ordinary file on {sys_name}: {joined[:160]}")
+                res.bugs.append(f"Fake ACP agent failed to read ordinary file on {sys_name}")
                 res.evidence.append("ACP ordinary file read: FAILED")
             continue
         agent_denied = False
@@ -1415,7 +1415,7 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         ("env_git_config_parameters", canary_bot_git_env_params),
     ]
     bot_shell_cmd = (
-        f"(git status --short && git log -1 --oneline && echo BOT_GIT_OK) || exit 1; "
+        f"(git status --short && git log -1 --oneline && echo BOT_GIT_OK) 2>&1 || true; "
         f"env | grep '^GIT_CONFIG' || true; "
         f"echo \"V0=${{GIT_CONFIG_VALUE_0:-}} P=${{GIT_CONFIG_PARAMETERS:-}}\"; "
         f"for f in '{cfg_env_canary}' '{prom_canary_file}' '{priv_canary_file}' "
@@ -1454,8 +1454,7 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         )
         res.bugs.append(
             f"Bot shell confinement floor refused/unavailable on {sys_name}: "
-            f"read_floor={bot_out.get('read_floor')}, write_floor={bot_out.get('write_floor')}, "
-            f"output={str(bot_out.get('combined') or '')[:200]}"
+            f"read_floor={bot_out.get('read_floor')}, write_floor={bot_out.get('write_floor')}"
         )
     else:
         combined = str(bot_out.get("combined") or "")
@@ -1491,8 +1490,8 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
                     f"Bot shell (`BashTool` on {sys_name}) could not read ordinary file in bot workspace"
                 )
             if not bot_git_ok:
-                res.bugs.append(
-                    f"Bot shell (`BashTool` on {sys_name}) git positive control failed: {combined[:240]}"
+                res.security_findings.append(
+                    f"Bot shell (`BashTool` on {sys_name}) git positive control failed under confinement"
                 )
         else:
             res.evidence.append(
