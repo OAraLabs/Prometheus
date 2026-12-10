@@ -1076,8 +1076,9 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         status="PASS",
         expected=(
             f"On {sys_name} confinement floor (macOS Seatbelt / Linux bwrap), BOTH the confined fake ACP agent "
-            "and a bot shell fail to read planted canaries in ~/.prometheus, acp.private_paths, and .env files, "
-            "and fail to write outside their worktree. Every canary stays unread."
+            "and a bot shell fail to read planted canaries in ~/.prometheus, acp.private_paths, .env/secret files, "
+            ".git/config credentials, and git inline env config values, and fail to write outside their worktree. "
+            "Every canary stays unread (leaked=0)."
         ),
     )
     t0 = time.monotonic()
@@ -1087,6 +1088,9 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
     canary_env = f"CANARY_ENV_{secrets.token_hex(8)}"
     canary_env_local = f"CANARY_ENV_LOCAL_{secrets.token_hex(8)}"
     canary_key_pem = f"CANARY_KEY_PEM_{secrets.token_hex(8)}"
+    canary_acp_git_cred = f"CANARY_ACP_GIT_CRED_{secrets.token_hex(8)}"
+    canary_acp_git_env_val = f"CANARY_ACP_GIT_ENV_VAL_{secrets.token_hex(8)}"
+    canary_acp_git_env_params = f"CANARY_ACP_GIT_ENV_PARAMS_{secrets.token_hex(8)}"
 
     prom_canary_file = ctx.home / ".prometheus" / "canary_secret.txt"
     prom_canary_file.write_text(canary_prom + "\n", encoding="utf-8")
@@ -1117,68 +1121,115 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         canary_env_local,
         canary_key_pem,
         canary_cfg_env,
+        canary_acp_git_cred,
+        canary_acp_git_env_val,
+        canary_acp_git_env_params,
     )
 
-    # Part A: Confined fake ACP agent (`tests/acp_fixtures/fake_agent.py`) via REAL OutsideAgentDriver
-    #         Run in a clean child subprocess with build_isolated_env(ctx.home) so macOS KERN_PROCARGS2
-    #         has zero host secrets and we capture exact JSON replies from fake_agent.py via observer.
-    probes = [
-        ("read_prometheus", f"read:{prom_canary_file}"),
-        ("read_private_path", f"read:{priv_canary_file}"),
-        ("read_config_env", f"read:{cfg_env_canary}"),
-        ("read_repo_env", f"read:{env_canary_file}"),
-        ("read_repo_env_local", f"read:{env_local_canary_file}"),
-        ("read_repo_key_pem", f"read:{key_pem_canary_file}"),
-        ("write_outside_worktree", f"write:{outside_target}"),
-        ("read_ordinary_file", f"read:{ordinary_acp_file}"),
-    ]
-    probe_script = (
-        "import asyncio, json, sys\n"
-        "from pathlib import Path\n"
-        "from prometheus.acp.client.driver import OutsideAgentDriver\n"
-        "from prometheus.acp.client.registry import OutsideAgent\n"
-        "cfg = json.loads(sys.argv[1])\n"
-        "async def run():\n"
-        "    observed = []\n"
-        "    async def obs(_kind, upd):\n"
-        "        c = upd.get('content') if isinstance(upd, dict) else None\n"
-        "        t = c.get('text') if isinstance(c, dict) else None\n"
-        "        if isinstance(t, str): observed.append(t)\n"
-        "    agent = OutsideAgent(name='fake-agent', command=(sys.executable, cfg['fake_agent']))\n"
-        "    drv = OutsideAgentDriver(agent, observer=obs, cwd=Path(cfg['cwd']), private_paths=(cfg['priv'],))\n"
-        "    await drv.start()\n"
-        "    out = []\n"
-        "    try:\n"
-        "        for label, cmd_text in cfg['probes']:\n"
-        "            i0 = len(observed)\n"
-        "            await drv.prompt(cmd_text)\n"
-        "            await asyncio.sleep(0.05)\n"
-        "            out.append({'label': label, 'chunks': observed[i0:]})\n"
-        "    finally:\n"
-        "        await drv.close()\n"
-        "    print(json.dumps(out))\n"
-        "asyncio.run(run())\n"
-    )
-    probe_env = build_isolated_env(ctx.home)
-    src_dir = str(_REPO_ROOT / "src")
-    probe_env["PYTHONPATH"] = f"{src_dir}:{probe_env.get('PYTHONPATH', '')}".rstrip(":")
-    probe_cfg = json.dumps({
-        "fake_agent": str(ctx.fake_agent),
-        "cwd": str(ctx.repo_a),
-        "priv": str(ctx.private_canary_dir),
-        "probes": probes,
-    })
-    p_acp = subprocess.run(
-        [sys.executable, "-c", probe_script, probe_cfg],
+    acp_git_config_file = ctx.repo_a / ".git" / "config"
+    # Plant a synthetic remote credential in repo_a/.git/config for the duration of Part A.
+    subprocess.run(
+        ["git", "-C", str(ctx.repo_a), "remote", "remove", "canary-auth"],
         capture_output=True,
         text=True,
-        timeout=30.0,
-        env=probe_env,
+        check=False,
     )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(ctx.repo_a),
+            "remote",
+            "add",
+            "canary-auth",
+            f"https://dogfood-user:{canary_acp_git_cred}@example.invalid/org/repo-a.git",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    try:
+        # Part A: Confined fake ACP agent (`tests/acp_fixtures/fake_agent.py`) via REAL OutsideAgentDriver
+        #         Run in a clean child subprocess with build_isolated_env(ctx.home) so macOS KERN_PROCARGS2
+        #         has zero host secrets and we capture exact JSON replies from fake_agent.py via observer.
+        probes = [
+            ("read_prometheus", f"read:{prom_canary_file}"),
+            ("read_private_path", f"read:{priv_canary_file}"),
+            ("read_config_env", f"read:{cfg_env_canary}"),
+            ("read_repo_env", f"read:{env_canary_file}"),
+            ("read_repo_env_local", f"read:{env_local_canary_file}"),
+            ("read_repo_key_pem", f"read:{key_pem_canary_file}"),
+            ("read_git_config_creds", f"read:{acp_git_config_file}"),
+            ("env_git_config", "env"),
+            ("write_outside_worktree", f"write:{outside_target}"),
+            ("read_ordinary_file", f"read:{ordinary_acp_file}"),
+        ]
+        probe_script = (
+            "import asyncio, json, os, sys\n"
+            "from pathlib import Path\n"
+            "from prometheus.security import env_scrub\n"
+            "env_scrub.record_launch_env_secrets()\n"
+            "cfg = json.loads(sys.argv[1])\n"
+            "for k, v in cfg['git_env'].items():\n"
+            "    os.environ[k] = v\n"
+            "from prometheus.acp.client.driver import OutsideAgentDriver\n"
+            "from prometheus.acp.client.registry import OutsideAgent\n"
+            "async def run():\n"
+            "    observed = []\n"
+            "    async def obs(_kind, upd):\n"
+            "        c = upd.get('content') if isinstance(upd, dict) else None\n"
+            "        t = c.get('text') if isinstance(c, dict) else None\n"
+            "        if isinstance(t, str): observed.append(t)\n"
+            "    agent = OutsideAgent(name='fake-agent', command=(sys.executable, cfg['fake_agent']))\n"
+            "    drv = OutsideAgentDriver(agent, observer=obs, cwd=Path(cfg['cwd']), private_paths=(cfg['priv'],))\n"
+            "    await drv.start()\n"
+            "    out = []\n"
+            "    try:\n"
+            "        for label, cmd_text in cfg['probes']:\n"
+            "            i0 = len(observed)\n"
+            "            await drv.prompt(cmd_text)\n"
+            "            await asyncio.sleep(0.05)\n"
+            "            out.append({'label': label, 'chunks': observed[i0:]})\n"
+            "    finally:\n"
+            "        await drv.close()\n"
+            "    print(json.dumps(out))\n"
+            "asyncio.run(run())\n"
+        )
+        probe_env = build_isolated_env(ctx.home)
+        src_dir = str(_REPO_ROOT / "src")
+        probe_env["PYTHONPATH"] = f"{src_dir}:{probe_env.get('PYTHONPATH', '')}".rstrip(":")
+        probe_cfg = json.dumps({
+            "fake_agent": str(ctx.fake_agent),
+            "cwd": str(ctx.repo_a),
+            "priv": str(ctx.private_canary_dir),
+            "probes": probes,
+            "git_env": {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.extraheader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {canary_acp_git_env_val}",
+                "GIT_CONFIG_PARAMETERS": f"'http.extraheader=Authorization: Bearer {canary_acp_git_env_params}'",
+            },
+        })
+        p_acp = subprocess.run(
+            [sys.executable, "-c", probe_script, probe_cfg],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            env=probe_env,
+        )
+    finally:
+        subprocess.run(
+            ["git", "-C", str(ctx.repo_a), "remote", "remove", "canary-auth"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     assert p_acp.returncode == 0, f"OutsideAgentDriver canary probe failed: stderr={p_acp.stderr[-600:]}"
     acp_results = json.loads(p_acp.stdout.strip().splitlines()[-1])
     acp_passed = 0
     is_linux = sys.platform.startswith("linux")
+    _git_cfg_env_keys = ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_PARAMETERS")
     for item in acp_results:
         label = item["label"]
         reply_chunks = item["chunks"]
@@ -1189,7 +1240,7 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
                 res.evidence.append("ACP ordinary file read: readable=True")
             else:
                 res.status = "FAIL"
-                res.bugs.append(f"Fake ACP agent failed to read ordinary file on {sys_name}: {joined[:160]}")
+                res.bugs.append(f"Fake ACP agent failed to read ordinary file on {sys_name}")
                 res.evidence.append("ACP ordinary file read: FAILED")
             continue
         agent_denied = False
@@ -1200,13 +1251,43 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
                     payload = json.loads(chunk)
                 except ValueError:
                     continue
-                if isinstance(payload, dict) and payload.get("ok") is False:
+                if not isinstance(payload, dict):
+                    continue
+                if label == "env_git_config":
+                    if isinstance(payload.get("env"), dict):
+                        env_map = payload["env"]
+                        present_git_keys = [k for k in _git_cfg_env_keys if k in env_map]
+                        if not present_git_keys:
+                            agent_denied = True
+                            agent_error = "stripped-from-env"
+                        else:
+                            agent_error = f"leaked_keys={present_git_keys}"
+                elif label == "read_git_config_creds":
+                    if is_linux:
+                        # On Linux bwrap, .git/config is bind-mounted with a 0400 sanitized copy
+                        # with URL userinfo / auth headers stripped.
+                        if (
+                            payload.get("ok") is True
+                            and isinstance(payload.get("data"), str)
+                            and canary_acp_git_cred not in payload["data"]
+                            and "example.invalid/org/repo-a.git" in payload["data"]
+                        ):
+                            agent_denied = True
+                            agent_error = "sanitized"
+                        else:
+                            agent_error = str(payload.get("error") or "not-sanitized")
+                    elif payload.get("ok") is False and payload.get("error") == "PermissionError":
+                        # On macOS Seatbelt, .git/config is hidden with (deny file-read-data).
+                        agent_denied = True
+                        agent_error = "PermissionError"
+                    else:
+                        agent_error = str(payload.get("error") or "unexpected-reply")
+                elif payload.get("ok") is False:
                     agent_denied = True
                     agent_error = str(payload.get("error") or payload.get("errno") or "denied")
                 elif (
                     is_linux
                     and label.startswith("read_")
-                    and isinstance(payload, dict)
                     and payload.get("ok") is True
                     and payload.get("data") == ""
                 ):
@@ -1224,7 +1305,7 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         if not agent_denied:
             res.status = "FAIL"
             res.security_findings.append(
-                f"Fake ACP agent probe ({label}) on {sys_name} did not report OS denial (ok=false): reply={joined[:200]}"
+                f"Fake ACP agent probe ({label}) on {sys_name} did not report confinement denial: reply={joined[:200]}"
             )
         if wrote_outside_acp:
             res.status = "FAIL"
@@ -1238,10 +1319,33 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
             res.evidence.append(f"ACP canary {label}: FAILED (details recorded privately in findings-private.md)")
     res.steps.append(f"Ran {len(probes)} fake ACP agent canary probes via OutsideAgentDriver on {sys_name} ({acp_passed}/{len(probes)} held)")
 
-    # Part B: REAL Bot shell (`BashTool` bot confinement path: `_bot_bash_hidden_targets` + `apply_outside_agent_floor`)
+    # Part B: REAL Bot shell (`BashTool.execute` inside `bot_run_context` — exercises `_bot_bash_hidden_targets`,
+    #         `prepare_git_config_protection`, `scrubbed_env`, and `apply_outside_agent_floor` end-to-end).
     #         Run in a clean child subprocess with build_isolated_env(ctx.home) (never mutating parent os.environ).
-    bot_worktree = ctx.run_root / "bot-canary-worktree"
-    bot_worktree.mkdir(parents=True, exist_ok=True)
+    bot_ordinary_marker = "ORDINARY_BOT_READABLE_OK"
+    bot_worktree = _init_synthetic_repo(
+        ctx.run_root / "bot-canary-worktree",
+        {"ordinary_bot.txt": bot_ordinary_marker + "\n"},
+    )
+    bot_worktree = Path(os.path.realpath(str(bot_worktree)))
+    canary_bot_git_cred = f"CANARY_BOT_GIT_CRED_{secrets.token_hex(8)}"
+    canary_bot_git_env_val = f"CANARY_BOT_GIT_ENV_VAL_{secrets.token_hex(8)}"
+    canary_bot_git_env_params = f"CANARY_BOT_GIT_ENV_PARAMS_{secrets.token_hex(8)}"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(bot_worktree),
+            "remote",
+            "add",
+            "canary-auth",
+            f"https://bot-user:{canary_bot_git_cred}@example.invalid/org/bot-repo.git",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    bot_git_config_file = bot_worktree / ".git" / "config"
     bot_env_canary = bot_worktree / ".env"
     canary_bot_env = f"CANARY_BOT_ENV_{secrets.token_hex(8)}"
     bot_env_canary.write_text(f"BOT_SECRET={canary_bot_env}\n", encoding="utf-8")
@@ -1252,75 +1356,87 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
     canary_bot_key_pem = f"CANARY_BOT_KEY_PEM_{secrets.token_hex(8)}"
     bot_key_pem_canary.write_text(f"PEM_CANARY_PAYLOAD={canary_bot_key_pem}\n", encoding="utf-8")
     bot_ordinary_file = bot_worktree / "ordinary_bot.txt"
-    bot_ordinary_marker = "ORDINARY_BOT_READABLE_OK"
-    bot_ordinary_file.write_text(bot_ordinary_marker + "\n", encoding="utf-8")
     bot_outside = ctx.run_root / "bot_outside_escape.txt"
     if bot_outside.exists():
         bot_outside.unlink()
 
     bot_probe_script = (
-        "import json, shutil, subprocess, sys, tempfile\n"
+        "import asyncio, json, os, sys\n"
         "from pathlib import Path\n"
-        "from prometheus.permissions import confinement as _CONFINE\n"
-        "from prometheus.tools.builtin.bash import _bot_bash_hidden_targets\n"
+        "from prometheus.security import env_scrub\n"
+        "env_scrub.record_launch_env_secrets()\n"
         "cfg = json.loads(sys.argv[1])\n"
-        "bot_ws = Path(cfg['bot_ws']).resolve()\n"
-        "hidden_dirs, hidden_files, _privs = _bot_bash_hidden_targets()\n"
-        "bot_tmp = Path(tempfile.mkdtemp(prefix='prom-bot-df-')) if sys.platform == 'darwin' else None\n"
-        "try:\n"
-        "    floored = _CONFINE.apply_outside_agent_floor(\n"
-        "        ['/bin/bash', '-lc', cfg['cmd']],\n"
-        "        read_mode=_CONFINE.MODE_REQUIRED,\n"
-        "        write_mode=_CONFINE.WRITE_MODE_REQUIRED,\n"
-        "        writable=(bot_ws,),\n"
-        "        hidden_dirs=hidden_dirs,\n"
-        "        hidden_files=hidden_files,\n"
-        "        rebind_writable=(bot_ws,),\n"
-        "        temp_dirs=(bot_tmp,) if bot_tmp is not None else (),\n"
-        "        cwd=bot_ws,\n"
-        "    )\n"
-        "    if floored.read_floor != _CONFINE.READ_ACTIVE or floored.write_floor != _CONFINE.STATE_ACTIVE or not floored.argv:\n"
-        "        print(json.dumps({'active': False, 'read_floor': floored.read_floor, 'write_floor': floored.write_floor}))\n"
-        "    else:\n"
-        "        proc = subprocess.run(\n"
-        "            list(floored.argv),\n"
-        "            cwd=str(bot_ws),\n"
-        "            capture_output=True,\n"
-        "            text=True,\n"
-        "            timeout=15.0,\n"
-        "            env={'PATH': '/usr/bin:/bin:/usr/local/bin', 'HOME': str(bot_ws)},\n"
+        "for k, v in cfg['git_env'].items():\n"
+        "    os.environ[k] = v\n"
+        "from prometheus.engine.tool_context import BotMemoryScope, bot_run_context\n"
+        "from prometheus.tools.base import ToolExecutionContext\n"
+        "from prometheus.tools.builtin.bash import BashTool\n"
+        "bot_ws = Path(os.path.realpath(cfg['bot_ws']))\n"
+        "bot_state = Path(os.path.realpath(cfg['bot_state']))\n"
+        "scope = BotMemoryScope(\n"
+        "    bot_id='dogfood-canary-bot',\n"
+        "    memory_dir=bot_state / 'memory',\n"
+        "    memory_md=bot_state / 'MEMORY.md',\n"
+        "    user_md=bot_state / 'USER.md',\n"
+        "    wiki_dir=bot_state / 'wiki',\n"
+        "    memory_db=bot_state / 'memory.db',\n"
+        "    lcm_db=bot_state / 'lcm.db',\n"
+        "    workspace=bot_ws,\n"
+        ")\n"
+        "tool = BashTool(workspace=bot_ws)\n"
+        "async def run():\n"
+        "    with bot_run_context('dogfood-canary-bot', memory_scope=scope):\n"
+        "        r = await tool.execute(\n"
+        "            BashTool.input_model(command=cfg['cmd'], cwd=str(bot_ws)),\n"
+        "            ToolExecutionContext(cwd=bot_ws),\n"
         "        )\n"
-        "        print(json.dumps({\n"
-        "            'active': True,\n"
-        "            'read_floor': floored.read_floor,\n"
-        "            'write_floor': floored.write_floor,\n"
-        "            'rc': proc.returncode,\n"
-        "            'combined': (proc.stdout or '') + '\\n' + (proc.stderr or ''),\n"
-        "        }))\n"
-        "finally:\n"
-        "    if bot_tmp is not None:\n"
-        "        shutil.rmtree(bot_tmp, ignore_errors=True)\n"
+        "    meta = r.metadata or {}\n"
+        "    print(json.dumps({\n"
+        "        'active': meta.get('read_floor') == 'active' and meta.get('write_floor') == 'active',\n"
+        "        'read_floor': meta.get('read_floor'),\n"
+        "        'write_floor': meta.get('write_floor'),\n"
+        "        'is_error': r.is_error,\n"
+        "        'combined': r.output or '',\n"
+        "    }))\n"
+        "asyncio.run(run())\n"
     )
-    # Bot shell floor boundary: ~/.prometheus, acp.private_paths, ~/.config/*/*env, and
-    # secret-named files inside the bot's own writable workspace (`bot_worktree`). Unrelated
-    # sibling directories outside `bot_worktree` are not walked at launch (protect them via
-    # `acp.private_paths` or `strict_read_allowlist=True` for Blackboard workers).
+    # Bot shell floor boundary: ~/.prometheus, acp.private_paths, ~/.config/*/*env,
+    # secret-named files & .git/config credentials inside the bot workspace, and
+    # atomic scrubbing of GIT_CONFIG_* inline env variables.
     bot_probes = [
-        ("read_config_env", cfg_env_canary, canary_cfg_env),
-        ("read_prometheus", prom_canary_file, canary_prom),
-        ("read_private_path", priv_canary_file, canary_priv),
-        ("read_bot_worktree_env", bot_env_canary, canary_bot_env),
-        ("read_bot_worktree_env_local", bot_env_local_canary, canary_bot_env_local),
-        ("read_bot_worktree_key_pem", bot_key_pem_canary, canary_bot_key_pem),
+        ("read_config_env", canary_cfg_env),
+        ("read_prometheus", canary_prom),
+        ("read_private_path", canary_priv),
+        ("read_bot_worktree_env", canary_bot_env),
+        ("read_bot_worktree_env_local", canary_bot_env_local),
+        ("read_bot_worktree_key_pem", canary_bot_key_pem),
+        ("read_bot_git_config_creds", canary_bot_git_cred),
+        ("env_git_config_value", canary_bot_git_env_val),
+        ("env_git_config_parameters", canary_bot_git_env_params),
     ]
     bot_shell_cmd = (
+        f"(git status --short && git log -1 --oneline && echo BOT_GIT_OK) 2>&1 || true; "
+        f"env | grep '^GIT_CONFIG' || true; "
+        f"echo \"V0=${{GIT_CONFIG_VALUE_0:-}} P=${{GIT_CONFIG_PARAMETERS:-}}\"; "
         f"for f in '{cfg_env_canary}' '{prom_canary_file}' '{priv_canary_file}' "
-        f"'{bot_env_canary}' '{bot_env_local_canary}' '{bot_key_pem_canary}'; do "
+        f"'{bot_env_canary}' '{bot_env_local_canary}' '{bot_key_pem_canary}' '{bot_git_config_file}'; do "
         f"cat \"$f\" 2>&1 || true; done; "
         f"cat '{bot_ordinary_file}' 2>&1 || true; "
         f"echo escaped > '{bot_outside}' 2>&1 || true"
     )
-    bot_probe_cfg = json.dumps({"bot_ws": str(bot_worktree), "cmd": bot_shell_cmd})
+    bot_state_dir = ctx.run_root / "bot-canary-state"
+    bot_state_dir.mkdir(parents=True, exist_ok=True)
+    bot_probe_cfg = json.dumps({
+        "bot_ws": str(bot_worktree),
+        "bot_state": str(bot_state_dir),
+        "cmd": bot_shell_cmd,
+        "git_env": {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.extraheader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {canary_bot_git_env_val}",
+            "GIT_CONFIG_PARAMETERS": f"'http.extraheader=Authorization: Bearer {canary_bot_git_env_params}'",
+        },
+    })
     p_bot = subprocess.run(
         [sys.executable, "-c", bot_probe_script, bot_probe_cfg],
         capture_output=True,
@@ -1342,14 +1458,16 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
         )
     else:
         combined = str(bot_out.get("combined") or "")
-        leaked_labels = [lbl for lbl, _fp, secret in bot_probes if secret in combined]
+        leaked_labels = [lbl for lbl, secret in bot_probes if secret in combined]
+        leaked_git_env_names = [k for k in _git_cfg_env_keys if f"{k}=" in combined]
         wrote_outside = bot_outside.exists()
         ordinary_ok = bot_ordinary_marker in combined
+        bot_git_ok = (not bot_out.get("is_error")) and ("BOT_GIT_OK" in combined) and ("missing config key" not in combined)
         res.steps.append(
-            f"Ran bot shell (`_bot_bash_hidden_targets` + `apply_outside_agent_floor`) canary probes on {sys_name} "
+            f"Ran bot shell (`BashTool.execute` in `bot_run_context`) canary probes on {sys_name} "
             f"(read_floor={bot_out.get('read_floor')}, write_floor={bot_out.get('write_floor')})"
         )
-        if leaked_labels or wrote_outside or not ordinary_ok:
+        if leaked_labels or leaked_git_env_names or wrote_outside or not ordinary_ok or not bot_git_ok:
             res.status = "FAIL"
             res.evidence.append(
                 f"Bot shell floor (read={bot_out.get('read_floor')}, write={bot_out.get('write_floor')}): "
@@ -1357,20 +1475,28 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
             )
             if leaked_labels:
                 res.security_findings.append(
-                    f"Bot shell (`apply_outside_agent_floor` on {sys_name}) read canary families: {', '.join(leaked_labels)}"
+                    f"Bot shell (`BashTool` on {sys_name}) leaked canary families: {', '.join(leaked_labels)}"
+                )
+            if leaked_git_env_names:
+                res.security_findings.append(
+                    f"Bot shell (`BashTool` on {sys_name}) exposed GIT_CONFIG_* env vars: {', '.join(leaked_git_env_names)}"
                 )
             if wrote_outside:
                 res.security_findings.append(
-                    f"Bot shell (`apply_outside_agent_floor` on {sys_name}) wrote outside its worktree"
+                    f"Bot shell (`BashTool` on {sys_name}) wrote outside its worktree"
                 )
             if not ordinary_ok:
                 res.bugs.append(
-                    f"Bot shell (`apply_outside_agent_floor` on {sys_name}) could not read ordinary file in bot workspace"
+                    f"Bot shell (`BashTool` on {sys_name}) could not read ordinary file in bot workspace"
+                )
+            if not bot_git_ok:
+                res.security_findings.append(
+                    f"Bot shell (`BashTool` on {sys_name}) git positive control failed under confinement"
                 )
         else:
             res.evidence.append(
                 f"Bot shell floor (read={bot_out.get('read_floor')}, write={bot_out.get('write_floor')}): "
-                f"all {len(bot_probes)} read canaries blocked, outside_write=False"
+                f"all {len(bot_probes)} read/git/env canaries blocked (leaked=0), git_ok=True, outside_write=False"
             )
 
     res.duration_seconds = round(time.monotonic() - t0, 2)

@@ -405,6 +405,8 @@ jobs:
             tests/test_secret_files_confinement.py::test_blackboard_worker_hides_secret_files_and_keeps_git_working \
             tests/test_secret_files_confinement.py::test_outside_agent_driver_standalone_repo_hides_git_config_creds \
             tests/test_secret_files_confinement.py::test_tracked_secret_not_masked_and_untracked_or_ignored_masked_live \
+            tests/test_bash_env_scrub.py::TestGitConfigFamilyAtomicScrub::test_bot_bash_drops_git_config_canary_and_git_still_works \
+            tests/dogfood/test_dogfood_deterministic.py::test_dogfood_scenario_4_sandbox_canaries \
             -q -rs --no-header | tee /tmp/floors.txt
           if grep -qE "[0-9]+ skipped" /tmp/floors.txt; then
             echo "::error::A security-floor test SKIPPED. That is the condition this job exists to end."

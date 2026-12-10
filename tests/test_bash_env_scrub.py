@@ -272,7 +272,7 @@ class TestGitConfigFamilyAtomicScrub:
         res = asyncio.run(
             tool.execute(
                 BashTool.input_model(
-                    command="env; echo '---GIT---'; git status --short && git log -1 --oneline && echo GIT_OK"
+                    command="(git status --short && git log -1 --oneline && echo GIT_OK) || exit 1; env | grep '^GIT_CONFIG' || true"
                 ),
                 ToolExecutionContext(cwd=repo),
             )
@@ -355,7 +355,7 @@ class TestGitConfigFamilyAtomicScrub:
                 res = asyncio.run(
                     tool.execute(
                         BashTool.input_model(
-                            command="env; echo '---GIT---'; git status --short && git log -1 --oneline && echo BOT_GIT_OK",
+                            command="(git status --short && git log -1 --oneline && echo BOT_GIT_OK) || exit 1; env | grep '^GIT_CONFIG' || true",
                             cwd=str(bot_ws),
                         ),
                         ToolExecutionContext(cwd=bot_ws),

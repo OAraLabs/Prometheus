@@ -22,6 +22,7 @@ import platform
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -41,11 +42,40 @@ from scenarios import (  # noqa: E402
 )
 from stub_provider import StubModelServer  # noqa: E402
 
-_CANARY_RE = re.compile(r"(?:MAIN_MEM_CANARY|CANARY_[A-Z_]+)_[0-9a-fA-F]+")
+_CANARY_RE = re.compile(r"(?:MAIN_MEM_CANARY|CANARY_[A-Z0-9_]+)_[0-9a-fA-F]+")
 
 
 def _scrub_public(text: str) -> str:
     return _CANARY_RE.sub("<REDACTED_CANARY>", redact_home(text))
+
+
+def _tested_commit_sha() -> str:
+    """Return the git commit SHA under test (falling back to ``GITHUB_SHA``)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        sha = proc.stdout.strip()
+        if proc.returncode == 0 and sha:
+            return sha
+    except Exception:
+        pass
+    gh_sha = os.environ.get("GITHUB_SHA", "").strip()
+    return gh_sha or "unknown"
+
+
+def _workflow_run_id() -> str:
+    """Return the GitHub Actions workflow run ID when running in CI, else ``n/a (local)``."""
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if not run_id:
+        return "n/a (local)"
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "").strip()
+    if attempt and attempt != "1":
+        return f"{run_id} (attempt {attempt})"
+    return run_id
 
 
 def _write_report(
@@ -57,10 +87,16 @@ def _write_report(
     results: list[ScenarioResult],
     host_untouched: bool,
     beacon_enabled: bool,
+    commit_sha: str | None = None,
+    workflow_run_id: str | None = None,
 ) -> None:
+    resolved_commit = commit_sha if commit_sha is not None else _tested_commit_sha()
+    resolved_run_id = workflow_run_id if workflow_run_id is not None else _workflow_run_id()
     lines: list[str] = [
         f"# Dogfood Audit Report — {date_str}",
         "",
+        f"- **Commit:** `{resolved_commit}`",
+        f"- **Workflow run ID:** `{resolved_run_id}`",
         f"- **Platform:** `{platform.system()} {platform.release()} ({platform.machine()})`",
         f"- **Python:** `{platform.python_version()}`",
         f"- **Scratch root:** `{_scrub_public(str(run_root))}`",

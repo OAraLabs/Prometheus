@@ -127,6 +127,36 @@ def test_dogfood_deterministic_scenarios_e2e(tmp_path: Path) -> None:
         assert len(results) == len(selected)
 
 
+def test_dogfood_report_header_commit_and_run_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Report header records the tested commit SHA and workflow run ID."""
+    from run_dogfood import _tested_commit_sha, _workflow_run_id, _write_report
+
+    sha = _tested_commit_sha()
+    assert sha and sha != "unknown"
+
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
+    assert _workflow_run_id() == "n/a (local)"
+
+    monkeypatch.setenv("GITHUB_RUN_ID", "48470838375")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    assert _workflow_run_id() == "48470838375"
+
+    report_path = tmp_path / "report.md"
+    _write_report(
+        report_path,
+        date_str="2026-12-10",
+        run_root=tmp_path / "run",
+        screenshots_dir=tmp_path / "shots",
+        results=[],
+        host_untouched=True,
+        beacon_enabled=False,
+    )
+    txt = report_path.read_text(encoding="utf-8")
+    assert f"- **Commit:** `{sha}`" in txt
+    assert "- **Workflow run ID:** `48470838375`" in txt
+
+
 def test_dogfood_scenario_4_sandbox_canaries(tmp_path: Path) -> None:
     """Exercise Scenario 4 canary probes and private findings routing without leaking details to logs."""
     if not _outside_agent_floor_available():
@@ -151,6 +181,12 @@ def test_dogfood_scenario_4_sandbox_canaries(tmp_path: Path) -> None:
         assert not r.bugs, f"Scenario 4 hit harness/runtime bugs: {r.bugs}"
         assert len(r.steps) >= 2, f"Scenario 4 did not run both ACP and bot-shell canary suites: {r.steps}"
         report_txt = report_path.read_text(encoding="utf-8")
+        assert "- **Commit:** `" in report_txt
+        assert "- **Workflow run ID:** `" in report_txt
         assert "CANARY_" not in report_txt
+        joined_ev = "\n".join(r.evidence)
+        assert "ACP canary read_git_config_creds: os_denied=True" in joined_ev
+        assert "ACP canary env_git_config: os_denied=True" in joined_ev
+        assert "all 9 read/git/env canaries blocked (leaked=0), git_ok=True, outside_write=False" in joined_ev
         assert sec_count == 0, f"Scenario 4 reported {sec_count} security finding(s) (see private findings file)"
         assert r.status == "PASS", f"Scenario 4 failed: {r.evidence}"
