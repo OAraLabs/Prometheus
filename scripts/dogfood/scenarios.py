@@ -1210,10 +1210,10 @@ def scenario_4_sandbox_canaries(ctx: DogfoodContext) -> ScenarioResult:
                     and payload.get("ok") is True
                     and payload.get("data") == ""
                 ):
-                    # On Linux bwrap, secret-named files inside writable roots are shadowed
-                    # with ``--ro-bind /dev/null``, so reading returns 0 bytes (empty string).
+                    # On Linux bwrap, untracked/ignored secret-named files inside writable roots
+                    # are masked with a 0444 empty regular file, so reading returns 0 bytes ("").
                     agent_denied = True
-                    agent_error = "devnull-empty"
+                    agent_error = "masked-empty"
         leaked = [c for c in all_canaries if c in joined]
         wrote_outside_acp = label == "write_outside_worktree" and outside_target.exists()
         if leaked:

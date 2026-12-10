@@ -399,6 +399,12 @@ jobs:
             tests/test_bots_package_and_isolation.py::test_blocking1_bwrap_rebind_writable_ordering_and_live_linux \
             tests/test_blackboard_prewiring_hardening.py::test_req2_live_worker_floor_enforces_write_boundary_and_readonly_git \
             tests/test_blackboard_prewiring_hardening.py::test_req3_live_pillar_confined_readonly_repo_0600_token_and_pause_wipe \
+            tests/test_secret_files_confinement.py::test_linux_live_bwrap_hides_preexisting_secrets_but_allows_agent_created_file \
+            tests/test_secret_files_confinement.py::test_outside_agent_driver_hides_secrets_and_git_config_creds_while_git_works \
+            tests/test_secret_files_confinement.py::test_bot_bash_hides_secret_files_and_git_config_creds_while_git_works \
+            tests/test_secret_files_confinement.py::test_blackboard_worker_hides_secret_files_and_keeps_git_working \
+            tests/test_secret_files_confinement.py::test_outside_agent_driver_standalone_repo_hides_git_config_creds \
+            tests/test_secret_files_confinement.py::test_tracked_secret_not_masked_and_untracked_or_ignored_masked_live \
             -q -rs --no-header | tee /tmp/floors.txt
           if grep -qE "[0-9]+ skipped" /tmp/floors.txt; then
             echo "::error::A security-floor test SKIPPED. That is the condition this job exists to end."

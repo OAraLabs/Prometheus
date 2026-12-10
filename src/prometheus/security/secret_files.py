@@ -35,6 +35,11 @@ SECRET_FILENAMES: frozenset[str] = frozenset({
 })
 SECRET_PREFIXES: tuple[str, ...] = (".env.",)
 SECRET_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".p12", ".pfx", ".jks")
+NON_SECRET_ENV_FILENAMES: frozenset[str] = frozenset({
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+})
 DEFAULT_WALK_SKIP_DIRS: frozenset[str] = frozenset({".git", "node_modules"})
 
 _POSIX_ERE_META = frozenset(r"\.^$*+?()[]{}|")
@@ -64,8 +69,14 @@ _GIT_MIRROR_ALLOW_FILES: frozenset[str] = frozenset({
 
 
 def is_secret_filename(name: str) -> bool:
-    """Return ``True`` when basename *name* matches the default hidden-secret set."""
+    """Return ``True`` when basename *name* matches the default hidden-secret set.
+
+    Excludes conventional non-secret template files (``.env.example``,
+    ``.env.sample``, ``.env.template``).
+    """
     low = name.lower()
+    if low in NON_SECRET_ENV_FILENAMES:
+        return False
     return (
         low in SECRET_FILENAMES
         or any(low.startswith(pref) for pref in SECRET_PREFIXES)
@@ -211,6 +222,154 @@ def _secret_filename_ere() -> str:
 
 
 _SECRET_BASENAME_ERE = _secret_filename_ere()
+_NON_SECRET_ENV_ERE = (
+    "(" + "|".join(_ere_ci_literal(n) for n in sorted(NON_SECRET_ENV_FILENAMES)) + ")"
+)
+
+
+@dataclass(frozen=True)
+class SecretFilePartition:
+    """Secret-named files split into untracked/ignored (to mask) vs git-tracked (left visible)."""
+
+    hidden_files: tuple[Path, ...]
+    tracked_secret_files: tuple[Path, ...]
+    truncated: bool
+    entries_visited: int
+
+
+def _path_cmp_key(path: Path) -> str:
+    s = str(path)
+    return s.casefold() if sys.platform == "darwin" else s
+
+
+def _has_symlink_between(root: Path, target: Path) -> bool:
+    """Return ``True`` if *target* or any component below *root* is a symlink."""
+    cur = target
+    while True:
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+        if cur == root or cur == cur.parent:
+            break
+        cur = cur.parent
+    return False
+
+
+def git_tracked_files_under_roots(roots: Sequence[str | Path]) -> frozenset[Path]:
+    """Return canonical paths of git-tracked regular files under *roots* via hardened ``git ls-files -z``.
+
+    Fails safe: if git is unavailable or ``ls-files`` fails for a repository, that
+    repository contributes no tracked files (so secret-named files remain masked).
+    Symlinks are never returned as tracked regular files.
+    """
+    from prometheus.security.git_hardened import HardenedGitError, run_hardened_git
+
+    repo_roots: list[Path] = []
+    seen_repos: set[str] = set()
+
+    def _add_repo(repo: Path) -> None:
+        try:
+            real = Path(os.path.realpath(os.fspath(repo)))
+        except OSError:
+            return
+        key = _path_cmp_key(real)
+        if key not in seen_repos and real.is_dir():
+            seen_repos.add(key)
+            repo_roots.append(real)
+
+    for raw in roots:
+        try:
+            r = Path(os.path.realpath(os.path.expanduser(os.fspath(raw))))
+        except OSError:
+            continue
+        if not r.is_dir():
+            continue
+        # Check enclosing git repo (if *r* is itself a repo or a subdir of one).
+        cur = r
+        while True:
+            dot_git = cur / ".git"
+            if dot_git.exists() and not dot_git.is_symlink():
+                _add_repo(cur)
+                break
+            if cur == cur.parent:
+                break
+            cur = cur.parent
+        # Also discover nested git repositories inside *r*.
+        for nested in find_git_repo_roots_under(r):
+            _add_repo(nested)
+
+    tracked: set[Path] = set()
+    for repo in repo_roots:
+        try:
+            proc = run_hardened_git(repo, "ls-files", "-z", timeout=15)
+        except (HardenedGitError, OSError):
+            continue
+        if proc.returncode != 0 or not proc.stdout:
+            continue
+        for rel in proc.stdout.split("\0"):
+            if not rel:
+                continue
+            cand = repo / rel
+            if _has_symlink_between(repo, cand):
+                continue
+            try:
+                if not cand.is_file(follow_symlinks=False):
+                    continue
+                real_cand = Path(os.path.realpath(os.fspath(cand)))
+            except OSError:
+                continue
+            if not real_cand.is_relative_to(repo):
+                continue
+            tracked.add(real_cand)
+    return frozenset(tracked)
+
+
+def partition_secret_files_under_roots(
+    roots: Sequence[str | Path],
+    *,
+    max_files: int = 2000,
+    max_entries: int = 50_000,
+    max_depth: int = 20,
+    skip_dir_names: frozenset[str] = DEFAULT_WALK_SKIP_DIRS,
+) -> SecretFilePartition:
+    """Walk *roots* for secret-named files and split them into untracked/ignored vs git-tracked.
+
+    Tracked secret-named files are already readable via git history (``git show HEAD:...``)
+    and masking them in the worktree would cause in-sandbox ``git`` to see them as modified
+    or emptied. Only untracked and git-ignored secret-named files are placed in ``hidden_files``.
+    """
+    scan = find_secret_files_under_roots(
+        roots,
+        max_files=max_files,
+        max_entries=max_entries,
+        max_depth=max_depth,
+        skip_dir_names=skip_dir_names,
+    )
+    if not scan.files:
+        return SecretFilePartition(
+            hidden_files=(),
+            tracked_secret_files=(),
+            truncated=scan.truncated,
+            entries_visited=scan.entries_visited,
+        )
+
+    tracked_set = git_tracked_files_under_roots(roots)
+    tracked_keys = {_path_cmp_key(p) for p in tracked_set}
+    hidden: list[Path] = []
+    tracked_secrets: list[Path] = []
+    for fp in scan.files:
+        if _path_cmp_key(fp) in tracked_keys:
+            tracked_secrets.append(fp)
+        else:
+            hidden.append(fp)
+    return SecretFilePartition(
+        hidden_files=tuple(hidden),
+        tracked_secret_files=tuple(tracked_secrets),
+        truncated=scan.truncated,
+        entries_visited=scan.entries_visited,
+    )
 
 
 def sbpl_secret_file_regex_for_root(root_path: str | Path) -> str:

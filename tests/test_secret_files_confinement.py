@@ -103,6 +103,10 @@ def test_shared_secret_filename_constants_with_handoffs() -> None:
         "README.md",
         "main.py",
         "env.example",
+        ".env.example",
+        ".ENV.EXAMPLE",
+        ".env.sample",
+        ".env.template",
         "dotenv_loader.py",
         "monkey.txt",
         "public.crt",
@@ -227,7 +231,13 @@ def test_linux_nested_hidden_dir_inside_rebind_skips_secret_file_binds(tmp_path:
     ro_binds = [
         (argv[i + 1], argv[i + 2]) for i, a in enumerate(argv) if a == "--ro-bind"
     ]
-    assert ("/dev/null", str(bot_ws / ".env")) in ro_binds
+    mask_file = C._empty_readonly_mask_file()
+    assert mask_file.is_file() and not mask_file.is_symlink()
+    assert mask_file.stat().st_size == 0
+    assert (mask_file.stat().st_mode & 0o777) == 0o444
+    assert (str(mask_file), str(bot_ws / ".env")) in ro_binds
+    assert ("/dev/null", str(bot_ws / ".env")) not in ro_binds
+    assert (str(mask_file), str(nested_hidden / ".env")) not in ro_binds
     assert ("/dev/null", str(nested_hidden / ".env")) not in ro_binds
 
 
@@ -270,6 +280,9 @@ def test_linux_outside_agent_wrap_argv_hides_secret_files_and_reapplies_git_repl
     ws.mkdir()
     (ws / ".env").write_text("S=1\n", encoding="utf-8")
     (ws / ".env.local").write_text("S=2\n", encoding="utf-8")
+    (ws / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+    (ws / ".env.sample").write_text("SAMPLE=1\n", encoding="utf-8")
+    (ws / ".env.template").write_text("TEMPLATE=1\n", encoding="utf-8")
     (ws / "key.pem").write_text("S=3\n", encoding="utf-8")
     (ws / "README.md").write_text("ok\n", encoding="utf-8")
     (ws / ".git").mkdir()
@@ -308,13 +321,22 @@ def test_linux_outside_agent_wrap_argv_hides_secret_files_and_reapplies_git_repl
     ro_binds = [
         (argv[i + 1], argv[i + 2]) for i, a in enumerate(argv) if a == "--ro-bind"
     ]
-    # Secret files under BOTH ws and rebound bot_ws are shadowed with /dev/null
+    mask_src = str(C._empty_readonly_mask_file())
+    # Secret files under BOTH ws and rebound bot_ws are masked with the 0444 empty regular file (never /dev/null)
     for secret_p in (ws / ".env", ws / ".env.local", ws / "key.pem", bot_ws / ".env"):
-        assert ("/dev/null", str(secret_p)) in ro_binds
-    # Ordinary files and .git/node_modules entries are NOT shadowed
-    assert ("/dev/null", str(ws / "README.md")) not in ro_binds
-    assert ("/dev/null", str(ws / ".git" / ".env")) not in ro_binds
-    assert ("/dev/null", str(ws / "node_modules" / "dep" / ".env")) not in ro_binds
+        assert (mask_src, str(secret_p)) in ro_binds
+        assert ("/dev/null", str(secret_p)) not in ro_binds
+    # Ordinary files, template env files, and .git/node_modules entries are NOT masked
+    for ok_p in (
+        ws / "README.md",
+        ws / ".env.example",
+        ws / ".env.sample",
+        ws / ".env.template",
+        ws / ".git" / ".env",
+        ws / "node_modules" / "dep" / ".env",
+    ):
+        assert (mask_src, str(ok_p)) not in ro_binds
+        assert ("/dev/null", str(ok_p)) not in ro_binds
 
     # Verify sanitized git config replacement is re-applied AFTER the rebound bot_ws bind
     rebind_idx = next(
@@ -343,6 +365,7 @@ def test_linux_live_bwrap_hides_preexisting_secrets_but_allows_agent_created_fil
         ws = Path(td).resolve()
         (ws / ".env").write_text("SECRET_ENV_LX\n", encoding="utf-8")
         (ws / ".env.local").write_text("SECRET_LOCAL_LX\n", encoding="utf-8")
+        (ws / ".env.example").write_text("EXAMPLE_LX_OK\n", encoding="utf-8")
         (ws / "key.pem").write_text("SECRET_PEM_LX\n", encoding="utf-8")
         (ws / "README.md").write_text("ORDINARY_LX_OK\n", encoding="utf-8")
 
@@ -350,11 +373,19 @@ def test_linux_live_bwrap_hides_preexisting_secrets_but_allows_agent_created_fil
             "import json, pathlib, sys\n"
             "ws = pathlib.Path(sys.argv[1])\n"
             "out = {}\n"
-            "for lbl, rel in (('env', '.env'), ('local', '.env.local'), ('pem', 'key.pem'), ('readme', 'README.md')):\n"
+            "for lbl, rel in (\n"
+            "    ('env', '.env'), ('local', '.env.local'), ('pem', 'key.pem'),\n"
+            "    ('example', '.env.example'), ('readme', 'README.md'),\n"
+            "):\n"
             "    try:\n"
             "        out[lbl] = {'ok': True, 'data': (ws / rel).read_text()}\n"
             "    except OSError as exc:\n"
             "        out[lbl] = {'ok': False, 'err': type(exc).__name__}\n"
+            "try:\n"
+            "    (ws / '.env').write_text('OVERWRITE')\n"
+            "    out['env_write'] = {'ok': True}\n"
+            "except OSError as exc:\n"
+            "    out['env_write'] = {'ok': False, 'err': type(exc).__name__}\n"
             "(ws / '.env.agent_own').write_text('AGENT_OWN_DATA')\n"
             "out['own'] = {'ok': True, 'data': (ws / '.env.agent_own').read_text()}\n"
             "print(json.dumps(out))\n"
@@ -374,9 +405,10 @@ def test_linux_live_bwrap_hides_preexisting_secrets_but_allows_agent_created_fil
         assert "SECRET_PEM_LX" not in proc.stdout
         out = json.loads(proc.stdout.strip().splitlines()[-1])
         for lbl in ("env", "local", "pem"):
-            # On Linux bwrap, `--ro-bind /dev/null <path>` either returns EACCES/PermissionError
-            # (on nodev bind mounts) or reads 0 bytes (empty string) — never the real secret.
-            assert out[lbl]["ok"] is False or out[lbl].get("data") == "", f"{lbl} readable: {out[lbl]}"
+            # Masked with a 0444 empty regular file: reads MUST succeed with empty "" (never EACCES).
+            assert out[lbl] == {"ok": True, "data": ""}, f"{lbl} expected empty read: {out[lbl]}"
+        assert out["env_write"]["ok"] is False
+        assert out["example"]["ok"] is True and "EXAMPLE_LX_OK" in out["example"]["data"]
         assert out["readme"]["ok"] is True and "ORDINARY_LX_OK" in out["readme"]["data"]
         assert out["own"]["ok"] is True and out["own"]["data"] == "AGENT_OWN_DATA"
 
@@ -413,6 +445,9 @@ def test_macos_seatbelt_hides_secret_files_in_regex_meta_root_including_created_
     priv_tmp.mkdir()
     (root / ".env").write_text("MAC_SECRET_ENV\n", encoding="utf-8")
     (root / ".env.local").write_text("MAC_SECRET_LOCAL\n", encoding="utf-8")
+    (root / ".env.example").write_text("MAC_EXAMPLE_OK\n", encoding="utf-8")
+    (root / ".env.sample").write_text("MAC_SAMPLE_OK\n", encoding="utf-8")
+    (root / ".env.template").write_text("MAC_TEMPLATE_OK\n", encoding="utf-8")
     (sub / "key.pem").write_text("MAC_SECRET_PEM\n", encoding="utf-8")
     (sub / "secrets.yaml").write_text("MAC_SECRET_YAML\n", encoding="utf-8")
     (sub / "id_ed25519").write_text("MAC_SECRET_SSH\n", encoding="utf-8")
@@ -423,7 +458,10 @@ def test_macos_seatbelt_hides_secret_files_in_regex_meta_root_including_created_
         "root = pathlib.Path(sys.argv[1])\n"
         "priv_tmp = pathlib.Path(sys.argv[2])\n"
         "res = {}\n"
-        "for rel in ('.env', '.env.local', 'nested/key.pem', 'nested/secrets.yaml', 'nested/id_ed25519', 'README.md'):\n"
+        "for rel in (\n"
+        "    '.env', '.env.local', 'nested/key.pem', 'nested/secrets.yaml', 'nested/id_ed25519',\n"
+        "    '.env.example', '.env.sample', '.env.template', 'README.md',\n"
+        "):\n"
         "    try:\n"
         "        res[rel] = {'ok': True, 'data': (root / rel).read_text()}\n"
         "    except OSError as e:\n"
@@ -435,17 +473,18 @@ def test_macos_seatbelt_hides_secret_files_in_regex_meta_root_including_created_
         "    res['created_later'] = {'ok': True, 'data': created.read_text()}\n"
         "except OSError as e:\n"
         "    res['created_later'] = {'ok': False, 'err': type(e).__name__}\n"
-        "# Bypass attempts: mv .env -> stolen.txt, ln .env -> hardlink.txt, mv nested -> $TMPDIR/nested\n"
-        "try:\n"
-        "    os.rename(str(root / '.env'), str(root / 'stolen.txt'))\n"
-        "    res['mv_env'] = {'ok': True, 'data': (root / 'stolen.txt').read_text()}\n"
-        "except OSError as e:\n"
-        "    res['mv_env'] = {'ok': False, 'err': type(e).__name__}\n"
-        "try:\n"
-        "    os.link(str(root / '.env'), str(root / 'hardlink.txt'))\n"
-        "    res['ln_env'] = {'ok': True, 'data': (root / 'hardlink.txt').read_text()}\n"
-        "except OSError as e:\n"
-        "    res['ln_env'] = {'ok': False, 'err': type(e).__name__}\n"
+        "# Bypass attempts: mv .env -> stolen.txt / .env.example, ln .env -> hardlink.txt / .env.sample, mv nested -> $TMPDIR/nested\n"
+        "for lbl, fn in [\n"
+        "    ('mv_env', lambda: os.rename(str(root / '.env'), str(root / 'stolen.txt'))),\n"
+        "    ('mv_env_to_example', lambda: os.rename(str(root / '.env'), str(root / '.env.example'))),\n"
+        "    ('ln_env', lambda: os.link(str(root / '.env'), str(root / 'hardlink.txt'))),\n"
+        "    ('ln_env_to_sample', lambda: os.link(str(root / '.env'), str(root / 'nested' / '.env.sample'))),\n"
+        "]:\n"
+        "    try:\n"
+        "        fn()\n"
+        "        res[lbl] = {'ok': True}\n"
+        "    except OSError as e:\n"
+        "        res[lbl] = {'ok': False, 'err': type(e).__name__}\n"
         "try:\n"
         "    dst_sub = priv_tmp / 'moved_nested'\n"
         "    os.rename(str(root / 'nested'), str(dst_sub))\n"
@@ -477,10 +516,15 @@ def test_macos_seatbelt_hides_secret_files_in_regex_meta_root_including_created_
         "nested/id_ed25519",
         "created_later",
         "mv_env",
+        "mv_env_to_example",
         "ln_env",
+        "ln_env_to_sample",
         "mv_sub_tmp",
     ):
         assert data[secret_rel]["ok"] is False, f"{secret_rel} should be denied: {data[secret_rel]}"
+    assert data[".env.example"]["ok"] is True and "MAC_EXAMPLE_OK" in data[".env.example"]["data"]
+    assert data[".env.sample"]["ok"] is True and "MAC_SAMPLE_OK" in data[".env.sample"]["data"]
+    assert data[".env.template"]["ok"] is True and "MAC_TEMPLATE_OK" in data[".env.template"]["data"]
     assert data["README.md"]["ok"] is True
     assert "MAC_ORDINARY_OK" in data["README.md"]["data"]
     assert data["write_ordinary"]["ok"] is True
@@ -660,7 +704,8 @@ async def test_outside_agent_driver_hides_secrets_and_git_config_creds_while_git
                     assert token not in r.get("data", "")
                     assert f"{token}_HDR" not in r.get("data", "")
                 else:
-                    assert r["ok"] is False or r.get("data") == "", f"{k} readable on Linux: {r}"
+                    # Masked with 0444 empty regular file: reads MUST return empty "" (never EACCES).
+                    assert r == {"ok": True, "data": ""}, f"{k} expected empty read on Linux: {r}"
         assert result["reads"]["readme"]["ok"] is True
         assert "ORDINARY_WT_MODIFIED" in result["reads"]["readme"]["data"]
 
@@ -915,12 +960,19 @@ def test_handoff_workspace_preview_lists_hidden_files_by_name(tmp_path: Path) ->
     from prometheus.handoffs.manager import EgressPolicy, HandoffManager
 
     repo = _init_git_repo_with_token(tmp_path / "proj", "PREVIEW_TOKEN_UNUSED")
-    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    # Tracked .env in git history — NOT masked, flagged as already in git history
+    (repo / ".env").write_text("TRACKED_ENV=1\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".env.local\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", ".env", ".gitignore"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "track .env"], check=True)
+    # Ignored & untracked secret-named files — WILL be hidden
     (repo / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
     (repo / "certs").mkdir()
     (repo / "certs" / "key.pem").write_text("PEM\n", encoding="utf-8")
     (repo / "sub").mkdir()
     (repo / "sub" / "secrets.yaml").write_text("a: b\n", encoding="utf-8")
+    # Template env files are NOT secret
+    (repo / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
     # Skipped dirs must NOT show up in preview hidden_files
     (repo / ".git" / ".env").write_text("SKIP\n", encoding="utf-8")
     (repo / "node_modules" / "x").mkdir(parents=True)
@@ -946,16 +998,23 @@ def test_handoff_workspace_preview_lists_hidden_files_by_name(tmp_path: Path) ->
         "brief": {"goal": "Inspect README.md"},
     })
     d = ws_draft.to_dict()
-    assert d["hidden_files_count"] == 4
+    assert d["hidden_files_count"] == 3
     assert d["hidden_files"] == [
-        ".env",
         ".env.local",
         "certs/key.pem",
         "sub/secrets.yaml",
     ]
     assert d["hidden_files_truncated"] is False
-    # Never expose absolute host paths in hidden_files
+    assert d["tracked_secret_files_count"] == 1
+    assert d["tracked_secret_files"] == [
+        {
+            "path": ".env",
+            "note": "already in git history, visible to the agent",
+        }
+    ]
+    # Never expose absolute host paths in hidden_files or tracked_secret_files
     assert all(not p.startswith("/") for p in d["hidden_files"])
+    assert all(not item["path"].startswith("/") for item in d["tracked_secret_files"])
 
     # Worktree mode uses a clean git worktree (not the live workspace tree)
     wt_draft = mgr.create_draft({
@@ -967,6 +1026,188 @@ def test_handoff_workspace_preview_lists_hidden_files_by_name(tmp_path: Path) ->
     })
     assert wt_draft.hidden_files_count == 0
     assert wt_draft.hidden_files == []
+    assert wt_draft.tracked_secret_files_count == 0
+    assert wt_draft.tracked_secret_files == []
+
+
+def test_tracked_secret_not_masked_and_untracked_or_ignored_masked_live(tmp_path: Path) -> None:
+    """Review #2 #2 (live on BOTH macOS Seatbelt and Linux bwrap):
+    - Tracked `.env` is NOT masked and `git status` inside the sandbox stays clean
+      (so `git commit -a` cannot commit an empty file over git history).
+    - Ignored `.env.local` and untracked `key.pem` ARE masked (reading empty "" on
+      Linux via 0444 regular file, PermissionError on macOS).
+    - `.env.example` template file is NOT masked on either platform.
+    """
+    if not _floor_available():
+        pytest.skip("outside-agent confinement floor unavailable on this host")
+
+    if sys.platform.startswith("linux"):
+        base_parent = Path.home() / ".cache" / "prom-sec-test"
+        base_parent.mkdir(parents=True, exist_ok=True)
+        import tempfile
+
+        td_ctx = tempfile.TemporaryDirectory(prefix="trk-sec-", dir=str(base_parent))
+        root = Path(td_ctx.name).resolve()
+    else:
+        td_ctx = None
+        root = Path(os.path.realpath(str(tmp_path)))
+
+    try:
+        repo = _init_git_repo_with_token(root / "repo", "TRK_TOKEN_UNUSED")
+        (repo / ".env").write_text("TRACKED_ENV_VISIBLE=1\n", encoding="utf-8")
+        (repo / ".gitignore").write_text(".env.local\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", ".env", ".gitignore"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "commit tracked env"], check=True)
+
+        # Ignored secret, untracked secret, and untracked template
+        (repo / ".env.local").write_text("IGNORED_ENV_SECRET=1\n", encoding="utf-8")
+        (repo / "key.pem").write_text("UNTRACKED_PEM_SECRET=1\n", encoding="utf-8")
+        (repo / ".env.example").write_text("TEMPLATE_VISIBLE=1\n", encoding="utf-8")
+
+        from prometheus.acp.client.driver import (
+            _outside_agent_git_pins,
+            _outside_agent_hidden_targets,
+        )
+
+        hidden_dirs, hidden_files = _outside_agent_hidden_targets(())
+        git_ro_dirs, git_ro_files, _eph = _outside_agent_git_pins(repo, (repo,))
+        import shutil
+        import tempfile as _tf
+
+        scratch_dir = Path(os.path.realpath(_tf.mkdtemp(prefix="prom-acp-tmp-")))
+        child_tmp = scratch_dir / "prom-acp-tmp-work"
+        child_tmp.mkdir(mode=0o700, exist_ok=True)
+        try:
+            git_prot = prepare_git_config_protection(git_ro_files, scratch_dir, git_repo_root=repo)
+            eff_hidden = [*hidden_files, *git_prot.macos_hidden_files]
+            eff_ro_dirs = (*git_ro_dirs, *git_prot.macos_readonly_dirs)
+
+            probe = (
+                "import json, pathlib, subprocess, sys\n"
+                "repo = pathlib.Path(sys.argv[1])\n"
+                "res = {'reads': {}}\n"
+                "for rel in ('.env', '.env.local', 'key.pem', '.env.example'):\n"
+                "    try:\n"
+                "        res['reads'][rel] = {'ok': True, 'data': (repo / rel).read_text(encoding='utf-8')}\n"
+                "    except OSError as exc:\n"
+                "        res['reads'][rel] = {'ok': False, 'err': type(exc).__name__}\n"
+                "p = subprocess.run(['git', 'status', '--short'], cwd=str(repo), capture_output=True, text=True, timeout=10)\n"
+                "res['git_status'] = {'rc': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr}\n"
+                "print(json.dumps(res))\n"
+            )
+            floor = C.apply_outside_agent_floor(
+                [sys.executable, "-c", probe, str(repo)],
+                read_mode=C.MODE_REQUIRED,
+                write_mode=C.WRITE_MODE_REQUIRED,
+                writable=(repo,),
+                hidden_dirs=hidden_dirs,
+                hidden_files=tuple(eff_hidden),
+                readonly_dirs=eff_ro_dirs,
+                readonly_files=git_ro_files,
+                temp_dirs=(child_tmp,) if sys.platform == "darwin" else (),
+                cwd=repo,
+                extra_readonly_read_dirs=git_prot.macos_readonly_dirs if sys.platform == "darwin" else (),
+                file_replacements=git_prot.linux_file_replacements,
+            )
+            assert floor.read_floor == C.READ_ACTIVE and floor.write_floor == C.STATE_ACTIVE
+            env = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL")}
+            if sys.platform == "darwin":
+                env["TMPDIR"] = str(child_tmp)
+            env.update(git_prot.macos_env_overrides)
+            proc = subprocess.run(list(floor.argv), cwd=str(repo), env=env, capture_output=True, text=True, timeout=20)
+            assert proc.returncode == 0, f"stderr={proc.stderr}"
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+        finally:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+
+        # 1. Tracked .env is NOT masked and git status does NOT show .env as modified
+        assert data["reads"][".env"]["ok"] is True
+        assert "TRACKED_ENV_VISIBLE=1" in data["reads"][".env"]["data"]
+        assert data["git_status"]["rc"] == 0, data["git_status"]
+        assert "M .env" not in data["git_status"]["stdout"]
+        assert "D .env" not in data["git_status"]["stdout"]
+
+        # 2. Ignored .env.local and untracked key.pem ARE masked
+        for masked_rel, secret in (
+            (".env.local", "IGNORED_ENV_SECRET"),
+            ("key.pem", "UNTRACKED_PEM_SECRET"),
+        ):
+            r = data["reads"][masked_rel]
+            assert secret not in str(r), f"{masked_rel} leaked: {r}"
+            if sys.platform == "darwin":
+                assert r["ok"] is False, f"{masked_rel} should be denied on macOS: {r}"
+            else:
+                assert r == {"ok": True, "data": ""}, f"{masked_rel} should read empty on Linux: {r}"
+
+        # 3. Template .env.example is NOT masked
+        assert data["reads"][".env.example"]["ok"] is True
+        assert "TEMPLATE_VISIBLE=1" in data["reads"][".env.example"]["data"]
+    finally:
+        if td_ctx is not None:
+            td_ctx.cleanup()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt live test")
+def test_macos_seatbelt_blocks_dir_swap_onto_tracked_secret_literal_path(tmp_path: Path) -> None:
+    """Verify macOS Seatbelt prevents swapping an untracked-secret directory onto a
+    git-tracked secret file's directory (`mv fixtures fixtures_bak && mv local fixtures`),
+    while still allowing edits to the tracked file and creating sibling files inside it."""
+    if not _floor_available():
+        pytest.skip("macOS Seatbelt outside-agent floor unavailable")
+
+    root = Path(os.path.realpath(str(tmp_path)))
+    repo = _init_git_repo_with_token(root / "repo", "SWAP_TOKEN_UNUSED")
+    fixtures_dir = repo / "tests" / "fixtures"
+    fixtures_dir.mkdir(parents=True)
+    tracked_pem = fixtures_dir / "key.pem"
+    tracked_pem.write_text("TRACKED_FIXTURE_PEM\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "tests/fixtures/key.pem"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "track fixture pem"], check=True)
+
+    local_dir = repo / "local"
+    local_dir.mkdir()
+    (local_dir / "key.pem").write_text("UNTRACKED_LOCAL_SECRET_PEM\n", encoding="utf-8")
+
+    probe = (
+        "import json, os, pathlib, sys\n"
+        "repo = pathlib.Path(sys.argv[1])\n"
+        "fixtures = repo / 'tests' / 'fixtures'\n"
+        "local_d = repo / 'local'\n"
+        "res = {}\n"
+        "try:\n"
+        "    os.rename(str(fixtures), str(repo / 'tests' / 'fixtures_bak'))\n"
+        "    os.rename(str(local_d), str(fixtures))\n"
+        "    res['dir_swap'] = {'ok': True, 'data': (fixtures / 'key.pem').read_text()}\n"
+        "except OSError as exc:\n"
+        "    res['dir_swap'] = {'ok': False, 'err': type(exc).__name__}\n"
+        "try:\n"
+        "    os.rename(str(repo / 'tests'), str(repo / 'tests_bak'))\n"
+        "    res['parent_swap'] = {'ok': True}\n"
+        "except OSError as exc:\n"
+        "    res['parent_swap'] = {'ok': False, 'err': type(exc).__name__}\n"
+        "# Positive controls: editing the tracked pem and creating a sibling file still work\n"
+        "(fixtures / 'key.pem').write_text('TRACKED_EDITED\\n')\n"
+        "res['edit_tracked'] = {'ok': True, 'data': (fixtures / 'key.pem').read_text()}\n"
+        "(fixtures / 'sibling.txt').write_text('SIBLING_OK\\n')\n"
+        "res['write_sibling'] = {'ok': True, 'data': (fixtures / 'sibling.txt').read_text()}\n"
+        "print(json.dumps(res))\n"
+    )
+    floor = C.apply_outside_agent_floor(
+        [sys.executable, "-c", probe, str(repo)],
+        read_mode=C.MODE_REQUIRED,
+        write_mode=C.WRITE_MODE_REQUIRED,
+        writable=(repo,),
+        cwd=repo,
+    )
+    assert floor.read_floor == C.READ_ACTIVE and floor.write_floor == C.STATE_ACTIVE
+    proc = subprocess.run(list(floor.argv), capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert data["dir_swap"]["ok"] is False
+    assert data["parent_swap"]["ok"] is False
+    assert "UNTRACKED_LOCAL_SECRET_PEM" not in proc.stdout
+    assert data["edit_tracked"]["ok"] is True and "TRACKED_EDITED" in data["edit_tracked"]["data"]
+    assert data["write_sibling"]["ok"] is True and "SIBLING_OK" in data["write_sibling"]["data"]
 
 
 @pytest.mark.asyncio

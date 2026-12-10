@@ -45,8 +45,8 @@ from prometheus.engine import pause
 from prometheus.security.secret_files import (
     SECRET_FILENAMES,
     SECRET_SUFFIXES,
-    find_secret_files_under_roots,
     is_secret_filename,
+    partition_secret_files_under_roots,
 )
 
 log = logging.getLogger(__name__)
@@ -606,6 +606,8 @@ class HandoffRecord:
     hidden_files_count: int = 0
     hidden_files: list[str] = field(default_factory=list)
     hidden_files_truncated: bool = False
+    tracked_secret_files_count: int = 0
+    tracked_secret_files: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -791,13 +793,24 @@ class HandoffManager:
         )
 
         hidden_files: list[str] = []
+        tracked_secret_files: list[dict[str, str]] = []
         hidden_files_truncated = False
         if isolation == "workspace":
-            scan = find_secret_files_under_roots((resolved_cwd,))
+            part = partition_secret_files_under_roots((resolved_cwd,))
             hidden_files = sorted(
-                p.relative_to(resolved_cwd).as_posix() for p in scan.files
+                p.relative_to(resolved_cwd).as_posix() for p in part.hidden_files
             )
-            hidden_files_truncated = scan.truncated
+            tracked_secret_files = [
+                {
+                    "path": rel,
+                    "note": "already in git history, visible to the agent",
+                }
+                for rel in sorted(
+                    p.relative_to(resolved_cwd).as_posix()
+                    for p in part.tracked_secret_files
+                )
+            ]
+            hidden_files_truncated = part.truncated
 
         hid = f"ho-{uuid.uuid4().hex[:10]}"
         rec = HandoffRecord(
@@ -815,6 +828,8 @@ class HandoffManager:
             hidden_files_count=len(hidden_files),
             hidden_files=hidden_files,
             hidden_files_truncated=hidden_files_truncated,
+            tracked_secret_files_count=len(tracked_secret_files),
+            tracked_secret_files=tracked_secret_files,
         )
         self._handoffs[hid] = rec
         return rec
