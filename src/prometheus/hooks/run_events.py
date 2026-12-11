@@ -140,3 +140,106 @@ class RunEventEmitter:
             })
         except Exception:  # noqa: BLE001
             log.warning("run_started emission failed", exc_info=True)
+
+    async def merge_result(
+        self,
+        *,
+        item_id: str,
+        merge_id: str,
+        merged_acceptance: dict[str, Any] | None,
+        conflict: list[str] | None,
+        intent: dict[str, str] | None = None,
+    ) -> None:
+        """Emit observe-only ``merge_result`` (`hooks/1.1`, `blackboard/0` §8)."""
+        if self._executor is None:
+            return
+        from prometheus.hooks.events import HookEvent
+
+        try:
+            await self._executor.execute(HookEvent.MERGE_RESULT, {
+                "event": HookEvent.MERGE_RESULT.value,
+                "facts": {
+                    "item_id": item_id,
+                    "merge_id": merge_id,
+                    "merged_acceptance": merged_acceptance,
+                    "conflict": conflict,
+                },
+                "content": {"intent": intent} if intent else {},
+            })
+        except Exception:  # noqa: BLE001
+            log.warning("merge_result emission failed", exc_info=True)
+
+    async def mission_amended(
+        self,
+        *,
+        mission: str,
+        diff_ref: str,
+        amended_by: str,
+    ) -> None:
+        """Emit observe-only ``mission_amended`` (`hooks/1.1`, `blackboard/0` §8)."""
+        if self._executor is None:
+            return
+        from prometheus.hooks.events import HookEvent
+
+        try:
+            await self._executor.execute(HookEvent.MISSION_AMENDED, {
+                "event": HookEvent.MISSION_AMENDED.value,
+                "facts": {
+                    "mission": mission,
+                    "diff_ref": diff_ref,
+                    "amended_by": amended_by,
+                },
+                "content": {},
+            })
+        except Exception:  # noqa: BLE001
+            log.warning("mission_amended emission failed", exc_info=True)
+
+    async def worker_escalated(
+        self,
+        *,
+        run_id: str,
+        item_id: str,
+        request_text: str,
+    ) -> None:
+        """Emit observe-only ``worker_escalated`` (`hooks/1.1`, `blackboard/0` §8)."""
+        if self._executor is None:
+            return
+        from prometheus.hooks.events import HookEvent
+
+        try:
+            await self._executor.execute(HookEvent.WORKER_ESCALATED, {
+                "event": HookEvent.WORKER_ESCALATED.value,
+                "facts": {"run_id": run_id, "item_id": item_id},
+                "content": {"request": request_text},
+            })
+        except Exception:  # noqa: BLE001
+            log.warning("worker_escalated emission failed", exc_info=True)
+
+    async def worker_context_pressure(
+        self,
+        *,
+        run_id: str,
+        session_id: str,
+        used: int,
+        size: int,
+        threshold: float,
+    ) -> None:
+        """Emit observe-only ``worker_context_pressure`` (`hooks/1.1`, `blackboard/0` §8)."""
+        if self._executor is None:
+            return
+        from prometheus.hooks.events import HookEvent
+
+        try:
+            await self._executor.execute(HookEvent.WORKER_CONTEXT_PRESSURE, {
+                "event": HookEvent.WORKER_CONTEXT_PRESSURE.value,
+                "facts": {
+                    "run_id": run_id,
+                    "session_id": session_id,
+                    "used": used,
+                    "size": size,
+                    "threshold": threshold,
+                },
+                "content": {},
+            })
+        except Exception:  # noqa: BLE001
+            log.warning("worker_context_pressure emission failed", exc_info=True)

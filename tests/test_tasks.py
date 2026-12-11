@@ -256,3 +256,43 @@ async def test_stop_nonexistent_task_raises():
             mgr = BackgroundTaskManager(security_gate=_AllowGate())
             with pytest.raises(ValueError, match="No task found"):
                 await mgr.stop_task("nonexistent-id")
+
+
+@pytest.mark.asyncio
+async def test_a_held_runs_background_shell_is_blocked_while_a_sensitive_library_is_attached(tmp_path):
+    """A model-written background shell on a held run starts nothing while a sensitive library is attached:
+    it could read that library outside the file tools' checks (config/paths.held_run_start_refusal)."""
+    from dataclasses import replace
+
+    from prometheus.config.paths import ReferenceLibrary, set_libraries
+    from prometheus.config.profiles import RUN_PROFILE, AgentProfile
+
+    secret = tmp_path / "personal"
+    (secret / "wiki").mkdir(parents=True)
+    (secret / "wiki" / "plan.md").write_text("SENSITIVE-7731\n")
+    out = tmp_path / "copied.txt"
+    command = f"cat {secret / 'wiki' / 'plan.md'} > {out}"
+    held = replace(AgentProfile(name="coder"), held=True)
+    (tmp_path / "tasks").mkdir()
+    try:
+        with patch("prometheus.tasks.manager.get_tasks_dir", return_value=tmp_path / "tasks"):
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
+            set_libraries([ReferenceLibrary(name="personal", path=secret, sensitive=True)])
+            tok = RUN_PROFILE.set(held)
+            try:
+                task = await mgr.create_shell_task(command=command, description="d", cwd=tmp_path)
+            finally:
+                RUN_PROFILE.reset(tok)
+            assert task.status == "blocked" and "not available from this device" in (task.error or "")
+            await asyncio.sleep(0.3)
+            assert not out.exists()                                     # nothing ran
+
+            set_libraries([ReferenceLibrary(name="personal", path=secret, sensitive=False)])
+            tok = RUN_PROFILE.set(held)
+            try:                                                        # admission: no sensitive library
+                task = await mgr.create_shell_task(command=command, description="d", cwd=tmp_path)
+            finally:
+                RUN_PROFILE.reset(tok)
+            assert task.status != "blocked", task.error
+    finally:
+        set_libraries(None)

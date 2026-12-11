@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
 from starlette.background import BackgroundTask
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -28,11 +27,12 @@ from fastapi.staticfiles import StaticFiles
 from prometheus.web import hello as hello_mod
 from prometheus.web.bind import DEFAULT_BIND
 from prometheus.web.loopback import is_loopback_host_header, is_same_machine
-from prometheus.web.route_access import is_scoped_allowed
+from prometheus.web.route_access import is_scoped_allowed, is_upload_only_allowed
 from prometheus.web.public_routes import is_public_route
 from prometheus.web.pause_routes import paused_response, register_pause_routes
 from prometheus.web.serving import bound_port
 from prometheus.web.session_scope import (
+    APPROVAL_SIGNAL_TYPES,
     Scope,
     SessionAccess,
     scope_for,
@@ -376,13 +376,19 @@ def create_app(
 
     _start_time = time.time()
 
-    # CORS for dev (next dev on different port)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    # CORS: a web page may read this API only from an origin the owner listed (web.cors.allowed_origins) or
+    # from a registered extension (web.cors.extension_ids plus the upload-only devices' extension ids). Never
+    # a wildcard. web/cors.py; the registry is read on every request, so a revoked device drops its origin.
+    from prometheus.web.cors import AllowlistCORSMiddleware, CorsPolicy
+
+    def _registered_extension_ids() -> set[str]:
+        store = _device_store_holder[0]
+        return store.uploader_extension_ids() if store is not None else set()
+
+    _cors_policy = CorsPolicy.from_config(config, registered_extension_ids=_registered_extension_ids)
+    for _problem in _cors_policy.problems:
+        logger.warning("web.cors: %s", _problem)
+    app.add_middleware(AllowlistCORSMiddleware, policy=_cors_policy)
 
     # ── Device registry (GRAFT-MOBILE-BRIDGE 1) ─────────────────────
     # The launcher passes a shared DeviceStore (same instance as the WS
@@ -466,11 +472,26 @@ def create_app(
     # extension, which has no WS client. Capped separately.
     _MAX_RECORDING_BODY_BYTES = 32 * 1024 * 1024
     _RECORDING_UPLOAD_PATH = "/api/learning/live-upload"
+
+    def _refuse_browser(request: Request) -> JSONResponse | None:
+        """A 400 for a request from a web page (it carries an Origin), as /api/restart does; None otherwise.
+
+        For the routes a page must never drive, whatever credential or none it carries: a form POST with no body
+        is a "simple" request, so the browser sends it without a preflight and the CORS layer never sees it.
+        """
+        if request.headers.get("origin") is None:
+            return None
+        return JSONResponse(status_code=400, content={
+            "error": "browser_not_allowed",
+            "detail": "this is the owner's to do from an app, not from a web page (the request carried an "
+                      "Origin header)"})
     # A chat project's reference file (PUT /api/chat-projects/{id}/files/{name}): up to 20 MB, read by the route with a
     # running count, so a chunked body is cut off too. Exactly that route shape, PUT only.
     _MAX_PROJECT_FILE_BYTES = 20 * 1024 * 1024
     import re as _re
     _PROJECT_FILE_PATH = _re.compile(r"^/api/chat-projects/[^/]+/files/[^/]+$")
+    # A skill draft's accept or reject: the owner's to do from an app, never from a web page.
+    _DRAFT_DECISION_PATH = _re.compile(r"^/api/learning/skill-drafts/.+/(?:accept|reject)$")
 
     @app.middleware("http")
     async def _check_bearer_token(request: Request, call_next):
@@ -510,6 +531,36 @@ def create_app(
                     "error": "browser_not_allowed",
                     "detail": "this route is for the app on this Mac, not for a web page"})
             return await call_next(request)
+        # CORS preflight (OPTIONS with Origin + Access-Control-Request-Method): browsers never attach
+        # Authorization to preflights, so forward directly to CORSMiddleware (which short-circuits and
+        # never invokes a route handler; it answers only origins web.cors allows for this path) — except
+        # for the routes a web page may never drive, which must never answer a preflight with
+        # Access-Control-* headers: public routes, POST /api/restart, a draft's accept/reject, and the
+        # recording upload from anything but a registered extension.
+        if (
+            request.method == "OPTIONS"
+            and request.headers.get("origin") is not None
+            and "access-control-request-method" in request.headers
+        ):
+            pre_origin = request.headers.get("origin") or ""
+            req_method = request.headers.get("access-control-request-method", "").strip().upper()
+            effective = "GET" if req_method == "HEAD" else req_method
+            # The same route under another spelling (a trailing or doubled slash) is refused the same way.
+            same = _re.sub(r"/{2,}", "/", path)
+            if len(same) > 1 and same.endswith("/"):
+                same = same[:-1]
+            if (
+                is_public_route(effective, path)
+                or (req_method == "POST" and same == "/api/restart")
+                or _DRAFT_DECISION_PATH.match(same) is not None
+                or (same == _RECORDING_UPLOAD_PATH
+                    and not (pre_origin.startswith("chrome-extension://")
+                             and _cors_policy.allows(pre_origin, _RECORDING_UPLOAD_PATH)))
+            ):
+                return JSONResponse(status_code=400, content={
+                    "error": "browser_not_allowed",
+                    "detail": "this route is for the app on this Mac, not for a web page"})
+            return await call_next(request)
         # /v1 is the OpenAI-compatible surface (web/openai_api.py): same
         # bearer, same device tokens. A route prefix outside this tuple is
         # an UNAUTHENTICATED route — widen here, never elsewhere.
@@ -528,10 +579,48 @@ def create_app(
             if identity is None:
                 return JSONResponse(status_code=401, content={"error": "unauthorized — set Authorization: Bearer <token>"})
             request.state.device_identity = identity
+            # ACP devices are bound strictly to /acp (mirrors ws_server's bridge-path refusal):
+            # never grant a platform="acp" credential any /api or /v1 REST route.
+            if identity.platform == "acp":
+                return JSONResponse(status_code=403, content={
+                    "error": "acp_device_rest_refused",
+                    "detail": "ACP devices may only connect to /acp; REST routes are refused"})
+            # D22 limited scope: a Blackboard pillar credential may ONLY call the five
+            # Blackboard action/read routes (never approvals, pairing, config, /api/code, /api/handoffs).
+            _req_plat = str(identity.platform or "").strip().lower()
+            if _req_plat.startswith("pillar:"):
+                from prometheus.web.route_access import is_blackboard_pillar_allowed
+
+                if _req_plat == "pillar:blackboard" and is_blackboard_pillar_allowed(request.method, path):
+                    # Defense in depth: refuse any managed pillar token whose subprocess is no longer running.
+                    _bb_launcher = getattr(app.state, "blackboard_pillar_launcher", None)
+                    if (
+                        _bb_launcher is not None
+                        and getattr(_bb_launcher, "owns_pillar_id", lambda _pid: False)(identity.id)
+                        and not getattr(_bb_launcher, "is_running", False)
+                    ):
+                        return JSONResponse(
+                            status_code=401,
+                            content={
+                                "error": "pillar_not_running",
+                                "detail": "Managed Blackboard pillar subprocess is no longer running",
+                            },
+                        )
+                    return await call_next(request)
+                return JSONResponse(status_code=403, content={
+                    "error": "pillar_scope_refused",
+                    "detail": "Pillar credentials are restricted to their D22 scoped routes"})
             # DEFAULT-DENY for a scoped device (web/route_access.py): the global token and an owner device are
             # the operator, and everyone else holds a token that may use only what that module lists. 403, not
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
-            if not identity.is_operator and not is_scoped_allowed(
+            # An UPLOAD-ONLY device (the browser extension's credential) gets exactly one door and not even the
+            # chat client's list: a token that can only upload cannot be turned into a chat session.
+            if identity.upload_only:
+                if not is_upload_only_allowed(request.method, path):
+                    return JSONResponse(status_code=403, content={
+                        "error": "upload_only",
+                        "detail": "this credential may upload a recording and do nothing else"})
+            elif not identity.is_operator and not is_scoped_allowed(
                     request.method, path,
                     marked=lambda: bool(_devices_or_create().computer_allowed(identity.id))):
                 return JSONResponse(status_code=403, content={
@@ -641,6 +730,20 @@ def create_app(
         owner = body.get("owner", False)
         if not isinstance(owner, bool):
             return JSONResponse(status_code=400, content={"error": "owner must be true or false"})
+        upload_only = body.get("upload_only", False)
+        if not isinstance(upload_only, bool):
+            return JSONResponse(status_code=400, content={"error": "upload_only must be true or false"})
+        if upload_only:
+            # The browser extension's credential: it may upload a recording and nothing else, so the extension
+            # never holds the owner token. Registered with the extension's id, which is also the one extension
+            # origin the CORS layer allows for it.
+            if owner:
+                return JSONResponse(status_code=400, content={
+                    "error": "a device is owner or upload_only, never both"})
+            try:
+                return _devices_or_create().mint_uploader(name, str(body.get("extension_id") or ""))
+            except ValueError as exc:
+                return JSONResponse(status_code=400, content={"error": str(exc)})
         # The response is the ONLY copy of the plaintext token that will ever
         # exist — the store keeps a SHA-256.
         if owner:
@@ -675,6 +778,7 @@ def create_app(
         _marked = _store.computer_device_ids()
         _owners = _store.owner_sources(include_revoked=True)  # a tombstone keeps its history
         _held = _store.device_profiles()
+        _uploaders = _store.uploader_devices()
         # An operator (the global token or an owner device) sees every device. A SCOPED device sees itself:
         # a client still finds its own row (is_self, its id, its push state), and learns nothing about who
         # else is enrolled (names, platforms, last seen, the owner flag), which an approved device is
@@ -698,6 +802,9 @@ def create_app(
             "owner_source": _owners.get(d.id),
             # The profile the operator holds this device to (every run under its sessions), or None.
             "profile": _held.get(d.id),
+            # The browser extension's credential: it may upload a recording and nothing else.
+            "upload_only": d.id in _uploaders,
+            "extension_id": _uploaders.get(d.id),
         } for d in _store.list_devices() if _everyone or d.id == self_id]
 
     def _may_manage_push(request: Request, device_id: str):
@@ -1768,6 +1875,15 @@ def create_app(
                 },
             )
 
+        if gateway.lower() == "bot" and not _scope(request).unrestricted:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "operator_only",
+                    "detail": "bot sessions are owner-only",
+                },
+            )
+
         sid = f"{gateway.lower()}:{uuid.uuid4()}"
         # A device that mints a session owns it from this moment, before its
         # first message — nobody else can be handed the id in between.
@@ -1867,6 +1983,14 @@ def create_app(
                 content={"error": "message is required and must be non-empty"},
             )
 
+        from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+        if _is_bot_session(session_id) and not _scope(request).unrestricted:
+            return JSONResponse(
+                status_code=403,
+                content={"error": "operator_only", "detail": "bot sessions are owner-only"},
+            )
+
         bridge = getattr(app.state, "ws_bridge", None)
         if bridge is None or not hasattr(bridge, "dispatch_user_message"):
             return JSONResponse(
@@ -1875,6 +1999,12 @@ def create_app(
                     "error": "chat dispatch unavailable — ws_bridge not wired",
                 },
             )
+        if (
+            _is_bot_session(session_id)
+            and getattr(bridge, "bot_session_runner", None) is None
+            and getattr(app.state, "run_bot_session_turn", None) is not None
+        ):
+            bridge.bot_session_runner = app.state.run_bot_session_turn
 
         import uuid as _uuid
 
@@ -1908,6 +2038,11 @@ def create_app(
         blocks = None
         refs_raw = body.get("references")
         if refs_raw is not None:
+            if _is_bot_session(session_id):
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "file/diff/url references are not supported on bot sessions", "kind": "bad_request"},
+                )
             from prometheus.web.references import ReferenceRefused, parse_references
             from prometheus.web.slash_router import parse_slash as _parse_slash
 
@@ -2645,6 +2780,33 @@ def create_app(
         import asyncio as _asyncio
         diff = await _asyncio.to_thread(store.diff, checkpoint_id)
         return {**rec.summary(), "files_detail": rec.files_detail, "skipped_detail": rec.skipped_detail, "diff": diff}
+
+    @app.get("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/unified-diff")
+    async def get_session_checkpoint_unified_diff(
+        session_id: str,
+        checkpoint_id: str,
+        to: str | None = None,
+    ):
+        """Per-file unified diff from *checkpoint_id* to checkpoint *to* (or the live tree)."""
+        store = _checkpoints()
+        if store is None:
+            return JSONResponse({"error": "file checkpoints are not enabled on this daemon"}, status_code=503)
+        rec = store.get(checkpoint_id)
+        if rec is None or rec.session_id != session_id:
+            return JSONResponse({"error": f"no checkpoint {checkpoint_id!r} on session {session_id!r}"}, status_code=404)
+        if to is not None:
+            rec_to = store.get(to)
+            if rec_to is None or rec_to.session_id != session_id:
+                return JSONResponse({"error": f"no checkpoint {to!r} on session {session_id!r}"}, status_code=404)
+        import asyncio as _asyncio
+        from prometheus.checkpoints.store import CheckpointRefused
+
+        try:
+            return await _asyncio.to_thread(store.unified_diff, checkpoint_id, to)
+        except KeyError as exc:
+            return JSONResponse({"error": f"checkpoint not found: {exc.args[0]!r}"}, status_code=404)
+        except CheckpointRefused as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
 
     @app.post("/api/sessions/{session_id}/checkpoints/{checkpoint_id}/restore")
     async def restore_session_checkpoint(session_id: str, checkpoint_id: str, request: Request):
@@ -4120,6 +4282,26 @@ def create_app(
 
     # ── Events (SignalBus Persistence sprint) ──────────────────────
 
+    def _feed_row_visible(who: Scope, row: dict[str, Any]) -> bool:
+        """May *who* read this stored signal row? The WebSocket's rule, applied to the stored feeds.
+
+        A row that names a session goes to that session's owner. An approval row names none, yet it carries
+        another session's pending call (tool, description, extents, redacted arguments), so it goes through
+        ``SessionAccess.approval_visible`` exactly as the live frame does (GHSA-ff4g-4jxf-f2xr). Fails closed.
+        """
+        event = {"payload": row.get("payload")}
+        try:
+            if not _access.frame_visible(who, event):
+                return False
+            if row.get("signal_type") in APPROVAL_SIGNAL_TYPES:
+                return _access.approval_visible(who, event, getattr(app.state, "approval_queue", None))
+            return True
+        except Exception:
+            logger.warning("device scoping could not decide a stored %s row: withheld",
+                        row.get("signal_type"), exc_info=True)
+            return False
+
+
     @app.get("/api/events/recent")
     async def get_events_recent(
         request: Request,
@@ -4165,8 +4347,8 @@ def create_app(
         # Already shaped as the spec expects (dicts with id, timestamp,
         # signal_type, payload, source_subsystem). A device gets the rows that name
         # its sessions plus the daemon-level ones that name none, so it can come
-        # back with fewer than `limit` rows.
-        return [r for r in rows if _access.frame_visible(who, {"payload": r.get("payload")})]
+        # back with fewer than `limit` rows. An approval row is never daemon-level.
+        return [r for r in rows if _feed_row_visible(who, r)]
 
     # ── Activity feed (Polish sprint WS2) ──────────────────────────
     # Alias for /api/events/recent under the "activity" namespace. The
@@ -4186,7 +4368,7 @@ def create_app(
         # Same rule as /api/events/recent: a device's feed holds only its own sessions' events
         # and the daemon-level ones.
         who = _scope(request)
-        return [r for r in rows if _access.frame_visible(who, {"payload": r.get("payload")})]
+        return [r for r in rows if _feed_row_visible(who, r)]
 
     # ── Persona ────────────────────────────────────────────────────
 
@@ -5029,8 +5211,9 @@ def create_app(
     # Multipart upload from the browser extension: `events` + `metadata`
     # JSON strings plus `screenshot_N` JPEG parts (same field shape as the
     # old skillforge-web /api/live-upload). The deterministic DOM pipeline
-    # turns the trace into a SKILL.md persisted via SkillCreator, so the
-    # skill_created signal / Activity feed / Skills tab light up unchanged.
+    # turns the trace into a SKILL.md that is STAGED as a draft: the text of
+    # the recorded pages ends up in it, so only the owner's Accept (the
+    # skill-drafts routes below) writes skills/auto/ and serves it.
 
     import json as _lr_json
     import logging as _lr_logging
@@ -5040,6 +5223,7 @@ def create_app(
     _MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
     _MAX_SCREENSHOTS = 100
     _live_recorder_cache: dict[str, Any] = {}
+    _uploads_in_flight = [0]   # recordings being processed now: they count against max_pending_drafts
 
     def _live_recorder_service():
         """Build (once) the LiveRecorderService from daemon state + config."""
@@ -5094,12 +5278,21 @@ def create_app(
             step_verifier=verifier,
             skill_registry=getattr(app.state, "skill_registry", None),
             cua_trace_config=CuaTraceConfig.from_config(cfg),
+            draft_store=_skill_draft_store(),
         )
         _live_recorder_cache["service"] = service
         return service
 
     @app.post("/api/learning/live-upload")
     async def live_upload(request: Request):
+        # A web page may not upload (a multipart POST is a "simple" request: no preflight, so the CORS layer
+        # never gets a say). The one browser origin that may is a registered extension.
+        origin = request.headers.get("origin")
+        if origin is not None and not (origin.startswith("chrome-extension://")
+                                       and _cors_policy.allows(origin, _RECORDING_UPLOAD_PATH)):
+            return JSONResponse(status_code=400, content={
+                "error": "browser_not_allowed",
+                "detail": "a recording is uploaded by the recorder extension, not by a web page"})
         cfg = app.state.config if isinstance(app.state.config, dict) else {}
         lr_cfg = (cfg.get("learning", {}) or {}).get("live_recorder", {}) or {}
         if not lr_cfg.get("enabled", True):
@@ -5107,7 +5300,30 @@ def create_app(
                 status_code=503,
                 content={"error": "live recorder disabled (learning.live_recorder.enabled: false)"},
             )
+        # Drafts wait for the owner; a leaked upload credential must not be able to fill the disk with them. The
+        # slot is reserved here, before any await, so simultaneous uploads count each other: waiting drafts plus
+        # uploads still being processed may not pass the cap.
+        # Always capped: a value that is not a positive whole number falls back to 25 (said in the log), so a typo
+        # never turns the cap off.
+        max_pending = lr_cfg.get("max_pending_drafts", 25)
+        if not (isinstance(max_pending, int) and not isinstance(max_pending, bool) and max_pending > 0):
+            logger.warning("learning.live_recorder.max_pending_drafts=%r is not a positive whole number; using 25",
+                           max_pending)
+            max_pending = 25
+        waiting = [d for d in _skill_draft_store().list() if d.get("source") == "record_a_skill"]
+        if len(waiting) + _uploads_in_flight[0] >= max_pending:
+            return JSONResponse(status_code=429, content={
+                "error": "too_many_drafts",
+                "detail": f"{len(waiting)} recordings are waiting for the owner "
+                          f"({_uploads_in_flight[0]} more arriving); accept or reject some before uploading "
+                          f"more (learning.live_recorder.max_pending_drafts: {max_pending})"})
+        _uploads_in_flight[0] += 1
+        try:
+            return await _live_upload_body(request)
+        finally:
+            _uploads_in_flight[0] -= 1
 
+    async def _live_upload_body(request: Request):
         try:
             form = await request.form()
         except Exception as exc:  # noqa: BLE001 — malformed multipart, missing python-multipart
@@ -5164,8 +5380,19 @@ def create_app(
             result = await _live_recorder_service().handle_upload(events, metadata, screenshots)
         except Exception as exc:  # noqa: BLE001 — surface, never 500-with-traceback
             _lr_log.warning("live recorder: upload processing failed", exc_info=True)
+            who = getattr(request.state, "device_identity", None)
+            if who is not None and getattr(who, "upload_only", False):
+                # The extension's credential learns nothing of the daemon's internals; the log has the cause.
+                return JSONResponse(status_code=502, content={"error": "processing failed"})
             return JSONResponse(status_code=502, content={"error": f"processing failed: {exc}"})
 
+        if result.get("status") == "draft":
+            # Waiting for the owner: Beacon's Drafts list, and the accept route, take it from here.
+            await _emit_draft_signal("skill_draft_created", {
+                "draft_id": result.get("draft_id"),
+                "title": result.get("title"),
+                "source": "record_a_skill",
+            })
         if result.get("status") == "rejected":
             return JSONResponse(status_code=422, content=result)
         if result.get("status") == "error":
@@ -5311,7 +5538,9 @@ def create_app(
         return {"draft": sidecar, "content": content}
 
     @app.post("/api/learning/skill-drafts/{draft_id}/accept")
-    async def accept_skill_draft(draft_id: str, body: dict | None = None):
+    async def accept_skill_draft(request: Request, draft_id: str, body: dict | None = None):
+        if (refused := _refuse_browser(request)) is not None:
+            return refused
         store = _skill_draft_store()
         try:
             content, sidecar = store.get(draft_id)
@@ -5395,9 +5624,12 @@ def create_app(
                 "replaced": replaced_out}
 
     @app.post("/api/learning/skill-drafts/{draft_id}/reject")
-    async def reject_skill_draft(draft_id: str):
+    async def reject_skill_draft(request: Request, draft_id: str):
+        if (refused := _refuse_browser(request)) is not None:
+            return refused
         store = _skill_draft_store()
         try:
+            _, sidecar = store.get(draft_id)
             store.reject(draft_id)
         except ValueError:
             return JSONResponse(
@@ -5405,6 +5637,14 @@ def create_app(
             )
         except KeyError:
             return JSONResponse(status_code=404, content={"error": f"unknown draft: {draft_id}"})
+        # A rejected recording's archive (up to ~32 MB) goes too: only waiting drafts count against the cap, so
+        # otherwise every cleared queue would leave its recordings behind.
+        provenance = sidecar.get("provenance")
+        if sidecar.get("source") == "record_a_skill" and isinstance(provenance, dict):
+            try:
+                _live_recorder_service().discard_archive(provenance.get("recording_id"))
+            except Exception:  # noqa: BLE001 - the draft is already rejected; a stray archive is not an error
+                logger.warning("could not remove the archive of rejected draft %s", draft_id, exc_info=True)
         await _emit_draft_signal("skill_draft_rejected", {"draft_id": draft_id})
         return {"status": "rejected", "draft_id": draft_id}
 
@@ -5520,8 +5760,12 @@ def create_app(
         # the WS ``approval_pending`` signal returns the SAME dict, so the REST
         # list and the push frame cannot drift. Provenance of the fields lives
         # on the serializer's docstring, where it is actually used.
-        return [queue.serialize_pending(a) for a in queue.list_pending()
-                if mine is None or a.request_id in mine]
+        items = [queue.serialize_pending(a) for a in queue.list_pending()
+                 if mine is None or a.request_id in mine]
+        if mine is not None:
+            for item in items:
+                item.pop("card", None)
+        return items
 
     @app.post("/api/approvals/{request_id}/approve")
     async def approve_action(
@@ -5733,6 +5977,9 @@ def create_app(
                 "created_at": g.created_at,
                 "request_id": g.request_id,
                 "describes": g.describe(),
+                "run_mode": getattr(g, "run_mode", "attended") or "attended",
+                "applies_to_unattended": (getattr(g, "run_mode", "attended") or "attended") == "unattended",
+                **({"bot_id": g.bot_id} if getattr(g, "bot_id", None) else {}),
             }
             for g in gate.list_grants()
         ]
@@ -5796,7 +6043,10 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "unknown request"})
         if (refusal := _not_mine(request, request_id)) is not None:
             return refusal
-        return queue.serialize_pending(pending)
+        item = queue.serialize_pending(pending)
+        if _scoped_pending(request) is not None:
+            item.pop("card", None)
+        return item
 
     @app.post("/api/approvals/{request_id}/deny")
     async def deny_action(request_id: str, request: Request):
@@ -5844,6 +6094,20 @@ def create_app(
         content = body.get("content", "")
         if not session_id or not content:
             return JSONResponse(status_code=400, content={"error": "session_id and content required"})
+        from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+        if _is_bot_session(str(session_id).strip()):
+            if not _scope(request).unrestricted:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "operator_only", "detail": "bot sessions are owner-only"},
+                )
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "bot sessions must use POST /api/bots/{bot_id}/run or POST /api/chat/send",
+                },
+            )
         # Headers for named MCP servers, for THIS turn only (a caller's user-bound
         # token for its own tool server). Checked before anything runs: one that
         # cannot be delivered is refused, never dropped. Never stored or logged.
@@ -7532,6 +7796,34 @@ def create_app(
     # ── Pause everything (Beacon iOS Piece 17; web/pause_routes.py) ─────────
     register_pause_routes(app, devices=_devices_or_create)
 
+    # ── Outside-agent handoffs & per-project egress policy (Track 2, operator-only) ──
+    from prometheus.config.paths import get_data_dir as _get_data_dir
+    from prometheus.web.handoffs_routes import register_handoffs_routes
+
+    register_handoffs_routes(
+        app,
+        config_provider=lambda: config,
+        data_dir=_get_data_dir(),
+    )
+
+    # ── Blackboard protocol v0 routes (blackboard/0 §8, D22; off by default) ──
+    from prometheus.web.blackboard_routes import register_blackboard_routes
+
+    register_blackboard_routes(
+        app,
+        config_provider=lambda: config,
+        data_dir=_get_data_dir(),
+        devices_provider=_devices_or_create,
+    )
+
+    # ── Declarative Bots roster routes (WP-X.48, operator-only) ──
+    from prometheus.web.bots_routes import register_bots_routes
+
+    register_bots_routes(
+        app,
+        config_provider=lambda: config,
+    )
+
     # ── OpenAI-compatible surface (item 2, 2026-09-01) ─────────────────────
     # Registered BEFORE the static catch-all below, like every route.
     from prometheus.web.openai_api import register_openai_routes
@@ -7615,7 +7907,10 @@ def create_app(
     # One door for every node; the origin comes from the credential (permissions/origins.py).
     from prometheus.web.voice_events import register_voice_event_route
 
-    register_voice_event_route(app, config=config, devices=_devices_or_create)
+    register_voice_event_route(
+        app, config=config, devices=_devices_or_create,
+        admit=lambda request, sid: _access.mint(_scope(request), sid),
+    )
 
     # ── Git status of a conversation's work folder (capability git/1; contract: Beacon's git-status.md) ────
     # Read-only, owner only (web/route_access.py); the launcher lets the watcher hear the bridge's frames.
@@ -7636,13 +7931,17 @@ def create_app(
     # Operator only (web/route_access.py); read and control URLs stay strictly separated.
     from prometheus.web.extension_routes import register_extension_routes
 
-    register_extension_routes(
+    ext_reg = register_extension_routes(
         app,
         config=config,
         telemetry_db_path=lambda: (
             Path(getattr(telemetry, "db_path", DEFAULT_DB_PATH)) if telemetry is not None else None
         ),
     )
+    app.state.extension_registry = ext_reg
+    _ext_gate = getattr(app.state.approval_queue, "_security_gate", None)
+    if _ext_gate is not None and hasattr(_ext_gate, "attach_extension_registry"):
+        _ext_gate.attach_extension_registry(ext_reg)
 
     # ── Static files (must be last — catch-all) ─────────────────────
 

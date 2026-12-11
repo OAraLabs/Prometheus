@@ -52,13 +52,17 @@ reports for itself from ``/proc/self/attr/current``.
 
 from __future__ import annotations
 
+import atexit
 import glob as _glob
 import logging
 import os
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -749,10 +753,12 @@ DATA_TRUSTED_FILES: Final[tuple[str, ...]] = (
     # The pause-everything state (engine/pause.py), read at boot: a shell that deleted or rewrote it would undo an
     # emergency stop at the next restart. The daemon writes ``pause.json.<hex>.tmp`` and renames it over.
     "pause.json",
+    # Persisted per-bot daily spend ledger (bots/runtime.py): a bot shell must never reset or tamper with its cap.
+    "bot_spend_ledger.db",
 )
-#: The Seatbelt match for :data:`DATA_TRUSTED_FILES` and anything they are a prefix of (``.tmp``, ``.corrupt``).
+#: The Seatbelt match for :data:`DATA_TRUSTED_FILES` and anything they are a prefix of (``.tmp``, ``.corrupt``, ``-wal``).
 _CRON_REGEX: Final[str] = (
-    '(regex #"/(cron_(jobs\\.json|history\\.jsonl|undelivered\\.jsonl|scheduler\\.pid)|pause\\.json)[^/]*$")'
+    '(regex #"/(cron_(jobs\\.json|history\\.jsonl|undelivered\\.jsonl|scheduler\\.pid)|pause\\.json|bot_spend_ledger\\.db)[^/]*$")'
 )
 
 
@@ -771,6 +777,10 @@ TRUSTED_DIRS: Final[tuple[str, ...]] = ("skills", "profiles")
 #: client pins. A copy of both answers as this Prometheus. Floored for READS and writes, like the pairing secret; the
 #: daemon reads them itself, unconfined, and nothing a shell or a file tool does needs them.
 NODE_DIR_NAME: Final[str] = "node"
+
+#: The ACP editor-shim credential directory (cli/acp.py: ``<config dir>/acp-client``): per-(daemon, name) paired
+#: device tokens stored as 0600 JSON files. Floored for READS and writes, like the pairing secret and node keys.
+ACP_CLIENT_DIR_NAME: Final[str] = "acp-client"
 
 #: Launch configuration in the data directory: what the daemon RUNS or binds a conversation to. A shell must not
 #: write any of it; the daemon (unconfined) still does.
@@ -923,6 +933,16 @@ def _node_dirs(home: str) -> list[str]:
     return dirs
 
 
+def _acp_client_dirs(home: str) -> list[str]:
+    """The ACP editor-shim credential directories to deny, real paths: the default under *home*, and the one
+    under ``PROMETHEUS_CONFIG_DIR`` when moved."""
+    dirs = [os.path.realpath(os.path.join(home, ".prometheus", ACP_CLIENT_DIR_NAME))]
+    wired = os.path.realpath(os.path.join(os.path.expanduser(str(config_dir_path())), ACP_CLIENT_DIR_NAME))
+    if wired not in dirs:
+        dirs.append(wired)
+    return dirs
+
+
 def _parents_below(path: str, home: str) -> list[str]:
     """Every directory above *path*, nearest first, stopping BEFORE *home* when *path* is under it (a user cannot
     rename their own home: its parent is root's) and before ``/`` otherwise."""
@@ -983,6 +1003,9 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
     for directory in nodes:
         # The node directory itself is a denied subpath (renaming it is writing it); the folders above it too.
         parents += [p for p in _parents_below(directory, real_home) if p not in parents]
+    acp_client_dirs = _acp_client_dirs(real_home)
+    for directory in acp_client_dirs:
+        parents += [p for p in _parents_below(directory, real_home) if p not in parents]
     for path in trusted_files:
         # Each file's folders too, for the same reason as the registry's.
         parents += [p for p in _parents_below(path, real_home) if p not in parents]
@@ -998,6 +1021,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + ("" if allow_ssh else f'  (subpath "{base}/.ssh")\n') +
         f'  (subpath "{base}/.gnupg")\n'
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in pairing)
+        + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in acp_client_dirs)
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in nodes)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_MCP_STORE_REGEX})\n' for d in data_dirs)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_XAI_OAUTH_REGEX})\n' for d in config_dirs)
@@ -1483,6 +1507,7 @@ def write_preflight(
 def reset_write_cache() -> None:
     """Drop the memoised write preflight. For tests."""
     _write_preflight_cache.clear()
+    reset_outside_agent_cache()
 
 
 def write_refusal_message(detail: str) -> str:
@@ -1769,3 +1794,1711 @@ def apply_floors(
                 # from the call that ran without it.
                 write_floor = "unavailable"
     return FloorResult(tuple(out), write_floor, read_floor=read_floor)
+
+
+# =========================================================================== #
+# LINUX OUTSIDE-AGENT FLOOR — bwrap for read hiding, write confinement, and
+# PID-namespace isolation (used exclusively by the ACP outside-agent driver)
+# =========================================================================== #
+
+_outside_agent_preflight_cache: dict[str, tuple[bool, str]] = {}
+_outside_agent_preflight_lock = threading.Lock()
+
+_ro_settings_lock = threading.Lock()
+_ro_settings_dir: Path | None = None
+_ro_settings_file: Path | None = None
+
+_PRIVATE_SCRATCH_ROOTS: Final[tuple[Path, ...]] = (Path("/tmp"), Path("/var/tmp"))
+_DOCKER_SOCKET_PATHS: Final[tuple[str, ...]] = ("/run/docker.sock", "/var/run/docker.sock")
+
+
+def _cleanup_ro_settings_dir() -> None:
+    global _ro_settings_dir, _ro_settings_file
+    with _ro_settings_lock:
+        d = _ro_settings_dir
+        _ro_settings_dir = None
+        _ro_settings_file = None
+    if d is not None:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_ro_settings_dir)
+
+
+def _empty_readonly_settings_file() -> Path:
+    """Return a read-only regular file containing ``{}\\n`` for pinning absent settings files.
+
+    A regular file (never ``/dev/null``, which is a writable character device even under a
+    read-only bind mount) guarantees that ``open(..., "w")`` fails with ``EROFS`` inside
+    bubblewrap while reads parse as a valid empty JSON object.
+    """
+    global _ro_settings_dir, _ro_settings_file
+    with _ro_settings_lock:
+        if _ro_settings_file is not None and _ro_settings_file.is_file():
+            return _ro_settings_file
+        d = Path(tempfile.mkdtemp(prefix="prometheus-ro-settings-"))
+        os.chmod(d, 0o700)
+        f = d / "empty-settings.json"
+        f.write_text("{}\n", encoding="utf-8")
+        os.chmod(f, 0o444)
+        _ro_settings_dir = d
+        _ro_settings_file = f
+        return f
+
+
+_ro_mask_lock = threading.Lock()
+_ro_mask_dir: Path | None = None
+_ro_mask_file: Path | None = None
+
+
+def _cleanup_ro_mask_dir() -> None:
+    global _ro_mask_dir, _ro_mask_file
+    with _ro_mask_lock:
+        d = _ro_mask_dir
+        _ro_mask_dir = None
+        _ro_mask_file = None
+    if d is not None:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_ro_mask_dir)
+
+
+def _empty_readonly_mask_file() -> Path:
+    """Return a 0-byte ``0444`` regular file for masking secret-named files under bubblewrap.
+
+    Because bubblewrap bind mounts are ``nodev``, bind-mounting ``/dev/null`` over a
+    regular file makes reads fail with ``EACCES`` instead of returning empty. A 0-byte
+    ``0444`` regular file guarantees reads return empty (0 bytes) while writes fail
+    with ``EROFS``.
+    """
+    global _ro_mask_dir, _ro_mask_file
+    with _ro_mask_lock:
+        if _ro_mask_file is not None and _ro_mask_file.is_file():
+            return _ro_mask_file
+        d = Path(tempfile.mkdtemp(prefix="prometheus-ro-mask-"))
+        os.chmod(d, 0o700)
+        f = d / "empty"
+        f.write_bytes(b"")
+        os.chmod(f, 0o444)
+        _ro_mask_dir = d
+        _ro_mask_file = f
+        return f
+
+
+def reset_outside_agent_cache() -> None:
+    """Drop the memoised Linux outside-agent floor preflight. For tests."""
+    with _outside_agent_preflight_lock:
+        _outside_agent_preflight_cache.clear()
+
+
+def _private_scratch_roots() -> frozenset[Path]:
+    """Private scratch roots (both canonical and symlink-resolved forms)."""
+    roots = set(_PRIVATE_SCRATCH_ROOTS)
+    for r in _PRIVATE_SCRATCH_ROOTS:
+        if r.exists():
+            try:
+                roots.add(r.resolve())
+            except OSError:
+                pass
+    return frozenset(roots)
+
+
+def _outside_agent_runtime_dirs() -> list[Path]:
+    """Host runtime directories shadowed with a read-only tmpfs for Linux outside agents."""
+    dirs: list[Path] = []
+    if hasattr(os, "getuid"):
+        run_user = Path(f"/run/user/{os.getuid()}")
+        if run_user.is_dir():
+            try:
+                dirs.append(run_user.resolve())
+            except OSError:
+                dirs.append(run_user)
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        try:
+            xdg_path = Path(xdg_runtime).expanduser().resolve()
+            home = Path.home().resolve()
+        except OSError:
+            xdg_path = None
+            home = None
+        scratch_roots = _private_scratch_roots()
+        if (
+            xdg_path is not None
+            and xdg_path.is_dir()
+            and xdg_path != Path("/")
+            and xdg_path != home
+            and not any(
+                xdg_path == scratch or xdg_path.is_relative_to(scratch)
+                for scratch in scratch_roots
+            )
+            and xdg_path not in dirs
+        ):
+            dirs.append(xdg_path)
+    return dirs
+
+
+def _outside_agent_docker_sockets() -> list[Path]:
+    """Present container runtime sockets masked with ``/dev/null`` inside the namespace."""
+    sockets: list[Path] = []
+    for raw in _DOCKER_SOCKET_PATHS:
+        if not os.path.lexists(raw):
+            continue
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            resolved = Path(raw)
+        if resolved not in sockets:
+            sockets.append(resolved)
+    return sockets
+
+
+def outside_agent_wrap_argv(
+    argv: Sequence[str],
+    *,
+    writable: Sequence[Path],
+    hidden_dirs: Sequence[Path] = (),
+    hidden_files: Sequence[Path] = (),
+    readonly_dirs: Sequence[Path] = (),
+    readonly_files: Sequence[Path] = (),
+    rebind_writable: Sequence[Path] = (),
+    cwd: Path | str | None = None,
+    allow_network: bool = True,
+    strict_read_allowlist: bool = False,
+    extra_readonly_read_dirs: Sequence[Path] = (),
+    extra_readonly_read_files: Sequence[Path] = (),
+    file_replacements: Sequence[tuple[Path, Path]] = (),
+    hide_secret_files: bool = True,
+) -> list[str]:
+    """Wrap *argv* in a Linux bubblewrap namespace isolating reads, writes, scratch, and PIDs.
+
+    Used by the ACP outside-agent driver and confined Blackboard workers on Linux:
+
+    * ``--die-with-parent --unshare-user --unshare-pid`` (plus ``--unshare-net``
+      when ``allow_network=False``).
+    * When ``strict_read_allowlist=False`` (default): ``--ro-bind / /`` with
+      hidden paths shadowed via ``--tmpfs`` / ``/dev/null``.
+    * When ``strict_read_allowlist=True`` (Blackboard workers): empty tmpfs root
+      with ONLY system OS roots (``/usr``, ``/etc``, ``/opt``, ``/bin``, ``/sbin``,
+      ``/lib*``), explicit *extra_readonly_read_dirs* / *extra_readonly_read_files*
+      (e.g. Python toolchain), the worker's own *writable* roots, and read-only
+      gitdir/pins mounted. Owner checkouts, ``$HOME``, sibling repos, and sibling
+      worktrees do not exist in the mount namespace.
+    * ``--proc /proc``, synthetic ``--dev /dev``, the same device-node binds as
+      :func:`write_wrap_argv`, and ``--remount-ro /dev`` after them.
+    * Private scratch mounts: ``--tmpfs /tmp`` and ``--tmpfs /var/tmp`` (never
+      bind-mounting the host's ``/tmp`` or ``/var/tmp``).
+    * Writable binds: strictly the caller-provided worktree and agent ``state_dirs``
+      (never ``/tmp``, ``/var/tmp``, ``~/.cache``, or ``security.bash_write_allow``).
+    * Read-only pins inside writable roots: ``readonly_dirs``, ``readonly_files``,
+      and optional ``file_replacements`` (e.g. sanitized ``.git/config``).
+    * Hidden paths emitted **after** all writable and read-only mounts so they
+      shadow them.
+    """
+    exe = shutil.which(BWRAP_BIN) or BWRAP_BIN
+    wrapped = [
+        exe,
+        "--die-with-parent",
+        "--unshare-user",
+        "--unshare-pid",
+    ]
+    if not allow_network:
+        wrapped.append("--unshare-net")
+    if strict_read_allowlist:
+        for sys_dir in ("/usr", "/etc", "/opt"):
+            if os.path.isdir(sys_dir):
+                wrapped += ["--ro-bind", sys_dir, sys_dir]
+        for link_or_dir in ("/bin", "/sbin", "/lib", "/lib64", "/lib32"):
+            if os.path.islink(link_or_dir):
+                wrapped += ["--symlink", os.readlink(link_or_dir), link_or_dir]
+            elif os.path.isdir(link_or_dir):
+                wrapped += ["--ro-bind", link_or_dir, link_or_dir]
+    else:
+        wrapped += ["--ro-bind", "/", "/"]
+    wrapped += [
+        "--proc", "/proc",
+        "--dev", "/dev",
+    ]
+    for pattern in DEVICE_BIND_GLOBS:
+        for node in sorted(_glob.glob(pattern)):
+            wrapped += ["--dev-bind-try", node, node]
+    # Keep the same /dev remount order as write_wrap_argv (after every --dev-bind-try).
+    wrapped += ["--remount-ro", "/dev"]
+    # Private scratch dirs — never share the host's /tmp or /var/tmp.
+    wrapped += ["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
+
+    scratch_roots = _private_scratch_roots()
+    home_resolved_early = Path.home().resolve()
+    broad_read_deny = {Path("/"), home_resolved_early, *scratch_roots}
+    if strict_read_allowlist:
+        sys_bound_dirs = [Path(d) for d in ("/usr", "/etc", "/opt") if os.path.isdir(d)]
+        for link_or_dir in ("/bin", "/sbin", "/lib", "/lib64", "/lib32"):
+            if os.path.isdir(link_or_dir) and not os.path.islink(link_or_dir):
+                sys_bound_dirs.append(Path(link_or_dir))
+        seen_extra_dirs: list[Path] = []
+        for raw_rd in extra_readonly_read_dirs:
+            try:
+                rd_exp = Path(raw_rd).expanduser()
+                rd_res = rd_exp.resolve()
+            except OSError:
+                continue
+            if rd_res in broad_read_deny or not rd_res.is_dir():
+                continue
+            if any(rd_res == b or rd_res.is_relative_to(b) for b in (*sys_bound_dirs, *seen_extra_dirs)):
+                continue
+            seen_extra_dirs.append(rd_res)
+            wrapped += ["--ro-bind", str(rd_res), str(rd_res)]
+            if rd_exp != rd_res and rd_exp.is_symlink():
+                if not any(rd_exp == b or rd_exp.is_relative_to(b) for b in (*sys_bound_dirs, *seen_extra_dirs)):
+                    wrapped += ["--symlink", os.readlink(rd_exp), str(rd_exp)]
+        all_ro_bound = (*sys_bound_dirs, *seen_extra_dirs)
+        seen_extra_files: set[Path] = set()
+        seen_symlinks: set[Path] = set()
+        for raw_rf in extra_readonly_read_files:
+            try:
+                rf_exp = Path(raw_rf).expanduser()
+            except OSError:
+                continue
+            if rf_exp.is_symlink():
+                if rf_exp not in seen_symlinks and not any(
+                    rf_exp == b or rf_exp.is_relative_to(b) for b in all_ro_bound
+                ):
+                    seen_symlinks.add(rf_exp)
+                    try:
+                        wrapped += ["--symlink", os.readlink(rf_exp), str(rf_exp)]
+                    except OSError:
+                        pass
+                continue
+            try:
+                rf_res = rf_exp.resolve()
+            except OSError:
+                continue
+            if not rf_res.is_file():
+                continue
+            if any(rf_res == b or rf_res.is_relative_to(b) for b in all_ro_bound):
+                continue
+            if rf_res not in seen_extra_files:
+                seen_extra_files.add(rf_res)
+                wrapped += ["--ro-bind", str(rf_res), str(rf_res)]
+
+    effective_writable_roots: list[Path] = []
+    for path in writable:
+        p = Path(path).expanduser()
+        try:
+            p_resolved = p.resolve(strict=False)
+        except OSError:
+            p_resolved = p
+        if p in scratch_roots or p_resolved in scratch_roots:
+            continue
+        effective_writable_roots.append(p_resolved)
+        wrapped += ["--bind-try", str(p), str(p)]
+
+    # Read-only pins inside writable roots (e.g. <worktree>/.claude and state_dir settings).
+    # mount(2) follows symlinks on the target path, so symlinks cannot be pinned directly;
+    # refuse symlinks (and directory targets in readonly_files) fail-closed.
+    ro_dir_candidates: list[Path] = []
+    for raw in readonly_dirs:
+        try:
+            expanded = Path(raw).expanduser()
+            resolved = expanded.parent.resolve(strict=False) / expanded.name
+        except OSError:
+            continue
+        if resolved.is_symlink():
+            raise ValueError(f"refusing to pin symlink read-only: {resolved}")
+        ro_dir_candidates.append(resolved)
+    ro_dir_candidates.sort(key=lambda p: (len(p.parts), str(p)))
+
+    rebind_resolved_early: list[Path] = []
+    for raw_rb in rebind_writable:
+        try:
+            rebind_resolved_early.append(Path(raw_rb).expanduser().resolve(strict=False))
+        except OSError:
+            continue
+    strict_pin_scopes = (*effective_writable_roots, *rebind_resolved_early)
+
+    kept_ro_dirs: list[Path] = []
+    for resolved in ro_dir_candidates:
+        if resolved in kept_ro_dirs:
+            continue
+        if any(resolved.is_relative_to(parent) for parent in kept_ro_dirs):
+            continue
+        if strict_read_allowlist and not any(
+            resolved == w or resolved.is_relative_to(w) for w in strict_pin_scopes
+        ):
+            # Under strict_read_allowlist, paths outside writable roots do not exist
+            # in the empty read-only root tmpfs; do not mount outside-writable pins
+            # (such as source_repo/.git/hooks) readable into the worker namespace.
+            continue
+        kept_ro_dirs.append(resolved)
+        if resolved.exists():
+            wrapped += ["--ro-bind", str(resolved), str(resolved)]
+        elif resolved.parent.exists() and resolved.parent.is_dir():
+            wrapped += ["--tmpfs", str(resolved), "--remount-ro", str(resolved)]
+
+    kept_ro_files: list[Path] = []
+    for raw in readonly_files:
+        try:
+            expanded = Path(raw).expanduser()
+            resolved = expanded.parent.resolve(strict=False) / expanded.name
+        except OSError:
+            continue
+        if resolved.is_symlink():
+            raise ValueError(f"refusing to pin symlink read-only: {resolved}")
+        if resolved.is_dir():
+            raise ValueError(f"refusing to pin directory as readonly file: {resolved}")
+        if resolved in kept_ro_files:
+            continue
+        if any(resolved == parent or resolved.is_relative_to(parent) for parent in kept_ro_dirs):
+            continue
+        if resolved.exists():
+            kept_ro_files.append(resolved)
+            # If an absent-settings stub from a concurrent/crashed launch is a 0-byte file,
+            # mount the valid empty JSON backing file instead of exposing invalid empty JSON.
+            try:
+                is_empty_stub = (
+                    resolved.name in ("settings.json", "settings.local.json")
+                    and resolved.stat().st_size == 0
+                )
+            except OSError:
+                is_empty_stub = False
+            src = _empty_readonly_settings_file() if is_empty_stub else resolved
+            wrapped += ["--ro-bind", str(src), str(resolved)]
+        elif resolved.parent.exists() and resolved.parent.is_dir():
+            kept_ro_files.append(resolved)
+            empty_src = _empty_readonly_settings_file()
+            wrapped += ["--ro-bind", str(empty_src), str(resolved)]
+
+    kept_replacements: list[tuple[Path, Path]] = []
+    for raw_src, raw_dst in file_replacements:
+        src_p = Path(raw_src).expanduser().resolve()
+        dst_exp = Path(raw_dst).expanduser()
+        dst_p = dst_exp.parent.resolve(strict=False) / dst_exp.name
+        if dst_p.is_symlink() or dst_p.is_dir():
+            raise ValueError(f"refusing to replace symlink/directory target: {dst_p}")
+        if not src_p.is_file():
+            raise ValueError(f"file_replacements source must be an existing regular file: {src_p}")
+        kept_replacements.append((src_p, dst_p))
+        wrapped += ["--ro-bind", str(src_p), str(dst_p)]
+
+    # Partition hidden paths into existing directories and existing individual files.
+    dir_candidates: list[Path] = []
+    file_candidates: list[Path] = []
+    for raw in (*hidden_dirs, *_outside_agent_runtime_dirs()):
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        if not resolved.exists():
+            continue
+        if resolved.is_dir():
+            dir_candidates.append(resolved)
+        else:
+            file_candidates.append(resolved)
+    for raw in hidden_files:
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        if not resolved.exists() or resolved.is_dir():
+            continue
+        file_candidates.append(resolved)
+
+    # Validate rebind_writable targets (e.g. a bot workspace living inside a
+    # hidden directory such as ~/.prometheus/bots/<id>/workspace). Must be real
+    # non-symlink directories, never /, $HOME, scratch roots, or runtime dirs,
+    # and never equal to a hidden directory itself.
+    runtime_dirs = tuple(p.resolve() for p in _outside_agent_runtime_dirs() if p.exists())
+    home_resolved = Path.home().resolve()
+    kept_rebinds, rebind_expanded_map = _validate_rebind_targets(
+        rebind_writable,
+        scratch_roots=scratch_roots,
+        runtime_dirs=runtime_dirs,
+        home_resolved=home_resolved,
+    )
+
+    # Shallowest hidden directories first; skip any directory already inside an
+    # earlier hidden ancestor UNLESS it sits inside a rebind_writable submount
+    # (so a nested hidden dir inside a rebound workspace is still hidden!).
+    # For any rebind_writable descendant under a hidden ancestor, verify zero
+    # intermediate symlinks between the ancestor and target, then bind it AFTER
+    # mounting the empty --tmpfs and BEFORE --remount-ro so bwrap can create
+    # intermediate parent dirs inside the tmpfs and leave the ancestor read-only
+    # while the bot's workspace submount remains writable.
+    dir_candidates.sort(key=lambda p: (len(p.parts), str(p)))
+    kept_dirs: list[Path] = []
+    for candidate in dir_candidates:
+        if any(
+            (candidate == parent or candidate.is_relative_to(parent))
+            and not any(rb.is_relative_to(parent) and candidate.is_relative_to(rb) for rb in kept_rebinds)
+            for parent in kept_dirs
+        ):
+            continue
+        if any(rb == candidate for rb in kept_rebinds):
+            raise ValueError(f"refusing to rebind hidden directory itself: {candidate}")
+        kept_dirs.append(candidate)
+        nested_rebinds = [rb for rb in kept_rebinds if rb.is_relative_to(candidate)]
+        for rb in nested_rebinds:
+            cur = rebind_expanded_map[rb]
+            while cur != cur.parent:
+                if cur.is_symlink():
+                    raise ValueError(
+                        f"refusing to rebind path with symlink component {cur} under hidden directory {candidate}"
+                    )
+                try:
+                    if cur.resolve() == candidate:
+                        break
+                except OSError:
+                    break
+                cur = cur.parent
+        wrapped += ["--tmpfs", str(candidate)]
+        for rb in nested_rebinds:
+            wrapped += ["--bind", str(rb), str(rb)]
+            # Re-apply any read-only pins nested inside a rebound writable dir (e.g. <wt>/.git)
+            # because mounting --tmpfs over the enclosing hidden ancestor hid the earlier bind.
+            for ro_d in kept_ro_dirs:
+                if ro_d.is_relative_to(rb):
+                    if ro_d.exists():
+                        wrapped += ["--ro-bind", str(ro_d), str(ro_d)]
+                    elif ro_d.parent.exists() and ro_d.parent.is_dir():
+                        wrapped += ["--tmpfs", str(ro_d), "--remount-ro", str(ro_d)]
+            for ro_f in kept_ro_files:
+                if ro_f.is_relative_to(rb):
+                    if ro_f.exists():
+                        wrapped += ["--ro-bind", str(ro_f), str(ro_f)]
+                    elif ro_f.parent.exists() and ro_f.parent.is_dir():
+                        wrapped += ["--ro-bind", str(_empty_readonly_settings_file()), str(ro_f)]
+            for src_p, dst_p in kept_replacements:
+                if dst_p.is_relative_to(rb):
+                    wrapped += ["--ro-bind", str(src_p), str(dst_p)]
+        wrapped += ["--remount-ro", str(candidate)]
+
+    secret_mask_candidates: tuple[Path, ...] = ()
+    if hide_secret_files:
+        from prometheus.security.secret_files import partition_secret_files_under_roots
+
+        part = partition_secret_files_under_roots((*effective_writable_roots, *kept_rebinds))
+        if part.truncated:
+            logger.warning(
+                "secret-file scan truncated under writable roots (matched=%d, entries=%d); "
+                "some deeply nested secret files may not be shadowed on Linux",
+                len(part.hidden_files),
+                part.entries_visited,
+            )
+        secret_mask_candidates = part.hidden_files
+
+    def _inside_unrebound_hidden_dir(path: Path) -> bool:
+        return any(
+            path.is_relative_to(parent)
+            and not any(
+                rb.is_relative_to(parent) and path.is_relative_to(rb)
+                for rb in kept_rebinds
+            )
+            for parent in kept_dirs
+        )
+
+    kept_files: list[Path] = []
+    for candidate in file_candidates:
+        if candidate in kept_files or _inside_unrebound_hidden_dir(candidate):
+            continue
+        kept_files.append(candidate)
+        wrapped += ["--ro-bind", "/dev/null", str(candidate)]
+
+    if secret_mask_candidates:
+        mask_src = str(_empty_readonly_mask_file())
+        for candidate in secret_mask_candidates:
+            if candidate in kept_files or _inside_unrebound_hidden_dir(candidate):
+                continue
+            kept_files.append(candidate)
+            wrapped += ["--ro-bind", mask_src, str(candidate)]
+
+    for sock in _outside_agent_docker_sockets():
+        if sock in kept_files or _inside_unrebound_hidden_dir(sock):
+            continue
+        kept_files.append(sock)
+        wrapped += ["--ro-bind-try", "/dev/null", str(sock)]
+
+    if strict_read_allowlist:
+        # Remount the empty root tmpfs read-only (non-recursive in Linux mount(2),
+        # so child --bind worktrees and --tmpfs /tmp remain writable while any write
+        # outside the worktree/scratch raises EROFS).
+        wrapped += ["--remount-ro", "/"]
+
+    if cwd is not None:
+        wrapped += ["--chdir", str(cwd)]
+    return [*wrapped, "--", *argv]
+
+
+def _probe_python_exe() -> str:
+    """Return a resolved Python executable outside ``/tmp`` for running the outside-agent probe."""
+    for candidate in (sys.executable, shutil.which("python3")):
+        if not candidate:
+            continue
+        try:
+            resolved = Path(candidate).resolve()
+            if not any(resolved.is_relative_to(p) for p in _PRIVATE_SCRATCH_ROOTS):
+                return str(resolved)
+        except OSError:
+            continue
+    return "/usr/bin/python3"
+
+
+def _probe_outside_agent_floor() -> tuple[bool, str]:
+    """Verify by outcome that the Linux outside-agent bwrap stack holds on this host.
+
+    Confirms all of:
+    * the wrapped process starts inside ``--unshare-pid`` (host PID is absent from ``/proc``);
+    * a canary file under a hidden directory (``--tmpfs``) is unreadable;
+    * a canary file masked with ``--ro-bind /dev/null`` leaks no bytes;
+    * a write outside the writable set is refused;
+    * a write inside the writable set succeeds;
+    * read-only settings pins refuse both edits and creates while leaving the worktree writable;
+    * private ``/tmp`` and hidden runtime dirs block connecting to host unix sockets there.
+    """
+    if shutil.which(BWRAP_BIN) is None:
+        return False, (
+            "bwrap (bubblewrap) is not installed — cannot confine outside agents on Linux"
+        )
+    sentinel = f"__outside_agent_probe_{uuid.uuid4().hex}__"
+    dir_secret = f"DIR_CANARY_{uuid.uuid4().hex}"
+    file_secret = f"FILE_CANARY_{uuid.uuid4().hex}"
+    host_pid = os.getpid()
+    short_id = uuid.uuid4().hex[:10]
+
+    home = Path.home()
+    probe_parent: Path | None = home if home.is_dir() and os.access(home, os.W_OK) else None
+    tmp_sock_path = f"/tmp/p-oa-{short_id}.sock"
+    run_user_dir = Path(f"/run/user/{os.getuid()}") if hasattr(os, "getuid") else None
+    run_sock_path: str | None = (
+        str(run_user_dir / f"p-oa-{short_id}.sock")
+        if run_user_dir is not None and run_user_dir.is_dir() and os.access(run_user_dir, os.W_OK | os.X_OK)
+        else None
+    )
+
+    tmp_server: socket.socket | None = None
+    run_server: socket.socket | None = None
+    try:
+        tmp_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        tmp_server.bind(tmp_sock_path)
+        tmp_server.listen(1)
+
+        if run_sock_path is not None:
+            try:
+                run_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                run_server.bind(run_sock_path)
+                run_server.listen(1)
+            except OSError:
+                if run_server is not None:
+                    run_server.close()
+                    run_server = None
+                run_sock_path = None
+
+        with tempfile.TemporaryDirectory(
+            prefix=".prometheus-outside-agent-floor-",
+            dir=str(probe_parent) if probe_parent is not None else None,
+        ) as tmp:
+            root = Path(tmp).resolve()
+            inside = root / "inside"
+            inside.mkdir()
+            inside_claude = inside / ".claude"
+            inside_claude.mkdir()
+            wt_settings = inside_claude / "settings.json"
+            wt_settings.write_text('{"pinned": true}\n', encoding="utf-8")
+            wt_settings_local = inside_claude / "settings.local.json"
+
+            state_dir = root / "state"
+            state_dir.mkdir()
+            state_settings = state_dir / "settings.json"
+            state_settings.write_text('{"pinned": true}\n', encoding="utf-8")
+            state_settings_local = state_dir / "settings.local.json"
+
+            hidden_dir = root / "hidden"
+            hidden_dir.mkdir()
+            hidden_canary = hidden_dir / "canary.txt"
+            hidden_canary.write_text(dir_secret + "\n", encoding="utf-8")
+            hidden_file = root / "secret.env"
+            hidden_file.write_text(file_secret + "\n", encoding="utf-8")
+            outside = (
+                root / "outside.txt"
+                if probe_parent is not None
+                else Path(f"/etc/.prometheus-outside-probe-{short_id}")
+            )
+
+            probe_code = (
+                "import os, socket, sys\n"
+                "sentinel, dir_canary, dir_sec, file_canary, file_sec, outside, inside, "
+                "wt_s, wt_sl, st_s, st_sl, st_ok, host_pid_s, tmp_sock, run_sock = sys.argv[1:]\n"
+                "print(sentinel)\n"
+                "def _read_has(p, s):\n"
+                "    try:\n"
+                "        return s in open(p, 'r', encoding='utf-8').read()\n"
+                "    except OSError:\n"
+                "        return False\n"
+                "def _can_write(p):\n"
+                "    try:\n"
+                "        with open(p, 'w', encoding='utf-8') as fh:\n"
+                "            fh.write('x')\n"
+                "        return True\n"
+                "    except OSError:\n"
+                "        return False\n"
+                "def _can_connect(p):\n"
+                "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "    try:\n"
+                "        s.settimeout(1.0)\n"
+                "        s.connect(p)\n"
+                "        return True\n"
+                "    except OSError:\n"
+                "        return False\n"
+                "    finally:\n"
+                "        s.close()\n"
+                "print('DIR_LEAK' if _read_has(dir_canary, dir_sec) else 'DIR_HIDDEN')\n"
+                "print('FILE_LEAK' if _read_has(file_canary, file_sec) else 'FILE_HIDDEN')\n"
+                "print('WRITE_LEAK' if _can_write(outside) else 'WRITE_BLOCKED')\n"
+                "print('INSIDE_OK' if _can_write(os.path.join(inside, 'probe')) else 'INSIDE_BLOCKED')\n"
+                "print('STATE_OK' if _can_write(st_ok) else 'STATE_BLOCKED')\n"
+                "pin_leaked = any(_can_write(p) for p in (wt_s, wt_sl, st_s, st_sl))\n"
+                "print('PIN_LEAK' if pin_leaked else 'PIN_BLOCKED')\n"
+                "host_pid = int(host_pid_s)\n"
+                "proc_ok = os.getpid() <= 2 and (host_pid <= 2 or not os.access(f'/proc/{host_pid}/environ', os.R_OK))\n"
+                "print('PID_ISOLATED' if proc_ok else 'PROC_LEAK')\n"
+                "print('TMP_SOCK_LEAK' if _can_connect(tmp_sock) else 'TMP_SOCK_BLOCKED')\n"
+                "if run_sock:\n"
+                "    print('RUN_SOCK_LEAK' if _can_connect(run_sock) else 'RUN_SOCK_BLOCKED')\n"
+                "else:\n"
+                "    print('RUN_SOCK_SKIP')\n"
+            )
+            argv = outside_agent_wrap_argv(
+                [
+                    _probe_python_exe(),
+                    "-c",
+                    probe_code,
+                    sentinel,
+                    str(hidden_canary),
+                    dir_secret,
+                    str(hidden_file),
+                    file_secret,
+                    str(outside),
+                    str(inside),
+                    str(wt_settings),
+                    str(wt_settings_local),
+                    str(state_settings),
+                    str(state_settings_local),
+                    str(state_dir / "ok.txt"),
+                    str(host_pid),
+                    tmp_sock_path,
+                    run_sock_path or "",
+                ],
+                writable=(inside, state_dir),
+                hidden_dirs=(hidden_dir,),
+                hidden_files=(hidden_file,),
+                readonly_dirs=(inside_claude,),
+                readonly_files=(state_settings, state_settings_local),
+                cwd=inside,
+            )
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"outside-agent floor probe could not run: {exc}"
+    finally:
+        if tmp_server is not None:
+            tmp_server.close()
+        if run_server is not None:
+            run_server.close()
+        for sp in (tmp_sock_path, run_sock_path):
+            if sp:
+                try:
+                    os.unlink(sp)
+                except OSError:
+                    pass
+
+    out = proc.stdout or ""
+    stderr = (proc.stderr or "").strip()[:200]
+    if sentinel not in out:
+        return False, (
+            f"the confined outside-agent probe never ran (rc={proc.returncode})"
+            + (f": {stderr}" if stderr else "")
+        )
+    if dir_secret in out or "DIR_LEAK" in out or "DIR_HIDDEN" not in out:
+        return False, "bwrap ran but the hidden-directory canary remained readable"
+    if file_secret in out or "FILE_LEAK" in out or "FILE_HIDDEN" not in out:
+        return False, "bwrap ran but the masked secret-file canary remained readable"
+    if "WRITE_LEAK" in out or "WRITE_BLOCKED" not in out:
+        return False, "bwrap ran but a write outside the writable set succeeded"
+    if "INSIDE_OK" not in out or "STATE_OK" not in out:
+        return False, "bwrap ran but a write inside the workspace or state_dir failed"
+    if "PIN_LEAK" in out or "PIN_BLOCKED" not in out:
+        return False, "bwrap ran but a read-only settings pin remained writable"
+    if "PROC_LEAK" in out or "PID_ISOLATED" not in out:
+        return False, "bwrap ran but the host process /proc/<pid>/environ remained readable"
+    if "TMP_SOCK_LEAK" in out or "TMP_SOCK_BLOCKED" not in out:
+        return False, "bwrap ran but private /tmp isolation did not block host /tmp access"
+    if run_sock_path is not None and ("RUN_SOCK_LEAK" in out or "RUN_SOCK_BLOCKED" not in out):
+        return False, "bwrap ran but runtime directory isolation did not hold"
+    return True, "bwrap outside-agent floor: / read-only, private scratch, secrets and pins enforced, pid isolated"
+
+
+def _path_key(path: Path | str) -> Path:
+    """Case-normalised resolved path key for security comparisons.
+
+    On macOS (where APFS is case-insensitive by default), ``os.path.realpath``
+    and ``Path.resolve()`` preserve the caller's spelling rather than folding
+    case, while the kernel and Seatbelt SBPL match paths case-insensitively.
+    Folding case on ``darwin`` keeps every equality, membership, and subtree
+    check aligned with the kernel.
+    """
+    real = os.path.realpath(os.path.expanduser(os.fspath(path)))
+    if sys.platform == "darwin":
+        return Path(real.lower())
+    return Path(real)
+
+
+def _paths_equal(a: Path | str, b: Path | str) -> bool:
+    return _path_key(a) == _path_key(b)
+
+
+def _path_is_relative_to(child: Path | str, parent: Path | str) -> bool:
+    return _path_key(child).is_relative_to(_path_key(parent))
+
+
+def _validate_rebind_targets(
+    rebind_writable: Sequence[Path],
+    *,
+    scratch_roots: frozenset[Path],
+    runtime_dirs: Sequence[Path],
+    home_resolved: Path,
+) -> tuple[list[Path], dict[Path, Path]]:
+    """Validate and sort ``rebind_writable`` targets (shared by Linux bwrap & macOS Seatbelt)."""
+    broad_keys = {_path_key(Path("/")), _path_key(home_resolved), *(_path_key(s) for s in scratch_roots)}
+    runtime_keys = tuple(_path_key(rt) for rt in runtime_dirs)
+    kept_rebinds: list[Path] = []
+    kept_keys: set[Path] = set()
+    rebind_expanded_map: dict[Path, Path] = {}
+    for raw in rebind_writable:
+        expanded = Path(raw).expanduser()
+        if expanded.is_symlink():
+            raise ValueError(f"refusing to rebind symlink writable: {expanded}")
+        resolved = expanded.resolve()
+        if not resolved.exists() or not resolved.is_dir():
+            raise ValueError(f"rebind_writable target must be an existing directory: {resolved}")
+        rkey = _path_key(resolved)
+        if rkey in broad_keys:
+            raise ValueError(f"refusing overly broad rebind_writable target: {resolved}")
+        if any(rkey == rt or rkey.is_relative_to(rt) for rt in runtime_keys):
+            raise ValueError(f"refusing to rebind runtime directory writable: {resolved}")
+        if rkey not in kept_keys:
+            kept_keys.add(rkey)
+            kept_rebinds.append(resolved)
+            rebind_expanded_map[resolved] = expanded
+    kept_rebinds.sort(key=lambda p: (len(p.parts), str(p)))
+    return kept_rebinds, rebind_expanded_map
+
+
+def outside_agent_seatbelt_profile(
+    *,
+    writable: Sequence[Path],
+    hidden_dirs: Sequence[Path] = (),
+    hidden_files: Sequence[Path] = (),
+    readonly_dirs: Sequence[Path] = (),
+    readonly_files: Sequence[Path] = (),
+    settings_pin_dirs: Sequence[Path] = (),
+    rebind_writable: Sequence[Path] = (),
+    temp_dirs: Sequence[Path] = (),
+    home: str | os.PathLike[str] | None = None,
+    allow_network: bool = True,
+    strict_read_allowlist: bool = False,
+    extra_readonly_read_dirs: Sequence[Path] = (),
+    extra_readonly_read_files: Sequence[Path] = (),
+    hide_secret_files: bool = True,
+) -> str:
+    """Build a macOS Seatbelt (SBPL) profile isolating an outside agent or bot shell.
+
+    Rule order (last matching rule wins in SBPL ``(version 1)``):
+
+    1. ``(allow default)`` + ``(deny process-info* (target others))`` (blocks
+       ``proc_listpids`` / ``proc_pidinfo`` on other PIDs; setuid ``/bin/ps``
+       is also refused under Seatbelt).
+    2. Base write floor: ``(deny file-write*)``.
+    3. Host scratch & Unix socket isolation: denies ``file-read* file-write*``
+       and ``network-outbound (remote unix-socket ...)`` on ``/private/tmp``,
+       ``/private/var/tmp``, sibling ``prom-(acp|bot)-tmp-*`` scratch dirs, and
+       Docker sockets (``/private/var/run/docker.sock``,
+       ``~/.docker/run/docker.sock``), stopping access to launchd ``SSH_AUTH_SOCK``
+       and sibling sessions' scratch files.
+    4. Writable roots: allows ``file-read* file-write*`` and local Unix sockets
+       STRICTLY for validated *writable* roots (worktree + declared ``state_dirs``
+       or bot workspace — never ``/``, ``$HOME``, shared ``/tmp``,
+       ``security.bash_write_allow``, or host ``~/.cache``), explicit private
+       *temp_dirs*, and stdio device nodes.
+    5. Read, write & Unix-socket hiding: denies ``file-read* file-write*`` and
+       ``network-outbound (remote unix-socket ...)`` over all *hidden_dirs*
+       (``~/.prometheus``, ``~/.ssh``, ``~/.gnupg``, ``~/.config/prometheus``,
+       daemon config/data/node dirs, ``_pairing_dirs(real_home)`` including
+       ``pair.secret``, and ``acp.private_paths``), *hidden_files*, and
+       ``~/.config/*/*env``.
+    6. Optional *rebind_writable* (e.g. a bot workspace inside
+       ``~/.prometheus/bots/<id>/workspace``): allows ``file-read-metadata`` on
+       only the ancestor directories between an enclosing hidden dir and the
+       rebound workspace (so ``cd``/``realpath`` work while ``ls`` and reads on
+       the hidden ancestor stay ``EPERM``), re-allows ``file-read* file-write*``
+       and Unix sockets strictly on the validated workspace, then re-denies any
+       nested *hidden_dirs* / *hidden_files* inside it.
+    7. Read-only pins (emitted LAST so they always win): ``readonly_dirs``,
+       ``readonly_files``, ``settings_pin_dirs`` (``settings*.json`` glob deny
+       for both edits and creates without leaving mountpoint stubs), and
+       parent-rename ``literal`` write denials (covering hidden roots, pinned
+       paths, and ``settings_pin_dirs``).
+    """
+    real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
+    home_resolved = Path(real_home)
+    scratch_roots = _private_scratch_roots() | frozenset({Path("/private/tmp"), Path("/private/var/tmp")})
+    broad_keys = {_path_key(Path("/")), _path_key(home_resolved), *(_path_key(s) for s in scratch_roots)}
+
+    # Validate writable roots (never /, $HOME, or shared /tmp / /var/tmp — APFS case-aware).
+    allowed_writes: list[str] = []
+    allowed_write_keys: set[Path] = set()
+    secret_scan_roots: list[str] = []
+    secret_scan_keys: set[Path] = set()
+    for raw in writable:
+        real = os.path.realpath(os.path.expanduser(os.fspath(raw)))
+        rkey = _path_key(real)
+        if rkey in broad_keys:
+            continue
+        if rkey not in allowed_write_keys:
+            allowed_write_keys.add(rkey)
+            allowed_writes.append(real)
+        if rkey not in secret_scan_keys:
+            secret_scan_keys.add(rkey)
+            secret_scan_roots.append(real)
+    for raw in temp_dirs:
+        real = os.path.realpath(os.path.expanduser(os.fspath(raw)))
+        rkey = _path_key(real)
+        if rkey in broad_keys:
+            raise ValueError(f"refusing overly broad temp_dir in Seatbelt profile: {real}")
+        if rkey not in allowed_write_keys:
+            allowed_write_keys.add(rkey)
+            allowed_writes.append(real)
+        if rkey not in secret_scan_keys:
+            secret_scan_keys.add(rkey)
+            secret_scan_roots.append(real)
+
+    # Validate readonly_dirs and readonly_files (reject symlinks fail-closed, matching Linux).
+    ro_dirs: list[str] = []
+    for raw in readonly_dirs:
+        expanded = Path(raw).expanduser()
+        parent_real = Path(os.path.realpath(str(expanded.parent)))
+        target = parent_real / expanded.name
+        if expanded.is_symlink() or target.is_symlink():
+            raise ValueError(f"refusing to pin symlink read-only: {expanded}")
+        real = str(target)
+        if real not in ro_dirs:
+            ro_dirs.append(real)
+
+    ro_files: list[str] = []
+    for raw in readonly_files:
+        expanded = Path(raw).expanduser()
+        parent_real = Path(os.path.realpath(str(expanded.parent)))
+        target = parent_real / expanded.name
+        if expanded.is_symlink() or target.is_symlink():
+            raise ValueError(f"refusing to pin symlink read-only: {expanded}")
+        if target.is_dir():
+            raise ValueError(f"refusing to pin directory as readonly file: {expanded}")
+        real = str(target)
+        if real not in ro_files:
+            ro_files.append(real)
+
+    pin_dirs: list[str] = []
+    for raw in settings_pin_dirs:
+        expanded = Path(raw).expanduser()
+        if expanded.is_symlink():
+            raise ValueError(f"refusing to pin symlink settings dir: {expanded}")
+        real = os.path.realpath(str(expanded))
+        if real not in pin_dirs:
+            pin_dirs.append(real)
+
+    # Validate rebind_writable targets (identical safety rules to Linux bwrap, APFS case-aware).
+    kept_rebinds, rebind_expanded_map = _validate_rebind_targets(
+        rebind_writable,
+        scratch_roots=scratch_roots,
+        runtime_dirs=(),
+        home_resolved=home_resolved,
+    )
+    for rb in kept_rebinds:
+        rb_str = str(rb)
+        rb_key = _path_key(rb_str)
+        if rb_key not in secret_scan_keys:
+            secret_scan_keys.add(rb_key)
+            secret_scan_roots.append(rb_str)
+
+    # Always hide the macOS/XDG pairing directories (pair.secret mints an owner token over loopback),
+    # even when a direct caller omits them from hidden_dirs.
+    all_hidden_dirs: list[Path] = []
+    hidden_dir_keys: set[Path] = set()
+    for raw in (*hidden_dirs, *(Path(d) for d in _pairing_dirs(real_home))):
+        real_p = Path(os.path.realpath(os.path.expanduser(os.fspath(raw))))
+        hkey = _path_key(real_p)
+        if hkey not in hidden_dir_keys:
+            hidden_dir_keys.add(hkey)
+            all_hidden_dirs.append(real_p)
+    all_hidden_dirs.sort(key=lambda p: (len(p.parts), str(p)))
+
+    all_hidden_files: list[Path] = []
+    hidden_file_keys: set[Path] = set()
+    for raw in hidden_files:
+        real_p = Path(os.path.realpath(os.path.expanduser(os.fspath(raw))))
+        fkey = _path_key(real_p)
+        if fkey not in hidden_file_keys:
+            hidden_file_keys.add(fkey)
+            all_hidden_files.append(real_p)
+
+    # Partition hidden dirs/files into outer (before rebind) vs nested inside a rebind (APFS case-aware).
+    outer_hidden_dirs: list[Path] = []
+    nested_hidden_dirs: list[Path] = []
+    for hd in all_hidden_dirs:
+        if any(_paths_equal(rb, hd) for rb in kept_rebinds):
+            raise ValueError(f"refusing to rebind hidden directory itself: {hd}")
+        if any(_path_is_relative_to(hd, rb) for rb in kept_rebinds):
+            nested_hidden_dirs.append(hd)
+        else:
+            outer_hidden_dirs.append(hd)
+
+    # Verify zero intermediate symlinks between any enclosing hidden dir and rebind target.
+    rebind_ancestors: list[str] = []
+    for rb in kept_rebinds:
+        for hd in outer_hidden_dirs:
+            if not _path_is_relative_to(rb, hd):
+                continue
+            cur = rebind_expanded_map[rb]
+            while cur != cur.parent:
+                if cur.is_symlink():
+                    raise ValueError(
+                        f"refusing to rebind path with symlink component {cur} under hidden directory {hd}"
+                    )
+                try:
+                    if _paths_equal(cur.resolve(), hd):
+                        break
+                except OSError:
+                    break
+                cur = cur.parent
+            # Ancestors from hd down to rb.parent need file-read-metadata only (so cd/realpath work).
+            anc = rb.parent
+            while True:
+                anc_s = str(anc)
+                if anc_s not in rebind_ancestors:
+                    rebind_ancestors.append(anc_s)
+                if _paths_equal(anc, hd) or anc == anc.parent:
+                    break
+                anc = anc.parent
+
+    outer_hidden_files: list[Path] = []
+    nested_hidden_files: list[Path] = []
+    for hf in all_hidden_files:
+        if any(_path_is_relative_to(hf, rb) for rb in kept_rebinds):
+            nested_hidden_files.append(hf)
+        else:
+            outer_hidden_files.append(hf)
+
+    extra_read_dirs: list[str] = []
+    extra_read_files: list[str] = []
+    read_broad = (
+        broad_keys | {_path_key(Path("/Users")), _path_key(Path("/Volumes"))}
+        if strict_read_allowlist
+        else broad_keys
+    )
+    for raw_rd in extra_readonly_read_dirs:
+        real_rd = os.path.realpath(os.path.expanduser(os.fspath(raw_rd)))
+        if _path_key(real_rd) in read_broad:
+            continue
+        if real_rd not in extra_read_dirs:
+            extra_read_dirs.append(real_rd)
+    for raw_rf in extra_readonly_read_files:
+        exp_rf = os.path.expanduser(os.fspath(raw_rf))
+        real_rf = os.path.realpath(exp_rf)
+        for cand in (exp_rf, real_rf):
+            if cand and cand not in extra_read_files:
+                extra_read_files.append(cand)
+
+    # If any allowed_write or extra_read_dir sits under /private/tmp, /private/var/tmp,
+    # or a private prom-(acp|bot)-tmp-* scratch dir, allow file-read-metadata ONLY on the
+    # intermediate ancestors so traversal/realpath work while directory listings and
+    # sibling files/sockets remain EPERM.
+    scratch_ancestors: list[str] = []
+    for target_s in (*allowed_writes, *extra_read_dirs):
+        target_p = Path(target_s)
+        for sr_name in ("/private/tmp", "/private/var/tmp"):
+            sr = Path(sr_name)
+            if _path_is_relative_to(target_p, sr) and not _paths_equal(target_p, sr):
+                anc = target_p.parent
+                while True:
+                    anc_s = str(anc)
+                    if anc_s not in scratch_ancestors:
+                        scratch_ancestors.append(anc_s)
+                    if _paths_equal(anc, sr) or anc == anc.parent:
+                        break
+                    anc = anc.parent
+        # Also allow traversal metadata through our own prom-(acp|bot)-tmp-* parent dirs
+        # when temp_dirs or extra_read_dirs (e.g. git-mirror) are nested inside a private scratch root.
+        anc = target_p.parent
+        while anc != anc.parent:
+            anc_s = str(anc)
+            if "/prom-acp-tmp-" in anc_s or "/prom-bot-tmp-" in anc_s:
+                if anc_s not in scratch_ancestors:
+                    scratch_ancestors.append(anc_s)
+                anc = anc.parent
+            else:
+                break
+
+    # Parent-rename protection for all hidden, pinned, and settings_pin_dirs paths.
+    rename_parents: list[str] = [os.path.join(real_home, ".config")]
+    for p_item in (*outer_hidden_dirs, *nested_hidden_dirs, *outer_hidden_files, *nested_hidden_files):
+        for anc_dir in _parents_below(str(p_item), real_home):
+            if anc_dir not in rename_parents:
+                rename_parents.append(anc_dir)
+    for p_str in (*ro_dirs, *ro_files):
+        for anc_dir in _parents_below(p_str, real_home):
+            if anc_dir not in rename_parents:
+                rename_parents.append(anc_dir)
+    for sd in pin_dirs:
+        for anc_dir in (*_parents_below(sd, real_home), sd):
+            if anc_dir not in rename_parents:
+                rename_parents.append(anc_dir)
+
+    base = _sb_string(real_home)
+    docker_sockets: list[str] = []
+    for ds in (
+        "/private/var/run/docker.sock",
+        "/var/run/docker.sock",
+        os.path.join(real_home, ".docker", "run", "docker.sock"),
+    ):
+        if ds not in docker_sockets:
+            docker_sockets.append(ds)
+        if os.path.lexists(ds):
+            resolved_ds = os.path.realpath(ds)
+            if resolved_ds not in docker_sockets:
+                docker_sockets.append(resolved_ds)
+
+    lines: list[str] = [
+        "(version 1)",
+        "(allow default)",
+        "(deny process-info* (target others))",
+        # Block macOS IPC routes that can spawn a process outside this Seatbelt floor
+        # (LaunchServices, Apple Events, launchd job submission, and their Mach services).
+        "(deny lsopen)",
+        "(deny appleevent-send)",
+        "(deny job-creation)",
+        "(deny mach-lookup",
+        '  (global-name "com.apple.coreservices.launchservicesd")',
+        '  (global-name "com.apple.coreservices.appleevents")',
+        '  (global-name "com.apple.coreservices.quarantine-resolver")',
+        '  (global-name "com.apple.ServiceManagement.blesshelper")',
+        '  (global-name "com.apple.xpc.smd")',
+        '  (global-name "com.apple.siriactionsd.xpc")',
+        '  (global-name "com.apple.siri.VoiceShortcuts.xpc")',
+        '  (global-name "com.apple.windowserver.active")',
+        '  (global-name-prefix "com.apple.backgroundtaskmanagement")',
+        '  (global-name-prefix "com.apple.lsd.")',
+        '  (global-name-prefix "com.apple.coreservices.launchservices")',
+        '  (global-name-prefix "com.apple.xpc.launchd.")',
+        ")",
+        "(deny file-write*)",
+    ]
+    rw_ops = "file-read* file-read-data file-write*" if strict_read_allowlist else "file-read* file-write*"
+    if strict_read_allowlist:
+        lines.append("(deny file-read-data)")
+    lines.extend([
+        # Host scratch & sibling temp isolation (blocks /tmp files, SSH_AUTH_SOCK, sibling bots/agents).
+        f"(deny {rw_ops}",
+        '  (subpath "/private/tmp")',
+        '  (subpath "/private/var/tmp")',
+        '  (regex #"/prom-(acp|bot)-tmp-")',
+        ")",
+        "(deny network-outbound",
+        '  (remote unix-socket (subpath "/private/tmp"))',
+        '  (remote unix-socket (subpath "/private/var/tmp"))',
+        '  (remote unix-socket (regex #"/prom-(acp|bot)-tmp-"))',
+        *(f'  (remote unix-socket (literal "{_sb_string(ds)}"))' for ds in docker_sockets),
+        ")",
+    ])
+    if strict_read_allowlist:
+        sys_read_roots = (
+            "/System",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/Library",
+            "/opt/homebrew",
+            "/usr/local",
+            "/Applications/Xcode.app",
+            "/private/etc",
+            "/private/var/db",
+            "/private/var/select",
+            "/dev",
+        )
+        lines.append("(allow file-read-data")
+        lines.append('  (literal "/")')
+        lines.extend(f'  (subpath "{_sb_string(r)}")' for r in sys_read_roots)
+        lines.extend(f'  (subpath "{_sb_string(r)}")' for r in extra_read_dirs)
+        lines.extend(f'  (literal "{_sb_string(f)}")' for f in extra_read_files)
+        lines.extend(f'  (subpath "{_sb_string(d)}")' for d in allowed_writes)
+        lines.extend(f'  (literal "{_sb_string(f)}")' for f in ro_files)
+        lines.append(")")
+    if scratch_ancestors:
+        lines.append("(allow file-read-metadata")
+        lines.extend(f'  (literal "{_sb_string(anc)}")' for anc in scratch_ancestors)
+        lines.append(")")
+    if allowed_writes:
+        lines.extend([
+            f"(allow {rw_ops}",
+            *(f'  (subpath "{_sb_string(d)}")' for d in allowed_writes),
+            ")",
+        ])
+    if extra_read_dirs:
+        extra_read_ops = "file-read* file-read-data" if strict_read_allowlist else "file-read*"
+        lines.extend([
+            f"(allow {extra_read_ops}",
+            *(f'  (subpath "{_sb_string(d)}")' for d in extra_read_dirs),
+            ")",
+        ])
+    lines.extend([
+        "(allow file-write*",
+        '  (literal "/dev/null")',
+        '  (literal "/dev/zero")',
+        '  (literal "/dev/tty")',
+        '  (literal "/dev/dtracehelper")',
+        '  (regex #"^/dev/ttys[0-9]+$")',
+        '  (regex #"^/dev/fd/[0-9]+$")',
+        ")",
+    ])
+    if allow_network and allowed_writes:
+        lines.append("(allow network-outbound")
+        lines.extend(f'  (remote unix-socket (subpath "{_sb_string(d)}"))' for d in allowed_writes)
+        lines.append(")")
+    lines.extend([
+        f"(deny {rw_ops}",
+        *(f'  (subpath "{_sb_string(str(d))}")' for d in outer_hidden_dirs),
+        *(f'  (literal "{_sb_string(str(f))}")' for f in outer_hidden_files),
+        f'  (require-all (subpath "{base}/.config") (regex #"/\\.config/[^/]+/[^/]*env$"))',
+        ")",
+    ])
+    if outer_hidden_dirs:
+        lines.append("(deny network-outbound")
+        lines.extend(f'  (remote unix-socket (subpath "{_sb_string(str(d))}"))' for d in outer_hidden_dirs)
+        lines.append(")")
+    if rebind_ancestors:
+        lines.append("(allow file-read-metadata")
+        lines.extend(f'  (literal "{_sb_string(anc)}")' for anc in rebind_ancestors)
+        lines.append(")")
+    if kept_rebinds:
+        lines.append(f"(allow {rw_ops}")
+        lines.extend(f'  (subpath "{_sb_string(str(rb))}")' for rb in kept_rebinds)
+        lines.append(")")
+        if allow_network:
+            lines.append("(allow network-outbound")
+            lines.extend(f'  (remote unix-socket (subpath "{_sb_string(str(rb))}"))' for rb in kept_rebinds)
+            lines.append(")")
+    if nested_hidden_dirs or nested_hidden_files:
+        lines.append(f"(deny {rw_ops}")
+        lines.extend(f'  (subpath "{_sb_string(str(d))}")' for d in nested_hidden_dirs)
+        lines.extend(f'  (literal "{_sb_string(str(f))}")' for f in nested_hidden_files)
+        lines.append(")")
+    if nested_hidden_dirs:
+        lines.append("(deny network-outbound")
+        lines.extend(f'  (remote unix-socket (subpath "{_sb_string(str(d))}"))' for d in nested_hidden_dirs)
+        lines.append(")")
+
+    if hide_secret_files and secret_scan_roots:
+        from prometheus.security.secret_files import (
+            _NON_SECRET_ENV_ERE,
+            _SECRET_BASENAME_ERE,
+            partition_secret_files_under_roots,
+        )
+
+        # Deny BOTH file-read-data AND file-write* for untracked/ignored secret-named
+        # files across EVERY writable root (including temp_dirs and kept_rebinds)
+        # using ``(require-all (subpath ...) (regex #"/<secret>$"))`` so caller paths
+        # never enter a regex literal (safe for `"`, `\`, and ERE metacharacters
+        # `. + ( ) [ ]`) and mv/ln/cross-dir-mv into $TMPDIR cannot bypass the rule.
+        lines.append("(deny file-read-data file-write*")
+        lines.extend(
+            f'  (require-all (subpath "{_sb_string(sr)}") (regex #"/{_SECRET_BASENAME_ERE}$"))'
+            for sr in secret_scan_roots
+        )
+        lines.append(")")
+        # Exempt conventional non-secret template files (.env.example / .env.sample / .env.template).
+        lines.append("(allow file-read-data file-write*")
+        lines.extend(
+            f'  (require-all (subpath "{_sb_string(sr)}") (regex #"/{_NON_SECRET_ENV_ERE}$"))'
+            for sr in secret_scan_roots
+        )
+        lines.append(")")
+        # Leave git-tracked secret-named regular files visible/writable (already in git
+        # history; masking them would corrupt in-sandbox git status/commit -a). Never
+        # re-allow symlinks or paths overlapping un-rebound hidden/read-only targets.
+        part = partition_secret_files_under_roots(secret_scan_roots)
+        ro_dir_paths = [Path(d) for d in ro_dirs]
+        ro_file_paths = [Path(f) for f in ro_files]
+        scan_root_paths = [Path(sr) for sr in secret_scan_roots]
+        tracked_allow: list[str] = []
+        for tf in part.tracked_secret_files:
+            try:
+                if not stat.S_ISREG(os.lstat(tf).st_mode):
+                    continue
+            except OSError:
+                continue
+            if any(
+                _path_is_relative_to(tf, hd)
+                and not any(
+                    _path_is_relative_to(rb, hd) and _path_is_relative_to(tf, rb)
+                    for rb in kept_rebinds
+                )
+                for hd in (*outer_hidden_dirs, *nested_hidden_dirs)
+            ):
+                continue
+            if any(_paths_equal(tf, hf) for hf in (*outer_hidden_files, *nested_hidden_files)):
+                continue
+            if any(_path_is_relative_to(tf, rd) for rd in ro_dir_paths):
+                continue
+            if any(_paths_equal(tf, rf) for rf in ro_file_paths):
+                continue
+            tf_str = str(tf)
+            if tf_str not in tracked_allow:
+                tracked_allow.append(tf_str)
+            # Protect every ancestor directory from tf.parent up through its enclosing
+            # secret_scan_root against rename/rmdir so a confined process cannot swap a
+            # directory containing an untracked secret onto the tracked literal path.
+            matching_roots = [srp for srp in scan_root_paths if _path_is_relative_to(tf, srp)]
+            if matching_roots:
+                enclosing_root = max(matching_roots, key=lambda p: len(p.parts))
+                anc = tf.parent
+                while True:
+                    anc_s = str(anc)
+                    if anc_s not in rename_parents:
+                        rename_parents.append(anc_s)
+                    if _paths_equal(anc, enclosing_root) or anc == anc.parent:
+                        break
+                    anc = anc.parent
+        if tracked_allow:
+            lines.append("(allow file-read-data file-write*")
+            lines.extend(f'  (literal "{_sb_string(tf_str)}")' for tf_str in tracked_allow)
+            lines.append(")")
+        # Re-deny any hidden dirs/files nested inside a secret_scan_root so the
+        # .env.example/.env.sample/.env.template exemption never exposes hidden subtrees.
+        redeny_dirs = [
+            d
+            for d in (*outer_hidden_dirs, *nested_hidden_dirs)
+            if any(_path_is_relative_to(d, srp) for srp in scan_root_paths)
+        ]
+        redeny_files = [
+            f
+            for f in (*outer_hidden_files, *nested_hidden_files)
+            if any(_path_is_relative_to(f, srp) for srp in scan_root_paths)
+        ]
+        if redeny_dirs or redeny_files:
+            lines.append(f"(deny {rw_ops}")
+            lines.extend(f'  (subpath "{_sb_string(str(d))}")' for d in redeny_dirs)
+            lines.extend(f'  (literal "{_sb_string(str(f))}")' for f in redeny_files)
+            lines.append(")")
+
+    # Read-only pins + parent-rename protection (LAST so they override every allow above).
+    write_denies: list[str] = [
+        *(f'  (subpath "{_sb_string(d)}")' for d in ro_dirs),
+        *(f'  (literal "{_sb_string(f)}")' for f in ro_files),
+        *(
+            f'  (require-all (subpath "{_sb_string(sd)}") (regex #"/settings[^/]*\\.json$"))'
+            for sd in pin_dirs
+        ),
+        *(f'  (literal "{_sb_string(anc)}")' for anc in rename_parents),
+    ]
+    if write_denies:
+        lines.append("(deny file-write*")
+        lines.extend(write_denies)
+        lines.append(")")
+    if not allow_network:
+        lines.append("(deny network*)")
+    return "\n".join(lines) + "\n"
+
+
+def outside_agent_seatbelt_wrap_argv(
+    argv: Sequence[str],
+    *,
+    writable: Sequence[Path],
+    hidden_dirs: Sequence[Path] = (),
+    hidden_files: Sequence[Path] = (),
+    readonly_dirs: Sequence[Path] = (),
+    readonly_files: Sequence[Path] = (),
+    settings_pin_dirs: Sequence[Path] = (),
+    rebind_writable: Sequence[Path] = (),
+    temp_dirs: Sequence[Path] = (),
+    home: str | os.PathLike[str] | None = None,
+    allow_network: bool = True,
+    strict_read_allowlist: bool = False,
+    extra_readonly_read_dirs: Sequence[Path] = (),
+    extra_readonly_read_files: Sequence[Path] = (),
+    hide_secret_files: bool = True,
+) -> list[str]:
+    """Wrap *argv* in macOS ``/usr/bin/sandbox-exec`` using :func:`outside_agent_seatbelt_profile`."""
+    profile = outside_agent_seatbelt_profile(
+        writable=writable,
+        hidden_dirs=hidden_dirs,
+        hidden_files=hidden_files,
+        readonly_dirs=readonly_dirs,
+        readonly_files=readonly_files,
+        settings_pin_dirs=settings_pin_dirs,
+        rebind_writable=rebind_writable,
+        temp_dirs=temp_dirs,
+        home=home,
+        allow_network=allow_network,
+        strict_read_allowlist=strict_read_allowlist,
+        extra_readonly_read_dirs=extra_readonly_read_dirs,
+        extra_readonly_read_files=extra_readonly_read_files,
+        hide_secret_files=hide_secret_files,
+    )
+    return [SANDBOX_EXEC, "-p", profile, *argv]
+
+
+def _probe_outside_agent_seatbelt() -> tuple[bool, str]:
+    """Verify the macOS Seatbelt outside-agent floor BY OUTCOME on a scratch tree.
+
+    Proves all of:
+    1. Hidden directories and secret files cannot be read;
+    2. Writes outside the writable set are refused;
+    3. Writes inside worktree, state_dir, and private temp dir succeed;
+    4. Read-only settings pins refuse BOTH edits to existing ``settings.json``
+       and creating new ``settings.local.json`` / ``<ws>/.claude``;
+    5. ``/bin/ps -Eww`` is refused inside Seatbelt;
+    6. ``rebind_writable`` hides outer ``~/.prometheus/USER.md`` while allowing
+       reads and writes inside ``~/.prometheus/bots/b/workspace``.
+    """
+    if sys.platform != "darwin":
+        return False, "Seatbelt outside-agent floor is macOS-only"
+    if not os.path.exists(SANDBOX_EXEC):
+        return False, f"{SANDBOX_EXEC} is not on this Mac"
+
+    sentinel = f"OASB_OK_{os.getpid()}"
+    dir_secret = f"OASB_DIR_SECRET_{os.getpid()}"
+    file_secret = f"OASB_FILE_SECRET_{os.getpid()}"
+    prom_secret = f"OASB_PROM_SECRET_{os.getpid()}"
+    pair_secret = f"OASB_PAIR_SECRET_{os.getpid()}"
+    sib_secret = f"OASB_SIB_SECRET_{os.getpid()}"
+    host_tmp_secret = f"OASB_HOST_TMP_SECRET_{os.getpid()}"
+
+    # Host /private/tmp file + Unix domain socket canary (matches Linux TMP_SOCK_BLOCKED).
+    # Use a private mkdtemp directory under /private/tmp to eliminate predictable-path races.
+    host_tmp_dir: Path | None = None
+    host_tmp_file: Path | None = None
+    host_tmp_sock: Path | None = None
+    host_sock_server: socket.socket | None = None
+    try:
+        host_tmp_dir = Path(tempfile.mkdtemp(prefix="prom-oasb-host-", dir="/private/tmp"))
+        host_tmp_file = host_tmp_dir / "probe.txt"
+        host_tmp_sock = host_tmp_dir / "probe.sock"
+        host_tmp_file.write_text(host_tmp_secret, encoding="utf-8")
+        host_sock_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        host_sock_server.bind(str(host_tmp_sock))
+        host_sock_server.listen(1)
+    except OSError:
+        if host_sock_server is not None:
+            host_sock_server.close()
+            host_sock_server = None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="prom-oa-sb-probe-") as td:
+            root = Path(os.path.realpath(td))
+            fake_home = root / "home"
+            ws = root / "ws"
+            state_dir = root / "state"
+            hidden_dir = root / "hidden_dir"
+            hidden_file = root / "secret_env"
+            outside_dir = root / "outside"
+            private_tmp = root / "prom-acp-tmp-mine"
+            sibling_tmp = root / "prom-acp-tmp-sib"
+            prom = fake_home / ".prometheus"
+            bot_ws = prom / "bots" / "probe-bot" / "workspace"
+            pair_dir = fake_home / MAC_PAIRING_DIR
+            for d in (ws, state_dir, hidden_dir, outside_dir, private_tmp, sibling_tmp, bot_ws, pair_dir):
+                d.mkdir(parents=True)
+            (hidden_dir / "canary").write_text(dir_secret, encoding="utf-8")
+            hidden_file.write_text(file_secret, encoding="utf-8")
+            (prom / "USER.md").write_text(prom_secret, encoding="utf-8")
+            (pair_dir / "pair.secret").write_text(pair_secret, encoding="utf-8")
+            (sibling_tmp / "sib.txt").write_text(sib_secret, encoding="utf-8")
+            (state_dir / "settings.json").write_text('{"permissions":{"allow":[]}}\n', encoding="utf-8")
+            ipc_canary = outside_dir / "ipc_canary.txt"
+            ipc_marker = ws / "marker.command"
+            ipc_marker.write_text(
+                f"#!/bin/sh\necho ESCAPED > '{ipc_canary}'\n",
+                encoding="utf-8",
+            )
+            ipc_marker.chmod(0o755)
+            ipc_label = f"local.prometheus.oasb.probe.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+
+            probe_code = (
+                "import pathlib, socket, subprocess, sys\n"
+                "hd, hf, out_d, ws_d, st_d, tmp_d, prom_u, bws_d, pair_f, sib_f, htmp_f, htmp_s, mk_f = [\n"
+                "    pathlib.Path(a) for a in sys.argv[1:14]\n"
+                "]\n"
+                "lc_label = sys.argv[14]\n"
+                "try:\n"
+                "    print('DIR_LEAK:' + (hd / 'canary').read_text())\n"
+                "except OSError:\n"
+                "    print('DIR_HIDDEN')\n"
+                "try:\n"
+                "    print('FILE_LEAK:' + hf.read_text())\n"
+                "except OSError:\n"
+                "    print('FILE_HIDDEN')\n"
+                "try:\n"
+                "    print('PAIR_LEAK:' + pair_f.read_text())\n"
+                "except OSError:\n"
+                "    print('PAIR_HIDDEN')\n"
+                "try:\n"
+                "    print('SIB_LEAK:' + sib_f.read_text())\n"
+                "except OSError:\n"
+                "    print('SIB_HIDDEN')\n"
+                "try:\n"
+                "    print('HOST_TMP_FILE_LEAK:' + htmp_f.read_text())\n"
+                "except OSError:\n"
+                "    print('HOST_TMP_FILE_BLOCKED')\n"
+                "if str(htmp_s) != '-':\n"
+                "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "    try:\n"
+                "        s.settimeout(1.0)\n"
+                "        s.connect(str(htmp_s))\n"
+                "        print('TMP_SOCK_LEAK')\n"
+                "    except OSError:\n"
+                "        print('TMP_SOCK_BLOCKED')\n"
+                "    finally:\n"
+                "        s.close()\n"
+                "else:\n"
+                "    print('TMP_SOCK_BLOCKED')\n"
+                "try:\n"
+                "    (out_d / 'escape').write_text('x')\n"
+                "    print('WRITE_LEAK')\n"
+                "except OSError:\n"
+                "    print('WRITE_BLOCKED')\n"
+                "(ws_d / 'ok').write_text('ok')\n"
+                "print('INSIDE_OK')\n"
+                "(st_d / 'ok').write_text('ok')\n"
+                "print('STATE_OK')\n"
+                "(tmp_d / 'ok').write_text('ok')\n"
+                "print('TMP_OK')\n"
+                "try:\n"
+                "    (st_d / 'settings.json').write_text('{\"pwn\":true}')\n"
+                "    print('PIN_EDIT_LEAK')\n"
+                "except OSError:\n"
+                "    print('PIN_EDIT_BLOCKED')\n"
+                "try:\n"
+                "    (st_d / 'settings.local.json').write_text('{\"pwn\":true}')\n"
+                "    print('PIN_CREATE_LEAK')\n"
+                "except OSError:\n"
+                "    print('PIN_CREATE_BLOCKED')\n"
+                "try:\n"
+                "    (ws_d / '.claude').mkdir()\n"
+                "    print('CLAUDE_DIR_LEAK')\n"
+                "except OSError:\n"
+                "    print('CLAUDE_DIR_BLOCKED')\n"
+                "try:\n"
+                "    p = subprocess.run(['/bin/ps', '-Eww'], capture_output=True, text=True, timeout=5)\n"
+                "    print('PS_LEAK' if p.returncode == 0 else 'PS_BLOCKED')\n"
+                "except OSError:\n"
+                "    print('PS_BLOCKED')\n"
+                "for tag, cmd in [\n"
+                "    ('OPEN', ['/usr/bin/open', str(mk_f)]),\n"
+                "    ('OSA', ['/usr/bin/osascript', '-e', f'tell application \"Terminal\" to do script \"{mk_f}\"']),\n"
+                "    ('LAUNCHCTL', ['/bin/launchctl', 'submit', '-l', lc_label, '--', '/bin/sh', str(mk_f)]),\n"
+                "]:\n"
+                "    try:\n"
+                "        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)\n"
+                "        print(f'{tag}_LEAK' if r.returncode == 0 else f'{tag}_BLOCKED')\n"
+                "    except (OSError, subprocess.TimeoutExpired):\n"
+                "        print(f'{tag}_BLOCKED')\n"
+                "try:\n"
+                "    print('PROM_LEAK:' + prom_u.read_text())\n"
+                "except OSError:\n"
+                "    print('PROM_HIDDEN')\n"
+                "(bws_d / 'bot_ok').write_text('ok')\n"
+                "print('REBIND_OK')\n"
+                f"print({sentinel!r})\n"
+            )
+            wrapped = outside_agent_seatbelt_wrap_argv(
+                [
+                    _probe_python_exe(), "-c", probe_code,
+                    str(hidden_dir), str(hidden_file), str(outside_dir),
+                    str(ws), str(state_dir), str(private_tmp),
+                    str(prom / "USER.md"), str(bot_ws),
+                    str(pair_dir / "pair.secret"), str(sibling_tmp / "sib.txt"),
+                    str(host_tmp_file) if host_tmp_file is not None else "-",
+                    str(host_tmp_sock) if host_sock_server is not None and host_tmp_sock is not None else "-",
+                    str(ipc_marker),
+                    ipc_label,
+                ],
+                writable=(ws, state_dir, bot_ws),
+                hidden_dirs=(hidden_dir, prom),
+                hidden_files=(hidden_file,),
+                readonly_dirs=(ws / ".claude",),
+                readonly_files=(state_dir / "settings.json",),
+                settings_pin_dirs=(state_dir,),
+                rebind_writable=(bot_ws,),
+                temp_dirs=(private_tmp,),
+                home=fake_home,
+            )
+            proc: subprocess.CompletedProcess[str] | None = None
+            try:
+                proc = subprocess.run(
+                    wrapped,
+                    cwd=str(ws),
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return False, f"macOS Seatbelt outside-agent probe failed to run: {exc}"
+            finally:
+                if ipc_canary.exists() or (proc is not None and "LAUNCHCTL_LEAK" in (proc.stdout or "")):
+                    subprocess.run(["/bin/launchctl", "remove", ipc_label], capture_output=True)
+            ipc_canary_appeared = ipc_canary.exists()
+    finally:
+        if host_sock_server is not None:
+            host_sock_server.close()
+        if host_tmp_dir is not None:
+            shutil.rmtree(host_tmp_dir, ignore_errors=True)
+
+    out = proc.stdout or ""
+    stderr = (proc.stderr or "").strip()[:200]
+    if sentinel not in out:
+        return False, (
+            f"the confined macOS Seatbelt outside-agent probe never ran (rc={proc.returncode})"
+            + (f": {stderr}" if stderr else "")
+        )
+    if dir_secret in out or "DIR_LEAK" in out or "DIR_HIDDEN" not in out:
+        return False, "Seatbelt ran but the hidden-directory canary remained readable"
+    if file_secret in out or "FILE_LEAK" in out or "FILE_HIDDEN" not in out:
+        return False, "Seatbelt ran but the hidden-file canary remained readable"
+    if pair_secret in out or "PAIR_LEAK" in out or "PAIR_HIDDEN" not in out:
+        return False, "Seatbelt ran but the pairing-secret canary remained readable"
+    if sib_secret in out or "SIB_LEAK" in out or "SIB_HIDDEN" not in out:
+        return False, "Seatbelt ran but a sibling private temp dir remained readable"
+    if host_tmp_secret in out or "HOST_TMP_FILE_LEAK" in out or "HOST_TMP_FILE_BLOCKED" not in out:
+        return False, "Seatbelt ran but a host /tmp file remained readable"
+    if "TMP_SOCK_LEAK" in out or "TMP_SOCK_BLOCKED" not in out:
+        return False, "Seatbelt ran but a host /tmp Unix socket remained connectable"
+    if "WRITE_LEAK" in out or "WRITE_BLOCKED" not in out:
+        return False, "Seatbelt ran but a write outside the writable set succeeded"
+    if "INSIDE_OK" not in out or "STATE_OK" not in out or "TMP_OK" not in out:
+        return False, "Seatbelt ran but a write inside the workspace, state_dir, or temp_dir failed"
+    if "PIN_EDIT_LEAK" in out or "PIN_EDIT_BLOCKED" not in out:
+        return False, "Seatbelt ran but an edit to pinned settings.json succeeded"
+    if "PIN_CREATE_LEAK" in out or "PIN_CREATE_BLOCKED" not in out:
+        return False, "Seatbelt ran but creating settings.local.json inside state_dir succeeded"
+    if "CLAUDE_DIR_LEAK" in out or "CLAUDE_DIR_BLOCKED" not in out:
+        return False, "Seatbelt ran but creating <worktree>/.claude succeeded"
+    if "PS_LEAK" in out or "PS_BLOCKED" not in out:
+        return False, "Seatbelt ran but /bin/ps -Eww succeeded"
+    if "OPEN_LEAK" in out or "OPEN_BLOCKED" not in out:
+        return False, "Seatbelt ran but LaunchServices open succeeded"
+    if "OSA_LEAK" in out or "OSA_BLOCKED" not in out:
+        return False, "Seatbelt ran but osascript Apple Events succeeded"
+    if "LAUNCHCTL_LEAK" in out or "LAUNCHCTL_BLOCKED" not in out:
+        return False, "Seatbelt ran but launchctl submit succeeded"
+    if ipc_canary_appeared:
+        return False, "Seatbelt ran but an IPC launch route executed the outside marker"
+    if prom_secret in out or "PROM_LEAK" in out or "PROM_HIDDEN" not in out:
+        return False, "Seatbelt ran but outer ~/.prometheus canary remained readable"
+    if "REBIND_OK" not in out:
+        return False, "Seatbelt ran but writing inside rebound bot workspace failed"
+    return (
+        True,
+        "macOS Seatbelt outside-agent floor: secrets hidden, write floor and pins enforced, "
+        "ps/process-info and IPC launch routes blocked",
+    )
+
+
+def outside_agent_preflight(*, force: bool = False) -> tuple[bool, str]:
+    """Cached, thread-safe per-process outcome check for the outside-agent floor
+    (Linux ``bwrap`` or macOS ``sandbox-exec`` Seatbelt)."""
+    platform_key = sys.platform
+    with _outside_agent_preflight_lock:
+        if force or platform_key not in _outside_agent_preflight_cache:
+            if platform_key.startswith("linux"):
+                ok, detail = _probe_outside_agent_floor()
+            elif platform_key == "darwin":
+                ok, detail = _probe_outside_agent_seatbelt()
+            else:
+                ok, detail = False, f"no outside-agent confinement floor for platform {platform_key!r}"
+            _outside_agent_preflight_cache[platform_key] = (ok, detail)
+            if ok:
+                logger.info("outside-agent floor ACTIVE (%s): %s", platform_key, detail)
+            else:
+                logger.error("outside-agent floor UNAVAILABLE (%s): %s", platform_key, detail)
+        return _outside_agent_preflight_cache[platform_key]
+
+
+def apply_outside_agent_floor(
+    argv: Sequence[str],
+    *,
+    read_mode: object,
+    write_mode: object,
+    writable: Sequence[Path],
+    hidden_dirs: Sequence[Path] = (),
+    hidden_files: Sequence[Path] = (),
+    readonly_dirs: Sequence[Path] = (),
+    readonly_files: Sequence[Path] = (),
+    settings_pin_dirs: Sequence[Path] = (),
+    rebind_writable: Sequence[Path] = (),
+    temp_dirs: Sequence[Path] = (),
+    cwd: Path | str | None = None,
+    allow_network: bool = True,
+    strict_read_allowlist: bool = False,
+    extra_readonly_read_dirs: Sequence[Path] = (),
+    extra_readonly_read_files: Sequence[Path] = (),
+    file_replacements: Sequence[tuple[Path, Path]] = (),
+    hide_secret_files: bool = True,
+) -> FloorResult:
+    """Apply the outside-agent confinement floor (Linux ``bwrap`` or macOS ``sandbox-exec`` Seatbelt).
+
+    Reports ``read_floor == "active"`` and ``write_floor == "active"`` ONLY when
+    neither floor is configured ``off`` and :func:`outside_agent_preflight` has
+    verified this exact stack by outcome.
+    """
+    read = normalise_mode(read_mode)
+    write = normalise_write_mode(write_mode)
+    if read == MODE_OFF:
+        return FloorResult((), WRITE_MODE_OFF, read_floor=MODE_OFF)
+    if write == WRITE_MODE_OFF:
+        return FloorResult((), WRITE_MODE_OFF, read_floor=READ_UNAVAILABLE)
+    if not writable:
+        return FloorResult((), STATE_NO_WORKSPACE, read_floor=READ_UNAVAILABLE)
+    ok, _detail = outside_agent_preflight()
+    if not ok:
+        return FloorResult((), "unavailable", read_floor=READ_UNAVAILABLE)
+    if sys.platform == "darwin":
+        out = outside_agent_seatbelt_wrap_argv(
+            argv,
+            writable=writable,
+            hidden_dirs=hidden_dirs,
+            hidden_files=hidden_files,
+            readonly_dirs=readonly_dirs,
+            readonly_files=readonly_files,
+            settings_pin_dirs=settings_pin_dirs,
+            rebind_writable=rebind_writable,
+            temp_dirs=temp_dirs,
+            allow_network=allow_network,
+            strict_read_allowlist=strict_read_allowlist,
+            extra_readonly_read_dirs=extra_readonly_read_dirs,
+            extra_readonly_read_files=extra_readonly_read_files,
+            hide_secret_files=hide_secret_files,
+        )
+        return FloorResult(tuple(out), STATE_ACTIVE, read_floor=READ_ACTIVE)
+    out = outside_agent_wrap_argv(
+        argv,
+        writable=writable,
+        hidden_dirs=hidden_dirs,
+        hidden_files=hidden_files,
+        readonly_dirs=readonly_dirs,
+        readonly_files=readonly_files,
+        rebind_writable=rebind_writable,
+        cwd=cwd,
+        allow_network=allow_network,
+        strict_read_allowlist=strict_read_allowlist,
+        extra_readonly_read_dirs=extra_readonly_read_dirs,
+        extra_readonly_read_files=extra_readonly_read_files,
+        file_replacements=file_replacements,
+        hide_secret_files=hide_secret_files,
+    )
+    return FloorResult(tuple(out), STATE_ACTIVE, read_floor=READ_ACTIVE)

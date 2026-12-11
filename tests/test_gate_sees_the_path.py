@@ -244,8 +244,9 @@ def test_no_mapped_parameter_is_missing_from_its_tool():
 
     by_name = {s["name"]: s for s in create_tool_registry({}, None).list_schemas()}
     # Tools registered only when their subsystem is on: checked against their own input model.
+    from prometheus.tools.builtin.bb_merge import BbMergeTool
     from prometheus.tools.builtin.lsp import LSPTool
-    for conditional in (LSPTool(),):
+    for conditional in (LSPTool(), BbMergeTool()):
         by_name.setdefault(conditional.name, {"input_schema": conditional.input_model.model_json_schema()})
     for tool, param in TOOL_PATH_PARAM.items():
         schema = by_name.get(tool)
@@ -449,6 +450,13 @@ _DIRECT_EVALUATE_TESTS: dict[str, str] = {
         "prune/validator halves are driven through the real GrepTool/GlobTool "
         "and validate_workspace_path. Registered, not exempted: if that file "
         "stops calling evaluate directly this entry fails as stale."
+    ),
+    "test_bots_package_and_isolation.py": (
+        "WP-X.48 / B-1 per-bot Grant scoping: direct evaluate(file_path=…) calls unit-test "
+        "SecurityGate's bot_id grant matching across owner, bot-a, bot-b, and malformed bot: "
+        "contexts; the subject is Grant.bot_id isolation inside SecurityGate.evaluate itself, "
+        "not whether a caller delivers a path (covered here through _execute_tool_call). "
+        "Registered, not exempted: if that file stops calling evaluate directly this entry fails as stale."
     ),
 }
 

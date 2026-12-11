@@ -27,8 +27,16 @@ class TaskUpdateTool(BaseTool):
 
     async def execute(self, arguments: TaskUpdateToolInput, context: ToolExecutionContext) -> ToolResult:
         del context
+        from prometheus.engine.tool_context import is_bot_run_context
+        from prometheus.tools.bot_memory_access import bot_task_allowed
+
+        manager = get_task_manager()
+        if is_bot_run_context():
+            task_rec = manager.get_task(arguments.task_id)
+            if task_rec is None or not bot_task_allowed(task_rec):
+                return ToolResult(output=f"No task found with ID: {arguments.task_id}", is_error=True)
         try:
-            task = get_task_manager().update_task(
+            task = manager.update_task(
                 arguments.task_id,
                 description=arguments.description,
                 progress=arguments.progress,

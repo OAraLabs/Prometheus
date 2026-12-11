@@ -97,13 +97,19 @@ _app: Any = None
 
 
 async def pause_from_chat(*, by: str, reason: str) -> dict:
-    """The owner's ``/pause``: the same pause as ``PUT /api/pause`` when the web app is up; the state alone (which
-    every gate reads) when it is not."""
+    """The owner's ``/pause``: the same pause as ``PUT /api/pause`` when the web app is up; when it is not,
+    records the pause state (which every gate reads) and still runs registered pause stop hooks."""
     if _app is not None:
         return await pause_everything(_app, by=by, reason=reason)
     state = _state()
     info, _new = state.pause(by=by, reason=reason)
-    return {"paused": True, **info.to_dict(), "persisted": state.persisted, "stopped": None}
+    outside_agents = await pause.run_pause_callbacks()
+    return {
+        "paused": True,
+        **info.to_dict(),
+        "persisted": state.persisted,
+        "stopped": {"outside_agents": outside_agents} if outside_agents else None,
+    }
 
 
 async def resume_from_chat(*, by: str) -> pause.PauseInfo | None:
@@ -152,7 +158,14 @@ async def pause_everything(app: Any, *, by: str, reason: str) -> dict:
     """Pause (or confirm the pause), then stop everything that runs. Returns the answer's body."""
     state = _state()
     info, _new = state.pause(by=by, reason=reason)
-    stopped = {"turns": 0, "desktop_tasks": 0, "tasks": 0, "coding_runs": 0, "approvals_withdrawn": 0}
+    stopped = {
+        "turns": 0,
+        "desktop_tasks": 0,
+        "tasks": 0,
+        "coding_runs": 0,
+        "approvals_withdrawn": 0,
+        "outside_agents": 0,
+    }
 
     queue = getattr(app.state, "approval_queue", None)
     if queue is not None and hasattr(queue, "withdraw_all"):
@@ -210,6 +223,8 @@ async def pause_everything(app: Any, *, by: str, reason: str) -> dict:
                     stopped["tasks"] += 1
             except Exception:                                  # noqa: BLE001
                 logger.warning("pause: stopping task %s failed", getattr(record, "id", "?"), exc_info=True)
+
+    stopped["outside_agents"] = await pause.run_pause_callbacks()
 
     persisted = state.persisted
     logger.warning("Prometheus PAUSED by %s%s; stopped %s%s", info.by, f" ({info.reason})" if info.reason else "",

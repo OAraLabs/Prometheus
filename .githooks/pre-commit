@@ -315,7 +315,12 @@ fi
 # widening the mask to 100.64 would silently exempt them. The ratchet is the /24.
 # (Stating the range, not an address — this file is tracked, and a real host IP
 # in a comment is the leak this pattern exists to catch.)
-ALLOWLIST_REGEX='oara-prometheus|oara-gym|100\.64\.0\.[0-9]{1,3}'
+#   * OAra-Armilla-9B-v0.1 — a MODEL name, exactly that one: the name the local
+#     llama.cpp server reports for the model it serves, which parity recordings
+#     carry in every request and response (tests/fixtures/parity/*.trace.json).
+#     A model is not a host. The exact name and version only, never an `OAra-`
+#     prefix: a new model or version is a new, reviewed entry here.
+ALLOWLIST_REGEX='oara-prometheus|oara-gym|100\.64\.0\.[0-9]{1,3}|OAra-Armilla-9B-v0\.1'
 
 # Obvious non-secrets: test fixtures and doc placeholders. A real leaked
 # credential does not have "test"/"fake"/"example" sitting in it. Applied ONLY

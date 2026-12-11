@@ -43,6 +43,17 @@ class AuditQueryTool(BaseTool):
         arguments: AuditQueryInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
+        # Bot isolation (WP-X.48 follow-up): the daemon's security audit log is
+        # shared across the owner and every bot (no per-bot scoping on stored
+        # rows or 24h stats), so bot runs must never inspect it.
+        from prometheus.engine.tool_context import is_bot_run_context
+
+        if is_bot_run_context():
+            return ToolResult(
+                output="audit_query refused: bots cannot inspect the daemon's security audit log.",
+                is_error=True,
+            )
+
         decision_filter = None
         if arguments.decision == "deny":
             decision_filter = AuditDecision.DENY

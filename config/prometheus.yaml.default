@@ -1103,10 +1103,16 @@ learning:
   # Live recorder — "record a skill" from browser demonstration traces.
   # The extension uploads DOM events + screenshots to
   # POST /api/learning/live-upload; a deterministic pipeline (no model)
-  # synthesizes a SKILL.md, gated by structural quality checks, persisted
-  # through SkillCreator into skills/auto/.
+  # synthesizes a SKILL.md, gated by structural quality checks, and STAGED
+  # as a draft in skills/drafts/: the owner accepts it (skill-drafts routes)
+  # and only then does it reach skills/auto/ and the agent.
   live_recorder:
     enabled: true
+    # How many recordings may wait for the owner at once. Past it an upload
+    # is answered 429 until some are accepted or rejected, so a leaked upload
+    # credential cannot fill the disk with drafts. Always on: a value that is
+    # not a positive whole number is read as 25.
+    max_pending_drafts: 25
     # Second-pass model review of extracted steps (advisory; blocks only on
     # "poor" quality with critical issues). Skipped gracefully when the
     # model provider is unavailable.
@@ -1182,19 +1188,17 @@ coding:
   # handed a weaker sandbox than you asked for is the one failure mode you
   # would not notice. Pass allow_fallback=True only if you mean best-effort.
   sandbox_type: process
-  # Worktree per run (experimental, blackboard protocol §5): each coding run
-  # gets its own git WORKTREE of the source repo instead of a full clone,
-  # removed when the run completes (every exit path). Two runs on one repo
-  # no longer share a checkout; the per-run branch name gets a unique suffix
-  # because worktrees share the source's refs. The sandbox wrapper (process /
-  # bwrap / docker) is the same either way. Off: the full-clone behavior
-  # exactly as before. The worktree shares the source's OBJECT STORE — the
-  # isolation is the checkout, not the objects; choose docker/bwrap when the
-  # run must not reach the source's files at all. Removal NEVER discards
-  # uncommitted work: any dirty state at run end (a failed, stopped or
-  # timed-out run) is committed as a WIP commit on the run's branch and
-  # named on stderr; if it cannot be saved, the checkout is left in place.
+  # Worktree per run (blackboard protocol §5, opt-in — ships false): each coding
+  # run gets its own git WORKTREE of the source repo instead of a full clone,
+  # removed when the run completes (every exit path). Two runs on one repo no
+  # longer share a checkout; the per-run branch name gets a unique suffix
+  # because worktrees share the source's refs. Off: the full-clone behavior
+  # exactly as before. Removal fails closed on git errors, preserves any dirty
+  # state or orphaned detached commits on a branch before removing, and leaves
+  # the checkout in place if anything (e.g. a dirty submodule) cannot be saved.
   worktree_per_run: false
+  worktree_max_count: 16        # cap on active managed worktrees in sandbox_dir
+  worktree_max_disk_mb: 4096    # cap on total managed worktree disk usage (MB)
   sandbox_dir: "~/.prometheus/coding/sandboxes/"
   max_task_duration_minutes: 120
   max_iterations: 50
@@ -1259,6 +1263,14 @@ sentinel:
   confidence_decay_rate: 0.05
   digest_lookback_hours: 24
   nudge_cooldown_minutes: 60
+  # Idle-time wiki synthesis: rewrites up to `wiki_synthesis_max_pages` wiki
+  # pages per idle cycle from the memory facts that changed under them
+  # (docs/MEMORY-LIBRARIES.md). Off unless turned on here.
+  wiki_synthesis_enabled: false
+  wiki_synthesis_max_pages: 3
+  # Synthesis runs on the main provider and sends it the memory facts it
+  # rewrites. On a hosted main provider it does not start unless this is true.
+  wiki_synthesis_allow_hosted: false
 
 # Passive memory recall (MEMORY-3 follow-up). At the start of every agent
 # turn the latest user message is matched (FTS5, any-token) against the
@@ -1282,6 +1294,12 @@ memory:
     max_facts: 6          # hard cap on facts injected per turn
     max_chars: 900        # hard cap on the rendered block, preamble included
     min_confidence: 0.6   # ignore low-confidence extracted facts
+    # With a `brain` Extension configured (extensions:), its recall can follow
+    # the memory block each turn, framed as untrusted reference data. Off:
+    # libraries are searched on demand with vault_search instead.
+    brain_passive_enabled: false
+    brain_max_chars: 1800
+    brain_timeout_s: 0.25
 
 # Beacon dashboard + REST/WS control plane. ON by default (Onboarding
 # Phase 0): the daemon mints a PROMETHEUS_API_TOKEN into the env file on
@@ -1292,6 +1310,13 @@ web:
   enabled: true
   api_port: 8005
   ws_port: 8010
+  # Which web pages a browser lets read the REST API. No wildcard, ever: a page is allowed only from an origin
+  # listed here (an exact scheme://host[:port], e.g. a dev UI on http://localhost:3000) or from a registered
+  # browser extension (an id here, or the id of a live upload-only device, which is registered when it is
+  # created). Apps that are not web pages (Beacon's main process, iOS) send no Origin and are unaffected.
+  cors:
+    allowed_origins: []
+    extension_ids: []
   # The home network's TLS ports (pairing PR 5). Only used when network.home_network is on and the bind
   # reaches beyond this machine: the LAN is then served over TLS here, with a self-signed certificate over
   # the instance key (node/instance.crt), and api_port/ws_port above stay plain HTTP on 127.0.0.1 only.
@@ -1709,18 +1734,98 @@ mcp:
   # Populated in the live config; empty here.
 hooks: {}
 
+# Local pillars (hooks/1.0, hooks/1.1) — observe-only shadow seam, off by default.
+# A pillar is a locally installed package reached over a stdio NDJSON subprocess
+# transport (e.g. an advisory classifier or local coordination pillar).
+#
+# OBSERVE-ONLY: with `enabled: true` the daemon sends one content-free decision
+# request per model round to the pillar, RECORDS its answer in telemetry.db's
+# `hook_calls` table with `applied = 0`, and never acts on the reply. The turn
+# is byte-identical with the seam on or off; any action a pillar takes goes
+# through the daemon API with its own scoped token, never through the seam reply.
+#
+# `enabled: false` (the shipped default) constructs nothing — no thread, no
+# subprocess, no `hook_calls` table. Example:
+#   pillars:
+#     shadow:
+#       enabled: true
+#       command:
+#         - /path/to/pillar/.venv/bin/python
+#         - -m
+#         - pillar_pkg.serve
+pillars:
+  shadow:
+    enabled: false
+    command: []          # argv that starts the pillar server; required when enabled
+    pillar: instinct     # recorded on every hook_calls row (description only)
+    timeout_s: 2.0       # per-consult deadline; a miss is recorded, never waited on
+    max_queue: 256       # unconsulted requests buffered; a full queue DROPS and counts
+    db_path: null        # where `hook_calls` rows land (null defaults to telemetry.db)
+
 # Blackboard (coordination pillar) — experimental, off by default. The
-# protocol draft is docs/contracts/blackboard.md. run_events.enabled wires
-# the hooks/1.1 run-level events (D17): terminal coding-run task signals
-# become run_finished / run_failed for whatever hooks subscribe above
-# (observe-only; a pillar's actions go through the daemon API under the
-# gate, never through a hook response). With it false nothing is
+# protocol draft is docs/contracts/blackboard.md.
+#
+# run_events.enabled wires the hooks/1.1 run-level events (D17): terminal
+# coding-run task signals become run_finished / run_failed for whatever hooks
+# subscribe above (observe-only; a pillar's actions go through the daemon API
+# under the gate, never through a hook response). With it false nothing is
 # subscribed and no payload is built. The other run events (run_started,
 # worker_escalated, worker_context_pressure, merge_result, mission_amended)
 # land with their own PRs; the names exist on HookEvent already.
+#
+# merge_tool.enabled registers bb_merge: merges a worker branch
+# bb/<mission>/<item>/<agent> into bb/<mission>/integrate ONLY (any other
+# target, or an empty mission, is refused). The intent block (what/why) is
+# REQUIRED as an argument; dependencies must carry green post-merge results
+# on the board; a conflict is returned as a result, never resolved with a
+# strategy flag. The merge is built in a temporary worktree (the operator's
+# checkout is never touched) and the post-merge acceptance check runs on the
+# merge commit: the integration branch advances ONLY on green
+# (accept-before-advance), by compare-and-swap. repo is a declared written
+# directory path — the workspace boundary applies. Off: the tool is not
+# registered and nothing changes.
 blackboard:
   run_events:
     enabled: false
+  # Delegation chain (blackboard protocol §10, experimental, off by default):
+  # populates nullable acting_agent and delegated_by columns on tool_calls
+  # telemetry rows (literal true only). Off (the shipped default): both
+  # columns remain NULL, never backfilled.
+  delegation_chain:
+    enabled: false
+  merge_tool:
+    enabled: false
+  # Blackboard protocol v0 REST routes (/api/blackboard/*, D22, off by default).
+  # Off: every /api/blackboard/* route answers 403 blackboard_routes_disabled.
+  # Note: when routes.enabled is true, POST /api/blackboard/merge invokes the
+  # open BbMergeTool accept-before-advance flow directly (independent of whether
+  # merge_tool.enabled also registers bb_merge in the LLM tool registry).
+  routes:
+    enabled: false
+  # Optional list of allowed repository root paths for /api/blackboard/*.
+  # Empty means any confined git repo accepted by validate_confined_git_repo().
+  allowed_repos: []
+  # Confined local Blackboard pillar subprocess (auto-start on boot is off by
+  # default; set enabled: true alongside routes.enabled to auto-start on daemon
+  # startup. Owners can also start/stop on demand via POST /api/blackboard/pillars/start|stop
+  # once command is configured). BlackboardPillarLauncher self-mints a revocable
+  # D22 token into a 0600 scratch file (never displayed or logged) and revokes
+  # it automatically on stop, restart, shutdown, and Pause Everything.
+  pillar:
+    enabled: false
+    name: blackboard-pillar
+    command: []
+    readonly_dirs: []
+  # Confined Blackboard worker execution (off by default).
+  # Workers are deny-by-default for reads (own worktree + OS/toolchain only;
+  # owner checkout, sibling repos, sibling worktrees, $HOME, and .git/config
+  # credentials are hidden/stripped) and network is OFF by default unless a
+  # mission explicitly opts in with allow_network: true.
+  workers:
+    enabled: false
+  native_worker:
+    command: []
+    timeout_seconds: 1800
 
 evals:
   results_dir: "~/.prometheus/eval_results"
@@ -1881,4 +1986,30 @@ acp:
   #     claude-code:
   #       command: ["claude-code-acp"]
   #       description: "Claude Code over ACP"
+  #       # Pass variable NAMES only (never values, never PROMETHEUS_*).
+  #       # Prefer a dedicated per-agent config home (e.g. CLAUDE_CONFIG_DIR)
+  #       # with token sign-in rather than exposing your real ~/.claude (see
+  #       # docs/design/acp-client.md for the settings/hooks trade-off).
+  #       env: ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"]
+  #       state_dirs: ["~/.prometheus-agents/claude-code"]
   clients: {}
+  # Additional host directories or files hidden from confined outside agents
+  # (always hidden: ~/.prometheus, ~/.ssh, ~/.gnupg, ~/.config/prometheus,
+  # daemon config/data/node dirs, ~/.config/*/*env, MCP store, xAI OAuth).
+  # Entries must be absolute or ~-prefixed paths (never / or $HOME).
+  private_paths: []
+  # The agent gateway: the daemon's /acp WebSocket endpoint on the existing
+  # bridge port (web.ws_port / web.tls_ws_port), for paired ACP clients only
+  # (platform "acp"; every other platform is refused by name). Off by default
+  # and literal true only: with agent.enabled false the /acp path does not
+  # exist and no gateway is constructed. TRUST: a paired editor's turns run
+  # with the owner's full agent powers (the owner's agent, memory and tools,
+  # approvals aside), so pair only editors you control. A held `acp` profile
+  # is planned for the next release. Design: docs/design/acp-gateway.md.
+  agent:
+    enabled: false
+
+# Declarative Bots (WP-X.48): wall-clock caps on guarded bot turns.
+bots:
+  unattended_run_timeout_seconds: 300
+  attended_run_timeout_seconds: 600

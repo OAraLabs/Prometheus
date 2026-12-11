@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **490** of
+Every key in `config/prometheus.yaml.default` — **533** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -266,6 +266,7 @@ none either — the key is documented so its absence is visible.
 | `learning.gepa_model` | `default` |
 | `learning.live_recorder` | *(section)* |
 | `learning.live_recorder.enabled` | `True` |
+| `learning.live_recorder.max_pending_drafts` | `25` |
 | `learning.live_recorder.verify_steps` | `True` |
 | `learning.video_ingest` | *(section)* |
 | `learning.video_ingest.enabled` | `False` |
@@ -292,6 +293,8 @@ none either — the key is documented so its absence is visible.
 | `coding.enabled` | `False` |
 | `coding.sandbox_type` | `process` |
 | `coding.worktree_per_run` | `False` |
+| `coding.worktree_max_count` | `16` |
+| `coding.worktree_max_disk_mb` | `4096` |
 | `coding.sandbox_dir` | `~/.prometheus/coding/sandboxes/` |
 | `coding.max_task_duration_minutes` | `120` |
 | `coding.max_iterations` | `50` |
@@ -342,6 +345,9 @@ none either — the key is documented so its absence is visible.
 | `sentinel.confidence_decay_rate` | `0.05` |
 | `sentinel.digest_lookback_hours` | `24` |
 | `sentinel.nudge_cooldown_minutes` | `60` |
+| `sentinel.wiki_synthesis_enabled` | `False` |
+| `sentinel.wiki_synthesis_max_pages` | `3` |
+| `sentinel.wiki_synthesis_allow_hosted` | `False` |
 | `memory` | *(section)* |
 | `memory.extraction` | *(section)* |
 | `memory.extraction.enabled` | `True` |
@@ -350,10 +356,16 @@ none either — the key is documented so its absence is visible.
 | `memory.recall.max_facts` | `6` |
 | `memory.recall.max_chars` | `900` |
 | `memory.recall.min_confidence` | `0.6` |
+| `memory.recall.brain_passive_enabled` | `False` |
+| `memory.recall.brain_max_chars` | `1800` |
+| `memory.recall.brain_timeout_s` | `0.25` |
 | `web` | *(section)* |
 | `web.enabled` | `True` |
 | `web.api_port` | `8005` |
 | `web.ws_port` | `8010` |
+| `web.cors` | *(section)* |
+| `web.cors.allowed_origins` | `[]` |
+| `web.cors.extension_ids` | `[]` |
 | `web.tls_api_port` | `8006` |
 | `web.tls_ws_port` | `8011` |
 | `web.bind` | *(empty — no code default)* |
@@ -462,9 +474,34 @@ none either — the key is documented so its absence is visible.
 | `mcp` | *(section)* |
 | `mcp.rest_management` | `True` |
 | `hooks` | `{}` *(open map)* |
+| `pillars` | *(section)* |
+| `pillars.shadow` | *(section)* |
+| `pillars.shadow.enabled` | `False` |
+| `pillars.shadow.command` | `[]` |
+| `pillars.shadow.pillar` | `instinct` |
+| `pillars.shadow.timeout_s` | `2.0` |
+| `pillars.shadow.max_queue` | `256` |
+| `pillars.shadow.db_path` | *(empty — no code default)* |
 | `blackboard` | *(section)* |
 | `blackboard.run_events` | *(section)* |
 | `blackboard.run_events.enabled` | `False` |
+| `blackboard.delegation_chain` | *(section)* |
+| `blackboard.delegation_chain.enabled` | `False` |
+| `blackboard.merge_tool` | *(section)* |
+| `blackboard.merge_tool.enabled` | `False` |
+| `blackboard.routes` | *(section)* |
+| `blackboard.routes.enabled` | `False` |
+| `blackboard.allowed_repos` | `[]` |
+| `blackboard.pillar` | *(section)* |
+| `blackboard.pillar.enabled` | `False` |
+| `blackboard.pillar.name` | `blackboard-pillar` |
+| `blackboard.pillar.command` | `[]` |
+| `blackboard.pillar.readonly_dirs` | `[]` |
+| `blackboard.workers` | *(section)* |
+| `blackboard.workers.enabled` | `False` |
+| `blackboard.native_worker` | *(section)* |
+| `blackboard.native_worker.command` | `[]` |
+| `blackboard.native_worker.timeout_seconds` | `1800` |
 | `evals` | *(section)* |
 | `evals.results_dir` | `~/.prometheus/eval_results` |
 | `evals.skip_network_tasks` | `True` |
@@ -506,3 +543,9 @@ none either — the key is documented so its absence is visible.
 | `acp` | *(section)* |
 | `acp.enabled` | `False` |
 | `acp.clients` | `{}` *(open map)* |
+| `acp.private_paths` | `[]` |
+| `acp.agent` | *(section)* |
+| `acp.agent.enabled` | `False` |
+| `bots` | *(section)* |
+| `bots.unattended_run_timeout_seconds` | `300` |
+| `bots.attended_run_timeout_seconds` | `600` |

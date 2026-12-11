@@ -129,6 +129,10 @@ profile prometheus-bash flags=(attach_disconnected) {
   # too, like ~/.ssh. The daemon reads them itself, unconfined. `{,**}` takes
   # the directory itself, so it cannot be renamed out from under the rule.
   deny @{HOME}/.prometheus/node/{,**} rwlkmx,
+  # The ACP editor-shim credentials (cli/acp.py): paired device tokens stored
+  # under ~/.prometheus/acp-client/. Read and write refused so a model-driven
+  # shell cannot read or tamper with them. `{,**}` covers the directory itself.
+  deny @{HOME}/.prometheus/acp-client/{,**} rwlkmx,
   # The MCP store: servers the daemon STARTS at boot, outside this profile,
   # and their own credentials. Read and write; the * takes its .tmp file.
   deny @{HOME}/.prometheus/data/mcp_servers.json* rwlk,

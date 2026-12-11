@@ -10,8 +10,12 @@ from pydantic import BaseModel, Field
 
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
 
-# Re-use the same engine wiring as lcm_grep
-from prometheus.tools.builtin.lcm_grep import _get_engine
+# Re-use the same engine wiring and bot confinement helpers as lcm_grep
+from prometheus.tools.builtin.lcm_grep import (
+    _bot_lcm_session_allowed,
+    _bot_lcm_summary_allowed,
+    _get_engine,
+)
 
 
 class LCMExpandInput(BaseModel):
@@ -60,7 +64,7 @@ class LCMExpandTool(BaseTool):
                 is_error=True,
             )
 
-        if node is None:
+        if node is None or not _bot_lcm_summary_allowed(engine, node):
             return ToolResult(
                 output=f"Summary node {arguments.summary_id!r} not found.",
                 is_error=True,
@@ -83,7 +87,7 @@ class LCMExpandTool(BaseTool):
                 for mid in node.source_message_ids:
                     try:
                         msg = conv_store.get_by_id(mid)
-                        if msg is not None:
+                        if msg is not None and _bot_lcm_session_allowed(getattr(msg, "session_id", None)):
                             lines.append(
                                 f"  [{msg.role}] turn={msg.turn_index} "
                                 f"id={msg.message_id}"
@@ -105,7 +109,7 @@ class LCMExpandTool(BaseTool):
                 for child_id in node.parent_ids:
                     try:
                         child = summary_store.get_by_id(child_id)
-                        if child is not None:
+                        if child is not None and _bot_lcm_summary_allowed(engine, child):
                             lines.append(
                                 f"  [summary] id={child.id} depth={child.depth} "
                                 f"sources={len(child.source_message_ids)} "

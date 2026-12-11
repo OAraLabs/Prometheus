@@ -32,13 +32,19 @@ never written to directly from here.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
 import time
 from typing import TYPE_CHECKING, Callable
 
-from prometheus.memory.entity_validation import classify_entity, quarantine
+from prometheus.memory.entity_validation import (
+    archive_dropped_fact,
+    classify_entity,
+    classify_fact,
+    quarantine,
+)
 from prometheus.memory.store import EXTRACTOR_GLOBAL_SCOPE, MemoryStore
 from prometheus.utils.file_extract import owner_words
 
@@ -69,6 +75,7 @@ Rules:
 - Skip generic statements ("the user said hello").
 - Confidence >= 0.8: explicitly stated. 0.5-0.8: implied. < 0.5: uncertain.
 - Output ONLY JSON objects, one per line. No prose, no markdown.
+- If there are no facts worth extracting, output: []
 
 Messages:
 {messages}
@@ -76,6 +83,22 @@ Messages:
 
 _BATCH_SIZE = 15  # messages per extraction call
 _DEFAULT_CADENCE_SECONDS = 1800  # 30 minutes
+_DEFAULT_MAX_PARSE_FAILURES = 3  # consecutive format failures on one batch before skipping it
+_STUCK_ROWID_MARK_PREFIX = "extractor_stuck_rowid:"
+_STUCK_COUNT_MARK_PREFIX = "extractor_stuck_count:"
+_LAST_SKIP_ROWID_MARK_PREFIX = "extractor_last_skip_rowid:"
+_JSON_KEY_OPEN_RE = re.compile(r'\{\s*"')
+
+
+def _supports_exclude_tombstoned(fn: object) -> bool:
+    """Return True if *fn* accepts ``exclude_tombstoned`` (or ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return "exclude_tombstoned" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 # ------------------------------------------------------------------
 # Extraction hygiene (2026-07 wiki-quality audit)
@@ -98,6 +121,8 @@ _DEFAULT_CADENCE_SECONDS = 1800  # 30 minutes
 from prometheus.memory.session_kind import (  # noqa: E402,F401
     MACHINE_SESSION_IDS as _MACHINE_SESSION_IDS,
     MACHINE_SESSION_PREFIXES as _MACHINE_SESSION_PREFIXES,
+    bot_id_from_session as _bot_id_from_session,
+    is_bot_session as _is_bot_session,
     is_machine_session as _is_machine_session,
 )
 
@@ -199,10 +224,12 @@ class MemoryExtractor:
         *,
         model: str = "default",
         batch_size: int = _BATCH_SIZE,
+        max_parse_failures: int = _DEFAULT_MAX_PARSE_FAILURES,
         post_extract_callback: Callable[[list[dict]], None] | None = None,
         signal_bus: object | None = None,
         telemetry: object | None = None,
         lcm_conversation_store: object | None = None,
+        allow_bot_id: str | None = None,
     ) -> None:
         from prometheus.learning.llm_envelope import LLMCallEnvelope
 
@@ -210,8 +237,10 @@ class MemoryExtractor:
         self._provider = provider
         self._model = model
         self._batch_size = batch_size
+        self._max_parse_failures = max(1, int(max_parse_failures))
         self._post_extract_callback = post_extract_callback
         self._signal_bus = signal_bus
+        self._allow_bot_id = allow_bot_id.strip() if isinstance(allow_bot_id, str) and allow_bot_id.strip() else None
         self._last_run: float = 0.0
         # Progress is now a DURABLE, PER-SCOPE ROWID cursor in ``memory.db``
         # (``extractor_cursors``), not an in-memory timestamp. The float this
@@ -296,10 +325,14 @@ class MemoryExtractor:
         # row compacted before extraction reaches it is skipped AND the cursor
         # moves past it. Compaction is therefore still the deadline it always
         # was; this fix is about restarts, not about that race.
-        parts = conv_store.messages_after_id(
-            since_row_id, limit=500, session_id=session_id,
-            include_compacted=False,
-        )
+        read_kwargs: dict[str, object] = {
+            "limit": 500,
+            "session_id": session_id,
+            "include_compacted": False,
+        }
+        if _supports_exclude_tombstoned(conv_store.messages_after_id):
+            read_kwargs["exclude_tombstoned"] = True
+        parts = conv_store.messages_after_id(since_row_id, **read_kwargs)
         rows_read = parts  # the unfiltered read, for a held advance below
 
         # The cursor advances over EVERY row READ this pass — including rows
@@ -327,12 +360,20 @@ class MemoryExtractor:
                 "not mined into memory", skipped,
             )
 
-        # HYGIENE: drop machine-harness sessions (evals/bakeoff, coding mode,
-        # gym, smoke, "system"). Their fixture chatter is not knowledge about
-        # the user — see _MACHINE_SESSION_PREFIXES.
+        # HYGIENE + BOT ISOLATION (WP-X.48 / B-2):
+        # 1. Drop machine-harness sessions (evals/bakeoff, coding mode, gym,
+        #    smoke, "system").
+        # 2. Main extractor (allow_bot_id is None) NEVER mines bot:* sessions
+        #    into main shared memory/wiki. A bot's own isolated extractor
+        #    (allow_bot_id set) ONLY mines sessions belonging to that exact bot.
         conversational_parts = [
             (part, words) for part, words in owner_parts
             if not _is_machine_session(part.session_id)
+            and (
+                not _is_bot_session(part.session_id)
+                if self._allow_bot_id is None
+                else _bot_id_from_session(part.session_id) == self._allow_bot_id
+            )
         ]
         machine_skipped = len(owner_parts) - len(conversational_parts)
         if machine_skipped:
@@ -359,26 +400,31 @@ class MemoryExtractor:
             log.debug("MemoryExtractor: no new user-provenance messages to process")
             return 0, []
 
+        scope_key = session_id if session_id is not None else EXTRACTOR_GLOBAL_SCOPE
+        self._prefetched_next: tuple[int, str] | None = None
         total_persisted = 0
         all_facts: list[dict] = []
         for i in range(0, len(messages), self._batch_size):
             batch = messages[i : i + self._batch_size]
-            result = await self._process_batch(batch)
+            next_batch = messages[i + self._batch_size : i + 2 * self._batch_size]
+            result = await self._process_batch(
+                batch, scope_key=scope_key, next_batch=next_batch or None,
+            )
             if result is None:
-                # The model call failed (outage, rate limit, timeout). Advancing
-                # past this batch would mark rows that were never mined as
-                # consumed, a permanent loss. So the cursor stops just below it,
-                # and the pass stops too: a later batch mined now could not be
-                # advanced past this one, and would be mined again on the retry.
-                # No retry limit: a long outage must not end in skipped rows.
+                # The model call failed (outage, rate limit, timeout) OR hit a
+                # format failure under its retry cap. Advancing past this batch
+                # would mark rows that were never mined as consumed, a permanent
+                # loss. So the cursor stops just below it, and the pass stops too:
+                # a later batch mined now could not be advanced past this one, and
+                # would be mined again on the retry.
                 held_at = min(m["row_id"] for m in batch)
                 max_row_by_scope = self._max_row_by_scope(
                     rows_read, session_id, below=held_at,
                 )
                 log.warning(
-                    "MemoryExtractor: model call failed for a batch of %d "
-                    "message(s); holding the cursor below rowid %d so they "
-                    "are retried next pass", len(batch), held_at,
+                    "MemoryExtractor: batch of %d message(s) failed; holding "
+                    "the cursor below rowid %d so they are retried next pass",
+                    len(batch), held_at,
                 )
                 break
             persisted, facts = result
@@ -529,6 +575,8 @@ class MemoryExtractor:
         for scope, row_id in max_row_by_scope.items():
             try:
                 self._store.set_extractor_cursor(scope, row_id)
+                if row_id > 0:
+                    self._clear_stuck_batch(scope, cursor_rowid=row_id)
             except Exception:
                 log.warning(
                     "MemoryExtractor: failed to advance cursor for scope %r to "
@@ -584,7 +632,11 @@ class MemoryExtractor:
     # ------------------------------------------------------------------
 
     async def _process_batch(
-        self, messages: list[dict],
+        self,
+        messages: list[dict],
+        *,
+        scope_key: str = EXTRACTOR_GLOBAL_SCOPE,
+        next_batch: list[dict] | None = None,
     ) -> tuple[int, list[dict]] | None:
         """Send one batch to the LLM and persist extracted facts.
 
@@ -592,27 +644,146 @@ class MemoryExtractor:
         when the model call failed. ``None`` is not ``(0, [])``: "the model
         found nothing" consumes the batch, a failed call must not.
         """
-        formatted = self._format_messages(messages)
-        prompt = _EXTRACTION_PROMPT.format(messages=formatted)
+        row_ids = [int(m.get("row_id") or 0) for m in messages if m.get("row_id")]
+        rowid_min = min(row_ids) if row_ids else 0
+        rowid_max = max(row_ids) if row_ids else 0
 
-        # Envelope returns None on failure (writes telemetry.silent_failures).
-        # Drops the redundant outer try/except per Sprint 4 audit.
-        raw = await self._call_model(prompt)
+        raw: str | None = None
+        prefetched = getattr(self, "_prefetched_next", None)
+        if prefetched is not None and prefetched[0] == rowid_min:
+            raw = prefetched[1]
+            self._prefetched_next = None
+        else:
+            self._prefetched_next = None
+            formatted = self._format_messages(messages)
+            prompt = _EXTRACTION_PROMPT.format(messages=formatted)
+            # Envelope returns None on failure (writes telemetry.silent_failures).
+            # Drops the redundant outer try/except per Sprint 4 audit.
+            raw = await self._call_model(prompt)
         if raw is None:
             return None
 
-        facts = self._parse_facts(raw)
+        facts, format_failed = self._parse_facts_result(raw)
+        if format_failed:
+            # JSON-shaped output that yielded zero valid facts (e.g. a
+            # misconfigured grammar forcing tool-call JSON, or broken schema)
+            # is a failed extraction, not "nothing worth remembering". Hold
+            # the cursor up to ``_max_parse_failures`` consecutive attempts on
+            # the same batch, then skip a single poisoned batch so later
+            # sessions are not wedged. When a second consecutive batch also
+            # hits the cap (looking systemic), probe the next batch ONCE if one
+            # is waiting: if that probe parses cleanly, skip this poisoned
+            # batch too so adjacent bad batches never wedge the sweep for good;
+            # hold only if the probe also fails (or no next batch exists yet).
+            consecutive = self._bump_stuck_batch(scope_key, rowid_min)
+            at_cap = consecutive >= self._max_parse_failures
+            systemic = False
+            if at_cap and self._has_unrecovered_skip(scope_key):
+                if next_batch:
+                    probe_prompt = _EXTRACTION_PROMPT.format(
+                        messages=self._format_messages(next_batch)
+                    )
+                    probe_raw = await self._call_model(probe_prompt)
+                    if probe_raw is None:
+                        systemic = True
+                    else:
+                        _probe_facts, probe_failed = self._parse_facts_result(probe_raw)
+                        if probe_failed:
+                            systemic = True
+                        else:
+                            next_rids = [
+                                int(m.get("row_id") or 0)
+                                for m in next_batch
+                                if m.get("row_id")
+                            ]
+                            self._prefetched_next = (
+                                min(next_rids) if next_rids else 0,
+                                probe_raw,
+                            )
+                else:
+                    systemic = True
+            skipped = at_cap and not systemic
+            self._record_parse_failure(
+                raw,
+                len(messages),
+                rowid_min=rowid_min,
+                rowid_max=rowid_max,
+                consecutive=consecutive,
+                skipped=skipped,
+                systemic=systemic,
+            )
+            if systemic:
+                log.error(
+                    "MemoryExtractor: systemic JSON parse failure in scope %r "
+                    "(batch rowids %d..%d reached %d failures right after a prior "
+                    "skipped batch); holding cursor instead of skipping history",
+                    scope_key, rowid_min, rowid_max, consecutive,
+                )
+                return None
+            if skipped:
+                log.error(
+                    "MemoryExtractor: skipping batch rowids %d..%d in scope %r after %d "
+                    "consecutive JSON parse failures so extraction does not wedge",
+                    rowid_min, rowid_max, scope_key, consecutive,
+                )
+                self._mark_batch_skipped(scope_key, rowid_max or rowid_min)
+                self._clear_stuck_batch(scope_key, batch_rowid_min=rowid_min)
+                return 0, []
+            return None
+
+        # Only clear this scope's stuck counter if THIS exact stuck batch
+        # succeeded; unrelated successes never wipe another batch's or scope's
+        # failure count. Any successful parse clears the systemic-skip flag for
+        # this scope.
+        self._clear_stuck_batch(scope_key, batch_rowid_min=rowid_min)
+        self._clear_last_skip(scope_key)
+        timestamps = [
+            float(m["timestamp"])
+            for m in messages
+            if m.get("timestamp") is not None
+        ]
+        batch_max_ts = max(timestamps) if timestamps else None
+        batch_max_rowid = rowid_max if rowid_max > 0 else None
         source_ids = [m["id"] for m in messages]
         persisted = 0
         persisted_facts: list[dict] = []
         for fact in facts:
-            # Structural entity gate: never persist junk (paths, code
-            # identifiers, shell syntax, over-long task strings) as entities.
-            # Rejections are quarantined for inspection, not silently dropped.
             entity_name = fact.get("entity_name", "")
-            reason = classify_entity(entity_name)
+            fact_text = fact.get("fact")
+            # Rewind-only guard: never resurrect a deleted/archived fact from
+            # messages older than the deletion. Newer messages re-learn normally.
+            if (
+                isinstance(fact_text, str)
+                and hasattr(self._store, "is_fact_rewind_suppressed")
+                and self._store.is_fact_rewind_suppressed(
+                    str(entity_name),
+                    fact_text,
+                    batch_max_timestamp=batch_max_ts,
+                    batch_max_rowid=batch_max_rowid,
+                )
+            ):
+                log.debug(
+                    "MemoryExtractor: skipping rewind-suppressed fact for %r", entity_name
+                )
+                continue
+            # Structural + junk gate: never persist paths, code identifiers,
+            # test/eval artifacts, or empty-conversation meta chatter as facts.
+            # Full fact text is archived losslessly to the owner-only JSONL
+            # archive (scrubbed on chat purge); the .log records entity/reason
+            # only so fact text never lingers outside the archive.
+            reason = classify_entity(entity_name) or classify_fact(entity_name, fact_text)
             if reason is not None:
-                quarantine(str(entity_name), reason, context="extractor")
+                archive_dropped_fact(
+                    fact,
+                    reason,
+                    context="extractor",
+                    source_event_ids=source_ids,
+                )
+                quarantine(
+                    str(entity_name),
+                    reason,
+                    context="extractor",
+                )
                 continue
             # Near-duplicate folding: rewrite a paraphrase to the stored
             # canonical text so persist_memory's exact-normalized dedup merges
@@ -679,6 +850,177 @@ class MemoryExtractor:
             )
         return None
 
+    @staticmethod
+    def _stuck_marks(scope_key: str) -> tuple[str, str, str]:
+        return (
+            f"{_STUCK_ROWID_MARK_PREFIX}{scope_key}",
+            f"{_STUCK_COUNT_MARK_PREFIX}{scope_key}",
+            f"{_LAST_SKIP_ROWID_MARK_PREFIX}{scope_key}",
+        )
+
+    def _bump_stuck_batch(self, scope_key: str, rowid_min: int) -> int:
+        """Increment and return consecutive parse-failure count for *(scope_key, rowid_min)*."""
+        rowid_mark, count_mark, _ = self._stuck_marks(scope_key)
+        try:
+            prev_row = self._store.get_mark(rowid_mark)
+            prev_cnt = self._store.get_mark(count_mark)
+            if prev_row is not None and int(prev_row) == int(rowid_min) and int(prev_cnt or 0) > 0:
+                count = int(prev_cnt or 0) + 1
+            else:
+                count = 1
+            self._store.set_mark(rowid_mark, float(rowid_min))
+            self._store.set_mark(count_mark, float(count))
+            return count
+        except Exception:
+            # Minimal mock stores without store_marks fall back to per-scope in-memory tracking.
+            mem = getattr(self, "_mem_stuck", None)
+            if mem is None:
+                mem = {}
+                self._mem_stuck = mem
+            prev = mem.get(scope_key)
+            if prev is not None and prev[0] == rowid_min and prev[1] > 0:
+                count = prev[1] + 1
+            else:
+                count = 1
+            mem[scope_key] = (rowid_min, count)
+            return count
+
+    def _clear_stuck_batch(
+        self,
+        scope_key: str,
+        *,
+        batch_rowid_min: int | None = None,
+        cursor_rowid: int | None = None,
+    ) -> None:
+        """Clear *scope_key*'s stuck counter ONLY if that exact stuck batch
+        succeeded or the scope's cursor has moved to/past the stuck rowid."""
+        rowid_mark, count_mark, _ = self._stuck_marks(scope_key)
+        mem = getattr(self, "_mem_stuck", None)
+        if isinstance(mem, dict) and scope_key in mem:
+            stuck_row, stuck_cnt = mem[scope_key]
+            if stuck_cnt > 0 and (
+                (batch_rowid_min is not None and int(batch_rowid_min) == int(stuck_row))
+                or (cursor_rowid is not None and int(cursor_rowid) >= int(stuck_row))
+            ):
+                mem.pop(scope_key, None)
+        try:
+            stuck_cnt = self._store.get_mark(count_mark)
+            if not stuck_cnt:
+                return
+            stuck_row = self._store.get_mark(rowid_mark)
+            if stuck_row is None:
+                return
+            if (
+                (batch_rowid_min is not None and int(batch_rowid_min) == int(stuck_row))
+                or (cursor_rowid is not None and int(cursor_rowid) >= int(stuck_row))
+            ):
+                if hasattr(self._store, "delete_mark"):
+                    self._store.delete_mark(rowid_mark)
+                    self._store.delete_mark(count_mark)
+                else:
+                    self._store.set_mark(count_mark, 0.0)
+        except Exception:
+            pass
+
+    def _has_unrecovered_skip(self, scope_key: str) -> bool:
+        _, _, skip_mark = self._stuck_marks(scope_key)
+        try:
+            val = self._store.get_mark(skip_mark)
+            return bool(val and float(val) > 0.0)
+        except Exception:
+            mem = getattr(self, "_mem_last_skip", None)
+            return bool(isinstance(mem, dict) and mem.get(scope_key, 0) > 0)
+
+    def _mark_batch_skipped(self, scope_key: str, rowid: int) -> None:
+        _, _, skip_mark = self._stuck_marks(scope_key)
+        marker = max(1, int(rowid))
+        try:
+            self._store.set_mark(skip_mark, float(marker))
+        except Exception:
+            mem = getattr(self, "_mem_last_skip", None)
+            if mem is None:
+                mem = {}
+                self._mem_last_skip = mem
+            mem[scope_key] = marker
+
+    def _clear_last_skip(self, scope_key: str) -> None:
+        _, _, skip_mark = self._stuck_marks(scope_key)
+        mem = getattr(self, "_mem_last_skip", None)
+        if isinstance(mem, dict):
+            mem.pop(scope_key, None)
+        try:
+            if hasattr(self._store, "delete_mark"):
+                self._store.delete_mark(skip_mark)
+            elif self._store.get_mark(skip_mark):
+                self._store.set_mark(skip_mark, 0.0)
+        except Exception:
+            pass
+
+    def _record_parse_failure(
+        self,
+        raw: str,
+        batch_size: int,
+        *,
+        rowid_min: int = 0,
+        rowid_max: int = 0,
+        consecutive: int = 1,
+        skipped: bool = False,
+        systemic: bool = False,
+    ) -> None:
+        """Record a JSON format failure in telemetry (best-effort, never raises)."""
+        if self._telemetry is None:
+            return
+        from prometheus.security.log_redaction import redact_secrets
+
+        safe_head = redact_secrets(raw[:120])
+        suffix = ""
+        if systemic:
+            suffix = (
+                f" (systemic format failure — holding rowids {rowid_min}..{rowid_max} "
+                f"after {consecutive} attempts)"
+            )
+        elif skipped:
+            suffix = f" (skipped rowids {rowid_min}..{rowid_max} after {consecutive} attempts)"
+        exc = ValueError(
+            f"MemoryExtractor: no facts parsed from {len(raw)} chars of "
+            f"JSON-shaped model output{suffix}"
+        )
+        try:
+            if hasattr(self._telemetry, "record_silent_failure"):
+                self._telemetry.record_silent_failure(
+                    subsystem="memory_extractor",
+                    operation="parse_memory_batch",
+                    exc=exc,
+                    context={
+                        "output_chars": len(raw),
+                        "batch_size": batch_size,
+                        "rowid_min": rowid_min,
+                        "rowid_max": rowid_max,
+                        "consecutive_failures": consecutive,
+                        "skipped": skipped,
+                        "systemic": systemic,
+                        "head": safe_head,
+                    },
+                )
+            if hasattr(self._telemetry, "record_run"):
+                self._telemetry.record_run(
+                    subsystem="memory_extractor",
+                    operation="parse_memory_batch",
+                    outcome="failed",
+                    summary={
+                        "output_chars": len(raw),
+                        "batch_size": batch_size,
+                        "rowid_min": rowid_min,
+                        "rowid_max": rowid_max,
+                        "consecutive_failures": consecutive,
+                        "skipped": skipped,
+                        "systemic": systemic,
+                    },
+                    model=self._model,
+                )
+        except Exception:
+            log.debug("MemoryExtractor: failed to record parse failure", exc_info=True)
+
     async def _call_model(self, prompt: str) -> str | None:
         """Invoke the model via LLMCallEnvelope. Returns None on failure."""
         return await self._envelope.call(
@@ -725,18 +1067,42 @@ class MemoryExtractor:
             lines.append(f"[{role}]: {content}")
         return "\n".join(lines)
 
-    @staticmethod
-    def _parse_facts(raw: str) -> list[dict]:
+    @classmethod
+    def _parse_facts(cls, raw: str) -> list[dict]:
         """Parse facts from JSON, fenced JSON, or newline-delimited JSON.
 
         Models commonly pretty-print JSON across multiple lines or wrap it in
         Markdown fences. Parsing one line at a time silently discarded those
         valid responses, leaving memory extraction with zero facts.
         """
+        facts, _ = cls._parse_facts_result(raw)
+        return facts
+
+    @staticmethod
+    def _is_empty_json_reply(value: object) -> bool:
+        """True when a parsed JSON document cleanly means 'no facts here'."""
+        if value is None or value == [] or value == {}:
+            return True
+        if isinstance(value, dict):
+            # Wrapper envelopes like {"facts": []}, {"facts": null},
+            # {"entities": []}, {"memories": null}, etc.
+            return all(v in (None, [], {}) for v in value.values())
+        return False
+
+    @classmethod
+    def _parse_facts_result(cls, raw: str) -> tuple[list[dict], bool]:
+        """Return ``(facts, format_failed)``.
+
+        ``format_failed`` is True only when the model emitted JSON-shaped text
+        that yielded zero valid fact objects and was not a well-formed empty
+        reply (``[]``, ``{}``, ``{"facts": []}``, ``{"facts": null}``,
+        ``{"entities": []}``, etc.) or prose that merely contains braces
+        (e.g. ``"Nothing about {user} here."``).
+        """
         required = {"entity_name", "fact"}
         text = raw.strip()
         if not text:
-            return []
+            return [], False
 
         # Markdown fences are presentation, not part of the JSON payload.
         if text.startswith("```"):
@@ -746,6 +1112,8 @@ class MemoryExtractor:
             if lines and lines[-1].strip() == "```":
                 lines = lines[:-1]
             text = "\n".join(lines).strip()
+            if not text:
+                return [], False
 
         def valid_facts(value: object) -> list[dict]:
             if isinstance(value, dict):
@@ -761,6 +1129,7 @@ class MemoryExtractor:
                 if isinstance(item, dict) and required.issubset(item)
             ]
 
+        parsed_any_json_obj = False
         # Preferred path: one complete JSON document (object or array).
         try:
             document = json.loads(text)
@@ -769,17 +1138,19 @@ class MemoryExtractor:
         else:
             parsed = valid_facts(document)
             if parsed:
-                return parsed
-            if document == [] or (
-                isinstance(document, dict) and document.get("facts") == []
-            ):
+                return parsed, False
+            if cls._is_empty_json_reply(document):
                 # The model's way of saying "nothing here", not a format failure.
-                return []
+                return [], False
+            if isinstance(document, (dict, list)):
+                parsed_any_json_obj = True
 
         # Fallback: decode consecutive JSON values from prose/NDJSON. Unlike
         # splitlines(), raw_decode supports pretty-printed, multi-line objects.
         decoder = json.JSONDecoder()
         facts: list[dict] = []
+        all_decoded_empty = True
+        decoded_count = 0
         pos = 0
         while pos < len(text):
             start = text.find("{", pos)
@@ -790,15 +1161,29 @@ class MemoryExtractor:
             except json.JSONDecodeError:
                 pos = start + 1
                 continue
+            decoded_count += 1
+            if not cls._is_empty_json_reply(obj):
+                all_decoded_empty = False
             facts.extend(valid_facts(obj))
             pos = end
-        if not facts and "{" in text:
+
+        if facts:
+            return facts, False
+        if decoded_count > 0 and all_decoded_empty:
+            return [], False
+
+        json_shaped = parsed_any_json_obj or decoded_count > 0 or bool(_JSON_KEY_OPEN_RE.search(text))
+        if json_shaped:
             # JSON-shaped output that yields nothing is a format failure, and
             # without this it reads exactly like "nothing worth remembering"
-            # (#798). A prose reply carries no brace and does not trip it.
+            # (#798). Prose (even with placeholder braces like "{user}") does
+            # not trip it.
+            from prometheus.security.log_redaction import redact_secrets
+
             log.warning(
                 "MemoryExtractor: no facts parsed from %d chars of JSON-shaped "
                 "model output; head: %r",
-                len(raw), raw[:120],
+                len(raw), redact_secrets(raw[:120]),
             )
-        return facts
+            return [], True
+        return [], False

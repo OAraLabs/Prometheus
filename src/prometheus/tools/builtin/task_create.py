@@ -136,6 +136,20 @@ class TaskCreateTool(BaseTool):
     async def execute(
         self, arguments: TaskCreateToolInput, context: ToolExecutionContext
     ) -> ToolResult:
+        # Bot child-run confinement (WP-X.48): detached background tasks
+        # (local_bash, local_agent, poll, file_watch) run outside the bot's
+        # in-process BotMemoryScope, per-bot grants, extra_critical, and bwrap floor.
+        from prometheus.engine.tool_context import is_bot_run_context
+
+        if is_bot_run_context():
+            return ToolResult(
+                output=(
+                    "task_create refused: bot runs cannot create detached background "
+                    "tasks because background runners do not inherit bot memory scope, "
+                    "per-bot grants, or extra_critical rules."
+                ),
+                is_error=True,
+            )
         # The conversation's profile holds here too: local_bash and poll run shell commands, and local_agent
         # starts a worker process that has every tool (config/profiles.spawn_refusal).
         from prometheus.config.profiles import spawn_refusal

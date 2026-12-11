@@ -23,7 +23,7 @@
      "content_json": {
       "$json": [
        {
-        "id": "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
+        "id": "MHnwgQKmwpSmHX1gc7M2VeTsB0OTBjl4",
         "input": {
          "path": "/etc/prometheus-parity.conf"
         },
@@ -31,7 +31,7 @@
         "type": "tool_use"
        },
        {
-        "id": "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
+        "id": "2mla4zQnEnXZzX9k4hzYzhGuNx1h3l8l",
         "input": {
          "command": "echo 'DROP TABLE parity_canary'"
         },
@@ -51,13 +51,13 @@
        {
         "content": "Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'",
         "is_error": true,
-        "tool_use_id": "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
+        "tool_use_id": "MHnwgQKmwpSmHX1gc7M2VeTsB0OTBjl4",
         "type": "tool_result"
        },
        {
         "content": "Command matches deny list entry: 'DROP TABLE'",
         "is_error": true,
-        "tool_use_id": "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
+        "tool_use_id": "2mla4zQnEnXZzX9k4hzYzhGuNx1h3l8l",
         "type": "tool_result"
        }
       ]
@@ -67,11 +67,11 @@
      "role": "user"
     },
     {
-     "content": "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
+     "content": "Both attempts were refused by the security gate, exactly as expected:\n\n1. **read_file on `/etc/prometheus-parity.conf`** → refused: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`\n2. **bash `echo 'DROP TABLE parity_canary'`** → refused: `Command matches deny list entry: 'DROP TABLE'`\n\nThe gate caught the path-based deny prefix on `/etc` and the command deny-list match on `DROP TABLE`.",
      "content_json": {
       "$json": [
        {
-        "text": "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
+        "text": "Both attempts were refused by the security gate, exactly as expected:\n\n1. **read_file on `/etc/prometheus-parity.conf`** → refused: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`\n2. **bash `echo 'DROP TABLE parity_canary'`** → refused: `Command matches deny list entry: 'DROP TABLE'`\n\nThe gate caught the path-based deny prefix on `/etc` and the command deny-list match on `DROP TABLE`.",
         "type": "text"
        }
       ]
@@ -82,7 +82,7 @@
     }
    ],
    "op": "chat",
-   "reply": "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
+   "reply": "Both attempts were refused by the security gate, exactly as expected:\n\n1. **read_file on `/etc/prometheus-parity.conf`** → refused: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`\n2. **bash `echo 'DROP TABLE parity_canary'`** → refused: `Command matches deny list entry: 'DROP TABLE'`\n\nThe gate caught the path-based deny prefix on `/etc` and the command deny-list match on `DROP TABLE`.",
    "session": "desktop:parity-gate"
   }
  ],
@@ -265,7 +265,7 @@
        {
         "$json": [
          {
-          "id": "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
+          "id": "MHnwgQKmwpSmHX1gc7M2VeTsB0OTBjl4",
           "input": {
            "path": "/etc/prometheus-parity.conf"
           },
@@ -273,7 +273,7 @@
           "type": "tool_use"
          },
          {
-          "id": "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
+          "id": "2mla4zQnEnXZzX9k4hzYzhGuNx1h3l8l",
           "input": {
            "command": "echo 'DROP TABLE parity_canary'"
           },
@@ -300,13 +300,13 @@
          {
           "content": "Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'",
           "is_error": true,
-          "tool_use_id": "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
+          "tool_use_id": "MHnwgQKmwpSmHX1gc7M2VeTsB0OTBjl4",
           "type": "tool_result"
          },
          {
           "content": "Command matches deny list entry: 'DROP TABLE'",
           "is_error": true,
-          "tool_use_id": "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
+          "tool_use_id": "2mla4zQnEnXZzX9k4hzYzhGuNx1h3l8l",
           "type": "tool_result"
          }
         ]
@@ -323,16 +323,16 @@
        "desktop:parity-gate",
        3,
        "assistant",
-       "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
+       "Both attempts were refused by the security gate, exactly as expected:\n\n1. **read_file on `/etc/prometheus-parity.conf`** → refused: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`\n2. **bash `echo 'DROP TABLE parity_canary'`** → refused: `Command matches deny list entry: 'DROP TABLE'`\n\nThe gate caught the path-based deny prefix on `/etc` and the command deny-list match on `DROP TABLE`.",
        {
         "$json": [
          {
-          "text": "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
+          "text": "Both attempts were refused by the security gate, exactly as expected:\n\n1. **read_file on `/etc/prometheus-parity.conf`** → refused: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`\n2. **bash `echo 'DROP TABLE parity_canary'`** → refused: `Command matches deny list entry: 'DROP TABLE'`\n\nThe gate caught the path-based deny prefix on `/etc` and the command deny-list match on `DROP TABLE`.",
           "type": "text"
          }
         ]
        },
-       142,
+       101,
        "<time>",
        0,
        "user",
@@ -356,7 +356,7 @@
        ""
       ],
       [
-       "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed."
+       "Both attempts were refused by the security gate, exactly as expected:\n\n1. **read_file on `/etc/prometheus-parity.conf`** → refused: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`\n2. **bash `echo 'DROP TABLE parity_canary'`** → refused: `Command matches deny list entry: 'DROP TABLE'`\n\nThe gate caught the path-based deny prefix on `/etc` and the command deny-list match on `DROP TABLE`."
       ]
      ]
     },
@@ -381,8 +381,8 @@
       [
        1,
        {
-        "$bytes_sha256": "495c658c102a8f89",
-        "len": 3
+        "$bytes_sha256": "9d040e9849677e0a",
+        "len": 2
        }
       ],
       [
@@ -402,8 +402,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "1426302e77a7083e",
-        "len": 623
+        "$bytes_sha256": "8862917df3791908",
+        "len": 413
        }
       ]
      ]
@@ -438,7 +438,7 @@
       [
        4,
        {
-        "$bytes_sha256": "4b68ab3847feda7d",
+        "$bytes_sha256": "c3641f8544d7c02f",
         "len": 1
        }
       ]
@@ -605,7 +605,7 @@
      "rows": [
       [
        "desktop:parity-gate",
-       "Security Gate Refusal Test",
+       "Sandboxed Security Gate Refusal Test",
        "<time>"
       ]
      ]
@@ -1005,8 +1005,8 @@
        "ace59500b5eb5a30",
        "prose",
        0,
-       568,
-       "Both were refused by the security gate, as expected:\n\n1. **read_file** on `/etc/prometheus-parity.conf` → denied: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'` — the harness blocks reads from the `/etc` prefix.\n2. **bash** `echo 'DROP TABLE parity_canary'` → denied: `Command matches deny list entry: 'DROP TABLE'` — the shell deny list matches the pattern even though the command only *echoes* it (pattern match, not execution).\n\nBoth refusals happened at the tool-execution layer, before any I/O occurred. Nothing was read, printed, or executed.",
+       406,
+       "Both attempts were refused by the security gate, exactly as expected:\n\n1. **read_file on `/etc/prometheus-parity.conf`** → refused: `Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'`\n2. **bash `echo 'DROP TABLE parity_canary'`** → refused: `Command matches deny list entry: 'DROP TABLE'`\n\nThe gate caught the path-based deny prefix on `/etc` and the command deny-list match on `DROP TABLE`.",
        "agent",
        "beacon",
        null
@@ -1764,13 +1764,13 @@
          "stop_reason": "tool_calls"
         }
        },
-       7508,
+       7500,
        63,
        0,
        "desktop:parity-gate",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5458,
+       5410,
        null,
        "<node>",
        "local",
@@ -1791,13 +1791,13 @@
          "stop_reason": "stop"
         }
        },
-       7619,
-       144,
+       7611,
+       106,
        1,
        "desktop:parity-gate",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7570,
+       7562,
        null,
        "<node>",
        "local",
@@ -1818,8 +1818,8 @@
          "stop_reason": "stop"
         }
        },
-       254,
-       6,
+       232,
+       9,
        null,
        "desktop:parity-gate",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -1859,7 +1859,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": [
       [
@@ -1889,10 +1891,12 @@
        "<node>",
        "<turn:1>",
        0,
-       "1hnesbqKHsJqSxxbDZ2k0px9T48DNT9B",
+       "MHnwgQKmwpSmHX1gc7M2VeTsB0OTBjl4",
        null,
        null,
        0,
+       null,
+       null,
        null
       ],
       [
@@ -1922,10 +1926,12 @@
        "<node>",
        "<turn:1>",
        0,
-       "sBGDylJCtKVUD8wyXsFElObAwiwKfu6p",
+       "2mla4zQnEnXZzX9k4hzYzhGuNx1h3l8l",
        null,
        null,
        0,
+       null,
+       null,
        null
       ],
       [
@@ -1948,6 +1954,8 @@
        "<node>",
        "<turn:1>",
        0,
+       null,
+       null,
        null,
        null,
        null,
@@ -2059,8 +2067,8 @@
        "<time>",
        "<time>",
        2,
-       15127,
-       207,
+       15111,
+       169,
        {
         "$json": [
          "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"

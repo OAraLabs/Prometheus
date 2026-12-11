@@ -377,7 +377,11 @@ class OllamaProvider(ModelProvider):
         if self._force_json:
             payload["format"] = "json"
 
-        if request.tools:
+        suppress_tools = (
+            getattr(request, "suppress_tools", False)
+            or getattr(request, "tool_choice", "auto") == "none"
+        )
+        if request.tools and not suppress_tools:
             payload["tools"] = [
                 {
                     "type": "function",
@@ -393,7 +397,7 @@ class OllamaProvider(ModelProvider):
                 }
                 for t in request.tools
             ]
-        elif self._grammar:
+        elif self._grammar and not suppress_tools:
             # Only send grammar when tools aren't in the payload — with --jinja,
             # the server handles tool calling natively and grammar conflicts with it
             payload["grammar"] = self._grammar

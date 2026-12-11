@@ -33,8 +33,8 @@ GLOBAL = "test" + secrets.token_hex(8)  # NOT the real secret
 LOGGER = "prometheus.web.ws_server"
 
 
-async def _bridge(store=None) -> tuple[WebSocketBridge, int]:
-    bridge = WebSocketBridge(api_token=GLOBAL, device_store=store)
+async def _bridge(store=None, *, config=None) -> tuple[WebSocketBridge, int]:
+    bridge = WebSocketBridge(api_token=GLOBAL, device_store=store, config=config)
     await bridge.start(host="127.0.0.1", port=0)
     return bridge, bridge._server.sockets[0].getsockname()[1]
 
@@ -92,14 +92,14 @@ async def test_a_revoked_device_is_named_and_no_token_material_is_logged(tmp_pat
         with caplog.at_level(logging.DEBUG):
             await _attempt(port, json.dumps({"type": "auth", "token": token}),
                            user_agent_header="Beacon/0.4.3 (macOS)",
-                           origin="http://localhost:5173")
+                           origin="http://localhost:8005")   # the dashboard the daemon serves
     finally:
         await bridge.stop()
 
     [line] = _rejections(caplog)
     assert "(revoked device)" in line
     assert minted["id"] in line and "Kitchen Mac" in line
-    assert "Beacon/0.4.3" in line and "localhost:5173" in line
+    assert "Beacon/0.4.3" in line and "localhost:8005" in line
     # Every record the DAEMON side wrote, at any level — including the
     # websockets library's own DEBUG frame log, which used to carry the auth
     # frame verbatim. (websockets.client is this test's client, not the daemon.)

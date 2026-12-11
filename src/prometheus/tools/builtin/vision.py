@@ -101,11 +101,28 @@ class VisionTool(BaseTool):
 
         # Build multimodal message for the provider
         # The provider must support OpenAI-style multimodal content blocks
-        provider = context.metadata.get("provider")
+        from prometheus.engine.tool_context import (
+            BotBudgetMeterUnavailableError,
+            is_bot_run_context,
+            wrap_provider_for_bot_budget,
+        )
+
+        try:
+            provider = wrap_provider_for_bot_budget(context.metadata.get("provider"))
+        except BotBudgetMeterUnavailableError as exc:
+            return ToolResult(
+                output=f"Vision refused: {exc}",
+                is_error=True,
+            )
         if provider is None:
             return ToolResult(
                 output=f"Image at {path.name}: {path.stat().st_size} bytes. "
                 f"No provider available for vision analysis.",
+                is_error=True,
+            )
+        if is_bot_run_context() and not getattr(provider, "_is_bot_budget_proxy", False):
+            return ToolResult(
+                output="Vision refused: bot budget meter unavailable",
                 is_error=True,
             )
 
@@ -125,6 +142,8 @@ class VisionTool(BaseTool):
                 messages=messages_payload,
                 system_prompt="You are analyzing an image. Be detailed and accurate.",
                 max_tokens=2000,
+                suppress_tools=True,
+                tool_choice="none",
             )
 
             # Through the envelope (WP-X.21 T11): the request passes unchanged,

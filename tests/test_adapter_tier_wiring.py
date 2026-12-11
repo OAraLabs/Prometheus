@@ -305,7 +305,8 @@ class TestBackendProbes:
         spec = BackendSpec(name="box", provider="llama_cpp", base_url="http://box")
         st = BackendStatus(name="box", provider="llama_cpp", base_url="http://box")
         await _probe_llama_cpp(_FakeClient(props=props), spec, st)
-        assert st.ok and st.n_ctx == 32768
+        expected_ctx = props["default_generation_settings"]["n_ctx"]
+        assert st.ok and expected_ctx > 0 and st.n_ctx == expected_ctx
         assert st.extra["tool_template"]["native"] is True
         assert st.extra["tool_template"]["call_format"] == "qwen-xml"
 

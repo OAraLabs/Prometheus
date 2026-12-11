@@ -87,7 +87,9 @@ DEFAULT_TRAJECTORIES = HOME / ".prometheus" / "trajectories"
 TELEMETRY_TARGETS = (
     ("tool_calls", "id", ("error_detail", "raw_model_output", "parsed_tool_call",
                           # telemetry v2 (WP-X.54)
-                          "raw_before_repair", "result_summary")),
+                          "raw_before_repair", "result_summary",
+                          # blackboard delegation chain (§10)
+                          "acting_agent", "delegated_by")),
     ("responses", "id", ("prose",)),
     ("silent_failures", "id", ("exception_msg", "traceback", "context", "response_body")),
     ("subsystem_runs", "id", ("summary_json",)),

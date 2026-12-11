@@ -107,6 +107,13 @@ def is_denied(path: Path | str, denied: Sequence[str]) -> bool:
     we cannot reason about is not one to hand back from inside a search that may
     be rooted anywhere.
     """
+    from prometheus.config.paths import held_sensitive_entry
+
+    try:
+        if held_sensitive_entry(Path(path).resolve()) is not None:   # a voice device's grep/glob skip them too
+            return True
+    except (OSError, RuntimeError):
+        return True
     if not denied:
         return False
     return matches_any_denied(path, denied)

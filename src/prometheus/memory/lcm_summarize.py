@@ -153,6 +153,7 @@ class LCMSummarizer:
             RuntimeError: If all retries are exhausted (also trips the breaker).
         """
         from prometheus.engine.pause import Paused  # a pause is not a failure: never retried, never counted
+        from prometheus.engine.tool_context import BotGuardRefusalError
 
         prompt = redact_secrets(prompt)
         if self.circuit_open:
@@ -179,6 +180,8 @@ class LCMSummarizer:
                         "Respond ONLY with the requested summary."
                     ),
                     max_tokens=1024,
+                    suppress_tools=True,
+                    tool_choice="none",
                 )
 
                 # Consume the stream and extract the complete text. Through the
@@ -188,11 +191,18 @@ class LCMSummarizer:
                 from prometheus.telemetry.tracker import get_telemetry_handle
 
                 from prometheus.config.ephemeral import recorded_session_id
+                from prometheus.engine.tool_context import wrap_provider_for_bot_budget
 
+                # Bind/verify bot budget metering against the RAW session_id BEFORE
+                # recorded_session_id() blanks ephemeral sessions for telemetry privacy.
+                metered_provider = wrap_provider_for_bot_budget(
+                    self._provider,
+                    session_id=session_id,
+                )
                 envelope = LLMCallEnvelope("lcm_summarizer", telemetry=get_telemetry_handle())
                 full_text = ""
                 # The conversation being compacted, under the loop's rule.
-                async for event in envelope.stream(provider=self._provider, request=request,
+                async for event in envelope.stream(provider=metered_provider, request=request,
                                                    operation="summarize",
                                                    session_id=recorded_session_id(session_id)):
                     from prometheus.providers.base import (
@@ -225,7 +235,7 @@ class LCMSummarizer:
                 self._consecutive_failures = 0
                 return full_text.strip()
 
-            except (LCMCircuitBreakerOpen, Paused):
+            except (LCMCircuitBreakerOpen, Paused, BotGuardRefusalError):
                 raise
             except Exception as exc:
                 last_error = exc

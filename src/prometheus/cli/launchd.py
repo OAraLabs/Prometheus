@@ -88,6 +88,15 @@ def render_plist(
     if associated_bundle_ids:
         job["AssociatedBundleIdentifiers"] = list(associated_bundle_ids)
     if environment:
+        from prometheus.security.env_scrub import scrubbed_names
+
+        secret_vars = scrubbed_names(environment)
+        if secret_vars:
+            raise ValueError(
+                "refusing to write secret-shaped variable(s) into LaunchAgent "
+                f"EnvironmentVariables ({', '.join(secret_vars)}); store secrets in "
+                "~/.config/prometheus/env instead"
+            )
         job["EnvironmentVariables"] = dict(environment)
     if working_directory is not None:
         job["WorkingDirectory"] = os.fspath(working_directory)

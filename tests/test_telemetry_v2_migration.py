@@ -49,6 +49,7 @@ EXPECTED_NEW_COLUMNS = {
         "tool_calls": [
             "turn_id", "round_index", "tool_use_id", "repair_kind",
             "raw_before_repair", "retry_index", "result_summary",
+            "acting_agent", "delegated_by",
         ],
         # Not T-1's: the provider and plan a call went through, stamped at call
         # time (telemetry/cost.provider_plan_stamp). Same additive rule, and the

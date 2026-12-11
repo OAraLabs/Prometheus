@@ -55,7 +55,7 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ALLOWED_KEYS = {
     "command", "args", "env", "cwd", "workingDirectory",
     "connectionTimeoutMs", "url", "headers", "transport",
-    "allowed_tools", "enabled",
+    "allowed_tools", "unattended_safe_tools", "enabled",
 }
 
 # The per-server maps whose VALUES are credentials — ``env`` for a stdio
@@ -281,6 +281,12 @@ class McpServerStore:
             or not all(isinstance(t, str) for t in allowed)
         ):
             raise McpStoreError("allowed_tools must be a list of strings")
+        unattended_safe = definition.get("unattended_safe_tools")
+        if unattended_safe is not None and (
+            not isinstance(unattended_safe, list)
+            or not all(isinstance(t, str) for t in unattended_safe)
+        ):
+            raise McpStoreError("unattended_safe_tools must be a list of strings")
         return definition
 
     # ── CRUD ───────────────────────────────────────────────────────

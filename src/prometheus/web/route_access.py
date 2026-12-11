@@ -124,6 +124,13 @@ MARKED_DEVICE_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("PUT", "/api/devices/{device_id}/computer"),          # a person marks; a device un-marks only itself
 })
 
+#: What an UPLOAD-ONLY device (the browser extension's credential, ``DeviceStore.mint_uploader``) may use: this
+#: and nothing else, not even what a chat client may. The route stays in OPERATOR_ONLY for every other scoped
+#: device; this table is the one extra door, judged only for a token that is an upload-only device.
+UPLOAD_ONLY_ALLOWED: frozenset[tuple[str, str]] = frozenset({
+    ("POST", "/api/learning/live-upload"),
+})
+
 #: The slash commands a scoped device may type. A message that is a command is not a conversation turn and runs
 #: with the OPERATOR's authority (``/gate off`` turns the permission gate off for the whole process, ``/revoke``
 #: removes a grant, and a dozen read daemon-wide state), so a scoped device's chat is default-deny here too: this
@@ -330,6 +337,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/extensions"),
     ("GET", "/api/extensions/traces/export"),
     ("GET", "/api/extensions/{name}/status"),
+    ("GET", "/api/extensions/{name}/v1/{subpath:path}"),
     ("POST", "/api/extensions/{name}/control/intent"),
     ("POST", "/api/extensions/{name}/control/confirm"),
     # /api/telemetry
@@ -345,7 +353,59 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/wiki/pages"),
     ("GET", "/api/wiki/search"),
     ("GET", "/api/wiki/stats"),
+    # /api/sessions checkpoint unified diff
+    ("GET", "/api/sessions/{session_id}/checkpoints/{checkpoint_id}/unified-diff"),
+    # /api/handoffs (owner-only outside-agent handoffs & per-project egress policy)
+    ("GET", "/api/handoffs/agents"),
+    ("GET", "/api/handoffs"),
+    ("POST", "/api/handoffs"),
+    ("GET", "/api/handoffs/{handoff_id}"),
+    ("POST", "/api/handoffs/{handoff_id}/send"),
+    ("POST", "/api/handoffs/{handoff_id}/cancel"),
+    ("GET", "/api/handoffs/egress/{project_id}"),
+    ("PUT", "/api/handoffs/egress/{project_id}"),
+    # /api/blackboard (blackboard/0 §8: refused to scoped phones; D22 pillars get BLACKBOARD_PILLAR_ALLOWED only)
+    ("GET", "/api/blackboard/board"),
+    ("POST", "/api/blackboard/run"),
+    ("POST", "/api/blackboard/merge"),
+    ("POST", "/api/blackboard/interpretations"),
+    ("POST", "/api/blackboard/escalate"),
+    ("POST", "/api/blackboard/missions"),
+    ("POST", "/api/blackboard/missions/{mission_id}/amend"),
+    ("GET", "/api/blackboard/pillars"),
+    ("POST", "/api/blackboard/pillars"),
+    ("POST", "/api/blackboard/pillars/start"),
+    ("POST", "/api/blackboard/pillars/stop"),
+    ("DELETE", "/api/blackboard/pillars/{pillar_id}"),
+    # /api/bots (WP-X.48: owner-only Bots roster, CRUD, manual run & per-bot grant revocation)
+    ("GET", "/api/bots"),
+    ("POST", "/api/bots"),
+    ("POST", "/api/bots/reload"),
+    ("GET", "/api/bots/{bot_id}"),
+    ("PUT", "/api/bots/{bot_id}"),
+    ("DELETE", "/api/bots/{bot_id}"),
+    ("POST", "/api/bots/{bot_id}/enable"),
+    ("POST", "/api/bots/{bot_id}/disable"),
+    ("POST", "/api/bots/{bot_id}/run"),
+    ("DELETE", "/api/bots/{bot_id}/grants"),
+    ("PUT", "/api/bots/{bot_id}/grants/{grant_id}/run-mode"),
 })
+
+#: D22 limited scope for a Blackboard coordination pillar credential (``platform == "pillar:blackboard"``).
+#: Default-deny everywhere else: can never approve anything, pair devices, touch config,
+#: amend roadmaps, call ``/api/code`` or ``/api/handoffs``, or open WebSocket / ACP.
+BLACKBOARD_PILLAR_ALLOWED: frozenset[tuple[str, str]] = frozenset({
+    ("GET", "/api/blackboard/board"),
+    ("POST", "/api/blackboard/run"),
+    ("POST", "/api/blackboard/merge"),
+    ("POST", "/api/blackboard/interpretations"),
+    ("POST", "/api/blackboard/escalate"),
+})
+
+
+def is_blackboard_pillar_allowed(method: str, path: str) -> bool:
+    """May a ``pillar:blackboard`` credential call *method* *path*? (D22 default-deny)."""
+    return _listed(BLACKBOARD_PILLAR_ALLOWED, method, path)
 
 
 def _listed(table: frozenset[tuple[str, str]], method: str, path: str) -> bool:
@@ -359,6 +419,11 @@ def _listed(table: frozenset[tuple[str, str]], method: str, path: str) -> bool:
 
 _OPERATOR_ONLY_LITERALS: frozenset[tuple[str, str]] = frozenset(
     (m, p) for m, p in OPERATOR_ONLY if "{" not in p)
+
+
+def is_upload_only_allowed(method: str, path: str) -> bool:
+    """May an upload-only device call *method* *path* (the ROUTED path)? Only :data:`UPLOAD_ONLY_ALLOWED`."""
+    return _listed(UPLOAD_ONLY_ALLOWED, method, path)
 
 
 def is_scoped_allowed(method: str, path: str, *, marked: Callable[[], bool] | None = None) -> bool:

@@ -227,15 +227,19 @@ class TestRecordASkill:
         registry.reload_user_skills.assert_not_called()
         _assert_refusal_recorded(tmp_path, caplog, "browser recording of")
 
-    def test_a_clean_recording_is_persisted(self, tmp_path):
+    def test_a_clean_recording_is_staged_as_a_draft(self, tmp_path):
         from prometheus.learning.live_recorder.service import LiveRecorderService
+        from prometheus.learning.skill_drafts import SkillDraftStore
 
         rec = _live_recorder_module()
         creator, auto = _creator(tmp_path)
-        service = LiveRecorderService(creator, recordings_dir=tmp_path / "recordings")
+        store = SkillDraftStore(tmp_path / "drafts")
+        service = LiveRecorderService(creator, recordings_dir=tmp_path / "recordings", draft_store=store)
         result = asyncio.run(service.handle_upload(
             rec._recording_events(), {"startUrl": rec.METADATA["start_url"], "duration": 6000}))
-        assert result["status"] == "created" and Path(result["skill_path"]).exists()
+        assert result["status"] == "draft"
+        assert list(auto.iterdir()) == []
+        store.get(result["draft_id"])
 
 
 # ---------------------------------------------------------------------------

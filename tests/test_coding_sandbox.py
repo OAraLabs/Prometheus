@@ -413,3 +413,16 @@ class TestDockerSandboxLive:
             assert "still-alive" in follow_up.output
         finally:
             box.close()
+
+
+def test_docker_available_is_false_when_docker_info_hangs(monkeypatch):
+    """A `docker info` that times out means no reachable daemon, not an exception (it once broke collection)."""
+    import subprocess as _subprocess
+
+    from prometheus.coding import sandbox as _sandbox
+
+    def _hang(*args, **kwargs):
+        raise _subprocess.TimeoutExpired(cmd=["docker", "info"], timeout=10)
+
+    monkeypatch.setattr(_sandbox.subprocess, "run", _hang)
+    assert _sandbox.docker_available() is False

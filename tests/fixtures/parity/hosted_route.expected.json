@@ -33,11 +33,11 @@
      "role": "user"
     },
     {
-     "content": "I'm ready to help you build great software — I harbor no doubts about that! 🚀",
+     "content": "I'm ready to help and harbor no doubts that we'll make great progress together!",
      "content_json": {
       "$json": [
        {
-        "text": "I'm ready to help you build great software — I harbor no doubts about that! 🚀",
+        "text": "I'm ready to help and harbor no doubts that we'll make great progress together!",
         "type": "text"
        }
       ]
@@ -48,7 +48,7 @@
     }
    ],
    "op": "chat",
-   "reply": "I'm ready to help you build great software — I harbor no doubts about that! 🚀",
+   "reply": "I'm ready to help and harbor no doubts that we'll make great progress together!",
    "session": "desktop:parity-hosted"
   }
  ],
@@ -230,11 +230,11 @@
        "desktop:parity-hosted",
        1,
        "assistant",
-       "I'm ready to help you build great software — I harbor no doubts about that! 🚀",
+       "I'm ready to help and harbor no doubts that we'll make great progress together!",
        {
         "$json": [
          {
-          "text": "I'm ready to help you build great software — I harbor no doubts about that! 🚀",
+          "text": "I'm ready to help and harbor no doubts that we'll make great progress together!",
           "type": "text"
          }
         ]
@@ -257,7 +257,7 @@
        "Parity check. Reply with one short friendly sentence that contains the word 'harbor'. Do not use any tools."
       ],
       [
-       "I'm ready to help you build great software — I harbor no doubts about that! 🚀"
+       "I'm ready to help and harbor no doubts that we'll make great progress together!"
       ]
      ]
     },
@@ -282,7 +282,7 @@
       [
        1,
        {
-        "$bytes_sha256": "802e40a08e421a76",
+        "$bytes_sha256": "61fc1bad7481acb8",
         "len": 2
        }
       ],
@@ -303,8 +303,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "43de7c8ae41ad2cc",
-        "len": 144
+        "$bytes_sha256": "b8eaf6baa8792821",
+        "len": 158
        }
       ]
      ]
@@ -325,7 +325,7 @@
       [
        2,
        {
-        "$bytes_sha256": "dc0e9c3658a1a3ed",
+        "$bytes_sha256": "c555eab45d08845a",
         "len": 1
        }
       ]
@@ -499,7 +499,7 @@
      "rows": [
       [
        "desktop:parity-hosted",
-       "Harbor Doubts Software Parity Check",
+       "Harbor Parity Check",
        "<time>"
       ]
      ]
@@ -831,8 +831,8 @@
        "ace59500b5eb5a30",
        "prose",
        0,
-       77,
-       "I'm ready to help you build great software — I harbor no doubts about that! 🚀",
+       79,
+       "I'm ready to help and harbor no doubts that we'll make great progress together!",
        "agent",
        "beacon",
        null
@@ -1590,14 +1590,14 @@
          "stop_reason": "end_turn"
         }
        },
-       15083,
-       25,
+       15154,
+       21,
        0,
        "desktop:parity-hosted",
        "claude-haiku-4-5",
        null,
        0,
-       14735,
+       14806,
        "<node>",
        "metered",
        null,
@@ -1617,13 +1617,13 @@
          "stop_reason": "stop"
         }
        },
-       105,
-       9,
+       102,
+       6,
        null,
        "desktop:parity-hosted",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       0,
+       15,
        null,
        "<node>",
        "local",
@@ -1658,7 +1658,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": []
     },
@@ -1765,8 +1767,8 @@
        "<time>",
        "<time>",
        1,
-       15083,
-       25,
+       15154,
+       21,
        {
         "$json": [
          "claude-haiku-4-5"

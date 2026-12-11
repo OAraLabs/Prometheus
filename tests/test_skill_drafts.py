@@ -89,7 +89,7 @@ def test_draft_id_format(store: SkillDraftStore):
     import re
 
     sidecar = store.create(DRAFT_CONTENT, source="video_ingestion")
-    assert re.fullmatch(r"draft-[0-9]+-[0-9a-f]{4}", sidecar["draft_id"])
+    assert re.fullmatch(r"draft-[0-9]+-[0-9a-f]{16}", sidecar["draft_id"])
 
 
 def test_list_newest_first(store: SkillDraftStore):
@@ -171,3 +171,13 @@ def test_default_dir_uses_config_dir(monkeypatch, tmp_path: Path):
     expected = tmp_path / "cfg" / "skills" / "drafts"
     assert (expected / f"{sidecar['draft_id']}.md").is_file()
     assert (expected / f"{sidecar['draft_id']}.json").is_file()
+
+
+def test_new_ids_are_unguessable_and_old_ones_still_valid():
+    from prometheus.learning.skill_drafts import SkillDraftStore
+
+    assert SkillDraftStore._validate_id("draft-1700000000-abcd") == "draft-1700000000-abcd"        # written before
+    assert SkillDraftStore._validate_id("draft-1700000000-0123456789abcdef")
+    for bad in ("draft-1-abcd\n", "draft-1-0123456789abcdef\n", "draft-1-0123456789abcde", "draft-1-" + "a" * 17):
+        with pytest.raises(ValueError):
+            SkillDraftStore._validate_id(bad)

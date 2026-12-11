@@ -28,9 +28,11 @@ Source: novel code for Prometheus, 2026-11-25.
 
 from __future__ import annotations
 
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -62,11 +64,25 @@ def is_acp_session(session_id: str) -> bool:
 
 
 class SessionNotFound(FrameError):
-    """The sessionId names no session this agent knows (schema -32002)."""
+    """The sessionId names no session this agent knows (schema -32002).
+
+    ``data.sessionId`` carries the requested id — the schema's named shape
+    for this error (TCK ACP-ERROR-003/004, DELETE-205)."""
 
     def __init__(self, session_id: str) -> None:
-        super().__init__(-32002, f"session not found: {session_id}", None)
+        super().__init__(-32002, f"session not found: {session_id}", None,
+                         data={"sessionId": session_id})
         self.session_id = session_id
+
+
+def _params_error(method: str, exc: ValidationError) -> FrameError:
+    """A -32602 whose message is ONE line (TCK ACP-ERROR-001): pydantic's
+    multi-line rendering is flattened, never sent raw."""
+    detail = "; ".join(
+        f"{'.'.join(str(p) for p in e['loc']) or 'params'}: {e['msg']}"
+        for e in exc.errors()
+    )
+    return FrameError(INVALID_PARAMS, f"invalid {method} params: {detail}")
 
 
 @dataclass
@@ -75,12 +91,15 @@ class PromptInsertion:
 
     Per the schema, PromptResponse acknowledges insertion, not completion.
     Processing is reported through state updates; this record is the durable
-    half of that contract.
+    half of that contract. ``duplicate`` is True when an idempotencyKey retry
+    returned an existing row (so the caller does not enqueue a second turn).
     """
 
     session_id: str
     message_id: str
     idempotency_key: str | None = None
+    text: str = ""
+    duplicate: bool = False
 
 
 @dataclass
@@ -88,26 +107,125 @@ class SessionMap:
     """ACP session bookkeeping over the LCM conversation store.
 
     ``store`` is a ``memory.lcm_conversation_store.LCMConversationStore`` (or a
-    test double with the same surface). No daemon globals are read here.
+    test double with the same surface). ``security_config`` is the daemon's
+    ``security`` config section passed to
+    :func:`prometheus.context.workspace.validate_workspace_path` so ACP
+    enforces the exact same workspace boundary as every other surface.
     """
 
     store: Any
-    #: Sessions created or resumed through THIS connection, with their cwd.
-    #: The store is the durable truth; this is the connection's working set.
+    security_config: dict[str, Any] | None = None
+    #: Sessions created or resumed through THIS connection, with their client-
+    #: reported cwd (display only — never the write boundary).
     _known: dict[str, str] = field(default_factory=dict)
+
+    # -- workspace / cwd validation ------------------------------------------
+
+    def validate_cwd(self, raw_cwd: str) -> Path | None:
+        """Validate an ACP ``cwd`` through ``context/workspace.validate_workspace_path``.
+
+        Returns:
+        - Resolved :class:`Path` when *raw_cwd* is a valid existing workspace
+          directory on this host (caller binds it in ``session_workspaces``).
+        - ``None`` when *raw_cwd* is an absolute path that does not exist on
+          this host and is NOT under any denied path (e.g. an editor on another
+          machine — caller records *raw_cwd* for ``session/list`` display only
+          and leaves the session unbound).
+
+        Raises :class:`FrameError` (``-32602``, single-line message) for
+        relative paths (including unexpanded ``~``), the filesystem root,
+        denied paths (even nonexistent children under a denied path), or
+        existing non-directories.
+        """
+        if not isinstance(raw_cwd, str) or not os.path.isabs(raw_cwd):
+            # "Agents reject a request with a relative cwd" (TCK ACP-SESSION-204).
+            raise FrameError(INVALID_PARAMS, "cwd must be an absolute path")
+
+        from prometheus.context.workspace import validate_workspace_path
+
+        try:
+            resolved, why = validate_workspace_path(raw_cwd, self.security_config)
+        except (OSError, ValueError) as exc:
+            msg = " ".join(str(exc).splitlines()).strip() or "invalid path"
+            raise FrameError(INVALID_PARAMS, f"invalid cwd: {msg}") from exc
+        if resolved is not None:
+            return resolved
+
+        try:
+            candidate = Path(raw_cwd.strip())
+            resolved_cand = candidate.resolve()
+            is_nonexistent = not resolved_cand.exists() and not candidate.is_symlink()
+        except (OSError, ValueError) as exc:
+            msg = " ".join(str(exc).splitlines()).strip() or "invalid path"
+            raise FrameError(INVALID_PARAMS, f"invalid cwd: {msg}") from exc
+        # Nonexistent on this host (and not a symlink): allow unbound ONLY if
+        # it is neither the filesystem root nor under any configured denied path.
+        if is_nonexistent:
+            if resolved_cand == Path(resolved_cand.anchor):
+                raise FrameError(INVALID_PARAMS, "invalid cwd: the filesystem root cannot be a workspace")
+            from prometheus.config.shipped_defaults import resolve_denied_paths
+            from prometheus.security.path_guard import denied_entry_matches, denying_entry
+
+            raw_entries = resolve_denied_paths(self.security_config or {})
+            resolved_str = str(resolved_cand)
+            for raw_entry in raw_entries:
+                if denied_entry_matches(resolved_str, raw_entry):
+                    raise FrameError(
+                        INVALID_PARAMS,
+                        f"invalid cwd: {resolved_cand} is under denied path {raw_entry}",
+                    )
+            entries: dict[str, str] = {}
+            for raw_entry in raw_entries:
+                entries.setdefault(str(Path(raw_entry).expanduser()), raw_entry)
+            hit = denying_entry(resolved_cand, entries)
+            if hit is not None:
+                raise FrameError(
+                    INVALID_PARAMS,
+                    f"invalid cwd: {resolved_cand} is under denied path {entries[hit]}",
+                )
+            return None
+
+        reason = " ".join((why or "workspace path refused").splitlines()).strip()
+        raise FrameError(INVALID_PARAMS, f"invalid cwd: {reason}")
+
+    def _record_display_cwd(self, session_id: str, cwd: str) -> None:
+        self._known[session_id] = cwd
+        setter = getattr(self.store, "set_acp_session_cwd", None)
+        if callable(setter):
+            setter(session_id, cwd)
+
+    def _get_display_cwd(self, session_id: str) -> str | None:
+        getter = getattr(self.store, "get_acp_session_cwd", None)
+        if callable(getter):
+            val = getter(session_id)
+            if isinstance(val, str) and val:
+                return val
+        return None
 
     # -- session/new ---------------------------------------------------------
 
-    def new_session(self, params: dict[str, Any]) -> types.NewSessionResponse:
+    def new_session(self, params: dict[str, Any], *, session_id: str | None = None) -> types.NewSessionResponse:
+        """Create a session. *session_id* lets the caller supply an id it has
+        ALREADY claimed for a device (the gateway mints ownership before any
+        store write); None keeps the map's own mint. Either way the id is
+        server-generated — never a client-chosen one."""
         try:
             req = types.NewSessionRequest.model_validate(params)
         except ValidationError as exc:
-            raise FrameError(INVALID_PARAMS, f"invalid session/new params: {exc}") from exc
-        session_id = new_session_id()
-        self._known[session_id] = req.cwd
-        # The cwd is durable too (session_workspaces), so session/list can
-        # report a real cwd after a restart — SessionInfo requires it.
-        self.store.set_session_workspace(session_id, req.cwd, set_by="acp")
+            raise _params_error("session/new", exc) from exc
+        bound = self.validate_cwd(req.cwd)
+        if req.mcp_servers:
+            # No MCP transport is supported or advertised in A4-1; an
+            # unadvertised transport MUST be -32602, never silently ignored
+            # (TCK ACP-MCP-203). MCP wiring is later work.
+            raise FrameError(INVALID_PARAMS, "mcpServers: no MCP transport is supported by this agent")
+        session_id = session_id or new_session_id()
+        # Keep the client's reported cwd for session/list display separately
+        # from the bound workspace; bind session_workspaces ONLY when
+        # validate_workspace_path accepted an existing local directory.
+        self._record_display_cwd(session_id, req.cwd)
+        if bound is not None:
+            self.store.set_session_workspace(session_id, str(bound), set_by="acp")
         return types.NewSessionResponse(session_id=session_id)
 
     # -- session/list --------------------------------------------------------
@@ -116,13 +234,30 @@ class SessionMap:
         try:
             req = types.ListSessionsRequest.model_validate(params)
         except ValidationError as exc:
-            raise FrameError(INVALID_PARAMS, f"invalid session/list params: {exc}") from exc
+            raise _params_error("session/list", exc) from exc
+        if req.cursor is not None:
+            # No pagination is implemented, so no cursor was ever issued;
+            # a token the agent never issued is -32602 (TCK ACP-LIST-003).
+            raise FrameError(INVALID_PARAMS, "cursor was never issued by this agent")
+        if req.cwd is not None and not os.path.isabs(req.cwd):
+            raise FrameError(INVALID_PARAMS, "cwd filter must be an absolute path")
+        want = os.path.normpath(req.cwd) if req.cwd is not None else None
         infos: list[types.SessionInfo] = []
         for row in self.store.list_sessions():
             sid = row.get("session_id", "")
             if not is_acp_session(sid):
                 continue
-            cwd = self._known.get(sid) or self.store.get_session_workspace(sid) or req.cwd or ""
+            cwd = (
+                self._known.get(sid)
+                or self._get_display_cwd(sid)
+                or self.store.get_session_workspace(sid)
+                or ""
+            )
+            if want is not None and os.path.normpath(cwd) != want:
+                # Only the SAME directory matches — subdirectories don't, and
+                # a session with no recorded cwd never matches a filter
+                # (TCK ACP-LIST-002/203).
+                continue
             infos.append(types.SessionInfo(
                 session_id=sid,
                 cwd=cwd,
@@ -146,27 +281,30 @@ class SessionMap:
         try:
             req = types.PromptRequest.model_validate(params)
         except ValidationError as exc:
-            raise FrameError(INVALID_PARAMS, f"invalid session/prompt params: {exc}") from exc
+            raise _params_error("session/prompt", exc) from exc
         session_id = req.session_id
         if not is_acp_session(session_id):
             raise SessionNotFound(session_id)
         key_obj = req.idempotency_key
         # The generated type is a RootModel[str]; the wire value is .root.
         key: str | None = key_obj.root if key_obj is not None else None
-        if key is not None:
-            if not (1 <= len(key) <= IDEMPOTENCY_KEY_MAX):
-                raise FrameError(INVALID_PARAMS, "idempotencyKey must be 1..255 characters")
         text = "\n".join(b.text for b in req.prompt if getattr(b, "text", None))
         with self.store.transaction():
+            if self._deleted(session_id) or not self._exists(session_id):
+                raise SessionNotFound(session_id)
+            if key is not None and not (1 <= len(key) <= IDEMPOTENCY_KEY_MAX):
+                raise FrameError(INVALID_PARAMS, "idempotencyKey must be 1..255 characters")
             if key is not None:
                 stored = self.store.get_message_client_ids(session_id)
                 for row_id, cid in stored.items():
                     if cid == f"{_CLAIM_PREFIX}{key}":
-                        return PromptInsertion(session_id, str(row_id), key)
+                        return PromptInsertion(
+                            session_id, str(row_id), key, text=text, duplicate=True,
+                        )
             row_id = self._insert_user_row(session_id, text)
             if key is not None:
                 self.store.set_message_client_id(session_id, row_id, f"{_CLAIM_PREFIX}{key}")
-        return PromptInsertion(session_id, str(row_id), key)
+        return PromptInsertion(session_id, str(row_id), key, text=text, duplicate=False)
 
     def _insert_user_row(self, session_id: str, text: str) -> int:
         """One user row through the store's own insert (ids, redaction, FTS)."""
@@ -196,19 +334,34 @@ class SessionMap:
         try:
             req = types.ResumeSessionRequest.model_validate(params)
         except ValidationError as exc:
-            raise FrameError(INVALID_PARAMS, f"invalid session/resume params: {exc}") from exc
+            raise _params_error("session/resume", exc) from exc
         session_id = req.session_id
-        if not is_acp_session(session_id) or not self.store.has_session_rows(session_id):
+        if not is_acp_session(session_id) or self._deleted(session_id) \
+                or not self._exists(session_id):
             raise SessionNotFound(session_id)
-        self._known[session_id] = req.cwd
-        self.store.set_session_workspace(session_id, req.cwd, set_by="acp")
+        bound = self.validate_cwd(req.cwd)
+        if req.mcp_servers:
+            raise FrameError(INVALID_PARAMS, "mcpServers: no MCP transport is supported by this agent")
+        if req.replay_from is not None:
+            # Validate replayFrom BEFORE mutating workspace so a malformed
+            # cursor (-32602) leaves stored state untouched.
+            # The generated union coerces {} to the default-bearing "start"
+            # variant; the WIRE shape is what judges malformation. Only an
+            # explicit {"type": "start"} (plus optional _meta) replays;
+            # anything else is malformed or unsupported and MUST be -32602
+            # (TCK ACP-RESUME-208) — never silently resumed without replay.
+            raw_cursor = params.get("replayFrom")
+            if not isinstance(raw_cursor, dict) or raw_cursor.get("type") != "start":
+                raise FrameError(INVALID_PARAMS, "malformed or unsupported replayFrom cursor")
+        self._record_display_cwd(session_id, req.cwd)
+        if bound is not None:
+            self.store.set_session_workspace(session_id, str(bound), set_by="acp")
+        else:
+            # Nonexistent absolute cwd (e.g. remote editor): keep display cwd,
+            # clear any prior binding so turns run unbound.
+            self.store.set_session_workspace(session_id, "", set_by="acp")
         replay: list[dict[str, Any]] = []
         if req.replay_from is not None:
-            # Only the "start" cursor exists in the pinned tag; anything else
-            # was already refused by the generated union's open-variant guard
-            # unless _-prefixed, and an unsupported cursor MUST be -32602.
-            if getattr(req.replay_from, "type", None) != "start":
-                raise FrameError(INVALID_PARAMS, "unsupported replayFrom cursor")
             # messages_after_id SELECTs rowid AS row_id — the durable wire id.
             # (get_all_messages deliberately returns row_id=0; never key on it.)
             parts = self.store.messages_after_id(0, session_id=session_id)
@@ -222,13 +375,34 @@ class SessionMap:
         try:
             req = types.DeleteSessionRequest.model_validate(params)
         except ValidationError as exc:
-            raise FrameError(INVALID_PARAMS, f"invalid session/delete params: {exc}") from exc
+            raise _params_error("session/delete", exc) from exc
         session_id = req.session_id
         if not is_acp_session(session_id):
             raise SessionNotFound(session_id)
-        self.store.tombstone_session(session_id)
+        with self.store.transaction():
+            if self._deleted(session_id) or not self.store.has_session_rows(session_id):
+                raise SessionNotFound(session_id)
+            self.store.tombstone_session(session_id)
         self._known.pop(session_id, None)
         return types.DeleteSessionResponse()
+
+    def _exists(self, session_id: str) -> bool:
+        """The session exists: message rows, or a workspace binding made
+        before its first message (session/new writes one). Same rule the
+        store's has_session_rows uses."""
+        return bool(self.store.has_session_rows(session_id))
+
+    def _deleted(self, session_id: str) -> bool:
+        """True when the session was TOMBSTONED and has not spoken since.
+        The store's tombstone is a watermark: a session with MESSAGE rows
+        that list_sessions hides is tombstoned-and-quiet (the listing's only
+        suppression rule); a session that never spoke needs the tombstone
+        row itself (is_session_tombstoned). No second tombstone vocabulary
+        is invented here (TCK ACP-DELETE-205)."""
+        if self.store.max_rowid(session_id) > 0:
+            return not any(r.get("session_id") == session_id for r in self.store.list_sessions())
+        checker = getattr(self.store, "is_session_tombstoned", None)
+        return bool(checker(session_id)) if callable(checker) else False
 
 
 def message_update(part: Any) -> dict[str, Any]:

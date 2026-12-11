@@ -46,7 +46,9 @@ log = logging.getLogger("prometheus")
 
 # Subcommands whose stdout is consumed by scripts, not read by a person.
 # Their console logging defaults to WARNING like the chat surfaces do.
-_QUIET_CONSOLE_COMMANDS: frozenset[str] = frozenset({"token"})
+# `acp` is here because its stdout is an editor's ACP frame stream: a log
+# line on stdout would corrupt the protocol (diagnostics go to stderr).
+_QUIET_CONSOLE_COMMANDS: frozenset[str] = frozenset({"token", "acp"})
 
 
 # ---------------------------------------------------------------------------
@@ -1164,6 +1166,25 @@ async def run_interactive(
 # Coding mode (SPRINT-coding-mode v2) — one sandboxed iterate-to-green run
 # ---------------------------------------------------------------------------
 
+# Worktree per run (coding.worktree_per_run): enabled when explicitly set to
+# `true` in config (still ships `false` by default). Cleanup, WIP preservation,
+# detached-commit preservation, linked-worktree git plumbing, and count/disk
+# caps are enforced by prometheus.coding.worktrees.
+_WORKTREE_PER_RUN_AVAILABLE = True
+
+
+def _worktree_per_run_enabled(coding_cfg: dict[str, Any]) -> bool:
+    """Whether this coding run uses a per-run git worktree."""
+    if coding_cfg.get("worktree_per_run", False) is True and not _WORKTREE_PER_RUN_AVAILABLE:
+        print(
+            "warning: coding.worktree_per_run is disabled in this release and is ignored; "
+            "this run uses a full clone",
+            file=sys.stderr,
+        )
+        return False
+    return coding_cfg.get("worktree_per_run", False) is True
+
+
 def run_coding_task(args) -> int:
     """`oara code` — clone, run the session, print the JSON report.
 
@@ -1257,17 +1278,17 @@ def run_coding_task(args) -> int:
     # threaded to this call is a setting that silently does nothing.
     coding_cfg = config.get("coding", {}) or {}
     sandbox_backend = str(coding_cfg.get("sandbox_type", "process"))
-    # Worktree per run (experimental, blackboard protocol §5): the run gets
-    # its own checkout of the source repo, removed when the run completes.
-    # Off (the shipped default) keeps the full-clone behavior exactly as it
-    # was. The branch still lives in the checkout either way; the report's
-    # sandbox_root names it, and the caller merges from there.
-    worktree_per_run = coding_cfg.get("worktree_per_run", False) is True
+    # Worktree per run (blackboard protocol §5, opt-in): the run gets its own
+    # linked worktree of the source repo, removed when the run completes (after
+    # preserving any uncommitted work or detached commits). Off (the shipped
+    # default) keeps the full-clone behavior exactly as before.
+    worktree_per_run = _worktree_per_run_enabled(coding_cfg)
     # A worktree shares the source's refs; two runs on one source must not
     # share a checkout OR a branch name. The clone path already tolerates a
     # reused task id (its own clone, its own refs); the worktree path makes
     # the per-run branch unique the same way the sandbox instance id is.
     branch_suffix = f"-{_uuid4().hex[:8]}" if worktree_per_run else ""
+    run_branch = f"coding/{task_id}{branch_suffix}"
     # The model's commands in this run (code_run, and the acceptance command
     # that runs its code) go behind the bash tool's floors — the security
     # section of THIS config, not whatever a default path search finds.
@@ -1283,6 +1304,9 @@ def run_coding_task(args) -> int:
             network_isolation=bool(coding_cfg.get("network_isolation", False)),
             image=coding_cfg.get("docker_image") or None,
             worktree=worktree_per_run,
+            worktree_kind="run",
+            max_worktrees=int(coding_cfg.get("worktree_max_count", 16)),
+            max_worktree_disk_mb=int(coding_cfg.get("worktree_max_disk_mb", 4096)),
         )
     except Exception as exc:
         # A requested-but-unavailable backend raises rather than degrading, so
@@ -1333,6 +1357,7 @@ def run_coding_task(args) -> int:
         # id, not the task id, which a caller may reuse (audit Q2).
         coding_run_id=sandbox_instance_id,
         branch_suffix=branch_suffix,
+        worktree_source_repo=Path(args.repo).resolve() if worktree_per_run else None,
     )
     # A coding run must ALWAYS emit a JSON report and a verdict exit code —
     # an uncaught exception mid-run (a model-output edge case, a provider
@@ -1391,9 +1416,14 @@ def run_coding_task(args) -> int:
         # place. Never fatal: a cleanup failure must not replace the run's
         # verdict.
         if worktree_per_run:
-            from prometheus.coding.sandbox import remove_run_worktree
+            from prometheus.coding.worktrees import WorktreeManager
             try:
-                removed, wip_branch = remove_run_worktree(args.repo, sandbox.root)
+                mgr = WorktreeManager(args.repo, sandbox_parent)
+                removed, wip_branch = mgr.dispose(
+                    sandbox.root,
+                    disposition="run_end",
+                    branch=run_branch,
+                )
                 if wip_branch:
                     print(
                         f"note: uncommitted work preserved as a WIP commit on "
@@ -1647,8 +1677,10 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command")
 
     # Onboarding Phase 0: the canonical setup/diagnostics surface.
+    from prometheus.cli.acp import add_acp_subparser
     from prometheus.cli.doctor import add_doctor_subparser
     from prometheus.cli.gepa import add_gepa_subparser
+    from prometheus.cli.memory_repair import add_memory_repair_subparser
     from prometheus.cli.pair import add_pair_subparser
     from prometheus.cli.retention import add_retention_subparser
     from prometheus.cli.scrub import add_scrub_subparser
@@ -1659,11 +1691,13 @@ def main() -> None:
     add_setup_subparser(subparsers)
     add_token_subparser(subparsers)
     add_pair_subparser(subparsers)
+    add_acp_subparser(subparsers)
     add_doctor_subparser(subparsers)
     add_retention_subparser(subparsers)
     add_install_service_subparser(subparsers)
     add_gepa_subparser(subparsers)
     add_scrub_subparser(subparsers)
+    add_memory_repair_subparser(subparsers)
     add_tailscale_subparser(subparsers)
 
     daemon_parser = subparsers.add_parser("daemon", help="Start always-on daemon")
@@ -1991,6 +2025,12 @@ def main() -> None:
         from prometheus.cli.tailscale import run_tailscale_command
         sys.exit(run_tailscale_command(args, load_config(args.config)))
 
+    # `oara acp` — the editor shim: relay ACP v2 on stdio to a RUNNING daemon's /acp gateway.
+    # Never starts a daemon, never reads the API token; its credential is its own paired device token.
+    if args.command == "acp":
+        from prometheus.cli.acp import run_acp_command
+        sys.exit(run_acp_command(args, load_config(args.config)))
+
     # `oara doctor` — install diagnostics (exit nonzero on errors).
     if args.command == "doctor":
         from prometheus.cli.doctor import run_doctor_command
@@ -2090,6 +2130,12 @@ def main() -> None:
     if args.command == "scrub":
         from prometheus.cli.scrub import run_scrub
         sys.exit(run_scrub(args))
+
+    # `oara memory-repair` — one-time archive/recompute/rewind repair for memory.db + wiki.
+    # Dry run unless --apply. No model, no config; stop the daemon to apply.
+    if args.command == "memory-repair":
+        from prometheus.cli.memory_repair import run_memory_repair
+        sys.exit(run_memory_repair(args))
 
     # Migration subcommand — runs pre-agent, no model needed
     if args.command == "retention":
@@ -2345,12 +2391,25 @@ def main() -> None:
     # gateway surfaces do. Fail-open: no store, no recall, no crash.
     memory_recall = None
     try:
-        from prometheus.memory.recall import MemoryRecall, RecallConfig
+        from prometheus.config.paths import resolve_libraries, set_libraries
+        from prometheus.memory.recall import MemoryRecall, RecallConfig, resolve_brain_extension
         from prometheus.memory.store import MemoryStore
 
+        library_errors: list[str] = []
+        set_libraries(resolve_libraries(config, errors=library_errors))
+        for why in library_errors:
+            log.error("Reference library not attached: %s", why)
         recall_cfg = RecallConfig.from_config(config)
+        brain_ext = resolve_brain_extension(config, recall_cfg)
+        if brain_ext is not None:
+            from prometheus.tools.builtin.vault import set_brain_extension
+            set_brain_extension(brain_ext)
         if recall_cfg.enabled:
-            memory_recall = MemoryRecall(store=MemoryStore(), config=recall_cfg)
+            memory_recall = MemoryRecall(
+                store=MemoryStore(),
+                config=recall_cfg,
+                brain_extension=brain_ext,
+            )
     except Exception:
         log.warning("Memory recall unavailable for CLI session", exc_info=True)
 
