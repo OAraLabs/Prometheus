@@ -83,6 +83,20 @@ brew install oaralabs/tap/oara
 
 Use the full name: a bare `brew install oara` fails because the tap isn't trusted. The install takes a few minutes, since every Homebrew dependency comes prebuilt, and like a plain pip install it runs `oara daemon` and pairs with Beacon.
 
+**On Arch Linux & Omarchy** — build a native package with [`packaging/arch/PKGBUILD`](../../packaging/arch/PKGBUILD) (isolated venv under `/opt/oara-prometheus/venv`, installs `/usr/bin/oara` and `/usr/lib/systemd/user/prometheus.service` with zero conflict with Arch's CNCF `prometheus` package), or lazy-install via `mise`:
+
+```bash
+# Native Arch package (from a checkout):
+cd packaging/arch && makepkg -si
+oara setup --fast
+systemctl --user daemon-reload && systemctl --user enable --now prometheus
+
+# Or lazy-install via mise (Omarchy's default-agent pattern):
+mise use -g pipx:oara-prometheus
+```
+
+See [`packaging/arch/README.md`](../../packaging/arch/README.md) for AUR publishing and optional Omarchy Web App setup (`omarchy-webapp-install`).
+
 ## Run setup
 
 ```bash
