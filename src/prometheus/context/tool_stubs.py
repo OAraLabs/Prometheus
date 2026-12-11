@@ -9,7 +9,8 @@ property names. So every tool is in ``tools``:
   model must never call with guessed arguments) with their whole schema;
 * every other tool as a SKELETON: its name, one line of description (at most
   80 characters), and its top-level property names with their primitive type
-  and the allowed values of a short enum, all optional, sorted.
+  and the allowed values of a short enum (of any length for the vault tools'
+  library names), all optional, sorted.
 
 The block is sorted by name and built once per run, so it is byte-identical
 across rounds (the template renders it ahead of the system text: one changed
@@ -56,6 +57,17 @@ def catalog_mode(deferred_cfg: Any) -> str:
 #: A stub lists an enum's values only when there are at most this many; a
 #: longer one is left to the refusal, which carries the whole schema.
 MAX_STUB_ENUM = 8
+#: (tool, argument) whose enum a stub lists whatever its length: the library
+#: names of the vault tools. Leaving a long one out, as MAX_STUB_ENUM does,
+#: would leave a local model with no names at all: the skeleton's one line of
+#: description clips vault_search's library catalog ("Search the BRAIN VAULT"),
+#: and a bad name is refused by the tool, not by validation, so no refusal ever
+#: brings the schema. Carrying the catalog instead would mean describing both
+#: tools in full on every local run. The names are the owner's own short list,
+#: already whole in the full schema, so the stub carries them all, never part.
+UNCAPPED_STUB_ENUMS: frozenset[tuple[str, str]] = frozenset({
+    ("vault_search", "library"), ("vault_read", "library"),
+})
 #: A stub's one line of description, at most this many characters.
 STUB_LINE = 80
 #: Refusals with the full schema per tool per turn; the next one says stop.
@@ -159,14 +171,15 @@ def full(schema: dict[str, Any]) -> dict[str, Any]:
             "input_schema": sanitize(_input_schema(schema))}
 
 
-def _stub_property(prop: Any) -> dict[str, Any]:
+def _stub_property(prop: Any, uncapped: bool = False) -> dict[str, Any]:
     """A stub argument: its primitive type, always (an untyped argument lets the
     grammar take any JSON value there, and the 27B then packed every argument
     into the first one: 5/12 right arguments, 27 refusals, fix 6's tier,
-    2026-10-16), and a short enum's values."""
+    2026-10-16), and a short enum's values (any enum's, *uncapped*: see
+    UNCAPPED_STUB_ENUMS). Every value or none, never part of the list."""
     out: dict[str, Any] = {"type": primitive_type(prop)}
     enum = prop.get("enum") if isinstance(prop, dict) else None
-    if isinstance(enum, list) and 0 < len(enum) <= MAX_STUB_ENUM:
+    if isinstance(enum, list) and enum and (uncapped or len(enum) <= MAX_STUB_ENUM):
         out["enum"] = list(enum)
     return out
 
@@ -179,7 +192,8 @@ def skeleton(schema: dict[str, Any]) -> dict[str, Any]:
         "description": first_line(schema.get("description", ""), STUB_LINE),
         "input_schema": {
             "type": "object",
-            "properties": {k: _stub_property(props[k]) for k in sorted(props)},
+            "properties": {k: _stub_property(props[k], (schema["name"], k) in UNCAPPED_STUB_ENUMS)
+                           for k in sorted(props)},
         },
     }
 

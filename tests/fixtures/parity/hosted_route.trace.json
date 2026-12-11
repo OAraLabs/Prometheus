@@ -133,7 +133,7 @@
   {
    "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-haiku-4-5-20251001\",\"id\":\"msg_011ChevEqhuv4LZf3mujHZYN\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"container\":null,\"stop_reason\":null,\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":348,\"cache_creation_input_tokens\":14806,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":14806,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":1,\"service_tier\":\"standard\",\"inference_geo\":\"not_available\",\"speed\":\"standard\"},\"diagnostics\":null}     }\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}     }\n\nevent: ping\ndata: {\"type\": \"ping\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"I\"}           }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"'m ready to help\"} }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" and\"}   }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" harbor\"}      }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" no\"}  }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" doub\"}              }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ts that\"}           }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" we\"}            }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"'ll make great\"}       }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" progress together!\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0        }\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"stop_details\":null,\"container\":null},\"usage\":{\"input_tokens\":348,\"cache_creation_input_tokens\":14806,\"cache_read_input_tokens\":0,\"output_tokens\":21}       }\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"            }\n\n",
    "content_type": "text/event-stream; charset=utf-8",
-   "fingerprint": "6be30a1f42d4daf3",
+   "fingerprint": "ffcaf79f0263dab3",
    "method": "POST",
    "path": "/v1/messages",
    "request": {
@@ -1616,12 +1616,25 @@
       "name": "todo_write"
      },
      {
-      "description": "Search the BRAIN VAULT — the owner's second brain, compiled from their notes and past conversations: projects, decisions, people, companies and standing engineering principles. Returns matching page paths with context; read a full page with vault_read. Searches the vault's compiled wiki/ tree. This is NOT the Prometheus wiki (wiki_query) — different knowledge, different root.",
+      "description": "Search the BRAIN VAULT — the owner's second brain, compiled from their notes and past conversations: projects, decisions, people, hardware and standing engineering principles — and any attached reference libraries. Call this BEFORE answering, or saying you don't know, when asked about something of the owner's that is not in the conversation. The optional `library` filter searches one attached library. Returns matching page paths with context; read a full page with vault_read. Searches compiled wiki/ trees. This is NOT the Prometheus wiki (wiki_query).",
       "input_schema": {
        "description": "Arguments for vault_search.",
        "properties": {
+        "library": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Optional reference library name to restrict the search to (when multiple libraries are attached via `libraries:`). Omit to search all attached libraries.",
+         "title": "Library"
+        },
         "query": {
-         "description": "What to look for in the brain vault's compiled knowledge.",
+         "description": "What to look for in the attached reference library's compiled knowledge.",
          "title": "Query",
          "type": "string"
         }
@@ -1635,10 +1648,23 @@
       "name": "vault_search"
      },
      {
-      "description": "Read a file from the BRAIN VAULT by its vault-relative path — compiled pages under wiki/, original sources under raw/, human notes under notes/. Read-only. Large files come in windows: a partial read names the true size, the next offset, and an outline of '@offset heading' jump targets. Use vault_search first to find the path (its context lines carry @offset for jumping).",
+      "description": "Read a file from the BRAIN VAULT or attached library by relative path. Compiled pages live under wiki/, original sources under raw/, and human notes under notes/. Pass `library` when reading from a named library. Read-only. Large files come in windows: a partial read names the true size, the next offset, and an outline of '@offset heading' jump targets.",
       "input_schema": {
        "description": "Arguments for vault_read.",
        "properties": {
+        "library": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Optional reference library name when multiple libraries are attached (matching the `[library:<name>]` tag from vault_search).",
+         "title": "Library"
+        },
         "max_chars": {
          "default": 12000,
          "description": "Window size in characters, clamped to 1000-48000. The default leaves room for the daemon's per-result budget; raise it only for a deliberate long pull.",
@@ -1652,7 +1678,7 @@
          "type": "integer"
         },
         "path": {
-         "description": "Path relative to the brain vault root, e.g. 'wiki/sources/concepts/Standing-Principles.md' or 'raw/claude-chats/2026-04-24-prometheus3.md'.",
+         "description": "Path relative to the reference library / brain vault root, e.g. 'wiki/sources/concepts/Standing-Principles.md'.",
          "title": "Path",
          "type": "string",
          "x-prometheus-path": "file",

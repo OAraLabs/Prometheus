@@ -2391,12 +2391,25 @@ def main() -> None:
     # gateway surfaces do. Fail-open: no store, no recall, no crash.
     memory_recall = None
     try:
-        from prometheus.memory.recall import MemoryRecall, RecallConfig
+        from prometheus.config.paths import resolve_libraries, set_libraries
+        from prometheus.memory.recall import MemoryRecall, RecallConfig, resolve_brain_extension
         from prometheus.memory.store import MemoryStore
 
+        library_errors: list[str] = []
+        set_libraries(resolve_libraries(config, errors=library_errors))
+        for why in library_errors:
+            log.error("Reference library not attached: %s", why)
         recall_cfg = RecallConfig.from_config(config)
+        brain_ext = resolve_brain_extension(config, recall_cfg)
+        if brain_ext is not None:
+            from prometheus.tools.builtin.vault import set_brain_extension
+            set_brain_extension(brain_ext)
         if recall_cfg.enabled:
-            memory_recall = MemoryRecall(store=MemoryStore(), config=recall_cfg)
+            memory_recall = MemoryRecall(
+                store=MemoryStore(),
+                config=recall_cfg,
+                brain_extension=brain_ext,
+            )
     except Exception:
         log.warning("Memory recall unavailable for CLI session", exc_info=True)
 

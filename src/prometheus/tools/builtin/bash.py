@@ -152,6 +152,13 @@ class BashTool(BaseTool):
             is_bot_run_context,
         )
 
+        from prometheus.config.paths import held_run_start_refusal
+
+        held_refusal = held_run_start_refusal()
+        if held_refusal is not None:
+            return ToolResult(output=f"Refused: {held_refusal}", is_error=True,
+                              metadata={"write_floor": "refused", "read_floor": "refused"})
+
         bot_run = is_bot_run_context()
         cwd = Path(arguments.cwd).expanduser().resolve() if arguments.cwd else context.cwd.resolve()
 

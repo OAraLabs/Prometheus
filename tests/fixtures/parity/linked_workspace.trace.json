@@ -133,7 +133,7 @@
   {
    "body": "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ofa0rwJCZwuTt8IrHYpMozKr1ckNJb7P\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\"}}]}}],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"path\\\":\\\"\"}}]}}],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"data\"}}]}}],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\".txt\"}}]}}],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"\"}}]}}],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}}],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"index\":0,\"delta\":{}}],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[],\"created\":1796306616,\"id\":\"chatcmpl-f4lslKVnrDCKtB3UMtDHShAiI5XKGZlS\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":26,\"prompt_tokens\":7555,\"total_tokens\":7581,\"prompt_tokens_details\":{\"cached_tokens\":5442}},\"timings\":{\"cache_n\":5442,\"prompt_n\":2113,\"prompt_ms\":925.923,\"prompt_per_token_ms\":0.4382030288689068,\"prompt_per_second\":2282.0472112691878,\"predicted_n\":26,\"predicted_ms\":568.48,\"predicted_per_token_ms\":22.7392,\"predicted_per_second\":43.97692091190543}}\n\ndata: [DONE]\n\n",
    "content_type": "text/event-stream",
-   "fingerprint": "5285a0870e6eb8b3",
+   "fingerprint": "3f5b04e891a7f96a",
    "method": "POST",
    "path": "/v1/chat/completions",
    "request": {
@@ -1169,10 +1169,13 @@
      },
      {
       "function": {
-       "description": "Read a file from the BRAIN VAULT by its vault-relative path",
+       "description": "Read a file from the BRAIN VAULT or attached library by relative path.",
        "name": "vault_read",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "max_chars": {
           "type": "integer"
          },
@@ -1194,6 +1197,9 @@
        "name": "vault_search",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "query": {
           "type": "string"
          }
@@ -1404,7 +1410,7 @@
   {
    "body": "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"-\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" Cod\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"ename\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\":\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" **\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"AT\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"LAS\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"-\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"7\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"**\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"\\n\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"-\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" The\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" tally\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" for\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" blue\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\":\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\" **\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"9\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"delta\":{\"content\":\"**\"}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"delta\":{}}],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[],\"created\":1796306617,\"id\":\"chatcmpl-RBWEq5YREfV59FtK7NmXFU5BUnSqVn1Y\",\"model\":\"/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf\",\"system_fingerprint\":\"b1-9d57ce456\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":21,\"prompt_tokens\":7629,\"total_tokens\":7650,\"prompt_tokens_details\":{\"cached_tokens\":7580}},\"timings\":{\"cache_n\":7580,\"prompt_n\":49,\"prompt_ms\":165.984,\"prompt_per_token_ms\":3.3874285714285715,\"prompt_per_second\":295.2091767881241,\"predicted_n\":21,\"predicted_ms\":450.38,\"predicted_per_token_ms\":22.519,\"predicted_per_second\":44.40694524623651}}\n\ndata: [DONE]\n\n",
    "content_type": "text/event-stream",
-   "fingerprint": "a140fcb602ff7c52",
+   "fingerprint": "9eaf7c08e12ca149",
    "method": "POST",
    "path": "/v1/chat/completions",
    "request": {
@@ -2458,10 +2464,13 @@
      },
      {
       "function": {
-       "description": "Read a file from the BRAIN VAULT by its vault-relative path",
+       "description": "Read a file from the BRAIN VAULT or attached library by relative path.",
        "name": "vault_read",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "max_chars": {
           "type": "integer"
          },
@@ -2483,6 +2492,9 @@
        "name": "vault_search",
        "parameters": {
         "properties": {
+         "library": {
+          "type": "string"
+         },
          "query": {
           "type": "string"
          }

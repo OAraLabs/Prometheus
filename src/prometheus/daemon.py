@@ -808,6 +808,17 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     vault_root = resolve_vault_root(config)
     set_vault_root(vault_root)
     logger.info("Brain vault root resolved to %s (read-only)", vault_root)
+    from prometheus.config.paths import resolve_libraries, set_libraries
+    _library_errors: list[str] = []
+    _attached_libs = resolve_libraries(config, errors=_library_errors)
+    for _why in _library_errors:
+        logger.error("Reference library not attached: %s", _why)
+    set_libraries(_attached_libs)
+    if len(_attached_libs) > 1 or (_attached_libs and _attached_libs[0].name != "default"):
+        logger.info(
+            "Reference libraries attached (read-only): %s",
+            ", ".join(f"{lib.name}={lib.path}" for lib in _attached_libs),
+        )
     if vault_root == wiki_root:
         logger.warning(
             "Brain vault root and Prometheus wiki root are THE SAME PATH (%s) "
@@ -2275,7 +2286,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     memory_recall = None  # set below when the store comes up; web path reads it
     try:
         from prometheus.memory.learning_switch import start_memory_extraction
-        from prometheus.memory.recall import MemoryRecall, RecallConfig
+        from prometheus.memory.recall import MemoryRecall, RecallConfig, resolve_brain_extension
         from prometheus.memory.store import MemoryStore
         from prometheus.memory.wiki_compiler import WikiCompiler
         from prometheus.tools.builtin.wiki_compile import set_wiki_compiler
@@ -2294,14 +2305,23 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         # pattern as session_manager.lcm_engine above) — run_async reads the
         # attribute per call, so this reaches every subsequent turn.
         recall_cfg = RecallConfig.from_config(config)
+        brain_ext = resolve_brain_extension(config, recall_cfg)
+        if brain_ext is not None:
+            from prometheus.tools.builtin.vault import set_brain_extension
+            set_brain_extension(brain_ext)
         if recall_cfg.enabled:
-            memory_recall = MemoryRecall(store=memory_store, config=recall_cfg)
+            memory_recall = MemoryRecall(
+                store=memory_store,
+                config=recall_cfg,
+                brain_extension=brain_ext,
+            )
             agent_loop.memory_recall = memory_recall
             logger.info(
-                "Memory recall wired (max_facts=%d, max_chars=%d, min_confidence=%.2f)",
+                "Memory recall wired (max_facts=%d, max_chars=%d, min_confidence=%.2f, brain_extension=%s)",
                 recall_cfg.max_facts,
                 recall_cfg.max_chars,
                 recall_cfg.min_confidence,
+                brain_ext.extension_name if brain_ext else "none",
             )
         else:
             logger.info("Memory recall disabled (memory.recall.enabled=false)")
@@ -2465,6 +2485,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             from prometheus.sentinel.memory_consolidator import MemoryConsolidator
             from prometheus.sentinel.telemetry_digest import TelemetryDigest
             from prometheus.sentinel.knowledge_synth import KnowledgeSynthesizer
+            from prometheus.sentinel.wiki_synthesizer import WikiSynthesizer
             from prometheus.tools.builtin.sentinel_status import set_sentinel_components
             from prometheus.tools.builtin.wiki_lint_tool import (
                 set_wiki_linter as set_lint_wiki_linter,
@@ -2516,6 +2537,34 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                     wiki_root=wiki_root,
                 )
 
+            wiki_synthesizer = None
+            _wiki_refusal = None
+            if (
+                "memory_store" in dir()
+                and insight_synthesis_enabled(config, sentinel_config)
+                and sentinel_config.get("wiki_synthesis_enabled", False)
+            ):
+                from prometheus.sentinel.wiki_synthesizer import wiki_synthesis_refusal
+
+                _wiki_refusal = wiki_synthesis_refusal(
+                    (config.get("model") or {}).get("provider", "llama_cpp"), sentinel_config)
+                if _wiki_refusal is not None:
+                    logger.warning("SENTINEL: %s", _wiki_refusal)
+            if _wiki_refusal is None and (
+                "memory_store" in dir()
+                and insight_synthesis_enabled(config, sentinel_config)
+                and sentinel_config.get("wiki_synthesis_enabled", False)
+            ):
+                wiki_synthesizer = WikiSynthesizer(
+                    store=memory_store,
+                    provider=provider,
+                    model=model_name,
+                    wiki_root=wiki_root,
+                    wiki_compiler=wiki_compiler if "wiki_compiler" in dir() else None,
+                    max_pages_per_cycle=sentinel_config.get("wiki_synthesis_max_pages", 3),
+                    telemetry=telemetry,
+                )
+
             # Orchestrators
             autodream = AutoDreamEngine(
                 signal_bus,
@@ -2523,6 +2572,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 memory_consolidator=mem_consolidator,
                 telemetry_digest=tel_digest,
                 knowledge_synth=knowledge_synth,
+                wiki_synthesizer=wiki_synthesizer,
                 config=sentinel_config,
             )
             observer = ActivityObserver(
