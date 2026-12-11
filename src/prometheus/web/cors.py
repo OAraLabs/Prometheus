@@ -95,7 +95,7 @@ def own_ui_origin(origin: str, config: Mapping[str, Any] | None, *, local_ip: st
     if serve is not None and parts.scheme == "https" and origin == f"https://{serve.origin(serve.rest_port)}":
         return True
     network = (config or {}).get("network") or {}
-    tls_on = isinstance(network, Mapping) and network.get("home_network") is True
+    tls_on = isinstance(network, Mapping) and network.get("home_network", False) is True
     wanted = {"http": _port("api_port", 8005), "https": _port("tls_api_port", 8006) if tls_on else None}.get(
         parts.scheme)
     if wanted is None or port != wanted:
