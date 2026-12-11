@@ -46,5 +46,5 @@ container. They are listed under
 [known limits](https://oara.ai/docs/limits/). A way to get past a control
 that the docs say *does* hold is in scope.
 
-Beacon, Beacon for iOS and OAra Voice are closed source and are not in this
+Beacon, Beacon for iOS and OAra Voice live in separate repositories (also MIT-licensed) and are not in this
 repository. Report problems with them to support@oara.ai.
