@@ -213,11 +213,16 @@ const railFinder = (label) =>
   `() => [...document.querySelectorAll('nav[aria-label="Views"] button, nav[aria-label="Views"] a')].find((b) => b.offsetParent && b.innerText.trim() === ${JSON.stringify(label)}) ?? null`
 
 const tabFinder = (label) =>
-  `() => [...document.querySelectorAll('button, [role="tab"]')].find((b) => {
-    if (!b.offsetParent || b.closest('nav[aria-label="Views"]')) return false;
-    const r = b.getBoundingClientRect();
-    return r.top > 30 && r.top < 360 && b.innerText.trim() === ${JSON.stringify(label)};
-  }) ?? null`
+  `() => {
+    const match = (b) => b.offsetParent && b.innerText.trim() === ${JSON.stringify(label)};
+    const inLeftNav = [...document.querySelectorAll('nav[aria-label="Configuration sections"] button, nav[aria-label="Coding"] button')].find(match);
+    if (inLeftNav) return inLeftNav;
+    return [...document.querySelectorAll('button, [role="tab"]')].find((b) => {
+      if (!b.offsetParent || b.closest('nav[aria-label="Views"]')) return false;
+      const r = b.getBoundingClientRect();
+      return r.top > 30 && r.top < 360 && b.innerText.trim() === ${JSON.stringify(label)};
+    }) ?? null;
+  }`
 
 async function setShowEverything(cdp, want) {
   await cdp.evaluate(`window.dispatchEvent(new Event('beacon:open-settings'))`)
@@ -417,11 +422,13 @@ async function runWalkthrough(args) {
       { key: 'coding-handoffs', nav: ['Coding', 'Handoffs'], shot: '05-coding-handoffs.png' },
       { key: 'coding-blackboard', nav: ['Coding', 'Blackboard'], shot: '06-coding-blackboard.png' },
       { key: 'activity-status', nav: ['Activity', 'Status'], shot: '07-activity-status.png' },
-      { key: 'activity-bots', nav: ['Activity', 'Bots'], shot: '08-activity-bots.png' },
+      { key: 'activity-bots', nav: ['Bots'], fallbackNav: ['Activity', 'Bots'], shot: '08-activity-bots.png' },
       { key: 'workspace-files', nav: ['Workspace', 'Files'], shot: '09-workspace-files.png' },
       { key: 'workspace-checkpoints', nav: ['Workspace', 'Checkpoints'], shot: '10-workspace-checkpoints.png' },
+      { key: 'workspace-skills', nav: ['Workspace', 'Skills'], shot: '10b-workspace-skills.png' },
       { key: 'config-grants', nav: ['Config', 'Grants'], shot: '11-config-grants.png' },
-      { key: 'config-devices', nav: ['Config', 'Devices'], shot: '12-config-devices.png' }
+      { key: 'config-devices', nav: ['Config', 'Devices'], shot: '12-config-devices.png' },
+      { key: 'config-appearance', nav: ['Config', 'Appearance'], shot: '12b-config-appearance.png' }
     ]
 
     const viewResults = []
@@ -431,9 +438,14 @@ async function runWalkthrough(args) {
     let checkpointsText = ''
 
     for (const v of views) {
-      const a = await clickBy(cdp, railFinder(v.nav[0]))
+      let a = await clickBy(cdp, railFinder(v.nav[0]))
       await sleep(500)
-      const b = v.nav[1] ? await clickBy(cdp, tabFinder(v.nav[1])) : true
+      let b = a && v.nav[1] ? await clickBy(cdp, tabFinder(v.nav[1])) : a
+      if (!(a && b) && v.fallbackNav) {
+        a = await clickBy(cdp, railFinder(v.fallbackNav[0]))
+        await sleep(500)
+        b = a && v.fallbackNav[1] ? await clickBy(cdp, tabFinder(v.fallbackNav[1])) : a
+      }
       await sleep(1400)
       const text = await cdp.evaluate(
         v.key === 'activity-bots'
@@ -610,18 +622,23 @@ async function runScopedCheck(args) {
     await setShowEverything(cdp, true)
     await sleep(600)
     const checks = []
-    for (const [page, tab] of [
-      ['Coding', 'Handoffs'],
-      ['Activity', 'Bots'],
-      ['Config', 'Grants']
+    for (const [page, tab, fallback] of [
+      ['Coding', 'Handoffs', null],
+      ['Bots', null, ['Activity', 'Bots']],
+      ['Config', 'Grants', null]
     ]) {
-      await clickBy(cdp, railFinder(page))
+      let okNav = await clickBy(cdp, railFinder(page))
       await sleep(400)
-      if (tab) await clickBy(cdp, tabFinder(tab))
+      if (okNav && tab) okNav = await clickBy(cdp, tabFinder(tab))
+      if (!okNav && fallback) {
+        okNav = await clickBy(cdp, railFinder(fallback[0]))
+        await sleep(400)
+        if (okNav && fallback[1]) okNav = await clickBy(cdp, tabFinder(fallback[1]))
+      }
       await sleep(1000)
       const text = String(await cdp.evaluate(`(document.querySelector('main') || document.body).innerText || ''`)).replace(/\s+/g, ' ').trim()
       checks.push({
-        screen: `${page} › ${tab}`,
+        screen: tab ? `${page} › ${tab}` : page,
         showsOwnerOnlyNote: text.includes('is for the owner of this Prometheus'),
         hasRaw403: /HTTP 403|operator_only/i.test(text)
       })
