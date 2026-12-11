@@ -1,1 +1,0 @@
-- ACP gateway: a paired editor runs with the owner's full agent powers. The gateway is off by default (`acp.agent.enabled`), and when you turn it on, only pair editors you control. The config comment and `docs/design/acp-gateway.md` now say so; a held `acp` capability profile is planned for the next release.
