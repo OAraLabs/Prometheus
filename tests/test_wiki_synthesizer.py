@@ -194,3 +194,33 @@ async def test_autodream_runs_wiki_synthesis_phase(tmp_path: Path) -> None:
     assert phases["wiki_synthesis"].error is None
     assert phases["wiki_synthesis"].summary["pages_synthesized"] == 2
     assert (wiki_root / "projects" / "CoreEngine.md").is_file()
+
+
+@pytest.mark.parametrize("provider, sentinel_cfg, refused", [
+    ("llama_cpp", {}, False),                                          # local: starts
+    ("anthropic", {}, True),                                           # hosted: refused by default
+    ("anthropic", {"wiki_synthesis_allow_hosted": True}, False),       # the owner allowed it
+    ("anthropic", {"wiki_synthesis_allow_hosted": "true"}, True),      # only a literal true counts
+    (None, {}, True),                                                  # unknown provider counts as hosted
+])
+def test_wiki_synthesis_refuses_a_hosted_main_provider_unless_allowed(provider, sentinel_cfg, refused) -> None:
+    from prometheus.sentinel.wiki_synthesizer import wiki_synthesis_refusal
+
+    why = wiki_synthesis_refusal(provider, sentinel_cfg)
+    assert (why is not None) is refused
+    if refused:
+        assert "wiki_synthesis_allow_hosted" in why
+
+
+def test_the_daemon_checks_the_hosted_rule_before_it_builds_the_synthesizer() -> None:
+    """The daemon's sentinel wiring builds no WikiSynthesizer when the refusal says no, and logs the reason."""
+    import inspect
+
+    import prometheus.daemon as daemon
+
+    src = inspect.getsource(daemon)
+    refusal_at = src.index("wiki_synthesis_refusal(")
+    build_at = src.index("wiki_synthesizer = WikiSynthesizer(")
+    assert refusal_at < build_at
+    between = src[refusal_at:build_at]
+    assert "logger.warning" in between and "_wiki_refusal is None" in between

@@ -1254,6 +1254,9 @@ sentinel:
   # (docs/MEMORY-LIBRARIES.md). Off unless turned on here.
   wiki_synthesis_enabled: false
   wiki_synthesis_max_pages: 3
+  # Synthesis runs on the main provider and sends it the memory facts it
+  # rewrites. On a hosted main provider it does not start unless this is true.
+  wiki_synthesis_allow_hosted: false
 
 # Passive memory recall (MEMORY-3 follow-up). At the start of every agent
 # turn the latest user message is matched (FTS5, any-token) against the

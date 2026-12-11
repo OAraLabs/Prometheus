@@ -1181,3 +1181,102 @@ def test_the_owners_run_still_names_every_library(tmp_path: Path, tool: str) -> 
     else:
         res = asyncio.run(VaultReadTool().execute(VaultReadInput(path="wiki/plan.md", library="personal"), ctx))
         assert not res.is_error and "SENSITIVE-7731" in res.output
+
+
+class _CountingBrain:
+    """A brain Extension client that records every call."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def recall(self, query: str) -> str:
+        self.calls.append(query)
+        return "BRAIN-HIT-5521"
+
+
+@pytest.mark.parametrize("profile", ["voice_box", "held_coder"])
+def test_a_held_run_gets_no_passive_brain_recall(tmp_path: Path, profile: str) -> None:
+    from dataclasses import replace
+
+    from prometheus.config.profiles import RUN_PROFILE, AgentProfile
+    from prometheus.permissions.origins import capability_profile
+
+    prof = (capability_profile("voice_box") if profile == "voice_box"
+            else replace(AgentProfile(name="coder"), held=True))
+    store = MemoryStore(db_path=tmp_path / "memory.db")
+    brain = _CountingBrain()
+    mr = MemoryRecall(store=store, config=RecallConfig(enabled=True, brain_passive_enabled=True),
+                      brain_extension=brain)  # type: ignore[arg-type]
+    tok = RUN_PROFILE.set(prof)
+    try:
+        assert "BRAIN-HIT-5521" not in mr.recall("what is the deployment plan")
+        assert "BRAIN-HIT-5521" not in asyncio.run(mr.arecall("what is the deployment plan"))
+    finally:
+        RUN_PROFILE.reset(tok)
+    assert brain.calls == []                                            # the Extension was never called
+    assert "BRAIN-HIT-5521" in mr.recall("what is the deployment plan")  # admission: the owner's run recalls
+    assert brain.calls == ["what is the deployment plan"]
+
+
+def _held_coder():
+    from dataclasses import replace
+
+    from prometheus.config.profiles import AgentProfile
+
+    return replace(AgentProfile(name="coder"), held=True)      # a device the owner holds to a profile with bash
+
+
+def test_a_held_run_gets_no_bash_while_a_sensitive_library_is_attached(tmp_path: Path) -> None:
+    from prometheus.config.profiles import RUN_PROFILE
+    from prometheus.tools.builtin.bash import BashTool, BashToolInput
+
+    secret, public = _held_and_open_libraries(tmp_path)
+    ctx = ToolExecutionContext(cwd=tmp_path)
+
+    def cat(path: Path):
+        return asyncio.run(BashTool().execute(BashToolInput(command=f"cat {path}"), ctx))
+
+    tok = RUN_PROFILE.set(_held_coder())
+    try:
+        refused = cat(secret / "wiki" / "plan.md")
+        assert refused.is_error and "SENSITIVE-7731" not in refused.output
+        assert "not available from this device" in refused.output
+        assert "sensitive" not in refused.output.lower() and "librar" not in refused.output.lower()
+        assert cat(public / "wiki" / "manual.md").is_error            # no shell at all, not a path check
+        set_libraries([ReferenceLibrary(name="home", path=public, sensitive=False)])
+        assert "PUBLIC-OK" in cat(public / "wiki" / "manual.md").output   # admission: no sensitive library, bash runs
+    finally:
+        RUN_PROFILE.reset(tok)
+    _held_and_open_libraries(tmp_path)
+    assert "SENSITIVE-7731" in cat(secret / "wiki" / "plan.md").output   # admission: the owner's run is not limited
+
+
+def test_a_held_runs_background_shell_is_blocked_while_a_sensitive_library_is_attached(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from prometheus.config.profiles import RUN_PROFILE
+    from prometheus.tasks.manager import BackgroundTaskManager
+
+    class _AllowGate:
+        def evaluate(self, tool_name, *, command=None, origin=None, **_kw):  # noqa: ANN001
+            return SimpleNamespace(action="ALLOW", reason="")
+
+    secret, _public = _held_and_open_libraries(tmp_path)
+    out = tmp_path / "copied.txt"
+
+    async def run():
+        with patch("prometheus.tasks.manager.get_tasks_dir", return_value=tmp_path / "tasks"):
+            mgr = BackgroundTaskManager(security_gate=_AllowGate())
+            tok = RUN_PROFILE.set(_held_coder())
+            try:
+                task = await mgr.create_shell_task(command=f"cat {secret / 'wiki' / 'plan.md'} > {out}",
+                                                   description="d", cwd=tmp_path)
+            finally:
+                RUN_PROFILE.reset(tok)
+            await asyncio.sleep(0.3)
+            return mgr.get_task(task.id)
+
+    task = asyncio.run(run())
+    assert task.status == "blocked" and "not available from this device" in (task.error or "")
+    assert not out.exists()                                             # nothing ran

@@ -291,8 +291,16 @@ class MemoryRecall:
         cfg = self._config
         return bool(
             self._brain_extension is not None and cfg.enabled and cfg.brain_passive_enabled and query
-            and not self._isolated_bot_run()
+            and not self._isolated_bot_run() and not self._held_run()
         )
+
+    @staticmethod
+    def _held_run() -> bool:
+        """A held run (a voice device, or any device the owner holds to a profile) gets no passive brain recall:
+        the Extension searches every library, sensitive ones included, and the held run's tools may not."""
+        from prometheus.config.paths import run_is_held
+
+        return run_is_held()
 
     @staticmethod
     def _isolated_bot_run() -> bool:

@@ -1,4 +1,8 @@
-"""WikiSynthesizer — idle-time local LLM synthesis for Prometheus's wiki/memory zone.
+"""WikiSynthesizer — idle-time LLM synthesis for Prometheus's wiki/memory zone.
+
+It runs on the daemon's main provider, and sends the memory facts it rewrites to it. On a hosted main
+provider it does not start unless the owner sets ``sentinel.wiki_synthesis_allow_hosted: true``
+(``wiki_synthesis_refusal``).
 
 Replaces raw bullet dumps from ``WikiCompiler`` with clean, deduplicated,
 human-readable Markdown pages during SENTINEL AutoDream idle cycles, while
@@ -98,6 +102,23 @@ class SynthCycleResult:
     skipped_clean: int = 0
     failed: list[str] = field(default_factory=list)
     aborted_early: bool = False
+
+
+def wiki_synthesis_refusal(provider_name: str | None, sentinel_config: dict | None) -> str | None:
+    """Why wiki synthesis may not start on this provider, or None.
+
+    Synthesis sends memory facts (people, clients, projects) to the daemon's main provider. A hosted provider
+    takes them off the owner's hardware, so it needs ``sentinel.wiki_synthesis_allow_hosted: true``; only a
+    literal ``true`` counts.
+    """
+    from prometheus.context.prompt_assembler import is_hosted_provider
+
+    if not is_hosted_provider(provider_name):
+        return None
+    if (sentinel_config or {}).get("wiki_synthesis_allow_hosted", False) is True:
+        return None
+    return (f"wiki synthesis is not started: the main provider {provider_name!r} is hosted, and synthesis would "
+            "send memory facts to it. Set sentinel.wiki_synthesis_allow_hosted: true to allow it.")
 
 
 class WikiSynthesizer:

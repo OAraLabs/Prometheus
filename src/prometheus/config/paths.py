@@ -657,14 +657,36 @@ def held_run_sensitive_roots() -> tuple[Path, ...]:
     The gate and the grep/glob prune refuse these for a held run, so a voice device cannot read a sensitive
     library with ``read_file``, ``grep`` or ``glob`` when ``vault_read`` refuses it.
     """
+    if not run_is_held():
+        return ()
+    return tuple(lib.path for lib in get_libraries() if lib.sensitive)
+
+
+def run_is_held() -> bool:
+    """Whether this run is HELD: the owner holds its device to a profile, or it comes from a voice box,
+    push-to-talk device or glasses (an ``origin:`` profile). Read from ``RUN_PROFILE``, which the loop sets from
+    the device's credential, never from anything the model or the prompt says."""
     from prometheus.config.profiles import RUN_PROFILE
 
     prof = RUN_PROFILE.get()
     if prof is None:
-        return ()
-    if not (getattr(prof, "held", False) or str(getattr(prof, "name", "") or "").startswith("origin:")):
-        return ()
-    return tuple(lib.path for lib in get_libraries() if lib.sensitive)
+        return False
+    return bool(getattr(prof, "held", False) or str(getattr(prof, "name", "") or "").startswith("origin:"))
+
+
+# The words a held run sees when a shell is refused. They name no library: a held run must not learn that a
+# sensitive one is attached (the vault and file tools hold to the same rule).
+HELD_RUN_SHELL_REFUSED = "Shell commands are not available from this device."
+
+
+def held_run_shell_refusal() -> str | None:
+    """Why a model-written shell command may not run on this run, or None.
+
+    A shell reads files outside the gate's path checks (``cat``, ``less``, a script), so on a held run it could
+    read a sensitive library that ``read_file``, ``grep``, ``glob`` and ``vault_read`` refuse. While any
+    sensitive library is attached, a held run gets no shell: the bash tool and ``task_create``'s shell refuse.
+    """
+    return HELD_RUN_SHELL_REFUSED if held_run_sensitive_roots() else None
 
 
 def held_sensitive_entry(path: str | Path) -> Path | None:

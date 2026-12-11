@@ -2538,7 +2538,19 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 )
 
             wiki_synthesizer = None
+            _wiki_refusal = None
             if (
+                "memory_store" in dir()
+                and insight_synthesis_enabled(config, sentinel_config)
+                and sentinel_config.get("wiki_synthesis_enabled", False)
+            ):
+                from prometheus.sentinel.wiki_synthesizer import wiki_synthesis_refusal
+
+                _wiki_refusal = wiki_synthesis_refusal(
+                    (config.get("model") or {}).get("provider", "llama_cpp"), sentinel_config)
+                if _wiki_refusal is not None:
+                    logger.warning("SENTINEL: %s", _wiki_refusal)
+            if _wiki_refusal is None and (
                 "memory_store" in dir()
                 and insight_synthesis_enabled(config, sentinel_config)
                 and sentinel_config.get("wiki_synthesis_enabled", False)
