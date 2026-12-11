@@ -213,11 +213,16 @@ const railFinder = (label) =>
   `() => [...document.querySelectorAll('nav[aria-label="Views"] button, nav[aria-label="Views"] a')].find((b) => b.offsetParent && b.innerText.trim() === ${JSON.stringify(label)}) ?? null`
 
 const tabFinder = (label) =>
-  `() => [...document.querySelectorAll('button, [role="tab"]')].find((b) => {
-    if (!b.offsetParent || b.closest('nav[aria-label="Views"]')) return false;
-    const r = b.getBoundingClientRect();
-    return r.top > 30 && r.top < 360 && b.innerText.trim() === ${JSON.stringify(label)};
-  }) ?? null`
+  `() => {
+    const match = (b) => b.offsetParent && b.innerText.trim() === ${JSON.stringify(label)};
+    const inLeftNav = [...document.querySelectorAll('nav[aria-label="Configuration sections"] button, nav[aria-label="Coding"] button')].find(match);
+    if (inLeftNav) return inLeftNav;
+    return [...document.querySelectorAll('button, [role="tab"]')].find((b) => {
+      if (!b.offsetParent || b.closest('nav[aria-label="Views"]')) return false;
+      const r = b.getBoundingClientRect();
+      return r.top > 30 && r.top < 360 && b.innerText.trim() === ${JSON.stringify(label)};
+    }) ?? null;
+  }`
 
 async function setShowEverything(cdp, want) {
   await cdp.evaluate(`window.dispatchEvent(new Event('beacon:open-settings'))`)
@@ -420,8 +425,10 @@ async function runWalkthrough(args) {
       { key: 'activity-bots', nav: ['Activity', 'Bots'], shot: '08-activity-bots.png' },
       { key: 'workspace-files', nav: ['Workspace', 'Files'], shot: '09-workspace-files.png' },
       { key: 'workspace-checkpoints', nav: ['Workspace', 'Checkpoints'], shot: '10-workspace-checkpoints.png' },
+      { key: 'workspace-skills', nav: ['Workspace', 'Skills'], shot: '10b-workspace-skills.png' },
       { key: 'config-grants', nav: ['Config', 'Grants'], shot: '11-config-grants.png' },
-      { key: 'config-devices', nav: ['Config', 'Devices'], shot: '12-config-devices.png' }
+      { key: 'config-devices', nav: ['Config', 'Devices'], shot: '12-config-devices.png' },
+      { key: 'config-appearance', nav: ['Config', 'Appearance'], shot: '12b-config-appearance.png' }
     ]
 
     const viewResults = []
