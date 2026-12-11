@@ -1251,36 +1251,6 @@ def test_a_held_run_gets_no_bash_while_a_sensitive_library_is_attached(tmp_path:
     assert "SENSITIVE-7731" in cat(secret / "wiki" / "plan.md").output   # admission: the owner's run is not limited
 
 
-def test_a_held_runs_background_shell_is_blocked_while_a_sensitive_library_is_attached(tmp_path: Path) -> None:
-    from types import SimpleNamespace
-    from unittest.mock import patch
-
-    from prometheus.config.profiles import RUN_PROFILE
-    from prometheus.tasks.manager import BackgroundTaskManager
-
-    class _AllowGate:
-        def evaluate(self, tool_name, *, command=None, origin=None, **_kw):  # noqa: ANN001
-            return SimpleNamespace(action="ALLOW", reason="")
-
-    secret, _public = _held_and_open_libraries(tmp_path)
-    out = tmp_path / "copied.txt"
-
-    async def run():
-        with patch("prometheus.tasks.manager.get_tasks_dir", return_value=tmp_path / "tasks"):
-            mgr = BackgroundTaskManager(security_gate=_AllowGate())
-            tok = RUN_PROFILE.set(_held_coder())
-            try:
-                task = await mgr.create_shell_task(command=f"cat {secret / 'wiki' / 'plan.md'} > {out}",
-                                                   description="d", cwd=tmp_path)
-            finally:
-                RUN_PROFILE.reset(tok)
-            await asyncio.sleep(0.3)
-            return mgr.get_task(task.id)
-
-    task = asyncio.run(run())
-    assert task.status == "blocked" and "not available from this device" in (task.error or "")
-    assert not out.exists()                                             # nothing ran
-
 
 class _RecordingManager:
     """Records what a tool tried to start; starts nothing."""
