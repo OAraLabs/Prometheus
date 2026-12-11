@@ -71,6 +71,11 @@ class CronCreateTool(BaseTool):
                 ),
                 is_error=True,
             )
+        from prometheus.config.paths import held_run_start_refusal
+
+        held = held_run_start_refusal()   # a scheduled job runs later, outside the hold
+        if held is not None:
+            return ToolResult(output=f"cron_create refused: {held}", is_error=True)
         cron_expr = arguments.schedule
         parsed: ParsedSchedule | None = None
 

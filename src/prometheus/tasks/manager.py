@@ -1002,12 +1002,12 @@ class BackgroundTaskManager:
         own launch line) carries nothing of the model's and is not refused for want of a gate.
 
         A model-written command on a HELD run is blocked while a sensitive library is attached
-        (``held_run_shell_refusal``): the bash tool refuses it, and so does this.
+        (``held_run_start_refusal``): the bash tool refuses it, and so does this.
         """
         if model_written:
-            from prometheus.config.paths import held_run_shell_refusal
+            from prometheus.config.paths import held_run_start_refusal
 
-            held_refusal = held_run_shell_refusal()
+            held_refusal = held_run_start_refusal()
             if held_refusal is not None:
                 return f"blocked: {held_refusal}"
         if self.security_gate is None:

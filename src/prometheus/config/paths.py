@@ -674,19 +674,22 @@ def run_is_held() -> bool:
     return bool(getattr(prof, "held", False) or str(getattr(prof, "name", "") or "").startswith("origin:"))
 
 
-# The words a held run sees when a shell is refused. They name no library: a held run must not learn that a
-# sensitive one is attached (the vault and file tools hold to the same rule).
-HELD_RUN_SHELL_REFUSED = "Shell commands are not available from this device."
+# The words a held run sees when it may not start a shell, a worker or a scheduled job. They name no library: a held
+# run must not learn that a sensitive one is attached (the vault and file tools hold to the same rule).
+HELD_RUN_START_REFUSED = "Shell commands, workers and scheduled jobs are not available from this device."
 
 
-def held_run_shell_refusal() -> str | None:
-    """Why a model-written shell command may not run on this run, or None.
+def held_run_start_refusal() -> str | None:
+    """Why this run may not start a shell, a worker process or a scheduled job, or None.
 
-    A shell reads files outside the gate's path checks (``cat``, ``less``, a script), so on a held run it could
-    read a sensitive library that ``read_file``, ``grep``, ``glob`` and ``vault_read`` refuse. While any
-    sensitive library is attached, a held run gets no shell: the bash tool and ``task_create``'s shell refuse.
+    Each of those runs outside the hold: a shell reads files past the gate's path checks (``cat``, a script), a
+    worker is a separate process with every tool, and a scheduled job runs later with no hold at all. So on a held
+    run any of them could read a sensitive library that ``read_file``, ``grep``, ``glob`` and ``vault_read``
+    refuse. While any sensitive library is attached, a held run starts none of them: the bash tool, the task
+    manager's model-written shell commands, ``spawn_refusal`` (``task_create``, ``sessions_spawn``) and
+    ``cron_create`` all refuse with these words.
     """
-    return HELD_RUN_SHELL_REFUSED if held_run_sensitive_roots() else None
+    return HELD_RUN_START_REFUSED if held_run_sensitive_roots() else None
 
 
 def held_sensitive_entry(path: str | Path) -> Path | None:

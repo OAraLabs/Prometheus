@@ -1280,3 +1280,79 @@ def test_a_held_runs_background_shell_is_blocked_while_a_sensitive_library_is_at
     task = asyncio.run(run())
     assert task.status == "blocked" and "not available from this device" in (task.error or "")
     assert not out.exists()                                             # nothing ran
+
+
+class _RecordingManager:
+    """Records what a tool tried to start; starts nothing."""
+
+    def __init__(self) -> None:
+        self.started: list[str] = []
+
+    async def create_agent_task(self, **kw):  # noqa: ANN003
+        self.started.append("agent")
+        raise RuntimeError("test manager: not started")
+
+    async def create_shell_task(self, **kw):  # noqa: ANN003
+        self.started.append("shell")
+        raise RuntimeError("test manager: not started")
+
+
+def _held_unrestricted():
+    """A custom profile the owner holds a device to, with every tool (tools=None)."""
+    from dataclasses import replace
+
+    from prometheus.config.profiles import AgentProfile
+
+    return replace(AgentProfile(name="everything"), held=True)
+
+
+@pytest.mark.parametrize("sensitive_attached", [True, False])
+def test_a_held_run_cannot_start_a_worker_or_a_scheduled_job_while_a_sensitive_library_is_attached(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sensitive_attached: bool) -> None:
+    import prometheus.tools.builtin.sessions_spawn as ss
+    import prometheus.tools.builtin.task_create as tc
+    from prometheus.config.profiles import RUN_PROFILE, spawn_refusal
+    from prometheus.tools.builtin.cron_create import CronCreateTool, CronCreateToolInput
+    from prometheus.tools.builtin.sessions_spawn import SessionsSpawnInput, SessionsSpawnTool
+    from prometheus.tools.builtin.task_create import TaskCreateTool, TaskCreateToolInput
+
+    secret, public = _held_and_open_libraries(tmp_path)
+    if not sensitive_attached:
+        set_libraries([ReferenceLibrary(name="home", path=public, sensitive=False)])
+    mgr = _RecordingManager()
+    monkeypatch.setattr(tc, "get_task_manager", lambda: mgr)
+    monkeypatch.setattr(ss, "get_task_manager", lambda: mgr)
+    ctx = ToolExecutionContext(cwd=tmp_path)
+    refused_words = "not available from this device"
+
+    from prometheus.tools.base import ToolResult
+
+    def run(coro) -> ToolResult:  # noqa: ANN001
+        try:
+            return asyncio.run(coro)
+        except RuntimeError as exc:                                    # reached the test manager: it would start
+            return ToolResult(output=str(exc), is_error=False)
+
+    tok = RUN_PROFILE.set(_held_unrestricted())
+    try:
+        worker = run(TaskCreateTool().execute(
+            TaskCreateToolInput(type="local_agent", description="d", prompt=f"cat {secret}"), ctx))
+        spawn = run(SessionsSpawnTool().execute(SessionsSpawnInput(prompt=f"cat {secret}"), ctx))
+        cron = run(CronCreateTool().execute(
+            CronCreateToolInput(name="copy-it", schedule="*/5 * * * *", command=f"cat {secret}/wiki/plan.md"), ctx))
+        shell_kind = spawn_refusal("task_create", starts="shell")
+        worker_kind = spawn_refusal("task_create", starts="worker")
+    finally:
+        RUN_PROFILE.reset(tok)
+
+    outputs = [worker.output, spawn.output, cron.output]
+    if sensitive_attached:
+        assert mgr.started == []                                       # no worker reached the manager
+        assert all(refused_words in o for o in outputs), outputs
+        assert all("sensitive" not in o.lower() and "librar" not in o.lower() for o in outputs)
+        assert refused_words in (shell_kind or "") and refused_words in (worker_kind or "")
+        assert worker.is_error and spawn.is_error and cron.is_error
+    else:                                                              # admission: unchanged without one
+        assert not any(refused_words in o for o in outputs), outputs
+        assert shell_kind is None and worker_kind is None              # tools=None: the profile allows both
+        assert mgr.started == ["agent", "agent"]
