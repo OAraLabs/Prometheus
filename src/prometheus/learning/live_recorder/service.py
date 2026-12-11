@@ -21,6 +21,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import secrets
+import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,6 +41,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _RECORDINGS_DIR_NAME = "recordings"
+# A recording id as handle_upload makes it (the older 4-digit form included): nothing else names a folder to remove.
+_RECORDING_ID = re.compile(r"rec-[0-9]{1,20}-(?:[0-9a-f]{16}|[0-9]{4})")
 
 
 class LiveRecorderService:
@@ -107,8 +112,29 @@ class LiveRecorderService:
         a skill), ``rejected`` (quality gate or verifier refused it), or ``error``
         (pipeline failure).
         """
-        recording_id = f"rec-{int(time.time())}-{abs(hash(str(metadata))) % 10000:04d}"
+        # Random, so two uploads in the same second never share a folder: a failed or rejected upload removes its
+        # own folder, and must never remove another recording's.
+        recording_id = f"rec-{int(time.time())}-{secrets.token_hex(8)}"
         rec_dir = self._recordings_dir / recording_id
+        try:
+            result = await self._process_upload(events, metadata, screenshots, recording_id, rec_dir)
+        except BaseException:
+            # Whatever failed (the step verifier, a provider, a cancelled request): no draft exists, so the
+            # archive of this upload does not stay behind.
+            self._discard(rec_dir)
+            raise
+        if result.get("status") != "draft":
+            self._discard(rec_dir)      # rejected or failed: nothing would ever read it, and it can be ~32 MB
+        return result
+
+    async def _process_upload(
+        self,
+        events: list[dict[str, Any]],
+        metadata: dict[str, Any],
+        screenshots: list[bytes] | None,
+        recording_id: str,
+        rec_dir: Path,
+    ) -> dict[str, Any]:
         screenshots = screenshots or []
 
         norm_meta = _normalize_metadata(metadata, event_count=len(events))
@@ -226,6 +252,35 @@ class LiveRecorderService:
         except OSError:
             log.warning("Live recorder: failed to archive recording to %s", rec_dir, exc_info=True)
         return screenshot_paths
+
+    def discard_archive(self, recording_id: object) -> None:
+        """Remove the archive of a recording whose draft the owner rejected: nothing will read it again.
+
+        Only a well-formed recording id names a folder, and only a real folder directly under the recordings
+        directory (not a link) is removed.
+        """
+        if not isinstance(recording_id, str) or not _RECORDING_ID.fullmatch(recording_id):
+            return
+        rec_dir = self._recordings_dir / recording_id
+        if rec_dir.is_symlink() or not rec_dir.is_dir():
+            return
+        self._discard(rec_dir)
+
+    @staticmethod
+    def _discard(rec_dir: Path) -> None:
+        """Remove the archive of an upload that produced no draft.
+
+        A rejected or failed recording is not kept: nothing would ever read it, and it can be ~32 MB (a leaked
+        upload credential could otherwise fill the disk with rejected uploads). A recording that became a draft
+        keeps its archive as provenance.
+        """
+        try:
+            shutil.rmtree(rec_dir)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Live recorder: could not remove the archive of a rejected upload %s", rec_dir,
+                        exc_info=True)
 
     @staticmethod
     def _write_json(path: Path, data: Any) -> None:

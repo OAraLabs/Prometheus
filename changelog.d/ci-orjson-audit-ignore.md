@@ -1,0 +1,1 @@
+- CI: the dependency audit ignores four orjson advisories (PYSEC-2026-4403 to 4406) until orjson ships a fix. No orjson release fixes them; orjson comes only through the `evals` extra, which Prometheus does not import from and the deploy does not install, so the deploy's own audit is unchanged.

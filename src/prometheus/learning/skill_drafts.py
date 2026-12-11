@@ -25,8 +25,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,7 +37,9 @@ log = logging.getLogger(__name__)
 
 # Path-traversal defense: every draft_id crossing the API boundary must
 # match this exactly (same paranoia as server.py's _resolve helpers).
-_DRAFT_ID_RE = re.compile(r"^draft-[0-9]+-[0-9a-f]{4}$")
+# New ids carry 64 random bits (the unixtime part is guessable, so the random part is what makes an id
+# unguessable); the 4-hex form is what drafts written before that are named, and stays valid.
+_DRAFT_ID_RE = re.compile(r"draft-[0-9]+-(?:[0-9a-f]{16}|[0-9a-f]{4})")
 
 _REJECTED_DIR_NAME = ".rejected"
 _ACCEPTED_DIR_NAME = ".accepted"
@@ -67,7 +69,7 @@ class SkillDraftStore:
     @staticmethod
     def _validate_id(draft_id: str) -> str:
         """Raise ``ValueError`` unless ``draft_id`` matches the strict format."""
-        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.match(draft_id):
+        if not isinstance(draft_id, str) or not _DRAFT_ID_RE.fullmatch(draft_id):
             raise ValueError(f"invalid draft id: {draft_id!r}")
         return draft_id
 
@@ -128,7 +130,7 @@ class SkillDraftStore:
         """All pending draft sidecars, newest first."""
         sidecars: list[dict[str, Any]] = []
         for path in self._drafts_dir.glob("*.json"):
-            if not _DRAFT_ID_RE.match(path.stem):
+            if not _DRAFT_ID_RE.fullmatch(path.stem):
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -184,9 +186,9 @@ class SkillDraftStore:
     # ── internals ──────────────────────────────────────────────────
 
     def _new_id(self) -> str:
-        """Generate ``draft-<unixtime>-<4 hex>`` — retry on the freak collision."""
+        """Generate ``draft-<unixtime>-<16 hex>`` (64 random bits) — retry on the freak collision."""
         for _ in range(8):
-            draft_id = f"draft-{int(time.time())}-{uuid.uuid4().hex[:4]}"
+            draft_id = f"draft-{int(time.time())}-{secrets.token_hex(8)}"
             if not (self._drafts_dir / f"{draft_id}.md").exists():
                 return draft_id
         raise RuntimeError("could not allocate a unique draft id")
