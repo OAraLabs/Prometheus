@@ -7,7 +7,6 @@ import io
 import json
 import os
 import stat
-import sys
 import time
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -23,14 +22,13 @@ from prometheus.learning.cua_trace import (
     CuaTraceConfig,
     build_cua_trace_from_live_recording,
     build_cua_trace_from_video_ingest,
-    default_cua_traces_dir,
     prune_expired_cua_traces,
-    reference_screenshot,
     store_screenshot,
     write_cua_trace_jsonl,
 )
 from prometheus.learning.live_recorder.service import LiveRecorderService
 from prometheus.learning.skill_creator import SkillCreator
+from prometheus.learning.skill_drafts import SkillDraftStore
 from prometheus.security import REDACTED
 from prometheus.security import scrub_capture_stores as scrub
 
@@ -333,15 +331,16 @@ class TestScreenshotReuseAndDedupe:
         data_dir = tmp_path / ".prometheus" / "data"
         rec_root = data_dir / "recordings"
         cua_root = data_dir / "cua_traces"
+        drafts = SkillDraftStore(tmp_path / "drafts")
 
         # 1. Default (opt-out): NO cua_traces written
-        svc_default = LiveRecorderService(creator, recordings_dir=rec_root)
+        svc_default = LiveRecorderService(creator, recordings_dir=rec_root, draft_store=drafts)
         res_off = await svc_default.handle_upload(
             _sample_live_events(),
             {"startUrl": "https://app.example.com/contacts/new", "duration": 6000},
             screenshots=[_png_bytes((10, 20, 30))],
         )
-        assert res_off["status"] == "created"
+        assert res_off["status"] == "draft"
         assert not cua_root.exists()
         assert not (rec_root / res_off["recording_id"] / "blobs").exists()
         assert not (rec_root / res_off["recording_id"] / "cua_trace.jsonl").exists()
@@ -350,6 +349,7 @@ class TestScreenshotReuseAndDedupe:
         svc_text = LiveRecorderService(
             creator,
             recordings_dir=rec_root,
+            draft_store=drafts,
             cua_trace_config=CuaTraceConfig(enabled=True, capture_screenshots=False, root_dir=cua_root),
         )
         res_text = await svc_text.handle_upload(
@@ -367,6 +367,7 @@ class TestScreenshotReuseAndDedupe:
         svc_on = LiveRecorderService(
             creator,
             recordings_dir=rec_root,
+            draft_store=drafts,
             cua_trace_config=CuaTraceConfig(enabled=True, capture_screenshots=True, root_dir=cua_root),
         )
         res_on = await svc_on.handle_upload(
