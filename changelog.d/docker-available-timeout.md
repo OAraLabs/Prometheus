@@ -1,1 +1,0 @@
-- Coding runs: a Docker daemon that does not answer `docker info` within 10 seconds now counts as unavailable. Before, the timeout raised instead of falling back, which crashed the caller (and once broke test collection in CI).
