@@ -726,6 +726,21 @@ class SkillCreator:
             replaced.extend(pairs)
         return base
 
+    def screen_content(self, content: str, *, trigger: str) -> bool:
+        """May *content* be staged as a draft? The scanner gate and a usable ``name:``, nothing written.
+
+        The checks :meth:`persist_skill_content` makes first, run before a draft is stored so that a recording
+        the write path would refuse is refused at upload, not discovered when the owner presses Accept.
+        """
+        if not self._passes_code_scan(content, trigger=trigger):
+            return False
+        if not self._extract_name(content):
+            self._record_name_failure(
+                content=content, task_description=trigger,
+                reason="LLM output missing or empty 'name:' frontmatter field")
+            return False
+        return True
+
     def _passes_code_scan(self, content: str, *, trigger: str) -> bool:
         """True when ``DangerousCodeScanner`` lets *content* through.
 

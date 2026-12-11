@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 161 paths
+## Daemon app — 188 paths
 
 | Path | Methods |
 |---|---|
@@ -26,6 +26,25 @@ one is the explanation.
 | `/api/backends` | GET |
 | `/api/backends/{name}/probe` | POST |
 | `/api/benchmarks/run` | POST |
+| `/api/blackboard/board` | GET |
+| `/api/blackboard/escalate` | POST |
+| `/api/blackboard/interpretations` | POST |
+| `/api/blackboard/merge` | POST |
+| `/api/blackboard/missions` | POST |
+| `/api/blackboard/missions/{mission_id}/amend` | POST |
+| `/api/blackboard/pillars` | GET, POST |
+| `/api/blackboard/pillars/start` | POST |
+| `/api/blackboard/pillars/stop` | POST |
+| `/api/blackboard/pillars/{pillar_id}` | DELETE |
+| `/api/blackboard/run` | POST |
+| `/api/bots` | GET, POST |
+| `/api/bots/reload` | POST |
+| `/api/bots/{bot_id}` | DELETE, GET, PUT |
+| `/api/bots/{bot_id}/disable` | POST |
+| `/api/bots/{bot_id}/enable` | POST |
+| `/api/bots/{bot_id}/grants` | DELETE |
+| `/api/bots/{bot_id}/grants/{grant_id}/run-mode` | PUT |
+| `/api/bots/{bot_id}/run` | POST |
 | `/api/chat` | POST |
 | `/api/chat-project-suggestions` | GET |
 | `/api/chat-projects` | GET, POST |
@@ -68,8 +87,15 @@ one is the explanation.
 | `/api/extensions/{name}/control/confirm` | POST |
 | `/api/extensions/{name}/control/intent` | POST |
 | `/api/extensions/{name}/status` | GET |
+| `/api/extensions/{name}/v1/{subpath:path}` | GET |
 | `/api/files` | GET |
 | `/api/files/read` | GET |
+| `/api/handoffs` | GET, POST |
+| `/api/handoffs/agents` | GET |
+| `/api/handoffs/egress/{project_id}` | GET, PUT |
+| `/api/handoffs/{handoff_id}` | GET |
+| `/api/handoffs/{handoff_id}/cancel` | POST |
+| `/api/handoffs/{handoff_id}/send` | POST |
 | `/api/hello` | GET |
 | `/api/identity/challenge` | POST |
 | `/api/integrations/computer` | GET |
@@ -126,6 +152,7 @@ one is the explanation.
 | `/api/sessions/{session_id}/checkpoints` | GET |
 | `/api/sessions/{session_id}/checkpoints/{checkpoint_id}` | GET |
 | `/api/sessions/{session_id}/checkpoints/{checkpoint_id}/restore` | POST |
+| `/api/sessions/{session_id}/checkpoints/{checkpoint_id}/unified-diff` | GET |
 | `/api/sessions/{session_id}/computer` | DELETE, GET, PUT |
 | `/api/sessions/{session_id}/fork` | GET, POST |
 | `/api/sessions/{session_id}/git` | GET |

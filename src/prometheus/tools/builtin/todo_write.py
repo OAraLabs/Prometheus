@@ -107,8 +107,33 @@ class TodoWriteTool(BaseTool):
         if refusal is not None:
             return ToolResult(output=f"todo_write refused: {refusal}.", is_error=True)
 
-        folder = todos_dir()
-        target = todo_file_for(conversation_of(context.metadata))
+        # Bot owner-state isolation (WP-X.48): in a bot run, confine to-do
+        # lists to <bot_workspace>/memory/todos rather than ~/.prometheus/todos.
+        from prometheus.engine.tool_context import (
+            active_bot_memory_scope,
+            is_bot_run_context,
+        )
+
+        if is_bot_run_context():
+            scope = active_bot_memory_scope()
+            bot_todos = (
+                scope.safe_path(scope.memory_dir / "todos")
+                if scope is not None
+                else None
+            )
+            if bot_todos is None:
+                return ToolResult(
+                    output=(
+                        "todo_write refused: bot run has no validated workspace "
+                        "todos directory (fail-closed)."
+                    ),
+                    is_error=True,
+                )
+            folder = bot_todos
+            target = folder / todo_file_for(conversation_of(context.metadata)).name
+        else:
+            folder = todos_dir()
+            target = todo_file_for(conversation_of(context.metadata))
         try:
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as exc:

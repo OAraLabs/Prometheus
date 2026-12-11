@@ -1,0 +1,1300 @@
+"""Declarative Bot manifest schema and security-boundary validator (WP-X.48).
+
+Enforces the v1.1 Bot isolation invariants at load time:
+
+* **B-2 / B-3 (Memory & exposure isolation):** Each bot gets its own memory and
+  wiki root under ``<workspace>/memory/``. No bot ever writes main memory. An
+  ``internet-facing`` bot MUST declare ``memory: isolated`` (never ``read_main``).
+* **B-4 (Additive-only critical actions):** ``extra_critical`` may only add to
+  the gate's built-in and owner-configured critical rules, never remove or relax them.
+* **B-5 (Unattended-eligible model & plan):** Bots run unattended, so any provider
+  plan marked ``terms == "interactive"`` in :mod:`prometheus.providers.plans`
+  (e.g. coding/token subscriptions restricted to interactive use) is refused.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+import yaml
+
+from prometheus.engine.tool_context import BotGuardRefusalError
+from prometheus.memory.session_kind import BOT_ID_PATTERN, bot_session_id
+from prometheus.permissions.critical import CriticalRules
+from prometheus.providers.plans import (
+    PROVIDER_PLANS,
+    TERMS_INTERACTIVE,
+    Plan,
+    active_plan,
+    endpoint_env_for,
+    plan_by_id,
+    plan_for_endpoint,
+    plans_for,
+    service_for_provider,
+)
+
+MemoryMode = Literal["isolated", "read_main"]
+ExposureMode = Literal["internal", "internet-facing"]
+DeploymentMode = Literal["light", "heavy"]
+
+_VALID_MEMORY_MODES = frozenset({"isolated", "read_main"})
+_VALID_EXPOSURE_MODES = frozenset({"internal", "internet-facing"})
+_VALID_DEPLOYMENT_MODES = frozenset({"light", "heavy"})
+
+#: Allowed restricted profiles for ``exposure: internet-facing`` bots (never ``full`` or owner profiles).
+INTERNET_FACING_ALLOWED_PROFILES: frozenset[str] = frozenset({"minimal", "research", "coder"})
+
+#: Documented safe tool allowlist for ``exposure: internet-facing`` bots (no bash, computer-use,
+#: owner messaging, vault, audit_query, cron, sessions_send, sessions_spawn, or arbitrary MCP tools).
+INTERNET_FACING_SAFE_TOOLS: frozenset[str] = frozenset({
+    "read_file",
+    "write_file",
+    "edit_file",
+    "grep",
+    "glob",
+    "web_search",
+    "web_fetch",
+    "todo_write",
+    "memory",
+    "wiki_query",
+})
+
+#: Strict allowlist of top-level bot manifest keys so unknown fields can never bypass validation or widening checks.
+KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
+    "id",
+    "name",
+    "soul",
+    "profile",
+    "workspace",
+    "deployment",
+    "exposure",
+    "memory",
+    "enabled",
+    "group",
+    "tags",
+    "allowed_tools",
+    "model",
+    "limits",
+    "extra_critical",
+    "routines",
+})
+
+#: Forbidden manifest keys that would attempt to weaken or replace the security gate's critical list.
+_FORBIDDEN_CRITICAL_RELAXATION_KEYS = frozenset({
+    "remove_critical",
+    "exempt_critical",
+    "disable_critical",
+    "override_critical",
+    "critical_exceptions",
+    "skip_critical",
+    "critical",
+    "critical_rules",
+    "allow_critical",
+    "exclude_critical",
+})
+
+#: Sensitive directories a bot workspace may never equal or reside under.
+_FORBIDDEN_WORKSPACE_SUBTREES = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/prometheus",
+)
+
+
+class BotManifestError(ValueError):
+    """Raised when a bot manifest violates schema or security invariants."""
+
+
+class BotPlanNotAllowedError(BotManifestError, BotGuardRefusalError):
+    """Raised when a bot attempts to use an interactive-only model plan (B-5)."""
+
+
+@dataclass(frozen=True)
+class BotModelSpec:
+    """Declared model backend and plan for a bot."""
+
+    backend: str
+    plan: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+
+
+@dataclass(frozen=True)
+class BotRoutineSpec:
+    """One scheduled routine belonging to a bot."""
+
+    id: str
+    schedule: str
+    prompt: str
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class BotLimits:
+    """Resource caps enforced on every bot run."""
+
+    spend_daily_usd: float = 5.0
+    max_turns_per_run: int = 20
+
+
+@dataclass(frozen=True)
+class BotExtraCritical:
+    """Additive-only critical actions declared by a bot manifest (B-4)."""
+
+    tools: tuple[str, ...] = ()
+    commands: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
+
+    def to_critical_rules(self) -> CriticalRules:
+        """Return a :class:`CriticalRules` carrying ONLY these additive entries."""
+        return CriticalRules(
+            tools=self.tools,
+            commands=self.commands,
+            paths=self.paths,
+        )
+
+
+@dataclass(frozen=True)
+class BotMemoryNamespace:
+    """Isolated memory, wiki, and LCM storage roots for one bot (B-2 / B-3).
+
+    ``can_write_main_memory`` is ALWAYS ``False``: promoting a fact from a bot
+    into the owner's main memory is an explicit owner action, never a bot write.
+    """
+
+    bot_id: str
+    root: Path
+    memory_dir: Path
+    memory_db: Path
+    memory_md: Path
+    user_md: Path
+    wiki_dir: Path
+    lcm_db: Path
+    can_read_main_memory: bool
+    can_write_main_memory: Literal[False] = False
+
+    def to_scope(self) -> Any:
+        """Convert to a runtime :class:`prometheus.engine.tool_context.BotMemoryScope`."""
+        from prometheus.engine.tool_context import BotMemoryScope
+
+        return BotMemoryScope(
+            bot_id=self.bot_id,
+            memory_dir=self.memory_dir,
+            memory_md=self.memory_md,
+            user_md=self.user_md,
+            wiki_dir=self.wiki_dir,
+            memory_db=self.memory_db,
+            lcm_db=self.lcm_db,
+            can_read_main_memory=self.can_read_main_memory,
+            can_write_main_memory=False,
+            workspace=self.root,
+        )
+
+
+@dataclass(frozen=True)
+class BotManifest:
+    """Validated declarative package for one ongoing Bot persona."""
+
+    id: str
+    name: str
+    soul: str
+    profile: str
+    model: BotModelSpec
+    workspace: Path
+    memory: MemoryMode = "isolated"
+    exposure: ExposureMode = "internal"
+    deployment: DeploymentMode = "light"
+    allowed_tools: tuple[str, ...] = ()
+    routines: tuple[BotRoutineSpec, ...] = ()
+    limits: BotLimits = field(default_factory=BotLimits)
+    extra_critical: BotExtraCritical = field(default_factory=BotExtraCritical)
+    enabled: bool = True
+    group: str | None = None
+    tags: tuple[str, ...] = ()
+    source_path: Path | None = None
+
+    def session_id(self, suffix: str = "main") -> str:
+        """Canonical session id ``bot:<id>:<suffix>``."""
+        return bot_session_id(self.id, suffix)
+
+    def memory_namespace(self) -> BotMemoryNamespace:
+        """Return this bot's isolated memory/wiki/LCM paths and main-memory read policy."""
+        from prometheus.config.paths import lcm_db_path_in
+
+        mem_dir = self.workspace / "memory"
+        return BotMemoryNamespace(
+            bot_id=self.id,
+            root=self.workspace,
+            memory_dir=mem_dir,
+            memory_db=mem_dir / "memory.db",
+            memory_md=mem_dir / "MEMORY.md",
+            user_md=mem_dir / "USER.md",
+            wiki_dir=mem_dir / "wiki",
+            lcm_db=lcm_db_path_in(mem_dir),
+            can_read_main_memory=(self.memory == "read_main" and self.exposure == "internal"),
+            can_write_main_memory=False,
+        )
+
+    def effective_critical_rules(self, base: CriticalRules | None = None) -> CriticalRules:
+        """Merge ``extra_critical`` additively onto *base* (never removes any base rule)."""
+        base_rules = base if base is not None else CriticalRules()
+        return base_rules.with_extra(
+            tools=self.extra_critical.tools,
+            commands=self.extra_critical.commands,
+            paths=self.extra_critical.paths,
+        )
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Safe, JSON-serializable summary (never exposes credentials or raw environment)."""
+        ns = self.memory_namespace()
+        return {
+            "id": self.id,
+            "name": self.name,
+            "profile": self.profile,
+            "deployment": self.deployment,
+            "exposure": self.exposure,
+            "memory": self.memory,
+            "can_read_main_memory": ns.can_read_main_memory,
+            "can_write_main_memory": ns.can_write_main_memory,
+            "workspace": str(self.workspace),
+            "model": {
+                "backend": self.model.backend,
+                "plan": self.model.plan,
+                "model": self.model.model,
+            },
+            "limits": {
+                "spend_daily_usd": self.limits.spend_daily_usd,
+                "max_turns_per_run": self.limits.max_turns_per_run,
+            },
+            "routines_count": len(self.routines),
+            "enabled": self.enabled,
+            "group": self.group,
+            "tags": list(self.tags),
+        }
+
+
+def _resolve_service_id(backend: str) -> str | None:
+    """Resolve a bot's declared model backend to a ``PROVIDER_PLANS`` service id, if any."""
+    key = backend.strip().lower()
+    if not key:
+        return None
+    if key in PROVIDER_PLANS:
+        return key
+    return service_for_provider(key)
+
+
+def _normalize_endpoint_url(raw_url: str) -> str:
+    """Canonicalize an endpoint URL for comparison (case-folded scheme/host, default ports stripped)."""
+    text = raw_url.strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    if not parsed.scheme or not parsed.hostname:
+        return text.rstrip("/")
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return text.rstrip("/")
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    netloc = f"{host}:{port}" if (port is not None and port != default_port) else host
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _interactive_plan_for_url(raw_url: str) -> tuple[str, Plan] | None:
+    """Return ``(service_id, plan)`` if *raw_url* matches ANY interactive-only plan endpoint."""
+    norm = _normalize_endpoint_url(raw_url)
+    if not norm:
+        return None
+    for svc_id, svc_plans in PROVIDER_PLANS.items():
+        for plan in svc_plans:
+            if plan.terms == TERMS_INTERACTIVE and plan.endpoint:
+                if _normalize_endpoint_url(plan.endpoint) == norm:
+                    return svc_id, plan
+    return None
+
+
+def check_unattended_plan_eligibility(
+    model_spec: BotModelSpec,
+    *,
+    config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Verify that *model_spec* is eligible for unattended bot execution (B-5).
+
+    Raises :class:`BotManifestError` when the resolved provider/plan or endpoint
+    is marked ``terms == "interactive"`` (for example, coding or token
+    subscription plans restricted by their provider to interactive human use),
+    when ``base_url`` contradicts a declared ``plan``, or when an unknown plan
+    id is named for a provider with a fixed plan list.
+    """
+    # 1. Always screen an explicit base_url against EVERY interactive-only endpoint
+    #    across all providers (catches openai_compatible + interactive URL, contradictory
+    #    plan + interactive base_url, uppercase hostnames, and default :443/:80 ports).
+    if model_spec.base_url:
+        hit = _interactive_plan_for_url(model_spec.base_url)
+        if hit is not None:
+            _hit_svc, hit_plan = hit
+            raise BotPlanNotAllowedError(
+                f"backend {model_spec.backend!r} endpoint matches plan {hit_plan.id!r} "
+                f"({hit_plan.label}), which is restricted to interactive use and cannot run "
+                f"unattended bots; choose a metered or local backend"
+            )
+
+    service_id = _resolve_service_id(model_spec.backend)
+    if service_id is None:
+        return  # Local or single-host metered provider without interactive-only plans.
+
+    service_plans = plans_for(service_id)
+    if not service_plans:
+        return
+
+    resolved_plan_id: str | None
+    if model_spec.plan:
+        declared = plan_by_id(service_id, model_spec.plan)
+        if declared is None:
+            valid = ", ".join(p.id for p in service_plans)
+            raise BotManifestError(
+                f"unknown plan {model_spec.plan!r} for backend {model_spec.backend!r} "
+                f"(known plans: {valid})"
+            )
+        if (
+            model_spec.base_url
+            and declared.endpoint
+            and _normalize_endpoint_url(model_spec.base_url) != _normalize_endpoint_url(declared.endpoint)
+        ):
+            raise BotManifestError(
+                f"backend {model_spec.backend!r} base_url contradicts declared plan {declared.id!r}"
+            )
+        resolved_plan_id = declared.id
+    elif model_spec.base_url:
+        resolved_plan_id = plan_for_endpoint(service_id, _normalize_endpoint_url(model_spec.base_url))
+    else:
+        # Check the raw config/env endpoint through the normalized URL matcher first so
+        # uppercase hostnames or explicit :443 ports cannot bypass as "custom".
+        user_entry = ((config or {}).get("slash_commands") or {}).get(service_id) or {}
+        pinned = user_entry.get("base_url")
+        if pinned:
+            hit = _interactive_plan_for_url(str(pinned))
+            if hit is not None:
+                _hit_svc, hit_plan = hit
+                raise BotPlanNotAllowedError(
+                    f"backend {model_spec.backend!r} plan {hit_plan.id!r} ({hit_plan.label}) is restricted "
+                    f"to interactive use and cannot run unattended bots; choose a metered or local backend"
+                )
+        else:
+            environ = os.environ if env is None else env
+            env_url = environ.get(endpoint_env_for(service_id), "")
+            if env_url:
+                hit = _interactive_plan_for_url(env_url)
+                if hit is not None:
+                    _hit_svc, hit_plan = hit
+                    raise BotPlanNotAllowedError(
+                        f"backend {model_spec.backend!r} plan {hit_plan.id!r} ({hit_plan.label}) is restricted "
+                        f"to interactive use and cannot run unattended bots; choose a metered or local backend"
+                    )
+        resolved_plan_id = active_plan(service_id, config=config, env=env)
+
+    plan = plan_by_id(service_id, resolved_plan_id or "")
+    if plan is not None and plan.terms == TERMS_INTERACTIVE:
+        raise BotPlanNotAllowedError(
+            f"backend {model_spec.backend!r} plan {plan.id!r} ({plan.label}) is restricted "
+            f"to interactive use and cannot run unattended bots; choose a metered or local backend"
+        )
+
+
+_BACKEND_ALIASES: dict[str, str] = {
+    "llama_cpp": "local",
+    "llama-cpp": "local",
+    "llamacpp": "local",
+    "local": "local",
+    "ollama": "ollama",
+    "anthropic": "anthropic",
+    "claude": "anthropic",
+    "openai": "openai",
+    "openrouter": "openrouter",
+    "google": "google",
+    "gemini": "google",
+    "xai": "xai",
+    "grok": "xai",
+    "deepseek": "deepseek",
+    "minimax": "minimax",
+    "moonshot": "moonshot",
+    "kimi": "moonshot",
+    "zhipu": "zhipu",
+    "glm": "zhipu",
+    "openai_compat": "openai_compatible",
+    "openai-compatible": "openai_compatible",
+    "openai_compatible": "openai_compatible",
+}
+
+
+def normalize_backend_name(name: str | None) -> str:
+    """Canonicalize a backend/provider identifier for manifest-vs-live-provider matching."""
+    raw = (name or "").strip().lower()
+    if not raw:
+        return ""
+    return _BACKEND_ALIASES.get(raw, raw)
+
+
+def _live_provider_identity(provider_obj: object) -> tuple[str, str | None, str | None]:
+    """Return ``(normalized_backend, plan_id, base_url)`` for a live provider object."""
+    from prometheus.telemetry.cost import provider_plan_stamp
+
+    if getattr(provider_obj, "_is_bot_budget_proxy", False):
+        inner = getattr(provider_obj, "_provider", None)
+        if inner is not None:
+            provider_obj = inner
+
+    p_id, p_plan = provider_plan_stamp(provider_obj)
+    if not p_id:
+        raw_name = getattr(provider_obj, "provider_name", None)
+        if isinstance(raw_name, str) and raw_name.strip():
+            p_id = raw_name.strip()
+        else:
+            cls_name = type(provider_obj).__name__.lower()
+            if "anthropic" in cls_name:
+                p_id = "anthropic"
+            elif "ollama" in cls_name:
+                p_id = "ollama"
+            elif "llama" in cls_name:
+                p_id = "local"
+            elif "stub" in cls_name:
+                p_id = "stub"
+    if not p_plan:
+        raw_plan = getattr(provider_obj, "plan", None) or getattr(provider_obj, "plan_id", None)
+        if isinstance(raw_plan, str) and raw_plan.strip():
+            p_plan = raw_plan.strip()
+    live_url: str | None = None
+    for attr in ("base_url", "_base_url", "api_base", "endpoint"):
+        raw = getattr(provider_obj, attr, None)
+        if isinstance(raw, str) and raw.strip():
+            live_url = raw.strip()
+            break
+    return normalize_backend_name(p_id), p_plan, live_url
+
+
+def assert_provider_unattended_eligible(provider_obj: object | None) -> None:
+    """Refuse live provider objects whose endpoint, plan, or billing mode is interactive-only (B-5)."""
+    if provider_obj is None:
+        return
+    for attr in ("base_url", "_base_url", "api_base", "endpoint"):
+        raw = getattr(provider_obj, attr, None)
+        if isinstance(raw, str) and raw.strip():
+            hit = _interactive_plan_for_url(raw)
+            if hit is not None:
+                _svc, hit_plan = hit
+                raise BotPlanNotAllowedError(
+                    f"active provider endpoint matches interactive-only plan {hit_plan.id!r} "
+                    f"({hit_plan.label}), which cannot run unattended bots"
+                )
+    live_backend, live_plan, _live_url = _live_provider_identity(provider_obj)
+    if live_plan:
+        svc = _resolve_service_id(live_backend) if live_backend else None
+        if svc is not None:
+            plan_obj = plan_by_id(svc, live_plan)
+            if plan_obj is not None and plan_obj.terms == TERMS_INTERACTIVE:
+                raise BotPlanNotAllowedError(
+                    f"active provider plan {plan_obj.id!r} ({plan_obj.label}) is restricted "
+                    f"to interactive use and cannot run unattended bots"
+                )
+        else:
+            # Check all services if backend name was generic (e.g. openai_compatible).
+            for _svc_id, svc_plans in PROVIDER_PLANS.items():
+                for plan_obj in svc_plans:
+                    if plan_obj.id == live_plan and plan_obj.terms == TERMS_INTERACTIVE:
+                        raise BotPlanNotAllowedError(
+                            f"active provider plan {plan_obj.id!r} ({plan_obj.label}) is restricted "
+                            f"to interactive use and cannot run unattended bots"
+                        )
+    # Also refuse explicit interactive/subscription flags on custom provider objects.
+    terms_attr = getattr(provider_obj, "plan_terms", None) or getattr(provider_obj, "terms", None)
+    if isinstance(terms_attr, str) and terms_attr.strip().lower() == TERMS_INTERACTIVE:
+        raise BotPlanNotAllowedError(
+            "active provider is marked interactive-only and cannot run unattended bots"
+        )
+    billing_attr = getattr(provider_obj, "billing_mode", None)
+    if isinstance(billing_attr, str) and billing_attr.strip().lower() == "subscription":
+        raise BotPlanNotAllowedError(
+            "active provider uses an interactive subscription billing mode and cannot run unattended bots"
+        )
+
+
+def assert_provider_matches_manifest(
+    manifest: BotManifest,
+    provider_obj: object | None,
+    *,
+    unattended: bool = False,
+) -> None:
+    """Verify the live provider actually serves ``manifest.model`` (backend, plan, base_url); refuse on mismatch.
+
+    In unattended runs (``unattended=True`` or active ``RUN_UNATTENDED`` context), a live provider
+    whose backend cannot be positively identified is refused rather than silently passed.
+    """
+    from prometheus.engine.tool_context import is_unattended_run
+
+    assert_provider_unattended_eligible(provider_obj)
+    effective_unattended = bool(unattended) or is_unattended_run()
+    if provider_obj is None:
+        if effective_unattended:
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, "
+                f"but no live provider is configured (None); refusing unattended run"
+            )
+        return
+    declared_backend = normalize_backend_name(manifest.model.backend)
+    live_backend, live_plan, live_url = _live_provider_identity(provider_obj)
+    if effective_unattended and not live_backend:
+        raw_obj = (
+            getattr(provider_obj, "_provider", provider_obj)
+            if getattr(provider_obj, "_is_bot_budget_proxy", False)
+            else provider_obj
+        )
+        provider_label = f"{type(raw_obj).__module__}.{type(raw_obj).__qualname__}"
+        raise BotPlanNotAllowedError(
+            f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, "
+            f"but active provider {provider_label!r} could not be identified; "
+            f"refusing unattended run on unidentified provider"
+        )
+    # Allow explicit test stubs only when backend is stub; otherwise enforce exact backend match.
+    if live_backend and live_backend != "stub" and declared_backend != live_backend:
+        # Allow openai_compatible to match any OpenAI-compat provider when explicit base_url matches.
+        compat_match = (
+            declared_backend == "openai_compatible"
+            and live_backend in ("openai_compatible", "openai")
+            and manifest.model.base_url is not None
+            and bool(manifest.model.base_url)
+            and live_url is not None
+            and bool(live_url)
+            and _normalize_endpoint_url(manifest.model.base_url) == _normalize_endpoint_url(live_url)
+        )
+        if not compat_match:
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, "
+                f"but active provider is {live_backend!r}; refusing to run on mismatched backend"
+            )
+    if manifest.model.plan:
+        if live_backend != "stub" and live_plan and live_plan.strip().lower() != manifest.model.plan.strip().lower():
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares model.plan={manifest.model.plan!r}, "
+                f"but active provider plan is {live_plan!r}; refusing to run on mismatched plan"
+            )
+        if live_backend != "stub" and not live_plan:
+            svc = _resolve_service_id(manifest.model.backend)
+            if svc is not None and plans_for(svc):
+                raise BotPlanNotAllowedError(
+                    f"bot {manifest.id!r} declares model.plan={manifest.model.plan!r}, "
+                    f"but active provider has no verified plan; refusing to run unverified"
+                )
+    if manifest.model.base_url and live_url:
+        if _normalize_endpoint_url(manifest.model.base_url) != _normalize_endpoint_url(live_url):
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares base_url={manifest.model.base_url!r}, "
+                f"but active provider endpoint is {live_url!r}; refusing to run on mismatched endpoint"
+            )
+
+
+def _assert_no_symlink_in_subpath(path: Path, anchor: Path, label: str) -> None:
+    """Reject any symlink component in *path* down to *anchor*."""
+    stop = anchor.resolve()
+    cur = path
+    while True:
+        if cur.is_symlink():
+            raise BotManifestError(f"{label} may not contain symlink component: {cur}")
+        if cur == stop or cur == cur.parent:
+            break
+        try:
+            if cur.resolve() == stop:
+                break
+        except OSError:
+            pass
+        cur = cur.parent
+
+
+def _validate_workspace(
+    raw_workspace: Any,
+    *,
+    bot_id: str,
+    config: Mapping[str, Any] | None = None,
+    source_path: Path | None = None,
+    bots_dir: Path | None = None,
+) -> Path:
+    """Validate and resolve a bot workspace path, refusing sensitive host roots and denied paths."""
+    from prometheus.config.paths import config_dir_path, data_dir_path
+    from prometheus.security.path_guard import denying_entry, fold_component, volume_folds_case
+
+    if not isinstance(raw_workspace, str) or not raw_workspace.strip():
+        raise BotManifestError("workspace must be a non-empty path string")
+    text = raw_workspace.strip()
+    if "\x00" in text:
+        raise BotManifestError("workspace path may not contain NUL bytes")
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        raise BotManifestError("workspace must be an absolute path (or start with ~)")
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise BotManifestError(f"workspace path is invalid: {exc}") from exc
+
+    home = Path.home().resolve()
+    if resolved == Path(resolved.anchor) or resolved == home:
+        raise BotManifestError(f"workspace may not be {resolved}")
+
+    def _same_path(a: Path, b: Path) -> bool:
+        if a == b:
+            return True
+        if volume_folds_case(b.parent if b.parent != b else b):
+            return tuple(fold_component(p) for p in a.parts) == tuple(
+                fold_component(p) for p in b.parts
+            )
+        return False
+
+    # Refuse Prometheus's data directory (and every subtree under it: lcm.db, devices.db, tasks.db, etc.).
+    try:
+        data_root = data_dir_path().expanduser().resolve()
+    except (OSError, RuntimeError):
+        data_root = None
+    if data_root is not None and denying_entry(resolved, [str(data_root)]) is not None:
+        raise BotManifestError(
+            f"workspace may not target Prometheus's shared data directory ({resolved})"
+        )
+
+    # Refuse Prometheus's config/state roots (~/.prometheus and PROMETHEUS_CONFIG_DIR) and all
+    # subtrees (wiki/*, config/*, data/*, skills/*, etc.), allowing ONLY dedicated bot directories
+    # strictly inside <config_root>/bots/<subpath>.
+    config_roots: list[Path] = [(home / ".prometheus").resolve()]
+    try:
+        cfg_root = config_dir_path().expanduser().resolve()
+        if cfg_root not in config_roots:
+            config_roots.append(cfg_root)
+    except (OSError, RuntimeError):
+        pass
+
+    for state_root in config_roots:
+        if denying_entry(resolved, [str(state_root)]) is not None:
+            bots_subdir = (state_root / "bots").resolve()
+            own_bot_dir = (bots_subdir / bot_id).resolve()
+            under_own_bot = (
+                denying_entry(resolved, [str(own_bot_dir)]) is not None
+                and not _same_path(resolved, own_bot_dir)
+            )
+            if not under_own_bot:
+                raise BotManifestError(
+                    f"workspace under Prometheus state must reside strictly inside the bot's own folder "
+                    f"({own_bot_dir}/<subdir>), got {resolved}"
+                )
+
+    # Enforce strict bot-folder confinement whenever loaded from a bots_dir or folder manifest
+    # (matching CRUD identically so hand-written manifests cannot plant files under sibling bots).
+    if bots_dir is not None:
+        bots_root = bots_dir.expanduser().resolve()
+        own_folder = (bots_root / bot_id).resolve()
+        _assert_no_symlink_in_subpath(candidate, own_folder, "workspace")
+        if not _is_within(resolved, own_folder) or _same_path(resolved, own_folder):
+            raise BotManifestError(
+                f"workspace must resolve strictly inside the bot's own folder ({own_folder}/<subdir>), "
+                f"got {resolved}"
+            )
+    elif source_path is not None and source_path.name in ("bot.yaml", "bot.yml"):
+        own_folder = source_path.expanduser().resolve().parent
+        _assert_no_symlink_in_subpath(candidate, own_folder, "workspace")
+        if not _is_within(resolved, own_folder) or _same_path(resolved, own_folder):
+            raise BotManifestError(
+                f"workspace must resolve strictly inside the bot's own folder ({own_folder}/<subdir>), "
+                f"got {resolved}"
+            )
+
+    # Refuse sensitive user subtrees (case-aware on case-insensitive filesystems like APFS).
+    forbidden_entries = {str((home / rel).resolve()): rel for rel in _FORBIDDEN_WORKSPACE_SUBTREES}
+    sensitive_hit = denying_entry(resolved, forbidden_entries)
+    if sensitive_hit is not None:
+        raise BotManifestError(
+            f"workspace may not reside in sensitive directory {sensitive_hit}"
+        )
+
+    # Enforce the shared daemon workspace & denied-paths rules (same matcher as every other surface).
+    security_cfg: dict[str, Any] = {}
+    if isinstance(config, Mapping):
+        raw_sec = config.get("security")
+        if isinstance(raw_sec, Mapping):
+            security_cfg = dict(raw_sec)
+
+    if resolved.exists():
+        from prometheus.context.workspace import validate_workspace_path
+
+        validated, err = validate_workspace_path(text, security_cfg)
+        if err is not None or validated is None:
+            raise BotManifestError(f"workspace refused: {err}")
+        resolved = validated
+    else:
+        from prometheus.config.shipped_defaults import resolve_denied_paths
+        from prometheus.security.path_guard import denied_entry_matches
+
+        raw_entries = resolve_denied_paths(security_cfg)
+        resolved_str = str(resolved)
+        for raw in raw_entries:
+            if denied_entry_matches(resolved_str, raw):
+                raise BotManifestError(f"workspace refused: {resolved} is under denied path {raw}")
+        entries: dict[str, str] = {}
+        for raw in raw_entries:
+            entries.setdefault(str(Path(raw).expanduser()), raw)
+        hit = denying_entry(resolved, entries)
+        if hit is not None:
+            raise BotManifestError(
+                f"workspace refused: {resolved} is under denied path {entries[hit]}"
+            )
+
+    # B-1: a bot's writable workspace must NEVER contain its own manifest file (or equal its
+    # package root folder), otherwise the bot could edit bot.yaml and escalate privileges.
+    if source_path is not None:
+        try:
+            src_resolved = source_path.expanduser().resolve()
+        except (OSError, RuntimeError):
+            src_resolved = source_path
+        if _is_within(src_resolved, resolved):
+            raise BotManifestError("workspace may not contain the bot's own manifest file")
+        if source_path.name in ("bot.yaml", "bot.yml") and _same_path(resolved, src_resolved.parent):
+            raise BotManifestError(
+                "workspace must be a subdirectory inside the bot folder, not the bot root itself"
+            )
+
+    return resolved
+
+
+def _string_tuple(value: Any, field_name: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+        raise BotManifestError(f"{field_name} must be a list of strings")
+    return tuple(v.strip() for v in value if v.strip())
+
+
+def _parse_model(raw: Any) -> BotModelSpec:
+    if isinstance(raw, str) and raw.strip():
+        return BotModelSpec(backend=raw.strip())
+    if not isinstance(raw, Mapping):
+        raise BotManifestError("model must be a mapping with at least 'backend'")
+    backend = raw.get("backend")
+    if not isinstance(backend, str) or not backend.strip():
+        raise BotManifestError("model.backend must be a non-empty string")
+    plan = raw.get("plan")
+    if plan is not None and (not isinstance(plan, str) or not plan.strip()):
+        raise BotManifestError("model.plan must be a non-empty string when provided")
+    model_name = raw.get("model")
+    if model_name is not None and (not isinstance(model_name, str) or not model_name.strip()):
+        raise BotManifestError("model.model must be a non-empty string when provided")
+    base_url = raw.get("base_url")
+    if base_url is not None and (not isinstance(base_url, str) or not base_url.strip()):
+        raise BotManifestError("model.base_url must be a non-empty string when provided")
+    return BotModelSpec(
+        backend=backend.strip(),
+        plan=plan.strip() if isinstance(plan, str) else None,
+        model=model_name.strip() if isinstance(model_name, str) else None,
+        base_url=base_url.strip() if isinstance(base_url, str) else None,
+    )
+
+
+def _parse_limits(raw: Any) -> BotLimits:
+    if raw is None:
+        return BotLimits()
+    if not isinstance(raw, Mapping):
+        raise BotManifestError("limits must be a mapping")
+    spend = raw.get("spend_daily_usd", 5.0)
+    if (
+        isinstance(spend, bool)
+        or not isinstance(spend, (int, float))
+        or not math.isfinite(float(spend))
+        or spend <= 0
+    ):
+        raise BotManifestError("limits.spend_daily_usd must be a finite positive number")
+    max_turns = raw.get("max_turns_per_run", 20)
+    if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns < 1:
+        raise BotManifestError("limits.max_turns_per_run must be a positive integer")
+    return BotLimits(spend_daily_usd=float(spend), max_turns_per_run=max_turns)
+
+
+def _parse_extra_critical(raw: Any) -> BotExtraCritical:
+    if raw is None:
+        return BotExtraCritical()
+    if not isinstance(raw, Mapping):
+        raise BotManifestError("extra_critical must be a mapping")
+    bad_keys = _FORBIDDEN_CRITICAL_RELAXATION_KEYS.intersection(raw.keys())
+    if bad_keys:
+        raise BotManifestError(
+            "bot manifests may only add critical actions via extra_critical, never remove them "
+            f"(forbidden key(s): {', '.join(sorted(bad_keys))})"
+        )
+    allowed_keys = {"tools", "commands", "paths"}
+    unknown = set(raw.keys()) - allowed_keys
+    if unknown:
+        raise BotManifestError(
+            f"unknown key(s) in extra_critical: {', '.join(sorted(unknown))}"
+        )
+    tools = _string_tuple(raw.get("tools"), "extra_critical.tools")
+    commands = _string_tuple(raw.get("commands"), "extra_critical.commands")
+    paths = _string_tuple(raw.get("paths"), "extra_critical.paths")
+    for field_name, items in (
+        ("extra_critical.tools", tools),
+        ("extra_critical.commands", commands),
+        ("extra_critical.paths", paths),
+    ):
+        for item in items:
+            if item.startswith(("!", "-")):
+                raise BotManifestError(
+                    f"{field_name} may only add critical actions, never negate/remove them ({item!r})"
+                )
+    return BotExtraCritical(tools=tools, commands=commands, paths=paths)
+
+
+def _parse_routines(raw: Any) -> tuple[BotRoutineSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise BotManifestError("routines must be a list")
+    out: list[BotRoutineSpec] = []
+    seen_ids: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise BotManifestError(f"routines[{i}] must be a mapping")
+        rid = item.get("id")
+        schedule = item.get("schedule")
+        prompt = item.get("prompt")
+        enabled = item.get("enabled", True)
+        if not isinstance(rid, str) or not BOT_ID_PATTERN.fullmatch(rid.strip()):
+            raise BotManifestError(f"routines[{i}].id must be a valid slug")
+        rid = rid.strip()
+        if rid in seen_ids:
+            raise BotManifestError(f"duplicate routine id {rid!r}")
+        seen_ids.add(rid)
+        if not isinstance(schedule, str) or not schedule.strip():
+            raise BotManifestError(f"routines[{i}].schedule must be a non-empty string")
+        from prometheus.gateway.cron_service import validate_cron_expression
+
+        if not validate_cron_expression(schedule.strip()):
+            raise BotManifestError(
+                f"routines[{i}].schedule must be a valid 5-field cron expression, got {schedule!r}"
+            )
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise BotManifestError(f"routines[{i}].prompt must be a non-empty string")
+        if not isinstance(enabled, bool):
+            raise BotManifestError(f"routines[{i}].enabled must be a boolean")
+        out.append(
+            BotRoutineSpec(
+                id=rid,
+                schedule=schedule.strip(),
+                prompt=prompt.strip(),
+                enabled=enabled,
+            )
+        )
+    return tuple(out)
+
+
+def _parse_group(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise BotManifestError("group must be a string")
+    clean = raw.strip()
+    if not clean:
+        return None
+    if len(clean) > 64:
+        raise BotManifestError("group must be at most 64 characters")
+    return clean
+
+
+def _parse_tags(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise BotManifestError("tags must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise BotManifestError(f"tags[{i}] must be a non-empty string")
+        clean = item.strip()
+        if len(clean) > 48:
+            raise BotManifestError(f"tags[{i}] must be at most 48 characters")
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    if len(out) > 20:
+        raise BotManifestError("tags may contain at most 20 entries")
+    return tuple(out)
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def looks_like_soul_path(soul: str) -> bool:
+    """True when *soul* looks like a filesystem path rather than inline persona prose."""
+    text = soul.strip()
+    if not text or "\n" in text:
+        return False
+    if text.startswith(("/", "~", "./", "../")):
+        return True
+    lower = text.lower()
+    if lower.endswith((".md", ".txt", ".prompt")):
+        return True
+    # Single-token relative path like "prompts/soul" (prose like "CI/CD assistant" has spaces).
+    if ("/" in text or "\\" in text) and not any(ch.isspace() for ch in text):
+        return True
+    return False
+
+
+def resolve_bot_soul(manifest: BotManifest, *, bot_root: Path | None = None) -> str:
+    """Resolve a bot's soul text safely.
+
+    If ``manifest.soul`` references a file path, it MUST resolve strictly inside
+    the bot's own folder (``bot_root`` or ``manifest.source_path.parent``) and
+    STRICTLY OUTSIDE ``manifest.workspace`` (so a bot can never rewrite its own
+    persona instructions), with no traversal and no symlinks resolving outside.
+    Otherwise, inline persona text is returned directly.
+    """
+    raw = manifest.soul.strip()
+    if not looks_like_soul_path(raw):
+        return raw
+
+    if "\x00" in raw or ".." in Path(raw).parts:
+        raise BotManifestError(f"bot {manifest.id!r} soul path contains forbidden traversal: {raw!r}")
+
+    effective_root: Path | None = None
+    if bot_root is not None:
+        effective_root = bot_root.expanduser().resolve()
+    elif manifest.source_path is not None:
+        src_parent = manifest.source_path.expanduser().resolve().parent
+        if manifest.source_path.name in ("bot.yaml", "bot.yml"):
+            effective_root = src_parent
+        else:
+            effective_root = (src_parent / manifest.id).resolve()
+
+    if effective_root is None:
+        raise BotManifestError(
+            f"bot {manifest.id!r} soul path {raw!r} cannot be resolved without a confined bot folder"
+        )
+
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = effective_root / candidate
+
+    _assert_no_symlink_in_subpath(candidate, effective_root, "soul")
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise BotManifestError(f"bot {manifest.id!r} soul file not found: {raw!r}") from exc
+
+    if not _is_within(resolved, effective_root):
+        raise BotManifestError(
+            f"bot {manifest.id!r} soul path {raw!r} resolves outside the bot's own folder"
+        )
+    if _is_within(resolved, manifest.workspace):
+        raise BotManifestError(
+            f"bot {manifest.id!r} soul path {raw!r} may not reside inside the bot's writable workspace"
+        )
+    if resolved.name in ("bot.yaml", "bot.yml"):
+        raise BotManifestError(f"bot {manifest.id!r} soul path {raw!r} may not target a bot manifest")
+    if not resolved.is_file():
+        raise BotManifestError(f"bot {manifest.id!r} soul path {raw!r} is not a regular file")
+    try:
+        text = resolved.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise BotManifestError(f"could not read soul file {raw!r}: {exc}") from exc
+    if not text:
+        raise BotManifestError(f"bot {manifest.id!r} soul file {raw!r} is empty")
+    return text
+
+
+def serialize_manifest_yaml(manifest: BotManifest) -> str:
+    """Serialize a validated :class:`BotManifest` to canonical YAML."""
+    model_dict: dict[str, Any] = {"backend": manifest.model.backend}
+    if manifest.model.plan:
+        model_dict["plan"] = manifest.model.plan
+    if manifest.model.model:
+        model_dict["model"] = manifest.model.model
+    if manifest.model.base_url:
+        model_dict["base_url"] = manifest.model.base_url
+
+    doc: dict[str, Any] = {
+        "id": manifest.id,
+        "name": manifest.name,
+        "soul": manifest.soul,
+        "profile": manifest.profile,
+        "workspace": str(manifest.workspace),
+        "deployment": manifest.deployment,
+        "exposure": manifest.exposure,
+        "memory": manifest.memory,
+        "enabled": manifest.enabled,
+        "model": model_dict,
+        "limits": {
+            "spend_daily_usd": manifest.limits.spend_daily_usd,
+            "max_turns_per_run": manifest.limits.max_turns_per_run,
+        },
+    }
+    if manifest.group:
+        doc["group"] = manifest.group
+    if manifest.tags:
+        doc["tags"] = list(manifest.tags)
+    if manifest.allowed_tools:
+        doc["allowed_tools"] = list(manifest.allowed_tools)
+    if (
+        manifest.extra_critical.tools
+        or manifest.extra_critical.commands
+        or manifest.extra_critical.paths
+    ):
+        ec: dict[str, list[str]] = {}
+        if manifest.extra_critical.tools:
+            ec["tools"] = list(manifest.extra_critical.tools)
+        if manifest.extra_critical.commands:
+            ec["commands"] = list(manifest.extra_critical.commands)
+        if manifest.extra_critical.paths:
+            ec["paths"] = list(manifest.extra_critical.paths)
+        doc["extra_critical"] = ec
+    if manifest.routines:
+        doc["routines"] = [
+            {
+                "id": r.id,
+                "schedule": r.schedule,
+                "prompt": r.prompt,
+                "enabled": r.enabled,
+            }
+            for r in manifest.routines
+        ]
+    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+
+
+def parse_bot_manifest(
+    data: Mapping[str, Any],
+    *,
+    source_path: Path | None = None,
+    bots_dir: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    enforce_unattended_plan: bool = True,
+) -> BotManifest:
+    """Validate a raw manifest mapping and return a frozen :class:`BotManifest`."""
+    if not isinstance(data, Mapping):
+        raise BotManifestError("bot manifest must be a YAML mapping")
+
+    # B-4: reject any attempt to weaken critical action rules at the top level.
+    bad_top = _FORBIDDEN_CRITICAL_RELAXATION_KEYS.intersection(data.keys())
+    if bad_top:
+        raise BotManifestError(
+            "bot manifests may only add critical actions via extra_critical, never remove them "
+            f"(forbidden key(s): {', '.join(sorted(bad_top))})"
+        )
+
+    # Reject unknown top-level keys so unvalidated fields can never bypass schema or widening checks.
+    unknown_top = set(data.keys()) - KNOWN_MANIFEST_KEYS
+    if unknown_top:
+        raise BotManifestError(
+            f"unknown key(s) in bot manifest: {', '.join(sorted(str(k) for k in unknown_top))}"
+        )
+
+    bot_id = data.get("id")
+    if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
+        raise BotManifestError(
+            "id must be a lowercase slug of letters, digits, hyphens, or underscores"
+        )
+    bot_id = bot_id.strip()
+
+    # Bind manifest path (folder name or flat file stem) strictly to manifest.id so a planted
+    # manifest can never hijack another bot's id, remembered grants, or spend ledger.
+    if source_path is not None:
+        if source_path.is_symlink():
+            raise BotManifestError(f"bot manifest path may not be a symlink: {source_path}")
+        if source_path.name in ("bot.yaml", "bot.yml"):
+            if source_path.parent.name != bot_id:
+                raise BotManifestError(
+                    f"bot folder name {source_path.parent.name!r} must match manifest id {bot_id!r}"
+                )
+        elif source_path.suffix in (".yaml", ".yml"):
+            if source_path.stem != bot_id:
+                raise BotManifestError(
+                    f"bot manifest filename {source_path.name!r} must match manifest id {bot_id!r}"
+                )
+
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise BotManifestError("name must be a non-empty string")
+
+    soul = data.get("soul")
+    if not isinstance(soul, str) or not soul.strip():
+        raise BotManifestError("soul must be a non-empty path or persona prompt")
+
+    profile = data.get("profile", "minimal")
+    if not isinstance(profile, str) or not profile.strip():
+        raise BotManifestError("profile must be a non-empty string")
+    profile_clean = profile.strip()
+
+    memory_raw = str(data.get("memory", "isolated")).strip()
+    if memory_raw not in _VALID_MEMORY_MODES:
+        raise BotManifestError(
+            f"memory must be one of {sorted(_VALID_MEMORY_MODES)}, got {memory_raw!r}"
+        )
+    memory: MemoryMode = "isolated" if memory_raw == "isolated" else "read_main"
+
+    exposure_raw = str(data.get("exposure", "internal")).strip()
+    if exposure_raw not in _VALID_EXPOSURE_MODES:
+        raise BotManifestError(
+            f"exposure must be one of {sorted(_VALID_EXPOSURE_MODES)}, got {exposure_raw!r}"
+        )
+    exposure: ExposureMode = "internal" if exposure_raw == "internal" else "internet-facing"
+
+    allowed_tools = _string_tuple(data.get("allowed_tools"), "allowed_tools")
+
+    # B-3 + Review #2 #5: internet-facing bots MUST use isolated memory, a restricted profile
+    # (never full or owner profiles), and a non-empty explicit allowed_tools allowlist drawn
+    # strictly from INTERNET_FACING_SAFE_TOOLS.
+    if exposure == "internet-facing":
+        if memory != "isolated":
+            raise BotManifestError(
+                "internet-facing bots must use memory: isolated "
+                "(main memory read access is refused for internet-facing exposure)"
+            )
+        if profile_clean not in INTERNET_FACING_ALLOWED_PROFILES:
+            raise BotManifestError(
+                f"internet-facing bots require a restricted profile "
+                f"({', '.join(sorted(INTERNET_FACING_ALLOWED_PROFILES))}), got {profile_clean!r}"
+            )
+        if not allowed_tools:
+            raise BotManifestError(
+                "internet-facing bots must declare an explicit non-empty allowed_tools allowlist "
+                f"from {sorted(INTERNET_FACING_SAFE_TOOLS)}"
+            )
+        disallowed = sorted(set(allowed_tools) - INTERNET_FACING_SAFE_TOOLS)
+        if disallowed:
+            raise BotManifestError(
+                f"internet-facing bots may not allow privileged/owner tool(s): {', '.join(disallowed)}"
+            )
+
+    deployment_raw = str(data.get("deployment", "light")).strip()
+    if deployment_raw not in _VALID_DEPLOYMENT_MODES:
+        raise BotManifestError(
+            f"deployment must be one of {sorted(_VALID_DEPLOYMENT_MODES)}, got {deployment_raw!r}"
+        )
+    deployment: DeploymentMode = "light" if deployment_raw == "light" else "heavy"
+
+    model = _parse_model(data.get("model"))
+    if enforce_unattended_plan:
+        check_unattended_plan_eligibility(model, config=config, env=env)
+
+    workspace = _validate_workspace(
+        data.get("workspace"),
+        bot_id=bot_id,
+        config=config,
+        source_path=source_path,
+        bots_dir=bots_dir,
+    )
+
+    # Enforce soul-path confinement at load time too (matching CRUD: never inside workspace,
+    # never escaping the bot's own folder, no traversal/symlinks).
+    soul_clean = soul.strip()
+    if looks_like_soul_path(soul_clean):
+        if "\x00" in soul_clean or ".." in Path(soul_clean).parts:
+            raise BotManifestError(f"soul path contains forbidden traversal: {soul_clean!r}")
+        soul_root: Path | None = None
+        if bots_dir is not None:
+            soul_root = (bots_dir.expanduser().resolve() / bot_id).resolve()
+        elif source_path is not None:
+            sp_parent = source_path.expanduser().resolve().parent
+            soul_root = sp_parent if source_path.name in ("bot.yaml", "bot.yml") else (sp_parent / bot_id).resolve()
+        soul_cand = Path(soul_clean).expanduser()
+        if not soul_cand.is_absolute():
+            if soul_root is None:
+                # Without a folder root, check relative to workspace so "workspace/SOUL.md" is still caught.
+                soul_cand = workspace.parent / soul_cand
+            else:
+                soul_cand = soul_root / soul_cand
+        if soul_root is not None:
+            _assert_no_symlink_in_subpath(soul_cand, soul_root, "soul")
+        try:
+            resolved_soul = soul_cand.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise BotManifestError(f"soul path is invalid: {exc}") from exc
+        if _is_within(resolved_soul, workspace):
+            raise BotManifestError("soul file may not reside inside the bot's writable workspace")
+        if soul_root is not None and not _is_within(resolved_soul, soul_root):
+            raise BotManifestError(
+                f"soul path {soul_clean!r} must resolve inside the bot's own folder ({soul_root})"
+            )
+        if resolved_soul.name in ("bot.yaml", "bot.yml"):
+            raise BotManifestError("soul may not point at the bot manifest file")
+
+    limits = _parse_limits(data.get("limits"))
+    extra_critical = _parse_extra_critical(data.get("extra_critical"))
+    routines = _parse_routines(data.get("routines"))
+
+    enabled = data.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise BotManifestError("enabled must be a boolean")
+
+    group = _parse_group(data.get("group"))
+    tags = _parse_tags(data.get("tags"))
+
+    return BotManifest(
+        id=bot_id,
+        name=name.strip(),
+        soul=soul_clean,
+        profile=profile_clean,
+        model=model,
+        workspace=workspace,
+        memory=memory,
+        exposure=exposure,
+        deployment=deployment,
+        allowed_tools=allowed_tools,
+        routines=routines,
+        limits=limits,
+        extra_critical=extra_critical,
+        enabled=enabled,
+        group=group,
+        tags=tags,
+        source_path=source_path,
+    )
+
+
+def load_bot_manifest(
+    path: str | Path,
+    *,
+    bots_dir: Path | None = None,
+    config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    enforce_unattended_plan: bool = True,
+) -> BotManifest:
+    """Load and validate a Bot YAML manifest from *path*."""
+    manifest_path = Path(path).expanduser()
+    if manifest_path.is_symlink():
+        raise BotManifestError(f"bot manifest {manifest_path} may not be a symlink")
+    try:
+        raw_text = manifest_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BotManifestError(f"could not read bot manifest {manifest_path}: {exc}") from exc
+    try:
+        loaded = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        raise BotManifestError(f"invalid YAML in {manifest_path}: {exc}") from exc
+    if not isinstance(loaded, Mapping):
+        raise BotManifestError(f"bot manifest {manifest_path} must contain a YAML mapping")
+    return parse_bot_manifest(
+        loaded,
+        source_path=manifest_path,
+        bots_dir=bots_dir,
+        config=config,
+        env=env,
+        enforce_unattended_plan=enforce_unattended_plan,
+    )

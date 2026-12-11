@@ -12,8 +12,12 @@ from pydantic import BaseModel, Field
 
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
 
-# Re-use the same engine wiring as lcm_grep
-from prometheus.tools.builtin.lcm_grep import _get_engine
+# Re-use the same engine wiring and bot confinement helpers as lcm_grep
+from prometheus.tools.builtin.lcm_grep import (
+    _bot_lcm_session_allowed,
+    _bot_lcm_summary_allowed,
+    _get_engine,
+)
 
 
 class LCMDescribeInput(BaseModel):
@@ -71,7 +75,7 @@ class LCMDescribeTool(BaseTool):
                 is_error=True,
             )
 
-        if node is None:
+        if node is None or not _bot_lcm_summary_allowed(engine, node):
             return ToolResult(
                 output=f"Summary node {summary_id!r} not found.",
                 is_error=True,
@@ -96,8 +100,33 @@ class LCMDescribeTool(BaseTool):
     async def _describe_stats(
         self, engine: object, session_id: str | None
     ) -> ToolResult:
-        """Return aggregate LCM statistics."""
+        """Return aggregate LCM statistics (scoped to the active bot namespace when in a bot run)."""
+        from prometheus.engine.tool_context import (
+            active_bot_id,
+            bot_can_read_main_memory,
+            is_bot_run_context,
+        )
+
+        in_bot = is_bot_run_context()
+        bid = active_bot_id() if in_bot else None
+        read_main = bot_can_read_main_memory() if in_bot else False
+        if in_bot and bid is None:
+            return ToolResult(
+                output="LCM Statistics\n  total_messages:     0\n  message_tokens:     0\n  total_summaries:    0"
+            )
+        if in_bot and session_id is not None and not _bot_lcm_session_allowed(session_id):
+            return ToolResult(
+                output=f"LCM Statistics\n  session:            {session_id}\n  total_messages:     0\n  message_tokens:     0\n  total_summaries:    0"
+            )
+
+        def _bot_like_params(bot_slug: str) -> tuple[str, str]:
+            clean = bot_slug.strip().lower()
+            esc = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            return (f"bot:{clean}", f"bot:{esc}:%")
+
+        trim_col = "LOWER(LTRIM(session_id, char(9, 10, 11, 12, 13, 32)))"
         lines: list[str] = ["LCM Statistics"]
+        total_msg_tokens = 0
 
         # Message stats from conversation store
         conv_store = engine.conversation_store
@@ -109,6 +138,20 @@ class LCMDescribeTool(BaseTool):
                         "SELECT COUNT(*) as cnt, SUM(token_count) as tokens "
                         "FROM lcm_messages WHERE session_id = ?",
                         (session_id,),
+                    ).fetchone()
+                elif in_bot and not read_main and bid is not None:
+                    exact_bot, prefix_bot = _bot_like_params(bid)
+                    row = conn.execute(
+                        "SELECT COUNT(*) as cnt, SUM(token_count) as tokens "
+                        f"FROM lcm_messages WHERE ({trim_col} = ? OR {trim_col} LIKE ? ESCAPE '\\')",
+                        (exact_bot, prefix_bot),
+                    ).fetchone()
+                elif in_bot and read_main and bid is not None:
+                    exact_bot, prefix_bot = _bot_like_params(bid)
+                    row = conn.execute(
+                        "SELECT COUNT(*) as cnt, SUM(token_count) as tokens "
+                        f"FROM lcm_messages WHERE ({trim_col} NOT LIKE 'bot:%' OR {trim_col} = ? OR {trim_col} LIKE ? ESCAPE '\\')",
+                        (exact_bot, prefix_bot),
                     ).fetchone()
                 else:
                     row = conn.execute(
@@ -136,6 +179,31 @@ class LCMDescribeTool(BaseTool):
                         "FROM lcm_summaries WHERE session_id = ?",
                         (session_id,),
                     ).fetchone()
+                elif in_bot and not read_main and bid is not None:
+                    exact_bot, prefix_bot = _bot_like_params(bid)
+                    row = conn.execute(
+                        "SELECT COUNT(*) as cnt, MAX(depth) as max_d, "
+                        "SUM(token_count) as tokens "
+                        f"FROM lcm_summaries WHERE session_id IS NOT NULL AND ({trim_col} = ? OR {trim_col} LIKE ? ESCAPE '\\')",
+                        (exact_bot, prefix_bot),
+                    ).fetchone()
+                elif in_bot and read_main and bid is not None:
+                    exact_bot, prefix_bot = _bot_like_params(bid)
+                    s_trim = "LOWER(LTRIM(s.session_id, char(9, 10, 11, 12, 13, 32)))"
+                    m_trim = "LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32)))"
+                    row = conn.execute(
+                        "SELECT COUNT(*) as cnt, MAX(s.depth) as max_d, "
+                        "SUM(s.token_count) as tokens "
+                        "FROM lcm_summaries s "
+                        f"WHERE (s.session_id IS NULL OR {s_trim} NOT LIKE 'bot:%' OR {s_trim} = ? OR {s_trim} LIKE ? ESCAPE '\\') "
+                        "AND NOT EXISTS ("
+                        "  SELECT 1 FROM lcm_messages m "
+                        f"  WHERE {m_trim} LIKE 'bot:%' "
+                        f"  AND NOT ({m_trim} = ? OR {m_trim} LIKE ? ESCAPE '\\') "
+                        "  AND s.source_message_ids LIKE '%\"' || m.id || '\"%'"
+                        ")",
+                        (exact_bot, prefix_bot, exact_bot, prefix_bot),
+                    ).fetchone()
                 else:
                     row = conn.execute(
                         "SELECT COUNT(*) as cnt, MAX(depth) as max_d, "
@@ -160,8 +228,8 @@ class LCMDescribeTool(BaseTool):
         except Exception as exc:
             lines.append(f"  total_summaries:    (error: {exc})")
 
-        # Engine-level stats if available
-        if hasattr(engine, "stats"):
+        # Engine-level stats if available (omitted for isolated bots to avoid cross-session metadata side-channel)
+        if hasattr(engine, "stats") and (not in_bot or read_main):
             stats = engine.stats
             lines.append(f"  total_compactions:  {stats.total_compactions}")
             if stats.last_compaction_at:

@@ -727,16 +727,54 @@ class LCMConversationStore:
         *,
         session_id: str | None = None,
         limit: int = 20,
+        include_bots: bool = False,
+        bot_id: str | None = None,
+        allow_bot_id: str | None = None,
     ) -> list[MessagePart]:
         """Full-text search across message content.
 
         An empty or all-punctuation query returns an empty list.
+        Cross-session searches (``session_id=None``) exclude ``bot:*`` sessions
+        by default so bot facts never leak into main memory/LCM recall (WP-X.48 / B-2).
+        ``bot_id`` restricts results strictly to that bot's own ``bot:<id>:*`` sessions.
+        ``allow_bot_id`` allows owner (non-bot) sessions plus that exact bot's sessions
+        (used by internal ``memory: read_main`` bots without exposing other bots).
         """
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
             return []
 
-        if session_id is not None:
+        trim_expr = "LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32)))"
+
+        def _bot_patterns(bid: str) -> tuple[str, str]:
+            clean = bid.strip().lower()
+            esc = clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            return (f"bot:{clean}", f"bot:{esc}:%")
+
+        if bot_id is not None:
+            from prometheus.memory.session_kind import bot_id_from_session
+
+            if session_id is not None:
+                if bot_id_from_session(session_id) != bot_id.strip():
+                    return []
+                rows = self._conn.execute(
+                    "SELECT m.* FROM lcm_messages m"
+                    " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                    " WHERE lcm_messages_fts MATCH ? AND m.session_id = ?"
+                    " ORDER BY fts.rank LIMIT ?",
+                    (safe_query, session_id, limit),
+                ).fetchall()
+            else:
+                exact_bot, prefix_bot = _bot_patterns(bot_id)
+                rows = self._conn.execute(
+                    "SELECT m.* FROM lcm_messages m"
+                    " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                    " WHERE lcm_messages_fts MATCH ?"
+                    f" AND ({trim_expr} = ? OR {trim_expr} LIKE ? ESCAPE '\\')"
+                    " ORDER BY fts.rank LIMIT ?",
+                    (safe_query, exact_bot, prefix_bot, limit),
+                ).fetchall()
+        elif session_id is not None:
             rows = self._conn.execute(
                 "SELECT m.* FROM lcm_messages m"
                 " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
@@ -744,11 +782,30 @@ class LCMConversationStore:
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, session_id, limit),
             ).fetchall()
+        elif include_bots:
+            rows = self._conn.execute(
+                "SELECT m.* FROM lcm_messages m"
+                " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                " WHERE lcm_messages_fts MATCH ?"
+                " ORDER BY fts.rank LIMIT ?",
+                (safe_query, limit),
+            ).fetchall()
+        elif allow_bot_id is not None:
+            exact_bot, prefix_bot = _bot_patterns(allow_bot_id)
+            rows = self._conn.execute(
+                "SELECT m.* FROM lcm_messages m"
+                " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
+                " WHERE lcm_messages_fts MATCH ?"
+                f" AND ({trim_expr} NOT LIKE 'bot:%' OR {trim_expr} = ? OR {trim_expr} LIKE ? ESCAPE '\\')"
+                " ORDER BY fts.rank LIMIT ?",
+                (safe_query, exact_bot, prefix_bot, limit),
+            ).fetchall()
         else:
             rows = self._conn.execute(
                 "SELECT m.* FROM lcm_messages m"
                 " JOIN lcm_messages_fts fts ON m.rowid = fts.rowid"
                 " WHERE lcm_messages_fts MATCH ?"
+                f" AND {trim_expr} NOT LIKE 'bot:%'"
                 " ORDER BY fts.rank LIMIT ?",
                 (safe_query, limit),
             ).fetchall()
@@ -761,6 +818,7 @@ class LCMConversationStore:
         *,
         session_id: str | None = None,
         limit: int = 20,
+        include_bots: bool = False,
     ) -> list[dict]:
         """Full-text search returning FTS5 snippet() hits for the wire search API.
 
@@ -772,6 +830,8 @@ class LCMConversationStore:
         in the snippet are the contract (see the global-search spec).
 
         An empty or all-punctuation query returns an empty list.
+        Cross-session searches (``session_id=None``) exclude ``bot:*`` sessions
+        by default (WP-X.48 / B-2).
         """
         safe_query = sanitize_fts5_query(query)
         if not safe_query:
@@ -782,6 +842,8 @@ class LCMConversationStore:
         if session_id is not None:
             where += " AND m.session_id = ?"
             params.append(session_id)
+        elif not include_bots:
+            where += " AND LOWER(LTRIM(m.session_id, char(9, 10, 11, 12, 13, 32))) NOT LIKE 'bot:%'"
         params.append(limit)
 
         rows = self._conn.execute(
@@ -924,12 +986,17 @@ class LCMConversationStore:
         limit: int = 10_000,
         session_id: str | None = None,
         include_compacted: bool = True,
+        exclude_tombstoned: bool = False,
     ) -> list[MessagePart]:
         """Durable, restart-stable read: messages with ``rowid > row_id``, ordered by
         ``rowid`` ASC (insertion order, monotonic and unique). Insertion order is not
         always prompt order: a message sent in the middle of a turn is persisted at
         once, ahead of the tail its turn writes when it ends, and ``turn_index``
         (unique per session, the prompt position) is what puts it back in place.
+
+        When ``exclude_tombstoned=True`` (used by ``MemoryExtractor``), messages
+        belonging to a forgotten session whose ``timestamp <= deleted_at`` are
+        omitted so a cursor rewind can never re-mine a forgotten chat.
 
         This is the canonical history + incremental cursor for the REST surface: the
         rowid is the durable message identity (the store is append-only, so rowids never
@@ -944,6 +1011,13 @@ class LCMConversationStore:
             params.append(session_id)
         if not include_compacted:
             sql += " AND compacted = 0"
+        if exclude_tombstoned:
+            sql += (
+                " AND NOT EXISTS ("
+                "SELECT 1 FROM session_tombstones t "
+                "WHERE t.session_id = lcm_messages.session_id "
+                "AND t.deleted_at >= lcm_messages.timestamp)"
+            )
         sql += " ORDER BY rowid ASC LIMIT ?"
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
@@ -1146,6 +1220,15 @@ class LCMConversationStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def is_session_tombstoned(self, session_id: str) -> bool:
+        """True when a tombstone row exists for *session_id*. Presence only — the watermark's
+        "did it speak again?" question is :meth:`list_sessions`' (a tombstoned session with newer
+        activity is listed again); this answers "was it ever forgotten", which ACP's
+        delete-then-resume rule needs even for a session that never spoke."""
+        return self._conn.execute(
+            "SELECT 1 FROM session_tombstones WHERE session_id = ?", (session_id,)
+        ).fetchone() is not None
+
     def store_health(self) -> dict[str, int | float]:
         """How much of the durable store is hidden — the figure nobody could see.
 
@@ -1267,7 +1350,8 @@ class LCMConversationStore:
             #    here, not a silent survivor.
             for table in ("session_titles", "session_profiles", "session_pins",
                           "session_tombstones", "session_resets", "session_forks", "session_workspaces",
-                          "session_backends", "message_client_ids", "session_chat_projects"):
+                          "session_backends", "message_client_ids", "session_chat_projects",
+                          "acp_session_cwds"):
                 counts[table] = self._conn.execute(
                     f"DELETE FROM {table} WHERE session_id = ?", (session_id,)
                 ).rowcount if self._table_exists(table) else 0
@@ -1312,7 +1396,7 @@ class LCMConversationStore:
         message: either way it exists, and no device may claim it (web/session_scope.session_exists)."""
         if self.max_rowid(session_id) > 0:
             return True
-        for table in ("session_workspaces", "session_chat_projects"):
+        for table in ("session_workspaces", "session_chat_projects", "acp_session_cwds"):
             if self._table_exists(table) and self._conn.execute(
                     f"SELECT 1 FROM {table} WHERE session_id = ?", (session_id,)).fetchone():
                 return True
@@ -1612,6 +1696,39 @@ class LCMConversationStore:
             "SELECT path FROM session_workspaces WHERE session_id = ?", (session_id,)
         ).fetchone()
         return row[0] if row else None
+
+    @_serialized_write
+    def set_acp_session_cwd(self, session_id: str, cwd: str) -> None:
+        """Record an ACP client's reported ``cwd`` for ``session/list`` display ONLY.
+
+        Deliberately separate from ``session_workspaces`` so a remote editor's
+        nonexistent absolute path is remembered for listing/existence without
+        binding a workspace or widening any write boundary. Table is created
+        lazily on first write so non-ACP daemons never alter ``lcm.db`` schema.
+        """
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS acp_session_cwds (
+                session_id TEXT PRIMARY KEY,
+                cwd        TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            "INSERT OR REPLACE INTO acp_session_cwds (session_id, cwd, updated_at) VALUES (?, ?, ?)",
+            (session_id, cwd, time.time()),
+        )
+        self._commit()
+
+    def get_acp_session_cwd(self, session_id: str) -> str | None:
+        """Return the display-only ACP client ``cwd`` for *session_id*, or None."""
+        if not self._table_exists("acp_session_cwds"):
+            return None
+        row = self._conn.execute(
+            "SELECT cwd FROM acp_session_cwds WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return str(row[0]) if row else None
 
     def get_session_profile(self, session_id: str) -> str | None:
         """The profile bound to this session, or None to follow the global default."""

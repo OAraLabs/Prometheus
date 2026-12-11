@@ -541,6 +541,10 @@ class DeviceIdentity:
     #: The person's own device (``DeviceStore.mint_owner``). Set by :func:`verify_token` from the
     #: registry — never from anything the caller presented.
     owner: bool = False
+    #: An upload-only device (``DeviceStore.mint_uploader``: the browser extension's credential). It may use
+    #: only ``web/route_access.UPLOAD_ONLY_ALLOWED`` over REST and is refused on the WebSocket. Set by
+    #: :func:`verify_token` from the registry, like ``owner``.
+    upload_only: bool = False
 
     @property
     def is_global(self) -> bool:
@@ -584,6 +588,8 @@ def verify_token(presented: str, global_token: str, store=None) -> DeviceIdentit
         if row is not None:
             store.touch(row.id)
             is_owner = getattr(store, "is_owner", None)  # a registry without tiers has no owners
+            is_uploader = getattr(store, "is_uploader", None)
             return DeviceIdentity(id=row.id, name=row.name, platform=row.platform,
-                                  owner=bool(is_owner(row.id)) if callable(is_owner) else False)
+                                  owner=bool(is_owner(row.id)) if callable(is_owner) else False,
+                                  upload_only=bool(is_uploader(row.id)) if callable(is_uploader) else False)
     return None

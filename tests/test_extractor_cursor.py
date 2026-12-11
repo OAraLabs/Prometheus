@@ -71,7 +71,7 @@ def _extractor(store: MemoryStore, conv: LCMConversationStore) -> MemoryExtracto
     )
     ext.mined: list[str] = []
 
-    async def _record(messages):
+    async def _record(messages, **kwargs):
         ext.mined.extend(m["content"] for m in messages)
         return len(messages), []
 

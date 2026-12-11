@@ -256,7 +256,7 @@ A pairing request is not a device and touches no conversation: until it is appro
 ```
 
 * `device_name`: 1 to 64 characters after trimming; control characters and newlines are rejected, not stripped, so what the operator sees is what was sent.
-* `platform`: one of `ios`, `macos`, `windows`, `linux`, `android`, `other`. Anything else is stored as `other`. The device registry keeps only `ios`, `macos` and `other`, and that narrowing happens in the `POST /api/devices` route, not in `DeviceStore.mint`, so `mint_paired_device` (4.6) applies the same narrowing (one shared helper, not a second copy); the request row keeps the real value for the prompt.
+* `platform`: one of `ios`, `macos`, `windows`, `linux`, `android`, `acp`, `other`. Anything else is stored as `other`. The device registry keeps only `ios`, `macos`, `acp` and `other`, and that narrowing happens in the `POST /api/devices` route, not in `DeviceStore.mint`, so `mint_paired_device` (4.6) applies the same narrowing (one shared helper, not a second copy); the request row keeps the real value for the prompt. `acp` marks an Agent Client Protocol client (an editor shim): the daemon's `/acp` WebSocket path accepts ONLY that platform, and every other platform is refused there by name (`acp_platform_required`).
 * `match_code_version` (0.2): `1` or `2`; absent or `null` means `1`, the 0.1 code. `2` asks for the code that also covers the node key (4.4). Anything else is a 400 naming the field. Version 2 on a daemon with no node key yet is `503 identity_unavailable`, and the request never makes the key.
 * Unknown keys are ignored (forward compatibility). Body at most 4 KiB, `Content-Type: application/json`.
 

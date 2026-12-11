@@ -62,6 +62,9 @@ class RecallConfig:
     min_confidence: float = 0.6
     max_keywords: int = 12    # cap on search terms taken from the message
     per_entity_cap: int = 2   # diversity guard: max facts from one entity
+    brain_passive_enabled: bool = False  # passive brain pre-context injection is off by default (lean on-demand lookup)
+    brain_max_chars: int = 1800   # cap for optional passive brain extension recall
+    brain_timeout_s: float = 0.25  # tight local timeout; fail-open on timeout
 
     @classmethod
     def from_config(cls, config: dict | None) -> "RecallConfig":
@@ -78,8 +81,153 @@ class RecallConfig:
             per_entity_cap=int(
                 section.get("per_entity_cap", defaults.per_entity_cap)
             ),
+            brain_passive_enabled=bool(
+                section.get("brain_passive_enabled", defaults.brain_passive_enabled)
+            ),
+            brain_max_chars=max(
+                200,
+                min(8000, int(section.get("brain_max_chars", defaults.brain_max_chars))),
+            ),
+            brain_timeout_s=max(
+                0.05,
+                min(2.0, float(section.get("brain_timeout_s", defaults.brain_timeout_s))),
+            ),
         )
 
+
+class BrainExtensionRecallClient:
+    """Fail-open HTTP client for an out-of-process ``brain`` Extension (``POST /v1/recall``).
+
+    Reuses :class:`prometheus.extensions.registry.ExtensionEntry` so loopback
+    restriction, ``allow_remote`` gating, and bearer token headers follow the
+    exact extension security contract.
+    """
+
+    def __init__(self, entry, *, timeout_s: float = 0.25, max_chars: int = 1800) -> None:
+        self._entry = entry
+        self._timeout_s = min(float(timeout_s), float(getattr(entry, "timeout_s", timeout_s)))
+        self._max_chars = max_chars
+
+    @property
+    def extension_name(self) -> str:
+        return str(getattr(self._entry, "name", "brain"))
+
+    def recall(self, query: str) -> str:
+        """Query ``POST /v1/recall``; return rendered snippet or ``""`` (fail-open)."""
+        if not query or not getattr(self._entry, "enabled", True):
+            return ""
+        try:
+            import httpx
+
+            # trust_env=False: the request carries the Extension's bearer token, and a proxy named in the
+            # environment (HTTPS_PROXY and the like) must never be sent it.
+            url = f"{self._entry.url}/v1/recall"
+            headers = dict(self._entry.read_headers())
+            with httpx.Client(timeout=self._timeout_s, trust_env=False) as client:
+                resp = client.post(
+                    url,
+                    json={"query": query, "max_chars": self._max_chars},
+                    headers=headers,
+                )
+            if resp.status_code != 200:
+                log.debug("BrainExtensionRecallClient(%s): HTTP %d", self.extension_name, resp.status_code)
+                return ""
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("triggered"):
+                return ""
+            rendered = str(data.get("rendered") or "").strip()
+            if not rendered:
+                return ""
+            return rendered[: self._max_chars]
+        except Exception:
+            log.debug(
+                "BrainExtensionRecallClient(%s): unreachable or timed out — falling back to core memory",
+                self.extension_name,
+                exc_info=True,
+            )
+            return ""
+
+    def search(
+        self,
+        query: str,
+        *,
+        library: str | None = None,
+        libraries: list[str] | None = None,
+        exclude_sensitive: bool = False,
+        limit: int = 8,
+    ) -> dict | None:
+        """Query ``POST /v1/search`` for active hybrid + graph search; returns None on failure (fail-open)."""
+        if not query or not getattr(self._entry, "enabled", True):
+            return None
+        try:
+            import httpx
+
+            url = f"{self._entry.url}/v1/search"
+            headers = dict(self._entry.read_headers())
+            payload: dict = {"query": query, "limit": max(1, min(25, int(limit)))}
+            if library:
+                payload["library"] = library
+            if libraries is not None:
+                payload["libraries"] = list(libraries)
+            if exclude_sensitive:
+                payload["exclude_sensitive"] = True
+            # Active tool calls allow slightly more headroom than passive per-turn recall
+            active_timeout = min(max(self._timeout_s * 4.0, 1.0), float(getattr(self._entry, "timeout_s", 2.0)))
+            with httpx.Client(timeout=active_timeout, trust_env=False) as client:
+                resp = client.post(url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                log.debug("BrainExtensionRecallClient(%s).search: HTTP %d", self.extension_name, resp.status_code)
+                return None
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except Exception:
+            log.debug(
+                "BrainExtensionRecallClient(%s).search: unreachable or timed out — falling back to built-in search",
+                self.extension_name,
+                exc_info=True,
+            )
+            return None
+
+
+def resolve_brain_extension(config: dict | None, recall_cfg: RecallConfig | None = None) -> BrainExtensionRecallClient | None:
+    """Return a :class:`BrainExtensionRecallClient` if a ``brain`` extension is enabled in *config*."""
+    if not config:
+        return None
+    try:
+        from prometheus.extensions.registry import load_extension_registry
+
+        registry = load_extension_registry(config)
+    except Exception:
+        log.warning("Failed to load extensions registry for brain recall — skipping", exc_info=True)
+        return None
+
+    entry = registry.get("brain")
+    if entry is None:
+        for candidate in registry.enabled_entries():
+            if candidate.kind == "brain":
+                entry = candidate
+                break
+    if entry is None or not entry.enabled:
+        return None
+    rcfg = recall_cfg or RecallConfig.from_config(config)
+    return BrainExtensionRecallClient(
+        entry,
+        timeout_s=rcfg.brain_timeout_s,
+        max_chars=rcfg.brain_max_chars,
+    )
+
+
+_REF_HEADER = "# Recalled from attached libraries"
+
+
+def _with_brain(core: str, brain: str) -> str:
+    """The memory block (unchanged), then the brain Extension's recall framed as untrusted reference data."""
+    if not brain:
+        return core
+    from prometheus.memory.reference_framing import frame
+
+    block = frame(brain, header=_REF_HEADER)
+    return f"{core}\n\n{block}" if core else block
 
 _HEADER = "# Recalled memory"
 _PREAMBLE = (
@@ -97,11 +245,23 @@ class MemoryRecall:
     read-lock wrappers make concurrent use from the event loop safe, and the
     single FTS query per turn is a few milliseconds against a multi-MB db —
     negligible next to a model call.
+
+    With ``brain_passive_enabled`` and a ``brain`` Extension wired, the Extension's
+    recall follows the memory block as its own block, framed as untrusted reference
+    data (``memory.reference_framing``). The memory block itself is exactly what it
+    was without the Extension.
     """
 
-    def __init__(self, store, config: RecallConfig | None = None) -> None:
+    def __init__(
+        self,
+        store,
+        config: RecallConfig | None = None,
+        *,
+        brain_extension: BrainExtensionRecallClient | None = None,
+    ) -> None:
         self._store = store
         self._config = config or RecallConfig()
+        self._brain_extension = brain_extension
 
     # ------------------------------------------------------------------
     # public API
@@ -112,8 +272,49 @@ class MemoryRecall:
         Empty string means "inject nothing" — blank/stopword-only queries,
         no matching facts, and store errors all land here (fail-open).
         """
+        core = self._recall_memory(query)
+        if not self._brain_wanted(query):
+            return core
+        return _with_brain(core, self._brain_extension.recall(query))  # type: ignore[union-attr]
+
+    async def arecall(self, query: str) -> str:
+        """:meth:`recall` for the event loop: the brain Extension's HTTP call runs in a worker thread, so a slow
+        Extension never stalls other sessions. The memory.db part runs here, as it always has."""
+        core = self._recall_memory(query)
+        if not self._brain_wanted(query):
+            return core
+        import asyncio
+
+        return _with_brain(core, await asyncio.to_thread(self._brain_extension.recall, query))  # type: ignore[union-attr]
+
+    def _brain_wanted(self, query: str) -> bool:
+        cfg = self._config
+        return bool(
+            self._brain_extension is not None and cfg.enabled and cfg.brain_passive_enabled and query
+            and not self._isolated_bot_run() and not self._held_run()
+        )
+
+    @staticmethod
+    def _held_run() -> bool:
+        """A held run (a voice device, or any device the owner holds to a profile) gets no passive brain recall:
+        the Extension searches every library, sensitive ones included, and the held run's tools may not."""
+        from prometheus.config.paths import run_is_held
+
+        return run_is_held()
+
+    @staticmethod
+    def _isolated_bot_run() -> bool:
+        """B-2 / B-3: isolated or malformed bot runs never passively recall main memory or the brain vault."""
+        from prometheus.engine.tool_context import bot_can_read_main_memory, is_bot_run_context
+
+        return is_bot_run_context() and not bot_can_read_main_memory()
+
+    def _recall_memory(self, query: str) -> str:
+        """The memory.db block, exactly as before the brain Extension existed."""
         cfg = self._config
         if not cfg.enabled or not query:
+            return ""
+        if self._isolated_bot_run():
             return ""
         keywords = self._extract_keywords(query)
         if not keywords:

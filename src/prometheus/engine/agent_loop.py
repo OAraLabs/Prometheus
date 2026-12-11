@@ -685,6 +685,10 @@ class LoopContext:
     tool_registry: object | None = None       # ToolRegistry — wired in Sprint 2
     permission_checker: object | None = None  # PermissionChecker — wired in Sprint 4
     hook_executor: object | None = None       # HookExecutor — wired in Sprint 2
+    # Pillars shadow seam (hooks/1.0, observe-only): a ShadowSeam or None.
+    # None is the default everywhere and the ONLY state a daemon without
+    # pillars.shadow.enabled: true ever sees.
+    shadow_seam: object | None = None
     adapter: object | None = None             # ModelAdapter — wired in Sprint 3
     telemetry: object | None = None           # ToolCallTelemetry — wired in Sprint 3
     cwd: Path = field(default_factory=Path.cwd)
@@ -712,6 +716,16 @@ class LoopContext:
     permission_prompt: PermissionPrompt | None = None
     ask_user_prompt: AskUserPrompt | None = None
     tool_metadata: dict[str, object] | None = None
+    # Delegation chain (blackboard protocol §10, experimental, off by
+    # default): who this run's agent IS and who granted it the turn. Set by
+    # the surface that builds the context (the daemon reads
+    # blackboard.delegation_chain; a subagent spawner names the parent).
+    # None = the feature is off or the surface has no identity to give —
+    # the telemetry rows then carry NULL, exactly as before. The loop
+    # publishes them to RUN_ACTING / RUN_DELEGATED around the run so every
+    # tool_calls row records who acted and who granted it.
+    acting_agent: str | None = None
+    delegated_by: str | None = None
     # Sprint 10: Model Router + Divergence Detector
     model_router: object | None = None
     divergence_detector: object | None = None
@@ -1105,6 +1119,33 @@ class RunAdvertisement:
     catalog_mode: str
 
 
+def _unattended_dropped_mcp_tool_names(context: "LoopContext") -> set[str]:
+    """Return MCP tool names excluded by ``unattended_safe_tools`` for bot/unattended runs."""
+    registry = getattr(context, "tool_registry", None)
+    if registry is None or not hasattr(registry, "list_tools"):
+        return set()
+    try:
+        all_tools = list(registry.list_tools())
+    except Exception:  # noqa: BLE001
+        return set()
+    if not all_tools:
+        return set()
+    meta = getattr(context, "tool_metadata", None)
+    raw_servers = meta.get("mcp_server_configs") if isinstance(meta, dict) else None
+    server_configs: dict[str, dict[str, object]] = (
+        raw_servers if isinstance(raw_servers, dict) else {}
+    )
+    from prometheus.mcp.unattended import filter_unattended_mcp_tools
+
+    kept = filter_unattended_mcp_tools(all_tools, server_configs, unattended=True)
+    kept_names = {getattr(t, "name", "") for t in kept}
+    return {
+        str(getattr(t, "name", ""))
+        for t in all_tools
+        if getattr(t, "name", "") not in kept_names
+    }
+
+
 def resolve_run_advertisement(
     context: "LoopContext",
     *,
@@ -1114,6 +1155,38 @@ def resolve_run_advertisement(
     quiet: bool = False,
 ) -> RunAdvertisement:
     """The tools a run is offered and the profile it is limited to, by the run-start rules.
+
+    A HELD run's profile is worked out first and is in effect (``RUN_PROFILE``) while the schemas are built: a
+    tool whose description depends on who is asking (``vault_search``'s library catalog leaves out sensitive
+    libraries on a held run) describes itself to the held run. It is reset before this returns.
+    """
+    hold = (_run_hold(context.profile_resolver, effective_session_id, record_session_id)
+            if context.profile_resolver is not None else None)
+    if hold is None:
+        return _resolve_run_advertisement(
+            context, tools_enabled=tools_enabled, effective_session_id=effective_session_id,
+            record_session_id=record_session_id, quiet=quiet, hold=None)
+    from prometheus.config.profiles import RUN_PROFILE
+
+    token = RUN_PROFILE.set(hold)  # type: ignore[arg-type]
+    try:
+        return _resolve_run_advertisement(
+            context, tools_enabled=tools_enabled, effective_session_id=effective_session_id,
+            record_session_id=record_session_id, quiet=quiet, hold=hold)
+    finally:
+        RUN_PROFILE.reset(token)
+
+
+def _resolve_run_advertisement(
+    context: "LoopContext",
+    *,
+    tools_enabled: bool,
+    effective_session_id: str | None,
+    record_session_id: str | None,
+    quiet: bool,
+    hold: object | None,
+) -> RunAdvertisement:
+    """:func:`resolve_run_advertisement`, with the run's hold already worked out.
 
     Moved verbatim out of ``_run_loop``, which calls it once per run (after routing, before the round loop) and
     applies its two side effects itself: ``RUN_PROFILE`` and the stub catalog's state. Pure otherwise, so
@@ -1145,8 +1218,7 @@ def resolve_run_advertisement(
     active_profile = None
     # A HELD run first (a device the operator holds to a profile): its profile limits what the run is offered
     # AND what it may call, with no fallback that widens it, whether or not tools are advertised this run.
-    _hold = (_run_hold(context.profile_resolver, effective_session_id, record_session_id)
-             if context.profile_resolver is not None else None)
+    _hold = hold
     if _hold is not None:
         active_profile = _hold
         if tool_schema:
@@ -1196,6 +1268,21 @@ def resolve_run_advertisement(
         # it. Returned (and set by run_loop) after the empty-filter fallback above, so a profile that
         # matches no tool limits neither.
 
+    # Enforce unattended_safe_tools on EVERY bot or unattended run path (fail closed).
+    from prometheus.engine.tool_context import is_bot_run_context as _adv_is_bot
+    from prometheus.engine.tool_context import is_unattended_run as _adv_is_unattended
+    from prometheus.memory.session_kind import is_bot_session as _adv_is_bot_session
+
+    _enforce_unattended_mcp = (
+        _adv_is_bot()
+        or _adv_is_unattended()
+        or _adv_is_bot_session(effective_session_id)
+        or _adv_is_bot_session(record_session_id)
+    )
+    _dropped_mcp = _unattended_dropped_mcp_tool_names(context) if _enforce_unattended_mcp else set()
+    if _dropped_mcp and tool_schema:
+        tool_schema = [s for s in tool_schema if s.get("name") not in _dropped_mcp]
+
     # A deferred local run offers EVERY tool (audit 2026-10-16, fix 3): the
     # most-used in full, the rest as skeletons, sorted, frozen for the run
     # (context/tool_stubs.py). tools.deferred_loading.local_catalog "names"
@@ -1208,6 +1295,8 @@ def resolve_run_advertisement(
         _every = context.tool_loader.schemas_for_run(False)  # type: ignore[union-attr]
         if active_profile is not None:
             _every = _profiled_or_all(_every, active_profile)
+        if _dropped_mcp:
+            _every = [s for s in _every if s.get("name") not in _dropped_mcp]
         tool_schema, _undescribed = _catalog(_every)
 
     return RunAdvertisement(
@@ -1759,7 +1848,25 @@ async def run_loop(
     # and for a nested subagent run, whose registry the spawner already cut to its parent's profile).
     from prometheus.config.profiles import RUN_PROFILE as _RUN_PROFILE
     _profile_token = _RUN_PROFILE.set(None)
-    _session_token = _RUN_SESSION.set(None if ephemeral else recorded_session_id)
+    from prometheus.memory.session_kind import is_bot_session as _is_bot_sid
+
+    # B-2: preserve a bot session id on RUN_SESSION even during ephemeral turns
+    # so every tool and SecurityGate remains bot-confined throughout the turn.
+    _bot_sid = (
+        session_id if _is_bot_sid(session_id)
+        else (recorded_session_id if _is_bot_sid(recorded_session_id) else None)
+    )
+    _session_token = _RUN_SESSION.set(
+        _bot_sid if (ephemeral and _bot_sid) else (None if ephemeral else recorded_session_id)
+    )
+    # Delegation chain (blackboard protocol §10): publish who acts and who
+    # granted, ONLY when the context carries them (the surface sets them
+    # only when blackboard.delegation_chain.enabled is true). None otherwise
+    # — the telemetry rows carry NULL exactly as before. Reset in the same
+    # finally as RUN_SESSION, on every exit path.
+    from prometheus.engine.tool_context import RUN_ACTING as _RUN_ACTING, RUN_DELEGATED as _RUN_DELEGATED
+    _acting_token = _RUN_ACTING.set(context.acting_agent)
+    _delegated_token = _RUN_DELEGATED.set(context.delegated_by)
     # Gateway trust: a turn a group member asked for teaches nothing (training pairs read it; tools get it below).
     from prometheus.engine.tool_context import TURN_TRUST as _TURN_TRUST, turn_trust_of as _turn_trust_of
     _turn_trust_token = _TURN_TRUST.set(_turn_trust_of(messages))
@@ -1784,6 +1891,25 @@ async def run_loop(
             writer=_v2_writer,
         )
     _turn_token = _RUN_TURN.set(turn_record)
+    # Pillars shadow seam: per-turn fact accumulator (ContextVar). Off => one
+    # falsy check, no import, nothing else on the hot path.
+    _shadow_seam_outer = getattr(context, "shadow_seam", None)
+    _shadow_calls_token = None
+    if _shadow_seam_outer is not None:
+        try:
+            from prometheus.pillars import shadow as _shadow
+
+            _start_msg = messages[0] if messages else None
+            _shadow_trigger = str(getattr(_start_msg, "provenance", "user") or "user")
+            _shadow_goal_empty = (
+                False if ephemeral else (not bool(_human_message_from(messages).strip()))
+            )
+            _shadow_calls_token = _shadow.begin_turn(
+                True, trigger=_shadow_trigger, goal_empty=_shadow_goal_empty
+            )
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.debug("pillars.shadow: could not open per-turn state", exc_info=True)
+            _shadow_calls_token = None
     # the gate reads the run's messages to warn when an upload it asks about came from content the agent read
     from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MESSAGES_VAR
     _messages_token = _RUN_MESSAGES_VAR.set(messages)
@@ -1818,6 +1944,10 @@ async def run_loop(
             except Exception:
                 log.warning("telemetry v2: turn end not recorded", exc_info=True)
         _RUN_TURN.reset(_turn_token)
+        if _shadow_calls_token is not None:
+            from prometheus.pillars import shadow as _shadow_reset
+
+            _shadow_reset.reset_turn(_shadow_calls_token)
         _RUN_MESSAGES_VAR.reset(_messages_token)
         _RUN_PATHS.reset(_paths_token)
         _ROUND_SERVING.reset(_serving_token)
@@ -1825,6 +1955,8 @@ async def run_loop(
         _RUN_CATALOG.reset(_catalog_token)
         _RUN_PROFILE.reset(_profile_token)
         _RUN_SESSION.reset(_session_token)
+        _RUN_ACTING.reset(_acting_token)
+        _RUN_DELEGATED.reset(_delegated_token)
         _TURN_TRUST.reset(_turn_trust_token)
         if turn_key is not None:
             try:
@@ -2107,7 +2239,7 @@ async def _run_loop(
 
     # Sprint 3: format tools + system prompt for the target model
     active_system_prompt = context.system_prompt
-    if _hold is not None:
+    if _hold is not None and not getattr(_hold, "bot_owned", False):
         # A run the operator HOLDS to a profile is not the owner's: it gets the profile's own bootstrap files (and the
         # connecting client's instructions, on the OpenAI-compatible route), never the owner's prompt. That prompt is built once
         # at boot for the owner: persona, instructions, the machine and network summary, memory, project files.
@@ -2163,7 +2295,78 @@ async def _run_loop(
             "loaded" if session_section else "none found",
             len(session_section or ""), "replacing" if swapped else "appended after",
         )
-    if context.memory_prompt_builder is not None and _hold is None:
+    from prometheus.engine.tool_context import (
+        active_bot_memory_scope as _active_bot_memory_scope,
+        bot_can_read_main_memory as _bot_can_read_main_memory,
+        is_bot_run_context as _is_bot_run_context,
+    )
+    from prometheus.memory.session_kind import (
+        bot_id_from_session as _bot_id_from_session,
+        is_bot_session as _is_bot_session,
+    )
+
+    _in_bot_run = (
+        _is_bot_run_context()
+        or _is_bot_session(session_id)
+        or _is_bot_session(effective_session_id)
+    )
+    _malformed_bot_session = (
+        (_is_bot_session(session_id) and _bot_id_from_session(session_id) is None)
+        or (_is_bot_session(effective_session_id) and _bot_id_from_session(effective_session_id) is None)
+    )
+    if _in_bot_run:
+        # B-2 / B-3: in a bot run, the system prompt's memory section is ALWAYS
+        # the bot's own namespace (or empty for an unscoped/malformed/unreadable bot) —
+        # NEVER the owner's MEMORY.md / USER.md, even when memory_prompt_builder is None
+        # or the bot's own memory file is corrupt/unreadable (never fail open to boot memory).
+        def _bot_memory_builder() -> str:
+            if (_hold is not None and not getattr(_hold, "bot_owned", False)) or _malformed_bot_session:
+                return ""
+            scope = _active_bot_memory_scope()
+            if scope is None:
+                return ""
+            try:
+                from prometheus.context.prompt_assembler import memory_section
+                from prometheus.memory.hermes_memory_tool import format_memory_files_for_prompt
+
+                body = format_memory_files_for_prompt(
+                    scope.memory_md,
+                    scope.user_md,
+                    confined_dir=scope.memory_dir,
+                )
+                return memory_section(body) or ""
+            except Exception:
+                log.warning(
+                    "bot memory_prompt_builder failed for bot %r — failing closed with empty memory section",
+                    scope.bot_id,
+                    exc_info=True,
+                )
+                return ""
+
+        _bot_mem = _bot_memory_builder()
+        if context.boot_memory_prompt and context.boot_memory_prompt in active_system_prompt:
+            active_system_prompt = _refresh_memory_section(
+                active_system_prompt, context.boot_memory_prompt, lambda: _bot_mem,
+            )
+        else:
+            # Defense-in-depth when boot_memory_prompt was not supplied: strip any inline
+            # owner ``# Memory`` block before optionally inserting the bot's own section.
+            import re as _re
+
+            active_system_prompt = _re.sub(
+                r"(?:\n\n)?# Memory\n.*?(?=\n\n# |\n\n"
+                + _re.escape(SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+                + r"|\Z)",
+                "",
+                active_system_prompt,
+                count=1,
+                flags=_re.DOTALL,
+            )
+            if _bot_mem:
+                active_system_prompt = _refresh_memory_section(
+                    active_system_prompt, None, lambda: _bot_mem,
+                )
+    elif context.memory_prompt_builder is not None and _hold is None:
         active_system_prompt = _refresh_memory_section(
             active_system_prompt, context.boot_memory_prompt, context.memory_prompt_builder,
         )
@@ -2212,14 +2415,17 @@ async def _run_loop(
     # nudge — recalled facts committed to durable history would be
     # re-extracted on the next memory cycle (a feedback loop). Fail-open:
     # a recall error must never block the turn.
-    if context.memory_recall is not None and _hold is None:
+    _recall_allowed = (not _in_bot_run) or (not _malformed_bot_session and _bot_can_read_main_memory())
+    if context.memory_recall is not None and _hold is None and _recall_allowed:
         _latest_user_text = next(
             (m.text for m in reversed(messages) if m.role == "user" and m.text),
             None,
         )
         if _latest_user_text:
             try:
-                _recall_block = context.memory_recall.recall(_latest_user_text)
+                _arecall = getattr(context.memory_recall, "arecall", None)
+                _recall_block = (await _arecall(_latest_user_text) if callable(_arecall)
+                                 else context.memory_recall.recall(_latest_user_text))
             except Exception:
                 _recall_block = ""
                 log.warning(
@@ -2415,6 +2621,19 @@ async def _run_loop(
         except Exception:
             log.debug("degenerate-output telemetry write failed", exc_info=True)
 
+    # Pillars shadow seam (observe-only). Resolved once per run: with the seam
+    # off this is a single getattr and two constants that are never read.
+    _shadow_seam = getattr(context, "shadow_seam", None)
+    _sh_table_id = "auto"
+    _sh_tool_names: tuple[str, ...] = ()
+    if _shadow_seam is not None and tools_enabled and tool_schema:
+        if _v2_tool_set is not None:
+            _sh_table_id = str(_v2_tool_set.get("tool_set_hash") or "auto")
+        _sh_tool_names = tuple(
+            str(s.get("name") or (s.get("function") or {}).get("name") or "")
+            for s in tool_schema
+        )
+
     for turn in range(context.max_turns):
         if turn > 0:
             # A pause between rounds ends the turn here (in this process the pause also cancels it; a child
@@ -2539,6 +2758,33 @@ async def _run_loop(
         round_tool_choice = effective_tool_choice
         if _force_directive is not None and _force_spent:
             round_tool_choice = "auto"
+
+        # PILLARS SHADOW SEAM (observe-only, hooks/1.0 §6.3): consult the
+        # pillar where the directive is `auto` and RECORD what it says. The
+        # answer is never read back: `round_tool_choice` is never touched.
+        if _shadow_seam is not None and round_tool_choice == "auto":
+            from prometheus.pillars import shadow as _shadow
+
+            _sh_state = _shadow.turn_state()
+            if _sh_state is not None:
+                try:
+                    _sh_req = _shadow.tool_choice_request(
+                        table_id=_sh_table_id,
+                        tool_names=_sh_tool_names,
+                        round_index=turn,
+                        calls=_sh_state["calls"],
+                        trigger=_sh_state["trigger"],
+                        goal_empty=_sh_state["goal_empty"],
+                    )
+                    _shadow_seam.enqueue(_sh_req, {
+                        "event": "before_model_call",
+                        "hook": "shadow/tool_choice",
+                        "session_id": None if ephemeral else recorded_session_id,
+                        "turn_id": turn_record.turn_id if turn_record is not None else None,
+                        "round_index": turn,
+                    })
+                except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+                    log.warning("pillars.shadow: could not enqueue a consult", exc_info=True)
 
         # LOCAL {tool:X}/required ENFORCEMENT VIA GRAMMAR (follow-up 2): the live
         # llama-server build silently ignores OpenAI-shape function-forcing on the
@@ -5998,6 +6244,8 @@ async def _execute_tool_call(
     # The owner approved this call because the tool asked for it (BaseTool.requires_owner_approval): set below only
     # after a yes from the approval channel, and read by the tool through tool_context.OWNER_APPROVED.
     _owner_approved = False
+    # The approval request id the owner answered for THIS call, if any (engine/tool_context.APPROVAL_REQUEST_ID).
+    _approved_request_id: tuple[str, str] | None = None
     _owner_reason: str | None = None
     # Permission check (Sprint 4 + TRUST-CONTEXT)
     if context.permission_checker is not None:
@@ -6041,14 +6289,35 @@ async def _execute_tool_call(
             tool_name, tool_input, schema=_gate_schema, base=_run_cwd,
             write_base=_run_cwd if _run_roots else None,
         )
-        # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
-        # land somewhere else, and that would be what the tool opened.
-        _decided_path = _file_path or None
         # Whether that path gets WRITTEN to, from the parameter's own
         # declaration. This is what the workspace boundary keys on; it used to
         # key on a list of two tool names, and four writing tools were not in
         # it. See permissions/tool_paths.gate_path_is_write.
         _path_is_write = gate_path_is_write(tool_name, schema=_gate_schema)
+        # Bot owner-state fail-closed check for relative paths (WP-X.48):
+        # if gate_path_for returned UNKNOWN for a relative path (e.g. a bot
+        # calling write_file("USER.md") when cwd is ~/.prometheus without a
+        # write_base), resolve against _run_cwd so SecurityGate returns DENY
+        # rather than falling through to APPROVE.
+        if _file_path is None and _path_unknown is not None:
+            from prometheus.engine.tool_context import is_bot_run_context as _is_bot_ctx
+            if _is_bot_ctx():
+                from prometheus.permissions.checker import bot_owner_state_denial as _bot_state_denial
+                from prometheus.permissions.tool_paths import TOOL_PATH_PARAM as _TOOL_PATH_PARAM
+
+                _raw_param = _TOOL_PATH_PARAM.get(tool_name)
+                _raw_val = (tool_input or {}).get(_raw_param) if _raw_param else None
+                if isinstance(_raw_val, str) and _raw_val.strip():
+                    _raw_joined = Path(_run_cwd).expanduser() / _raw_val.strip()
+                    try:
+                        _bot_candidate = str(_raw_joined.resolve())
+                    except (OSError, ValueError, RuntimeError):
+                        _bot_candidate = str(_raw_joined)
+                    if _bot_state_denial(_bot_candidate, writes=_path_is_write):
+                        _file_path = _bot_candidate
+        # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
+        # land somewhere else, and that would be what the tool opened.
+        _decided_path = _file_path or None
         _command = str(tool_input.get("command", "")) or None
         # The computer-use extent, from the tool's OWN schema — the same
         # bargain gate_path_for makes, for the same reason. Two channels: an
@@ -6081,6 +6350,12 @@ async def _execute_tool_call(
                 _session_snippet, type(exc).__name__, exc, exc_info=True,
             )
             _origin = "system"
+        _tool_targets: tuple[str, ...] = ()
+        _tool_args_digest: str | None = None
+        if tool_name.startswith("mcp__") and isinstance(tool_input, dict):
+            from prometheus.permissions.checker import extract_mcp_tool_targets, tool_target_args_digest
+            _tool_targets = extract_mcp_tool_targets(tool_input)
+            _tool_args_digest = tool_target_args_digest(tool_input)
         try:
             decision = context.permission_checker.evaluate(
                 tool_name,
@@ -6092,6 +6367,8 @@ async def _execute_tool_call(
                 computer_action=_computer_action,
                 computer_unknown=_computer_unknown,
                 **({"workspace_roots": _run_roots} if _run_roots else {}),
+                **({"tool_targets": _tool_targets, "tool_args_digest": _tool_args_digest}
+                   if _tool_targets and _tool_args_digest else {}),
             )
         except TypeError:
             # Older permission_checker implementations don't accept origin.
@@ -6172,7 +6449,60 @@ async def _execute_tool_call(
             # its arguments shown (GHSA-f68r-xfv4-83fr: the memory tool's changes to MEMORY.md and USER.md).
             from prometheus.permissions.checker import PermissionDecision
             decision = PermissionDecision.approve(_owner_reason)
+        from prometheus.engine.tool_context import (
+            is_bot_run_context as _call_is_bot,
+            is_unattended_run as _call_is_unattended,
+        )
+
+        # Fail closed on MCP tools not explicitly allowlisted in unattended_safe_tools
+        # across EVERY bot or unattended run path (even if invoked by exact name).
+        if (_call_is_bot() or _call_is_unattended()) and tool_name in _unattended_dropped_mcp_tool_names(context):
+            if context.telemetry is not None:
+                context.telemetry.record(
+                    model=_serving_model(context),
+                    tool_name=tool_name,
+                    success=False,
+                    error_type="permission_denied",
+                    error_detail=f"MCP tool {tool_name} is not in unattended_safe_tools",
+                    repairs=len(repair_log),
+                    served_model=served_model,
+                    parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                    session_id=_row_session,
+                    **_v2_call(tool_name, tool_use_id, success=False,
+                               repair_log=repair_log, raw_call=_raw_call),
+                )
+            return ToolResultBlock(
+                tool_use_id=tool_use_id,
+                content=f"Permission denied for {tool_name} (not listed in unattended_safe_tools)",
+                is_error=True,
+            )
+
         if not decision.allowed:
+            # Unattended runs (scheduled routines, unattended bot turns) NEVER wait for approval,
+            # NEVER enqueue into NEEDS YOU, and NEVER mint standing grants — APPROVE becomes DENY.
+            if _call_is_unattended():
+                if context.telemetry is not None:
+                    context.telemetry.record(
+                        model=_serving_model(context),
+                        tool_name=tool_name,
+                        success=False,
+                        error_type="permission_denied",
+                        error_detail=f"Unattended run refused approval-required tool {tool_name}: {decision.reason}",
+                        repairs=len(repair_log),
+                        served_model=served_model,
+                        parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                        session_id=_row_session,
+                        **_v2_call(tool_name, tool_use_id, success=False,
+                                   repair_log=repair_log, raw_call=_raw_call),
+                    )
+                return ToolResultBlock(
+                    tool_use_id=tool_use_id,
+                    content=(
+                        f"Permission denied for {tool_name}: unattended runs fail closed "
+                        f"on approval-required actions"
+                    ),
+                    is_error=True,
+                )
             # The gate's own queue is the fallback prompt. Resolved HERE, in
             # the one function every surface goes through, rather than wired
             # at each construction site — that is CROSS-CUTTING §2's lesson,
@@ -6191,6 +6521,9 @@ async def _execute_tool_call(
                 # convention the evaluate() call above already uses: a
                 # third-party `permission_prompt` with the old two-arg shape
                 # keeps working and simply shows less.
+                from prometheus.engine.tool_context import APPROVAL_REQUEST_ID as _APPROVAL_ASKED
+
+                _APPROVAL_ASKED.set(None)
                 try:
                     confirmed = await _prompt(
                         tool_name, decision.reason, arguments=tool_input,
@@ -6207,6 +6540,10 @@ async def _execute_tool_call(
                         _LEGACY_PERMISSION_PROMPT_WARNED = True
                     confirmed = await _prompt(tool_name, decision.reason)
                 _owner_approved = bool(confirmed) and bool(_owner_reason)
+                _asked = _APPROVAL_ASKED.get()
+                _APPROVAL_ASKED.set(None)
+                if confirmed and _asked is not None and _asked[0] == tool_name:
+                    _approved_request_id = _asked
                 if not confirmed:
                     if context.telemetry is not None:
                         context.telemetry.record(
@@ -6273,6 +6610,7 @@ async def _execute_tool_call(
     # desktop door refuses to start from inside one (W3; engine/tool_context).
     # Set BEFORE wait_for so the task it creates inherits it.
     from prometheus.engine.tool_context import (
+        APPROVAL_REQUEST_ID as _APPROVAL_REQUEST_ID,
         APPROVED_CARD as _APPROVED_CARD,
         OWNER_APPROVED as _OWNER_APPROVED,
         TOOL_EXECUTION as _TOOL_EXECUTION,
@@ -6280,6 +6618,7 @@ async def _execute_tool_call(
     _tool_ctx_token = _TOOL_EXECUTION.set(tool_name or "?")
     _owner_approved_token = _OWNER_APPROVED.set(_owner_approved)
     _approved_card_token = _APPROVED_CARD.set(_owner_reason if _owner_approved else None)
+    _approval_id_token = _APPROVAL_REQUEST_ID.set(_approved_request_id)
     try:
         result = await asyncio.wait_for(
             tool.execute(
@@ -6345,6 +6684,16 @@ async def _execute_tool_call(
                 **_v2_call(tool_name, tool_use_id, success=False,
                            repair_log=repair_log, raw_call=_raw_call),
             )
+        if getattr(context, "shadow_seam", None) is not None:
+            try:
+                from prometheus.pillars import shadow as _shadow_note
+
+                _shadow_note.note_call(
+                    tool=tool_name, ok=False, exit_nonzero=None,
+                    result_chars=0, truncated=False,
+                )
+            except Exception:  # noqa: BLE001
+                log.debug("pillars.shadow: could not note a timeout", exc_info=True)
         return ToolResultBlock(
             tool_use_id=tool_use_id,
             content=(
@@ -6358,6 +6707,7 @@ async def _execute_tool_call(
         _TOOL_EXECUTION.reset(_tool_ctx_token)
         _OWNER_APPROVED.reset(_owner_approved_token)
         _APPROVED_CARD.reset(_approved_card_token)
+        _APPROVAL_REQUEST_ID.reset(_approval_id_token)
     _latency_ms = (time.monotonic() - _t0) * 1000.0
 
     # WEAVE-PRESS: when a user-initiated bash command fails with
@@ -6405,6 +6755,22 @@ async def _execute_tool_call(
         content=final_output,
         is_error=result.is_error,
     )
+
+    if getattr(context, "shadow_seam", None) is not None:
+        try:
+            from prometheus.pillars import shadow as _shadow_note
+
+            _meta = getattr(result, "metadata", None) or {}
+            _rc = _meta.get("returncode")
+            _shadow_note.note_call(
+                tool=tool_name,
+                ok=not result.is_error,
+                exit_nonzero=None if _rc is None else (int(_rc) != 0),
+                result_chars=len(final_output),
+                truncated=final_output != augmented_output,
+            )
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.debug("pillars.shadow: could not note a call", exc_info=True)
 
     # Sprint 3 / Golden Trace Capture: record telemetry with raw + parsed output.
     # The round's SERVING provider, not the context's: a local fallback's call
@@ -6593,12 +6959,18 @@ class AgentLoop:
         checkpoint_store: object | None = None,
         fallback: object | None = None,
         output_caps: object | None = None,
+        acting_agent: str | None = None,
+        delegated_by: str | None = None,
     ) -> None:
         self._provider = provider
         # SPRINT-provider-fallback: where a terminal provider failure degrades to.
         self._fallback = fallback
         # Per-model output caps (LoopContext.output_caps).
         self._output_caps = output_caps
+        # Delegation chain (blackboard protocol §10): the surface sets these
+        # only when the feature is enabled; None otherwise.
+        self._acting_agent = acting_agent
+        self._delegated_by = delegated_by
         self._model = model
         self._tool_result_max = tool_result_max
         self._compactor = compactor
@@ -6782,6 +7154,8 @@ class AgentLoop:
             post_result_hooks=self._post_result_hooks,
             tool_loader=self._tool_loader,
             tool_metadata=self._tool_metadata,
+            acting_agent=self._acting_agent,
+            delegated_by=self._delegated_by,
             session_id=session_id,
             session_state=session_state,
             file_mutation_verifier=self._file_mutation_verifier,

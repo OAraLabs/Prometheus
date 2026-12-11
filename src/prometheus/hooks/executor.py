@@ -303,6 +303,8 @@ class HookExecutor:
             messages=[ConversationMessage.from_user_text(prompt)],
             system_prompt=prefix,
             max_tokens=512,
+            suppress_tools=True,
+            tool_choice="none",
         )
 
         # Through the envelope (WP-X.21 T11): the request passes unchanged,

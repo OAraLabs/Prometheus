@@ -19,11 +19,11 @@
      "role": "user"
     },
     {
-     "content": "Parity check complete — everything looks like a lighthouse in clear weather!",
+     "content": "Parity confirmed — I'm bright and steady, like a lighthouse guiding your way.",
      "content_json": {
       "$json": [
        {
-        "text": "Parity check complete — everything looks like a lighthouse in clear weather!",
+        "text": "Parity confirmed — I'm bright and steady, like a lighthouse guiding your way.",
         "type": "text"
        }
       ]
@@ -34,7 +34,7 @@
     }
    ],
    "op": "chat",
-   "reply": "Parity check complete — everything looks like a lighthouse in clear weather!",
+   "reply": "Parity confirmed — I'm bright and steady, like a lighthouse guiding your way.",
    "session": "desktop:parity-plain"
   }
  ],
@@ -213,11 +213,11 @@
        "desktop:parity-plain",
        1,
        "assistant",
-       "Parity check complete — everything looks like a lighthouse in clear weather!",
+       "Parity confirmed — I'm bright and steady, like a lighthouse guiding your way.",
        {
         "$json": [
          {
-          "text": "Parity check complete — everything looks like a lighthouse in clear weather!",
+          "text": "Parity confirmed — I'm bright and steady, like a lighthouse guiding your way.",
           "type": "text"
          }
         ]
@@ -240,7 +240,7 @@
        "Parity check. Reply with one short friendly sentence that contains the word 'lighthouse'. Do not use any tools."
       ],
       [
-       "Parity check complete — everything looks like a lighthouse in clear weather!"
+       "Parity confirmed — I'm bright and steady, like a lighthouse guiding your way."
       ]
      ]
     },
@@ -265,7 +265,7 @@
       [
        1,
        {
-        "$bytes_sha256": "e9d820f42392d4d5",
+        "$bytes_sha256": "a21b15937d09462b",
         "len": 2
        }
       ],
@@ -286,8 +286,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "5680f9cfa8c200d9",
-        "len": 128
+        "$bytes_sha256": "870a2beca05da3e9",
+        "len": 140
        }
       ]
      ]
@@ -308,7 +308,7 @@
       [
        2,
        {
-        "$bytes_sha256": "e7cf46a078fed4fa",
+        "$bytes_sha256": "9d1e0e2d9459d065",
         "len": 1
        }
       ]
@@ -475,7 +475,7 @@
      "rows": [
       [
        "desktop:parity-plain",
-       "Lighthouse parity check complete",
+       "Lighthouse Parity Check",
        "<time>"
       ]
      ]
@@ -807,8 +807,8 @@
        "ace59500b5eb5a30",
        "prose",
        0,
-       76,
-       "Parity check complete — everything looks like a lighthouse in clear weather!",
+       77,
+       "Parity confirmed — I'm bright and steady, like a lighthouse guiding your way.",
        "agent",
        "beacon",
        null
@@ -1566,13 +1566,13 @@
          "stop_reason": "stop"
         }
        },
-       7466,
-       16,
+       7458,
+       19,
        0,
        "desktop:parity-plain",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5451,
+       5410,
        null,
        "<node>",
        "local",
@@ -1593,7 +1593,7 @@
          "stop_reason": "stop"
         }
        },
-       100,
+       103,
        6,
        null,
        "desktop:parity-plain",
@@ -1634,7 +1634,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": []
     },
@@ -1741,8 +1743,8 @@
        "<time>",
        "<time>",
        1,
-       7466,
-       16,
+       7458,
+       19,
        {
         "$json": [
          "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"

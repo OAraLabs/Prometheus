@@ -108,7 +108,7 @@ def test_a_64_character_name_is_fine(world):
 
 @pytest.mark.parametrize("given, shown", [("macos", "macos"), ("MacOS", "macos"), ("windows", "windows"),
                                           ("beos", "other"), ("", "other"), (7, "other")])
-def test_the_platform_is_one_of_six_and_anything_else_is_other(world, given, shown):
+def test_the_platform_is_one_of_the_known_names_and_anything_else_is_other(world, given, shown):
     created, _, _ = world.created(platform=given)
     assert world.as_("global", "GET", "/api/pair/requests").json()["requests"][0]["platform"] == shown
     assert created

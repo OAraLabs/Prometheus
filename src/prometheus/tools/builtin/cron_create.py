@@ -61,6 +61,21 @@ class CronCreateTool(BaseTool):
         arguments: CronCreateToolInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
+        from prometheus.engine.tool_context import is_bot_run_context
+
+        if is_bot_run_context():
+            return ToolResult(
+                output=(
+                    "cron_create refused: bots declare schedules in their manifest "
+                    "routines and cannot create daemon cron jobs."
+                ),
+                is_error=True,
+            )
+        from prometheus.config.paths import held_run_start_refusal
+
+        held = held_run_start_refusal()   # a scheduled job runs later, outside the hold
+        if held is not None:
+            return ToolResult(output=f"cron_create refused: {held}", is_error=True)
         cron_expr = arguments.schedule
         parsed: ParsedSchedule | None = None
 

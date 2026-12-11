@@ -244,6 +244,42 @@ def _warn_absent_gating_keys(config: dict[str, Any]) -> None:
             )
 
 
+def _delegation_chain_enabled(config: Any) -> bool:
+    """blackboard.delegation_chain.enabled — literal true only, ships false."""
+    if not isinstance(config, dict):
+        return False
+    section = config.get("blackboard")
+    if not isinstance(section, dict):
+        return False
+    chain = section.get("delegation_chain")
+    if not isinstance(chain, dict):
+        return False
+    return chain.get("enabled", False) is True
+
+
+def _delegation_acting(config: Any) -> str | None:
+    """The acting agent's identity for the daemon's own turns, or None.
+
+    None when the feature is off. When on: the config's agent name
+    (system.name, the assistant's own name) prefixed ``agent:`` — a stable
+    identity, not a model name. A surface with a richer identity (a
+    subagent spawner, an ACP driver) sets its own on the context it builds.
+    """
+    if not _delegation_chain_enabled(config):
+        return None
+    sys_cfg = config.get("system")
+    raw_name = sys_cfg.get("name", "Prometheus") if isinstance(sys_cfg, dict) else "Prometheus"
+    name = str(raw_name or "Prometheus")
+    return f"agent:{name}"
+
+
+def _delegation_grantor(config: dict[str, Any]) -> str | None:
+    """Who granted the daemon's own turns: the owner. None when off."""
+    if not _delegation_chain_enabled(config):
+        return None
+    return "owner"
+
+
 def build_tool_registry(
     security_cfg: dict[str, Any] | None = None, *, memory_extraction: bool = True,
 ) -> ToolRegistry:
@@ -697,6 +733,23 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                        _dt.fromtimestamp(_paused_at_boot.since).strftime("%Y-%m-%d %H:%M"), _paused_at_boot.by,
                        f", {_paused_at_boot.reason}" if _paused_at_boot.reason else "")
 
+    # ── Launch-env secret-name snapshot (F1c macOS confinement) ─────────
+    # Snapshot ONLY secret-shaped variable NAMES (never values) from the true
+    # initial launch environment (_STARTUP_ENV if main() called
+    # snapshot_startup_env() before setup mode; otherwise live os.environ before
+    # load_env_file()). On macOS, KERN_PROCARGS2 exposes only initial execve envp.
+    from prometheus.security.env_scrub import record_launch_env_secrets
+    _launch_secret_names = record_launch_env_secrets(
+        _STARTUP_ENV if _STARTUP_ENV is not None else os.environ
+    )
+    if _launch_secret_names and sys.platform == "darwin":
+        logger.warning(
+            "Launch environment contained %d secret-shaped variable(s) (%s); "
+            "move secrets to ~/.config/prometheus/env and unset them from the launch environment",
+            len(_launch_secret_names),
+            ", ".join(_launch_secret_names),
+        )
+
     # ── Env file (Onboarding Phase 0) ───────────────────────────────────
     # Under systemd the unit's EnvironmentFile= already populated these;
     # run bare, `oara daemon` loads the same file so tokens/keys
@@ -755,6 +808,17 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     vault_root = resolve_vault_root(config)
     set_vault_root(vault_root)
     logger.info("Brain vault root resolved to %s (read-only)", vault_root)
+    from prometheus.config.paths import resolve_libraries, set_libraries
+    _library_errors: list[str] = []
+    _attached_libs = resolve_libraries(config, errors=_library_errors)
+    for _why in _library_errors:
+        logger.error("Reference library not attached: %s", _why)
+    set_libraries(_attached_libs)
+    if len(_attached_libs) > 1 or (_attached_libs and _attached_libs[0].name != "default"):
+        logger.info(
+            "Reference libraries attached (read-only): %s",
+            ", ".join(f"{lib.name}={lib.path}" for lib in _attached_libs),
+        )
     if vault_root == wiki_root:
         logger.warning(
             "Brain vault root and Prometheus wiki root are THE SAME PATH (%s) "
@@ -1064,6 +1128,22 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # Sprint 4 A3: also exposed to gateway/commands.py for the /health command.
     telemetry = build_daemon_telemetry(config)
 
+    # Pillars shadow seam (hooks/1.0, observe-only). Off by default: when
+    # pillars.shadow.enabled is not explicitly true, do not even import
+    # prometheus.pillars — zero boot import overhead, no thread, no subprocess,
+    # no hook_calls table.
+    shadow_seam = None
+    _pillars_cfg = config.get("pillars")
+    _shadow_cfg = _pillars_cfg.get("shadow") if isinstance(_pillars_cfg, dict) else None
+    if isinstance(_shadow_cfg, dict) and _shadow_cfg.get("enabled") is True:
+        try:
+            from prometheus.pillars.shadow import build_shadow_seam
+
+            shadow_seam = build_shadow_seam(config)
+        except Exception:
+            logger.warning("pillars.shadow: failed to initialize seam; continuing without it", exc_info=True)
+            shadow_seam = None
+
     # Cost tracker for cloud providers
     cost_tracker = None
     if ProviderRegistry.is_cloud(model_config.get("provider", "")):
@@ -1104,6 +1184,23 @@ async def run_daemon(args: argparse.Namespace) -> bool:
 
     registry = build_tool_registry(
         security_cfg=security_config, memory_extraction=extraction_enabled(config))
+
+    # The blackboard merge tool (experimental, off by default). Registered
+    # only when blackboard.merge_tool.enabled is literally true; with it
+    # off the tool does not exist in the registry, exactly as today.
+    try:
+        from prometheus.tools.builtin.bb_merge import BbMergeTool, merge_tool_enabled
+
+        if merge_tool_enabled(config):
+            from prometheus.blackboard.pins import MissionPinStore
+            from prometheus.config.paths import data_dir_path
+
+            registry.register(
+                BbMergeTool(pin_store=MissionPinStore(data_dir_path() / "blackboard_pins.json"))
+            )
+            logger.info("Blackboard merge tool enabled (experimental)")
+    except Exception:
+        logger.warning("bb_merge registration failed", exc_info=True)
 
     # The read floor's state, said ONCE at boot. security.bash_confinement
     # ships "auto", so a host where the AppArmor profile did not verify runs
@@ -1498,6 +1595,12 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         tool_loader=tool_loader,
         nudge=nudge,
         file_mutation_verifier=fmv,
+        # Delegation chain (blackboard protocol §10, experimental): who acts
+        # and who granted, on every tool_calls row. Off (the shipped default)
+        # → None → NULL columns, exactly as before. The daemon's own turns
+        # act as the agent the config names; the owner granted them.
+        acting_agent=_delegation_acting(config),
+        delegated_by=_delegation_grantor(config),
         tool_result_max=config.get("context", {}).get("tool_result_max", 4000),
         # Selector-survey 2026-08-11: the five below had config keys the CLI
         # threaded and the daemon did not — every daemon surface ran on
@@ -2183,7 +2286,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     memory_recall = None  # set below when the store comes up; web path reads it
     try:
         from prometheus.memory.learning_switch import start_memory_extraction
-        from prometheus.memory.recall import MemoryRecall, RecallConfig
+        from prometheus.memory.recall import MemoryRecall, RecallConfig, resolve_brain_extension
         from prometheus.memory.store import MemoryStore
         from prometheus.memory.wiki_compiler import WikiCompiler
         from prometheus.tools.builtin.wiki_compile import set_wiki_compiler
@@ -2202,14 +2305,23 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         # pattern as session_manager.lcm_engine above) — run_async reads the
         # attribute per call, so this reaches every subsequent turn.
         recall_cfg = RecallConfig.from_config(config)
+        brain_ext = resolve_brain_extension(config, recall_cfg)
+        if brain_ext is not None:
+            from prometheus.tools.builtin.vault import set_brain_extension
+            set_brain_extension(brain_ext)
         if recall_cfg.enabled:
-            memory_recall = MemoryRecall(store=memory_store, config=recall_cfg)
+            memory_recall = MemoryRecall(
+                store=memory_store,
+                config=recall_cfg,
+                brain_extension=brain_ext,
+            )
             agent_loop.memory_recall = memory_recall
             logger.info(
-                "Memory recall wired (max_facts=%d, max_chars=%d, min_confidence=%.2f)",
+                "Memory recall wired (max_facts=%d, max_chars=%d, min_confidence=%.2f, brain_extension=%s)",
                 recall_cfg.max_facts,
                 recall_cfg.max_chars,
                 recall_cfg.min_confidence,
+                brain_ext.extension_name if brain_ext else "none",
             )
         else:
             logger.info("Memory recall disabled (memory.recall.enabled=false)")
@@ -2373,6 +2485,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             from prometheus.sentinel.memory_consolidator import MemoryConsolidator
             from prometheus.sentinel.telemetry_digest import TelemetryDigest
             from prometheus.sentinel.knowledge_synth import KnowledgeSynthesizer
+            from prometheus.sentinel.wiki_synthesizer import WikiSynthesizer
             from prometheus.tools.builtin.sentinel_status import set_sentinel_components
             from prometheus.tools.builtin.wiki_lint_tool import (
                 set_wiki_linter as set_lint_wiki_linter,
@@ -2424,6 +2537,34 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                     wiki_root=wiki_root,
                 )
 
+            wiki_synthesizer = None
+            _wiki_refusal = None
+            if (
+                "memory_store" in dir()
+                and insight_synthesis_enabled(config, sentinel_config)
+                and sentinel_config.get("wiki_synthesis_enabled", False)
+            ):
+                from prometheus.sentinel.wiki_synthesizer import wiki_synthesis_refusal
+
+                _wiki_refusal = wiki_synthesis_refusal(
+                    (config.get("model") or {}).get("provider", "llama_cpp"), sentinel_config)
+                if _wiki_refusal is not None:
+                    logger.warning("SENTINEL: %s", _wiki_refusal)
+            if _wiki_refusal is None and (
+                "memory_store" in dir()
+                and insight_synthesis_enabled(config, sentinel_config)
+                and sentinel_config.get("wiki_synthesis_enabled", False)
+            ):
+                wiki_synthesizer = WikiSynthesizer(
+                    store=memory_store,
+                    provider=provider,
+                    model=model_name,
+                    wiki_root=wiki_root,
+                    wiki_compiler=wiki_compiler if "wiki_compiler" in dir() else None,
+                    max_pages_per_cycle=sentinel_config.get("wiki_synthesis_max_pages", 3),
+                    telemetry=telemetry,
+                )
+
             # Orchestrators
             autodream = AutoDreamEngine(
                 signal_bus,
@@ -2431,6 +2572,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 memory_consolidator=mem_consolidator,
                 telemetry_digest=tel_digest,
                 knowledge_synth=knowledge_synth,
+                wiki_synthesizer=wiki_synthesizer,
                 config=sentinel_config,
             )
             observer = ActivityObserver(
@@ -2882,6 +3024,8 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 system_prompt=system_prompt,
                 max_tokens=4096,
                 output_caps=OutputCaps.from_config(config),
+                acting_agent=_delegation_acting(config),
+                delegated_by=_delegation_grantor(config),
                 tool_registry=registry,
                 # The SAME dict the AgentLoop's tools read, not a copy: the subagent spawner (#761) and the
                 # printing-press registry are attached there, and a Beacon turn built without them offered the
@@ -2890,6 +3034,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 tool_metadata=agent_loop._tool_metadata,
                 permission_checker=security_gate,
                 hook_executor=hook_executor,
+                shadow_seam=shadow_seam,
                 adapter=adapter,
                 telemetry=telemetry,
                 model_router=model_router,
@@ -3259,6 +3404,12 @@ async def run_daemon(args: argparse.Namespace) -> bool:
 
     computer.close()
 
+    if shadow_seam is not None:
+        try:
+            await asyncio.to_thread(shadow_seam.close)
+        except Exception:
+            logger.warning("pillars.shadow: error closing the seam", exc_info=True)
+
     if telegram:
         await telegram.stop()
 
@@ -3296,6 +3447,9 @@ def snapshot_startup_env() -> None:
     token, a new key) would never be read."""
     global _STARTUP_ENV
     _STARTUP_ENV = dict(os.environ)
+    from prometheus.security.env_scrub import record_launch_env_secrets
+
+    record_launch_env_secrets(_STARTUP_ENV)
 
 
 def restart_argv() -> list[str]:

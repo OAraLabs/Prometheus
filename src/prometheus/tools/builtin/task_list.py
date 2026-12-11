@@ -31,7 +31,12 @@ class TaskListTool(BaseTool):
 
     async def execute(self, arguments: TaskListToolInput, context: ToolExecutionContext) -> ToolResult:
         del context
+        from prometheus.engine.tool_context import is_bot_run_context
+        from prometheus.tools.bot_memory_access import bot_task_allowed
+
         tasks = get_task_manager().list_tasks(status=arguments.status)  # type: ignore[arg-type]
+        if is_bot_run_context():
+            tasks = [t for t in tasks if bot_task_allowed(t)]
         if not tasks:
             return ToolResult(output="(no tasks)")
         lines = [

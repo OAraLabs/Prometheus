@@ -166,6 +166,31 @@ def read_text(path: Path, encoding: str = "utf-8", errors: str | None = None) ->
     return read_bytes(path).decode(encoding, errors or "strict")
 
 
+def list_dir(path: Path) -> list[tuple[str, bool]]:
+    """``(name, is_dir)`` for each entry of the directory *path* (resolved), sorted by name, reached without following
+    a link; an entry that is itself a link counts as not a directory."""
+    before_open(path)
+    pfd = _open_dir(path.parent)
+    try:
+        # Listing needs a readable fd (an O_SEARCH or O_PATH one cannot be listed), so the last step opens for reading.
+        dfd = os.open(path.name or ".", os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=pfd)
+    except OSError as exc:
+        raise _leaf_refusal(path, exc) from exc
+    finally:
+        os.close(pfd)
+    try:
+        out = []
+        for name in os.listdir(dfd):
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                continue
+            out.append((name, stat.S_ISDIR(st.st_mode)))
+        return sorted(out)
+    finally:
+        os.close(dfd)
+
+
 def exists(path: Path) -> bool:
     """Whether *path* names something now, without following a link at its end."""
     try:
@@ -282,6 +307,12 @@ def _read_floor_entries() -> list[str]:
     from prometheus.tools.denied_prune import resolve_denied
 
     return list(dict.fromkeys([*_read_floor, *resolve_denied(None)]))
+
+
+def read_floor_entries() -> list[str]:
+    """What this process never reads for a tool: every gate's read floor and the shipped one (see
+    :func:`_read_floor_entries`). For a reader that runs in the daemon and confines itself (the brain vault)."""
+    return _read_floor_entries()
 
 
 def _read_floor_identities() -> set[tuple[int, int]]:

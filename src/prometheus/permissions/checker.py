@@ -15,12 +15,15 @@ Integrates with the permission_checker slot in LoopContext.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
 import shutil
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -213,6 +216,7 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
 _ALWAYS_WRITE_DENIED_PATHS: tuple[str, ...] = (
     "/*/.prometheus/data/job-python",
     "/*/.prometheus/data/lcm.db*",
+    "/*/.prometheus/data/bot_spend_ledger.db*",
     "/*/.prometheus/config_pins.yaml",
     "/*/.prometheus/checkpoints",
 )
@@ -247,15 +251,24 @@ def _this_process_state(*, writes: bool) -> list[str]:
     PROMETHEUS_NODE_DIR put them, resolved: for reads and writes (*writes* False), or for writes only."""
     from prometheus.config.paths import lcm_db_path, node_dir_path
     from prometheus.permissions.confinement import (
-        CONFIG_LAUNCH_DIRS, CONFIG_LAUNCH_FILES, JOB_SHIM_DIR_NAME, MCP_STORE_NAME, NODE_DIR_NAME, XAI_OAUTH_NAME,
+        ACP_CLIENT_DIR_NAME,
+        CONFIG_LAUNCH_DIRS,
+        CONFIG_LAUNCH_FILES,
+        JOB_SHIM_DIR_NAME,
+        MCP_STORE_NAME,
+        NODE_DIR_NAME,
+        XAI_OAUTH_NAME,
     )
 
     cfg = config_dir_path().expanduser().resolve()
     data = data_dir_path().expanduser().resolve()
     if not writes:
         return [str(cfg / NODE_DIR_NAME), str(node_dir_path().expanduser().resolve()),
+                str((Path.home() / ".prometheus" / ACP_CLIENT_DIR_NAME).resolve()),
+                str(cfg / ACP_CLIENT_DIR_NAME),
                 str(data / MCP_STORE_NAME) + "*", str(cfg / XAI_OAUTH_NAME) + "*"]
     return [str(data / JOB_SHIM_DIR_NAME), str(lcm_db_path().expanduser().resolve()) + "*",
+            str(data / "bot_spend_ledger.db") + "*",
             *(str(cfg / n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS))]
 
 
@@ -272,6 +285,163 @@ def own_state_entries() -> list[str]:
     out += [str(p.expanduser().resolve()) for p in (config_dir_path(), data_dir_path(), node_dir_path(), pairing_dir())]
     out += list(loaded_configs())
     return list(dict.fromkeys(out))
+
+
+def bot_owner_state_entries() -> list[str]:
+    """Owner state roots denied to bot runs (except the active bot's own workspace).
+
+    Uses the same machinery as :func:`_this_process_state` and :func:`own_state_entries`:
+    covers all of ``~/.prometheus`` (any home and this process's home), the active
+    config/data/node/pairing directories, loaded config files, and the owner's main
+    wiki and Brain Vault roots.
+    """
+    from prometheus.config.paths import get_vault_root, get_wiki_root
+
+    out: list[str] = [
+        *own_state_entries(),
+        str((Path.home() / ".prometheus").resolve()),
+    ]
+    for getter in (get_wiki_root, get_vault_root):
+        try:
+            root = getter()
+            if root is not None:
+                out.append(str(Path(root).expanduser().resolve()))
+        except Exception:
+            continue
+    return list(dict.fromkeys(out))
+
+
+def bot_read_main_allowed_targets() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Explicit read-only owner surfaces accessible to internal ``memory: read_main`` bots.
+
+    Returns ``(allowed_files, allowed_dirs)`` covering ONLY main ``MEMORY.md``,
+    ``USER.md``, the main wiki subtree, and the Brain Vault subtree — never
+    other bots' workspaces (``~/.prometheus/bots/<other>/...``), raw SQLite
+    stores (``data/lcm.db``, ``data/tasks.db``, ``data/devices.db``), cron
+    files, or owner todos.
+    """
+    from prometheus.config.paths import get_vault_root, get_wiki_root
+
+    files: list[Path] = []
+    for base in (config_dir_path(), Path.home() / ".prometheus"):
+        for fname in ("MEMORY.md", "USER.md"):
+            try:
+                p = (Path(base).expanduser() / fname).resolve()
+                if p not in files:
+                    files.append(p)
+            except OSError:
+                continue
+
+    dirs: list[Path] = []
+    for getter in (get_wiki_root, get_vault_root):
+        try:
+            root = getter()
+            if root is not None:
+                p = Path(root).expanduser().resolve()
+                if p not in dirs:
+                    dirs.append(p)
+        except Exception:
+            continue
+    return tuple(files), tuple(dirs)
+
+
+def _is_bot_read_main_allowed(
+    resolved: Path,
+    allowed_files: Sequence[Path],
+    allowed_dirs: Sequence[Path],
+) -> bool:
+    """Return True iff *resolved* is one of the explicit read-only main-memory surfaces."""
+    if resolved in allowed_files:
+        return True
+    return any(resolved == d or resolved.is_relative_to(d) for d in allowed_dirs)
+
+
+def is_bot_owner_state_path(
+    file_path: str | Path,
+    entries: Sequence[str],
+    scope: Any | None,
+) -> str | None:
+    """Return the matched owner-state entry if *file_path* lies in owner state outside *scope*'s workspace."""
+    try:
+        resolved = Path(file_path).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return "<unresolvable>"
+    if scope is not None and scope.contains_workspace_path(resolved):
+        return None
+    return denying_entry(str(resolved), entries)
+
+
+def is_bot_read_denied_path(
+    file_path: str | Path,
+    entries: Sequence[str],
+    scope: Any | None,
+    *,
+    allow_read_main: bool = False,
+    read_main_files: Sequence[Path] = (),
+    read_main_dirs: Sequence[Path] = (),
+) -> str | None:
+    """Fast per-path read check for bot runs (used by ``bot_owner_state_denial`` and tree walks)."""
+    matched = is_bot_owner_state_path(file_path, entries, scope)
+    if matched is None:
+        return None
+    if allow_read_main:
+        try:
+            resolved = Path(file_path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return "<unresolvable>"
+        if _is_bot_read_main_allowed(resolved, read_main_files, read_main_dirs):
+            return None
+    return matched
+
+
+def bot_owner_state_denial(file_path: str | Path, *, writes: bool) -> str | None:
+    """Return a denial reason when the active bot run may not access *file_path*, else ``None``.
+
+    * Non-bot runs always return ``None``.
+    * Paths resolving strictly inside the active bot's validated workspace return ``None``.
+    * Paths under :func:`bot_owner_state_entries`:
+      - Writes are ALWAYS denied (even for ``read_main`` bots — no bot ever writes owner state).
+      - Reads are denied for isolated bots, and for ``read_main`` bots are allowed ONLY on
+        explicit main-memory surfaces (:func:`bot_read_main_allowed_targets`: ``MEMORY.md``,
+        ``USER.md``, main wiki, Brain Vault). Other bots' workspaces, ``data/lcm.db``,
+        ``data/tasks.db``, ``data/cron_jobs.json``, ``todos/``, and secret/credential files
+        remain denied.
+    * Malformed or unscoped bot runs fail closed (``active_bot_memory_scope() is None``).
+    """
+    from prometheus.engine.tool_context import (
+        active_bot_memory_scope,
+        bot_can_read_main_memory,
+        is_bot_run_context,
+    )
+
+    if not is_bot_run_context():
+        return None
+    scope = active_bot_memory_scope()
+    entries = bot_owner_state_entries()
+    if writes:
+        matched = is_bot_owner_state_path(file_path, entries, scope)
+        if matched is None:
+            return None
+        return (
+            f"Bot write denied: {file_path} is inside owner state ({matched!r}); "
+            f"bots may only write inside their own workspace"
+        )
+    allow_rm = bot_can_read_main_memory()
+    rm_files, rm_dirs = bot_read_main_allowed_targets() if allow_rm else ((), ())
+    matched = is_bot_read_denied_path(
+        file_path,
+        entries,
+        scope,
+        allow_read_main=allow_rm,
+        read_main_files=rm_files,
+        read_main_dirs=rm_dirs,
+    )
+    if matched is None:
+        return None
+    return (
+        f"Bot read denied: {file_path} is inside owner state ({matched!r}); "
+        f"bots cannot read owner state or other bots' workspaces"
+    )
 
 # Tools that are always safe for read-only classification
 _READONLY_TOOLS: frozenset[str] = frozenset(
@@ -440,6 +610,151 @@ class PermissionDecision:
 # trusted-command allowlist — so a grant can NEVER resurrect a blocked call.
 # It only silences calls that would otherwise have gone to APPROVE.
 
+TOOL_TARGET_KIND = "tool_target"
+
+_MCP_TARGET_KEYS = (
+    "entity_id",
+    "entity_ids",
+    "target_id",
+    "target_ids",
+    "resource_id",
+    "resource_ids",
+    "target",
+    "targets",
+)
+
+
+#: Target spellings that name more than one thing. Never remembered, whatever an extension says about them.
+_WILDCARD_TARGETS = frozenset({"all", "none", "*"})
+_WILDCARD_CHARS = frozenset("*?[];|")
+#: Most bytes of an extension's preview carried on an approval card; a bigger one is replaced by a note.
+_CARD_PREVIEW_MAX = 4096
+
+
+def extract_mcp_tool_targets(arguments: dict[str, Any] | None) -> tuple[str, ...]:
+    """The target ids an MCP call names, read from its ACTUAL arguments, for exact per-target grants.
+
+    Fails closed, returning ``()`` (no ``tool_target`` grant can match, so the call is asked): targets under more
+    than one of the known keys (``entity_id`` and ``targets`` together could act on both, and a grant checked
+    against one would wave through the other), a value that is not a non-empty string or a list of them, or a
+    value with surrounding whitespace (the server may trim it to another target's name).
+    """
+    if not isinstance(arguments, dict):
+        return ()
+    present = [k for k in _MCP_TARGET_KEYS if arguments.get(k) not in (None, "", [], ())]
+    if len(present) != 1:
+        return ()
+    raw = arguments[present[0]]
+    if isinstance(raw, str):
+        vals: tuple[str, ...] = (raw,)
+    elif isinstance(raw, (list, tuple)) and raw and all(isinstance(x, str) for x in raw):
+        vals = tuple(raw)
+    else:
+        return ()
+    if any(not v or v != v.strip() for v in vals):
+        return ()
+    return vals
+
+
+def tool_target_args_digest(arguments: dict[str, Any] | None) -> str | None:
+    """A digest of everything in an MCP call EXCEPT its target, or None when the call has no single target key.
+
+    A ``tool_target`` grant holds it: a later call on the same target matches only with the same other
+    arguments, key for key and value for value, so a different action (``service: unlock``), a broader selector
+    (``area_id``) or a nested target cannot ride on a remembered approval. A digest, not the values: an argument
+    can be a code or a secret, and the grant is written to the config file.
+    """
+    if not extract_mcp_tool_targets(arguments):
+        return None
+    assert isinstance(arguments, dict)
+    key = next(k for k in _MCP_TARGET_KEYS if arguments.get(k) not in (None, "", [], ()))
+    rest = {k: v for k, v in arguments.items() if k != key}
+    # The target's key and shape are held too: ``entity_id`` and ``resource_ids`` may mean different things to the
+    # server, and a grant made on one must not answer for the other.
+    shape = {"key": key, "list": not isinstance(arguments[key], str), "rest": rest}
+    try:
+        canonical = json.dumps(shape, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _preview_target_ids(preview: dict[str, Any] | None) -> list[str] | None:
+    """The target ids an extension's preview lists, or None when it lists none readably."""
+    if not isinstance(preview, dict) or not isinstance(preview.get("devices"), list):
+        return None
+    ids = [d.get("id") for d in preview["devices"] if isinstance(d, dict)]
+    if not ids or len(ids) != len(preview["devices"]) or not all(isinstance(i, str) and i for i in ids):
+        return None
+    return ids
+
+
+def tool_target_to_remember(targets: tuple[str, ...], preview: dict[str, Any] | None) -> str | None:
+    """The one target a "remember" answer may cover, or None (approve once, remember nothing).
+
+    The target comes from the call's own arguments (``targets``). The extension's preview can only take the
+    choice away: it must list exactly that one target and call it ``ordinary`` (or ``sensitive`` and
+    ``relaxed``). A critical tier, a mismatch, a wildcard, several targets or no preview at all remembers nothing.
+    The owner's critical lists are checked again where the grant is built (``derive_grant``) and matched.
+    """
+    if len(targets) != 1:
+        return None
+    target = targets[0]
+    if (target.lower() in _WILDCARD_TARGETS or any(c in _WILDCARD_CHARS for c in target)
+            or "," in target or any(c.isspace() or not c.isprintable() for c in target)):
+        # A wildcard, or one string a server may split into several targets (``a,b``, ``a b``).
+        return None
+    if _preview_target_ids(preview) != [target]:
+        return None
+    assert isinstance(preview, dict)
+    tier = preview.get("tier")
+    if tier == "ordinary":
+        return target
+    if tier == "sensitive" and preview["devices"][0].get("relaxed") is True:
+        return target
+    return None
+
+
+def build_approval_card(
+    tool_name: str, targets: tuple[str, ...], extension: str, preview: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The structured approval card, built by Prometheus from the call itself.
+
+    ``tool`` and ``targets`` come from the call's own arguments (the full arguments ride on the request as
+    ``arguments``). Whatever the extension said goes under ``extension_preview``, marked untrusted: a client shows
+    it as the extension's description, never as the call. ``preview_matches_call`` is False when the targets the
+    extension describes are not the ones the call names, so a client can say so rather than show the preview.
+    """
+    card: dict[str, Any] = {
+        "built_by": "prometheus",
+        "tool": tool_name,
+        "targets": list(targets),
+        "extension": extension,
+    }
+    if preview is not None:
+        try:
+            body: Any = preview if len(json.dumps(preview, default=str)) <= _CARD_PREVIEW_MAX else {
+                "truncated": True}
+        except (TypeError, ValueError):
+            body = {"unreadable": True}
+        ids = _preview_target_ids(preview)
+        card["extension_preview"] = {
+            "untrusted": True,
+            "label": f"From the {extension} extension, not checked by Prometheus",
+            "preview": body,
+        }
+        card["preview_matches_call"] = bool(targets) and ids is not None and sorted(ids) == sorted(targets)
+    return card
+
+
+GRANT_RUN_MODE_ATTENDED: str = "attended"
+GRANT_RUN_MODE_UNATTENDED: str = "unattended"
+VALID_GRANT_RUN_MODES: frozenset[str] = frozenset({
+    GRANT_RUN_MODE_ATTENDED,
+    GRANT_RUN_MODE_UNATTENDED,
+})
+
+
 @dataclass
 class Grant:
     """One remembered approval.
@@ -479,6 +794,9 @@ class Grant:
     grant_id: str = ""      # stable handle, survives persistence
     created_at: float = 0.0  # unix seconds
     request_id: str = ""     # the approval request that produced this grant
+    #: A ``tool_target`` grant's digest of the approved call's other arguments (``tool_target_args_digest``): a
+    #: later call matches only with exactly the same ones.
+    args_digest: str = ""
     # THE INTENT, carried rather than re-derived. ``describe()`` used to
     # recover this with ``Path(value).is_dir()`` — a stat at RENDER time — so
     # the description was a function of mutable filesystem state instead of a
@@ -514,6 +832,15 @@ class Grant:
     # written with yaml.dump and re-read with safe_load. None on grants made
     # before this existed, and on grants built outside an approval.
     granted_by: dict[str, str] | None = None
+    # Per-bot isolation (WP-X.48 / B-1): when set, this grant applies ONLY to
+    # runs of the named bot, never to another bot or owner chats. Conversely,
+    # an unscoped daemon grant (``bot_id=None``) NEVER applies to a bot run.
+    bot_id: str | None = None
+    # Run-mode scoping: records whether this grant applies to attended runs only
+    # (``"attended"`` — default for all interactive approvals and pre-existing grants)
+    # or has been explicitly approved by the owner for scheduled/unattended bot runs
+    # (``"unattended"``). Unattended bot runs honor ONLY ``run_mode="unattended"``.
+    run_mode: str = GRANT_RUN_MODE_ATTENDED
 
     def __post_init__(self) -> None:
         # Generated here rather than at the call site so EVERY construction
@@ -523,6 +850,12 @@ class Grant:
             self.grant_id = uuid.uuid4().hex[:12]
         if not self.created_at:
             self.created_at = time.time()
+        if not isinstance(self.run_mode, str) or self.run_mode not in VALID_GRANT_RUN_MODES:
+            raise ValueError(
+                f"invalid grant run_mode {self.run_mode!r}; expected 'attended' or 'unattended'"
+            )
+        if self.run_mode == GRANT_RUN_MODE_UNATTENDED and not self.bot_id:
+            raise ValueError("unattended run_mode is only valid on bot-scoped grants")
 
     def matches(
         self,
@@ -530,9 +863,22 @@ class Grant:
         file_path: str | None,
         command: str | None,
         computer_extent: str | None = None,
+        tool_target: str | None = None,
+        tool_args_digest: str | None = None,
     ) -> bool:
         if self.kind == "tool":
             return tool_name == self.tool_name
+        if self.kind == TOOL_TARGET_KIND:
+            # EXACT on all three: the tool (``mcp__<server>__<tool>``, so the extension too), the target string
+            # (no case folding, no prefix: ``Light.Kitchen`` is asked again), and every other argument.
+            return (
+                bool(self.value)
+                and bool(self.args_digest)
+                and tool_name == self.tool_name
+                and bool(tool_target)
+                and tool_target == self.value
+                and tool_args_digest == self.args_digest
+            )
         if self.kind == COMPUTER_ACTION_KIND:
             # EXACT match, not a prefix. Every other kind here is a prefix
             # because paths and commands nest — /a/b is "inside" /a in a way an
@@ -605,14 +951,25 @@ class Grant:
             # Same rule: written only when known.
             **({"granted_by": dict(self.granted_by)}
                if self.granted_by is not None else {}),
+            **({"args_digest": self.args_digest}
+               if self.kind == TOOL_TARGET_KIND else {}),
+            **({"bot_id": self.bot_id}
+               if self.bot_id else {}),
+            **({"run_mode": self.run_mode}
+               if (self.bot_id or self.run_mode != GRANT_RUN_MODE_ATTENDED) else {}),
         }
 
     @classmethod
     def from_config_dict(cls, d: dict) -> Grant | None:
         kind = d.get("kind")
         if kind not in ("path_prefix", "command_prefix", "tool",
-                        COMPUTER_ACTION_KIND):
+                        COMPUTER_ACTION_KIND, TOOL_TARGET_KIND):
             return None
+        if kind == TOOL_TARGET_KIND:
+            digest = d.get("args_digest")
+            if (not str(d.get("value", "")).strip() or not str(d.get("tool", "")).strip()
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                return None
         if kind == COMPUTER_ACTION_KIND:
             # REFUSE a value that does not carry every term, rather than
             # padding one in. A three-term row predates the target term, so
@@ -644,6 +1001,25 @@ class Grant:
                     value,
                 )
                 return None
+        # Fail closed on malformed or explicit-null bot_id: never widen a corrupt bot grant into an owner grant.
+        parsed_bot_id: str | None = None
+        if "bot_id" in d:
+            from prometheus.memory.session_kind import BOT_ID_PATTERN
+
+            raw_bot_id = d.get("bot_id")
+            if not isinstance(raw_bot_id, str) or not BOT_ID_PATTERN.fullmatch(raw_bot_id.strip()):
+                return None
+            parsed_bot_id = raw_bot_id.strip()
+        # Run-mode scoping: existing grants without run_mode count as attended-only.
+        # Malformed run_mode values or unattended grants without bot_id fail closed (dropped).
+        parsed_run_mode = GRANT_RUN_MODE_ATTENDED
+        if "run_mode" in d:
+            raw_mode = d.get("run_mode")
+            if not isinstance(raw_mode, str) or raw_mode.strip() not in VALID_GRANT_RUN_MODES:
+                return None
+            parsed_run_mode = raw_mode.strip()
+        if parsed_run_mode == GRANT_RUN_MODE_UNATTENDED and parsed_bot_id is None:
+            return None
         # scope is hardcoded, not read: anything in the config file IS
         # persistent by definition, so a missing or stale value cannot mislabel it.
         return cls(
@@ -667,6 +1043,9 @@ class Grant:
                 {str(k): str(v) for k, v in d["granted_by"].items()}
                 if isinstance(d.get("granted_by"), dict) else None
             ),
+            args_digest=(str(d["args_digest"]) if kind == TOOL_TARGET_KIND else ""),
+            bot_id=parsed_bot_id,
+            run_mode=parsed_run_mode,
         )
 
     def describe(self) -> str:
@@ -683,6 +1062,8 @@ class Grant:
         )
         if self.kind == "tool":
             what = f"EVERY use of {self.tool_name}, on any target"
+        elif self.kind == TOOL_TARGET_KIND:
+            what = f"{self.tool_name} on target {self.value!r}, exactly, with the same other arguments"
         elif self.kind == "path_prefix":
             # NO FILESYSTEM CALL. The wording comes from the intent recorded
             # when the grant was built, not from what the disk looks like when
@@ -738,7 +1119,9 @@ class Grant:
                 ).describe()
         else:  # pragma: no cover - kind is validated at construction
             what = f"{self.kind} {self.value}"
-        return f"{what} — {duration}"
+        bot_tag = f" [bot:{self.bot_id}]" if self.bot_id else ""
+        mode_tag = " [unattended]" if self.run_mode == GRANT_RUN_MODE_UNATTENDED else ""
+        return f"{what}{bot_tag}{mode_tag} — {duration}"
 
 
 
@@ -1205,6 +1588,8 @@ class SecurityGate:
         path_is_write: bool | None = None,
         computer_action: ComputerExtent | None = None,
         computer_unknown: str | None = None,
+        tool_targets: "tuple[str, ...] | list[str] | None" = None,
+        tool_args_digest: str | None = None,
     ) -> PermissionDecision:
         """Evaluate whether a tool call is permitted.
 
@@ -1350,6 +1735,18 @@ class SecurityGate:
         # remembered grant says. Before the AUTONOMOUS return and before grants, for that reason; after ONE floor
         # check, so a denied path (the config file) is still refused outright.
         writes = path_is_write if path_is_write is not None else not is_read_only
+        # Bot owner-state isolation (WP-X.48 / B-2, B-3): in a bot run, deny
+        # path-based reads/writes under owner state (all of ~/.prometheus,
+        # config/data/node/pairing dirs, vault, main wiki/memory), EXCEPT the
+        # bot's own workspace. read_main internal bots may read non-secret owner
+        # state; no bot ever writes it. Runs BEFORE _trusted_paths APPROVE,
+        # BEFORE AUTONOMOUS, and BEFORE remembered grants so bots always receive
+        # DENY rather than APPROVE or ALLOW.
+        if file_path:
+            bot_reason = bot_owner_state_denial(file_path, writes=writes)
+            if bot_reason:
+                self._audit_log(tool_name, AuditDecision.DENY, bot_reason, file_path)
+                return PermissionDecision.deny(bot_reason)
         if file_path and writes:
             from prometheus.context.prometheusmd import is_instruction_file
 
@@ -1411,19 +1808,60 @@ class SecurityGate:
         # Remembered approvals. Same position as the trusted allowlist: after
         # every DENY-tier check, before the APPROVE tier — a grant can silence
         # a prompt, never resurrect a block.
+        #
+        # Per-bot isolation (WP-X.48 / B-1): a bot run ONLY matches grants
+        # scoped to that exact bot_id (never unscoped daemon grants, never
+        # another bot's grants), and an owner run (current_bot is None) ONLY
+        # matches unscoped grants (never a bot's grants).
         if self._grants:
+            from prometheus.engine.tool_context import (
+                active_bot_id as _active_bot_id,
+                is_bot_run_context as _is_bot_run_context,
+                is_unattended_run as _is_unattended_run,
+            )
+
+            current_bot = _active_bot_id()
+            current_unattended = _is_unattended_run()
+            # Fail closed: a malformed ``bot:`` session id never falls back to unscoped owner grants.
+            grant_lookup_allowed = not (_is_bot_run_context() and current_bot is None)
             # ⚠ ONLY AN EXACT `computer_action` GRANT MAY SILENCE A DESKTOP
             # ACTION (D18). A legacy `tool` grant naming a computer tool —
             # `security.grants` still loads `kind: tool` rows — matched EVERY
             # call of it by name: any app, and even an extent this gate could
             # not assemble. For an ordinary tool nothing changes.
+            #
+            # Run-mode scoping: scheduled and other unattended runs honor ONLY
+            # grants explicitly marked ``run_mode == "unattended"``. Grants
+            # created in attended chats never apply to unattended runs.
             matched = next(
                 (g for g in self._grants
-                 if (not is_computer or g.kind == COMPUTER_ACTION_KIND)
+                 if grant_lookup_allowed
+                 and g.bot_id == current_bot
+                 and (not current_unattended or g.run_mode == GRANT_RUN_MODE_UNATTENDED)
+                 and g.kind != TOOL_TARGET_KIND
+                 and (not is_computer or g.kind == COMPUTER_ACTION_KIND)
                  and g.matches(tool_name, file_path, command,
                                computer_action.value if computer_action else None)),
                 None,
             )
+            if (grant_lookup_allowed and matched is None and not is_computer and is_user and tool_targets
+                    and tool_args_digest and tool_name not in self._owner_critical_tools()):
+                # Every target the call names must be covered, each by a grant for this exact tool and target with
+                # the same other arguments. Only on the owner's own turn: a system-origin run (a subagent, an
+                # unattended turn) is asked, as before these grants. A tool on the owner's critical list is never
+                # waved through by one, whatever was remembered before the list named it.
+                targets = [str(t) for t in tool_targets if str(t)]
+                covering = [
+                    next((g for g in self._grants
+                          if g.bot_id == current_bot
+                          and (not current_unattended or g.run_mode == GRANT_RUN_MODE_UNATTENDED)
+                          and g.kind == TOOL_TARGET_KIND
+                          and g.matches(tool_name, None, None, tool_target=t, tool_args_digest=tool_args_digest)),
+                         None)
+                    for t in targets
+                ]
+                if targets and all(g is not None for g in covering):
+                    matched = covering[0]
             if matched is not None:
                 self._audit_log(
                     tool_name, AuditDecision.ALLOW,
@@ -1731,8 +2169,8 @@ class SecurityGate:
         operator may already have been shown it, and revocation names it.
         """
         for existing in self._grants:
-            if (existing.kind, existing.value, existing.tool_name) == (
-                grant.kind, grant.value, grant.tool_name
+            if (existing.kind, existing.value, existing.tool_name, existing.bot_id) == (
+                grant.kind, grant.value, grant.tool_name, grant.bot_id
             ):
                 if existing.scope != "persistent" and grant.scope == "persistent":
                     # THE ONE PERMITTED MUTATION of scope after
@@ -1754,6 +2192,66 @@ class SecurityGate:
 
     def list_grants(self) -> list[Grant]:
         return list(self._grants)
+
+    def set_grant_run_mode(
+        self,
+        grant_id: str,
+        *,
+        bot_id: str,
+        run_mode: str,
+        config_path: str | Path | None = None,
+    ) -> Grant | None:
+        """Update a bot-scoped grant's ``run_mode`` (``attended`` | ``unattended``) in memory and on disk.
+
+        Strictly matches ``grant.bot_id == bot_id`` so an owner grant or another bot's grant
+        can never be modified. Persists the updated entry in-place when ``scope == "persistent"``.
+        """
+        if not isinstance(bot_id, str) or not bot_id.strip():
+            raise ValueError("bot_id must be a non-empty string")
+        clean_bot_id = bot_id.strip()
+        if not isinstance(run_mode, str) or run_mode not in VALID_GRANT_RUN_MODES:
+            raise ValueError(
+                f"invalid grant run_mode {run_mode!r}; expected 'attended' or 'unattended'"
+            )
+        match = next(
+            (g for g in self._grants if g.grant_id == grant_id and g.bot_id == clean_bot_id),
+            None,
+        )
+        if match is None or not match.bot_id:
+            return None
+        if match.run_mode == run_mode:
+            return match
+        previous_mode = match.run_mode
+        match.run_mode = run_mode
+        if match.scope == "persistent":
+            cfg_target = Path(config_path or self._config_path or "").expanduser() if (config_path or self._config_path) else None
+            if cfg_target is not None and cfg_target.exists():
+                if not self._update_persisted_grant(match, config_path):
+                    match.run_mode = previous_mode
+                    raise OSError(f"failed to persist run_mode update for grant {match.grant_id!r}")
+        self._audit_log(
+            match.tool_name,
+            AuditDecision.ALLOW if run_mode == GRANT_RUN_MODE_UNATTENDED else AuditDecision.DENY,
+            f"Grant run_mode updated ({match.kind} {match.value or match.tool_name}, "
+            f"bot={clean_bot_id}, {previous_mode}->{run_mode}, id={match.grant_id})",
+            match.value,
+        )
+        return match
+
+    def _update_persisted_grant(
+        self, grant: Grant, config_path: str | Path | None = None
+    ) -> bool:
+        """Replace one persisted grant entry in ``security.grants`` by id."""
+
+        def _replace(grants: list) -> bool:
+            updated = False
+            for idx, entry in enumerate(grants):
+                if isinstance(entry, dict) and entry.get("id") == grant.grant_id:
+                    grants[idx] = grant.to_config_dict()
+                    updated = True
+            return updated
+
+        return self._rewrite_config_grants(_replace, config_path, grant)
 
     def remove_grant(
         self, grant_id: str, config_path: str | Path | None = None
@@ -1979,6 +2477,53 @@ class SecurityGate:
                 return f"Command matches deny list entry: {denied!r}"
         return ""
 
+    def _owner_critical_tools(self) -> tuple[str, ...]:
+        """The tools on the owner's critical list (``push.critical_tools``), as the approval queue reads them."""
+        try:
+            rules = self._approval_queue._critical_rules() if self._approval_queue is not None else None
+        except Exception:                                  # noqa: BLE001 - a queue without lists has none
+            rules = None
+        if rules is None:
+            from prometheus.engine.tool_context import RUN_EXTRA_CRITICAL
+            from prometheus.permissions.critical import DEFAULT_CRITICAL_TOOLS
+
+            extra = RUN_EXTRA_CRITICAL.get()
+            extra_tools = tuple(getattr(extra, "tools", ()) or ()) if extra is not None else ()
+            return tuple(dict.fromkeys((*DEFAULT_CRITICAL_TOOLS, *extra_tools)))
+        return tuple(getattr(rules, "tools", ()) or ())
+
+    def attach_extension_registry(self, registry: Any) -> None:
+        """Attach an ExtensionRegistry for read-only approval-preview enrichment."""
+        self._extension_registry = registry
+
+    async def _resolve_extension_preview(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """``(extension name, its preview)`` for an ``mcp__<ext>__<tool>`` call with a matching Extension.
+
+        ``(name, None)`` when the extension gave no usable preview, ``(None, None)`` when no extension matches.
+        Best effort, read-only, and never trusted: see ``build_approval_card`` and ``tool_target_to_remember``.
+        """
+        reg = getattr(self, "_extension_registry", None)
+        if reg is None or not tool_name.startswith("mcp__"):
+            return None, None
+        parts = tool_name.split("__", 2)
+        if len(parts) != 3:
+            return None, None
+        ext_name, raw_tool = parts[1], parts[2]
+        finder = getattr(reg, "find_for_mcp_server", None)
+        entry = finder(ext_name) if callable(finder) else reg.get(ext_name)
+        if entry is None or not entry.enabled:
+            return None, None
+        try:
+            preview = await reg.post_read_preview(entry, {"tool": raw_tool, "arguments": arguments or {}})
+        except Exception:                                  # noqa: BLE001 - a preview is never required
+            log.warning("extension %s: approval preview failed", entry.name, exc_info=True)
+            preview = None
+        return entry.name, (preview if isinstance(preview, dict) else None)
+
     async def request_approval(
         self,
         tool_name: str,
@@ -2009,15 +2554,29 @@ class SecurityGate:
         if queue is None:
             return False
         target = self.approve_target_for(reason)
+        ext_name, preview = await self._resolve_extension_preview(tool_name, arguments)
+        card: dict[str, Any] | None = None
+        grant_tool_target: str | None = None
+        if ext_name is not None:
+            targets = extract_mcp_tool_targets(arguments)
+            card = build_approval_card(tool_name, targets, ext_name, preview)
+            grant_tool_target = tool_target_to_remember(targets, preview)
         try:
             from prometheus.permissions.approval_queue import ApprovalResult
             try:
+                extra_kw: dict[str, Any] = {}
+                if grant_tool_target is not None:
+                    extra_kw["grant_tool_target"] = grant_tool_target
+                    extra_kw["grant_tool_args_digest"] = tool_target_args_digest(arguments) or ""
+                if card is not None:
+                    extra_kw["card"] = card
                 result = await queue.request_approval(
                     tool_name, reason,
                     grant_file_path=target.get("file_path"),
                     grant_command=target.get("command"),
                     grant_computer_action=target.get("computer_action"),
                     arguments=arguments,
+                    **extra_kw,
                 )
             except TypeError:
                 # A queue predating the computer-use extent / the arguments
@@ -2087,6 +2646,13 @@ class SecurityGate:
             if _is_glob(denied):
                 return f"Path {file_path!r} matches denied pattern {denied!r}"
             return f"Path {file_path!r} is under denied prefix {denied!r}"
+        # A held run (a voice device) may not read a sensitive reference library with the file tools either.
+        # The refusal names neither the library nor that one is there: a held run must not learn from a guessed
+        # path that a sensitive library exists (the vault tools hold to the same rule).
+        from prometheus.config.paths import held_sensitive_entry
+
+        if held_sensitive_entry(resolved) is not None:
+            return f"Path {file_path!r} may not be read from this device"
         return ""
 
     def _within_workspace(self, file_path: str, roots: "tuple[Path, ...] | list[Path] | None" = None) -> bool:

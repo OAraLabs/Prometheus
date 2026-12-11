@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import sqlite3
 import time
 import uuid
@@ -29,14 +30,19 @@ logger = logging.getLogger(__name__)
 LAST_SEEN_THROTTLE_SECONDS = 60.0
 
 
+#: A Chrome extension id: 32 letters, a to p.
+EXTENSION_ID_RE = re.compile(r"[a-p]{32}")
+
+
 def registry_platform(value: object) -> str:
-    """The platform the device registry keeps for a device: ``ios``, ``macos`` or ``other``.
+    """The platform the device registry keeps for a device: ``ios``, ``macos``, ``acp`` or ``other``.
 
     One narrowing for every enrolment path (``POST /api/devices`` and a pairing approval), so a device
-    called "windows" is ``other`` in the registry however it arrived.
+    called "windows" is ``other`` in the registry however it arrived. ``acp`` is kept because the ACP
+    gateway's platform gate reads it: an ACP client's credential must be distinguishable from a phone's.
     """
     platform = str(value or "").strip().lower()
-    return platform if platform in ("ios", "macos") else "other"
+    return platform if platform in ("ios", "macos", "acp") else "other"
 
 
 def token_digest(token: str) -> str:
@@ -549,10 +555,12 @@ class DeviceStore:
         did it (an approver label). False for an unknown or revoked id;
         ValueError for marking a device held to a profile."""
         live = self._conn.execute(
-            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL",
+            "SELECT platform FROM api_devices WHERE id = ? AND revoked_at IS NULL",
             (device_id,)).fetchone()
         if live is None:
             return False
+        if on and str(live[0] or "").strip().lower().startswith("pillar:"):
+            raise ValueError(f"pillar credential {device_id} cannot be marked for computer use (D22)")
         if on and self.device_profile(device_id):
             # A held device stays off the desktop: the hold limits what its runs may do, and the computer-use
             # door is a runner of its own that no profile reaches.
@@ -668,9 +676,11 @@ class DeviceStore:
         """Mark (or unmark) a LIVE device as a person's. False for an unknown or revoked id; ValueError for
         marking a device held to a profile (a held device is a caller with limited reach, never a person)."""
         live = self._conn.execute(
-            "SELECT 1 FROM api_devices WHERE id = ? AND revoked_at IS NULL", (device_id,)).fetchone()
+            "SELECT platform FROM api_devices WHERE id = ? AND revoked_at IS NULL", (device_id,)).fetchone()
         if live is None:
             return False
+        if on and str(live[0] or "").strip().lower().startswith("pillar:"):
+            raise ValueError(f"pillar credential {device_id} cannot be marked as a person's device (D22)")
         if on and self.device_profile(device_id):
             raise ValueError(f"device {device_id} is held to profile {self.device_profile(device_id)!r}, and a "
                              f"held device cannot be marked as a person's")
@@ -708,6 +718,67 @@ class DeviceStore:
             "SELECT p.device_id FROM person_devices p JOIN api_devices d "
             "ON d.id = p.device_id WHERE d.revoked_at IS NULL").fetchall()
         return {r["device_id"] for r in rows}
+
+    # ------------------------------------------------------------------
+    # An UPLOAD-ONLY device: the browser extension's credential
+    # ------------------------------------------------------------------
+    #
+    # The Record a Skill extension uploads one thing, a recording, and must never hold the owner's token. Its
+    # device is minted by the master token alone (POST /api/devices with ``upload_only``), carries the
+    # extension's id, and may call exactly the routes in ``web/route_access.UPLOAD_ONLY_ALLOWED``: never chat, never
+    # a session, never the WebSocket. The ids of the live ones are also the extension origins the CORS layer
+    # allows (``web/cors.py``), so revoking the device drops its origin. Its own table, created on the FIRST
+    # mint, like computer_devices: a daemon that never mints one never grows it.
+
+    def _has_uploader_table(self) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='upload_only_devices'").fetchone() is not None
+
+    def mint_uploader(self, name: str, extension_id: str, *, by: str = "global-token") -> dict:
+        """Enrol an upload-only device for the extension *extension_id*; the row and its mark commit together.
+
+        ValueError for an id that is not a Chrome extension id (32 letters a-p). The returned token is the only
+        copy that will ever exist.
+        """
+        if not isinstance(extension_id, str) or not EXTENSION_ID_RE.fullmatch(extension_id):
+            raise ValueError("extension_id must be a Chrome extension id: 32 lowercase letters a to p")
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS upload_only_devices (
+              device_id     TEXT PRIMARY KEY,
+              extension_id  TEXT NOT NULL,
+              marked_at     REAL NOT NULL,
+              marked_by     TEXT NOT NULL
+            );
+        """)
+        try:
+            minted = self._new_device(name, "other")
+            self._conn.execute(
+                "INSERT INTO upload_only_devices (device_id, extension_id, marked_at, marked_by) "
+                "VALUES (?, ?, ?, ?)", (minted["id"], extension_id, time.time(), by))
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        minted["extension_id"] = extension_id
+        return minted
+
+    def is_uploader(self, device_id: str) -> bool:
+        """Is this LIVE device an upload-only one? A revoked device never is, whatever its row says."""
+        return device_id in self.uploader_devices()
+
+    def uploader_devices(self) -> dict[str, str]:
+        """``{device_id: extension_id}`` of the LIVE upload-only devices."""
+        if not self._has_uploader_table():
+            return {}
+        rows = self._conn.execute(
+            "SELECT u.device_id, u.extension_id FROM upload_only_devices u JOIN api_devices d "
+            "ON d.id = u.device_id WHERE d.revoked_at IS NULL").fetchall()
+        return {r["device_id"]: r["extension_id"] for r in rows}
+
+    def uploader_extension_ids(self) -> set[str]:
+        """The extension ids of the LIVE upload-only devices (the CORS layer's registered extensions)."""
+        return set(self.uploader_devices().values())
 
     # ------------------------------------------------------------------
     # A profile the operator HOLDS a device to
@@ -883,6 +954,8 @@ class DeviceStore:
         """
         if not by:
             raise ValueError("an owner device must say who marked it (by=)")
+        if str(platform or "").strip().lower().startswith("pillar:"):
+            raise ValueError("pillar credentials cannot be minted as owner devices (D22)")
         sources = tuple(replaces)
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS owner_devices (

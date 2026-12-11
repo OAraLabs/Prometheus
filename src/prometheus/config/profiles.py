@@ -44,6 +44,10 @@ class AgentProfile:
     # list the owner's persona and instructions (``assistant`` its AGENTS.md); a profile that merely did not say,
     # or a builtin, must not hand them to a restricted caller.
     bootstrap_declared: bool = False
+    # True ONLY on an in-memory profile constructed by ``build_bot_loop_context`` to hold a bot to
+    # ``manifest.profile ∩ manifest.allowed_tools`` (never parsed from YAML). Keeps fail-closed tool
+    # holding while still allowing the bot to read its own isolated memory namespace.
+    bot_owned: bool = False
 
 
 # ------------------------------------------------------------------
@@ -349,6 +353,11 @@ def spawn_refusal(tool_name: str, *, starts: str) -> str | None:
     profile = current_run_profile()
     if profile is None:
         return None
+    from prometheus.config.paths import held_run_start_refusal
+
+    held = held_run_start_refusal()     # a held run with a sensitive library attached: none of either kind
+    if held is not None:
+        return f"{tool_name} refused: {held}"
     if starts == "shell" and not profile_permits(profile, "bash"):
         return (f"{tool_name} refused: this conversation's profile {profile.name!r} does not include bash, "
                 f"so it cannot run a shell command this way either.")

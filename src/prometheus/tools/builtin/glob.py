@@ -78,6 +78,36 @@ class GlobTool(BaseTool):
         # re-encode. Split it into (anchor dir, relative pattern) with the
         # one helper that already owns this logic.
         root, pattern = _split_absolute_glob(root, arguments.pattern)
+        # Bot owner-state isolation (WP-X.48): prune owner state & other bots'
+        # workspaces for ALL bots (including read_main, which may only read
+        # explicit main-memory surfaces) when globbing a parent dir, omitting
+        # root, or passing an absolute pattern.
+        from prometheus.engine.tool_context import (
+            active_bot_memory_scope,
+            bot_can_read_main_memory,
+            is_bot_run_context,
+        )
+        _bot_prune = is_bot_run_context()
+        _bot_entries: list[str] = []
+        _bot_scope = None
+        _bot_allow_rm = False
+        _bot_rm_files: tuple[Path, ...] = ()
+        _bot_rm_dirs: tuple[Path, ...] = ()
+        if _bot_prune:
+            from prometheus.permissions.checker import (
+                bot_owner_state_denial,
+                bot_owner_state_entries,
+                bot_read_main_allowed_targets,
+                is_bot_read_denied_path,
+            )
+            _root_denial = bot_owner_state_denial(root, writes=False)
+            if _root_denial is not None:
+                return ToolResult(output=_root_denial, is_error=True)
+            _bot_entries = bot_owner_state_entries()
+            _bot_scope = active_bot_memory_scope()
+            _bot_allow_rm = bot_can_read_main_memory()
+            if _bot_allow_rm:
+                _bot_rm_files, _bot_rm_dirs = bot_read_main_allowed_targets()
         # Streamed, pruned and capped (tools/tree_walk.py): this used to be
         # ``list(root.glob(pattern))`` with the limit applied afterwards, so a
         # "**/*" over a big workspace built millions of paths to return 200.
@@ -88,6 +118,16 @@ class GlobTool(BaseTool):
         try:
             for p in tree_walk.walk(root, pattern, stats=stats):
                 if is_denied(p, self._denied):
+                    withheld += 1
+                    continue
+                if _bot_prune and is_bot_read_denied_path(
+                    p,
+                    _bot_entries,
+                    _bot_scope,
+                    allow_read_main=_bot_allow_rm,
+                    read_main_files=_bot_rm_files,
+                    read_main_dirs=_bot_rm_dirs,
+                ) is not None:
                     withheld += 1
                     continue
                 if len(allowed) >= arguments.limit:

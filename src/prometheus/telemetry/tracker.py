@@ -420,6 +420,13 @@ _EXPECTED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("raw_before_repair", "TEXT"),  # the call as the model emitted it, redacted
         ("retry_index", "INTEGER"),   # 0 = first attempt, n = n-th retry of the same call
         ("result_summary", "TEXT"),   # the tool result's first RESULT_SUMMARY_CHARS, redacted
+        # Delegation chain (blackboard protocol §10, experimental): who acted
+        # and who granted it. NULL on every row written before the feature,
+        # never backfilled, never invented. Populated from the RUN_ACTING /
+        # RUN_DELEGATED contextvars at record time when the feature is on;
+        # "who decided what, with whose authority" becomes a telemetry query.
+        ("acting_agent", "TEXT"),
+        ("delegated_by", "TEXT"),
     ],
     "circuit_breaker_diagnostics": [
         ("golden_reference", "TEXT"),
@@ -1217,6 +1224,13 @@ class ToolCallTelemetry:
             and retries == 0
             and raw_model_output is not None
         )
+        # Delegation chain (blackboard protocol §10): who acted, who granted.
+        # Read from the run's contextvars at record time; None outside a run
+        # and whenever the feature is off (the loop never sets them then).
+        # NULL on rows from before the feature — never backfilled.
+        from prometheus.engine.tool_context import RUN_ACTING, RUN_DELEGATED
+        acting_agent = RUN_ACTING.get()
+        delegated_by = RUN_DELEGATED.get()
         # Capture-time redaction (security/log_redaction.redact_capture): the
         # model's raw output and the parsed call carry whatever the user typed
         # or a tool echoed — a Telegram bot token was found in this table.
@@ -1225,6 +1239,8 @@ class ToolCallTelemetry:
         from prometheus.security.log_redaction import redact_capture
         error_detail = redact_capture(error_detail)
         raw_model_output = redact_capture(raw_model_output)
+        acting_agent = redact_capture(acting_agent)
+        delegated_by = redact_capture(delegated_by)
         # A JSON string: redacted value by value, or a token right after an
         # escaped newline is missed (X.37, redact_json_text).
         parsed_tool_call = redact_json_text(parsed_tool_call)
@@ -1242,9 +1258,10 @@ class ToolCallTelemetry:
                raw_model_output, parsed_tool_call, is_golden, repairs,
                served_model, session_id, tool_schema, node_id,
                turn_id, round_index, tool_use_id, repair_kind,
-               raw_before_repair, retry_index, result_summary)
+               raw_before_repair, retry_index, result_summary,
+               acting_agent, delegated_by)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?)
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uuid4().hex,
@@ -1271,6 +1288,8 @@ class ToolCallTelemetry:
                 raw_before_repair,
                 retry_index,
                 result_summary,
+                acting_agent,
+                delegated_by,
             ),
         )
         self._conn.commit()

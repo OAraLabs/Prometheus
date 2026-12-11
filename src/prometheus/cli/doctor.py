@@ -1393,6 +1393,215 @@ def check_memory_extraction(config: dict[str, Any]) -> DiagnosticCheck:
     )
 
 
+DEFAULT_ZERO_FACT_RUN_THRESHOLD = 10
+DEFAULT_PARSE_FAILURE_ERROR_THRESHOLD = 2
+
+
+def check_memory_extraction_yield(
+    config: dict[str, Any],
+    *,
+    min_runs: int = DEFAULT_ZERO_FACT_RUN_THRESHOLD,
+    min_parse_failures: int = DEFAULT_PARSE_FAILURE_ERROR_THRESHOLD,
+    telemetry_db: Path | None = None,
+    memory_db: Path | None = None,
+    lcm_db: Path | None = None,
+    junk_archive: Path | None = None,
+) -> DiagnosticCheck:
+    """Alarm when memory extraction has run N+ times with 0 new/refreshed facts.
+
+    Catches silent extraction failures (e.g. a constrained grammar forcing
+    tool-call JSON or a schema mismatch) where ``extract_memory_batch`` logs
+    ``success`` in ``telemetry.db`` while ``memory.db`` receives zero new or
+    re-mentioned rows.
+
+    False-positive guards:
+      - Counts both ``timestamp`` and ``last_mentioned`` (dedup re-mentions).
+      - Stays quiet during legitimately quiet stretches (no new non-tombstoned
+        user messages in ``lcm.db`` since the last fact activity).
+      - Escalates to ``error`` only on repeated parse failures (``>= 2``) or
+        a skipped poisoned batch, not a single transient parse hiccup.
+      - Always reports the count of junk-filtered facts archived in
+        ``memory-quarantine-archive.jsonl``.
+    """
+    import sqlite3
+
+    from prometheus.config.paths import lcm_db_path
+    from prometheus.memory.entity_validation import count_archived_junk_facts
+    from prometheus.memory.learning_switch import extraction_enabled
+
+    if not extraction_enabled(config):
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="info",
+            message="memory extraction disabled — yield check skipped",
+        )
+
+    cfg_dir = get_config_dir()
+    tdb = telemetry_db or (cfg_dir / "telemetry.db")
+    mdb = memory_db or (cfg_dir / "memory.db")
+    ldb = lcm_db if lcm_db is not None else lcm_db_path()
+    jarch = junk_archive or (cfg_dir / "memory-quarantine-archive.jsonl")
+    archived_junk = count_archived_junk_facts(jarch)
+    junk_suffix = f"; {archived_junk} dropped fact(s) archived"
+
+    if not tdb.exists():
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="ok",
+            message=f"no extraction history yet{junk_suffix}",
+        )
+
+    try:
+        tconn = sqlite3.connect(f"file:{tdb}?mode=ro", uri=True)
+        try:
+            has_runs = tconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subsystem_runs'"
+            ).fetchone()
+            if not has_runs:
+                return DiagnosticCheck(
+                    name="Memory extraction yield", category="resources", status="ok",
+                    message=f"no extraction history yet{junk_suffix}",
+                )
+            runs = tconn.execute(
+                "SELECT timestamp FROM subsystem_runs "
+                "WHERE subsystem = 'memory_extractor' AND operation = 'extract_memory_batch' "
+                "ORDER BY timestamp DESC LIMIT ?",
+                (min_runs,),
+            ).fetchall()
+            window_floor = float(runs[-1][0]) if runs else 0.0
+            pf_rows = tconn.execute(
+                "SELECT summary_json FROM subsystem_runs "
+                "WHERE subsystem = 'memory_extractor' "
+                "  AND operation = 'parse_memory_batch' "
+                "  AND outcome = 'failed' "
+                "  AND timestamp >= ?",
+                (window_floor,),
+            ).fetchall()
+            parse_failures = len(pf_rows)
+            skipped_batches = 0
+            systemic_holds = 0
+            for (sj,) in pf_rows:
+                if not sj:
+                    continue
+                try:
+                    data = json.loads(sj)
+                    if isinstance(data, dict):
+                        if data.get("skipped"):
+                            skipped_batches += 1
+                        if data.get("systemic"):
+                            systemic_holds += 1
+                except ValueError:
+                    pass
+        finally:
+            tconn.close()
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="warning",
+            message=f"could not read telemetry.db ({type(exc).__name__}: {exc}){junk_suffix}",
+        )
+
+    if (
+        len(runs) < min_runs
+        and parse_failures < min_parse_failures
+        and skipped_batches == 0
+        and systemic_holds == 0
+    ):
+        transient = f"; {parse_failures} transient parse failure" if parse_failures else ""
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="ok",
+            message=f"{len(runs)} extraction run(s) recorded (< {min_runs} threshold){transient}{junk_suffix}",
+        )
+
+    latest_activity_ts: float | None = None
+    if mdb.exists():
+        try:
+            mconn = sqlite3.connect(f"file:{mdb}?mode=ro", uri=True)
+            try:
+                cols = {r[1] for r in mconn.execute("PRAGMA table_info(memories)")}
+                if "timestamp" in cols:
+                    ts_expr = (
+                        "MAX(MAX(timestamp), MAX(COALESCE(last_mentioned, timestamp)))"
+                        if "last_mentioned" in cols
+                        else "MAX(timestamp)"
+                    )
+                    where = " WHERE COALESCE(manual, 0) = 0" if "manual" in cols else ""
+                    row = mconn.execute(f"SELECT {ts_expr} FROM memories{where}").fetchone()  # noqa: S608
+                    if row and row[0] is not None:
+                        latest_activity_ts = float(row[0])
+            finally:
+                mconn.close()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            return DiagnosticCheck(
+                name="Memory extraction yield", category="resources", status="warning",
+                message=f"could not read memory.db ({type(exc).__name__}: {exc}){junk_suffix}",
+            )
+
+    # Check whether any non-tombstoned user messages actually arrived since the
+    # last fact activity (a legitimately quiet stretch must not alarm).
+    new_user_messages: int | None = None
+    if ldb is not None and ldb.exists() and latest_activity_ts is not None:
+        try:
+            lconn = sqlite3.connect(f"file:{ldb}?mode=ro", uri=True)
+            try:
+                has_msgs = lconn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='lcm_messages'"
+                ).fetchone()
+                if has_msgs:
+                    has_tomb = lconn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_tombstones'"
+                    ).fetchone()
+                    sql = "SELECT COUNT(*) FROM lcm_messages WHERE role = 'user' AND timestamp > ?"
+                    if has_tomb:
+                        sql += (
+                            " AND NOT EXISTS (SELECT 1 FROM session_tombstones t "
+                            "WHERE t.session_id = lcm_messages.session_id "
+                            "AND t.deleted_at >= lcm_messages.timestamp)"
+                        )
+                    new_user_messages = int(lconn.execute(sql, (latest_activity_ts,)).fetchone()[0])
+            finally:
+                lconn.close()
+        except (OSError, ValueError, sqlite3.Error):
+            new_user_messages = None
+
+    repeated_parse_failure = (
+        parse_failures >= min_parse_failures or skipped_batches > 0 or systemic_holds > 0
+    )
+    zero_yield = (
+        len(runs) >= min_runs
+        and (latest_activity_ts is None or latest_activity_ts < window_floor)
+        and (new_user_messages is None or new_user_messages > 0)
+    )
+    if zero_yield or repeated_parse_failure:
+        status = "error" if repeated_parse_failure else "warning"
+        parts: list[str] = []
+        if zero_yield:
+            parts.append(f"0 facts persisted or refreshed across the last {len(runs)} extraction run(s)")
+        if systemic_holds > 0:
+            parts.append(f"systemic JSON parse failure holding cursor ({systemic_holds} hold event(s))")
+        elif skipped_batches > 0:
+            parts.append(f"{skipped_batches} batch(es) skipped after repeated parse failures")
+        elif parse_failures > 0:
+            parts.append(f"{parse_failures} JSON parse failure(s) in recent window")
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status=status,
+            message="; ".join(parts) + junk_suffix,
+            fix="Check MemoryExtractor logs for parse warnings or grammar constraints, "
+                "then stop the daemon and run `oara memory-repair` (dry run first) to rewind and recover.",
+        )
+
+    if new_user_messages == 0 and len(runs) >= min_runs and (
+        latest_activity_ts is not None and latest_activity_ts < window_floor
+    ):
+        return DiagnosticCheck(
+            name="Memory extraction yield", category="resources", status="ok",
+            message=f"quiet stretch — no new user messages since last memory update{junk_suffix}",
+        )
+
+    transient = f"; {parse_failures} transient parse failure" if parse_failures else ""
+    return DiagnosticCheck(
+        name="Memory extraction yield", category="resources", status="ok",
+        message=f"healthy — facts active within the last {len(runs)} extraction run(s){transient}{junk_suffix}",
+    )
+
+
 def check_whisper(config: dict[str, Any]) -> DiagnosticCheck:
     """Whisper available when voice is enabled?"""
     whisper_cfg = config.get("whisper", {}) or {}
@@ -1680,6 +1889,7 @@ def run_extended_checks(
         check_config_pins(),
         check_trajectory_export(config),
         check_memory_extraction(config),
+        check_memory_extraction_yield(config),
         check_whisper(config),
         *check_voice_remotes(config, timeout=timeout),
         check_pause(),

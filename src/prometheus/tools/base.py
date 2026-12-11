@@ -3,7 +3,8 @@
 # License: MIT
 # Modified: renamed imports (openharness → prometheus);
 #           added to_openai_schema() for llama.cpp / OpenAI-compatible function calling;
-#           added list_schemas() alias and list_schemas_for_task() for dynamic tool loading
+#           added list_schemas() alias and list_schemas_for_task() for dynamic tool loading;
+#           added advertised() so a tool's description and schema are built together
 
 """Tool abstractions."""
 
@@ -67,22 +68,33 @@ class BaseTool(ABC):
         del arguments
         return False
 
+    def advertised(self) -> tuple[str, dict[str, Any]]:
+        """The description and input schema this tool is advertised with, worked out together in one call.
+
+        One hook for both schema formats. A tool whose schema depends on who is asking (``vault_search`` and
+        ``vault_read`` name the libraries the run may see) overrides it, so its description and its schema are
+        built from the same inputs at the same moment and cannot disagree.
+        """
+        return self.description, self.input_model.model_json_schema()
+
     def to_api_schema(self) -> dict[str, Any]:
         """Return the tool schema in Anthropic Messages API format."""
+        description, input_schema = self.advertised()
         return {
             "name": self.name,
-            "description": self.description,
-            "input_schema": self.input_model.model_json_schema(),
+            "description": description,
+            "input_schema": input_schema,
         }
 
     def to_openai_schema(self) -> dict[str, Any]:
         """Return the tool schema in OpenAI function-calling format (for llama.cpp)."""
+        description, parameters = self.advertised()
         return {
             "type": "function",
             "function": {
                 "name": self.name,
-                "description": self.description,
-                "parameters": self.input_model.model_json_schema(),
+                "description": description,
+                "parameters": parameters,
             },
         }
 

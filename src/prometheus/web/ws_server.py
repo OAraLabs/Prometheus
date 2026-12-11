@@ -31,7 +31,14 @@ from prometheus.version import package_version
 from prometheus.web.bind import DEFAULT_BIND
 from prometheus.web.loopback import is_loopback_address, is_loopback_host_header
 from prometheus.web.tailscale_serve import serve_settings
-from prometheus.web.session_scope import Scope, SessionAccess, event_session_id, scope_for, session_exists
+from prometheus.web.session_scope import (
+    APPROVAL_SIGNAL_TYPES,
+    Scope,
+    SessionAccess,
+    event_session_id,
+    scope_for,
+    session_exists,
+)
 from prometheus.utils.file_extract import attachment_note, image_block, upload_block
 
 logger = logging.getLogger(__name__)
@@ -64,6 +71,9 @@ def _computer_frame_kinds() -> tuple[str, ...]:
 # application-private range; 4401 mirrors HTTP 401 for "unauthorized". Beacon
 # and the static UI key their auth-failure UX off this exact code.
 WS_CLOSE_UNAUTHORIZED = 4401
+# A handshake from a web page that web.cors does not allow (4403 mirrors HTTP 403). A native client sends no
+# Origin and never meets this.
+WS_CLOSE_ORIGIN_REFUSED = 4403
 
 # How long a freshly-connected socket has to send its auth frame before the
 # server closes it. Short enough that an idle/probing connection can't sit
@@ -113,6 +123,26 @@ def _install_auth_frame_filter() -> None:
 def _reject_clock() -> float:
     """The rejection-log clock (patchable in tests)."""
     return time.time()
+
+
+def _handshake_origin(ws: Any) -> str | None:
+    """The handshake's Origin header exactly as sent (``""`` for an empty one), or None when there is none.
+
+    Never truncated and never normalised: the decision on it is made on what the browser sent. Unreadable
+    headers read as an empty Origin, which is refused (fail closed).
+    """
+    try:
+        request = getattr(ws, "request", None)
+        headers = getattr(request, "headers", None) or getattr(ws, "request_headers", None)
+        if headers is None:
+            return None
+        values = headers.get_all("Origin") if hasattr(headers, "get_all") else [headers.get("Origin")]
+        values = [v for v in values if v is not None]
+    except Exception:  # noqa: BLE001
+        return ""
+    if not values:
+        return None
+    return str(values[0]) if len(values) == 1 else ""
 
 
 def _handshake_header(ws: Any, name: str, limit: int = 80) -> str | None:
@@ -219,7 +249,7 @@ def _relayed_by_serve(connection: Any, headers: Any, serve: Any) -> bool:
 
 
 #: The frames that carry a tool call awaiting approval (``serialize_pending`` / its resolution).
-_APPROVAL_FRAMES = frozenset({"approval_pending", "approval_resolved"})
+_APPROVAL_FRAMES = APPROVAL_SIGNAL_TYPES
 
 
 def _final_text(event: Any) -> str:
@@ -274,6 +304,10 @@ class WebSocketBridge:
         # the daemon; None while computer use is off. interrupt_turn stops a
         # session's desktop tasks through it before any chat turn.
         self.computer_runner: Any = None
+        # Declarative Bots (WP-X.48): lazy hook attached by web/bots_routes.attach_bridge
+        # so every owner chat turn on ``bot:<id>:*`` runs through BotRunGuard without
+        # importing prometheus.bots here (preserves D3 zero-boot-import).
+        self.bot_session_runner: Any | None = None
         # Same secret the REST middleware uses (config.web.api_token /
         # PROMETHEUS_API_TOKEN). Empty/None => auth DISABLED, exactly like
         # the REST side, so dev/no-token setups (and the tokenless static UI)
@@ -283,6 +317,7 @@ class WebSocketBridge:
         # the REST middleware, so revocation and last_seen agree). None =>
         # only the global token authenticates, exactly as before.
         self._device_store = device_store
+        self._cors: Any = None  # the web.cors allow-list, built on first use (_cors_policy)
         # websocket -> DeviceIdentity, recorded at auth. Piece 2's per-device
         # "has a live WS client" check reads this; without it a push fan-out
         # can only ask "is ANY client connected", and a desktop being open
@@ -308,6 +343,13 @@ class WebSocketBridge:
         # Each is handed every frame broadcast() is given, first thing (the speech route's reply holder; the launcher
         # registers it). An observer is synchronous and must not block.
         self.frame_observers: list[Any] = []
+        # Live /acp gateway connections (A4-2/A4-3). Populated only while an
+        # authenticated ACP client is connected; empty and zero-cost when off.
+        self._acp_connections: set[Any] = set()
+        # Optional test hook to inject a custom ACP turn runner without wiring
+        # a full provider/loop_context.
+        self._acp_turn_runner_override: Any | None = None
+        self._acp_permission_timeout_seconds: float | None = None
         # GRAFT Piece 4: per-socket session filter. Absent / empty set = the
         # firehose (today's behaviour); a set = turn frames for those sessions
         # only. Replaced whole on every subscribe, cleaned up with the socket.
@@ -387,6 +429,10 @@ class WebSocketBridge:
         from prometheus.config.api_token import verify_token
 
         identity = verify_token(token, self._api_token, self._device_store)
+        if identity is not None and identity.upload_only:
+            # The browser extension's credential uploads a recording over REST and nothing else: it is no chat
+            # client, so it never gets a WebSocket session.
+            return None, "this credential may only upload a recording", None
         if identity is not None:
             return identity, "", None
         revoked = None
@@ -598,6 +644,170 @@ class WebSocketBridge:
         that only need pass/fail)."""
         return self._auth_identity(raw) is not None
 
+    # -- /acp: the ACP agent gateway path (A4-1, experimental) ----------------
+    #
+    # A new PATH on this listener, not a new port: web.bind, the loopback Host
+    # guard and the TLS story apply unchanged. Everything is gated on
+    # acp.agent.enabled (literal true); with it off there is no gateway
+    # construction, no acp module import and no new surface — /acp answers the
+    # same 4401 zero-frame close an unauthorized socket gets.
+
+    @staticmethod
+    def _is_acp_path(websocket: Any) -> bool:
+        """The handshake's request path is exactly /acp. Both websockets
+        generations are read: asyncio exposes ``request.path``, legacy
+        exposes ``path``. Unreadable = not /acp."""
+        request = getattr(websocket, "request", None)
+        path = getattr(request, "path", None)
+        if path is None:
+            path = getattr(websocket, "path", None)
+        return isinstance(path, str) and path.split("?", 1)[0] == "/acp"
+
+    def _acp_gate_on(self) -> bool:
+        from prometheus.acp.agent_gate import acp_agent_enabled
+
+        return acp_agent_enabled(self.config)
+
+    async def _acp_handler(self, websocket: Any) -> None:
+        """One /acp connection: first-frame auth (the bridge's own machinery),
+        the acp-only platform gate, then one AcpConnection reading frames.
+
+        The socket NEVER joins ``_clients``: an ACP client receives only its
+        own ACP frames, never the bridge's broadcast firehose. Its identity
+        stays in ``_ws_identity`` so ``_on_devices_revoked`` closes it (4401)
+        like any device socket, and the gateway re-checks liveness per
+        request because that close is async."""
+        if not self.auth_required or not self._acp_gate_on():
+            await self._close_unauthorized(websocket, "acp gateway unavailable")
+            return
+        if not await self._authenticate(websocket):
+            return
+        identity = self._ws_identity.get(websocket)
+        # Deferred, like every acp import here: with the gate off nothing in
+        # prometheus/acp/ is imported (tests/test_acp_core.py pins that).
+        from prometheus.acp.gateway import ACP_PLATFORM_REQUIRED, AcpConnection, platform_allowed
+
+        if not platform_allowed(identity):
+            # Named error BEFORE any session surface (Will's reviewer gate):
+            # a phone/desktop/owner credential must not reach ACP methods.
+            self._ws_identity.pop(websocket, None)
+            self._log_rejection(websocket, ACP_PLATFORM_REQUIRED, None)
+            try:
+                await websocket.send(json.dumps({"error": ACP_PLATFORM_REQUIRED}))
+                await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason=ACP_PLATFORM_REQUIRED)
+            except Exception:
+                pass
+            return
+        store = self._acp_store()
+        if store is None:
+            self._ws_identity.pop(websocket, None)
+            await self._close_unauthorized(websocket, "acp gateway has no conversation store")
+            return
+        # The identity STAYS in _ws_identity for the connection's life so the
+        # registry's revoke listener closes this socket too (4401, same as
+        # every device socket). The socket never joins _clients, so no
+        # broadcast reaches it; the gateway also re-checks liveness per
+        # request, because the close is async and a frame may be in flight.
+
+        async def send(raw: str) -> None:
+            await websocket.send(raw)
+
+        turn_runner = self._acp_turn_runner_factory()
+        ctx_window = (
+            (lambda: int(self.detected_context_size or 0))
+            if self.detected_context_size
+            else None
+        )
+        conn_kwargs: dict[str, Any] = {
+            "identity": identity,
+            "devices": lambda: self._device_store,
+            "access": self._access,
+            "store": store,
+            "send": send,
+            "turn_runner": turn_runner,
+            "approval_queue": self.approval_queue,
+            "context_window_size": ctx_window,
+            "security_config": (self.config or {}).get("security"),
+        }
+        if self._acp_permission_timeout_seconds is not None:
+            conn_kwargs["permission_timeout_seconds"] = self._acp_permission_timeout_seconds
+        conn = AcpConnection(**conn_kwargs)
+        acp_conns = getattr(self, "_acp_connections", None)
+        if acp_conns is not None:
+            acp_conns.add(conn)
+        try:
+            async for raw in websocket:
+                await conn.handle_line(raw)
+        except Exception as exc:
+            close_code = (
+                getattr(getattr(exc, "sent", None), "code", None)
+                or getattr(getattr(exc, "rcvd", None), "code", None)
+            )
+            if close_code in (1000, 1001):
+                logger.info("ACP client %s closed the connection (code %s)",
+                            _client_label(websocket), close_code)
+            else:
+                logger.warning("ACP client %s handler ended on %s: %s",
+                               _client_label(websocket), type(exc).__name__, exc)
+        finally:
+            if acp_conns is not None:
+                acp_conns.discard(conn)
+            self._ws_identity.pop(websocket, None)
+            await conn.close()
+
+    def _acp_turn_runner_factory(self) -> Any | None:
+        """Build the per-turn stream runner for /acp connections, or None when
+        no loop_context/session_mgr is wired (A4-1 insertion-only mode)."""
+        override = getattr(self, "_acp_turn_runner_override", None)
+        if override is not None:
+            return override
+        if self.session_mgr is None or self.loop_context is None:
+            return None
+
+        async def _run_acp_turn(session_id: str, prompt_text: str):
+            from prometheus.engine.agent_loop import run_loop
+            from prometheus.engine.messages import ConversationMessage
+
+            if hasattr(self.session_mgr, "rehydrate_if_cold"):
+                self.session_mgr.rehydrate_if_cold(session_id)
+            session = self.session_mgr.get_or_create(session_id)
+            messages = session.get_messages()
+            # SessionMap.insert_prompt already wrote the user row into LCM.
+            # If the session was warm in memory, append the in-memory message
+            # once without re-writing LCM.
+            last_msg = messages[-1] if messages else None
+            last_text = getattr(last_msg, "text", None) if last_msg is not None else None
+            if last_msg is None or getattr(last_msg, "role", None) != "user" or last_text != prompt_text:
+                messages.append(ConversationMessage.from_user_text(prompt_text))
+            original_len = len(messages)
+            try:
+                async for event, usage in run_loop(
+                    # origin is the voice capability-profile origin (None for ACP);
+                    # not a security boundary.
+                    self._turn_context(session_id, operator=False, origin=None),
+                    messages,
+                    mode="chat",
+                    session_id=session_id,
+                    surface="acp",
+                ):
+                    yield (event, usage)
+            finally:
+                if len(messages) > original_len and hasattr(session, "persist_loop_result"):
+                    try:
+                        session.persist_loop_result(original_len)
+                    except Exception:
+                        logger.debug("ACP turn persist_loop_result failed for %s", session_id, exc_info=True)
+
+        return _run_acp_turn
+
+    def _acp_store(self) -> Any:
+        """The durable conversation store, the same one every surface writes
+        through (SessionManager → lcm_engine → conversation_store). None when
+        the daemon has no LCM wired — the gateway then refuses, never invents
+        a second store."""
+        engine = getattr(self.session_mgr, "lcm_engine", None)
+        return getattr(engine, "conversation_store", None)
+
     async def start(self, host: str = DEFAULT_BIND, port: int = 8010, *, ssl: Any = None) -> None:
         """Start the WebSocket server on *host*.
 
@@ -655,6 +865,28 @@ class WebSocketBridge:
                 server.close()
                 await server.wait_closed()
 
+    def _is_own_ui_origin(self, websocket: Any, origin: str) -> bool:
+        from prometheus.web.cors import own_ui_origin
+
+        local_ip = None
+        try:
+            addr = getattr(websocket, "local_address", None)
+            local_ip = str(addr[0]) if addr else None
+        except Exception:  # noqa: BLE001
+            local_ip = None
+        return own_ui_origin(origin, self.config, local_ip=local_ip)
+
+    def _cors_policy(self) -> Any:
+        """The web.cors allow-list, built once from this bridge's config (the REST layer's rule, the same module)."""
+        policy = getattr(self, "_cors", None)
+        if policy is None:
+            from prometheus.web.cors import CorsPolicy
+
+            store = self._device_store
+            registered = getattr(store, "uploader_extension_ids", None)
+            policy = self._cors = CorsPolicy.from_config(self.config, registered_extension_ids=registered)
+        return policy
+
     async def _handler(self, websocket: Any) -> None:
         """Handle a single WebSocket client connection.
 
@@ -665,8 +897,39 @@ class WebSocketBridge:
         zero frames before the 4401 close. (See the Phase-0 survey: a browser
         client exists and cannot set an upgrade header, so auth is in-band.)
         """
+        # A web page may not drive the bridge or the /acp gateway, with auth on or off (with auth off there is no
+        # first frame to stop it): a handshake that carries an Origin is let through only when web.cors allows that
+        # origin. No Origin (Beacon's main process, iOS, the CLI, the `prometheus acp` editor shim) is unchanged;
+        # `null` and an unlisted page are refused. An extension origin is never allowed here: its one route is the
+        # REST upload. The page the daemon itself serves (the dashboard on web.api_port) is let in without being
+        # listed (web/cors.own_ui_origin).
+        # /acp is for the `prometheus acp` editor shim, which sends no Origin: ANY Origin there is refused, a
+        # listed one and the daemon's own dashboard included.
+        origin = _handshake_origin(websocket)
+        if origin is not None and (
+            self._is_acp_path(websocket)
+            or not (self._cors_policy().allows(origin, "/ws") or self._is_own_ui_origin(websocket, origin))
+        ):
+            logger.warning("refused a WebSocket handshake from a web page: Origin %r is not allowed on this path",
+                           origin[:100])
+            try:
+                await websocket.close(code=WS_CLOSE_ORIGIN_REFUSED, reason="origin not allowed")
+            except Exception:  # noqa: BLE001 - the peer is gone either way
+                pass
+            return
+        if self._is_acp_path(websocket):
+            await self._acp_handler(websocket)
+            return
         if self.auth_required and not await self._authenticate(websocket):
             return  # _authenticate already closed the socket 4401
+        # An ACP device's credential is for /acp ONLY (the platform gate's
+        # mirror): on the bridge path it is refused before any session surface.
+        identity = self._ws_identity.get(websocket)
+        _ws_plat = str(getattr(identity, "platform", "") or "").strip().lower() if identity is not None else ""
+        if _ws_plat == "acp" or _ws_plat.startswith("pillar:"):
+            self._ws_identity.pop(websocket, None)
+            await self._close_unauthorized(websocket, f"{_ws_plat} credential refused on the bridge path")
+            return
 
         self._clients.add(websocket)
         logger.info("Client connected (%d total)", len(self._clients))
@@ -933,10 +1196,15 @@ class WebSocketBridge:
             blocks: list[Any] | None = None
             refs_raw = payload.get("references")
             if refs_raw is not None:
+                from prometheus.memory.session_kind import is_bot_session as _is_bot_session_ref
                 from prometheus.web.references import ReferenceRefused, parse_references
                 from prometheus.web.slash_router import parse_slash as _parse_slash
 
                 try:
+                    if _is_bot_session_ref(str(session_id or "").strip()):
+                        raise ReferenceRefused(
+                            "bad_request", "file/diff/url references are not supported on bot sessions"
+                        )
                     refs = parse_references(refs_raw)
                     if refs and _parse_slash(content) is not None:
                         raise ReferenceRefused(
@@ -1144,7 +1412,12 @@ class WebSocketBridge:
                     filename,
                 )
 
-            desc = await self._describe_image(cached_path)
+            from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+            if _is_bot_session(session_id):
+                desc = await self._describe_image_for_bot(session_id, cached_path)
+            else:
+                desc = await self._describe_image(cached_path)
             if desc:
                 user_text = image_block(desc)
             else:
@@ -1338,6 +1611,31 @@ class WebSocketBridge:
             logger.warning("upload: refused to describe %r, which is outside the media cache", image_path)
             return None
         return await describe_image(str(resolved), provider=self._get_provider())
+
+    async def _describe_image_for_bot(self, session_id: str, image_path: str) -> str | None:
+        """Describe an uploaded image inside a bot session's budget proxy (never unmetered)."""
+        runner = getattr(self, "bot_session_runner", None)
+        if not callable(runner):
+            return None
+        from prometheus.gateway.media_cache import cached_image
+        from prometheus.gateway.media_services import describe_image
+
+        resolved = cached_image(image_path)
+        if resolved is None:
+            return None
+
+        async def _inner(bot_ctx: Any, _partial_usage: dict[str, Any]) -> tuple[str, Any]:
+            prov = getattr(bot_ctx, "provider", None) if bot_ctx is not None else None
+            text = await describe_image(str(resolved), provider=prov)
+            return text or "", None
+
+        try:
+            res = await runner(session_id, self.loop_context, _inner)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("upload: bot vision analysis refused/failed for %s: %s", session_id, exc)
+            return None
+        text = res[0] if isinstance(res, tuple) and res else ""
+        return str(text) or None
 
     def _get_provider(self):
         """The model provider for vision analysis, off the loop context.
@@ -1596,12 +1894,29 @@ class WebSocketBridge:
         # runs either (some start model work, such as /compact). Reads go through REST.
         from prometheus.engine import pause as _pause
 
+        if isinstance(session_id, str):
+            session_id = session_id.strip()
         if (_paused := _pause.current()) is not None:
             await self.broadcast({"type": "error", "timestamp": time.time(), "payload": {
                 "session_id": session_id, "client_msg_id": client_msg_id, "kind": "paused",
                 "message": "Prometheus is paused; nothing new runs until a person resumes it.",
                 "since": _paused.since}})
             return
+        from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+        if _is_bot_session(session_id):
+            if not operator:
+                await self.broadcast({"type": "error", "timestamp": time.time(), "payload": {
+                    "session_id": session_id, "client_msg_id": client_msg_id, "kind": "operator_only",
+                    "message": "Bot sessions are owner-only."}})
+                return
+            from prometheus.web.slash_router import parse_slash as _bot_parse_slash
+
+            if not blocks and _bot_parse_slash(content) is not None:
+                await self.broadcast({"type": "error", "timestamp": time.time(), "payload": {
+                    "session_id": session_id, "client_msg_id": client_msg_id, "kind": "bot_slash_refused",
+                    "message": "Slash commands are disabled on bot sessions."}})
+                return
         # Slash commands first — they never become conversation turns. Resolve
         # the active session (non-creating) for /steer & friends, and pass a
         # get_or_create factory for /queue (which fires on a quiet chat).
@@ -1943,6 +2258,51 @@ class WebSocketBridge:
                 reporter = COMPACTION_REPORTER.set(
                     self._compaction_reporter(session_id, msg_id, progress))
                 try:
+                    from prometheus.memory.session_kind import is_bot_session as _is_bot_session
+
+                    clean_sid = session_id.strip() if isinstance(session_id, str) else session_id
+                    if _is_bot_session(clean_sid):
+                        if not operator:
+                            raise PermissionError("bot sessions are owner-only")
+                        if self.bot_session_runner is None:
+                            raise RuntimeError("bot session guard is not wired; refusing unguarded bot turn")
+
+                        async def _run_guarded_bot(
+                            bot_ctx: Any,
+                            usage_acc: dict[str, Any] | None = None,
+                        ) -> tuple[str, Any]:
+                            return await self._run_agent_locked(
+                                clean_sid, session, mode=mode, tool_choice=tool_choice,
+                                raise_on_error=raise_on_error, msg_id=msg_id,
+                                progress=progress, operator=operator, origin=origin,
+                                override_context=bot_ctx,
+                                usage_accumulator=usage_acc,
+                            )
+
+                        try:
+                            return await self.bot_session_runner(
+                                clean_sid, self.loop_context, _run_guarded_bot,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as bot_exc:
+                            logger.warning(
+                                "guarded bot session turn refused (session=%s): %s",
+                                session_id, bot_exc,
+                            )
+                            await self.broadcast({
+                                "type": "error",
+                                "timestamp": time.time(),
+                                "payload": {
+                                    "session_id": session_id,
+                                    "message": str(bot_exc),
+                                    "kind": "bot_guard_refused",
+                                },
+                            })
+                            if raise_on_error:
+                                raise
+                            return "", None
+
                     return await self._run_agent_locked(
                         session_id, session, mode=mode, tool_choice=tool_choice,
                         raise_on_error=raise_on_error, msg_id=msg_id,
@@ -2013,6 +2373,8 @@ class WebSocketBridge:
         self, session_id: str, session: Any, *, mode: str,
         tool_choice: object | None, raise_on_error: bool,
         msg_id: str, progress: dict, operator: bool = True, origin: str | None = None,
+        override_context: Any | None = None,
+        usage_accumulator: dict[str, Any] | None = None,
     ) -> tuple[str, Any]:
         """Serialized core of :meth:`_run_agent` (holds the session's turn
         lock — same split as the telegram gateway's ``_run_agent_turn`` /
@@ -2037,8 +2399,13 @@ class WebSocketBridge:
         try:
             messages = session.get_messages()
             original_len = len(messages)
+            _effective_ctx = (
+                override_context
+                if override_context is not None
+                else self._turn_context(session_id, operator, origin)
+            )
             async for event, _usage in run_loop(
-                self._turn_context(session_id, operator, origin), messages, mode=mode, session_id=session_id,
+                _effective_ctx, messages, mode=mode, session_id=session_id,
                 tool_choice=tool_choice, surface="beacon",
             ):
                 if _usage is not None:
@@ -2046,6 +2413,17 @@ class WebSocketBridge:
                 event_type = type(event).__name__
 
                 if event_type == "AssistantTurnComplete":
+                    if usage_accumulator is not None and _usage is not None:
+                        usage_accumulator["input_tokens"] = (
+                            int(usage_accumulator.get("input_tokens") or 0)
+                            + max(0, int(getattr(_usage, "input_tokens", 0) or 0))
+                        )
+                        usage_accumulator["output_tokens"] = (
+                            int(usage_accumulator.get("output_tokens") or 0)
+                            + max(0, int(getattr(_usage, "output_tokens", 0) or 0))
+                        )
+                        if getattr(event, "served_model", None):
+                            usage_accumulator["model"] = str(event.served_model)
                     # An ending the LOOP writes (the repeat guard, the iteration
                     # cap, an empty reply twice, the context pre-flight, ...) is
                     # appended to history and yielded here without a single text
@@ -2548,9 +2926,26 @@ class WebSocketBridge:
         elif signal.kind == "approval_pending":
             event["type"] = "approval_pending"
             event["payload"] = signal.payload
+            acp_conns = getattr(self, "_acp_connections", None)
+            if acp_conns:
+                for conn in list(acp_conns):
+                    try:
+                        await conn.on_approval_pending(signal.payload)
+                    except Exception:
+                        logger.debug("ACP approval_pending dispatch failed", exc_info=True)
         elif signal.kind == "approval_resolved":
             event["type"] = "approval_resolved"
             event["payload"] = signal.payload
+            acp_conns = getattr(self, "_acp_connections", None)
+            if acp_conns:
+                req_id = signal.payload.get("request_id") if isinstance(signal.payload, dict) else None
+                res_kind = signal.payload.get("resolution", "") if isinstance(signal.payload, dict) else ""
+                if isinstance(req_id, str):
+                    for conn in list(acp_conns):
+                        try:
+                            await conn.on_approval_resolved(req_id, str(res_kind))
+                        except Exception:
+                            logger.debug("ACP approval_resolved dispatch failed", exc_info=True)
         elif signal.kind == "skill_refined":
             event["type"] = "skill_refined"
             event["payload"] = signal.payload
@@ -2645,25 +3040,9 @@ class WebSocketBridge:
     })
 
     def _approval_frame_visible(self, ws: Any, event: dict[str, Any]) -> bool:
-        """May this socket be told about this approval request?
-
-        An ordinary approval frame names no session (its shape is Beacon's and does not change), so
-        ``frame_visible`` calls it daemon-level. It is not: it carries a tool call's name, description, extents and
-        arguments. The operator's socket gets every one; a scoped device's socket gets the ones raised in a
-        session it owns. A request the queue does not know, or no queue at all, is withheld from a scoped socket:
-        unknown is not daemon-level. (A desktop prompt does name its session, so ``frame_visible`` has always
-        sent it to that session's owner alone; a mark changes who may ANSWER one, not who is told.)
-        """
-        scope = self._scope(ws)
-        if scope.unrestricted:
-            return True
-        queue = self.approval_queue
-        request_id = (event.get("payload") or {}).get("request_id")
-        origin = queue.origin_of(request_id) if queue is not None and isinstance(request_id, str) else None
-        if origin is None:
-            return False
-        session_id = origin[0]
-        return bool(session_id and self._access.owns(scope, session_id))
+        """May this socket be told about this approval request? The one rule, shared with the stored
+        feeds: ``SessionAccess.approval_visible``."""
+        return self._access.approval_visible(self._scope(ws), event, self.approval_queue)
 
     def _wants(self, ws: Any, event: dict[str, Any]) -> bool:
         """Does this socket's subscribe filter admit this event?
@@ -2730,6 +3109,12 @@ class WebSocketBridge:
         if not self._clients:
             return
         raw = json.dumps(event)
+        # An approval card (an Extension's call, checker.build_approval_card) is the owner's, as on GET
+        # /api/approvals: a scoped socket gets the frame without it.
+        payload = event.get("payload")
+        raw_scoped = (json.dumps({**event, "payload": {k: v for k, v in payload.items() if k != "card"}})
+                      if event.get("type") == "approval_pending" and isinstance(payload, dict) and "card" in payload
+                      else raw)
         dead: list[Any] = []
         # SNAPSHOT. `await ws.send(...)` below yields to the event loop, and
         # `_handler` mutates this very set on both sides of a connection's
@@ -2748,8 +3133,14 @@ class WebSocketBridge:
         for ws in tuple(self._clients):
             if not self._wants(ws, event):
                 continue  # subscribed elsewhere — a skip, never a drop
+            frame = raw
+            if raw_scoped is not raw:
+                try:
+                    frame = raw if self._scope(ws).unrestricted else raw_scoped
+                except Exception:                          # noqa: BLE001 - unknown scope: the narrower frame
+                    frame = raw_scoped
             try:
-                await ws.send(raw)
+                await ws.send(frame)
             except Exception as exc:
                 dead.append(ws)
                 self._frames_dropped += 1

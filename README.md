@@ -4,7 +4,7 @@
 
 [![GitHub stars](https://img.shields.io/github/stars/OAraLabs/Prometheus?style=social)](https://github.com/OAraLabs/Prometheus/stargazers)
 
-**A fire you own doesn't go out.**\
+**Your local-first agent.**\
 Not a local model. A local agent.
 
 Pre-1.0 · known limits: [oara.ai/docs/limits/](https://oara.ai/docs/limits/)
@@ -20,7 +20,7 @@ Prometheus is an AI agent that runs as a daemon on hardware you own, and keeps w
 Prometheus is two pieces that pair with a 6-digit code:
 
 - **The daemon** — an always-on Python agent runtime that you can run as a systemd user service on Linux: cron and background tasks stored on disk, chat gateways (Telegram, plus Slack and Discord gateways on the same command layer, not yet run in production; all off until a token is added), lossless memory, a registry of every local inference box you own, opt-in coding runs in a sandboxed clone, a security gate, a Model Adapter Layer that repairs open models' tool calls, and a bearer-token REST + WebSocket control plane — plus an OpenAI-compatible `/v1` surface so anything that already speaks OpenAI can talk to it.
-- **[Beacon](https://oara.ai/beacon)** — free to use, closed source, in beta. Its native desktop cockpit (macOS / Linux): chat with live tool timelines and `@`-references, Mission Control, a Loop Manager for coding runs, per-turn file checkpoints you can restore, a documents editor with AI redlines, Kanban, telemetry feeds, and per-provider key management. [Beacon for iOS](https://oara.ai/beacon-ios) rides the same control plane (per-device tokens, pagination); it is a private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS".
+- **[Beacon](https://oara.ai/beacon)** — MIT-licensed, in beta. Its native desktop cockpit (macOS / Linux): chat with live tool timelines and `@`-references, Mission Control, coding runs, per-turn file checkpoints, a documents editor with AI redlines, Kanban, telemetry feeds, and per-provider key management — with per-turn unified diffs and owner-only Handoffs, OAra Blackboard overlay, and Bots surfaces arriving in the next Beacon release. [Beacon for iOS](https://oara.ai/beacon-ios) rides the same control plane (per-device tokens, pagination); it is a private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS".
 
 ```bash
 pip install 'oara-prometheus[full]'   # Python 3.11+
@@ -66,8 +66,8 @@ That is the environment the CI test job runs in, so a local run exercises the sa
 - **Coding Mode (opt-in)** — point it at a repo and an acceptance command; it iterates to green in a sandboxed clone and hands you a reviewable branch. Never merges, never pushes. Off until you set `coding.enabled: true`.
 - **A working directory per conversation, with undo** — `/workspace <path>` points a chat at a repo; the security gate follows it, project instructions (`PROMETHEUS.md`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`…) load from it, and every turn takes a file checkpoint first so a bad edit is one REST call (or one Beacon click) from undone.
 - **Sees what you show it** — images reach a vision-capable model as images, not paraphrases; stored by reference so the bytes never bloat the transcript. `@file`, `@diff` and `@url` in the composer resolve on the daemon, scoped to the conversation's workspace.
-- **Telemetry that stays home** — every tool call, repair, and token count logged to SQLite on your own disk and sent nowhere. It's the raw material for tuning the adapter, and the capture/export half of a fine-tuning loop (the training half is not built): the data big labs keep for themselves, kept by you instead.
-- **A desktop cockpit** — Beacon (free to use, closed source, in beta) pairs to the daemon over your LAN or tailnet and gives every subsystem a native surface; the model picker groups your own boxes above the cloud presets with each box's health.
+- **Telemetry that stays home** — every tool call, repair, and token count logged to SQLite on your own disk and sent nowhere. It's the raw material for tuning the adapter, and feeds the optional [OAra Gym](https://github.com/OAraLabs/oara-gym) Extension (MIT) for local fine-tuning: the data big labs keep for themselves, kept by you instead.
+- **A desktop cockpit** — Beacon (MIT-licensed, in beta) pairs to the daemon over your LAN or tailnet and gives every subsystem a native surface; the model picker groups your own boxes above the cloud presets with each box's health.
 
 > **Status:** Active development. Expect rough edges. Fixes land weekly. Feedback welcome.
 
@@ -286,7 +286,7 @@ Why this only works here: a screen recording of you doing your job is among the 
 - The Tool-Calling Bench runs frozen task-sets against live models with deterministic **dual scoring** (raw emission vs post-repair execution) and refuses to declare winners below sample-size thresholds
 - The bench also refuses untrustable results by construction: it probes the backend before starting, rejects two-variable experiments outright, and pins task-set and manifest hashes into every run
 - Corpus harvesting is Goodhart-proofed: pairs are classified by transition type with per-type caps, after one harvest came back 97% a single pattern
-- The training half is early. It lives in the companion Extension **[OAra Gym](https://github.com/OAraLabs/oara-gym)** (`v0.1.0`, MIT): LoRA/QLoRA SFT and DPO training, GGUF quantization, statistical gates and a two-step promote/rollback, connected out-of-process over Prometheus's Extension hooks (see [extension-hooks.md](docs/design/extension-hooks.md)), so no ML dependencies enter Prometheus core. No adapter has passed its gates and been promoted yet
+- The training half lives in the companion Extension **[OAra Gym](https://github.com/OAraLabs/oara-gym)** (`v0.1.0`, MIT): LoRA/QLoRA SFT and DPO training, GGUF quantization, statistical gates and a two-step promote/rollback, connected out-of-process over Prometheus's Extension hooks (see [extension-hooks.md](docs/design/extension-hooks.md)), so no ML dependencies enter Prometheus core. Automated unattended promotion remains gated behind human sign-off
 
 ### Observability
 
@@ -303,9 +303,22 @@ Why this only works here: a screen recording of you doing your job is among the 
 - Failure classification in evals (model vs harness vs unclear) with trend tracking — the judge runs on your local endpoint; `judge_base_url` chooses it and `evals.judge_model` pins which model grades
 - **Every score records which judge produced it** — base URL, model, and whether that model was *pinned* or auto-detected from whatever the endpoint had loaded. `pinned` is the field that matters and can't be inferred from the model name: an auto-detected judge that resolves to `qwen2.5:7b-instruct` records the same name as one pinned to it, but only the pinned run is reproducible. Result files written before this carry no judge key at all — that means **unknown**, permanently, and they must not be compared across paths. Backfilling them would manufacture exactly the false provenance the change exists to prevent
 
+### Experimental in 0.10.0 (all off by default)
+
+Every subsystem below ships **experimental and off by default** — nothing runs or opens a route until you explicitly turn it on:
+
+- **Bots (experimental, off by default)** — Run named, purpose-built assistants with their own schedules, memory rules, and spending caps. Zero bots ship and none run until you create and enable a manifest under `~/.prometheus/bots/<id>/bot.yaml`. Supports shared-daemon (`light`) and dedicated (`heavy`) deployments; every turn runs under Pause Everything enforcement, a persisted SQLite daily spend ledger (surviving restarts), turn and wall-clock caps, additive-only critical rules, OS-confined `bash`, isolated memory (`internet-facing` bots cannot read main memory; no bot can write main memory), and per-bot scoped grants (attended chat grants never apply to scheduled or unattended runs unless explicitly confirm-promoted by the owner). Routines are scheduled by the daemon; bots cannot manage cron jobs themselves, and v1 refuses bot-to-bot messaging. Owner-only `/api/bots` CRUD requires explicit confirmation on power-widening edits, enabling, or purge.
+- **OAra Blackboard open core (experimental, off by default)** — Coordinate multi-step engineering work across isolated git worktrees with verified acceptance before anything merges. The coordinator lives in the OAra Blackboard pillar, which is separate and not yet available; this release ships the open core in Prometheus that the pillar plugs into. Turn on with `blackboard.routes.enabled: true`. Includes daemon-side roadmap and `mission.md` pin verification, orphan board compare-and-swap refs, accept-before-advance merging, a pillar-only credential with a limited scope, a self-minting/revoking `0600`-token pillar launcher, and deny-by-default confined workers (own worktree plus OS/toolchain only, `.git` read-only, network off unless a mission opts in).
+- **Outside-agent handoffs (experimental, off by default)** — Hand a scoped brief and repository off to an external coding agent without exposing the rest of your machine. Turn on with `acp.enabled: true` (plus registering an agent under `acp.clients` and enabling per-project egress, which is off by default and folder-bound). Lets the owner preview a server-compiled brief and confirm it by hash before launching the agent under OS confinement (Linux `bwrap` / macOS Seatbelt — hiding `~/.prometheus`, `~/.ssh`, `~/.gnupg`, configured private paths, untracked/ignored secret-named files such as `.env*`/`*.pem`/`*.key`, and `.git/config` credentials), paired with per-turn unified diffs on file checkpoints.
+- **ACP gateway for editors (experimental, off by default)** — Use Prometheus as the coding agent inside external ACP-compatible editors. Turn on with `acp.agent.enabled: true`. Exposes `/acp` on the existing WebSocket port (`:8010`) and ships the `prometheus acp` (`oara acp`) stdio shim so editors can pair with a dedicated ACP device token, stream turns, cancel, and answer non-critical allow-once prompts in the editor while critical actions still route to Beacon/owner approval. **Trust limit:** a paired editor runs with the owner's full agent powers, so only pair editors you control.
+- **Worktree per run (experimental, off by default)** — Run coding tasks in lightweight isolated git worktrees instead of full repository clones. Turn on with `coding.worktree_per_run: true`. Enforces active-count and disk caps, preserves non-disposable gitignored files, and saves dirty edits to a WIP branch on teardown (failing closed if state cannot be saved).
+- **Reference libraries (experimental, off by default)** — Attach read-only folders of notes or docs by name so the agent can search and cite them without editing them. Turn on by adding entries under `libraries:` (empty by default). Each library defaults to sensitive so held devices (such as voice boxes) cannot reach it through vault or file tools; credential, key, browser, system, and Prometheus folders are refused, and every result is framed as untrusted reference data. With a `brain` Extension configured, `vault_search` uses its graph search with fallback to files while passive brain recall stays off by default.
+
+> **Confinement limits:** Confinement restricts files and processes; network isolation is partial, so don't rely on it to protect unauthenticated local services.
+
 ### On by default vs opt-in
 
-Chat, tools, adapter, memory + LCM + passive recall, security gate, telemetry, and the web API are on out of the box. Coding Mode and the chat gateways ship off (`oara setup` turns a gateway on when you add its token). The bigger autonomous subsystems — SENTINEL dreaming, the router's autonomous half (task classification and fallback chains — its per-chat `/claude`-style overrides ship **on**), LSP, GEPA, escalation-to-teacher, SYMBIOTE (GitHub research → license gate → AST scan → safe graft → blue-green hot swap with auto-rollback; experimental), the Paperclip gateway, and Record-a-Skill's video ingestion — ship **off by default** and are one config flag away when you want them. The [feature reference](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/features.md) marks every subsystem's default.
+Chat, tools, adapter, memory + LCM + passive recall, security gate, telemetry, and the web API are on out of the box. Coding Mode and the chat gateways ship off (`oara setup` turns a gateway on when you add its token). The bigger autonomous and experimental subsystems — SENTINEL dreaming, the router's autonomous half (task classification and fallback chains — its per-chat `/claude`-style overrides ship **on**), LSP, GEPA, escalation-to-teacher, SYMBIOTE (GitHub research → license gate → AST scan → safe graft → blue-green hot swap with auto-rollback; experimental), the Paperclip gateway, Record-a-Skill's video ingestion, and the 0.10.0 experimental additions above (bots, OAra Blackboard open core, outside-agent handoffs, the ACP editor gateway, worktree per run, and reference libraries) — ship **off by default** and are opt-in when you want them. The [feature reference](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/features.md) marks every subsystem's default.
 
 ## Quick Start
 
@@ -413,7 +426,7 @@ Exit code is nonzero when anything is broken, so it also works in scripts.
 
 ### Get Beacon
 
-Beacon — free to use, closed source, in beta. Builds — macOS dmg, Linux AppImage/deb — are published when Beacon leaves beta, and until then early users get draft builds ([oara.ai/beacon](https://oara.ai/beacon)). Beacon for iOS: private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS" ([oara.ai/beacon-ios](https://oara.ai/beacon-ios)). First launch walks you through pairing — the full flow with screenshots is in the [install guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/install.md), and the app tour is in the [Beacon guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/beacon.md).
+Beacon — MIT-licensed, in beta. Prebuilt releases — macOS dmg, Linux AppImage/deb — are published on [GitHub Releases](https://github.com/OAraLabs/beacon/releases/latest) ([oara.ai/beacon](https://oara.ai/beacon)). Beacon for iOS: private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS" ([oara.ai/beacon-ios](https://oara.ai/beacon-ios)). First launch walks you through pairing — the full flow with screenshots is in the [install guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/install.md), and the app tour is in the [Beacon guide](https://github.com/OAraLabs/Prometheus/blob/main/docs/guide/beacon.md).
 
 ![Beacon's setup wizard pairing with a daemon](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/install-2-pairing.png)
 
@@ -618,7 +631,12 @@ prometheus/
 │   ├── adapter/         # Model Adapter Layer (validator, formatter, enforcer, retry)
 │   ├── providers/       # llama_cpp, ollama, openai_compat, anthropic, xai_oauth, registry
 │   ├── tools/builtin/   # 50+ builtin tools
-│   ├── coding/          # Sandboxed iterate-to-green runs + supervision + livestream
+│   ├── coding/          # Sandboxed iterate-to-green runs + supervision + livestream + opt-in worktrees
+│   ├── acp/             # ACP editor gateway (/acp) + confined outside-agent client (experimental, off by default)
+│   ├── handoffs/        # Folder-bound outside-agent handoffs + brief preview (experimental, off by default)
+│   ├── blackboard/      # OAra Blackboard open core — pins, merge tool, scoped pillar routes & workers (experimental, off by default)
+│   ├── bots/            # Declarative bots, guarded runner, routines & spend ledger (experimental, off by default)
+│   ├── pillars/         # Local subprocess pillar transport seam (experimental, off by default)
 │   ├── hooks/           # PreToolUse / PostToolUse + hot reload + LSP diagnostics
 │   ├── permissions/     # Security gate + audit + exfiltration + approval queue
 │   ├── security/        # Log + capture redaction, path guard, dangerous-code scanner

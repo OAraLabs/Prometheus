@@ -55,7 +55,13 @@ SILENCE_RMS_FLOOR = 32.0
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
-def register_voice_event_route(app: Any, *, config: dict[str, Any], devices: Any) -> None:
+def register_voice_event_route(
+    app: Any,
+    *,
+    config: dict[str, Any],
+    devices: Any,
+    admit: Any | None = None,
+) -> None:
     """Register ``POST /api/speech/event`` on *app*. The speech service (voice box, streams) is already on
     ``app.state.speech``; the bridge is read per request, like ``/api/chat/send`` reads it."""
     # node_id -> (opened_at, device_id): an open PTT capture. A node that dies leaves an entry; the next
@@ -141,9 +147,18 @@ def register_voice_event_route(app: Any, *, config: dict[str, Any], devices: Any
         if bridge is None or not hasattr(bridge, "dispatch_user_message"):
             return _error(503, "chat_unavailable", "chat dispatch unavailable — ws_bridge not wired")
 
-        # The node's session: its own, named by its credential — never an id from the envelope. A fresh id
-        # per node is claimable by the device (SessionAccess.admit on the chat path does the same claim).
+        # The node's session: its own, named by its credential — never an id from the envelope.
+        # Claim ownership for a scoped device BEFORE dispatching so early chat_delta / chat_done
+        # frames pass ws_server's SessionAccess.frame_visible() and session routes admit the device
+        # while keeping other scoped devices blocked.
         session_id = f"voice:{caller}:{event.node_id}"
+        if admit is not None:
+            if not admit(request, session_id):
+                return _error(403, "session_unavailable", "could not claim voice session for this device")
+        elif identity is not None and not identity.is_operator:
+            store = devices()
+            if store is None or not store.claim_session(session_id, identity.id):
+                return _error(403, "session_unavailable", "could not claim voice session for this device")
         import uuid as _uuid
 
         run_id = _uuid.uuid4().hex

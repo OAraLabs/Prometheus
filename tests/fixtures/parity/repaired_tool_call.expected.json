@@ -11,7 +11,7 @@
      "changed_at": null,
      "error": null,
      "latency_ms": "<ms>",
-     "n_ctx": 32768,
+     "n_ctx": null,
      "ok": true,
      "probed": true,
      "probed_at": "<time>",
@@ -83,11 +83,11 @@
      "role": "user"
     },
     {
-     "content": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
+     "content": "The file `42` contains the text:\n```\nthe answer file says: forty-two\n```",
      "content_json": {
       "$json": [
        {
-        "text": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
+        "text": "The file `42` contains the text:\n```\nthe answer file says: forty-two\n```",
         "type": "text"
        }
       ]
@@ -98,7 +98,7 @@
     }
    ],
    "op": "chat",
-   "reply": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
+   "reply": "The file `42` contains the text:\n```\nthe answer file says: forty-two\n```",
    "session": "desktop:parity-repair"
   }
  ],
@@ -332,16 +332,16 @@
        "desktop:parity-repair",
        3,
        "assistant",
-       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
+       "The file `42` contains the text:\n```\nthe answer file says: forty-two\n```",
        {
         "$json": [
          {
-          "text": "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
+          "text": "The file `42` contains the text:\n```\nthe answer file says: forty-two\n```",
           "type": "text"
          }
         ]
        },
-       20,
+       18,
        "<time>",
        0,
        "user",
@@ -365,7 +365,7 @@
        ""
       ],
       [
-       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```"
+       "The file `42` contains the text:\n```\nthe answer file says: forty-two\n```"
       ]
      ]
     },
@@ -390,7 +390,7 @@
       [
        1,
        {
-        "$bytes_sha256": "0f2e64419cf137a2",
+        "$bytes_sha256": "892fc36052eb3e1c",
         "len": 2
        }
       ],
@@ -418,8 +418,8 @@
       [
        412316860417,
        {
-        "$bytes_sha256": "594ebb3529b48594",
-        "len": 110
+        "$bytes_sha256": "c9b665afd501c8ef",
+        "len": 97
        }
       ]
      ]
@@ -454,7 +454,7 @@
       [
        4,
        {
-        "$bytes_sha256": "9d1e0e2d9459d065",
+        "$bytes_sha256": "ef6cbd2161eaea79",
         "len": 1
        }
       ]
@@ -636,7 +636,7 @@
      "rows": [
       [
        "desktop:parity-repair",
-       "Sandboxed tool-call repair test",
+       "Sandboxed Tool Call Repair Test",
        "<time>"
       ]
      ]
@@ -1069,8 +1069,8 @@
        "ace59500b5eb5a30",
        "prose",
        0,
-       82,
-       "The file `42` contains the following text:\n```\nthe answer file says: forty-two\n```",
+       72,
+       "The file `42` contains the text:\n```\nthe answer file says: forty-two\n```",
        "agent",
        "beacon",
        null
@@ -1828,7 +1828,7 @@
          "stop_reason": "stop"
         }
        },
-       3248,
+       3249,
        22,
        0,
        "desktop:parity-repair",
@@ -1855,8 +1855,8 @@
          "stop_reason": "stop"
         }
        },
-       3298,
-       23,
+       3299,
+       22,
        1,
        "desktop:parity-repair",
        "qwen2.5:7b-instruct",
@@ -1888,7 +1888,7 @@
        "desktop:parity-repair",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       161,
+       15,
        null,
        "<node>",
        "local",
@@ -1923,7 +1923,9 @@
       "repair_kind",
       "raw_before_repair",
       "retry_index",
-      "result_summary"
+      "result_summary",
+      "acting_agent",
+      "delegated_by"
      ],
      "rows": [
       [
@@ -2001,7 +2003,9 @@
         }
        },
        0,
-       "     1\tthe answer file says: forty-two"
+       "     1\tthe answer file says: forty-two",
+       null,
+       null
       ],
       [
        "<uuid:33>",
@@ -2023,6 +2027,8 @@
        "<node>",
        "<turn:1>",
        0,
+       null,
+       null,
        null,
        null,
        null,
@@ -2134,8 +2140,8 @@
        "<time>",
        "<time>",
        2,
-       6546,
-       45,
+       6548,
+       44,
        {
         "$json": [
          "qwen2.5:7b-instruct"

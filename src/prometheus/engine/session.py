@@ -250,7 +250,7 @@ class ChatSession:
         "_lcm_engine", "_compaction_tasks",
         "_lcm_persisted_len", "_lcm_persisted_ahead",
         "_turn_index_offset", "_turn_index_anchored",
-        "_cleared",
+        "_cleared", "_bot_budget_meter_factory",
     )
 
     def __init__(
@@ -258,6 +258,7 @@ class ChatSession:
         session_id: str,
         *,
         lcm_engine: object | None = None,
+        bot_budget_meter_factory: object | None = None,
     ) -> None:
         self.session_id = session_id
         self.messages: list[ConversationMessage] = []
@@ -300,6 +301,7 @@ class ChatSession:
         # intentionally cleared session for a cold restart and resurrect the
         # durable tail on the very next turn.
         self._cleared: bool = False
+        self._bot_budget_meter_factory = bot_budget_meter_factory
 
     # ------------------------------------------------------------------
     # SPRINT-2 WS1 — /steer and /queue plumbing
@@ -505,7 +507,43 @@ class ChatSession:
     async def _run_lcm_compaction(self) -> None:
         try:
             log.info("LCM maybe_compact check for %s", self.session_id)
-            result = await self._lcm_engine.maybe_compact(self.session_id)
+            from contextlib import nullcontext
+
+            from prometheus.engine.tool_context import (
+                active_bot_budget_meter,
+                active_bot_id,
+                bot_budget_meter_context,
+                bot_run_context,
+            )
+            from prometheus.memory.session_kind import bot_id_from_session, is_bot_session
+
+            bot_ctx_cm: object = nullcontext()
+            meter_cm: object = nullcontext()
+            if is_bot_session(self.session_id):
+                bid = bot_id_from_session(self.session_id)
+                if bid is None:
+                    log.warning(
+                        "LCM compaction refused for %s: malformed bot session id",
+                        self.session_id,
+                    )
+                    return
+                bound = active_bot_budget_meter()
+                bound_bot = getattr(bound, "bot_id", None) if bound is not None else None
+                if bound is None or bound_bot != bid:
+                    factory = self._bot_budget_meter_factory
+                    meter = factory(bid) if callable(factory) else None
+                    meter_bot = getattr(meter, "bot_id", None) if meter is not None else None
+                    if meter is None or meter_bot != bid:
+                        log.warning(
+                            "LCM compaction refused for %s: matching bot budget meter unavailable",
+                            self.session_id,
+                        )
+                        return
+                    if active_bot_id() != bid:
+                        bot_ctx_cm = bot_run_context(bid, unattended=True)
+                    meter_cm = bot_budget_meter_context(meter)
+            with bot_ctx_cm, meter_cm:  # type: ignore[union-attr]
+                result = await self._lcm_engine.maybe_compact(self.session_id)
             if result is not None:
                 log.info(
                     "LCM compaction ran for %s: %s", self.session_id, result
@@ -919,6 +957,9 @@ class ChatSession:
         """
         self._lcm_engine = engine
 
+    def set_bot_budget_meter_factory(self, factory: object | None) -> None:
+        self._bot_budget_meter_factory = factory
+
     @property
     def lcm_engine(self) -> object | None:
         """The wired LCM engine, or None for an ephemeral session. Read-only
@@ -995,6 +1036,10 @@ class SessionManager:
         # on a still-cold session right after a restart also suppresses
         # rehydrate_if_cold() on the next turn.
         self._cleared_sessions: set[str] = set()
+        # Optional lazy factory ``(bot_id: str) -> meter | None`` wired by bots_routes so
+        # background LCM compaction on ``bot:*`` sessions always meters against that bot's
+        # daily spend ledger and cap (zero boot import from prometheus.bots).
+        self.bot_budget_meter_factory: object | None = None
 
     def _effective_lcm_engine(self, session_id: str) -> object | None:
         """The engine this session may persist through — ``None`` if ephemeral.
@@ -1020,11 +1065,14 @@ class SessionManager:
         session = self._sessions.get(session_id)
         if session is None:
             session = ChatSession(
-                session_id, lcm_engine=self._effective_lcm_engine(session_id)
+                session_id,
+                lcm_engine=self._effective_lcm_engine(session_id),
+                bot_budget_meter_factory=self.bot_budget_meter_factory,
             )
             self._sessions[session_id] = session
         else:
             session.set_lcm_engine(self._effective_lcm_engine(session_id))
+            session.set_bot_budget_meter_factory(self.bot_budget_meter_factory)
         return session
 
     def rehydrate_if_cold(self, session_id: str) -> int:

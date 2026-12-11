@@ -76,6 +76,15 @@ class Approver:
             return self.kind
         return f"{self.kind}:{self.id}"
 
+    @property
+    def answered_on(self) -> str:
+        """Human-friendly surface name for 'Answered on …' UI notices."""
+        if self.kind in CHAT_KINDS:
+            return self.kind.capitalize()
+        if self.name:
+            return self.name
+        return self.label
+
     def to_record(self) -> dict[str, str]:
         """Plain data for a signal payload, a WS frame and prometheus.yaml —
         never the dataclass, which neither ``json.dumps`` nor ``yaml.dump``
