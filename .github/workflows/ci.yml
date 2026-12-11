@@ -216,9 +216,22 @@ jobs:
         # is listed), so --no-deps --disable-pip checks those exact versions
         # without resolving or installing ~200 packages; markers are evaluated
         # for this runner (Linux, the deploy platform).
+        #
+        # IGNORED HERE ONLY (2026-12-10): four orjson advisories with no fixed
+        # release (3.13.0, the latest, is affected too), so no lock move can
+        # clear them. orjson is reached only through arize-phoenix in the
+        # `evals` extra; Prometheus never imports it, and `evals` is not a
+        # deploy extra, so the deploy gate (scripts/deploy.sh G2) never installs
+        # it and stays strict. Only these four IDs are ignored; any other
+        # advisory, in orjson or elsewhere, still fails this step.
+        # Remove when orjson ships a fix: bump the lock and drop these flags.
+        #   PYSEC-2026-4403 (GHSA-8w9h-qcf8-jg86)  PYSEC-2026-4404 (GHSA-gxwc-9pfr-x84p)
+        #   PYSEC-2026-4405 (GHSA-xx49-6mph-j9xm)  PYSEC-2026-4406 (GHSA-x24x-6cph-g679)
         run: |
           uv export --format requirements-txt --no-hashes --no-emit-project --all-extras > /tmp/requirements-audit.txt
-          uv run pip-audit -r /tmp/requirements-audit.txt --no-deps --disable-pip --progress-spinner off
+          uv run pip-audit -r /tmp/requirements-audit.txt --no-deps --disable-pip --progress-spinner off \
+            --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
 
       - name: A stock Mac installs from wheels (no compiler)
         # `pip install oara-prometheus` on a Mac with no Apple command line tools must not compile anything, on the
