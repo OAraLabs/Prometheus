@@ -71,6 +71,9 @@ def _computer_frame_kinds() -> tuple[str, ...]:
 # application-private range; 4401 mirrors HTTP 401 for "unauthorized". Beacon
 # and the static UI key their auth-failure UX off this exact code.
 WS_CLOSE_UNAUTHORIZED = 4401
+# A handshake from a web page that web.cors does not allow (4403 mirrors HTTP 403). A native client sends no
+# Origin and never meets this.
+WS_CLOSE_ORIGIN_REFUSED = 4403
 
 # How long a freshly-connected socket has to send its auth frame before the
 # server closes it. Short enough that an idle/probing connection can't sit
@@ -120,6 +123,26 @@ def _install_auth_frame_filter() -> None:
 def _reject_clock() -> float:
     """The rejection-log clock (patchable in tests)."""
     return time.time()
+
+
+def _handshake_origin(ws: Any) -> str | None:
+    """The handshake's Origin header exactly as sent (``""`` for an empty one), or None when there is none.
+
+    Never truncated and never normalised: the decision on it is made on what the browser sent. Unreadable
+    headers read as an empty Origin, which is refused (fail closed).
+    """
+    try:
+        request = getattr(ws, "request", None)
+        headers = getattr(request, "headers", None) or getattr(ws, "request_headers", None)
+        if headers is None:
+            return None
+        values = headers.get_all("Origin") if hasattr(headers, "get_all") else [headers.get("Origin")]
+        values = [v for v in values if v is not None]
+    except Exception:  # noqa: BLE001
+        return ""
+    if not values:
+        return None
+    return str(values[0]) if len(values) == 1 else ""
 
 
 def _handshake_header(ws: Any, name: str, limit: int = 80) -> str | None:
@@ -294,6 +317,7 @@ class WebSocketBridge:
         # the REST middleware, so revocation and last_seen agree). None =>
         # only the global token authenticates, exactly as before.
         self._device_store = device_store
+        self._cors: Any = None  # the web.cors allow-list, built on first use (_cors_policy)
         # websocket -> DeviceIdentity, recorded at auth. Piece 2's per-device
         # "has a live WS client" check reads this; without it a push fan-out
         # can only ask "is ANY client connected", and a desktop being open
@@ -841,6 +865,28 @@ class WebSocketBridge:
                 server.close()
                 await server.wait_closed()
 
+    def _is_own_ui_origin(self, websocket: Any, origin: str) -> bool:
+        from prometheus.web.cors import own_ui_origin
+
+        local_ip = None
+        try:
+            addr = getattr(websocket, "local_address", None)
+            local_ip = str(addr[0]) if addr else None
+        except Exception:  # noqa: BLE001
+            local_ip = None
+        return own_ui_origin(origin, self.config, local_ip=local_ip)
+
+    def _cors_policy(self) -> Any:
+        """The web.cors allow-list, built once from this bridge's config (the REST layer's rule, the same module)."""
+        policy = getattr(self, "_cors", None)
+        if policy is None:
+            from prometheus.web.cors import CorsPolicy
+
+            store = self._device_store
+            registered = getattr(store, "uploader_extension_ids", None)
+            policy = self._cors = CorsPolicy.from_config(self.config, registered_extension_ids=registered)
+        return policy
+
     async def _handler(self, websocket: Any) -> None:
         """Handle a single WebSocket client connection.
 
@@ -851,6 +897,26 @@ class WebSocketBridge:
         zero frames before the 4401 close. (See the Phase-0 survey: a browser
         client exists and cannot set an upgrade header, so auth is in-band.)
         """
+        # A web page may not drive the bridge or the /acp gateway, with auth on or off (with auth off there is no
+        # first frame to stop it): a handshake that carries an Origin is let through only when web.cors allows that
+        # origin. No Origin (Beacon's main process, iOS, the CLI, the `prometheus acp` editor shim) is unchanged;
+        # `null` and an unlisted page are refused. An extension origin is never allowed here: its one route is the
+        # REST upload. The page the daemon itself serves (the dashboard on web.api_port) is let in without being
+        # listed (web/cors.own_ui_origin).
+        # /acp is for the `prometheus acp` editor shim, which sends no Origin: ANY Origin there is refused, a
+        # listed one and the daemon's own dashboard included.
+        origin = _handshake_origin(websocket)
+        if origin is not None and (
+            self._is_acp_path(websocket)
+            or not (self._cors_policy().allows(origin, "/ws") or self._is_own_ui_origin(websocket, origin))
+        ):
+            logger.warning("refused a WebSocket handshake from a web page: Origin %r is not allowed on this path",
+                           origin[:100])
+            try:
+                await websocket.close(code=WS_CLOSE_ORIGIN_REFUSED, reason="origin not allowed")
+            except Exception:  # noqa: BLE001 - the peer is gone either way
+                pass
+            return
         if self._is_acp_path(websocket):
             await self._acp_handler(websocket)
             return

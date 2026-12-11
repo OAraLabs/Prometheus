@@ -472,11 +472,26 @@ def create_app(
     # extension, which has no WS client. Capped separately.
     _MAX_RECORDING_BODY_BYTES = 32 * 1024 * 1024
     _RECORDING_UPLOAD_PATH = "/api/learning/live-upload"
+
+    def _refuse_browser(request: Request) -> JSONResponse | None:
+        """A 400 for a request from a web page (it carries an Origin), as /api/restart does; None otherwise.
+
+        For the routes a page must never drive, whatever credential or none it carries: a form POST with no body
+        is a "simple" request, so the browser sends it without a preflight and the CORS layer never sees it.
+        """
+        if request.headers.get("origin") is None:
+            return None
+        return JSONResponse(status_code=400, content={
+            "error": "browser_not_allowed",
+            "detail": "this is the owner's to do from an app, not from a web page (the request carried an "
+                      "Origin header)"})
     # A chat project's reference file (PUT /api/chat-projects/{id}/files/{name}): up to 20 MB, read by the route with a
     # running count, so a chunked body is cut off too. Exactly that route shape, PUT only.
     _MAX_PROJECT_FILE_BYTES = 20 * 1024 * 1024
     import re as _re
     _PROJECT_FILE_PATH = _re.compile(r"^/api/chat-projects/[^/]+/files/[^/]+$")
+    # A skill draft's accept or reject: the owner's to do from an app, never from a web page.
+    _DRAFT_DECISION_PATH = _re.compile(r"^/api/learning/skill-drafts/.+/(?:accept|reject)$")
 
     @app.middleware("http")
     async def _check_bearer_token(request: Request, call_next):
@@ -518,16 +533,30 @@ def create_app(
             return await call_next(request)
         # CORS preflight (OPTIONS with Origin + Access-Control-Request-Method): browsers never attach
         # Authorization to preflights, so forward directly to CORSMiddleware (which short-circuits and
-        # never invokes a route handler) — except for browser-refused routes (public routes and
-        # POST /api/restart), which must never answer a preflight with Access-Control-* headers.
+        # never invokes a route handler; it answers only origins web.cors allows for this path) — except
+        # for the routes a web page may never drive, which must never answer a preflight with
+        # Access-Control-* headers: public routes, POST /api/restart, a draft's accept/reject, and the
+        # recording upload from anything but a registered extension.
         if (
             request.method == "OPTIONS"
             and request.headers.get("origin") is not None
             and "access-control-request-method" in request.headers
         ):
+            pre_origin = request.headers.get("origin") or ""
             req_method = request.headers.get("access-control-request-method", "").strip().upper()
             effective = "GET" if req_method == "HEAD" else req_method
-            if is_public_route(effective, path) or (req_method == "POST" and path == "/api/restart"):
+            # The same route under another spelling (a trailing or doubled slash) is refused the same way.
+            same = _re.sub(r"/{2,}", "/", path)
+            if len(same) > 1 and same.endswith("/"):
+                same = same[:-1]
+            if (
+                is_public_route(effective, path)
+                or (req_method == "POST" and same == "/api/restart")
+                or _DRAFT_DECISION_PATH.match(same) is not None
+                or (same == _RECORDING_UPLOAD_PATH
+                    and not (pre_origin.startswith("chrome-extension://")
+                             and _cors_policy.allows(pre_origin, _RECORDING_UPLOAD_PATH)))
+            ):
                 return JSONResponse(status_code=400, content={
                     "error": "browser_not_allowed",
                     "detail": "this route is for the app on this Mac, not for a web page"})
@@ -5194,6 +5223,7 @@ def create_app(
     _MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024
     _MAX_SCREENSHOTS = 100
     _live_recorder_cache: dict[str, Any] = {}
+    _uploads_in_flight = [0]   # recordings being processed now: they count against max_pending_drafts
 
     def _live_recorder_service():
         """Build (once) the LiveRecorderService from daemon state + config."""
@@ -5252,6 +5282,14 @@ def create_app(
 
     @app.post("/api/learning/live-upload")
     async def live_upload(request: Request):
+        # A web page may not upload (a multipart POST is a "simple" request: no preflight, so the CORS layer
+        # never gets a say). The one browser origin that may is a registered extension.
+        origin = request.headers.get("origin")
+        if origin is not None and not (origin.startswith("chrome-extension://")
+                                       and _cors_policy.allows(origin, _RECORDING_UPLOAD_PATH)):
+            return JSONResponse(status_code=400, content={
+                "error": "browser_not_allowed",
+                "detail": "a recording is uploaded by the recorder extension, not by a web page"})
         cfg = app.state.config if isinstance(app.state.config, dict) else {}
         lr_cfg = (cfg.get("learning", {}) or {}).get("live_recorder", {}) or {}
         if not lr_cfg.get("enabled", True):
@@ -5259,7 +5297,30 @@ def create_app(
                 status_code=503,
                 content={"error": "live recorder disabled (learning.live_recorder.enabled: false)"},
             )
+        # Drafts wait for the owner; a leaked upload credential must not be able to fill the disk with them. The
+        # slot is reserved here, before any await, so simultaneous uploads count each other: waiting drafts plus
+        # uploads still being processed may not pass the cap.
+        # Always capped: a value that is not a positive whole number falls back to 25 (said in the log), so a typo
+        # never turns the cap off.
+        max_pending = lr_cfg.get("max_pending_drafts", 25)
+        if not (isinstance(max_pending, int) and not isinstance(max_pending, bool) and max_pending > 0):
+            logger.warning("learning.live_recorder.max_pending_drafts=%r is not a positive whole number; using 25",
+                           max_pending)
+            max_pending = 25
+        waiting = [d for d in _skill_draft_store().list() if d.get("source") == "record_a_skill"]
+        if len(waiting) + _uploads_in_flight[0] >= max_pending:
+            return JSONResponse(status_code=429, content={
+                "error": "too_many_drafts",
+                "detail": f"{len(waiting)} recordings are waiting for the owner "
+                          f"({_uploads_in_flight[0]} more arriving); accept or reject some before uploading "
+                          f"more (learning.live_recorder.max_pending_drafts: {max_pending})"})
+        _uploads_in_flight[0] += 1
+        try:
+            return await _live_upload_body(request)
+        finally:
+            _uploads_in_flight[0] -= 1
 
+    async def _live_upload_body(request: Request):
         try:
             form = await request.form()
         except Exception as exc:  # noqa: BLE001 — malformed multipart, missing python-multipart
@@ -5316,6 +5377,10 @@ def create_app(
             result = await _live_recorder_service().handle_upload(events, metadata, screenshots)
         except Exception as exc:  # noqa: BLE001 — surface, never 500-with-traceback
             _lr_log.warning("live recorder: upload processing failed", exc_info=True)
+            who = getattr(request.state, "device_identity", None)
+            if who is not None and getattr(who, "upload_only", False):
+                # The extension's credential learns nothing of the daemon's internals; the log has the cause.
+                return JSONResponse(status_code=502, content={"error": "processing failed"})
             return JSONResponse(status_code=502, content={"error": f"processing failed: {exc}"})
 
         if result.get("status") == "draft":
@@ -5466,7 +5531,9 @@ def create_app(
         return {"draft": sidecar, "content": content}
 
     @app.post("/api/learning/skill-drafts/{draft_id}/accept")
-    async def accept_skill_draft(draft_id: str, body: dict | None = None):
+    async def accept_skill_draft(request: Request, draft_id: str, body: dict | None = None):
+        if (refused := _refuse_browser(request)) is not None:
+            return refused
         store = _skill_draft_store()
         try:
             content, sidecar = store.get(draft_id)
@@ -5550,9 +5617,12 @@ def create_app(
                 "replaced": replaced_out}
 
     @app.post("/api/learning/skill-drafts/{draft_id}/reject")
-    async def reject_skill_draft(draft_id: str):
+    async def reject_skill_draft(request: Request, draft_id: str):
+        if (refused := _refuse_browser(request)) is not None:
+            return refused
         store = _skill_draft_store()
         try:
+            _, sidecar = store.get(draft_id)
             store.reject(draft_id)
         except ValueError:
             return JSONResponse(
@@ -5560,6 +5630,14 @@ def create_app(
             )
         except KeyError:
             return JSONResponse(status_code=404, content={"error": f"unknown draft: {draft_id}"})
+        # A rejected recording's archive (up to ~32 MB) goes too: only waiting drafts count against the cap, so
+        # otherwise every cleared queue would leave its recordings behind.
+        provenance = sidecar.get("provenance")
+        if sidecar.get("source") == "record_a_skill" and isinstance(provenance, dict):
+            try:
+                _live_recorder_service().discard_archive(provenance.get("recording_id"))
+            except Exception:  # noqa: BLE001 - the draft is already rejected; a stray archive is not an error
+                logger.warning("could not remove the archive of rejected draft %s", draft_id, exc_info=True)
         await _emit_draft_signal("skill_draft_rejected", {"draft_id": draft_id})
         return {"status": "rejected", "draft_id": draft_id}
 
