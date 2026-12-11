@@ -4,7 +4,7 @@
 
 [![GitHub stars](https://img.shields.io/github/stars/OAraLabs/Prometheus?style=social)](https://github.com/OAraLabs/Prometheus/stargazers)
 
-**A fire you own doesn't go out.**\
+**Your local-first agent.**\
 Not a local model. A local agent.
 
 Pre-1.0 · known limits: [oara.ai/docs/limits/](https://oara.ai/docs/limits/)
