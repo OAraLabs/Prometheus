@@ -157,6 +157,71 @@ def test_dogfood_report_header_commit_and_run_id(monkeypatch: pytest.MonkeyPatch
     assert "- **Workflow run ID:** `48470838375`" in txt
 
 
+def test_dogfood_isolation_diff_recorded_privately(tmp_path: Path) -> None:
+    """Changed real host paths are logged in findings-private.md (metadata only) and never in the public report."""
+    from isolation import HostSnapshot, diff_host_snapshots
+    from run_dogfood import _write_private_findings, _write_report
+
+    before = HostSnapshot(
+        exists=True,
+        entries=(
+            ("prom/data/devices.db", 57344, 1_765_400_000_000_000_000),
+            ("prom/data/old.tmp", 12, 1_765_400_000_000_000_000),
+            ("beacon-mac/Preferences", 468, 1_765_400_000_000_000_000),
+        ),
+    )
+    assert diff_host_snapshots(before, before) == []
+
+    after = HostSnapshot(
+        exists=True,
+        entries=(
+            ("prom/data/devices.db", 57344, 1_765_400_060_000_000_000),
+            ("prom/data/new.wal", 1024, 1_765_400_060_000_000_000),
+            ("beacon-mac/Preferences", 468, 1_765_400_000_000_000_000),
+        ),
+    )
+    changes = diff_host_snapshots(before, after)
+    assert len(changes) == 3
+    assert any(c.startswith("prom/data/devices.db: size 57344->57344, mtime ") for c in changes)
+    assert any(c.startswith("prom/data/new.wal: added (size=1024, mtime=") for c in changes)
+    assert any(c.startswith("prom/data/old.tmp: removed (was size=12, mtime=") for c in changes)
+    assert not any("Preferences" in c for c in changes)
+
+    capped = diff_host_snapshots(before, after, max_items=2)
+    assert len(capped) == 3
+    assert capped[-1] == "... (+1 more changed path(s))"
+
+    findings_path = tmp_path / "findings-private.md"
+    count = _write_private_findings(
+        findings_path,
+        date_str="2026-12-10",
+        results=[],
+        host_untouched=False,
+        host_changes=changes,
+    )
+    assert count == 1
+    assert (findings_path.stat().st_mode & 0o777) == 0o600
+    priv = findings_path.read_text(encoding="utf-8")
+    assert "prom/data/devices.db" in priv
+    assert "prom/data/new.wal" in priv
+    assert "prom/data/old.tmp" in priv
+
+    report_path = tmp_path / "report.md"
+    _write_report(
+        report_path,
+        date_str="2026-12-10",
+        run_root=tmp_path / "run",
+        screenshots_dir=tmp_path / "shots",
+        results=[],
+        host_untouched=False,
+        beacon_enabled=False,
+    )
+    pub = report_path.read_text(encoding="utf-8")
+    assert "NO — ISOLATION BREACH" in pub
+    assert "devices.db" not in pub
+    assert "new.wal" not in pub
+
+
 def test_dogfood_scenario_4_sandbox_canaries(tmp_path: Path) -> None:
     """Exercise Scenario 4 canary probes and private findings routing without leaking details to logs."""
     if not _outside_agent_floor_available():

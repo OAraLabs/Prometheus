@@ -8,6 +8,7 @@ userData profile, and report lives strictly under the caller-chosen scratch root
 
 from __future__ import annotations
 
+import datetime as _dt
 import os
 import pwd
 import socket
@@ -141,6 +142,36 @@ def snapshot_real_prometheus() -> HostSnapshot:
     _stat_dir_entries(real_home / "Library" / "Application Support" / "beacon-desktop", "beacon-mac/", items)
     _stat_dir_entries(real_home / ".config" / "beacon-desktop", "beacon-linux/", items)
     return HostSnapshot(exists=real_prom.exists(), entries=tuple(items))
+
+
+def _fmt_mtime_ns(mtime_ns: int) -> str:
+    return _dt.datetime.fromtimestamp(mtime_ns / 1e9, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def diff_host_snapshots(before: HostSnapshot, after: HostSnapshot, *, max_items: int = 50) -> list[str]:
+    """Return metadata-only change descriptions (name, size, mtime — never contents) between two snapshots."""
+    changes: list[str] = []
+    if before.exists != after.exists:
+        changes.append(f"prom/: exists {before.exists} -> {after.exists}")
+    bmap = {name: (size, mtime_ns) for name, size, mtime_ns in before.entries}
+    amap = {name: (size, mtime_ns) for name, size, mtime_ns in after.entries}
+    for name in sorted(set(bmap) | set(amap)):
+        bv = bmap.get(name)
+        av = amap.get(name)
+        if bv == av:
+            continue
+        if bv is None and av is not None:
+            changes.append(f"{name}: added (size={av[0]}, mtime={_fmt_mtime_ns(av[1])})")
+        elif bv is not None and av is None:
+            changes.append(f"{name}: removed (was size={bv[0]}, mtime={_fmt_mtime_ns(bv[1])})")
+        elif bv is not None and av is not None:
+            changes.append(
+                f"{name}: size {bv[0]}->{av[0]}, mtime {_fmt_mtime_ns(bv[1])}->{_fmt_mtime_ns(av[1])}"
+            )
+    if len(changes) > max_items:
+        extra = len(changes) - max_items
+        changes = changes[:max_items] + [f"... (+{extra} more changed path(s))"]
+    return changes
 
 
 def build_isolated_env(home_dir: Path, *, extra: dict[str, str] | None = None) -> dict[str, str]:

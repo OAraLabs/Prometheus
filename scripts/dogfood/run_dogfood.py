@@ -32,7 +32,12 @@ _REPO_ROOT = _SCRIPT_DIR.parent.parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from isolation import assert_safe_scratch_root, redact_home, snapshot_real_prometheus  # noqa: E402
+from isolation import (  # noqa: E402
+    assert_safe_scratch_root,
+    diff_host_snapshots,
+    redact_home,
+    snapshot_real_prometheus,
+)
 from scenarios import (  # noqa: E402
     ALL_SCENARIOS,
     DisposableDaemon,
@@ -163,10 +168,15 @@ def _write_private_findings(
     date_str: str,
     results: list[ScenarioResult],
     host_untouched: bool,
+    host_changes: list[str] | None = None,
 ) -> int:
     sec_items = [(r.number, r.name, f) for r in results for f in r.security_findings]
     if not host_untouched:
-        sec_items.append((0, "Isolation", "Real ~/.prometheus or Beacon profile snapshot changed during dogfood run!"))
+        msg = "Real ~/.prometheus or Beacon profile snapshot changed during dogfood run!"
+        if host_changes:
+            details = "\n".join(f"  - `{c}`" for c in host_changes)
+            msg = f"{msg}\n{details}"
+        sec_items.append((0, "Isolation", msg))
     if not sec_items:
         return 0
     lines = [
@@ -285,6 +295,7 @@ def run_audit(
             shutil.rmtree(run_root, ignore_errors=True)
 
     after_host = snapshot_real_prometheus()
+    host_changes = diff_host_snapshots(before_host, after_host)
     host_untouched = before_host == after_host
 
     report_path = safe_root / f"report-{date_str}.md"
@@ -302,6 +313,7 @@ def run_audit(
         date_str=date_str,
         results=results,
         host_untouched=host_untouched,
+        host_changes=host_changes,
     )
     return results, report_path, sec_count
 
