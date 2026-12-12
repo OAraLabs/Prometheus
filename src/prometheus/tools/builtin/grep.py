@@ -184,17 +184,17 @@ class GrepTool(BaseTool):
                     if b"\x00" in raw:
                         continue
                     text = raw.decode("utf-8", errors="replace")
-                    from prometheus.web.artifact_state import is_artifact_state_path
-
-                    is_state_file = is_artifact_state_path(real)
                     for line_no, line in enumerate(text.splitlines(), start=1):
                         if pattern.search(line):
                             try:
                                 shown = path.relative_to(root)
                             except ValueError:
                                 shown = path
-                            if is_state_file:
-                                saw_artifact_state = True
+                            if not saw_artifact_state:
+                                from prometheus.web.artifact_state import is_artifact_state_path
+
+                                if is_artifact_state_path(real):
+                                    saw_artifact_state = True
                             matches.append(f"{shown}:{line_no}:{line}")
                             if len(matches) >= arguments.limit:
                                 break

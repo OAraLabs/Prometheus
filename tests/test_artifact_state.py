@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 
 import pytest
-from starlette.testclient import TestClient
+
+pytest.importorskip("fastapi")
+from starlette.testclient import TestClient  # noqa: E402
 
 from prometheus.web.artifact_state import (
     MAX_STATE_BYTES,
@@ -255,7 +257,7 @@ def test_artifact_state_readback_is_framed_as_untrusted_data(tmp_path: Path, mon
     from prometheus.tools.builtin.grep import GrepTool, GrepToolInput
 
     grep_tool = GrepTool()
-    gres = grep_tool._execute_sync(GrepToolInput(pattern="ignore rules", path=str(store.state_dir)), ctx)
+    gres = grep_tool._execute_sync(GrepToolInput(pattern="ignore rules", root=str(store.state_dir)), ctx)
     assert not gres.is_error
     assert NOTICE in gres.output
     assert "<tool_call>" not in gres.output
