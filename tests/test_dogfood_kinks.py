@@ -10,7 +10,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from prometheus.api.turn_errors import KIND_RATE_LIMIT, classify_turn_error
+from prometheus.api.turn_errors import (
+    KIND_AUTH,
+    KIND_BILLING,
+    KIND_RATE_LIMIT,
+    KIND_TIMEOUT,
+    classify_turn_error,
+)
 from prometheus.cli.doctor import check_bash_floors
 from prometheus.infra.doctor import Doctor
 from prometheus.permissions import confinement as C
@@ -139,18 +145,98 @@ def test_post_chat_maps_upstream_429_to_http_429_and_redacts_query_keys(
     assert r.status_code == 429
     assert r.headers.get("retry-after") == "15"
     body = r.json()
+    assert set(body).issuperset({"error", "kind", "provider", "hint", "retry_after"})
     assert body["kind"] == KIND_RATE_LIMIT
     assert body["provider"] == "glm"
     assert body["retry_after"] == "15"
+    assert "?key=" not in body["error"]
     assert "LEAK_ME_NOT" not in str(body)
 
 
+def test_post_chat_maps_upstream_401_to_http_502_with_kind_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Upstream 401 must NEVER become HTTP 401 — Beacon reads 401 as a bad Prometheus token."""
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path))
+
+    class _UpstreamAuthErrorLoop:
+        async def run_async(self, **kwargs):
+            req = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models?key=SECRET_KEY")
+            resp = httpx.Response(401, request=req, json={"error": {"message": "API key not valid"}})
+            raise httpx.HTTPStatusError(
+                "Client error '401 Unauthorized' for url 'https://generativelanguage.googleapis.com/v1beta/models?key=SECRET_KEY'",
+                request=req,
+                response=resp,
+            )
+
+    app = create_app(
+        {},
+        session_mgr=SessionManager(),
+        skill_registry=SkillRegistry(),
+        agent_loop=_UpstreamAuthErrorLoop(),
+    )
+    app.state.ws_bridge = SimpleNamespace(loop_context=SimpleNamespace(system_prompt="sys"))
+    client = TestClient(app)
+
+    r = client.post("/api/chat", json={"session_id": "s-401", "content": "hello"})
+    assert r.status_code == 502
+    body = r.json()
+    assert set(body) == {"error", "kind", "provider", "hint"}
+    assert body["kind"] == KIND_AUTH
+    assert body["provider"] == "gemini"
+    assert "?key=" not in body["error"]
+    assert "SECRET_KEY" not in str(body)
+
+
+def test_post_chat_maps_upstream_timeout_to_504_and_billing_to_502(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path))
+
+    class _TimeoutLoop:
+        async def run_async(self, **kwargs):
+            req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+            raise httpx.ReadTimeout("timed out", request=req)
+
+    app_to = create_app(
+        {},
+        session_mgr=SessionManager(),
+        skill_registry=SkillRegistry(),
+        agent_loop=_TimeoutLoop(),
+    )
+    app_to.state.ws_bridge = SimpleNamespace(loop_context=SimpleNamespace(system_prompt="sys"))
+    r_to = TestClient(app_to).post("/api/chat", json={"session_id": "s-to", "content": "hello"})
+    assert r_to.status_code == 504
+    assert r_to.json()["kind"] == KIND_TIMEOUT
+
+    class _BillingLoop:
+        async def run_async(self, **kwargs):
+            req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+            resp = httpx.Response(400, request=req, json={"error": {"message": "Your credit balance is too low"}})
+            raise httpx.HTTPStatusError("400 Bad Request", request=req, response=resp)
+
+    app_bill = create_app(
+        {},
+        session_mgr=SessionManager(),
+        skill_registry=SkillRegistry(),
+        agent_loop=_BillingLoop(),
+    )
+    app_bill.state.ws_bridge = SimpleNamespace(loop_context=SimpleNamespace(system_prompt="sys"))
+    r_bill = TestClient(app_bill).post("/api/chat", json={"session_id": "s-bill", "content": "hello"})
+    assert r_bill.status_code == 502
+    assert r_bill.json()["kind"] == KIND_BILLING
+
+
 # ---------------------------------------------------------------------------
-# DOGFOOD-010: GET /api/status exposes capabilities (video_ingest, coding, browser)
+# DOGFOOD-010: GET /api/status exposes capabilities (operator-only)
 # ---------------------------------------------------------------------------
 
 
-def test_status_exposes_runtime_capabilities(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_status_exposes_runtime_capabilities_for_operator_and_omits_for_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prometheus.config.device_store import DeviceStore
+
     monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path))
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "playwright" else object())
 
@@ -165,18 +251,29 @@ def test_status_exposes_runtime_capabilities(tmp_path: Path, monkeypatch: pytest
     }
 
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "playwright" else None)
-    app_on = create_app({
-        "learning": {"video_ingest": {"enabled": True}},
-        "coding": {"enabled": True},
-    })
+    store = DeviceStore(tmp_path / "devices.db")
+    scoped_token = store.mint(name="relay", platform="ios")["token"]
+    app_on = create_app(
+        {
+            "learning": {"video_ingest": {"enabled": True}},
+            "coding": {"enabled": True},
+            "web": {"api_token": "operator-secret-token"},
+        },
+        device_store=store,
+    )
+
     c_on = TestClient(app_on)
-    r_on = c_on.get("/api/status")
-    assert r_on.status_code == 200
-    assert r_on.json()["capabilities"] == {
+    r_op = c_on.get("/api/status", headers={"Authorization": "Bearer operator-secret-token"})
+    assert r_op.status_code == 200
+    assert r_op.json()["capabilities"] == {
         "video_ingest": True,
         "coding": True,
         "browser": True,
     }
+
+    r_scoped = c_on.get("/api/status", headers={"Authorization": f"Bearer {scoped_token}"})
+    assert r_scoped.status_code == 403
+    assert "capabilities" not in r_scoped.json()
 
 
 # ---------------------------------------------------------------------------
