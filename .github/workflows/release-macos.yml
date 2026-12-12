@@ -254,7 +254,9 @@ jobs:
             dist/macos/prometheus-mac.json
 
       # Draft only, and never into a release a person has already published: its files are what people
-      # downloaded.
+      # downloaded. Never `gh release create ... || true` — GitHub allows duplicate drafts for the same
+      # tag, which leaves an empty second draft behind. `attach_draft_release.py` reuses the existing
+      # draft (or refuses if >1 exist or the tag is already published) and verifies every asset landed.
       - name: Attach to the draft GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.mode == 'notarized'
         shell: bash
@@ -264,18 +266,12 @@ jobs:
         run: |
           set -euo pipefail
           [ -n "$ASSET" ] || { echo "::error title=No verified zip::the verify step named no asset."; exit 1; }
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+          python3 packaging/attach_draft_release.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" \
             --title "Prometheus $GITHUB_REF_NAME" \
             --notes "Draft release for $GITHUB_REF_NAME — publish manually after review." \
-            || true  # already exists: release.yml creates the same draft for this tag
-          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
-          if [ "$draft" != true ]; then
-            echo "::error title=$GITHUB_REF_NAME is already published::A published release's files are what people downloaded; assets are not replaced. Tag a new version."
-            exit 1
-          fi
-          gh release upload "$GITHUB_REF_NAME" \
-            "dist/macos/$ASSET" dist/macos/Prometheus-mac-arm64.zip dist/macos/prometheus-mac.json \
-            --clobber
+            "dist/macos/$ASSET" dist/macos/Prometheus-mac-arm64.zip dist/macos/prometheus-mac.json
 
       # The import step removes it as soon as it is read; this is for a run that stopped before that line.
       - name: Delete the decoded .p12
