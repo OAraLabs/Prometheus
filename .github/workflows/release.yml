@@ -54,6 +54,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 # No workflow-level `permissions:` block. Each job declares exactly what it
 # needs — the split is the point, and a workflow-level grant would hand the
 # floor to both jobs and quietly undo it.
@@ -62,7 +66,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      # Needed by the draft-Release step below (`gh release create/upload`).
+      # Needed by the draft-Release step below (`packaging/attach_draft_release.py`).
       # NOT `id-token`: this job runs repository code and must not be able to
       # mint a PyPI token. See the two-jobs note above.
       contents: write
@@ -147,16 +151,25 @@ jobs:
         with:
           name: python-dist
           path: dist/*
+      # Draft only, single-draft enforced: reuse the existing draft for this tag (never
+      # `gh release create ... || true`, which silently spawns a second empty draft on GitHub),
+      # refuse if duplicate drafts or a published release exist, and verify every asset landed.
       - name: Attach to a draft GitHub Release (tag pushes only)
         if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          [ ${#files[@]} -gt 0 ] || { echo "::error::No distribution files found in dist/."; exit 1; }
+          python3 packaging/attach_draft_release.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$GITHUB_REF_NAME" \
             --title "Prometheus $GITHUB_REF_NAME" \
             --notes "Draft release for $GITHUB_REF_NAME — publish manually after review." \
-            || true  # already exists (e.g. re-run) → just upload
-          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            "${files[@]}"
 
   publish:
     needs: build
