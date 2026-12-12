@@ -309,6 +309,21 @@ DENIED_PATHS_DEFAULTS_SHIPPED: tuple[tuple[str, ...], ...] = (
      "/*/.prometheus/xai_oauth.json*",
      "/*/.prometheus/data/pause.json*",
      "/*/.config/prometheus"),
+    # + the MCP OAuth token store (mcp/oauth.py) and its temp side file; it sits in the floor too.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+     "/*/Library/Application Support/Prometheus/pairing",
+     "/*/.local/share/prometheus/pairing",
+     "/*/.prometheus/data/devices.db*",
+     "/*/.prometheus/data/cron_jobs.json*",
+     "/*/.prometheus/data/cron_history.jsonl*",
+     "/*/.prometheus/data/cron_undelivered.jsonl*",
+     "/*/.prometheus/data/cron_scheduler.pid*",
+     "/*/.prometheus/node",
+     "/*/.prometheus/data/mcp_servers.json*",
+     "/*/.prometheus/xai_oauth.json*",
+     "/*/.prometheus/data/pause.json*",
+     "/*/.config/prometheus",
+     "/*/.prometheus/data/mcp_oauth.json*"),
 )
 
 SHIPPED_DENIED_PATHS: tuple[str, ...] = DENIED_PATHS_DEFAULTS_SHIPPED[-1]

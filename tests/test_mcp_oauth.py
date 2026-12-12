@@ -16,7 +16,6 @@ from urllib.parse import parse_qs, urlparse
 import httpcore
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from prometheus.mcp.oauth import (
     McpOAuthError,
@@ -215,7 +214,9 @@ def _mock_oauth_transport(
     captured: dict[str, Any],
     pkce_methods: Any = ("S256",),
     issuer: str = "https://auth.example.com",
+    prm_resource: str = "https://mcp.example.com/mcp",
     token_endpoint: str = "https://auth.example.com/oauth/token",
+    revocation_endpoint: str | None = "https://auth.example.com/oauth/revoke",
     token_redirect: bool = False,
 ) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
@@ -229,7 +230,7 @@ def _mock_oauth_transport(
             return httpx.Response(
                 200,
                 json={
-                    "resource": "https://mcp.example.com/mcp",
+                    "resource": prm_resource,
                     "authorization_servers": ["https://auth.example.com"],
                 },
             )
@@ -240,12 +241,18 @@ def _mock_oauth_transport(
                 "token_endpoint": token_endpoint,
                 "registration_endpoint": "https://auth.example.com/oauth/register",
             }
+            if revocation_endpoint is not None:
+                meta["revocation_endpoint"] = revocation_endpoint
             if pkce_methods is not None:
                 meta["code_challenge_methods_supported"] = list(pkce_methods) if isinstance(pkce_methods, tuple) else pkce_methods
             return httpx.Response(200, json=meta)
         if url == "https://auth.example.com/oauth/register" and request.method == "POST":
             captured["register"] = json.loads(request.content.decode("utf-8"))
             return httpx.Response(201, json={"client_id": "dyn-client-123"})
+        if revocation_endpoint and url == revocation_endpoint and request.method == "POST":
+            form = parse_qs(request.content.decode("utf-8"))
+            captured.setdefault("revoke_calls", []).append({k: v[0] for k, v in form.items()})
+            return httpx.Response(200)
         if url == token_endpoint and request.method == "POST":
             if token_redirect:
                 return httpx.Response(302, headers={"Location": "https://evil.example.com/steal"})
@@ -348,6 +355,13 @@ async def test_rejects_missing_or_plain_pkce_issuer_mismatch_ssrf_and_redirects(
     with pytest.raises(McpOAuthError, match="issuer mismatch"):
         await mgr_iss.start("srv", "https://mcp.example.com/mcp", "http://127.0.0.1:41000/cb")
 
+    # Protected-resource metadata resource mismatch (RFC 9728 §3.3) refused (wrong origin and wrong path)
+    for bad_res in ("https://other.example.com/mcp", "https://mcp.example.com/other"):
+        t_res = _mock_oauth_transport(captured={}, prm_resource=bad_res)
+        mgr_res = McpOAuthManager(store, http_client_factory=lambda t_res=t_res: httpx.AsyncClient(transport=t_res))
+        with pytest.raises(McpOAuthError, match="RFC 9728"):
+            await mgr_res.start("srv", "https://mcp.example.com/mcp", "http://127.0.0.1:41000/cb")
+
     # Malicious token_endpoint pointing to cloud metadata IP refused
     t_ssrf = _mock_oauth_transport(captured={}, token_endpoint="https://169.254.169.254/token")
     mgr_ssrf = McpOAuthManager(store, http_client_factory=lambda: httpx.AsyncClient(transport=t_ssrf))
@@ -380,6 +394,7 @@ async def test_httpx_auth_origin_binding_401_refresh_and_concurrent_dedup(tmp_pa
             "client_id": "dyn-client-123",
             "issuer": "https://auth.example.com",
             "resource": "https://mcp.example.com/mcp",
+            "server_url": "https://mcp.example.com/mcp",
         },
     )
     mgr = McpOAuthManager(
@@ -431,11 +446,32 @@ async def test_httpx_auth_origin_binding_401_refresh_and_concurrent_dedup(tmp_pa
         await client.get("https://mcp.example.com/mcp", headers={"Authorization": "Bearer static-override"})
     assert seen_static == ["Bearer static-override"]
 
+    # Fail closed when stored record lacks resource or server_url
+    for incomplete_name, rec in (
+        ("no_res", {"access_token": "acc_orphan", "server_url": "https://mcp.example.com/mcp"}),
+        ("no_srv", {"access_token": "acc_orphan", "resource": "https://mcp.example.com/mcp"}),
+        ("mismatch", {"access_token": "acc_orphan", "resource": "https://mcp.example.com/mcp", "server_url": "https://other.example.com/mcp"}),
+    ):
+        store.upsert(incomplete_name, rec)
+        a = mgr.build_httpx_auth(incomplete_name)
+        assert a is not None
+        seen_fc: list[str] = []
+
+        def fc_handler(req: httpx.Request, out=seen_fc) -> httpx.Response:
+            out.append(req.headers.get("authorization", ""))
+            return httpx.Response(200)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fc_handler), auth=a) as client:
+            await client.get("https://mcp.example.com/mcp")
+        assert seen_fc == [""], incomplete_name
+
 
 # ── REST route integration & access control ─────────────────────────────────
 
 
 def test_mcp_oauth_rest_routes_access_control_url_patch_revocation_and_scrub(tmp_path: Path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
     from prometheus.config.device_store import DeviceStore
     from prometheus.web.server import create_app
 
@@ -513,12 +549,33 @@ def test_mcp_oauth_rest_routes_access_control_url_patch_revocation_and_scrub(tmp
     assert store.get("linear") is None
     assert res_patch.json()["server"]["oauth"]["status"] == "none"
 
-    # Re-seed & revoke explicitly via DELETE /oauth
-    store.upsert("linear", {"access_token": "tok_revoke_check"})
+    # Re-seed with revocation_endpoint & revoke explicitly via DELETE /oauth (RFC 7009)
+    store.upsert(
+        "linear",
+        {
+            "access_token": "tok_revoke_check",
+            "refresh_token": "ref_revoke_check",
+            "revocation_endpoint": "https://auth.example.com/oauth/revoke",
+            "client_id": "dyn-client-123",
+            "resource": "https://other.example.com/mcp",
+            "server_url": "https://other.example.com/mcp",
+        },
+    )
     res_rev = client.delete("/api/mcp/servers/linear/oauth", headers=hdrs)
     assert res_rev.status_code == 200
     assert res_rev.json()["removed"] is True
+    assert res_rev.json()["remote_revoked"] is True
     assert store.get("linear") is None
+    assert captured["revoke_calls"][-1]["token"] == "ref_revoke_check"
+    assert captured["revoke_calls"][-1]["token_type_hint"] == "refresh_token"
+
+    # Without revocation_endpoint -> deletes locally and tells the caller to also revoke at the provider
+    store.upsert("linear", {"access_token": "tok_local_only"})
+    res_rev2 = client.delete("/api/mcp/servers/linear/oauth", headers=hdrs)
+    assert res_rev2.status_code == 200
+    assert res_rev2.json()["removed"] is True
+    assert res_rev2.json()["remote_revoked"] is False
+    assert "provider" in res_rev2.json()["note"].lower()
 
     # Deleting the server also revokes stored OAuth tokens
     store.upsert("linear", {"access_token": "tok_cleanup_check"})
@@ -528,6 +585,8 @@ def test_mcp_oauth_rest_routes_access_control_url_patch_revocation_and_scrub(tmp
 
 
 def test_mcp_oauth_routes_respect_rest_management_disabled(tmp_path: Path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
     from prometheus.web.server import create_app
 
     monkeypatch.setattr("prometheus.config.paths.get_data_dir", lambda: tmp_path)
@@ -541,3 +600,70 @@ def test_mcp_oauth_routes_respect_rest_management_disabled(tmp_path: Path, monke
     assert client.post("/api/mcp/servers/linear/oauth/start", json={"redirect_uri": "http://127.0.0.1:41000/cb"}, headers=hdrs).status_code == 403
     assert client.post("/api/mcp/servers/linear/oauth/complete", json={"code": "x", "state": "y"}, headers=hdrs).status_code == 403
     assert client.delete("/api/mcp/servers/linear/oauth", headers=hdrs).status_code == 403
+
+
+# ── Credential floor tests (read_file, grep, write, Seatbelt, AppArmor, ACP, secret_files) ──
+
+
+def test_mcp_oauth_store_and_tmp_are_floored_across_all_surfaces(tmp_path: Path, monkeypatch):
+    import re
+    import subprocess
+    from prometheus.acp.client.driver import _outside_agent_hidden_targets
+    from prometheus.config import shipped_defaults
+    from prometheus.__main__ import create_security_gate
+    from prometheus.permissions import checker, confinement as C
+    from prometheus.security.secret_files import SECRET_FILENAMES
+
+    # 1. Shipped defaults, structural always-denied list, secret_files, AppArmor, and Seatbelt
+    assert "/*/.prometheus/data/mcp_oauth.json*" in checker._ALWAYS_DENIED_PATHS
+    assert "/*/.prometheus/data/mcp_oauth.json*" in shipped_defaults.SHIPPED_DENIED_PATHS
+    assert "mcp_oauth.json" in SECRET_FILENAMES
+
+    apparmor_text = (Path(__file__).resolve().parents[1] / "deploy" / "apparmor" / "prometheus-bash").read_text(encoding="utf-8")
+    assert "deny @{HOME}/.prometheus/data/mcp_oauth.json* rwlk," in apparmor_text
+
+    home = tmp_path / "home"
+    data_dir = home / ".prometheus" / "data"
+    data_dir.mkdir(parents=True)
+    oauth_file = data_dir / "mcp_oauth.json"
+    tmp_file = data_dir / "mcp_oauth.json.deadbeef12345678.tmp"
+    oauth_file.write_text('{"linear":{"refresh_token":"super_secret"}}\n', encoding="utf-8")
+    tmp_file.write_text('{"linear":{"refresh_token":"super_secret"}}\n', encoding="utf-8")
+
+    # 2. Gate refuses read_file, grep, and write_file on BOTH mcp_oauth.json and its temp file
+    for cfg in ({}, {"permission_mode": "autonomous"}, {"workspace_root": str(home / ".prometheus")}):
+        gate = create_security_gate(cfg)
+        for target in (oauth_file, tmp_file):
+            for tool_name, kwargs in (
+                ("read_file", {"file_path": str(target), "is_read_only": True}),
+                ("grep", {"file_path": str(target), "is_read_only": True}),
+                ("write_file", {"file_path": str(target), "path_is_write": True}),
+            ):
+                d = gate.evaluate(tool_name, **kwargs)
+                assert not d.allowed and not d.requires_confirmation, (cfg, tool_name, target, d)
+
+    # 3. Seatbelt profile names _MCP_OAUTH_REGEX under deny file-read* file-write* and matches both names
+    profile = C.seatbelt_profile(home)
+    rw_block = profile.split("(deny file-read* file-write*", 1)[1].split("(deny file-write*", 1)[0]
+    assert C._MCP_OAUTH_REGEX in rw_block
+    rx = re.compile(re.search(r'regex #"(.*)"\)$', C._MCP_OAUTH_REGEX).group(1))
+    assert rx.search(str(oauth_file)) and rx.search(str(tmp_file))
+    assert not rx.search(str(data_dir / "other_mcp_oauth.json"))
+
+    # 4. ACP driver hides BOTH mcp_oauth.json and its temp file
+    monkeypatch.setattr("prometheus.acp.client.driver.data_dir_path", lambda: data_dir)
+    monkeypatch.setattr("prometheus.acp.client.driver.config_dir_path", lambda: home / ".prometheus")
+    _hidden_dirs, hidden_files = _outside_agent_hidden_targets([])
+    assert oauth_file.resolve() in hidden_files
+    assert tmp_file.resolve() in hidden_files
+
+    # 5. Live bash confinement test on macOS (sandbox-exec) when available
+    if os.path.exists(C.SANDBOX_EXEC):
+        real_home = home.resolve()
+        sb = C.seatbelt_profile(real_home)
+        for p in (oauth_file.resolve(), tmp_file.resolve()):
+            r_read = subprocess.run([C.SANDBOX_EXEC, "-p", sb, "/bin/sh", "-c", 'cat "$1"', "sh", str(p)], capture_output=True, text=True)
+            assert r_read.returncode != 0 and "super_secret" not in r_read.stdout
+            r_write = subprocess.run([C.SANDBOX_EXEC, "-p", sb, "/bin/sh", "-c", 'printf x >> "$1"', "sh", str(p)], capture_output=True, text=True)
+            assert r_write.returncode != 0
+

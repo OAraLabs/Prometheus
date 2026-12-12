@@ -173,6 +173,7 @@ def _outside_agent_hidden_targets(
     file_patterns = (
         str(home / ".config" / "*" / "*env"),
         str(data_dir / "mcp_servers.json*"),
+        str(data_dir / "mcp_oauth.json*"),
         str(home / ".prometheus" / "xai_oauth.json*"),
         str(cfg_dir / "xai_oauth.json*"),
     )

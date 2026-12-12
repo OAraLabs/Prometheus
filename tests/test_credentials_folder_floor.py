@@ -61,7 +61,7 @@ def test_another_apps_config_folder_is_left_alone():
 
 def test_the_shipped_default_list_names_the_folder_and_older_lists_still_follow_it():
     assert "/*/.config/prometheus" in shipped_defaults.SHIPPED_DENIED_PATHS
-    previous = shipped_defaults.DENIED_PATHS_DEFAULTS_SHIPPED[-2]
+    previous = [lst for lst in shipped_defaults.DENIED_PATHS_DEFAULTS_SHIPPED if "/*/.config/prometheus" not in lst][-1]
     assert "/*/.config/prometheus" not in previous
     # A config holding the previous shipped list exactly did not choose it: it gets the new one.
     assert shipped_defaults.resolve_denied_paths({"denied_paths": list(previous)}) == list(shipped_defaults.SHIPPED_DENIED_PATHS)

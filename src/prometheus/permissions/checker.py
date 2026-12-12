@@ -203,6 +203,8 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
     # by the gate itself. The shell's half is permissions/confinement.py.
     "/*/.prometheus/node",
     "/*/.prometheus/data/mcp_servers.json*",
+    # MCP OAuth tokens (mcp/oauth.py), and their temp side file.
+    "/*/.prometheus/data/mcp_oauth.json*",
     # The xAI OAuth tokens (providers/xai_oauth.py), and their .tmp side file.
     "/*/.prometheus/xai_oauth.json*",
 )
@@ -255,6 +257,7 @@ def _this_process_state(*, writes: bool) -> list[str]:
         CONFIG_LAUNCH_DIRS,
         CONFIG_LAUNCH_FILES,
         JOB_SHIM_DIR_NAME,
+        MCP_OAUTH_NAME,
         MCP_STORE_NAME,
         NODE_DIR_NAME,
         XAI_OAUTH_NAME,
@@ -266,7 +269,8 @@ def _this_process_state(*, writes: bool) -> list[str]:
         return [str(cfg / NODE_DIR_NAME), str(node_dir_path().expanduser().resolve()),
                 str((Path.home() / ".prometheus" / ACP_CLIENT_DIR_NAME).resolve()),
                 str(cfg / ACP_CLIENT_DIR_NAME),
-                str(data / MCP_STORE_NAME) + "*", str(cfg / XAI_OAUTH_NAME) + "*"]
+                str(data / MCP_STORE_NAME) + "*", str(data / MCP_OAUTH_NAME) + "*",
+                str(cfg / XAI_OAUTH_NAME) + "*"]
     return [str(data / JOB_SHIM_DIR_NAME), str(lcm_db_path().expanduser().resolve()) + "*",
             str(data / "bot_spend_ledger.db") + "*",
             *(str(cfg / n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS))]

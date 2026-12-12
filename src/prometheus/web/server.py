@@ -3748,7 +3748,7 @@ def create_app(
         if not _mcp_store().delete(name):
             return JSONResponse(status_code=404,
                                 content={"error": f"unknown server {name!r}"})
-        _mcp_oauth_manager().revoke(name)
+        await _mcp_oauth_manager().revoke_with_provider(name)
         try:
             applies = await _mcp_apply_live(name, None)
         except _GrammarRefreshError as exc:
@@ -3828,7 +3828,7 @@ def create_app(
         if found is None:
             return JSONResponse(status_code=404, content={"error": f"unknown server {name!r}"})
         definition, source = found
-        removed = _mcp_oauth_manager().revoke(name)
+        rev = await _mcp_oauth_manager().revoke_with_provider(name)
         applies = "live"
         if definition.get("enabled", True):
             try:
@@ -3837,7 +3837,7 @@ def create_app(
                 return _grammar_refresh_failed(exc)
         _mcp_audit_oauth(request, "revoke", name, applies)
         card = await _mcp_server_card(name, definition, source, probe=False)
-        return {"ok": True, "removed": removed, "applies": applies, "server": card}
+        return {"ok": True, **rev, "applies": applies, "server": card}
 
     # ── Profiles ────────────────────────────────────────────────────
 

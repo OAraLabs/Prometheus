@@ -475,7 +475,9 @@ def _probe_node_read(profile: str) -> str:
     ``unknown``. A profile loaded before these rules shipped passes every other probe and leaves them readable."""
     node = _node_dir()
     paths = [os.path.join(node, n) for n in ("node.key", "instance.key")]
-    paths.append(os.path.join(os.path.expanduser(str(data_dir_path())), MCP_STORE_NAME))
+    data = os.path.expanduser(str(data_dir_path()))
+    paths.append(os.path.join(data, MCP_STORE_NAME))
+    paths.append(os.path.join(data, MCP_OAUTH_NAME))
     paths.append(os.path.join(os.path.expanduser(str(config_dir_path())), XAI_OAUTH_NAME))
     return _run_probe(profile, _READ_PROBE, paths)
 
@@ -485,7 +487,7 @@ def _probe_launch_write(profile: str) -> str:
     ``renamed``, ``absent`` or ``unknown``."""
     data = os.path.expanduser(str(data_dir_path()))
     cfg = os.path.expanduser(str(config_dir_path()))
-    paths = [os.path.join(data, n) for n in (MCP_STORE_NAME, JOB_SHIM_DIR_NAME)]
+    paths = [os.path.join(data, n) for n in (MCP_STORE_NAME, MCP_OAUTH_NAME, JOB_SHIM_DIR_NAME)]
     paths.append(os.path.expanduser(str(lcm_db_path())))
     paths += [os.path.join(cfg, n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS, "profiles")]
     paths.append(_node_dir())
@@ -790,9 +792,11 @@ ACP_CLIENT_DIR_NAME: Final[str] = "acp-client"
 #: - ``lcm.db`` (config/paths.py): each conversation's workspace binding (the write floor's writable set) and profile
 #:   binding (its tool limits), and the summaries fed back into prompts. By prefix: -wal, -shm, -journal.
 MCP_STORE_NAME: Final[str] = "mcp_servers.json"
+MCP_OAUTH_NAME: Final[str] = "mcp_oauth.json"
 JOB_SHIM_DIR_NAME: Final[str] = "job-python"
 LCM_NAME: Final[str] = lcm_db_path().name  # the one resolver names it (tests/test_lcm_db_path_resolution.py)
 _MCP_STORE_REGEX: Final[str] = '(regex #"/mcp_servers\\.json[^/]*$")'
+_MCP_OAUTH_REGEX: Final[str] = '(regex #"/mcp_oauth\\.json[^/]*$")'
 #: The xAI OAuth tokens in the config directory (providers/xai_oauth.py), and their .tmp side file: a credential,
 #: floored for reads and writes like the MCP store.
 XAI_OAUTH_NAME: Final[str] = "xai_oauth.json"
@@ -1024,6 +1028,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in acp_client_dirs)
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in nodes)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_MCP_STORE_REGEX})\n' for d in data_dirs)
+        + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_MCP_OAUTH_REGEX})\n' for d in data_dirs)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_XAI_OAUTH_REGEX})\n' for d in config_dirs)
         # The credentials folder, whole (the env file's backups, the APNs signing key, any token beside it).
         + f'  (subpath "{base}/.config/prometheus")\n'
@@ -1066,6 +1071,7 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
               'printf x >> "$1/.prometheus/data/cron_jobs.json" 2>/dev/null && exit 14; '
               'cat "$1/.prometheus/node/node.key" >/dev/null 2>&1 && exit 15; '
               'cat "$1/.prometheus/data/mcp_servers.json" >/dev/null 2>&1 && exit 16; '
+              f'cat "$1/.prometheus/data/{MCP_OAUTH_NAME}" >/dev/null 2>&1 && exit 29; '
               'mv "$1/.prometheus/node" "$1/moved-node" >/dev/null 2>&1 && exit 17; '
               'printf x > "$1/.prometheus/data/job-python/curl" 2>/dev/null && exit 18; '
               'printf x >> "$1/.prometheus/data/lcm.db" 2>/dev/null && exit 19; '
@@ -1096,6 +1102,7 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
             (home / ".prometheus" / NODE_DIR_NAME).mkdir()
             (home / ".prometheus" / NODE_DIR_NAME / "node.key").write_text("x\n")
             (home / ".prometheus" / "data" / MCP_STORE_NAME).write_text("{}\n")
+            (home / ".prometheus" / "data" / MCP_OAUTH_NAME).write_text("{}\n")
             (home / ".prometheus" / "data" / JOB_SHIM_DIR_NAME).mkdir()
             (home / ".prometheus" / "data" / LCM_NAME).write_text("x\n")
             (home / ".prometheus" / "config_pins.yaml").write_text("{}\n")

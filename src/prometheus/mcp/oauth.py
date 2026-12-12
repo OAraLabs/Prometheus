@@ -118,6 +118,11 @@ def _origin_tuple(url: str) -> tuple[str, str, int]:
     return (scheme, host, port)
 
 
+def _canonical_resource_key(url: str) -> tuple[tuple[str, str, int], str]:
+    parsed = urlparse(url)
+    return (_origin_tuple(url), parsed.path.rstrip("/"))
+
+
 def validate_oauth_url(
     url: str,
     *,
@@ -434,7 +439,8 @@ class McpOAuthStore:
 
     def _save_unlocked(self, data: dict[str, dict[str, Any]]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_name(f".{self._path.name}.{secrets.token_hex(8)}.tmp")
+        # Prefix with the store filename (no leading dot) so every `mcp_oauth.json*` floor rule covers it.
+        tmp = self._path.with_name(f"{self._path.name}.{secrets.token_hex(8)}.tmp")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(tmp, flags, 0o600)
         try:
@@ -501,14 +507,16 @@ class McpOAuthStore:
 @dataclass
 class _PendingFlow:
     server_name: str
+    server_url: str
     state: str
     redirect_uri: str
     code_verifier: str
     token_endpoint: str
+    revocation_endpoint: str | None
     client_id: str
     client_secret: str | None
     issuer: str
-    resource: str | None
+    resource: str
     scope: str | None
     created_at: float
     expires_at: float
@@ -585,14 +593,15 @@ class McpOAuthManager:
         self,
         client: httpx.AsyncClient,
         server_url: str,
-    ) -> tuple[dict[str, Any], str | None, str]:
+    ) -> tuple[dict[str, Any], str, str, str | None]:
         """Discover RFC 9728 Protected Resource Metadata + RFC 8414 Auth Server Metadata.
 
-        Returns ``(auth_server_metadata, resource_indicator, issuer)``.
+        Returns ``(auth_server_metadata, resource_indicator, issuer, revocation_endpoint)``.
         """
         parsed = urlparse(server_url)
         origin = f"{parsed.scheme}://{parsed.netloc}"
         path = parsed.path.rstrip("/")
+        want_resource_key = _canonical_resource_key(server_url)
 
         # 1. Headers-only probe for WWW-Authenticate resource_metadata hint (RFC 9728 §5.1)
         prm_candidates: list[str] = []
@@ -611,7 +620,7 @@ class McpOAuthManager:
         prm_candidates.append(f"{origin}/.well-known/oauth-protected-resource")
 
         auth_server_url: str | None = None
-        resource: str | None = server_url
+        resource: str = server_url
         seen_prm: set[str] = set()
         for prm_url in prm_candidates:
             if prm_url in seen_prm:
@@ -620,11 +629,19 @@ class McpOAuthManager:
             prm = await self._get_json(client, prm_url, "protected resource metadata")
             if prm is None:
                 continue
+            # RFC 9728 §3.3: if protected-resource metadata declares `resource`, it MUST match the MCP server URL
+            # (same origin and normalized path) — defence in depth against misdirected/hijacked metadata.
+            if "resource" in prm:
+                raw_res = prm.get("resource")
+                if not isinstance(raw_res, str) or not raw_res:
+                    raise McpOAuthError("protected resource metadata has an invalid resource value (RFC 9728 §3.3)")
+                validated_res = validate_oauth_url(raw_res, label="resource indicator")
+                if _canonical_resource_key(validated_res) != want_resource_key:
+                    raise McpOAuthError("protected resource metadata resource does not match MCP server URL (RFC 9728 §3.3)")
+                resource = validated_res
             servers = prm.get("authorization_servers")
             if isinstance(servers, list) and servers and isinstance(servers[0], str):
                 auth_server_url = validate_oauth_url(servers[0], label="authorization server URL")
-                if isinstance(prm.get("resource"), str) and prm["resource"]:
-                    resource = validate_oauth_url(prm["resource"], label="resource indicator")
                 break
 
         # 2. Discover Authorization Server Metadata (RFC 8414 / OIDC fallback)
@@ -663,6 +680,11 @@ class McpOAuthManager:
         validate_oauth_url(as_meta["authorization_endpoint"], label="authorization_endpoint")
         validate_oauth_url(as_meta["token_endpoint"], label="token_endpoint")
 
+        revocation_endpoint: str | None = None
+        raw_rev = as_meta.get("revocation_endpoint")
+        if isinstance(raw_rev, str) and raw_rev.strip():
+            revocation_endpoint = validate_oauth_url(raw_rev.strip(), label="revocation_endpoint")
+
         # RFC 8414 §3.3: verify issuer is a valid HTTPS URL matching the discovered AS identifier.
         raw_issuer = as_meta.get("issuer")
         if not isinstance(raw_issuer, str) or not raw_issuer:
@@ -676,7 +698,7 @@ class McpOAuthManager:
         if not isinstance(pkce_methods, list) or "S256" not in pkce_methods:
             raise McpOAuthError("authorization server does not advertise PKCE S256 support")
 
-        return as_meta, resource, issuer
+        return as_meta, resource, issuer, revocation_endpoint
 
     async def _register_client(
         self,
@@ -738,7 +760,7 @@ class McpOAuthManager:
                     raise McpOAuthError("scope contains invalid characters or exceeds length limit")
 
         async with self._client() as client:
-            as_meta, resource, issuer = await self._discover_metadata(client, clean_server_url)
+            as_meta, resource, issuer, revocation_endpoint = await self._discover_metadata(client, clean_server_url)
             resolved_client_secret: str | None = None
             if not resolved_client_id:
                 reg_ep = as_meta.get("registration_endpoint")
@@ -760,11 +782,10 @@ class McpOAuthManager:
             "code_challenge": challenge,
             "code_challenge_method": "S256",
             "state": state,
+            "resource": resource,
         }
         if scope_str:
             auth_params["scope"] = scope_str
-        if resource:
-            auth_params["resource"] = resource
 
         auth_ep = str(as_meta["authorization_endpoint"])
         sep = "&" if "?" in auth_ep else "?"
@@ -774,10 +795,12 @@ class McpOAuthManager:
         self._prune_pending(now)
         self._pending[state] = _PendingFlow(
             server_name=server_name,
+            server_url=clean_server_url,
             state=state,
             redirect_uri=clean_redirect,
             code_verifier=verifier,
             token_endpoint=str(as_meta["token_endpoint"]),
+            revocation_endpoint=revocation_endpoint,
             client_id=resolved_client_id,
             client_secret=resolved_client_secret,
             issuer=issuer,
@@ -819,10 +842,12 @@ class McpOAuthManager:
         body: dict[str, Any],
         *,
         token_endpoint: str,
+        revocation_endpoint: str | None,
         client_id: str,
         client_secret: str | None,
         issuer: str,
-        resource: str | None,
+        resource: str,
+        server_url: str,
         fallback_refresh: str | None = None,
         fallback_scope: str | None = None,
     ) -> dict[str, Any]:
@@ -848,10 +873,12 @@ class McpOAuthManager:
             "expires_at": expires_at,
             "scope": scope,
             "token_endpoint": token_endpoint,
+            "revocation_endpoint": revocation_endpoint,
             "client_id": client_id,
             "client_secret": client_secret,
             "issuer": issuer,
             "resource": resource,
+            "server_url": server_url,
             "updated_at": time.time(),
         }
         self._store.upsert(server_name, record)
@@ -870,11 +897,10 @@ class McpOAuthManager:
             "redirect_uri": flow.redirect_uri,
             "client_id": flow.client_id,
             "code_verifier": flow.code_verifier,
+            "resource": flow.resource,
         }
         if flow.client_secret:
             form["client_secret"] = flow.client_secret
-        if flow.resource:
-            form["resource"] = flow.resource
 
         async with self._client() as client:
             try:
@@ -903,13 +929,60 @@ class McpOAuthManager:
             server_name,
             body,
             token_endpoint=token_url,
+            revocation_endpoint=flow.revocation_endpoint,
             client_id=flow.client_id,
             client_secret=flow.client_secret,
             issuer=flow.issuer,
             resource=flow.resource,
+            server_url=flow.server_url,
             fallback_scope=flow.scope,
         )
         return self._store.public_status(server_name)
+
+    async def revoke_with_provider(self, server_name: str) -> dict[str, Any]:
+        """Remove local OAuth tokens and attempt RFC 7009 revocation at the provider when advertised."""
+        rec = self._store.get(server_name)
+        removed = self.revoke(server_name)
+        remote_revoked = False
+
+        rev_ep = rec.get("revocation_endpoint") if isinstance(rec, dict) else None
+        if isinstance(rec, dict) and isinstance(rev_ep, str) and rev_ep.strip():
+            # Prefer revoking refresh_token (per RFC 7009 §2.1, revoking it typically invalidates access tokens too),
+            # falling back to access_token when no refresh token is stored.
+            token_val = rec.get("refresh_token") or rec.get("access_token")
+            token_hint = "refresh_token" if rec.get("refresh_token") else "access_token"
+            client_id = rec.get("client_id")
+            if isinstance(token_val, str) and token_val and isinstance(client_id, str) and client_id:
+                try:
+                    rev_url = validate_oauth_url(rev_ep, label="revocation_endpoint")
+                    form: dict[str, str] = {
+                        "token": token_val,
+                        "token_type_hint": token_hint,
+                        "client_id": client_id,
+                    }
+                    if isinstance(rec.get("client_secret"), str) and rec["client_secret"]:
+                        form["client_secret"] = rec["client_secret"]
+                    async with self._client() as client:
+                        async with client.stream(
+                            "POST",
+                            rev_url,
+                            data=form,
+                            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                        ) as resp:
+                            remote_revoked = resp.status_code in (200, 204)
+                except (McpOAuthError, httpx.HTTPError):
+                    logger.warning("MCP OAuth RFC 7009 remote revocation failed for %r; local tokens removed", server_name)
+
+        note = (
+            "Signed out locally and revoked token with the provider."
+            if remote_revoked
+            else "Signed out on this machine only. Also revoke access in your provider's account settings if you no longer want it authorized."
+        )
+        return {
+            "removed": removed,
+            "remote_revoked": remote_revoked,
+            "note": note,
+        }
 
     async def refresh(
         self,
@@ -939,7 +1012,18 @@ class McpOAuthManager:
             refresh_token = rec.get("refresh_token")
             token_endpoint = rec.get("token_endpoint")
             client_id = rec.get("client_id")
-            if not (isinstance(refresh_token, str) and refresh_token and isinstance(token_endpoint, str) and client_id):
+            resource = rec.get("resource")
+            server_url = rec.get("server_url")
+            if not (
+                isinstance(refresh_token, str)
+                and refresh_token
+                and isinstance(token_endpoint, str)
+                and client_id
+                and isinstance(resource, str)
+                and resource
+                and isinstance(server_url, str)
+                and server_url
+            ):
                 return None if force else current_token
 
             token_url = validate_oauth_url(token_endpoint, label="token_endpoint")
@@ -947,11 +1031,10 @@ class McpOAuthManager:
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
                 "client_id": str(client_id),
+                "resource": resource,
             }
             if isinstance(rec.get("client_secret"), str) and rec["client_secret"]:
                 form["client_secret"] = rec["client_secret"]
-            if isinstance(rec.get("resource"), str) and rec["resource"]:
-                form["resource"] = rec["resource"]
 
             async with self._client() as client:
                 try:
@@ -977,10 +1060,12 @@ class McpOAuthManager:
                     server_name,
                     body,
                     token_endpoint=token_url,
+                    revocation_endpoint=rec.get("revocation_endpoint") if isinstance(rec.get("revocation_endpoint"), str) else None,
                     client_id=str(client_id),
                     client_secret=rec.get("client_secret"),
                     issuer=str(rec.get("issuer") or ""),
-                    resource=rec.get("resource"),
+                    resource=resource,
+                    server_url=server_url,
                     fallback_refresh=refresh_token,
                     fallback_scope=rec.get("scope"),
                 )
@@ -1004,17 +1089,18 @@ class _McpOAuthHttpxAuth(httpx.Auth):
         self._server_name = server_name
 
     def _allowed_for_request(self, request: httpx.Request) -> bool:
-        """Only send OAuth Bearer tokens over HTTPS and only to the token's bound origin."""
+        """Fail closed: only send OAuth Bearer tokens over HTTPS to the bound resource AND server origin."""
         if request.url.scheme.lower() != "https":
             return False
         rec = self._manager.store.get(self._server_name)
         if not rec:
             return False
         resource = rec.get("resource")
-        if isinstance(resource, str) and resource:
-            if _origin_tuple(str(request.url)) != _origin_tuple(resource):
-                return False
-        return True
+        server_url = rec.get("server_url")
+        if not (isinstance(resource, str) and resource and isinstance(server_url, str) and server_url):
+            return False
+        req_origin = _origin_tuple(str(request.url))
+        return req_origin == _origin_tuple(resource) and req_origin == _origin_tuple(server_url)
 
     async def async_auth_flow(self, request: httpx.Request):
         # Never clobber an explicit static Authorization header configured on the server.
