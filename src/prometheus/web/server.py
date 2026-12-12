@@ -2716,8 +2716,11 @@ def create_app(
     async def get_session_workspace(session_id: str):
         """The effective working directory for this session and where it came
         from: ``session`` (bound over REST or /workspace) or ``daemon`` (the
-        process cwd and the configured workspace roots)."""
+        process cwd and the configured workspace roots). ``work_folder`` is the
+        folder an unbound session works in: the first workspace root when the
+        daemon's own cwd is outside every root, else that cwd (as /workspace says)."""
         from prometheus.config.shipped_defaults import resolve_workspace_root
+        from prometheus.context.workspace import default_work_folder
 
         lcm = getattr(app.state, "lcm_engine", None)
         store = lcm.conversation_store if lcm is not None else None
@@ -2728,6 +2731,7 @@ def create_app(
             "workspace": bound,
             "source": "session" if bound else "daemon",
             "daemon_cwd": str(Path.cwd()),
+            "work_folder": str(default_work_folder(config.get("security", {}) or {}) or Path.cwd()),
             "daemon_workspace_roots": roots if isinstance(roots, list) else [roots],
         }
 

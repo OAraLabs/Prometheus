@@ -692,11 +692,12 @@ class LoopContext:
     adapter: object | None = None             # ModelAdapter — wired in Sprint 3
     telemetry: object | None = None           # ToolCallTelemetry — wired in Sprint 3
     cwd: Path = field(default_factory=Path.cwd)
-    # True when ``cwd`` is a configured workspace root the daemon chose for turns with no workspace of their
-    # own (context/workspace.default_work_folder), not merely the process's folder. A relative write then
+    # The configured workspace root the daemon chose for turns with no workspace of their own
+    # (context/workspace.default_work_folder), or None. When a run's folder IS this root, a relative write
     # resolves there for the gate exactly as the tool resolves it, as in a workspace session (#345 kept
-    # relative writes unknown only because the process's folder was an accident).
-    cwd_is_workspace_root: bool = False
+    # relative writes unknown only because the process's folder was an accident). It names the folder, not
+    # "cwd is the root": a copy of this context with another cwd (a bot's workspace) must not inherit it.
+    chosen_work_root: Path | None = None
     max_turns: int = SHIPPED_MAX_TURNS
     max_tool_iterations: int = SHIPPED_MAX_TOOL_ITERATIONS
     # SPRINT-coding-mode v2 (scope item 1): per-RUN thinking override,
@@ -967,7 +968,8 @@ _RUN_PATHS: contextvars.ContextVar = contextvars.ContextVar("prometheus_run_path
 
 def _cwd_is_chosen_root(context: "LoopContext", run_cwd: Path) -> bool:
     """Whether *run_cwd* is the workspace root the daemon chose as the agent's folder (not the process's own)."""
-    return bool(getattr(context, "cwd_is_workspace_root", False)) and Path(run_cwd) == Path(context.cwd)
+    root = getattr(context, "chosen_work_root", None)
+    return root is not None and Path(run_cwd) == Path(root)
 
 
 def _run_paths(context: "LoopContext") -> tuple[Path, tuple[Path, ...] | None]:
@@ -6943,7 +6945,7 @@ class AgentLoop:
         adapter=None,
         telemetry=None,
         cwd: Path | None = None,
-        cwd_is_workspace_root: bool = False,
+        chosen_work_root: Path | None = None,
         model_router: object | None = None,
         divergence_detector: object | None = None,
         post_result_hooks: list[object] | None = None,
@@ -7013,7 +7015,8 @@ class AgentLoop:
         self._adapter = adapter
         self._telemetry = telemetry
         self._cwd = cwd or Path.cwd()
-        self._cwd_is_workspace_root = bool(cwd_is_workspace_root and cwd is not None)
+        # Only an explicit folder that IS the chosen root counts (see LoopContext.chosen_work_root).
+        self._chosen_work_root = chosen_work_root if (cwd is not None and chosen_work_root is not None and Path(cwd) == Path(chosen_work_root)) else None
         self._post_task_hooks: list[Callable] = []
         self._tool_trace: list[dict] = []
         # Sprint 10
@@ -7161,7 +7164,7 @@ class AgentLoop:
             adapter=self._adapter,
             telemetry=self._telemetry,
             cwd=self._cwd,
-            cwd_is_workspace_root=self._cwd_is_workspace_root,
+            chosen_work_root=self._chosen_work_root,
             model_router=self._model_router,
             divergence_detector=self._divergence_detector,
             post_result_hooks=self._post_result_hooks,

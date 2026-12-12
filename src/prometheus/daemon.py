@@ -1575,7 +1575,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         provider=provider,
         model=model_name,
         cwd=_agent_cwd,
-        cwd_is_workspace_root=_work_folder is not None,
+        chosen_work_root=_work_folder,
         # Each request asks for its model's output cap, not one flat 4096 (max_tokens is the default for a
         # model the caps do not know). Built the same way for the web LoopContext below.
         output_caps=OutputCaps.from_config(config),
@@ -3055,7 +3055,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 provider=provider,
                 model=model_name,
                 cwd=_agent_cwd,
-                cwd_is_workspace_root=_work_folder is not None,
+                chosen_work_root=_work_folder,
                 fallback=build_fallback_target(model_config, detected_model=model_name, registry=backend_registry),
                 system_prompt=system_prompt,
                 max_tokens=4096,

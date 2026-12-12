@@ -8,6 +8,7 @@ prompt's working directory now do too. The daemon's own folder does not move.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from pathlib import Path
 
 from prometheus.context.workspace import default_work_folder
@@ -76,6 +77,16 @@ def test_a_prefix_lookalike_is_not_inside(tmp_path: Path) -> None:
     assert default_work_folder({"workspace_root": [str(root)]}, daemon) == root.resolve()
 
 
+def test_a_root_that_is_a_file_is_skipped(tmp_path: Path) -> None:
+    daemon = tmp_path / "deploy"
+    daemon.mkdir()
+    afile = tmp_path / "projects"
+    afile.write_text("not a folder")
+    there = tmp_path / "there"
+    there.mkdir()
+    assert default_work_folder({"workspace_root": [str(afile), str(there)]}, daemon) == there.resolve()
+
+
 # --------------------------------------------------------------------------- #
 # the gate and the tool, through run_loop
 # --------------------------------------------------------------------------- #
@@ -97,11 +108,15 @@ class _Scripted(ModelProvider):
         )
 
 
-def _run(tmp_path: Path, calls, *, chosen: bool, session_ws: bool = False):
+def _run(tmp_path: Path, calls, *, chosen: bool, session_ws: bool = False, copy_to: str | None = None,
+         link_out: bool = False):
     daemon = tmp_path / "deploy"
     daemon.mkdir()
     projects = tmp_path / "projects"
     projects.mkdir()
+    if link_out:
+        (tmp_path / "outside").mkdir()
+        (projects / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
     ws = tmp_path / "ws"
     ws.mkdir()
     registry = ToolRegistry()
@@ -115,9 +130,13 @@ def _run(tmp_path: Path, calls, *, chosen: bool, session_ws: bool = False):
     ctx = LoopContext(
         provider=_Scripted(calls), model="stub", system_prompt="BASE", max_tokens=64,
         tool_registry=registry, permission_checker=SecurityGate(workspace_root=[str(projects)]),
-        cwd=projects, cwd_is_workspace_root=chosen, permission_prompt=deny,
+        cwd=projects, chosen_work_root=projects if chosen else None, permission_prompt=deny,
         workspace_resolver=(lambda sid: str(ws)) if session_ws else None,
     )
+    if copy_to is not None:   # a copy of the context with another folder (as a bot runner makes)
+        other = tmp_path / copy_to
+        other.mkdir()
+        ctx = dataclasses.replace(ctx, cwd=other)
     messages = [ConversationMessage.from_user_text("go")]
 
     async def go():
@@ -156,6 +175,24 @@ def test_a_cwd_the_daemon_did_not_choose_keeps_345(tmp_path: Path) -> None:
     assert results[0].is_error and not (projects / "notes.txt").exists()
 
 
+def test_a_symlink_out_of_the_chosen_root_still_asks(tmp_path: Path) -> None:
+    """``link/`` inside the root points outside it: the gate rules on the resolved path and asks."""
+    _daemon, _projects, _ws, asked, results = _run(
+        tmp_path, [("write_file", {"path": "link/escape.txt", "content": "x"})], chosen=True, link_out=True,
+    )
+    assert len(asked) == 1 and "outside workspace" in asked[0][1], asked
+    assert results[0].is_error and not (tmp_path / "outside" / "escape.txt").exists()
+
+
+def test_a_copied_context_with_another_folder_does_not_inherit_the_choice(tmp_path: Path) -> None:
+    """A bot runner copies the base context with its own workspace as cwd: relative writes there still ask."""
+    _daemon, _projects, _ws, asked, results = _run(
+        tmp_path, [("write_file", {"path": "notes.txt", "content": "x"})], chosen=True, copy_to="bot-ws",
+    )
+    assert len(asked) == 1, asked
+    assert results[0].is_error and not (tmp_path / "bot-ws" / "notes.txt").exists()
+
+
 def test_a_session_workspace_still_wins(tmp_path: Path) -> None:
     _daemon, projects, ws, asked, results = _run(
         tmp_path, [("write_file", {"path": "notes.txt", "content": "ws"})], chosen=True, session_ws=True,
@@ -169,8 +206,11 @@ def test_a_session_workspace_still_wins(tmp_path: Path) -> None:
 # AgentLoop carries the flag only with an explicit folder
 # --------------------------------------------------------------------------- #
 
-def test_agent_loop_keeps_the_flag_only_with_a_folder(tmp_path: Path) -> None:
+def test_agent_loop_keeps_the_root_only_when_its_folder_is_that_root(tmp_path: Path) -> None:
     provider = _Scripted([])
-    assert AgentLoop(provider=provider, cwd=tmp_path, cwd_is_workspace_root=True)._cwd_is_workspace_root is True
-    assert AgentLoop(provider=provider, cwd=None, cwd_is_workspace_root=True)._cwd_is_workspace_root is False
-    assert AgentLoop(provider=provider, cwd=tmp_path)._cwd_is_workspace_root is False
+    other = tmp_path / "other"
+    other.mkdir()
+    assert AgentLoop(provider=provider, cwd=tmp_path, chosen_work_root=tmp_path)._chosen_work_root == tmp_path
+    assert AgentLoop(provider=provider, cwd=None, chosen_work_root=tmp_path)._chosen_work_root is None
+    assert AgentLoop(provider=provider, cwd=other, chosen_work_root=tmp_path)._chosen_work_root is None
+    assert AgentLoop(provider=provider, cwd=tmp_path)._chosen_work_root is None

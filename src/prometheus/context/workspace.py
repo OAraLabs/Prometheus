@@ -78,7 +78,7 @@ def describe_workspace(session_id: str, bound: str | None, daemon_cwd: str, root
         )
     return (
         "No workspace bound to this conversation — it follows the daemon: "
-        f"cwd {daemon_cwd}, write boundary {', '.join(roots) or '(none)'}.\n"
+        f"working folder {daemon_cwd}, write boundary {', '.join(roots) or '(none)'}.\n"
         "Set one: /workspace <absolute path>"
     )
 
