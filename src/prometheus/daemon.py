@@ -1877,13 +1877,27 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     from prometheus.config.shipped_defaults import resolve_owner_chat_id
     _owner_chat = resolve_owner_chat_id(gateway_config)
 
-    if telegram is not None:
-        # Sprint 15b GRAFT: wire approval queue if enabled.
-        # NOTE: the queue's *prompt delivery* transport is still the Telegram
-        # adapter (constructor arg — adapter-into-subsystem, the reverse
-        # direction); the queue itself is attached to every gateway so
-        # /approve, /deny, /pending work from any surface.
-        approval_cfg = security_config.get("approval_queue", {})
+    approval_queue: Any | None = None
+    _web_cfg_early = config.get("web") if isinstance(config.get("web"), dict) else {}
+    _web_wanted = bool(_web_cfg_early.get("enabled", False))
+    approval_cfg = security_config.get("approval_queue", {})
+    _web_approval_block: str | None = None
+    if approval_cfg.get("enabled", False) and telegram is None and _web_wanted:
+        from prometheus.permissions.approval_channel import web_approval_block_reason
+
+        _web_approval_block = await asyncio.to_thread(web_approval_block_reason, config)
+        if _web_approval_block is not None:
+            logger.warning(
+                "Approval queue NOT built for web-only setup: %s",
+                _web_approval_block,
+            )
+    if telegram is not None or (_web_wanted and _web_approval_block is None):
+        # Wire approval queue when enabled and at least one safe answering
+        # surface is configured: Telegram gateway, or an authenticated
+        # web/Beacon control plane whose token the agent's shell cannot read.
+        # If web-only and the web bridge later refuses to start (_web_refused)
+        # or fails to launch, the queue is torn down fail-closed so no call
+        # can ever hang waiting for a surface that does not exist.
         if approval_cfg.get("enabled", False):
             from prometheus.permissions.approval_queue import ApprovalQueue
             approval_queue = ApprovalQueue(
@@ -1911,7 +1925,11 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             from prometheus.permissions.critical import CriticalRules
             approval_queue.critical_rules = CriticalRules.from_config(config)
             gateway_registry.attach("_approval_queue", approval_queue)
-            logger.info("Approval queue wired to gateway adapters")
+            logger.info(
+                "Approval queue wired (%s)",
+                "Telegram + web/Beacon" if (telegram is not None and _web_wanted)
+                else ("Telegram" if telegram is not None else "web/Beacon"),
+            )
 
     # Nothing to answer an approval prompt means every call that needs one is refused in seconds. Say so once, here,
     # where the queue either exists or does not (oara doctor reads the same answer from the config).
@@ -2967,6 +2985,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         # the decision below can refuse-to-serve instead. See
         # web_refused_on_bootstrap_failure() for why this differs from
         # deliberate-open (an explicit empty token resolves to "" with no raise).
+        _token = ""
         _token_bootstrap_failed = False
         try:
             _token, _minted = ensure_api_token(config)
@@ -3285,11 +3304,41 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             # The desktop cockpit (computer-use v1.1 PR 6) rides the SignalBus:
             # the binding, every step, the end of a task, thumbnails, and the
             # desktop prompts' push to Beacon. SENTINEL builds the bus, and it
-            # ships off, so a daemon with computer use on and SENTINEL off had
-            # NO cockpit — Beacon never saw its own app pick. Computer use
-            # gets a bus of its own then; nothing else is wired to it.
+            # ships off, so a daemon with computer use or web-only approvals on
+            # and SENTINEL off had NO push channel — Beacon never saw live
+            # approval_pending frames. Build a minimal SignalBus here when needed.
             if computer.runner is not None and "signal_bus" not in dir():
                 signal_bus = computer.cockpit_bus(telemetry=telemetry)
+            elif (
+                not _web_refused
+                and "approval_queue" in dir()
+                and approval_queue is not None
+                and "signal_bus" not in dir()
+            ):
+                from prometheus.sentinel.signals import SignalBus
+
+                signal_bus = SignalBus(telemetry=telemetry)
+            if not _web_refused and "signal_bus" in dir() and signal_bus is not None:
+                if "approval_queue" in dir() and approval_queue is not None and approval_queue.signal_bus is None:
+                    approval_queue.signal_bus = signal_bus
+                if hold_lifts.signal_bus is None:
+                    hold_lifts.signal_bus = signal_bus
+
+            async def _teardown_web_only_approval_queue(why: str) -> None:
+                nonlocal approval_queue
+                if telegram is not None or approval_queue is None:
+                    return
+                old_queue = approval_queue
+                security_gate._approval_queue = None
+                approval_queue = None
+                _fallback_surface = computer.approvals_for(None) if computer.runner is not None else None
+                gateway_registry.attach("_approval_queue", _HoldSurface(_fallback_surface, hold_lifts))
+                from prometheus.permissions.approval_queue import withdraw_pending_for_shutdown
+
+                await withdraw_pending_for_shutdown([old_queue], why=why)
+                _web_gap = approval_channel_gap(config, queue_built=False)
+                if _web_gap is not None:
+                    logger.warning("Approval queue torn down: %s. %s", _web_gap.message, _web_gap.fix)
 
             if _web_refused:
                 # Token bootstrap failed and nothing is configured: do NOT bind
@@ -3298,8 +3347,26 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                     "Web bridge SKIPPED — refusing to serve an unauthenticated "
                     "control plane (see WEB REFUSED above)."
                 )
+                # Fail closed: if no Telegram gateway exists either, tear down
+                # the approval queue and withdraw any pending requests so calls
+                # are denied immediately instead of hanging with no answering surface.
+                await _teardown_web_only_approval_queue("web control plane refused to start")
                 web_task = None
             else:
+                # Re-check after ensure_api_token(): if a first-boot token was
+                # just minted into a moved env file (outside ~/.config/*/*env)
+                # or resolved empty, tear down the web-only queue fail-closed.
+                if telegram is None and "approval_queue" in dir() and approval_queue is not None:
+                    from prometheus.permissions.approval_channel import web_approval_block_reason
+
+                    _post_mint_block = (
+                        "the web control plane has no API token (deliberately open)"
+                        if not _token
+                        else await asyncio.to_thread(web_approval_block_reason, config)
+                    )
+                    if _post_mint_block is not None:
+                        logger.warning("Approval queue torn down for web-only setup: %s", _post_mint_block)
+                        await _teardown_web_only_approval_queue(_post_mint_block)
                 web_task = asyncio.create_task(launch_web(
                     config=config,
                     boot_sha=boot_sha,
@@ -3354,6 +3421,24 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                     request_restart=_request_restart,
                 ))
             if web_task is not None:
+                # M1 fail-closed guard: launch_web runs asynchronously inside
+                # web_task, so a bind error or startup exception would bypass
+                # the sync `except` below. Tear down a web-only approval queue
+                # immediately if web_task exits unexpectedly.
+                if telegram is None and "approval_queue" in dir() and approval_queue is not None:
+                    def _on_web_task_done(done_task: asyncio.Task) -> None:
+                        if done_task.cancelled():
+                            return
+                        exc = done_task.exception() if not done_task.cancelled() else None
+                        why = (
+                            f"web control plane failed ({exc})"
+                            if exc is not None
+                            else "web control plane exited unexpectedly"
+                        )
+                        logger.warning("Web bridge ended unexpectedly; tearing down web-only approval queue: %s", why)
+                        asyncio.create_task(_teardown_web_only_approval_queue(why))
+
+                    web_task.add_done_callback(_on_web_task_done)
                 tasks.append(web_task)
                 banner_port = api_port
                 logger.info(
@@ -3362,6 +3447,20 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 )
         except Exception as exc:
             logger.warning("Web bridge not available: %s", exc)
+            # Fail closed: if web failed to launch and Telegram is absent,
+            # tear down the unanswerable approval queue and withdraw pending calls.
+            if telegram is None and "approval_queue" in dir() and approval_queue is not None:
+                old_queue = approval_queue
+                security_gate._approval_queue = None
+                approval_queue = None
+                _fallback_surface = computer.approvals_for(None) if computer.runner is not None else None
+                gateway_registry.attach("_approval_queue", _HoldSurface(_fallback_surface, hold_lifts))
+                from prometheus.permissions.approval_queue import withdraw_pending_for_shutdown
+
+                await withdraw_pending_for_shutdown([old_queue], why=f"web bridge unavailable: {exc}")
+                _web_gap = approval_channel_gap(config, queue_built=False)
+                if _web_gap is not None:
+                    logger.warning("Approval queue torn down: %s. %s", _web_gap.message, _web_gap.fix)
 
     # The banner says only what is true by now: the port when the web bridge was launched, the
     # model the server reported. Printed here, after the boot logging, so it is the last thing on the
