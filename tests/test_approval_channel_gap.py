@@ -39,6 +39,21 @@ def _config(mode="default", *, enabled=False, telegram=False, web=False):
     }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_approval_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests independent of runner XDG_CONFIG_HOME and earlier tests' launch-env snapshot."""
+    from prometheus.security import env_scrub as _scrub
+
+    for var in (
+        "XDG_CONFIG_HOME",
+        "PROMETHEUS_ENV_FILE",
+        "PROMETHEUS_API_TOKEN",
+        "PROMETHEUS_API_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
+
+
 # ── the shipped default ──────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("mode", ["default", "strict", "cautious"])
