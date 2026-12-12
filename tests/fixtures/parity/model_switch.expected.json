@@ -48,7 +48,7 @@
      "changed_at": null,
      "error": null,
      "latency_ms": "<ms>",
-     "n_ctx": 32768,
+     "n_ctx": 16384,
      "ok": true,
      "probed": true,
      "probed_at": "<time>",
@@ -1132,7 +1132,7 @@
        "<uuid:8>",
        "ollama",
        "full",
-       32768,
+       16384,
        "ace59500b5eb5a30",
        "prose",
        0,
@@ -1914,13 +1914,13 @@
          "stop_reason": "stop"
         }
        },
-       7441,
+       7472,
        2,
        0,
        "desktop:parity-switch",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5410,
+       5441,
        null,
        "<node>",
        "local",
@@ -1979,7 +1979,7 @@
        "desktop:parity-switch",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       15,
+       65,
        null,
        "<node>",
        "local",
@@ -2000,7 +2000,7 @@
          "stop_reason": "stop"
         }
        },
-       3194,
+       3195,
        2,
        0,
        "desktop:parity-switch",
@@ -2059,13 +2059,13 @@
          "stop_reason": "stop"
         }
        },
-       7485,
+       7516,
        2,
        0,
        "desktop:parity-switch",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7442,
+       7473,
        null,
        "<node>",
        "local",
@@ -2209,7 +2209,7 @@
        "<time>",
        "<time>",
        1,
-       7441,
+       7472,
        2,
        {
         "$json": [
@@ -2237,7 +2237,7 @@
        "<time>",
        "<time>",
        1,
-       3194,
+       3195,
        2,
        {
         "$json": [
@@ -2265,7 +2265,7 @@
        "<time>",
        "<time>",
        1,
-       7485,
+       7516,
        2,
        {
         "$json": [
