@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **533** of
+Every key in `config/prometheus.yaml.default` — **543** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -457,6 +457,16 @@ none either — the key is documented so its absence is visible.
 | `computer_use.task.max_reobserve` | `3` |
 | `computer_use.action_log` | *(section)* |
 | `computer_use.action_log.keep_per_session` | `200` |
+| `computer_use.vlm_grounder` | *(section)* |
+| `computer_use.vlm_grounder.enabled` | `False` |
+| `computer_use.vlm_grounder.base_url` | `http://127.0.0.1:8080/v1` |
+| `computer_use.vlm_grounder.model` | `` |
+| `computer_use.vlm_grounder.api_key_env` | `` |
+| `computer_use.vlm_grounder.timeout_s` | `8.0` |
+| `computer_use.vlm_grounder.allow_remote` | `False` |
+| `computer_use.vlm_grounder.fallback_to_rule` | `True` |
+| `computer_use.vlm_grounder.min_confidence` | `0.0` |
+| `computer_use.vlm_grounder.max_tokens` | `128` |
 | `computer_use.thumbnails` | *(section)* |
 | `computer_use.thumbnails.enabled` | `True` |
 | `computer_use.thumbnails.max_dimension` | `480` |
