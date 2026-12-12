@@ -286,6 +286,7 @@ def test_cli_once_loads_env_file_before_create_provider(
 ) -> None:
     import os
     import prometheus.__main__ as main_mod
+    from prometheus.security import env_scrub as _scrub
 
     env_file = tmp_path / "env"
     env_file.write_text("ZAI_API_KEY=from-env-file-test\n", encoding="utf-8")
@@ -294,6 +295,7 @@ def test_cli_once_loads_env_file_before_create_provider(
 
     monkeypatch.setenv("PROMETHEUS_ENV_FILE", str(env_file))
     monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(_scrub, "_LAUNCH_ENV_SECRET_NAMES", _scrub._LAUNCH_ENV_SECRET_NAMES)
     monkeypatch.delenv("ZAI_API_KEY", raising=False)
     monkeypatch.setattr(sys, "argv", ["oara", "--config", str(cfg_file), "--once", "ping"])
 
@@ -305,7 +307,11 @@ def test_cli_once_loads_env_file_before_create_provider(
 
     monkeypatch.setattr(main_mod, "create_provider", _stop_at_provider)
 
-    with pytest.raises(SystemExit) as exc:
-        main_mod.main()
-    assert exc.value.code == 0
-    assert observed["ZAI_API_KEY"] == "from-env-file-test"
+    try:
+        with pytest.raises(SystemExit) as exc:
+            main_mod.main()
+        assert exc.value.code == 0
+        assert observed["ZAI_API_KEY"] == "from-env-file-test"
+    finally:
+        # load_env_file() populates os.environ directly; remove so later tests never see it.
+        os.environ.pop("ZAI_API_KEY", None)

@@ -1607,8 +1607,8 @@ def create_app(
         import importlib.util as _importlib_util
 
         _cfg = app.state.config if isinstance(getattr(app.state, "config", None), dict) else (config if isinstance(config, dict) else {})
-        _vi_cfg = (_cfg.get("learning") or {})
-        _vi_cfg = _vi_cfg.get("video_ingest") if isinstance(_vi_cfg, dict) else {}
+        _learning_cfg = _cfg.get("learning") if isinstance(_cfg.get("learning"), dict) else {}
+        _vi_cfg = _learning_cfg.get("video_ingest") if isinstance(_learning_cfg.get("video_ingest"), dict) else {}
         _coding_cfg = _cfg.get("coding") if isinstance(_cfg.get("coding"), dict) else {}
         status_payload: dict[str, Any] = {
             "state": _live_state,
