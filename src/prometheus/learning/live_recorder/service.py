@@ -36,6 +36,7 @@ from prometheus.learning.live_recorder.step_verifier import StepVerifier
 from prometheus.learning.live_recorder.synthesizer import build_skill_content
 
 if TYPE_CHECKING:
+    from prometheus.learning.cua_trace import CuaTraceConfig
     from prometheus.learning.skill_creator import SkillCreator
 
 log = logging.getLogger(__name__)
@@ -69,6 +70,7 @@ class LiveRecorderService:
         step_verifier: StepVerifier | None = None,
         skill_registry: Any | None = None,
         recordings_dir: Path | None = None,
+        cua_trace_config: CuaTraceConfig | None = None,
         draft_store: Any | None = None,
     ) -> None:
         self._skill_creator = skill_creator
@@ -76,6 +78,7 @@ class LiveRecorderService:
         self._step_verifier = step_verifier
         self._skill_registry = skill_registry
         self._recordings_dir = recordings_dir or (get_data_dir() / _RECORDINGS_DIR_NAME)
+        self._cua_trace_config = cua_trace_config
 
     async def persist_content(
         self,
@@ -153,6 +156,30 @@ class LiveRecorderService:
         actions = actions_data["actions"]
         parameters = actions_data["parameters"]
         self._write_json(rec_dir / "actions.json", {"actions": actions, "parameters": parameters})
+        if self._cua_trace_config is not None and self._cua_trace_config.enabled is True:
+            try:
+                from prometheus.learning.cua_trace import (
+                    build_cua_trace_from_live_recording,
+                    prune_expired_cua_traces,
+                    write_cua_trace_jsonl,
+                )
+
+                cua_root = self._cua_trace_config.resolved_root_dir()
+                cua_steps = build_cua_trace_from_live_recording(
+                    recording_id,
+                    actions,
+                    screenshot_paths,
+                    norm_meta,
+                    base_dir=self._recordings_dir.parent,
+                    capture_screenshots=self._cua_trace_config.capture_screenshots,
+                )
+                write_cua_trace_jsonl(cua_steps, cua_root / f"{recording_id}.jsonl")
+                prune_expired_cua_traces(
+                    cua_root,
+                    retention_days=self._cua_trace_config.retention_days,
+                )
+            except Exception as exc:  # noqa: BLE001 — archive enrichment must never break skill creation
+                log.debug("Live recorder: cua-trace/1 export skipped for %s: %s", recording_id, exc)
 
         # Deterministic quality gate — authoritative
         gate = gate_actions(actions, parameters)

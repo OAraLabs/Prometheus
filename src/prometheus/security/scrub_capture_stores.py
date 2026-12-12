@@ -46,13 +46,19 @@ import argparse
 import json
 import os
 import sqlite3
+import stat
 import sys
 import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
-from prometheus.config.paths import config_dir_path, lcm_db_path, legacy_lcm_db_path
+from prometheus.config.paths import (
+    config_dir_path,
+    data_dir_path,
+    lcm_db_path,
+    legacy_lcm_db_path,
+)
 from prometheus.security.log_redaction import (
     redact_capture,
     redact_json_text,
@@ -67,6 +73,7 @@ DEFAULT_TELEMETRY = config_dir_path() / "telemetry.db"
 # writes it any more, but its checkpoints table holds conversation messages.
 DEFAULT_LCM = (lcm_db_path(), legacy_lcm_db_path())
 DEFAULT_MEMORY = config_dir_path() / "memory.db"
+DEFAULT_CUA_TRACES = data_dir_path() / "cua_traces"
 # These two writers default to literal ~/.prometheus paths (PairStore,
 # the golden-trace exporter), so the scrub does too. PROMETHEUS_HOME stands in
 # for ~ here only, so a test can never reach the real ones.
@@ -181,13 +188,14 @@ def scrub_sqlite(db: Path, targets, *, apply: bool, stamp: str, fts=None) -> dic
     return counts
 
 
-def scrub_jsonl_dir(directory: Path, *, apply: bool) -> dict[str, int]:
+def scrub_jsonl_dir(directory: Path, *, apply: bool, recursive: bool = False) -> dict[str, int]:
     """Return {filename: lines_changed}. Rewrites via temp + replace when *apply*."""
     counts: dict[str, int] = {}
     if not directory.exists():
         print(f"  {directory}: not found (skipped — nothing to scrub)")
         return counts
-    for path in sorted(directory.glob("*.jsonl")):
+    paths = sorted(directory.rglob("*.jsonl")) if recursive else sorted(directory.glob("*.jsonl"))
+    for path in paths:
         changed = 0
         out_lines: list[str] = []
         with path.open("r", encoding="utf-8") as fh:
@@ -210,10 +218,15 @@ def scrub_jsonl_dir(directory: Path, *, apply: bool) -> dict[str, int]:
                     if new != stripped:
                         changed += 1
                     out_lines.append(new + "\n")
-        counts[path.name] = changed
+        key = path.relative_to(directory).as_posix() if recursive else path.name
+        counts[key] = changed
         if apply and changed:
+            orig_mode = stat.S_IMODE(path.stat().st_mode)
             tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text("".join(out_lines), encoding="utf-8")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, orig_mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as out_fh:
+                out_fh.write("".join(out_lines))
+            os.chmod(tmp, orig_mode)
             os.replace(tmp, path)
     return counts
 
@@ -227,6 +240,8 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--telemetry", type=Path, default=DEFAULT_TELEMETRY)
     ap.add_argument("--training", type=Path, default=DEFAULT_TRAINING)
     ap.add_argument("--trajectories", type=Path, default=DEFAULT_TRAJECTORIES)
+    ap.add_argument("--cua-traces", type=Path, default=DEFAULT_CUA_TRACES,
+                    help="CUA trace JSONL store (default: ~/.prometheus/data/cua_traces)")
     ap.add_argument("--lcm", type=Path, action="append",
                     help="an LCM database; repeat for more (default: the data-dir lcm.db "
                          "and the legacy config-root one)")
@@ -251,6 +266,7 @@ def run(args: argparse.Namespace) -> int:
         ("telemetry.db", lambda: scrub_sqlite(args.telemetry, TELEMETRY_TARGETS, apply=args.apply, stamp=stamp)),
         ("training.db", lambda: scrub_sqlite(args.training, TRAINING_TARGETS, apply=args.apply, stamp=stamp)),
         ("trajectories/", lambda: scrub_jsonl_dir(args.trajectories, apply=args.apply)),
+        ("cua_traces/", lambda: scrub_jsonl_dir(args.cua_traces, apply=args.apply, recursive=True)),
     ]
     for db in lcm_dbs:
         stores.append((f"lcm ({db})", partial(

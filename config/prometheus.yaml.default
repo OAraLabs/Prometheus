@@ -1132,6 +1132,14 @@ learning:
       provider: llama_cpp
       base_url: "http://localhost:8080"
       model: gemma-4
+  # CUA trajectory export (cua-trace/1) — strictly opt-in, stored 0600 under
+  # ~/.prometheus/data/cua_traces/ with backup-exclusion markers, capture-time
+  # redaction, `oara scrub` coverage, and automatic expiry pruning. Never uploaded.
+  cua_trace:
+    enabled: false
+    capture_screenshots: false
+    expiry_days: 14
+    root_dir: ""
 
 # Golden-trace export — cloud "teacher" tool calls written as fine-tuning
 # JSONL. Incremental: each cycle exports only rows newer than the persisted
