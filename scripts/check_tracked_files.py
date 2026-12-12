@@ -42,6 +42,7 @@ FORBIDDEN_WORDS: tuple[tuple[int, str], ...] = (
     (5, "fcfeb23321ecaa0d4d9ecc95211b800145d04f7094b73d1b453b04cc469acbea"),
     (8, "3d94f4f70e79677ec8bdde1b4f3d48d8dd36fb7c07618c109b649a0e9c45c43d"),
     (18, "ece59ac3d33e8bfb708af0ca116309f279d4323bbd1572e1f6dd49583b635ff3"),
+    (10, "c4bb2c3a83389cb2a0808e66cd289dc14be4df7d436b86f59e22fea57ee17dd7"),
 )
 
 #: SHA-256 of "<word> <word>" (lowercased, one space): two whole words with only whitespace between them.
@@ -52,9 +53,9 @@ FORBIDDEN_PHRASES: tuple[str, ...] = (
 #: A tracked file under a folder of this name is a finding.
 PRIVATE_FOLDER = ".claude"
 
-#: Tracked files the name checks do not read, each for a stated reason. ``.mailmap`` maps old commit authors to the
-#: project's name; it has to name what it maps, and it changes nothing that ships.
-EXEMPT: frozenset[str] = frozenset({".mailmap"})
+#: Tracked files the name checks do not read, each for a stated reason. None today: ``.mailmap`` is read like
+#: every other file.
+EXEMPT: frozenset[str] = frozenset()
 
 _LETTERS = re.compile(r"[a-z]+")
 _SPACE = re.compile(r"\s+")

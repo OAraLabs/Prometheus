@@ -62,8 +62,8 @@ class FrameDigest:
     filepath: str
 
     # What's on screen
-    application: str = ""           # e.g., "TrackerRMS", "Chrome - Gmail", "Excel"
-    page_or_view: str = ""          # e.g., "Candidate Search", "Inbox", "Sheet1"
+    application: str = ""           # e.g., "JobBoard", "Chrome - Gmail", "Excel"
+    page_or_view: str = ""          # e.g., "Search Results", "Inbox", "Sheet1"
     url_if_visible: str = ""        # URL bar contents if visible
 
     # UI State — each element: {"type", "label", "state", "location"}
