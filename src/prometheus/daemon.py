@@ -1877,12 +1877,14 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     from prometheus.config.shipped_defaults import resolve_owner_chat_id
     _owner_chat = resolve_owner_chat_id(gateway_config)
 
-    if telegram is not None:
-        # Sprint 15b GRAFT: wire approval queue if enabled.
-        # NOTE: the queue's *prompt delivery* transport is still the Telegram
-        # adapter (constructor arg — adapter-into-subsystem, the reverse
-        # direction); the queue itself is attached to every gateway so
-        # /approve, /deny, /pending work from any surface.
+    _web_cfg_early = config.get("web") if isinstance(config.get("web"), dict) else {}
+    _web_wanted = bool(_web_cfg_early.get("enabled", False))
+    if telegram is not None or _web_wanted:
+        # Wire approval queue when enabled and at least one answering surface
+        # is configured (Telegram gateway or Beacon/web control plane).
+        # If web-only and the web bridge later refuses to start (_web_refused)
+        # or fails to launch, the queue is torn down fail-closed so no call
+        # can ever hang waiting for a surface that does not exist.
         approval_cfg = security_config.get("approval_queue", {})
         if approval_cfg.get("enabled", False):
             from prometheus.permissions.approval_queue import ApprovalQueue
@@ -1911,7 +1913,11 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             from prometheus.permissions.critical import CriticalRules
             approval_queue.critical_rules = CriticalRules.from_config(config)
             gateway_registry.attach("_approval_queue", approval_queue)
-            logger.info("Approval queue wired to gateway adapters")
+            logger.info(
+                "Approval queue wired (%s)",
+                "Telegram + web/Beacon" if (telegram is not None and _web_wanted)
+                else ("Telegram" if telegram is not None else "web/Beacon"),
+            )
 
     # Nothing to answer an approval prompt means every call that needs one is refused in seconds. Say so once, here,
     # where the queue either exists or does not (oara doctor reads the same answer from the config).
@@ -3285,11 +3291,25 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             # The desktop cockpit (computer-use v1.1 PR 6) rides the SignalBus:
             # the binding, every step, the end of a task, thumbnails, and the
             # desktop prompts' push to Beacon. SENTINEL builds the bus, and it
-            # ships off, so a daemon with computer use on and SENTINEL off had
-            # NO cockpit — Beacon never saw its own app pick. Computer use
-            # gets a bus of its own then; nothing else is wired to it.
+            # ships off, so a daemon with computer use or web-only approvals on
+            # and SENTINEL off had NO push channel — Beacon never saw live
+            # approval_pending frames. Build a minimal SignalBus here when needed.
             if computer.runner is not None and "signal_bus" not in dir():
                 signal_bus = computer.cockpit_bus(telemetry=telemetry)
+            elif (
+                not _web_refused
+                and "approval_queue" in dir()
+                and approval_queue is not None
+                and "signal_bus" not in dir()
+            ):
+                from prometheus.sentinel.signals import SignalBus
+
+                signal_bus = SignalBus(telemetry=telemetry)
+            if not _web_refused and "signal_bus" in dir() and signal_bus is not None:
+                if "approval_queue" in dir() and approval_queue is not None and approval_queue.signal_bus is None:
+                    approval_queue.signal_bus = signal_bus
+                if hold_lifts.signal_bus is None:
+                    hold_lifts.signal_bus = signal_bus
 
             if _web_refused:
                 # Token bootstrap failed and nothing is configured: do NOT bind
@@ -3298,6 +3318,17 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                     "Web bridge SKIPPED — refusing to serve an unauthenticated "
                     "control plane (see WEB REFUSED above)."
                 )
+                # Fail closed: if no Telegram gateway exists either, tear down
+                # the approval queue so requests are denied immediately instead
+                # of hanging with no surface able to answer them.
+                if telegram is None and "approval_queue" in dir() and approval_queue is not None:
+                    security_gate._approval_queue = None
+                    approval_queue = None
+                    _fallback_surface = computer.approvals_for(None) if computer.runner is not None else None
+                    gateway_registry.attach("_approval_queue", _HoldSurface(_fallback_surface, hold_lifts))
+                    _web_gap = approval_channel_gap(config, queue_built=False)
+                    if _web_gap is not None:
+                        logger.warning("Approval queue torn down: %s. %s", _web_gap.message, _web_gap.fix)
                 web_task = None
             else:
                 web_task = asyncio.create_task(launch_web(
@@ -3362,6 +3393,16 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 )
         except Exception as exc:
             logger.warning("Web bridge not available: %s", exc)
+            # Fail closed: if web failed to launch and Telegram is absent,
+            # tear down the unanswerable approval queue.
+            if telegram is None and "approval_queue" in dir() and approval_queue is not None:
+                security_gate._approval_queue = None
+                approval_queue = None
+                _fallback_surface = computer.approvals_for(None) if computer.runner is not None else None
+                gateway_registry.attach("_approval_queue", _HoldSurface(_fallback_surface, hold_lifts))
+                _web_gap = approval_channel_gap(config, queue_built=False)
+                if _web_gap is not None:
+                    logger.warning("Approval queue torn down: %s. %s", _web_gap.message, _web_gap.fix)
 
     # The banner says only what is true by now: the port when the web bridge was launched, the
     # model the server reported. Printed here, after the boot logging, so it is the last thing on the
