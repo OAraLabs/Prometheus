@@ -33,6 +33,7 @@ SECRET_FILENAMES: frozenset[str] = frozenset({
     "secrets.yaml",
     "secrets.yml",
     "mcp_servers.json",
+    "mcp_oauth.json",
 })
 SECRET_PREFIXES: tuple[str, ...] = (".env.",)
 SECRET_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".p12", ".pfx", ".jks")

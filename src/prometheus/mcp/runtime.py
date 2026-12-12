@@ -103,8 +103,9 @@ class McpRuntime:
     (not per-session) since Prometheus typically runs one agent loop.
     """
 
-    def __init__(self, server_configs: dict[str, dict]) -> None:
+    def __init__(self, server_configs: dict[str, dict], *, oauth_manager: Any | None = None) -> None:
         self._server_configs = server_configs
+        self._oauth_manager = oauth_manager
         self._config_fingerprint = create_config_fingerprint(server_configs)
         self._sessions: dict[str, _McpSession] = {}
         self._catalog: McpToolCatalog | None = None
@@ -346,6 +347,18 @@ class McpRuntime:
             _exit_stack=stack,
         )
 
+    def _oauth_auth_for(self, server_name: str) -> httpx.Auth | None:
+        mgr = self._oauth_manager
+        if mgr is None:
+            from prometheus.mcp.oauth import McpOAuthManager, McpOAuthStore
+
+            store = McpOAuthStore()
+            if store.get(server_name) is None:
+                return None
+            mgr = McpOAuthManager(store)
+            self._oauth_manager = mgr
+        return mgr.build_httpx_auth(server_name)
+
     async def _connect_http(
         self,
         server_name: str,
@@ -353,15 +366,16 @@ class McpRuntime:
     ) -> _McpSession:
         """Connect to an MCP server over streamable HTTP or SSE.
 
-        The stored ``headers`` (a bearer, usually) go on every request to the
-        server and nowhere else: the log line names the URL with any password
-        masked, never a header.
+        The stored ``headers`` (a bearer, usually) or OAuth 2.1 access token go
+        on every request to the server and nowhere else: the log line names the
+        URL with any password masked, never a header or token.
         """
         logger.info(
             "MCP connecting (%s): %s -> %s",
             config.transport_type, server_name, config.description,
         )
-        stack, session = await self._open_http(config)
+        auth = self._oauth_auth_for(server_name)
+        stack, session = await self._open_http(config, auth=auth)
         return _McpSession(
             server_name=server_name,
             session=session,
@@ -370,23 +384,30 @@ class McpRuntime:
         )
 
     @staticmethod
-    async def _open_http(config: ResolvedHttpTransport) -> tuple[AsyncExitStack, ClientSession]:
+    async def _open_http(
+        config: ResolvedHttpTransport,
+        *,
+        auth: httpx.Auth | None = None,
+    ) -> tuple[AsyncExitStack, ClientSession]:
         """An initialized session over *config*'s transport, and the stack that closes it."""
         stack = AsyncExitStack()
         timeout_s = config.timeout_ms / 1000
         try:
             if config.transport_type == "streamable-http":
                 # The SDK's own client factory (redirect and origin handling), with
-                # the stored headers; the SDK's 300 s read timeout for the stream.
+                # the stored headers (and OAuth auth adapter when signed in); the
+                # SDK's 300 s read timeout for the stream.
                 http_client = await stack.enter_async_context(create_mcp_http_client(
-                    headers=config.headers, timeout=httpx.Timeout(timeout_s, read=300.0),
+                    headers=config.headers,
+                    timeout=httpx.Timeout(timeout_s, read=300.0),
+                    auth=auth,
                 ))
                 read_stream, write_stream, _session_id = await stack.enter_async_context(
                     streamable_http_client(config.url, http_client=http_client)
                 )
             else:
                 read_stream, write_stream = await stack.enter_async_context(
-                    sse_client(config.url, headers=config.headers, timeout=timeout_s)
+                    sse_client(config.url, headers=config.headers, timeout=timeout_s, auth=auth)
                 )
             session = await stack.enter_async_context(
                 ClientSession(read_stream, write_stream)
@@ -484,7 +505,7 @@ class McpRuntime:
             if not isinstance(resolved, ResolvedHttpTransport):
                 raise ValueError(f"MCP server {server_name!r} is not reached over HTTP")
             config = dataclasses.replace(resolved, headers={**(resolved.headers or {}), **turn_headers})
-            stack, own = await self._open_http(config)
+            stack, own = await self._open_http(config, auth=self._oauth_auth_for(server_name))
             async with stack:
                 result = await own.call_tool(tool_name, arguments)
         else:

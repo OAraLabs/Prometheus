@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 194 paths
+## Daemon app — 197 paths
 
 | Path | Methods |
 |---|---|
@@ -115,6 +115,9 @@ one is the explanation.
 | `/api/learning/video-ingest/upload` | POST |
 | `/api/mcp/servers` | GET, POST |
 | `/api/mcp/servers/{name}` | DELETE, PATCH |
+| `/api/mcp/servers/{name}/oauth` | DELETE |
+| `/api/mcp/servers/{name}/oauth/complete` | POST |
+| `/api/mcp/servers/{name}/oauth/start` | POST |
 | `/api/media` | GET |
 | `/api/memory/current` | GET, PUT |
 | `/api/model` | GET, PUT |

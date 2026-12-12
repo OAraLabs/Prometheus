@@ -220,6 +220,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/mcp/servers"),
     ("DELETE", "/api/mcp/servers/{name}"),
     ("PATCH", "/api/mcp/servers/{name}"),
+    ("POST", "/api/mcp/servers/{name}/oauth/start"),
+    ("POST", "/api/mcp/servers/{name}/oauth/complete"),
+    ("DELETE", "/api/mcp/servers/{name}/oauth"),
     # /api/media
     ("GET", "/api/media"),
     # /api/memory

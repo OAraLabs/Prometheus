@@ -453,6 +453,8 @@ security:
     # The credentials folder, whole: the env file, its backups (`env.bak-<date>`), the APNs signing key
     # (`AuthKey_<id>.p8`, push.apns.key_path) and any token beside them. The configuration lives in ~/.prometheus.
     - "/*/.config/prometheus"
+    # MCP OAuth tokens (mcp/oauth.py) and their temp side file.
+    - "/*/.prometheus/data/mcp_oauth.json*"
   # THE ABOVE DOES NOT COVER bash. denied_paths is only consulted when a call
   # passes a file_path, and bash is handed a command string — so at BOTH
   # origins `cat ~/.ssh/id_*` is ALLOW. Measured, not inferred. Any check on

@@ -3483,6 +3483,37 @@ def create_app(
             logger.warning("MCP REST: could not write the security audit row "
                            "for %r", name, exc_info=True)
 
+    def _mcp_oauth_manager():
+        from prometheus.mcp.oauth import McpOAuthManager, McpOAuthStore
+
+        runtime = getattr(app.state, "mcp_runtime", None)
+        mgr = getattr(app.state, "mcp_oauth_manager", None) or (
+            getattr(runtime, "_oauth_manager", None) if runtime is not None else None
+        )
+        if mgr is None:
+            mgr = McpOAuthManager(McpOAuthStore())
+        app.state.mcp_oauth_manager = mgr
+        if runtime is not None:
+            runtime._oauth_manager = mgr
+        return mgr
+
+    def _mcp_audit_oauth(request: "Request", action: str, name: str, outcome: str) -> None:
+        try:
+            from prometheus.permissions.audit import AuditDecision, AuditLogger
+            from prometheus.config.paths import get_data_dir
+
+            identity = getattr(request.state, "device_identity", None)
+            AuditLogger(get_data_dir()).log(
+                tool_name=f"mcp.oauth_{action}",
+                decision=AuditDecision.ALLOW,
+                trust_level=0,
+                reason=f"MCP OAuth {action} for {name!r} → {outcome}",
+                tool_input={"name": name, "action": action},
+                user_id=getattr(identity, "id", None) or "global-token",
+            )
+        except Exception:  # noqa: BLE001 — an audit sink must not fail the route
+            logger.warning("MCP OAuth: could not write audit row for %r", name, exc_info=True)
+
     async def _mcp_server_card(name: str, definition: dict, source: str,
                                *, probe: bool = False) -> dict:
         from prometheus.mcp.store import McpServerStore
@@ -3495,6 +3526,7 @@ def create_app(
             **McpServerStore.public_view(
                 {k: v for k, v in definition.items() if k != "enabled"}
             ),
+            "oauth": _mcp_oauth_manager().store.public_status(name),
         }
         if runtime is None:
             # Honest absence: the runtime was never constructed this boot
@@ -3676,6 +3708,7 @@ def create_app(
             return JSONResponse(status_code=409, content={
                 "error": f"{name!r} is config-managed (prometheus.yaml) — "
                          "edit it there"})
+        prev_def = _mcp_store().load().get(name)
         try:
             merged = _mcp_store().patch(name, body)
         except KeyError:
@@ -3683,6 +3716,10 @@ def create_app(
                                 content={"error": f"unknown server {name!r}"})
         except McpStoreError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
+        # Revoke OAuth tokens + pending PKCE flows whenever the server's URL changes (or ceases to be HTTP)
+        # so stored tokens bound to the old origin can never be sent to a different endpoint.
+        if prev_def is not None and prev_def.get("url") != merged.get("url"):
+            _mcp_oauth_manager().revoke(name)
         try:
             if merged.get("enabled", True):
                 applies = await _mcp_apply_live(name, merged)
@@ -3717,11 +3754,96 @@ def create_app(
         if not _mcp_store().delete(name):
             return JSONResponse(status_code=404,
                                 content={"error": f"unknown server {name!r}"})
+        await _mcp_oauth_manager().revoke_with_provider(name)
         try:
             applies = await _mcp_apply_live(name, None)
         except _GrammarRefreshError as exc:
             return _grammar_refresh_failed(exc)
         return {"ok": True, "applies": applies}
+
+    def _mcp_find_definition(name: str) -> tuple[dict, str] | None:
+        for n, definition, source in _mcp_all_definitions():
+            if n == name:
+                return definition, source
+        return None
+
+    @app.post("/api/mcp/servers/{name}/oauth/start")
+    async def post_mcp_oauth_start(name: str, body: dict, request: Request):
+        from prometheus.mcp.oauth import McpOAuthError
+
+        if (err := _mcp_write_allowed(request)) is not None:
+            return err
+        found = _mcp_find_definition(name)
+        if found is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown server {name!r}"})
+        definition, _source = found
+        url = definition.get("url")
+        if not isinstance(url, str) or not url:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"{name!r} is not a remote HTTP MCP server; OAuth sign-in applies only to URL servers"},
+            )
+        redirect_uri = body.get("redirect_uri")
+        if not isinstance(redirect_uri, str) or not redirect_uri:
+            return JSONResponse(status_code=400, content={"error": "body needs redirect_uri"})
+        raw_scopes = body.get("scopes")
+        scopes = [s for s in raw_scopes if isinstance(s, str)] if isinstance(raw_scopes, list) else None
+        client_id = body.get("client_id") if isinstance(body.get("client_id"), str) else None
+        try:
+            started = await _mcp_oauth_manager().start(
+                name, url, redirect_uri, scopes=scopes, client_id=client_id
+            )
+        except McpOAuthError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        _mcp_audit_oauth(request, "start", name, "authorize_url_issued")
+        return {"ok": True, **started}
+
+    @app.post("/api/mcp/servers/{name}/oauth/complete")
+    async def post_mcp_oauth_complete(name: str, body: dict, request: Request):
+        from prometheus.mcp.oauth import McpOAuthError
+
+        if (err := _mcp_write_allowed(request)) is not None:
+            return err
+        found = _mcp_find_definition(name)
+        if found is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown server {name!r}"})
+        definition, source = found
+        code = body.get("code")
+        state = body.get("state")
+        if not isinstance(code, str) or not isinstance(state, str):
+            return JSONResponse(status_code=400, content={"error": "body needs code and state"})
+        try:
+            oauth_status = await _mcp_oauth_manager().complete(name, code, state)
+        except McpOAuthError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        applies = "live"
+        if definition.get("enabled", True):
+            try:
+                applies = await _mcp_apply_live(name, definition)
+            except _GrammarRefreshError as exc:
+                return _grammar_refresh_failed(exc)
+        _mcp_audit_oauth(request, "complete", name, applies)
+        card = await _mcp_server_card(name, definition, source, probe=False)
+        return {"ok": True, "applies": applies, "oauth": oauth_status, "server": card}
+
+    @app.delete("/api/mcp/servers/{name}/oauth")
+    async def delete_mcp_oauth(name: str, request: Request):
+        if (err := _mcp_write_allowed(request)) is not None:
+            return err
+        found = _mcp_find_definition(name)
+        if found is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown server {name!r}"})
+        definition, source = found
+        rev = await _mcp_oauth_manager().revoke_with_provider(name)
+        applies = "live"
+        if definition.get("enabled", True):
+            try:
+                applies = await _mcp_apply_live(name, definition)
+            except _GrammarRefreshError as exc:
+                return _grammar_refresh_failed(exc)
+        _mcp_audit_oauth(request, "revoke", name, applies)
+        card = await _mcp_server_card(name, definition, source, probe=False)
+        return {"ok": True, **rev, "applies": applies, "server": card}
 
     # ── Profiles ────────────────────────────────────────────────────
 

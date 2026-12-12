@@ -74,6 +74,7 @@ def test_a_home_path_cannot_break_out_of_the_profile():
         # + pause.json (the pause-everything state, read at boot) + bot_spend_ledger.db, with scheduled-jobs files
         r'#"/(cron_(jobs\.json|history\.jsonl|undelivered\.jsonl|scheduler\.pid)|pause\.json|bot_spend_ledger\.db)[^/]*$"',
         r'#"/mcp_servers\.json[^/]*$"',
+        r'#"/mcp_oauth\.json[^/]*$"',
         r'#"/xai_oauth\.json[^/]*$"',
         r'#"/lcm\.db[^/]*$"',
     }, regexes
