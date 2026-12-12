@@ -118,9 +118,23 @@ def _origin_tuple(url: str) -> tuple[str, str, int]:
     return (scheme, host, port)
 
 
-def _canonical_resource_key(url: str) -> tuple[tuple[str, str, int], str]:
-    parsed = urlparse(url)
-    return (_origin_tuple(url), parsed.path.rstrip("/"))
+def _resource_matches_server(server_url: str, prm_resource: str) -> bool:
+    """RFC 9728 §3.3 / MCP SDK check_resource_allowed semantics.
+
+    Returns True iff ``prm_resource`` shares the exact same origin as ``server_url``
+    and ``server_url``'s path starts with ``prm_resource``'s path at a segment boundary
+    (so a root PRM advertising the bare origin matches ``https://host/mcp``, while
+    ``https://host/mc`` or ``https://host/other`` or another origin is refused).
+    """
+    if _origin_tuple(server_url) != _origin_tuple(prm_resource):
+        return False
+    srv_path = urlparse(server_url).path or "/"
+    prm_path = urlparse(prm_resource).path or "/"
+    if not srv_path.endswith("/"):
+        srv_path += "/"
+    if not prm_path.endswith("/"):
+        prm_path += "/"
+    return srv_path.startswith(prm_path)
 
 
 def validate_oauth_url(
@@ -601,7 +615,6 @@ class McpOAuthManager:
         parsed = urlparse(server_url)
         origin = f"{parsed.scheme}://{parsed.netloc}"
         path = parsed.path.rstrip("/")
-        want_resource_key = _canonical_resource_key(server_url)
 
         # 1. Headers-only probe for WWW-Authenticate resource_metadata hint (RFC 9728 §5.1)
         prm_candidates: list[str] = []
@@ -629,14 +642,14 @@ class McpOAuthManager:
             prm = await self._get_json(client, prm_url, "protected resource metadata")
             if prm is None:
                 continue
-            # RFC 9728 §3.3: if protected-resource metadata declares `resource`, it MUST match the MCP server URL
-            # (same origin and normalized path) — defence in depth against misdirected/hijacked metadata.
+            # RFC 9728 §3.3 / MCP SDK check_resource_allowed: if protected-resource metadata declares
+            # `resource`, it MUST share the server's origin and be a segment-boundary prefix of the server URL.
             if "resource" in prm:
                 raw_res = prm.get("resource")
                 if not isinstance(raw_res, str) or not raw_res:
                     raise McpOAuthError("protected resource metadata has an invalid resource value (RFC 9728 §3.3)")
                 validated_res = validate_oauth_url(raw_res, label="resource indicator")
-                if _canonical_resource_key(validated_res) != want_resource_key:
+                if not _resource_matches_server(server_url, validated_res):
                     raise McpOAuthError("protected resource metadata resource does not match MCP server URL (RFC 9728 §3.3)")
                 resource = validated_res
             servers = prm.get("authorization_servers")

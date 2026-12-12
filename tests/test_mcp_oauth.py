@@ -355,8 +355,15 @@ async def test_rejects_missing_or_plain_pkce_issuer_mismatch_ssrf_and_redirects(
     with pytest.raises(McpOAuthError, match="issuer mismatch"):
         await mgr_iss.start("srv", "https://mcp.example.com/mcp", "http://127.0.0.1:41000/cb")
 
-    # Protected-resource metadata resource mismatch (RFC 9728 §3.3) refused (wrong origin and wrong path)
-    for bad_res in ("https://other.example.com/mcp", "https://mcp.example.com/other"):
+    # Protected-resource metadata resource matching (RFC 9728 §3.3 / MCP SDK check_resource_allowed):
+    # - origin-only resource (root PRM) is ALLOWED for https://mcp.example.com/mcp
+    t_root = _mock_oauth_transport(captured={}, prm_resource="https://mcp.example.com")
+    mgr_root = McpOAuthManager(store, http_client_factory=lambda: httpx.AsyncClient(transport=t_root))
+    started_root = await mgr_root.start("srv", "https://mcp.example.com/mcp", "http://127.0.0.1:41000/cb")
+    assert parse_qs(urlparse(started_root["authorize_url"]).query)["resource"] == ["https://mcp.example.com"]
+
+    # - different origin, different path, or non-segment prefix are REFUSED
+    for bad_res in ("https://other.example.com/mcp", "https://mcp.example.com/other", "https://mcp.example.com/mc"):
         t_res = _mock_oauth_transport(captured={}, prm_resource=bad_res)
         mgr_res = McpOAuthManager(store, http_client_factory=lambda t_res=t_res: httpx.AsyncClient(transport=t_res))
         with pytest.raises(McpOAuthError, match="RFC 9728"):
