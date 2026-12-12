@@ -692,6 +692,11 @@ class LoopContext:
     adapter: object | None = None             # ModelAdapter — wired in Sprint 3
     telemetry: object | None = None           # ToolCallTelemetry — wired in Sprint 3
     cwd: Path = field(default_factory=Path.cwd)
+    # True when ``cwd`` is a configured workspace root the daemon chose for turns with no workspace of their
+    # own (context/workspace.default_work_folder), not merely the process's folder. A relative write then
+    # resolves there for the gate exactly as the tool resolves it, as in a workspace session (#345 kept
+    # relative writes unknown only because the process's folder was an accident).
+    cwd_is_workspace_root: bool = False
     max_turns: int = SHIPPED_MAX_TURNS
     max_tool_iterations: int = SHIPPED_MAX_TOOL_ITERATIONS
     # SPRINT-coding-mode v2 (scope item 1): per-RUN thinking override,
@@ -958,6 +963,11 @@ def _effective_max_tool_iterations(context: LoopContext) -> int:
 # asyncio.gather spawns for parallel tools, so a tool call always sees the
 # run that dispatched it. None = the daemon's cwd and the gate's own roots.
 _RUN_PATHS: contextvars.ContextVar = contextvars.ContextVar("prometheus_run_paths", default=None)
+
+
+def _cwd_is_chosen_root(context: "LoopContext", run_cwd: Path) -> bool:
+    """Whether *run_cwd* is the workspace root the daemon chose as the agent's folder (not the process's own)."""
+    return bool(getattr(context, "cwd_is_workspace_root", False)) and Path(run_cwd) == Path(context.cwd)
 
 
 def _run_paths(context: "LoopContext") -> tuple[Path, tuple[Path, ...] | None]:
@@ -6287,7 +6297,7 @@ async def _execute_tool_call(
         # relative write stays unknown (#345).
         _file_path, _path_unknown = gate_path_for(
             tool_name, tool_input, schema=_gate_schema, base=_run_cwd,
-            write_base=_run_cwd if _run_roots else None,
+            write_base=_run_cwd if (_run_roots or _cwd_is_chosen_root(context, _run_cwd)) else None,
         )
         # Whether that path gets WRITTEN to, from the parameter's own
         # declaration. This is what the workspace boundary keys on; it used to
@@ -6594,7 +6604,7 @@ async def _execute_tool_call(
             _schema = tool.input_model.model_json_schema() if getattr(tool, "input_model", None) else None
             _cwd, _roots = _run_paths(context)
             _decided_path = _gate_path_for(tool_name, tool_input, schema=_schema, base=_cwd,
-                                           write_base=_cwd if _roots else None)[0] or None
+                                           write_base=_cwd if (_roots or _cwd_is_chosen_root(context, _cwd)) else None)[0] or None
         except Exception:  # noqa: BLE001 — without it the tool resolves its own argument, as it always did
             _decided_path = None
 
@@ -6933,6 +6943,7 @@ class AgentLoop:
         adapter=None,
         telemetry=None,
         cwd: Path | None = None,
+        cwd_is_workspace_root: bool = False,
         model_router: object | None = None,
         divergence_detector: object | None = None,
         post_result_hooks: list[object] | None = None,
@@ -7002,6 +7013,7 @@ class AgentLoop:
         self._adapter = adapter
         self._telemetry = telemetry
         self._cwd = cwd or Path.cwd()
+        self._cwd_is_workspace_root = bool(cwd_is_workspace_root and cwd is not None)
         self._post_task_hooks: list[Callable] = []
         self._tool_trace: list[dict] = []
         # Sprint 10
@@ -7149,6 +7161,7 @@ class AgentLoop:
             adapter=self._adapter,
             telemetry=self._telemetry,
             cwd=self._cwd,
+            cwd_is_workspace_root=self._cwd_is_workspace_root,
             model_router=self._model_router,
             divergence_detector=self._divergence_detector,
             post_result_hooks=self._post_result_hooks,

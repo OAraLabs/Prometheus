@@ -4322,7 +4322,7 @@ def cmd_workspace(
     from pathlib import Path as _Path
 
     from prometheus.config.shipped_defaults import resolve_workspace_root
-    from prometheus.context.workspace import describe_workspace, validate_workspace_path
+    from prometheus.context.workspace import default_work_folder, describe_workspace, validate_workspace_path
 
     if not session_id:
         return "No active session."
@@ -4335,7 +4335,8 @@ def cmd_workspace(
     roots_list = roots if isinstance(roots, list) else [roots]
     if not text:
         return describe_workspace(
-            session_id, store.get_session_workspace(session_id), str(_Path.cwd()), roots_list,
+            session_id, store.get_session_workspace(session_id),
+            str(default_work_folder(security_cfg or {}) or _Path.cwd()), roots_list,
         )
     if text.lower() in ("clear", "none", "off", "unset"):
         store.set_session_workspace(session_id, "", set_by=set_by)
