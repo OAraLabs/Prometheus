@@ -95,34 +95,63 @@ def test_web_only_deliberate_open_refuses_queue_and_gap_says_why(monkeypatch: py
 
 
 def test_web_only_shell_readable_token_refuses_queue_and_gap_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    # Case 1: web.api_token set inline in prometheus.yaml (shell can read it even with read floor on)
-    cfg_inline = {
-        "security": {"permission_mode": "cautious", "approval_queue": {"enabled": True}},
-        "gateway": {"telegram_enabled": False},
-        "web": {"enabled": True, "api_token": "inline-secret-in-yaml"},
-    }
-    reason_inline = web_approval_block_reason(cfg_inline, read_floor_active=True)
-    assert reason_inline is not None and "readable by the agent's shell" in reason_inline
-    gap_inline = approval_channel_gap(cfg_inline, read_floor_active=True)
-    assert gap_inline is not None and "readable by the agent's shell" in gap_inline.message
+    from prometheus.permissions import confinement as _c
+    from prometheus.security import env_scrub as _scrub
 
-    # Case 2: PROMETHEUS_ENV_FILE moved outside ~/.config/*/*env
-    moved = tmp_path / "outside-env"
-    moved.write_text("PROMETHEUS_API_TOKEN=moved-token\n", encoding="utf-8")
-    monkeypatch.setenv("PROMETHEUS_ENV_FILE", str(moved))
+    monkeypatch.setattr(_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
+
+    # Case 1: web.api_token set inline in prometheus.yaml (string, integer, or whitespace)
+    for bad_token in ("inline-secret-in-yaml", 12345678, "   "):
+        cfg_inline = {
+            "security": {"permission_mode": "cautious", "approval_queue": {"enabled": True}},
+            "gateway": {"telegram_enabled": False},
+            "web": {"enabled": True, "api_token": bad_token},
+        }
+        assert web_approval_block_reason(cfg_inline, read_floor_active=True) is not None
+        assert approval_channel_gap(cfg_inline, read_floor_active=True) is not None
+
+    # Case 2: PROMETHEUS_ENV_FILE moved outside ~/.config/*/*env — blocked BOTH pre-mint (empty) and post-mint
+    moved_empty = tmp_path / "outside-empty-env"
+    monkeypatch.setenv("PROMETHEUS_ENV_FILE", str(moved_empty))
     cfg_moved = _config("cautious", enabled=True, telegram=False, web=True)
     assert web_approval_block_reason(cfg_moved, read_floor_active=True) is not None
     assert approval_channel_gap(cfg_moved, read_floor_active=True) is not None
 
-    # Case 3: bash read floor NOT active -> shell can read even the canonical env file
+    moved_empty.write_text("PROMETHEUS_API_TOKEN=moved-token\n", encoding="utf-8")
+    assert web_approval_block_reason(cfg_moved, read_floor_active=True) is not None
+    assert approval_channel_gap(cfg_moved, read_floor_active=True) is not None
+
+    # Case 3 (H1): PROMETHEUS_API_TOKEN or PROMETHEUS_API_TOKEN_FILE inherited from launch env
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("PROMETHEUS_ENV_FILE", raising=False)
     env_file = tmp_path / ".config" / "prometheus" / "env"
     env_file.parent.mkdir(parents=True, exist_ok=True)
     env_file.write_text("PROMETHEUS_API_TOKEN=tok\n", encoding="utf-8")
+    for launch_var in ("PROMETHEUS_API_TOKEN", "PROMETHEUS_API_TOKEN_FILE"):
+        monkeypatch.setattr(_scrub, "_LAUNCH_ENV_SECRET_NAMES", (launch_var,))
+        reason_launch = web_approval_block_reason(cfg_moved, read_floor_active=True)
+        assert reason_launch is not None and "launch environment" in reason_launch
+        assert approval_channel_gap(cfg_moved, read_floor_active=True) is not None
+    monkeypatch.setattr(_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
+
+    # Case 4: bash read floor NOT active -> shell can read even the canonical env file
     reason_no_floor = web_approval_block_reason(cfg_moved, read_floor_active=False)
     assert reason_no_floor is not None and "bash read floor" in reason_no_floor
     assert approval_channel_gap(cfg_moved, read_floor_active=False) is not None
+
+    # Case 5 (H2): stale / incomplete Linux AppArmor profile (STATE_ACTIVE with STALE PROFILE or outside profile)
+    for stale_detail in (
+        "profile prometheus-bash; STALE PROFILE: ~/.config can be renamed out from under the env rule (#766)",
+        "profile prometheus-bash; renaming ~/.config refused; devices.db is outside the profile's rules",
+    ):
+        monkeypatch.setattr(
+            _c,
+            "floor_report",
+            lambda **kw: {"bash_read_floor": {"state": _c.STATE_ACTIVE, "detail": stale_detail}},
+        )
+        reason_stale = web_approval_block_reason(cfg_moved)
+        assert reason_stale is not None and "complete active bash read floor" in reason_stale
+        assert approval_channel_gap(cfg_moved) is not None
 
 
 def test_telegram_setups_unchanged_even_with_open_or_inline_web_token():
@@ -176,13 +205,17 @@ def test_both_configured_but_the_queue_not_built_names_both():
 
 def test_the_daemon_reports_the_gap_and_fails_closed_when_web_refused():
     # The wiring: startup warning reads the same function the doctor row does,
-    # and _web_refused tears down an unanswerable web-only queue fail-closed.
+    # web_approval_block_reason runs off the event loop via asyncio.to_thread,
+    # and _web_refused / async web_task exit tear down + withdraw pending approvals fail-closed.
     import prometheus.daemon as daemon
 
     source = inspect.getsource(daemon)
     assert "approval_channel_gap(" in source
     assert "queue_built=" in source
     assert "security_gate._approval_queue = None" in source
+    assert "asyncio.to_thread(web_approval_block_reason" in source
+    assert "web_task.add_done_callback" in source
+    assert "withdraw_pending_for_shutdown" in source
 
 
 # ── oara doctor ──────────────────────────────────────────────────────────────
@@ -195,14 +228,18 @@ def test_doctor_warns_with_the_fix_on_the_shipped_default():
 
 
 def test_doctor_is_ok_when_something_can_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from prometheus.permissions import approval_channel as _ac
+    from prometheus.security import env_scrub as _scrub
+
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("PROMETHEUS_ENV_FILE", raising=False)
     monkeypatch.delenv("PROMETHEUS_API_TOKEN_FILE", raising=False)
     monkeypatch.delenv("PROMETHEUS_API_TOKEN", raising=False)
+    monkeypatch.setattr(_scrub, "_LAUNCH_ENV_SECRET_NAMES", ())
     env_file = tmp_path / ".config" / "prometheus" / "env"
     env_file.parent.mkdir(parents=True, exist_ok=True)
     env_file.write_text("PROMETHEUS_API_TOKEN=safe-floored-token\n", encoding="utf-8")
-    monkeypatch.setattr("prometheus.config.api_token.read_floor_is_active", lambda _cfg: True)
+    monkeypatch.setattr(_ac, "_read_floor_complete", lambda _cfg: (True, "active"))
 
     assert check_approval_channel(_config("cautious", enabled=True, telegram=True)).status == "ok"
     assert check_approval_channel(_config("cautious", enabled=True, web=True)).status == "ok"

@@ -97,7 +97,7 @@ def token_exposure(config: dict[str, Any] | None) -> list[str]:
     """
     reasons: list[str] = []
     in_config = ((config or {}).get("web") or {}).get("api_token")
-    if isinstance(in_config, str) and in_config.strip():
+    if in_config is not None and str(in_config).strip():
         reasons.append("web.api_token is set in prometheus.yaml, which the shell can read")
     named = token_file_path()
     if named.strip() and not _under_the_env_floor(named):
