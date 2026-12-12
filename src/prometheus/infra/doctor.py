@@ -359,6 +359,7 @@ class Doctor:
         checks.append(self._check_data_dir())
         checks.append(self._check_bootstrap_files())
         checks.append(self._check_dependencies())
+        checks.append(self._check_browser_automation())
 
         # ── Connectivity ──
         checks.append(await self._check_inference(state))
@@ -495,6 +496,26 @@ class Doctor:
             message="all required packages installed",
         )
 
+    def _check_browser_automation(self) -> DiagnosticCheck:
+        """Is optional Playwright installed for BrowserTool?
+
+        BrowserTool stays registered without Playwright (test_tool_advertisement),
+        so report presence here explicitly rather than letting "all required
+        packages installed" imply headless browser automation is ready.
+        """
+        import importlib.util
+
+        if importlib.util.find_spec("playwright") is not None:
+            return DiagnosticCheck(
+                name="Browser tool", category="platform", status="ok",
+                message="playwright installed (BrowserTool ready)",
+            )
+        return DiagnosticCheck(
+            name="Browser tool", category="platform", status="info",
+            message="playwright not installed — BrowserTool unavailable (optional)",
+            fix="Install playwright in this environment and run `playwright install chromium` to enable BrowserTool.",
+        )
+
     def _check_bootstrap_files(self) -> DiagnosticCheck:
         """SOUL.md and AGENTS.md exist?"""
         config_dir = get_config_dir()
@@ -608,13 +629,20 @@ class Doctor:
 
     def _check_cloud_keys(self) -> DiagnosticCheck:
         """CLOUD EXPANSION (2026-07): one info line listing which optional
-        cloud-service keys are present in the environment.
+        cloud-service keys are present in the environment or canonical env file.
 
         Set/not-set ONLY — values are never echoed (not even masked). These
         services are dormant-until-keyed by design, so absence is "info",
-        never a warning.
+        never a warning. Reads ``parse_env_file()`` alongside ``os.environ``
+        so this row agrees with ``_check_inference`` and ``oara daemon``.
         """
         import os
+        from prometheus.config.env_file import parse_env_file
+
+        env_file = parse_env_file()
+
+        def _has(name: str) -> bool:
+            return bool(os.environ.get(name) or env_file.get(name))
 
         llm_keys = (
             ("DeepSeek", "DEEPSEEK_API_KEY"),
@@ -629,13 +657,10 @@ class Doctor:
             ("DashScope/WAN", "DASHSCOPE_API_KEY"),
         )
         parts = [
-            f"{label} {'set' if os.environ.get(env) else 'not set'}"
+            f"{label} {'set' if _has(env) else 'not set'}"
             for label, env in llm_keys
         ]
-        kling_ok = bool(
-            os.environ.get("KLING_ACCESS_KEY")
-            and os.environ.get("KLING_SECRET_KEY")
-        )
+        kling_ok = _has("KLING_ACCESS_KEY") and _has("KLING_SECRET_KEY")
         parts.append(f"Kling AK+SK {'set' if kling_ok else 'not set'}")
         return DiagnosticCheck(
             name="Cloud keys", category="connectivity", status="info",

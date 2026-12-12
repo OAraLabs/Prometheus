@@ -1568,7 +1568,7 @@ def create_app(
         return reg.snapshot()
 
     @app.get("/api/status")
-    async def get_status():
+    async def get_status(request: Request):
         running_sha, tree_head, stale = _staleness()
         # Sprint 2 (OAra config-dark law): report compaction wiring so external
         # audits can detect expected-but-dark. enabled == the assembly-time
@@ -1603,7 +1603,14 @@ def create_app(
         security_state = await _floor_state()
         hello_now = _hello_payload()
         _paused = pause_state.current()
-        return {
+        _is_operator = _scope(request).unrestricted
+        import importlib.util as _importlib_util
+
+        _cfg = app.state.config if isinstance(getattr(app.state, "config", None), dict) else (config if isinstance(config, dict) else {})
+        _learning_cfg = _cfg.get("learning") if isinstance(_cfg.get("learning"), dict) else {}
+        _vi_cfg = _learning_cfg.get("video_ingest") if isinstance(_learning_cfg.get("video_ingest"), dict) else {}
+        _coding_cfg = _cfg.get("coding") if isinstance(_cfg.get("coding"), dict) else {}
+        status_payload: dict[str, Any] = {
             "state": _live_state,
             # Pause everything (engine/pause.py): null, or {since, by, reason}.
             "paused": _paused.to_dict() if _paused is not None else None,
@@ -1735,6 +1742,16 @@ def create_app(
             "name": hello_now["name"],
             "fp": hello_now["fp"],
         }
+        # Runtime capability flags for operator clients (Beacon etc.) so UI affordances
+        # like Record Skill or Coding runs can be gated before a user records a clip and
+        # discovers a 403/503 after Stop. Omitted for scoped devices, which do not need them.
+        if _is_operator:
+            status_payload["capabilities"] = {
+                "video_ingest": bool(isinstance(_vi_cfg, dict) and _vi_cfg.get("enabled", False)),
+                "coding": bool(_coding_cfg.get("enabled", False)),
+                "browser": _importlib_util.find_spec("playwright") is not None,
+            }
+        return status_payload
 
     # ── Sessions ────────────────────────────────────────────────────
 
@@ -6752,7 +6769,37 @@ def create_app(
                 "max_turns": cap.max_turns,
             }
         except Exception as exc:
-            return JSONResponse(status_code=500, content={"error": str(exc)})
+            from prometheus.api.turn_errors import (
+                KIND_RATE_LIMIT,
+                KIND_TIMEOUT,
+                classify_turn_error,
+                quota_headers,
+            )
+
+            # Never return 401/402/400 for an UPSTREAM provider failure: clients like
+            # Beacon treat a plain 401 from Prometheus as "your Prometheus key is wrong".
+            # Match /v1/chat/completions: 429 on rate_limit, 504 on timeout, 502 on every
+            # other upstream/turn failure, with the classified `kind` in the body.
+            err = classify_turn_error(exc)
+            kind = err.get("kind") or "unknown"
+            if kind == KIND_RATE_LIMIT:
+                http_status = 429
+            elif kind == KIND_TIMEOUT:
+                http_status = 504
+            else:
+                http_status = 502
+            payload: dict[str, Any] = {
+                "error": err.get("message") or "turn failed",
+                "kind": kind,
+                "provider": err.get("provider"),
+                "hint": err.get("hint"),
+            }
+            resp_headers: dict[str, str] = {}
+            q_hdrs = quota_headers(getattr(exc, "response", None))
+            if "retry-after" in q_hdrs:
+                payload["retry_after"] = q_hdrs["retry-after"]
+                resp_headers["Retry-After"] = q_hdrs["retry-after"]
+            return JSONResponse(status_code=http_status, content=payload, headers=resp_headers)
 
     # ── Benchmarks (placeholder) ────────────────────────────────────
 
