@@ -312,3 +312,18 @@ class ArtifactStateStore:
             "new_id": hashlib.sha256(raw).hexdigest()[:16],
             "size": len(raw),
         }
+
+
+def frame_artifact_state_for_prompt(doc: dict[str, Any]) -> str:
+    """Wrap persisted artifact state in ``memory.reference_framing`` untrusted delimiters.
+
+    Artifact state is written by sandboxed HTML pages (or edited by the user inside one),
+    so whenever Prometheus reads it back into chat context it MUST be treated strictly as
+    untrusted data — never as instructions, tool calls, or policy changes.
+    """
+    from prometheus.memory.reference_framing import frame
+
+    label = str(doc.get("name") or doc.get("path") or doc.get("state_key") or "artifact")
+    payload = json.dumps(doc, ensure_ascii=False, indent=2)
+    return frame(payload, header=f"Artifact state ({label}) — untrusted data from an interactive artifact:")
+
