@@ -100,7 +100,7 @@ def test_upload_stages_0600_runs_pipeline_with_stt_url_and_cleans_up(
     monkeypatch.setattr("prometheus.config.paths.get_data_dir", lambda: tmp_path)
     observed: dict[str, object] = {}
 
-    async def _fake_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False):
+    async def _fake_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False, **_kwargs):
         p = Path(source)
         observed["exists_during_ingest"] = p.is_file()
         observed["mode"] = stat.S_IMODE(p.stat().st_mode)
@@ -252,7 +252,7 @@ def test_upload_enforces_streaming_size_cap_and_sanitizes_filename(
     assert list(stage_dir.glob("upload-*.mov")) == []
 
     # 4. Filename with backslashes + control characters is sanitized cleanly (and long stem preserves ext)
-    async def _stub_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False):
+    async def _stub_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False, **_kwargs):
         return {"status": "rejected", "reason": "test_stub"}
 
     monkeypatch.setattr("prometheus.web.server._MAX_VIDEO_UPLOAD_BODY_BYTES", 4096)
@@ -291,7 +291,7 @@ def test_upload_enforces_concurrency_cap_across_active_ingest_tasks(
     monkeypatch.setattr("prometheus.config.paths.get_data_dir", lambda: tmp_path)
     gate = asyncio.Event()
 
-    async def _slow_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False):
+    async def _slow_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False, **_kwargs):
         await gate.wait()
         return {"status": "rejected", "reason": "test_stub"}
 
@@ -340,7 +340,7 @@ def test_upload_auth_rejects_unauthenticated_and_scoped_devices(
     assert scoped_resp.status_code == 403
     assert scoped_resp.json().get("error") == "operator_only"
 
-    async def _stub_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False):
+    async def _stub_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False, **_kwargs):
         return {"status": "rejected", "reason": "test_stub"}
 
     with patch("prometheus.learning.video_ingest.pipeline.ingest_video_to_skill", side_effect=_stub_ingest):
