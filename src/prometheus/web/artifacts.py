@@ -115,15 +115,15 @@ def scan_artifacts(root: Path) -> list[dict[str, object]]:
 
 
 def resolve_artifact_entry(root: Path, artifact_ref: str) -> tuple[dict[str, object], Path] | None:
-    """Resolve either a content ``id`` or a stable ``state_key`` to ``(entry, path)``."""
+    """Resolve either a stable ``state_key`` or a content ``id`` to ``(entry, path)``."""
     if not is_valid_artifact_id(artifact_ref):
         return None
     entries = scan_artifacts(root)
     for entry in entries:
-        if entry["id"] == artifact_ref:
+        if entry.get("state_key") == artifact_ref:
             return entry, root / str(entry["path"])
     for entry in entries:
-        if entry.get("state_key") == artifact_ref:
+        if entry["id"] == artifact_ref:
             return entry, root / str(entry["path"])
     return None
 

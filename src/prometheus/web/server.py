@@ -5078,13 +5078,22 @@ def create_app(
 
     @app.put("/api/artifacts/{artifact_id}/state/{key}")
     async def put_artifact_state_key(artifact_id: str, key: str, request: Request):
-        from prometheus.web.artifact_state import ArtifactStateError
+        import json as _json
+        from prometheus.web.artifact_state import MAX_STATE_BYTES, ArtifactStateError
 
         entry, _target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
         if err is not None:
             return err
+        max_body = MAX_STATE_BYTES + 4096
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > max_body:
+                return JSONResponse(status_code=413, content={"error": "request body too large"})
+            chunks.append(chunk)
         try:
-            body = await request.json()
+            body = _json.loads(b"".join(chunks).decode("utf-8"))
         except Exception:
             return JSONResponse(status_code=400, content={"error": "JSON body required"})
         if not isinstance(body, dict) or "value" not in body:
@@ -5179,6 +5188,7 @@ def create_app(
 
     @app.post("/api/artifacts/{artifact_id}/versions/{version_id}/restore")
     async def restore_artifact_version(artifact_id: str, version_id: str):
+        from prometheus.config.paths import get_artifacts_dir
         from prometheus.web.artifact_state import ArtifactStateError
 
         entry, target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
@@ -5190,6 +5200,7 @@ def create_app(
                 str(entry["state_key"]),
                 version_id,
                 target,
+                outbox_root=get_artifacts_dir(),
             )
         except ArtifactStateError as exc:
             return JSONResponse(status_code=exc.status, content={"error": exc.message})

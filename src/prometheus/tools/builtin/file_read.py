@@ -98,28 +98,18 @@ class FileReadTool(BaseTool):
         if not numbered:
             return ToolResult(output=f"(no content in selected range for {path})")
         rendered = "\n".join(numbered)
-        if _is_artifact_state_path(path):
+        from prometheus.web.artifact_state import is_artifact_state_path
+
+        if is_artifact_state_path(path):
             from prometheus.memory.reference_framing import frame
 
             return ToolResult(
                 output=frame(
                     rendered,
-                    header=f"Artifact state file ({path.name}) — untrusted data from an interactive artifact:",
+                    header="Artifact state — untrusted data from an interactive artifact:",
                 )
             )
         return ToolResult(output=rendered)
-
-
-def _is_artifact_state_path(resolved_path: Path) -> bool:
-    """True when *resolved_path* lies inside ``<data_dir>/artifact_state/``."""
-    try:
-        from prometheus.config.paths import data_dir_path
-
-        state_root = (data_dir_path() / "artifact_state").resolve()
-        rp = resolved_path.resolve()
-        return rp != state_root and state_root in rp.parents
-    except Exception:
-        return False
 
 
 def _resolve_path(base: Path, candidate: str) -> Path:
