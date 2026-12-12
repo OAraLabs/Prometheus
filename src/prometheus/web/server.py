@@ -63,6 +63,9 @@ _CODING_DIFF_CAP = 256 * 1024
 # Cap on GET /api/soul. A generated SOUL.md is a few KB; one past this is refused unread.
 SOUL_MAX_BYTES = 256 * 1024
 
+# Owner-only multipart video upload cap for remote Beacon Screen Lasso recordings.
+_MAX_VIDEO_UPLOAD_BODY_BYTES = 150 * 1024 * 1024
+
 
 def _yaml_block(lines: list[str], lo: int, hi: int, key: str
                 ) -> tuple[int, int, int] | None:
@@ -472,8 +475,6 @@ def create_app(
     # extension, which has no WS client. Capped separately.
     _MAX_RECORDING_BODY_BYTES = 32 * 1024 * 1024
     _RECORDING_UPLOAD_PATH = "/api/learning/live-upload"
-    # Owner-only multipart video upload for remote Beacon Screen Lasso recordings.
-    _MAX_VIDEO_UPLOAD_BODY_BYTES = 150 * 1024 * 1024
     _VIDEO_INGEST_UPLOAD_PATH = "/api/learning/video-ingest/upload"
 
     def _refuse_browser(request: Request) -> JSONResponse | None:
@@ -5500,9 +5501,17 @@ def create_app(
                     except OSError:
                         pass
 
+        def _on_ingest_done(t: Any) -> None:
+            _video_ingest_tasks.discard(t)
+            if cleanup_path is not None:
+                try:
+                    cleanup_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         task = _vi_asyncio.create_task(_run_ingestion())
         _video_ingest_tasks.add(task)
-        task.add_done_callback(_video_ingest_tasks.discard)
+        task.add_done_callback(_on_ingest_done)
 
     @app.post("/api/learning/video-ingest")
     async def video_ingest(body: dict):
@@ -5546,7 +5555,7 @@ def create_app(
         if err_resp is not None or vision_model_cfg is None or destination is None:
             return err_resp
 
-        if _video_upload_inflight >= _MAX_CONCURRENT_VIDEO_UPLOADS:
+        if (_video_upload_inflight + len(_video_ingest_tasks)) >= _MAX_CONCURRENT_VIDEO_UPLOADS:
             return JSONResponse(
                 status_code=429,
                 content={"error": "too many video uploads in flight; try again shortly"},
@@ -5555,14 +5564,51 @@ def create_app(
         _video_upload_inflight += 1
         staged_path: Path | None = None
         enqueued = False
+        form: Any = None
         try:
-            form = await request.form()
+            import re as _vi_re
+            from starlette.formparsers import MultiPartException, MultiPartParser
+
+            class _UploadTooLarge(Exception):
+                pass
+
+            max_wire_bytes = _MAX_VIDEO_UPLOAD_BODY_BYTES + 64 * 1024
+
+            async def _bounded_stream():
+                seen = 0
+                async for chunk in request.stream():
+                    seen += len(chunk)
+                    if seen > max_wire_bytes:
+                        raise _UploadTooLarge()
+                    yield chunk
+
+            try:
+                parser = MultiPartParser(
+                    request.headers,
+                    _bounded_stream(),
+                    max_files=1,
+                    max_fields=8,
+                    max_part_size=16 * 1024,
+                )
+                form = await parser.parse()
+            except _UploadTooLarge:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": "video upload too large", "kind": "too_large"},
+                )
+            except MultiPartException as exc:
+                return JSONResponse(status_code=400, content={"error": f"invalid multipart upload: {exc}"})
+
             upload = form.get("file")
             if upload is None or not hasattr(upload, "read"):
                 return JSONResponse(status_code=400, content={"error": "multipart 'file' field is required"})
 
-            raw_name = Path(str(getattr(upload, "filename", "") or "recording.mov")).name
+            raw_candidate = str(getattr(upload, "filename", "") or "recording.mov").replace("\\", "/")
+            raw_candidate = _vi_re.sub(r"[\x00-\x1f\x7f]+", "", raw_candidate)
+            raw_name = Path(raw_candidate).name or "recording.mov"
             ext = Path(raw_name).suffix.lower()
+            if len(raw_name) > 120:
+                raw_name = raw_name[: max(1, 120 - len(ext))] + ext
             if ext not in _ALLOWED_VIDEO_EXTS:
                 return JSONResponse(
                     status_code=400,
@@ -5573,7 +5619,7 @@ def create_app(
             from prometheus.config.paths import get_data_dir
 
             stage_dir = get_data_dir() / "video_ingest_uploads"
-            stage_dir.mkdir(parents=True, exist_ok=True)
+            stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             try:
                 stage_dir.chmod(0o700)
             except OSError:
@@ -5643,6 +5689,11 @@ def create_app(
                         "when processing completes",
             }
         finally:
+            if form is not None:
+                try:
+                    await form.close()
+                except Exception:
+                    pass
             _video_upload_inflight = max(0, _video_upload_inflight - 1)
             if not enqueued and staged_path is not None:
                 try:

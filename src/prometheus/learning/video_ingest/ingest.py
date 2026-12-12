@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -76,7 +77,7 @@ def _find_ffmpeg() -> str:
         return exe
 
     for candidate in _FFMPEG_FALLBACK_PATHS:
-        if Path(candidate).is_file():
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
             return candidate
 
     raise RuntimeError(
@@ -217,14 +218,18 @@ def _extract_audio(video_path: Path | str, session_dir: Path | str) -> Path | No
 
 
 def _is_loopback_stt_url(url: str) -> bool:
-    """Only send video narration audio to a local loopback STT server."""
+    """Only send video narration audio to a local loopback STT server (no creds/query/fragment)."""
     from urllib.parse import urlparse
 
     try:
         parsed = urlparse(url)
     except ValueError:
         return False
-    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
 
 
 def _transcribe_via_local_stt(audio_path: Path, stt_url: str) -> dict[str, Any] | None:
@@ -238,14 +243,15 @@ def _transcribe_via_local_stt(audio_path: Path, stt_url: str) -> dict[str, Any] 
         return None
 
     base = stt_url.rstrip("/")
+    root_base = base[:-3] if base.endswith("/v1") else base
     candidates = [
-        (f"{base}/v1/audio/transcriptions", {"response_format": "verbose_json", "language": "en"}),
-        (f"{base}/inference", {"response_format": "verbose_json"}),
+        (f"{root_base}/v1/audio/transcriptions", {"response_format": "verbose_json", "language": "en"}),
+        (f"{root_base}/inference", {"response_format": "verbose_json"}),
     ]
     wav_bytes = audio_path.read_bytes()
     for endpoint, data in candidates:
         try:
-            with httpx.Client(timeout=120.0, follow_redirects=False) as client:
+            with httpx.Client(timeout=120.0, follow_redirects=False, trust_env=False) as client:
                 resp = client.post(
                     endpoint,
                     files={"file": ("audio.wav", wav_bytes, "audio/wav")},

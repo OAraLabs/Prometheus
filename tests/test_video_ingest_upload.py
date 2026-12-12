@@ -135,13 +135,19 @@ def test_upload_stages_0600_runs_pipeline_with_stt_url_and_cleans_up(
 
 
 def test_find_ffmpeg_uses_homebrew_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    non_exec = tmp_path / "ffmpeg_nonexec"
+    non_exec.write_bytes(b"#!/bin/sh\n")
+    non_exec.chmod(0o644)
+
     fake_bin = tmp_path / "ffmpeg"
     fake_bin.write_bytes(b"#!/bin/sh\n")
+    fake_bin.chmod(0o755)
+
     monkeypatch.setitem(__import__("sys").modules, "imageio_ffmpeg", None)
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr(
         "prometheus.learning.video_ingest.ingest._FFMPEG_FALLBACK_PATHS",
-        (str(fake_bin),),
+        (str(non_exec), str(fake_bin)),
     )
     assert _find_ffmpeg() == str(fake_bin)
 
@@ -149,8 +155,14 @@ def test_find_ffmpeg_uses_homebrew_fallback(monkeypatch: pytest.MonkeyPatch, tmp
 def test_local_stt_loopback_guard_and_response_parse(tmp_path: Path) -> None:
     assert _is_loopback_stt_url("http://127.0.0.1:8015")
     assert _is_loopback_stt_url("http://localhost:8081")
+    assert _is_loopback_stt_url("http://[::1]:8015")
     assert not _is_loopback_stt_url("https://api.example.com/stt")
     assert not _is_loopback_stt_url("http://192.168.1.50:8015")
+    assert not _is_loopback_stt_url("http://127.0.0.1.evil.example:8015")
+    assert not _is_loopback_stt_url("http://127.0.0.1@evil.example:8015")
+    assert not _is_loopback_stt_url("http://user:pass@127.0.0.1:8015")
+    assert not _is_loopback_stt_url("http://127.0.0.1:8015?foo=bar")
+    assert not _is_loopback_stt_url("http://127.0.0.1:8015#frag")
 
     wav = tmp_path / "audio.wav"
     wav.write_bytes(b"RIFF" + b"\x00" * 100)
@@ -170,13 +182,174 @@ def test_local_stt_loopback_guard_and_response_parse(tmp_path: Path) -> None:
     fake_client.__enter__.return_value = fake_client
     fake_client.post.return_value = fake_resp
 
-    with patch("httpx.Client", return_value=fake_client):
-        result = _transcribe_via_local_stt(wav, "http://127.0.0.1:8015")
+    with patch("httpx.Client", return_value=fake_client) as client_cls:
+        result = _transcribe_via_local_stt(wav, "http://127.0.0.1:8015/v1")
 
+    client_cls.assert_called_once_with(timeout=120.0, follow_redirects=False, trust_env=False)
+    posted_url = fake_client.post.call_args.args[0]
+    assert posted_url == "http://127.0.0.1:8015/v1/audio/transcriptions"
     assert result is not None
     assert result["text"] == "Click export then save."
     assert len(result["segments"]) == 2
     assert result["segments"][0]["start"] == 0.5
+
+
+def test_upload_enforces_streaming_size_cap_and_sanitizes_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("prometheus.config.paths.get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("prometheus.web.server._MAX_VIDEO_UPLOAD_BODY_BYTES", 256)
+
+    app = create_app(CFG_ENABLED)
+    client = TestClient(app)
+
+    # 1. Oversized Content-Length rejected up front with 413 without staging
+    huge = client.post(
+        "/api/learning/video-ingest/upload",
+        files={"file": ("huge.mov", b"x" * (70 * 1024), "video/quicktime")},
+    )
+    assert huge.status_code == 413
+    stage_dir = tmp_path / "video_ingest_uploads"
+    assert not stage_dir.exists() or list(stage_dir.glob("upload-*.mov")) == []
+
+    # 2. Chunked upload (no Content-Length header) exceeding wire cap is stopped by _bounded_stream -> 413
+    boundary = "----test-chunk-boundary"
+    header_part = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="stream.mov"\r\n'
+        f"Content-Type: video/quicktime\r\n\r\n"
+    ).encode("utf-8")
+    tail_part = f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    def _huge_chunks():
+        yield header_part
+        for _ in range(10):
+            yield b"z" * (8 * 1024)
+        yield tail_part
+
+    chunked_over_wire = client.post(
+        "/api/learning/video-ingest/upload",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        content=_huge_chunks(),
+    )
+    assert chunked_over_wire.status_code == 413
+    assert chunked_over_wire.json()["kind"] == "too_large"
+    assert not stage_dir.exists() or list(stage_dir.glob("upload-*.mov")) == []
+
+    # 3. Chunked upload under wire overhead (64 KiB) but exceeding payload cap (256 B) -> 413 + temp cleaned
+    def _medium_chunks():
+        yield header_part
+        yield b"y" * 512
+        yield tail_part
+
+    chunked_over_file = client.post(
+        "/api/learning/video-ingest/upload",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        content=_medium_chunks(),
+    )
+    assert chunked_over_file.status_code == 413
+    assert chunked_over_file.json()["kind"] == "too_large"
+    assert list(stage_dir.glob("upload-*.mov")) == []
+
+    # 4. Filename with backslashes + control characters is sanitized cleanly (and long stem preserves ext)
+    async def _stub_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False):
+        return {"status": "rejected", "reason": "test_stub"}
+
+    monkeypatch.setattr("prometheus.web.server._MAX_VIDEO_UPLOAD_BODY_BYTES", 4096)
+    with patch("prometheus.learning.video_ingest.pipeline.ingest_video_to_skill", side_effect=_stub_ingest):
+        with TestClient(app) as c2:
+            raw_multipart = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="..\\evil\x07\tname.mov"\r\n'
+                f"Content-Type: video/quicktime\r\n\r\n"
+                f"tiny-mov\r\n"
+                f"--{boundary}--\r\n"
+            ).encode("utf-8")
+            ok = c2.post(
+                "/api/learning/video-ingest/upload",
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                content=raw_multipart,
+            )
+            assert ok.status_code == 202
+            assert ok.json()["source"] == "evilname.mov"
+
+            long_name = ("a" * 140) + ".mov"
+            ok_long = c2.post(
+                "/api/learning/video-ingest/upload",
+                files={"file": (long_name, b"tiny-mov", "video/quicktime")},
+            )
+            assert ok_long.status_code == 202
+            assert ok_long.json()["source"].endswith(".mov")
+            assert len(ok_long.json()["source"]) <= 120
+
+
+def test_upload_enforces_concurrency_cap_across_active_ingest_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr("prometheus.config.paths.get_data_dir", lambda: tmp_path)
+    gate = asyncio.Event()
+
+    async def _slow_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False):
+        await gate.wait()
+        return {"status": "rejected", "reason": "test_stub"}
+
+    app = create_app(CFG_ENABLED)
+    with patch("prometheus.learning.video_ingest.pipeline.ingest_video_to_skill", side_effect=_slow_ingest):
+        with TestClient(app) as client:
+            for i in range(4):
+                r = client.post(
+                    "/api/learning/video-ingest/upload",
+                    files={"file": (f"clip-{i}.mov", b"fake-mov", "video/quicktime")},
+                )
+                assert r.status_code == 202
+            fifth = client.post(
+                "/api/learning/video-ingest/upload",
+                files={"file": ("clip-4.mov", b"fake-mov", "video/quicktime")},
+            )
+            assert fifth.status_code == 429
+            gate.set()
+
+
+def test_upload_auth_rejects_unauthenticated_and_scoped_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prometheus.config.device_store import DeviceStore
+
+    monkeypatch.setattr("prometheus.config.paths.get_data_dir", lambda: tmp_path)
+    owner_token = "owner-test-token-1047"
+    store = DeviceStore(tmp_path / "devices.db")
+    scoped = store.mint("a scoped phone", "ios")
+
+    cfg = {**CFG_ENABLED, "web": {"api_token": owner_token}}
+    app = create_app(cfg, device_store=store)
+    client = TestClient(app)
+
+    unauth = client.post(
+        "/api/learning/video-ingest/upload",
+        files={"file": ("demo.mov", b"fake", "video/quicktime")},
+    )
+    assert unauth.status_code == 401
+
+    scoped_resp = client.post(
+        "/api/learning/video-ingest/upload",
+        headers={"Authorization": f"Bearer {scoped['token']}"},
+        files={"file": ("demo.mov", b"fake", "video/quicktime")},
+    )
+    assert scoped_resp.status_code == 403
+    assert scoped_resp.json().get("error") == "operator_only"
+
+    async def _stub_ingest(source: str, *, vision_model_cfg, stt_url=None, force=False):
+        return {"status": "rejected", "reason": "test_stub"}
+
+    with patch("prometheus.learning.video_ingest.pipeline.ingest_video_to_skill", side_effect=_stub_ingest):
+        owner = client.post(
+            "/api/learning/video-ingest/upload",
+            headers={"Authorization": f"Bearer {owner_token}"},
+            files={"file": ("demo.mov", b"fake", "video/quicktime")},
+        )
+        assert owner.status_code == 202
 
 
 def test_ffmpeg_calls_pin_protocol_and_format_whitelists(tmp_path: Path) -> None:
