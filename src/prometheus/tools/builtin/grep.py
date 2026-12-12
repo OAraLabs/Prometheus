@@ -132,6 +132,7 @@ class GrepTool(BaseTool):
         flags = 0 if arguments.case_sensitive else re.IGNORECASE
         pattern = re.compile(arguments.pattern, flags)
         matches: list[str] = []
+        saw_artifact_state = False
 
         withheld = 0
         too_big = 0
@@ -189,6 +190,11 @@ class GrepTool(BaseTool):
                                 shown = path.relative_to(root)
                             except ValueError:
                                 shown = path
+                            if not saw_artifact_state:
+                                from prometheus.web.artifact_state import is_artifact_state_path
+
+                                if is_artifact_state_path(real):
+                                    saw_artifact_state = True
                             matches.append(f"{shown}:{line_no}:{line}")
                             if len(matches) >= arguments.limit:
                                 break
@@ -209,7 +215,17 @@ class GrepTool(BaseTool):
             if stats.ripgrep:
                 note += tree_walk.RIPGREP_MISS_NOTE
             return ToolResult(output="(no matches)" + note)
-        return ToolResult(output="\n".join(matches) + note)
+        rendered = "\n".join(matches) + note
+        if saw_artifact_state:
+            from prometheus.memory.reference_framing import frame
+
+            return ToolResult(
+                output=frame(
+                    rendered,
+                    header="Artifact state — untrusted data from an interactive artifact:",
+                )
+            )
+        return ToolResult(output=rendered)
 
 
 def _split_absolute_glob(root: Path, file_glob: str) -> tuple[Path, str]:
