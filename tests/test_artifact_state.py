@@ -259,6 +259,7 @@ def test_scoped_device_is_refused_all_artifact_state_and_version_routes(
     outbox.mkdir(parents=True)
     (outbox / "app.html").write_text("<h1>Hi</h1>", encoding="utf-8")
 
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
     devices = DeviceStore(tmp_path / "data" / "devices.db")
     app = create_app({"web": {"api_token": "owner-secret-token"}}, device_store=devices)
     scoped = devices.mint("a scoped phone", "ios")
