@@ -316,7 +316,13 @@ class BrowserTool(BaseTool):
         page = await self._ensure_page(session)
         try:
             selected = await page.select_option(args.selector, value=choice, timeout=5000)
-        except Exception:
+        except Exception as exc:
+            # Only retry by visible label when the <select> existed and no option
+            # matched the value; a missing selector should fail once without
+            # waiting 5 s a second time.
+            msg = str(exc).lower()
+            if "did not find some options" not in msg and "no option" not in msg:
+                raise
             selected = await page.select_option(args.selector, label=choice, timeout=5000)
         return ToolResult(output=f"Selected {selected} in {args.selector}")
 

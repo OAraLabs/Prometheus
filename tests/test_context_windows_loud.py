@@ -105,9 +105,9 @@ def test_an_override_still_beats_a_known_window():
 def test_the_cloud_default_warns_once_per_model(fresh_warnings, caplog):
     with caplog.at_level(logging.WARNING):
         for _ in range(3):
-            assert resolve_effective_limit({}, model="unlisted-cloud-model", local_model=SERVED)[1] == "cloud_default"
+            assert resolve_effective_limit({}, model="qwen3.8-max", local_model=SERVED)[1] == "cloud_default"
     lines = [r.getMessage() for r in caplog.records if "cloud_default_limit" in r.getMessage()]
-    assert len(lines) == 1 and "unlisted-cloud-model" in lines[0]
+    assert len(lines) == 1 and "qwen3.8-max" in lines[0]
 
 
 def test_a_known_cloud_primary_model_uses_its_documented_window_when_unconfigured(fresh_warnings):

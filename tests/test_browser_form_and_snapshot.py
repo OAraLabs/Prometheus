@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from prometheus.tools.base import ToolExecutionContext
+from prometheus.tools.builtin import browser as browser_mod
 from prometheus.tools.builtin.browser import BrowserAction, BrowserInput, BrowserTool
 
 _TEST_HTML = """<!doctype html>
@@ -68,24 +69,31 @@ def loopback_form_url():
 
 
 @pytest.mark.asyncio
-async def test_select_action_requires_selector_and_value() -> None:
+async def test_select_action_requires_selector_and_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Patch availability so this unit test runs in CI environments without playwright installed.
+    monkeypatch.setattr(browser_mod, "async_playwright", object())
     tool = BrowserTool()
     ctx = ToolExecutionContext(cwd=".", metadata={"session_id": "s-select-unit"})
 
     r1 = await tool.execute(BrowserInput(action=BrowserAction.select, value="infra"), ctx)
     assert r1.is_error is True
+    assert "selector" in r1.output
 
     r2 = await tool.execute(BrowserInput(action=BrowserAction.select, selector="#dept"), ctx)
     assert r2.is_error is True
+    assert "value" in r2.output
 
 
 @pytest.mark.asyncio
 async def test_select_action_calls_select_option_and_falls_back_to_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser_mod, "async_playwright", object())
     tool = BrowserTool()
     ctx = ToolExecutionContext(cwd=".", metadata={"session_id": "s-select-mock"})
 
     fake_page = AsyncMock()
-    fake_page.select_option = AsyncMock(side_effect=[RuntimeError("no option with value"), ["infra"]])
+    fake_page.select_option = AsyncMock(
+        side_effect=[RuntimeError("Page.select_option: did not find some options"), ["infra"]]
+    )
     monkeypatch.setattr(tool, "_ensure_page", AsyncMock(return_value=fake_page))
 
     res = await tool.execute(
@@ -97,6 +105,27 @@ async def test_select_action_calls_select_option_and_falls_back_to_label(monkeyp
     assert fake_page.select_option.await_count == 2
     assert fake_page.select_option.await_args_list[0].kwargs["value"] == "Infrastructure"
     assert fake_page.select_option.await_args_list[1].kwargs["label"] == "Infrastructure"
+
+
+@pytest.mark.asyncio
+async def test_select_action_does_not_retry_label_on_missing_selector(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing selector must fail once without waiting 5 s a second time."""
+    monkeypatch.setattr(browser_mod, "async_playwright", object())
+    tool = BrowserTool()
+    ctx = ToolExecutionContext(cwd=".", metadata={"session_id": "s-select-missing"})
+
+    fake_page = AsyncMock()
+    fake_page.select_option = AsyncMock(
+        side_effect=TimeoutError('Page.select_option: Timeout 5000ms exceeded.\nCall log:\n  - waiting for locator("#missing")')
+    )
+    monkeypatch.setattr(tool, "_ensure_page", AsyncMock(return_value=fake_page))
+
+    res = await tool.execute(
+        BrowserInput(action=BrowserAction.select, selector="#missing", value="ops"),
+        ctx,
+    )
+    assert res.is_error is True
+    assert fake_page.select_option.await_count == 1
 
 
 # ---------------------------------------------------------------------------

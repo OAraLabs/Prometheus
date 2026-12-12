@@ -49,13 +49,11 @@ KNOWN_CLOUD_WINDOWS: dict[str, int] = {
     "grok-4.7": 500_000,  # docs.x.ai model page, read 2026-12-02
     "grok-4.5": 500_000,
     "kimi-k2.6": 262_144,
-    # Alibaba Cloud Model Studio docs (https://www.alibabacloud.com/help/en/model-studio/models,
-    # read 2026-12-12): 1,000,000 context length (991,808 max input non-thinking / 983,616 thinking).
+    # https://www.alibabacloud.com/help/en/model-studio/qwen4-max (read 2026-12-12):
+    # 1,000,000 context length (max input 991,808, or 983,616 in thinking mode).
     "qwen4-max": 1_000_000,
-    "qwen3.8-max": 1_000_000,
-    # Z.ai official model docs (https://docs.z.ai, read 2026-12-12): 1M-token context window.
+    # https://docs.z.ai/guides/llm/glm-5.3 (read 2026-12-12): 1M context window.
     "glm-5.3": 1_000_000,
-    "glm-5.3-flash": 1_000_000,
 }
 
 _warned_cloud_default: set[str] = set()
