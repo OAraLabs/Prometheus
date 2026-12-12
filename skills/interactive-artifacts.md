@@ -35,6 +35,14 @@ async function saveItems(items) {
 - `await window.oara.state.getAll()` → `{ [key]: value }` map of all stored keys
 - `await window.oara.state.clear()` → clears all state for this artifact
 - `await window.oara.artifact.info()` → `{ id, name, stateKey }`
+- `window.oara.theme.current()` → `{ mode: 'dark' | 'light', plate: string }` (and `window.oara.theme.onChange(fn)` fires live whenever the user switches Beacon's skin; Beacon also sets `data-oara-mode="dark"|"light"` on `<html>` so `--oara-*` CSS variables stay automatically matched)
+
+### Reading Saved User State Back in Chat
+Every artifact's persisted state is stored locally at `~/.prometheus/data/artifact_state/<state_key>.json` as:
+```json
+{ "state_key": "...", "name": "deal-tracker.html", "path": "deal-tracker.html", "version": 4, "data": { ... } }
+```
+When the user asks you to summarize, export, or act on data they entered in an interactive artifact (e.g. *"follow up on every Stalled deal in deal-tracker.html"*), read the matching JSON file in `~/.prometheus/data/artifact_state/` by `"name"` / `"path"`.
 
 ### Key Rules
 - Keys must match `^[A-Za-z0-9_.-]{1,128}$` (e.g. `items`, `filters`, `settings.theme`).

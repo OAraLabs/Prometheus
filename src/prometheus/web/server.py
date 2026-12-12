@@ -5095,6 +5095,8 @@ def create_app(
                 str(entry["state_key"]),
                 key,
                 body["value"],
+                artifact_name=str(entry["name"]),
+                artifact_path=str(entry["path"]),
             )
         except ArtifactStateError as exc:
             return JSONResponse(status_code=exc.status, content={"error": exc.message})

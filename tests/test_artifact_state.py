@@ -185,8 +185,11 @@ def test_artifact_state_and_version_http_endpoints(tmp_path: Path, monkeypatch: 
     v2_id = client.get("/api/artifacts").json()["artifacts"][0]["id"]
     assert v2_id != v1_id
 
-    # State survives v1 -> v2 update under new content id AND under state_key!
-    assert client.get(f"/api/artifacts/{v2_id}/state").json()["data"] == {"count": 42}
+    # State survives v1 -> v2 update under new content id AND under state_key, and records name/path!
+    state_v2 = client.get(f"/api/artifacts/{v2_id}/state").json()
+    assert state_v2["data"] == {"count": 42}
+    assert state_v2["name"] == "app.html"
+    assert state_v2["path"] == "app.html"
     assert client.get(f"/api/artifacts/{state_key}/state").json()["data"] == {"count": 42}
 
     # Versions list now has v1 and v2; can read v1 bytes and restore v1

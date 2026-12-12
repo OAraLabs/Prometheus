@@ -108,6 +108,8 @@ class ArtifactStateStore:
         data = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else {}
         return {
             "state_key": state_key,
+            "name": str(raw.get("name", "")) if isinstance(raw, dict) else "",
+            "path": str(raw.get("path", "")) if isinstance(raw, dict) else "",
             "version": int(raw.get("version", 0)) if isinstance(raw, dict) else 0,
             "updated_at": float(raw.get("updated_at", 0.0)) if isinstance(raw, dict) else 0.0,
             "data": data,
@@ -123,7 +125,15 @@ class ArtifactStateStore:
     def get_state(self, state_key: str) -> dict[str, Any]:
         return self._load_state_doc(state_key)
 
-    def set_key(self, state_key: str, key: str, value: Any) -> dict[str, Any]:
+    def set_key(
+        self,
+        state_key: str,
+        key: str,
+        value: Any,
+        *,
+        artifact_name: str = "",
+        artifact_path: str = "",
+    ) -> dict[str, Any]:
         k = _validate_entry_key(key)
         # Validate JSON-serializability up front so a hostile value fails cleanly with 400.
         try:
@@ -138,6 +148,8 @@ class ArtifactStateStore:
         data[k] = value
         next_doc = {
             "state_key": state_key,
+            "name": artifact_name or doc.get("name", ""),
+            "path": artifact_path or doc.get("path", ""),
             "version": int(doc["version"]) + 1,
             "updated_at": time.time(),
             "data": data,
