@@ -5047,6 +5047,151 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    def _artifact_state_store():
+        from prometheus.config.paths import get_data_dir
+        from prometheus.web.artifact_state import ArtifactStateStore
+
+        return ArtifactStateStore(get_data_dir())
+
+    def _resolve_artifact_or_404(artifact_id: str):
+        from prometheus.config.paths import get_artifacts_dir
+        from prometheus.web.artifacts import resolve_artifact_entry
+
+        resolved = resolve_artifact_entry(get_artifacts_dir(), artifact_id)
+        if resolved is None:
+            return None, None, JSONResponse(status_code=404, content={"error": "unknown artifact id"})
+        return resolved[0], resolved[1], None
+
+    @app.get("/api/artifacts/{artifact_id}/state")
+    async def get_artifact_state(artifact_id: str):
+        from prometheus.web.artifact_state import ArtifactStateError
+
+        entry, _target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
+        if err is not None:
+            return err
+        try:
+            return await asyncio.to_thread(
+                _artifact_state_store().get_state, str(entry["state_key"]),
+            )
+        except ArtifactStateError as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.message})
+
+    @app.put("/api/artifacts/{artifact_id}/state/{key}")
+    async def put_artifact_state_key(artifact_id: str, key: str, request: Request):
+        from prometheus.web.artifact_state import ArtifactStateError
+
+        entry, _target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "JSON body required"})
+        if not isinstance(body, dict) or "value" not in body:
+            return JSONResponse(status_code=400, content={"error": "body must be an object with a 'value' field"})
+        try:
+            return await asyncio.to_thread(
+                _artifact_state_store().set_key,
+                str(entry["state_key"]),
+                key,
+                body["value"],
+            )
+        except ArtifactStateError as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.message})
+
+    @app.delete("/api/artifacts/{artifact_id}/state/{key}")
+    async def delete_artifact_state_key(artifact_id: str, key: str):
+        from prometheus.web.artifact_state import ArtifactStateError
+
+        entry, _target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
+        if err is not None:
+            return err
+        try:
+            return await asyncio.to_thread(
+                _artifact_state_store().delete_key,
+                str(entry["state_key"]),
+                key,
+            )
+        except ArtifactStateError as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.message})
+
+    @app.delete("/api/artifacts/{artifact_id}/state")
+    async def clear_artifact_state(artifact_id: str):
+        from prometheus.web.artifact_state import ArtifactStateError
+
+        entry, _target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
+        if err is not None:
+            return err
+        try:
+            return await asyncio.to_thread(
+                _artifact_state_store().clear_state,
+                str(entry["state_key"]),
+            )
+        except ArtifactStateError as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.message})
+
+    @app.get("/api/artifacts/{artifact_id}/versions")
+    async def list_artifact_versions(artifact_id: str):
+        from prometheus.web.artifact_state import ArtifactStateError
+
+        entry, target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
+        if err is not None:
+            return err
+        try:
+            versions = await asyncio.to_thread(
+                _artifact_state_store().list_versions,
+                str(entry["state_key"]),
+                str(entry["id"]),
+                target,
+            )
+            return {
+                "state_key": str(entry["state_key"]),
+                "current_id": str(entry["id"]),
+                "name": str(entry["name"]),
+                "versions": versions,
+            }
+        except ArtifactStateError as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.message})
+
+    @app.get("/api/artifacts/{artifact_id}/versions/{version_id}")
+    async def get_artifact_version_bytes(artifact_id: str, version_id: str):
+        from starlette.responses import Response as RawResponse
+        from prometheus.web.artifact_state import ArtifactStateError
+
+        entry, _target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
+        if err is not None:
+            return err
+        try:
+            raw = await asyncio.to_thread(
+                _artifact_state_store().read_version,
+                str(entry["state_key"]),
+                version_id,
+            )
+        except ArtifactStateError as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.message})
+        return RawResponse(
+            content=raw,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.post("/api/artifacts/{artifact_id}/versions/{version_id}/restore")
+    async def restore_artifact_version(artifact_id: str, version_id: str):
+        from prometheus.web.artifact_state import ArtifactStateError
+
+        entry, target, err = await asyncio.to_thread(_resolve_artifact_or_404, artifact_id)
+        if err is not None:
+            return err
+        try:
+            return await asyncio.to_thread(
+                _artifact_state_store().restore_version,
+                str(entry["state_key"]),
+                version_id,
+                target,
+            )
+        except ArtifactStateError as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.message})
+
     # ── Documents Editor (SPRINT Documents Editor, Phase A) ─────────
     #
     # A confined, disk-backed writing surface under a GENERAL documents root

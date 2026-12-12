@@ -157,6 +157,13 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     # /api/artifacts
     ("GET", "/api/artifacts"),
     ("GET", "/api/artifacts/{artifact_id}"),
+    ("GET", "/api/artifacts/{artifact_id}/state"),
+    ("PUT", "/api/artifacts/{artifact_id}/state/{key}"),
+    ("DELETE", "/api/artifacts/{artifact_id}/state/{key}"),
+    ("DELETE", "/api/artifacts/{artifact_id}/state"),
+    ("GET", "/api/artifacts/{artifact_id}/versions"),
+    ("GET", "/api/artifacts/{artifact_id}/versions/{version_id}"),
+    ("POST", "/api/artifacts/{artifact_id}/versions/{version_id}/restore"),
     # /api/backends
     ("GET", "/api/backends"),
     ("POST", "/api/backends/{name}/probe"),
