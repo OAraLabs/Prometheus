@@ -49,6 +49,13 @@ KNOWN_CLOUD_WINDOWS: dict[str, int] = {
     "grok-4.7": 500_000,  # docs.x.ai model page, read 2026-12-02
     "grok-4.5": 500_000,
     "kimi-k2.6": 262_144,
+    # Alibaba Cloud Model Studio docs (https://www.alibabacloud.com/help/en/model-studio/models,
+    # read 2026-12-12): 1,000,000 context length (991,808 max input non-thinking / 983,616 thinking).
+    "qwen4-max": 1_000_000,
+    "qwen3.8-max": 1_000_000,
+    # Z.ai official model docs (https://docs.z.ai, read 2026-12-12): 1M-token context window.
+    "glm-5.3": 1_000_000,
+    "glm-5.3-flash": 1_000_000,
 }
 
 _warned_cloud_default: set[str] = set()
@@ -186,10 +193,25 @@ def resolve_effective_limit(
     try:
         value = int(configured)
     except (TypeError, ValueError):
-        return None, "unknown"
-    if value <= 0:
-        return None, "unknown"
-    return value, "config"
+        value = 0
+    if value > 0:
+        return value, "config"
+
+    # A vendor-documented cloud model configured as the daemon's PRIMARY model
+    # (model == local_model, no local server detected_limit, and no explicit
+    # context.effective_limit): use its documented window instead of returning
+    # unknown -> 24,000 legacy fallback (which leaves <8k after a 16k output cap).
+    if model and model in KNOWN_CLOUD_WINDOWS:
+        from prometheus.context.compactor import DEFAULT_CLOUD_LIMIT
+
+        configured_cloud = ctx.get("cloud_default_limit", DEFAULT_CLOUD_LIMIT)
+        try:
+            cloud_default = int(configured_cloud)
+        except (TypeError, ValueError):
+            cloud_default = DEFAULT_CLOUD_LIMIT
+        return min(KNOWN_CLOUD_WINDOWS[model], cloud_default), "known"
+
+    return None, "unknown"
 
 
 @dataclass

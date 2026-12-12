@@ -61,6 +61,7 @@ class BrowserAction(str, Enum):
     snapshot = "snapshot"
     click = "click"
     type = "type"
+    select = "select"
     scroll = "scroll"
     close = "close"
 
@@ -71,16 +72,19 @@ class BrowserInput(BaseModel):
     action: BrowserAction = Field(description="Browser action to perform")
     url: str | None = Field(default=None, description="URL for navigate action")
     selector: str | None = Field(
-        default=None, description="CSS selector for click/type actions"
+        default=None, description="CSS selector for click/type/select actions"
     )
     text: str | None = Field(default=None, description="Text for type action")
+    value: str | None = Field(
+        default=None, description="Option value or visible label for select action"
+    )
     direction: str | None = Field(
         default=None, description="Scroll direction: 'up' or 'down'"
     )
 
 
 class BrowserTool(BaseTool):
-    """Headless browser automation with navigate, snapshot, click, type, scroll, close."""
+    """Headless browser automation with navigate, snapshot, click, type, select, scroll, close."""
 
     name = "browser"
     # The tool stays REGISTERED when playwright is absent, and says so here.
@@ -178,6 +182,8 @@ class BrowserTool(BaseTool):
                 return await self._click(arguments, session)
             elif action == BrowserAction.type:
                 return await self._type(arguments, session)
+            elif action == BrowserAction.select:
+                return await self._select(arguments, session)
             elif action == BrowserAction.scroll:
                 return await self._scroll(arguments, session)
             elif action == BrowserAction.close:
@@ -205,8 +211,32 @@ class BrowserTool(BaseTool):
 
     async def _snapshot(self, session: str) -> ToolResult:
         page = await self._ensure_page(session)
-        # Get accessibility tree as text representation
+        # Get accessibility tree as text representation.
+        # Includes form-interaction attributes (id, name, type, placeholder,
+        # checked, option value/selected) so the agent can build selectors
+        # directly from snapshots without shelling out.
+        # SECURITY: NEVER emit the value of type=password fields, hidden fields,
+        # or any field whose autocomplete attribute contains current-password,
+        # new-password, one-time-code, or cc-*.
         text = await page.evaluate("""() => {
+            function isSensitiveField(node) {
+                const rawType = (node.getAttribute('type') || '').toLowerCase().trim();
+                if (rawType === 'password' || rawType === 'hidden') return true;
+                const ac = (node.getAttribute('autocomplete') || '').toLowerCase().trim();
+                if (!ac) return false;
+                const tokens = ac.split(/\\s+/);
+                for (const tok of tokens) {
+                    if (
+                        tok === 'current-password' ||
+                        tok === 'new-password' ||
+                        tok === 'one-time-code' ||
+                        tok.startsWith('cc-')
+                    ) {
+                        return true;
+                    }
+                }
+                return false;
+            }
             function walk(node, depth) {
                 let result = '';
                 const indent = '  '.repeat(depth);
@@ -215,15 +245,42 @@ class BrowserTool(BaseTool):
                     if (t) result += indent + t + '\\n';
                 } else if (node.nodeType === Node.ELEMENT_NODE) {
                     const tag = node.tagName.toLowerCase();
+                    if (['script','style','noscript','svg'].includes(tag)) return '';
+                    const id = node.getAttribute('id') || '';
+                    const name = node.getAttribute('name') || '';
+                    const type = node.getAttribute('type') || '';
+                    const placeholder = node.getAttribute('placeholder') || '';
                     const role = node.getAttribute('role') || '';
                     const label = node.getAttribute('aria-label') || '';
                     const href = node.getAttribute('href') || '';
                     let meta = [tag];
+                    if (id) meta.push('id=' + id);
+                    if (name) meta.push('name=' + name);
+                    if (type) meta.push('type=' + type);
+                    if (placeholder) meta.push('placeholder=' + JSON.stringify(placeholder.slice(0, 80)));
                     if (role) meta.push('role=' + role);
                     if (label) meta.push('label=' + label);
                     if (href) meta.push('href=' + href);
-                    if (['script','style','noscript','svg'].includes(tag)) return '';
+                    if (tag === 'input') {
+                        const t = type.toLowerCase().trim();
+                        if (t === 'checkbox' || t === 'radio') {
+                            meta.push('checked=' + (node.checked ? 'true' : 'false'));
+                        } else if (!isSensitiveField(node) && t !== 'file' && typeof node.value === 'string' && node.value) {
+                            meta.push('value=' + JSON.stringify(node.value.slice(0, 120)));
+                        }
+                    } else if (tag === 'textarea') {
+                        if (!isSensitiveField(node) && typeof node.value === 'string' && node.value) {
+                            meta.push('value=' + JSON.stringify(node.value.slice(0, 120)));
+                        }
+                    } else if (tag === 'option') {
+                        const optVal = node.getAttribute('value');
+                        if (optVal !== null) meta.push('value=' + JSON.stringify(optVal));
+                        if (node.selected) meta.push('selected');
+                    }
                     result += indent + '[' + meta.join(' ') + ']\\n';
+                    if (tag === 'textarea' && isSensitiveField(node)) {
+                        return result;
+                    }
                     for (const child of node.childNodes) {
                         result += walk(child, depth + 1);
                     }
@@ -251,6 +308,17 @@ class BrowserTool(BaseTool):
         page = await self._ensure_page(session)
         await page.fill(args.selector, args.text, timeout=5000)
         return ToolResult(output=f"Typed into {args.selector}: {args.text[:100]}")
+
+    async def _select(self, args: BrowserInput, session: str) -> ToolResult:
+        choice = args.value if args.value is not None else args.text
+        if not args.selector or choice is None:
+            return ToolResult(output="select requires selector and value", is_error=True)
+        page = await self._ensure_page(session)
+        try:
+            selected = await page.select_option(args.selector, value=choice, timeout=5000)
+        except Exception:
+            selected = await page.select_option(args.selector, label=choice, timeout=5000)
+        return ToolResult(output=f"Selected {selected} in {args.selector}")
 
     async def _scroll(self, args: BrowserInput, session: str) -> ToolResult:
         page = await self._ensure_page(session)
