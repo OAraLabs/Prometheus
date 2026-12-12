@@ -63,12 +63,28 @@ def _iter_regular_files(root: Path) -> list[Path]:
     return out
 
 
+def state_key_for_relpath(rel_path: str) -> str:
+    """Stable 16-hex identifier derived from an artifact's outbox-relative path.
+
+    Unlike content ``id`` (which changes every time the agent updates a file),
+    ``state_key`` stays constant across edits to the same artifact path so
+    interactive artifact state and version history survive v1 -> v2 updates.
+    """
+    norm = str(rel_path).replace("\\", "/").lstrip("/")
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:_ID_LEN]
+
+
+def is_valid_artifact_id(value: str) -> bool:
+    return isinstance(value, str) and len(value) == _ID_LEN and all(c in "0123456789abcdef" for c in value)
+
+
 def scan_artifacts(root: Path) -> list[dict[str, object]]:
     """The manifest: every deliverable in the outbox, newest first.
 
-    Entry: ``{id, name, path, size, mtime, mime}`` — ``path`` is outbox-relative
-    (display only; the wire contract for download is the id), ``name`` is the
-    basename clients match in chat text, ``mime`` is a best-effort guess.
+    Entry: ``{id, state_key, name, path, size, mtime, mime}`` — ``path`` is
+    outbox-relative (display only; the wire contract for download is the id),
+    ``state_key`` is stable across content updates to the same path, ``name``
+    is the basename clients match in chat text, ``mime`` is a best-effort guess.
     """
     entries: list[dict[str, object]] = []
     for p in _iter_regular_files(root):
@@ -82,11 +98,13 @@ def scan_artifacts(root: Path) -> list[dict[str, object]]:
             digest = _content_id(p, st.st_size, st.st_mtime_ns)
         except OSError:
             continue
+        rel = str(p.relative_to(root))
         entries.append(
             {
                 "id": digest,
+                "state_key": state_key_for_relpath(rel),
                 "name": p.name,
-                "path": str(p.relative_to(root)),
+                "path": rel,
                 "size": st.st_size,
                 "mtime": st.st_mtime,
                 "mime": mimetypes.guess_type(p.name)[0] or "application/octet-stream",
@@ -96,11 +114,25 @@ def scan_artifacts(root: Path) -> list[dict[str, object]]:
     return entries
 
 
+def resolve_artifact_entry(root: Path, artifact_ref: str) -> tuple[dict[str, object], Path] | None:
+    """Resolve either a stable ``state_key`` or a content ``id`` to ``(entry, path)``."""
+    if not is_valid_artifact_id(artifact_ref):
+        return None
+    entries = scan_artifacts(root)
+    for entry in entries:
+        if entry.get("state_key") == artifact_ref:
+            return entry, root / str(entry["path"])
+    for entry in entries:
+        if entry["id"] == artifact_ref:
+            return entry, root / str(entry["path"])
+    return None
+
+
 def resolve_artifact(root: Path, artifact_id: str) -> Path | None:
     """id → path, via a fresh scan (the id is only ever matched against files the
     scan itself found — no client string touches the filesystem). None if the id
     is unknown, malformed, or the file has since left the outbox."""
-    if not isinstance(artifact_id, str) or len(artifact_id) != _ID_LEN or not all(c in "0123456789abcdef" for c in artifact_id):
+    if not is_valid_artifact_id(artifact_id):
         return None
     for entry in scan_artifacts(root):
         if entry["id"] == artifact_id:

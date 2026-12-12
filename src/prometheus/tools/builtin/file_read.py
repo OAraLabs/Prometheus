@@ -97,7 +97,19 @@ class FileReadTool(BaseTool):
         ]
         if not numbered:
             return ToolResult(output=f"(no content in selected range for {path})")
-        return ToolResult(output="\n".join(numbered))
+        rendered = "\n".join(numbered)
+        from prometheus.web.artifact_state import is_artifact_state_path
+
+        if is_artifact_state_path(path):
+            from prometheus.memory.reference_framing import frame
+
+            return ToolResult(
+                output=frame(
+                    rendered,
+                    header="Artifact state — untrusted data from an interactive artifact:",
+                )
+            )
+        return ToolResult(output=rendered)
 
 
 def _resolve_path(base: Path, candidate: str) -> Path:
