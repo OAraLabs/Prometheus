@@ -1879,13 +1879,24 @@ async def run_daemon(args: argparse.Namespace) -> bool:
 
     _web_cfg_early = config.get("web") if isinstance(config.get("web"), dict) else {}
     _web_wanted = bool(_web_cfg_early.get("enabled", False))
-    if telegram is not None or _web_wanted:
-        # Wire approval queue when enabled and at least one answering surface
-        # is configured (Telegram gateway or Beacon/web control plane).
+    approval_cfg = security_config.get("approval_queue", {})
+    _web_approval_block: str | None = None
+    if approval_cfg.get("enabled", False) and telegram is None and _web_wanted:
+        from prometheus.permissions.approval_channel import web_approval_block_reason
+
+        _web_approval_block = web_approval_block_reason(config)
+        if _web_approval_block is not None:
+            logger.warning(
+                "Approval queue NOT built for web-only setup: %s",
+                _web_approval_block,
+            )
+    if telegram is not None or (_web_wanted and _web_approval_block is None):
+        # Wire approval queue when enabled and at least one safe answering
+        # surface is configured: Telegram gateway, or an authenticated
+        # web/Beacon control plane whose token the agent's shell cannot read.
         # If web-only and the web bridge later refuses to start (_web_refused)
         # or fails to launch, the queue is torn down fail-closed so no call
         # can ever hang waiting for a surface that does not exist.
-        approval_cfg = security_config.get("approval_queue", {})
         if approval_cfg.get("enabled", False):
             from prometheus.permissions.approval_queue import ApprovalQueue
             approval_queue = ApprovalQueue(
@@ -3331,6 +3342,23 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                         logger.warning("Approval queue torn down: %s. %s", _web_gap.message, _web_gap.fix)
                 web_task = None
             else:
+                # Re-check after ensure_api_token(): if a first-boot token was
+                # just minted into a moved env file (outside ~/.config/*/*env)
+                # or resolved empty, tear down the web-only queue fail-closed.
+                if telegram is None and "approval_queue" in dir() and approval_queue is not None:
+                    from prometheus.permissions.approval_channel import web_approval_block_reason
+
+                    _post_mint_block = (
+                        "the web control plane has no API token (deliberately open)"
+                        if not _token
+                        else web_approval_block_reason(config)
+                    )
+                    if _post_mint_block is not None:
+                        logger.warning("Approval queue torn down for web-only setup: %s", _post_mint_block)
+                        security_gate._approval_queue = None
+                        approval_queue = None
+                        _fallback_surface = computer.approvals_for(None) if computer.runner is not None else None
+                        gateway_registry.attach("_approval_queue", _HoldSurface(_fallback_surface, hold_lifts))
                 web_task = asyncio.create_task(launch_web(
                     config=config,
                     boot_sha=boot_sha,

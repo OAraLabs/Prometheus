@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from prometheus.cli.doctor import check_approval_channel
-from prometheus.permissions.approval_channel import approval_channel_gap
+from prometheus.permissions.approval_channel import approval_channel_gap, web_approval_block_reason
 from prometheus.permissions.approval_queue import ApprovalQueue, ApprovalResult
 from prometheus.permissions.checker import SecurityGate
 from prometheus.sentinel.signals import SignalBus
@@ -66,8 +66,72 @@ def test_a_queue_with_the_telegram_gateway_is_no_gap():
     assert approval_channel_gap(_config("cautious", enabled=True, telegram=True)) is None
 
 
-def test_a_queue_with_web_enabled_without_telegram_is_no_gap():
-    assert approval_channel_gap(_config("cautious", enabled=True, telegram=False, web=True)) is None
+def test_a_queue_with_web_enabled_without_telegram_is_no_gap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Web-only + token in canonical ~/.config/prometheus/env + active bash read floor -> safe."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PROMETHEUS_ENV_FILE", raising=False)
+    monkeypatch.delenv("PROMETHEUS_API_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("PROMETHEUS_API_TOKEN", raising=False)
+    env_file = tmp_path / ".config" / "prometheus" / "env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("PROMETHEUS_API_TOKEN=safe-floored-token\n", encoding="utf-8")
+
+    cfg = _config("cautious", enabled=True, telegram=False, web=True)
+    assert web_approval_block_reason(cfg, read_floor_active=True) is None
+    assert approval_channel_gap(cfg, read_floor_active=True) is None
+
+
+def test_web_only_deliberate_open_refuses_queue_and_gap_says_why(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("PROMETHEUS_API_TOKEN", raising=False)
+    cfg = {
+        "security": {"permission_mode": "cautious", "approval_queue": {"enabled": True}},
+        "gateway": {"telegram_enabled": False},
+        "web": {"enabled": True, "api_token": ""},
+    }
+    reason = web_approval_block_reason(cfg, read_floor_active=True)
+    assert reason is not None and "deliberately open" in reason
+    gap = approval_channel_gap(cfg, read_floor_active=True)
+    assert gap is not None and "deliberately open" in gap.message
+
+
+def test_web_only_shell_readable_token_refuses_queue_and_gap_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Case 1: web.api_token set inline in prometheus.yaml (shell can read it even with read floor on)
+    cfg_inline = {
+        "security": {"permission_mode": "cautious", "approval_queue": {"enabled": True}},
+        "gateway": {"telegram_enabled": False},
+        "web": {"enabled": True, "api_token": "inline-secret-in-yaml"},
+    }
+    reason_inline = web_approval_block_reason(cfg_inline, read_floor_active=True)
+    assert reason_inline is not None and "readable by the agent's shell" in reason_inline
+    gap_inline = approval_channel_gap(cfg_inline, read_floor_active=True)
+    assert gap_inline is not None and "readable by the agent's shell" in gap_inline.message
+
+    # Case 2: PROMETHEUS_ENV_FILE moved outside ~/.config/*/*env
+    moved = tmp_path / "outside-env"
+    moved.write_text("PROMETHEUS_API_TOKEN=moved-token\n", encoding="utf-8")
+    monkeypatch.setenv("PROMETHEUS_ENV_FILE", str(moved))
+    cfg_moved = _config("cautious", enabled=True, telegram=False, web=True)
+    assert web_approval_block_reason(cfg_moved, read_floor_active=True) is not None
+    assert approval_channel_gap(cfg_moved, read_floor_active=True) is not None
+
+    # Case 3: bash read floor NOT active -> shell can read even the canonical env file
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PROMETHEUS_ENV_FILE", raising=False)
+    env_file = tmp_path / ".config" / "prometheus" / "env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("PROMETHEUS_API_TOKEN=tok\n", encoding="utf-8")
+    reason_no_floor = web_approval_block_reason(cfg_moved, read_floor_active=False)
+    assert reason_no_floor is not None and "bash read floor" in reason_no_floor
+    assert approval_channel_gap(cfg_moved, read_floor_active=False) is not None
+
+
+def test_telegram_setups_unchanged_even_with_open_or_inline_web_token():
+    cfg = {
+        "security": {"permission_mode": "cautious", "approval_queue": {"enabled": True}},
+        "gateway": {"telegram_enabled": True},
+        "web": {"enabled": True, "api_token": ""},
+    }
+    assert approval_channel_gap(cfg, read_floor_active=False) is None
 
 
 def test_the_queue_enabled_without_telegram_or_web_is_a_gap_that_says_why():
@@ -88,8 +152,20 @@ def test_telegram_configured_but_the_queue_not_built_says_the_gateway_did_not_st
     assert gap is not None and "Telegram gateway did not start" in gap.message
 
 
-def test_web_configured_but_the_queue_not_built_says_the_web_control_plane_did_not_start():
-    gap = approval_channel_gap(_config("cautious", enabled=True, web=True), queue_built=False)
+def test_web_configured_but_the_queue_not_built_says_the_web_control_plane_did_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PROMETHEUS_ENV_FILE", raising=False)
+    monkeypatch.delenv("PROMETHEUS_API_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("PROMETHEUS_API_TOKEN", raising=False)
+    env_file = tmp_path / ".config" / "prometheus" / "env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("PROMETHEUS_API_TOKEN=safe-floored-token\n", encoding="utf-8")
+
+    gap = approval_channel_gap(
+        _config("cautious", enabled=True, web=True), queue_built=False, read_floor_active=True
+    )
     assert gap is not None and "web control plane did not start" in gap.message
 
 
@@ -118,7 +194,16 @@ def test_doctor_warns_with_the_fix_on_the_shipped_default():
     assert row.fix and "approval_queue.enabled: true" in row.fix
 
 
-def test_doctor_is_ok_when_something_can_answer():
+def test_doctor_is_ok_when_something_can_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("PROMETHEUS_ENV_FILE", raising=False)
+    monkeypatch.delenv("PROMETHEUS_API_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("PROMETHEUS_API_TOKEN", raising=False)
+    env_file = tmp_path / ".config" / "prometheus" / "env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("PROMETHEUS_API_TOKEN=safe-floored-token\n", encoding="utf-8")
+    monkeypatch.setattr("prometheus.config.api_token.read_floor_is_active", lambda _cfg: True)
+
     assert check_approval_channel(_config("cautious", enabled=True, telegram=True)).status == "ok"
     assert check_approval_channel(_config("cautious", enabled=True, web=True)).status == "ok"
     assert check_approval_channel(_config("autonomous")).status == "ok"
