@@ -178,7 +178,7 @@ def test_the_artifact_is_verified_as_notarized_before_anything_is_attached(wf):
     names = [s.get("name", "") for s in steps]
     verify = next(i for i, s in enumerate(steps) if "verify_app.py" in s.get("run", ""))
     assert "--notarized" in steps[verify]["run"]
-    attach = next(i for i, s in enumerate(steps) if "gh release" in s.get("run", ""))
+    attach = next(i for i, s in enumerate(steps) if "attach_draft_release.py" in s.get("run", ""))
     assert verify < attach, names
 
 
@@ -196,7 +196,7 @@ def test_the_verified_zip_is_named_by_the_manifest_not_by_a_glob_the_alias_also_
     assert "cmp " in verify["run"], "the alias Beacon downloads must be the bytes that were verified"
     assert "GITHUB_OUTPUT" in verify["run"]
     upload = next(s for s in steps if "upload-artifact" in s.get("uses", ""))
-    attach = next(s for s in steps if "gh release" in s.get("run", ""))
+    attach = next(s for s in steps if "attach_draft_release.py" in s.get("run", ""))
     for where, text in (("artifact", str(upload["with"]["path"])), ("release", attach["run"])):
         assert "Prometheus-*-arm64.zip" not in text, f"{where} upload still globs the versioned zip"
     assert "steps.zip.outputs.asset" in str(upload["with"]["path"])
@@ -204,11 +204,11 @@ def test_the_verified_zip_is_named_by_the_manifest_not_by_a_glob_the_alias_also_
 
 
 def test_a_release_is_attached_only_for_a_tag_and_only_when_notarized(wf):
-    attach = next(s for s in _steps(wf) if "gh release" in s.get("run", ""))
+    attach = next(s for s in _steps(wf) if "attach_draft_release.py" in s.get("run", ""))
     condition = str(attach["if"])
     assert "refs/tags/v" in condition and "notarized" in condition
-    assert "--draft" in attach["run"], "a human publishes; the workflow only drafts"
-    assert "--clobber" in attach["run"]
+    assert "--publish" not in attach["run"], "a human publishes; the workflow only attaches to a draft"
+    assert "gh release create" not in attach["run"], "gh release create --draft allows duplicate drafts on GitHub"
 
 
 def test_without_the_secrets_nothing_is_built_and_the_run_says_so(wf):
@@ -235,16 +235,19 @@ def test_no_step_swallows_its_own_failure(wf):
         assert step.get("continue-on-error") in (None, False), step.get("name")
         for line in step.get("run", "").splitlines():
             if "|| true" in line:
-                # Tolerated, each for a stated reason: `gh release create` fails when release.yml already made
-                # the draft; `grep` exits 1 on no match under `set -e` and the count is checked right after;
-                # a keychain that is already gone needs no deleting.
-                assert any(ok in line for ok in ("gh release create", "already exists", "grep", "delete-keychain")), \
+                # Tolerated, each for a stated reason: `grep` exits 1 on no match under `set -e` and the count
+                # is checked right after; a keychain that is already gone needs no deleting.
+                # Notably `gh release create ... || true` is NOT tolerated: GitHub permits duplicate drafts for
+                # the same tag, so ignoring create failures never prevented a second empty draft.
+                assert any(ok in line for ok in ("grep", "delete-keychain")), \
                     f"{step.get('name')}: {line.strip()}"
 
 
 def test_a_published_release_is_never_modified(wf):
-    attach = next(s for s in _steps(wf) if "gh release" in s.get("run", ""))
-    assert "isDraft" in attach["run"], "check the release is still a draft before replacing assets"
+    attach = next(s for s in _steps(wf) if "attach_draft_release.py" in s.get("run", ""))
+    assert "packaging/attach_draft_release.py" in attach["run"]
+    assert "--publish" not in attach["run"]
+    assert "gh release upload" not in attach["run"]
 
 
 def test_the_release_build_names_no_pymupdf(wf):
