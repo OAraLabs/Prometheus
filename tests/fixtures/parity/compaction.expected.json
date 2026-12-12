@@ -130,11 +130,11 @@
      "role": "user"
     },
     {
-     "content": "amber, birch, cobalt",
+     "content": "1. amber, 2. birch, 3. cobalt",
      "content_json": {
       "$json": [
        {
-        "text": "amber, birch, cobalt",
+        "text": "1. amber, 2. birch, 3. cobalt",
         "type": "text"
        }
       ]
@@ -145,7 +145,7 @@
     }
    ],
    "op": "chat",
-   "reply": "amber, birch, cobalt",
+   "reply": "1. amber, 2. birch, 3. cobalt",
    "session": "desktop:parity-compact"
   }
  ],
@@ -450,16 +450,16 @@
        "desktop:parity-compact",
        7,
        "assistant",
-       "amber, birch, cobalt",
+       "1. amber, 2. birch, 3. cobalt",
        {
         "$json": [
          {
-          "text": "amber, birch, cobalt",
+          "text": "1. amber, 2. birch, 3. cobalt",
           "type": "text"
          }
         ]
        },
-       5,
+       7,
        "<time>",
        0,
        "user",
@@ -495,7 +495,7 @@
        "What were the three words, in order? Answer in one line."
       ],
       [
-       "amber, birch, cobalt"
+       "1. amber, 2. birch, 3. cobalt"
       ]
      ]
     },
@@ -520,7 +520,7 @@
       [
        1,
        {
-        "$bytes_sha256": "bf37c3988f6d7c36",
+        "$bytes_sha256": "d9b2bc85e94a30e0",
         "len": 2
        }
       ],
@@ -583,8 +583,8 @@
       [
        1099511627777,
        {
-        "$bytes_sha256": "43bedeb59450f4fe",
-        "len": 38
+        "$bytes_sha256": "c9c687f84ad83ce0",
+        "len": 59
        }
       ]
      ]
@@ -647,7 +647,7 @@
       [
        8,
        {
-        "$bytes_sha256": "084fed08b978af4d",
+        "$bytes_sha256": "67586e98fad27da0",
         "len": 1
        }
       ]
@@ -862,7 +862,7 @@
      "rows": [
       [
        "desktop:parity-compact",
-       "Memory Game Amber",
+       "Memory Game Starting",
        "<time>"
       ]
      ]
@@ -1251,8 +1251,8 @@
        "ace59500b5eb5a30",
        "prose",
        0,
-       20,
-       "amber, birch, cobalt",
+       29,
+       "1. amber, 2. birch, 3. cobalt",
        "agent",
        "beacon",
        null
@@ -1312,12 +1312,12 @@
        {
         "$json": {
          "calibration": 1.0,
-         "over_by": 6062,
+         "over_by": 6072,
          "session_id": "desktop:parity-compact",
          "span_messages": 0,
          "threshold": 655,
-         "tokens_before": 6717,
-         "tokens_before_estimated": 6717,
+         "tokens_before": 6727,
+         "tokens_before_estimated": 6727,
          "trigger": "threshold"
         }
        },
@@ -1331,9 +1331,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6062,
+         "over_by": 6072,
          "session_id": "desktop:parity-compact",
-         "tokens": 6717
+         "tokens": 6727
         }
        },
        "context_compactor",
@@ -1345,13 +1345,13 @@
        "context_compaction_noop",
        {
         "$json": {
-         "calibration": 1.11,
-         "over_by": 6828,
+         "calibration": 1.113,
+         "over_by": 6860,
          "session_id": "desktop:parity-compact",
          "span_messages": 2,
          "threshold": 655,
-         "tokens_before": 7483,
-         "tokens_before_estimated": 6744,
+         "tokens_before": 7515,
+         "tokens_before_estimated": 6754,
          "trigger": "threshold"
         }
        },
@@ -1365,9 +1365,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6828,
+         "over_by": 6860,
          "session_id": "desktop:parity-compact",
-         "tokens": 7483
+         "tokens": 7515
         }
        },
        "context_compactor",
@@ -1380,9 +1380,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6833,
+         "over_by": 6858,
          "session_id": "desktop:parity-compact",
-         "tokens": 7488
+         "tokens": 7513
         }
        },
        "context_compactor",
@@ -1395,12 +1395,12 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.11,
+         "calibration": 1.113,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
          "duration_ms": "<ms>",
-         "over_by": 6833,
+         "over_by": 6858,
          "session_id": "desktop:parity-compact",
          "span_messages": 4,
          "summarizer_input_omitted": 0,
@@ -1408,9 +1408,9 @@
          "target": 458,
          "threshold": 655,
          "threshold_source": "global pct",
-         "tokens_after": 7488,
-         "tokens_before": 7513,
-         "tokens_before_estimated": 6771,
+         "tokens_after": 7513,
+         "tokens_before": 7545,
+         "tokens_before_estimated": 6781,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
         }
@@ -1425,9 +1425,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6833,
+         "over_by": 6866,
          "session_id": "desktop:parity-compact",
-         "tokens": 7488
+         "tokens": 7521
         }
        },
        "context_compactor",
@@ -1440,12 +1440,12 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.11,
+         "calibration": 1.113,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
          "duration_ms": "<ms>",
-         "over_by": 6833,
+         "over_by": 6866,
          "session_id": "desktop:parity-compact",
          "span_messages": 6,
          "summarizer_input_omitted": 0,
@@ -1453,9 +1453,9 @@
          "target": 458,
          "threshold": 655,
          "threshold_source": "global pct",
-         "tokens_after": 7488,
-         "tokens_before": 7547,
-         "tokens_before_estimated": 6800,
+         "tokens_after": 7521,
+         "tokens_before": 7578,
+         "tokens_before_estimated": 6810,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
         }
@@ -2169,13 +2169,13 @@
          "stop_reason": "stop"
         }
        },
-       7454,
+       7485,
        3,
        0,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5410,
+       5441,
        null,
        "<node>",
        "local",
@@ -2185,33 +2185,6 @@
       ],
       [
        "<uuid:37>",
-       "<time>",
-       "session_titles",
-       "generate",
-       "<ms>",
-       "success",
-       {
-        "$json": {
-         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-         "stop_reason": "stop"
-        }
-       },
-       82,
-       4,
-       null,
-       "desktop:parity-compact",
-       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
-       0,
-       15,
-       null,
-       "<node>",
-       "local",
-       null,
-       "llama_cpp",
-       null
-      ],
-      [
-       "<uuid:38>",
        "<time>",
        "agent_loop",
        "tool_advertisement",
@@ -2243,6 +2216,33 @@
        null
       ],
       [
+       "<uuid:38>",
+       "<time>",
+       "session_titles",
+       "generate",
+       "<ms>",
+       "success",
+       {
+        "$json": {
+         "served_model": "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+         "stop_reason": "stop"
+        }
+       },
+       82,
+       4,
+       null,
+       "desktop:parity-compact",
+       "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
+       0,
+       15,
+       null,
+       "<node>",
+       "local",
+       null,
+       "llama_cpp",
+       null
+      ],
+      [
        "<uuid:10>",
        "<time>",
        "agent_loop",
@@ -2255,13 +2255,13 @@
          "stop_reason": "stop"
         }
        },
-       7484,
+       7515,
        3,
        0,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7456,
+       7487,
        null,
        "<node>",
        "local",
@@ -2315,11 +2315,11 @@
           "session_id": "desktop:parity-compact",
           "span_messages": 4
          },
-         "output_chars": 81
+         "output_chars": 60
         }
        },
        129,
-       27,
+       21,
        null,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -2345,13 +2345,13 @@
          "stop_reason": "stop"
         }
        },
-       7490,
+       7515,
        3,
        0,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5410,
+       5441,
        null,
        "<node>",
        "local",
@@ -2405,11 +2405,11 @@
           "session_id": "desktop:parity-compact",
           "span_messages": 6
          },
-         "output_chars": 68
+         "output_chars": 78
         }
        },
        150,
-       20,
+       26,
        null,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -2435,13 +2435,13 @@
          "stop_reason": "stop"
         }
        },
-       7483,
-       8,
+       7520,
+       16,
        0,
        "desktop:parity-compact",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5442,
+       5467,
        null,
        "<node>",
        "local",
@@ -2585,7 +2585,7 @@
        "<time>",
        "<time>",
        1,
-       7454,
+       7485,
        3,
        {
         "$json": [
@@ -2613,7 +2613,7 @@
        "<time>",
        "<time>",
        1,
-       7484,
+       7515,
        3,
        {
         "$json": [
@@ -2641,7 +2641,7 @@
        "<time>",
        "<time>",
        1,
-       7490,
+       7515,
        3,
        {
         "$json": [
@@ -2669,8 +2669,8 @@
        "<time>",
        "<time>",
        1,
-       7483,
-       8,
+       7520,
+       16,
        {
         "$json": [
          "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"

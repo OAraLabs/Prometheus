@@ -32,9 +32,9 @@
      "content_json": {
       "$json": [
        {
-        "id": "ofa0rwJCZwuTt8IrHYpMozKr1ckNJb7P",
+        "id": "BdTmy9N7m4ty8F2ruCxiQAdtxTEu242W",
         "input": {
-         "path": "data.txt"
+         "path": "/tmp/prometheus-parity/ws/atlas/data.txt"
         },
         "name": "read_file",
         "type": "tool_use"
@@ -52,7 +52,7 @@
        {
         "content": "     1\ttally-source\n     2\tred: 4\n     3\tblue: 9\n     4\tgreen: 2",
         "is_error": false,
-        "tool_use_id": "ofa0rwJCZwuTt8IrHYpMozKr1ckNJb7P",
+        "tool_use_id": "BdTmy9N7m4ty8F2ruCxiQAdtxTEu242W",
         "type": "tool_result"
        }
       ]
@@ -62,11 +62,11 @@
      "role": "user"
     },
     {
-     "content": "- Codename: **ATLAS-7**\n- The tally for blue: **9**",
+     "content": "- **Codename:** ATLAS-7\n- **Tally for blue:** 9",
      "content_json": {
       "$json": [
        {
-        "text": "- Codename: **ATLAS-7**\n- The tally for blue: **9**",
+        "text": "- **Codename:** ATLAS-7\n- **Tally for blue:** 9",
         "type": "text"
        }
       ]
@@ -77,7 +77,7 @@
     }
    ],
    "op": "chat",
-   "reply": "- Codename: **ATLAS-7**\n- The tally for blue: **9**",
+   "reply": "- **Codename:** ATLAS-7\n- **Tally for blue:** 9",
    "session": "desktop:parity-atlas"
   },
   {
@@ -313,9 +313,9 @@
        {
         "$json": [
          {
-          "id": "ofa0rwJCZwuTt8IrHYpMozKr1ckNJb7P",
+          "id": "BdTmy9N7m4ty8F2ruCxiQAdtxTEu242W",
           "input": {
-           "path": "data.txt"
+           "path": "/tmp/prometheus-parity/ws/atlas/data.txt"
           },
           "name": "read_file",
           "type": "tool_use"
@@ -340,7 +340,7 @@
          {
           "content": "     1\ttally-source\n     2\tred: 4\n     3\tblue: 9\n     4\tgreen: 2",
           "is_error": false,
-          "tool_use_id": "ofa0rwJCZwuTt8IrHYpMozKr1ckNJb7P",
+          "tool_use_id": "BdTmy9N7m4ty8F2ruCxiQAdtxTEu242W",
           "type": "tool_result"
          }
         ]
@@ -357,16 +357,16 @@
        "desktop:parity-atlas",
        3,
        "assistant",
-       "- Codename: **ATLAS-7**\n- The tally for blue: **9**",
+       "- **Codename:** ATLAS-7\n- **Tally for blue:** 9",
        {
         "$json": [
          {
-          "text": "- Codename: **ATLAS-7**\n- The tally for blue: **9**",
+          "text": "- **Codename:** ATLAS-7\n- **Tally for blue:** 9",
           "type": "text"
          }
         ]
        },
-       12,
+       11,
        "<time>",
        0,
        "user",
@@ -390,7 +390,7 @@
        ""
       ],
       [
-       "- Codename: **ATLAS-7**\n- The tally for blue: **9**"
+       "- **Codename:** ATLAS-7\n- **Tally for blue:** 9"
       ]
      ]
     },
@@ -415,7 +415,7 @@
       [
        1,
        {
-        "$bytes_sha256": "cdad3a60b3f2f991",
+        "$bytes_sha256": "a17eec705a5ab0be",
         "len": 2
        }
       ],
@@ -436,8 +436,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "2726b72464f4df11",
-        "len": 81
+        "$bytes_sha256": "aa264f0099f4ad76",
+        "len": 73
        }
       ]
      ]
@@ -472,7 +472,7 @@
       [
        4,
        {
-        "$bytes_sha256": "beead77994cf5733",
+        "$bytes_sha256": "ca358758f6d27e6c",
         "len": 1
        }
       ]
@@ -639,7 +639,7 @@
      "rows": [
       [
        "desktop:parity-atlas",
-       "Codename and Blue Tally",
+       "ATLAS-7 Codename and Blue Tally",
        "<time>"
       ]
      ]
@@ -1024,8 +1024,8 @@
        "ace59500b5eb5a30",
        "prose",
        0,
-       51,
-       "- Codename: **ATLAS-7**\n- The tally for blue: **9**",
+       47,
+       "- **Codename:** ATLAS-7\n- **Tally for blue:** 9",
        "agent",
        "beacon",
        null
@@ -1783,13 +1783,13 @@
          "stop_reason": "tool_calls"
         }
        },
-       7555,
-       26,
+       7586,
+       34,
        0,
        "desktop:parity-atlas",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5442,
+       5441,
        null,
        "<node>",
        "local",
@@ -1810,13 +1810,13 @@
          "stop_reason": "stop"
         }
        },
-       7629,
-       21,
+       7668,
+       20,
        1,
        "desktop:parity-atlas",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7580,
+       7619,
        null,
        "<node>",
        "local",
@@ -1837,8 +1837,8 @@
          "stop_reason": "stop"
         }
        },
-       104,
-       7,
+       103,
+       11,
        null,
        "desktop:parity-atlas",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -1897,7 +1897,7 @@
        {
         "$json": {
          "input": {
-          "path": "data.txt"
+          "path": "/tmp/prometheus-parity/ws/atlas/data.txt"
          },
          "name": "read_file"
         }
@@ -1947,7 +1947,7 @@
        "<node>",
        "<turn:1>",
        0,
-       "ofa0rwJCZwuTt8IrHYpMozKr1ckNJb7P",
+       "BdTmy9N7m4ty8F2ruCxiQAdtxTEu242W",
        null,
        null,
        0,
@@ -2088,8 +2088,8 @@
        "<time>",
        "<time>",
        2,
-       15184,
-       47,
+       15254,
+       54,
        {
         "$json": [
          "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"

@@ -23,7 +23,7 @@
      "content_json": {
       "$json": [
        {
-        "id": "S1FdGSbw4InjIjaLc3vs2MlMNN8KnCI8",
+        "id": "2XHYN5gR8giky9jL3oGB1jSGSCjpdoUh",
         "input": {
          "pattern": "*"
         },
@@ -43,7 +43,7 @@
        {
         "content": "inventory.txt",
         "is_error": false,
-        "tool_use_id": "S1FdGSbw4InjIjaLc3vs2MlMNN8KnCI8",
+        "tool_use_id": "2XHYN5gR8giky9jL3oGB1jSGSCjpdoUh",
         "type": "tool_result"
        }
       ]
@@ -57,7 +57,7 @@
      "content_json": {
       "$json": [
        {
-        "id": "MGQLMOQN6SK9w0YTCAC3LaaAxk6KT71o",
+        "id": "NCIErIUiYJOqEvMprD7PhKXecCD7O9ni",
         "input": {
          "path": "inventory.txt"
         },
@@ -77,7 +77,7 @@
        {
         "content": "     1\twidgets: 7\n     2\tgears: 3\n     3\tsprockets: 11",
         "is_error": false,
-        "tool_use_id": "MGQLMOQN6SK9w0YTCAC3LaaAxk6KT71o",
+        "tool_use_id": "NCIErIUiYJOqEvMprD7PhKXecCD7O9ni",
         "type": "tool_result"
        }
       ]
@@ -87,11 +87,11 @@
      "role": "user"
     },
     {
-     "content": "Files in the current directory: `inventory.txt` only.\n\nSprockets: **11** (also 7 widgets and 3 gears).",
+     "content": "- Files in the current directory: `inventory.txt` (just that one)\n- **Sprockets: 11**\n\n(For reference: 7 widgets, 3 gears.)",
      "content_json": {
       "$json": [
        {
-        "text": "Files in the current directory: `inventory.txt` only.\n\nSprockets: **11** (also 7 widgets and 3 gears).",
+        "text": "- Files in the current directory: `inventory.txt` (just that one)\n- **Sprockets: 11**\n\n(For reference: 7 widgets, 3 gears.)",
         "type": "text"
        }
       ]
@@ -102,7 +102,7 @@
     }
    ],
    "op": "chat",
-   "reply": "Files in the current directory: `inventory.txt` only.\n\nSprockets: **11** (also 7 widgets and 3 gears).",
+   "reply": "- Files in the current directory: `inventory.txt` (just that one)\n- **Sprockets: 11**\n\n(For reference: 7 widgets, 3 gears.)",
    "session": "desktop:parity-tools"
   }
  ],
@@ -288,7 +288,7 @@
        {
         "$json": [
          {
-          "id": "S1FdGSbw4InjIjaLc3vs2MlMNN8KnCI8",
+          "id": "2XHYN5gR8giky9jL3oGB1jSGSCjpdoUh",
           "input": {
            "pattern": "*"
           },
@@ -315,7 +315,7 @@
          {
           "content": "inventory.txt",
           "is_error": false,
-          "tool_use_id": "S1FdGSbw4InjIjaLc3vs2MlMNN8KnCI8",
+          "tool_use_id": "2XHYN5gR8giky9jL3oGB1jSGSCjpdoUh",
           "type": "tool_result"
          }
         ]
@@ -336,7 +336,7 @@
        {
         "$json": [
          {
-          "id": "MGQLMOQN6SK9w0YTCAC3LaaAxk6KT71o",
+          "id": "NCIErIUiYJOqEvMprD7PhKXecCD7O9ni",
           "input": {
            "path": "inventory.txt"
           },
@@ -363,7 +363,7 @@
          {
           "content": "     1\twidgets: 7\n     2\tgears: 3\n     3\tsprockets: 11",
           "is_error": false,
-          "tool_use_id": "MGQLMOQN6SK9w0YTCAC3LaaAxk6KT71o",
+          "tool_use_id": "NCIErIUiYJOqEvMprD7PhKXecCD7O9ni",
           "type": "tool_result"
          }
         ]
@@ -380,16 +380,16 @@
        "desktop:parity-tools",
        5,
        "assistant",
-       "Files in the current directory: `inventory.txt` only.\n\nSprockets: **11** (also 7 widgets and 3 gears).",
+       "- Files in the current directory: `inventory.txt` (just that one)\n- **Sprockets: 11**\n\n(For reference: 7 widgets, 3 gears.)",
        {
         "$json": [
          {
-          "text": "Files in the current directory: `inventory.txt` only.\n\nSprockets: **11** (also 7 widgets and 3 gears).",
+          "text": "- Files in the current directory: `inventory.txt` (just that one)\n- **Sprockets: 11**\n\n(For reference: 7 widgets, 3 gears.)",
           "type": "text"
          }
         ]
        },
-       25,
+       30,
        "<time>",
        0,
        "user",
@@ -419,7 +419,7 @@
        ""
       ],
       [
-       "Files in the current directory: `inventory.txt` only.\n\nSprockets: **11** (also 7 widgets and 3 gears)."
+       "- Files in the current directory: `inventory.txt` (just that one)\n- **Sprockets: 11**\n\n(For reference: 7 widgets, 3 gears.)"
       ]
      ]
     },
@@ -444,7 +444,7 @@
       [
        1,
        {
-        "$bytes_sha256": "924ba7cf6a82b08c",
+        "$bytes_sha256": "5b1909208f5560ec",
         "len": 2
        }
       ],
@@ -465,8 +465,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "b52f9f471436da3e",
-        "len": 170
+        "$bytes_sha256": "e33e6f958022027c",
+        "len": 192
        }
       ]
      ]
@@ -515,7 +515,7 @@
       [
        6,
        {
-        "$bytes_sha256": "c555eab45d08845a",
+        "$bytes_sha256": "f299791cddd3d666",
         "len": 1
        }
       ]
@@ -682,7 +682,7 @@
      "rows": [
       [
        "desktop:parity-tools",
-       "Counting Sprockets from Inventory File",
+       "Reading Sprocket Count From Inventory",
        "<time>"
       ]
      ]
@@ -1101,8 +1101,8 @@
        "ace59500b5eb5a30",
        "prose",
        0,
-       102,
-       "Files in the current directory: `inventory.txt` only.\n\nSprockets: **11** (also 7 widgets and 3 gears).",
+       123,
+       "- Files in the current directory: `inventory.txt` (just that one)\n- **Sprockets: 11**\n\n(For reference: 7 widgets, 3 gears.)",
        "agent",
        "beacon",
        null
@@ -1860,13 +1860,13 @@
          "stop_reason": "tool_calls"
         }
        },
-       7466,
+       7497,
        26,
        0,
        "desktop:parity-tools",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7422,
+       5441,
        null,
        "<node>",
        "local",
@@ -1887,13 +1887,13 @@
          "stop_reason": "tool_calls"
         }
        },
-       7511,
+       7542,
        26,
        1,
        "desktop:parity-tools",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7491,
+       7522,
        null,
        "<node>",
        "local",
@@ -1914,13 +1914,13 @@
          "stop_reason": "stop"
         }
        },
-       7581,
-       33,
+       7612,
+       42,
        2,
        "desktop:parity-tools",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7536,
+       7567,
        null,
        "<node>",
        "local",
@@ -1941,8 +1941,8 @@
          "stop_reason": "stop"
         }
        },
-       125,
-       10,
+       134,
+       8,
        null,
        "desktop:parity-tools",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
@@ -2057,7 +2057,7 @@
        "<node>",
        "<turn:1>",
        0,
-       "S1FdGSbw4InjIjaLc3vs2MlMNN8KnCI8",
+       "2XHYN5gR8giky9jL3oGB1jSGSCjpdoUh",
        null,
        null,
        0,
@@ -2157,7 +2157,7 @@
        "<node>",
        "<turn:1>",
        1,
-       "MGQLMOQN6SK9w0YTCAC3LaaAxk6KT71o",
+       "NCIErIUiYJOqEvMprD7PhKXecCD7O9ni",
        null,
        null,
        0,
@@ -2298,8 +2298,8 @@
        "<time>",
        "<time>",
        3,
-       22558,
-       85,
+       22651,
+       94,
        {
         "$json": [
          "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"
