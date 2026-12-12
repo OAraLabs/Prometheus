@@ -915,6 +915,9 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # PR-B shape-B ruling: absent gates that fail closed say so at boot.
     _follow_shipped_compaction(config)
     _warn_absent_gating_keys(config)
+    # Keyframes are pictures of the owner's screen: a hosted vision model is announced at boot.
+    from prometheus.learning.video_ingest.destination import warn_if_hosted as _warn_video_frames_hosted
+    _warn_video_frames_hosted(config)
     # Phase C: the config analogue of deploy_guard.sh's staleness check.
     # _warn_absent_gating_keys covers a key that is MISSING; this covers a key
     # that is PRESENT and quietly overrides the shipped default. Both are
