@@ -12,9 +12,13 @@ fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from prometheus.learning.video_ingest.ingest import (  # noqa: E402
+    _FFMPEG_FORMAT_WHITELIST,
+    _FFMPEG_PROTOCOL_WHITELIST,
+    _extract_audio,
     _find_ffmpeg,
     _is_loopback_stt_url,
     _transcribe_via_local_stt,
+    extract_frames,
 )
 from prometheus.web.route_access import (  # noqa: E402
     OPERATOR_ONLY,
@@ -173,3 +177,78 @@ def test_local_stt_loopback_guard_and_response_parse(tmp_path: Path) -> None:
     assert result["text"] == "Click export then save."
     assert len(result["segments"]) == 2
     assert result["segments"][0]["start"] == 0.5
+
+
+def test_ffmpeg_calls_pin_protocol_and_format_whitelists(tmp_path: Path) -> None:
+    """Every ffmpeg call must pin -protocol_whitelist file and -format_whitelist before -i."""
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        out = MagicMock()
+        out.returncode = 1
+        out.stderr = "stub"
+        return out
+
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"stub")
+
+    with (
+        patch("prometheus.learning.video_ingest.ingest._find_ffmpeg", return_value="/usr/bin/ffmpeg"),
+        patch("subprocess.run", side_effect=_fake_run),
+    ):
+        with pytest.raises(RuntimeError):
+            extract_frames(video, tmp_path / "sess1")
+        _extract_audio(video, tmp_path / "sess2")
+
+    assert len(seen_cmds) == 2
+    for cmd in seen_cmds:
+        i_idx = cmd.index("-i")
+        pw_idx = cmd.index("-protocol_whitelist")
+        fw_idx = cmd.index("-format_whitelist")
+        assert pw_idx < i_idx and fw_idx < i_idx
+        assert cmd[pw_idx + 1] == _FFMPEG_PROTOCOL_WHITELIST == "file"
+        assert cmd[fw_idx + 1] == _FFMPEG_FORMAT_WHITELIST
+        allowed = set(_FFMPEG_FORMAT_WHITELIST.split(","))
+        assert {"mov", "mp4", "matroska", "webm"}.issubset(allowed)
+        assert allowed.isdisjoint({"hls", "concat", "http", "https", "crypto", "subfile", "pipe"})
+
+
+def test_ffmpeg_refuses_playlist_and_concat_disguised_as_mp4(tmp_path: Path) -> None:
+    """Real ffmpeg must refuse HLS playlists and ffconcat files named .mp4 while accepting real MP4."""
+    import subprocess
+
+    try:
+        ffmpeg = _find_ffmpeg()
+    except RuntimeError:
+        pytest.skip("ffmpeg not installed in this test environment")
+
+    # 1. Malicious HLS playlist disguised as .mp4
+    hls_evil = tmp_path / "playlist.mp4"
+    hls_evil.write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+        "#EXTINF:1.0,\nfile:///etc/hosts\n#EXT-X-ENDLIST\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError):
+        extract_frames(hls_evil, tmp_path / "sess_hls")
+    assert _extract_audio(hls_evil, tmp_path / "sess_hls_audio") is None
+
+    # 2. Malicious ffconcat file disguised as .mp4
+    concat_evil = tmp_path / "concat.mp4"
+    concat_evil.write_text("ffconcat version 1.0\nfile '/etc/hosts'\n", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        extract_frames(concat_evil, tmp_path / "sess_concat")
+    assert _extract_audio(concat_evil, tmp_path / "sess_concat_audio") is None
+
+    # 3. Genuine MP4 container still extracts frames cleanly
+    real_mp4 = tmp_path / "valid.mp4"
+    gen = subprocess.run(
+        [ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.6", "-c:v", "mpeg4", str(real_mp4)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if gen.returncode == 0 and real_mp4.is_file():
+        count = extract_frames(real_mp4, tmp_path / "sess_ok", fps=2.0)
+        assert count >= 1

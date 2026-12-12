@@ -38,6 +38,24 @@ _FFMPEG_FALLBACK_PATHS = (
 )
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+# Strict input pinning for every ffmpeg invocation: allow only local files and the
+# container demuxers matching _ALLOWED_VIDEO_EXTS (.mov/.mp4/.m4v -> QuickTime/MP4
+# family; .mkv/.webm -> Matroska/WebM). Blocks HLS/M3U8, ffconcat, subfile, http(s),
+# and other playlist/SSRF/LFI demuxers even if disguised as a .mp4/.mov upload.
+_FFMPEG_PROTOCOL_WHITELIST = "file"
+_FFMPEG_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"
+
+
+def _ffmpeg_input_args(video_path: Path | str) -> list[str]:
+    return [
+        "-protocol_whitelist",
+        _FFMPEG_PROTOCOL_WHITELIST,
+        "-format_whitelist",
+        _FFMPEG_FORMAT_WHITELIST,
+        "-i",
+        str(video_path),
+    ]
+
 
 def _find_ffmpeg() -> str:
     """Return a path to an ffmpeg binary.
@@ -140,7 +158,8 @@ def extract_frames(video_path: Path | str, session_dir: Path | str, fps: float =
 
     ffmpeg = _find_ffmpeg()
     cmd = [
-        ffmpeg, "-i", str(video_path),
+        ffmpeg,
+        *_ffmpeg_input_args(video_path),
         "-vf", f"fps={fps},scale=1280:720:flags=lanczos",
         "-q:v", "2",
         str(shots_dir / "frame_%04d.png"),
@@ -174,7 +193,8 @@ def _extract_audio(video_path: Path | str, session_dir: Path | str) -> Path | No
     audio_path = out_dir / "audio.wav"
 
     cmd = [
-        ffmpeg, "-y", "-i", str(video_path),
+        ffmpeg, "-y",
+        *_ffmpeg_input_args(video_path),
         "-vn",                    # no video
         "-acodec", "pcm_s16le",
         "-ar", "16000",           # 16 kHz — Whisper requirement
