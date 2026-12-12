@@ -2211,6 +2211,17 @@ def main() -> None:
         daemon_main()
         return
 
+    # Load the canonical env file (~/.config/prometheus/env) for interactive
+    # CLI and --once runs, matching `oara daemon` so keys saved by `oara setup`
+    # or Beacon Provider Keys work here too (setdefault — shell env wins).
+    # Workers (--worker) receive a curated environment from their parent and
+    # must NOT load unrelated keys from the host env file.
+    if not args.worker:
+        from prometheus.config.env_file import load_env_file
+        from prometheus.security.env_scrub import record_launch_env_secrets
+        record_launch_env_secrets(os.environ)
+        load_env_file()
+
     # Load config — hint about setup wizard if no config exists
     config = load_config(args.config)
     from prometheus.config.defaults import config_search_paths

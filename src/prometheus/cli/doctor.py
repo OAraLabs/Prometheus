@@ -1138,6 +1138,7 @@ def check_bash_floors(config: dict[str, Any]) -> list[DiagnosticCheck]:
     itself — every bash call fails — but the write floor's ``auto`` running
     unconfined is silent by design, and this is where that gets said.
     """
+    import sys
     from prometheus.config.shipped_defaults import resolve_workspace_root
     from prometheus.permissions import confinement as C
 
@@ -1229,12 +1230,18 @@ def check_bash_floors(config: dict[str, Any]) -> list[DiagnosticCheck]:
         f"/etc/apparmor.d/{C.PROFILE} — or set security.bash_confinement: "
         f"off to run without it knowingly.",
     )
+    write_fix = (
+        "macOS has no bubblewrap equivalent — set "
+        "security.bash_write_confinement: off to run without it knowingly."
+        if sys.platform == "darwin"
+        else "Install bubblewrap (sudo apt install bubblewrap) — or set "
+        "security.bash_write_confinement: off to run without it knowingly."
+    )
     write_row = _row(
         "Bash write floor", rep["bash_write_floor"],
         "bash may write anywhere on the filesystem with no approval — the "
         "outside-workspace check reads a tool's file_path, and bash has none",
-        "Install bubblewrap (sudo apt install bubblewrap) — or set "
-        "security.bash_write_confinement: off to run without it knowingly.",
+        write_fix,
     )
 
     rows = [read_row, write_row]

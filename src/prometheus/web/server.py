@@ -1603,6 +1603,12 @@ def create_app(
         security_state = await _floor_state()
         hello_now = _hello_payload()
         _paused = pause_state.current()
+        import importlib.util as _importlib_util
+
+        _cfg = app.state.config if isinstance(getattr(app.state, "config", None), dict) else (config if isinstance(config, dict) else {})
+        _vi_cfg = (_cfg.get("learning") or {})
+        _vi_cfg = _vi_cfg.get("video_ingest") if isinstance(_vi_cfg, dict) else {}
+        _coding_cfg = _cfg.get("coding") if isinstance(_cfg.get("coding"), dict) else {}
         return {
             "state": _live_state,
             # Pause everything (engine/pause.py): null, or {since, by, reason}.
@@ -1734,6 +1740,14 @@ def create_app(
             # above, for a client that tells several Prometheus instances apart.
             "name": hello_now["name"],
             "fp": hello_now["fp"],
+            # Runtime capability flags so Beacon and other clients can gate UI affordances
+            # (such as Record Skill or Coding runs) before a user invests effort into a
+            # disabled route and only discovers a 403/503 after recording.
+            "capabilities": {
+                "video_ingest": bool(isinstance(_vi_cfg, dict) and _vi_cfg.get("enabled", False)),
+                "coding": bool(_coding_cfg.get("enabled", False)),
+                "browser": _importlib_util.find_spec("playwright") is not None,
+            },
         }
 
     # ── Sessions ────────────────────────────────────────────────────
@@ -6752,7 +6766,44 @@ def create_app(
                 "max_turns": cap.max_turns,
             }
         except Exception as exc:
-            return JSONResponse(status_code=500, content={"error": str(exc)})
+            from prometheus.api.turn_errors import (
+                KIND_AUTH,
+                KIND_BAD_REQUEST,
+                KIND_BILLING,
+                KIND_CONTEXT_OVERFLOW,
+                KIND_PROVIDER_ERROR,
+                KIND_RATE_LIMIT,
+                KIND_TIMEOUT,
+                KIND_UNREACHABLE,
+                classify_turn_error,
+                quota_headers,
+            )
+
+            err = classify_turn_error(exc)
+            kind = err.get("kind") or "unknown"
+            status_map = {
+                KIND_RATE_LIMIT: 429,
+                KIND_BILLING: 402,
+                KIND_AUTH: 401,
+                KIND_BAD_REQUEST: 400,
+                KIND_CONTEXT_OVERFLOW: 400,
+                KIND_TIMEOUT: 504,
+                KIND_UNREACHABLE: 502,
+                KIND_PROVIDER_ERROR: 502,
+            }
+            http_status = status_map.get(kind, 500)
+            payload: dict[str, Any] = {
+                "error": err.get("message") or "turn failed",
+                "kind": kind,
+                "provider": err.get("provider"),
+                "hint": err.get("hint"),
+            }
+            resp_headers: dict[str, str] = {}
+            q_hdrs = quota_headers(getattr(exc, "response", None))
+            if "retry-after" in q_hdrs:
+                payload["retry_after"] = q_hdrs["retry-after"]
+                resp_headers["Retry-After"] = q_hdrs["retry-after"]
+            return JSONResponse(status_code=http_status, content=payload, headers=resp_headers)
 
     # ── Benchmarks (placeholder) ────────────────────────────────────
 

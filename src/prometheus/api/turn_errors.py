@@ -62,6 +62,9 @@ _HOST_PROVIDERS = {
     "api.deepseek.com": "deepseek",
     "api.moonshot.cn": "kimi",
     "open.bigmodel.cn": "glm",
+    "api.z.ai": "glm",
+    "dashscope.aliyuncs.com": "qwen",
+    "dashscope-intl.aliyuncs.com": "qwen",
 }
 
 # Substrings that mean "the account cannot pay", regardless of status code.
