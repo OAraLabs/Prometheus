@@ -31,11 +31,20 @@ log = logging.getLogger(__name__)
 _NARRATION_WINDOW_SECONDS = 3.0
 
 
+_FFMPEG_FALLBACK_PATHS = (
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 def _find_ffmpeg() -> str:
     """Return a path to an ffmpeg binary.
 
     Prefers the bundled imageio-ffmpeg binary (no system install needed),
-    then falls back to ``ffmpeg`` on PATH.
+    then ``ffmpeg`` on PATH, then standard Homebrew/system locations so
+    launchd/systemd daemons with minimal PATH still locate ffmpeg.
     """
     try:
         import imageio_ffmpeg
@@ -47,6 +56,10 @@ def _find_ffmpeg() -> str:
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
+
+    for candidate in _FFMPEG_FALLBACK_PATHS:
+        if Path(candidate).is_file():
+            return candidate
 
     raise RuntimeError(
         "ffmpeg not found. Install the bundled binary with "
@@ -183,65 +196,144 @@ def _extract_audio(video_path: Path | str, session_dir: Path | str) -> Path | No
     return audio_path
 
 
+def _is_loopback_stt_url(url: str) -> bool:
+    """Only send video narration audio to a local loopback STT server."""
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+def _transcribe_via_local_stt(audio_path: Path, stt_url: str) -> dict[str, Any] | None:
+    """Fallback narration transcription against a local loopback Whisper/STT server."""
+    if not _is_loopback_stt_url(stt_url):
+        log.warning("Skipping non-loopback stt_url for video narration: %s", stt_url)
+        return None
+    try:
+        import httpx
+    except ImportError:
+        return None
+
+    base = stt_url.rstrip("/")
+    candidates = [
+        (f"{base}/v1/audio/transcriptions", {"response_format": "verbose_json", "language": "en"}),
+        (f"{base}/inference", {"response_format": "verbose_json"}),
+    ]
+    wav_bytes = audio_path.read_bytes()
+    for endpoint, data in candidates:
+        try:
+            with httpx.Client(timeout=120.0, follow_redirects=False) as client:
+                resp = client.post(
+                    endpoint,
+                    files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+                    data=data,
+                )
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                continue
+            text = str(payload.get("text") or "").strip()
+            raw_segs = payload.get("segments")
+            segments: list[dict[str, Any]] = []
+            if isinstance(raw_segs, list):
+                for seg in raw_segs:
+                    if not isinstance(seg, dict):
+                        continue
+                    seg_text = str(seg.get("text") or "").strip()
+                    if not seg_text:
+                        continue
+                    segments.append({
+                        "start": round(float(seg.get("start", 0.0)), 2),
+                        "end": round(float(seg.get("end", 0.0)), 2),
+                        "text": seg_text,
+                    })
+            if not segments and text:
+                segments.append({"start": 0.0, "end": 0.0, "text": text})
+            if not text and segments:
+                text = " ".join(s["text"] for s in segments)
+            if not text:
+                return None
+            return {
+                "text": text,
+                "segments": segments,
+                "language": str(payload.get("language") or "en"),
+            }
+        except Exception as exc:  # noqa: BLE001 — best-effort local fallback
+            log.debug("Local STT endpoint %s failed: %s", endpoint, exc)
+    return None
+
+
 def transcribe(
     video_path: Path | str,
     session_dir: Path | str,
     *,
     model_size: str = "base",
+    stt_url: str | None = None,
 ) -> dict[str, Any] | None:
-    """Transcribe the video's narration with faster-whisper (local, CPU).
+    """Transcribe the video's narration with faster-whisper or a local loopback STT server.
 
     Saves ``session_dir/transcription.json`` on success.
 
     Returns:
         ``{"text": str, "segments": [{"start", "end", "text"}, ...],
-        "language": str}`` or ``None`` if there is no audio, or
-        faster-whisper is not installed.
+        "language": str}`` or ``None`` if there is no audio, or no local
+        transcriber is available.
     """
     audio_path = _extract_audio(video_path, session_dir)
     if audio_path is None:
         return None
 
+    transcription: dict[str, Any] | None = None
     try:
         from faster_whisper import WhisperModel
     except ImportError:
-        log.warning(
-            "faster-whisper not installed — narration will be skipped. "
-            "Install Prometheus's voice extra or: pip install faster-whisper"
-        )
-        return None
+        if stt_url:
+            transcription = _transcribe_via_local_stt(audio_path, stt_url)
+        if transcription is None:
+            log.warning(
+                "faster-whisper not installed (and no local STT server answered) — "
+                "narration will be skipped. Install Prometheus's voice extra or configure stt.url."
+            )
+            return None
+    else:
+        try:
+            log.info("Transcribing narration with Whisper (%s)...", model_size)
+            # device="cpu", compute_type="int8" — works anywhere without GPU
+            model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            segments_gen, info = model.transcribe(str(audio_path), language="en", beam_size=5)
 
-    try:
-        log.info("Transcribing narration with Whisper (%s)...", model_size)
-        # device="cpu", compute_type="int8" — works anywhere without GPU
-        model = WhisperModel(model_size, device="cpu", compute_type="int8")
-        segments_gen, info = model.transcribe(str(audio_path), language="en", beam_size=5)
+            segments: list[dict[str, Any]] = []
+            full_text_parts: list[str] = []
+            for seg in segments_gen:
+                segments.append({
+                    "start": round(seg.start, 2),
+                    "end": round(seg.end, 2),
+                    "text": seg.text.strip(),
+                })
+                full_text_parts.append(seg.text.strip())
 
-        segments: list[dict[str, Any]] = []
-        full_text_parts: list[str] = []
-        for seg in segments_gen:
-            segments.append({
-                "start": round(seg.start, 2),
-                "end": round(seg.end, 2),
-                "text": seg.text.strip(),
-            })
-            full_text_parts.append(seg.text.strip())
-
-        transcription = {
-            "text": " ".join(full_text_parts),
-            "segments": segments,
-            "language": info.language,
-        }
-    except Exception as exc:  # noqa: BLE001 — narration is best-effort
-        log.warning("Whisper transcription failed: %s", exc)
-        return None
+            transcription = {
+                "text": " ".join(full_text_parts),
+                "segments": segments,
+                "language": info.language,
+            }
+        except Exception as exc:  # noqa: BLE001 — narration is best-effort
+            log.warning("Whisper transcription failed: %s", exc)
+            if stt_url:
+                transcription = _transcribe_via_local_stt(audio_path, stt_url)
+            if transcription is None:
+                return None
 
     out_path = Path(session_dir) / "transcription.json"
     try:
         out_path.write_text(json.dumps(transcription, indent=2), encoding="utf-8")
         log.info(
             "Transcription complete: %d segments, %d chars -> %s",
-            len(segments), len(transcription["text"]), out_path,
+            len(transcription.get("segments", [])), len(transcription["text"]), out_path,
         )
     except OSError:
         log.warning("Failed to write %s", out_path, exc_info=True)
