@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -31,11 +32,38 @@ log = logging.getLogger(__name__)
 _NARRATION_WINDOW_SECONDS = 3.0
 
 
+_FFMPEG_FALLBACK_PATHS = (
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+# Strict input pinning for every ffmpeg invocation: allow only local files and the
+# container demuxers matching _ALLOWED_VIDEO_EXTS (.mov/.mp4/.m4v -> QuickTime/MP4
+# family; .mkv/.webm -> Matroska/WebM). Blocks HLS/M3U8, ffconcat, subfile, http(s),
+# and other playlist/SSRF/LFI demuxers even if disguised as a .mp4/.mov upload.
+_FFMPEG_PROTOCOL_WHITELIST = "file"
+_FFMPEG_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm"
+
+
+def _ffmpeg_input_args(video_path: Path | str) -> list[str]:
+    return [
+        "-protocol_whitelist",
+        _FFMPEG_PROTOCOL_WHITELIST,
+        "-format_whitelist",
+        _FFMPEG_FORMAT_WHITELIST,
+        "-i",
+        str(video_path),
+    ]
+
+
 def _find_ffmpeg() -> str:
     """Return a path to an ffmpeg binary.
 
     Prefers the bundled imageio-ffmpeg binary (no system install needed),
-    then falls back to ``ffmpeg`` on PATH.
+    then ``ffmpeg`` on PATH, then standard Homebrew/system locations so
+    launchd/systemd daemons with minimal PATH still locate ffmpeg.
     """
     try:
         import imageio_ffmpeg
@@ -47,6 +75,10 @@ def _find_ffmpeg() -> str:
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
+
+    for candidate in _FFMPEG_FALLBACK_PATHS:
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
 
     raise RuntimeError(
         "ffmpeg not found. Install the bundled binary with "
@@ -127,7 +159,8 @@ def extract_frames(video_path: Path | str, session_dir: Path | str, fps: float =
 
     ffmpeg = _find_ffmpeg()
     cmd = [
-        ffmpeg, "-i", str(video_path),
+        ffmpeg,
+        *_ffmpeg_input_args(video_path),
         "-vf", f"fps={fps},scale=1280:720:flags=lanczos",
         "-q:v", "2",
         str(shots_dir / "frame_%04d.png"),
@@ -161,7 +194,8 @@ def _extract_audio(video_path: Path | str, session_dir: Path | str) -> Path | No
     audio_path = out_dir / "audio.wav"
 
     cmd = [
-        ffmpeg, "-y", "-i", str(video_path),
+        ffmpeg, "-y",
+        *_ffmpeg_input_args(video_path),
         "-vn",                    # no video
         "-acodec", "pcm_s16le",
         "-ar", "16000",           # 16 kHz — Whisper requirement
@@ -183,65 +217,149 @@ def _extract_audio(video_path: Path | str, session_dir: Path | str) -> Path | No
     return audio_path
 
 
+def _is_loopback_stt_url(url: str) -> bool:
+    """Only send video narration audio to a local loopback STT server (no creds/query/fragment)."""
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+def _transcribe_via_local_stt(audio_path: Path, stt_url: str) -> dict[str, Any] | None:
+    """Fallback narration transcription against a local loopback Whisper/STT server."""
+    if not _is_loopback_stt_url(stt_url):
+        log.warning("Skipping non-loopback stt_url for video narration: %s", stt_url)
+        return None
+    try:
+        import httpx
+    except ImportError:
+        return None
+
+    base = stt_url.rstrip("/")
+    root_base = base[:-3] if base.endswith("/v1") else base
+    candidates = [
+        (f"{root_base}/v1/audio/transcriptions", {"response_format": "verbose_json", "language": "en"}),
+        (f"{root_base}/inference", {"response_format": "verbose_json"}),
+    ]
+    wav_bytes = audio_path.read_bytes()
+    for endpoint, data in candidates:
+        try:
+            with httpx.Client(timeout=120.0, follow_redirects=False, trust_env=False) as client:
+                resp = client.post(
+                    endpoint,
+                    files={"file": ("audio.wav", wav_bytes, "audio/wav")},
+                    data=data,
+                )
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                continue
+            text = str(payload.get("text") or "").strip()
+            raw_segs = payload.get("segments")
+            segments: list[dict[str, Any]] = []
+            if isinstance(raw_segs, list):
+                for seg in raw_segs:
+                    if not isinstance(seg, dict):
+                        continue
+                    seg_text = str(seg.get("text") or "").strip()
+                    if not seg_text:
+                        continue
+                    segments.append({
+                        "start": round(float(seg.get("start", 0.0)), 2),
+                        "end": round(float(seg.get("end", 0.0)), 2),
+                        "text": seg_text,
+                    })
+            if not segments and text:
+                segments.append({"start": 0.0, "end": 0.0, "text": text})
+            if not text and segments:
+                text = " ".join(s["text"] for s in segments)
+            if not text:
+                return None
+            return {
+                "text": text,
+                "segments": segments,
+                "language": str(payload.get("language") or "en"),
+            }
+        except Exception as exc:  # noqa: BLE001 — best-effort local fallback
+            log.debug("Local STT endpoint %s failed: %s", endpoint, exc)
+    return None
+
+
 def transcribe(
     video_path: Path | str,
     session_dir: Path | str,
     *,
     model_size: str = "base",
+    stt_url: str | None = None,
 ) -> dict[str, Any] | None:
-    """Transcribe the video's narration with faster-whisper (local, CPU).
+    """Transcribe the video's narration with faster-whisper or a local loopback STT server.
 
     Saves ``session_dir/transcription.json`` on success.
 
     Returns:
         ``{"text": str, "segments": [{"start", "end", "text"}, ...],
-        "language": str}`` or ``None`` if there is no audio, or
-        faster-whisper is not installed.
+        "language": str}`` or ``None`` if there is no audio, or no local
+        transcriber is available.
     """
     audio_path = _extract_audio(video_path, session_dir)
     if audio_path is None:
         return None
 
+    transcription: dict[str, Any] | None = None
     try:
         from faster_whisper import WhisperModel
     except ImportError:
-        log.warning(
-            "faster-whisper not installed — narration will be skipped. "
-            "Install Prometheus's voice extra or: pip install faster-whisper"
-        )
-        return None
+        if stt_url:
+            transcription = _transcribe_via_local_stt(audio_path, stt_url)
+        if transcription is None:
+            log.warning(
+                "faster-whisper not installed (and no local STT server answered) — "
+                "narration will be skipped. Install Prometheus's voice extra or configure stt.url."
+            )
+            return None
+    else:
+        try:
+            log.info("Transcribing narration with Whisper (%s)...", model_size)
+            # device="cpu", compute_type="int8" — works anywhere without GPU
+            model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            segments_gen, info = model.transcribe(str(audio_path), language="en", beam_size=5)
 
-    try:
-        log.info("Transcribing narration with Whisper (%s)...", model_size)
-        # device="cpu", compute_type="int8" — works anywhere without GPU
-        model = WhisperModel(model_size, device="cpu", compute_type="int8")
-        segments_gen, info = model.transcribe(str(audio_path), language="en", beam_size=5)
+            segments: list[dict[str, Any]] = []
+            full_text_parts: list[str] = []
+            for seg in segments_gen:
+                segments.append({
+                    "start": round(seg.start, 2),
+                    "end": round(seg.end, 2),
+                    "text": seg.text.strip(),
+                })
+                full_text_parts.append(seg.text.strip())
 
-        segments: list[dict[str, Any]] = []
-        full_text_parts: list[str] = []
-        for seg in segments_gen:
-            segments.append({
-                "start": round(seg.start, 2),
-                "end": round(seg.end, 2),
-                "text": seg.text.strip(),
-            })
-            full_text_parts.append(seg.text.strip())
-
-        transcription = {
-            "text": " ".join(full_text_parts),
-            "segments": segments,
-            "language": info.language,
-        }
-    except Exception as exc:  # noqa: BLE001 — narration is best-effort
-        log.warning("Whisper transcription failed: %s", exc)
-        return None
+            transcription = {
+                "text": " ".join(full_text_parts),
+                "segments": segments,
+                "language": info.language,
+            }
+        except Exception as exc:  # noqa: BLE001 — narration is best-effort
+            log.warning("Whisper transcription failed: %s", exc)
+            if stt_url:
+                transcription = _transcribe_via_local_stt(audio_path, stt_url)
+            if transcription is None:
+                return None
 
     out_path = Path(session_dir) / "transcription.json"
     try:
         out_path.write_text(json.dumps(transcription, indent=2), encoding="utf-8")
         log.info(
             "Transcription complete: %d segments, %d chars -> %s",
-            len(segments), len(transcription["text"]), out_path,
+            len(transcription.get("segments", [])), len(transcription["text"]), out_path,
         )
     except OSError:
         log.warning("Failed to write %s", out_path, exc_info=True)

@@ -63,6 +63,9 @@ _CODING_DIFF_CAP = 256 * 1024
 # Cap on GET /api/soul. A generated SOUL.md is a few KB; one past this is refused unread.
 SOUL_MAX_BYTES = 256 * 1024
 
+# Owner-only multipart video upload cap for remote Beacon Screen Lasso recordings.
+_MAX_VIDEO_UPLOAD_BODY_BYTES = 150 * 1024 * 1024
+
 
 def _yaml_block(lines: list[str], lo: int, hi: int, key: str
                 ) -> tuple[int, int, int] | None:
@@ -472,6 +475,7 @@ def create_app(
     # extension, which has no WS client. Capped separately.
     _MAX_RECORDING_BODY_BYTES = 32 * 1024 * 1024
     _RECORDING_UPLOAD_PATH = "/api/learning/live-upload"
+    _VIDEO_INGEST_UPLOAD_PATH = "/api/learning/video-ingest/upload"
 
     def _refuse_browser(request: Request) -> JSONResponse | None:
         """A 400 for a request from a web page (it carries an Origin), as /api/restart does; None otherwise.
@@ -511,6 +515,8 @@ def create_app(
             body_cap = (
                 _MAX_RECORDING_BODY_BYTES
                 if path == _RECORDING_UPLOAD_PATH
+                else _MAX_VIDEO_UPLOAD_BODY_BYTES
+                if path == _VIDEO_INGEST_UPLOAD_PATH
                 else _MAX_PROJECT_FILE_BYTES
                 if request.method == "PUT" and _PROJECT_FILE_PATH.match(path)
                 else _MAX_BODY_BYTES
@@ -551,7 +557,7 @@ def create_app(
                 same = same[:-1]
             if (
                 is_public_route(effective, path)
-                or (req_method == "POST" and same == "/api/restart")
+                or (req_method == "POST" and same in ("/api/restart", _VIDEO_INGEST_UPLOAD_PATH))
                 or _DRAFT_DECISION_PATH.match(same) is not None
                 or (same == _RECORDING_UPLOAD_PATH
                     and not (pre_origin.startswith("chrome-extension://")
@@ -5406,15 +5412,15 @@ def create_app(
     # skill_draft_created signal when it lands.
 
     _video_ingest_tasks: set[Any] = set()
+    _video_upload_inflight = 0
+    _MAX_CONCURRENT_VIDEO_UPLOADS = 4
+    _ALLOWED_VIDEO_EXTS = frozenset({".mov", ".mp4", ".mkv", ".webm", ".m4v"})
 
-    @app.post("/api/learning/video-ingest")
-    async def video_ingest(body: dict):
-        import asyncio as _vi_asyncio
-
+    def _resolve_video_ingest_cfg() -> tuple[dict[str, Any] | None, Any | None, str | None, JSONResponse | None]:
         cfg = app.state.config if isinstance(app.state.config, dict) else {}
         vi_cfg = (cfg.get("learning", {}) or {}).get("video_ingest", {}) or {}
         if not vi_cfg.get("enabled", False):
-            return JSONResponse(
+            return None, None, None, JSONResponse(
                 status_code=503,
                 content={"error": "video ingestion disabled "
                                   "(learning.video_ingest.enabled: false)"},
@@ -5425,6 +5431,93 @@ def create_app(
 
         vision_model_cfg = resolve_vision_model(cfg)
         destination = frames_destination(vision_model_cfg)
+        stt_cfg = cfg.get("stt") if isinstance(cfg.get("stt"), dict) else {}
+        raw_stt_url = str(stt_cfg.get("url") or stt_cfg.get("base_url") or "").strip() or None
+        return vision_model_cfg, destination, raw_stt_url, None
+
+    def _enqueue_video_ingest(
+        source: str,
+        *,
+        vision_model_cfg: dict[str, Any],
+        stt_url: str | None,
+        force: bool,
+        display_source: str | None = None,
+        cleanup_path: Path | None = None,
+    ) -> None:
+        import asyncio as _vi_asyncio
+
+        label = display_source or source
+
+        async def _run_ingestion() -> None:
+            from prometheus.learning.cua_trace import CuaTraceConfig
+            from prometheus.learning.video_ingest.pipeline import ingest_video_to_skill
+
+            cfg_now = app.state.config if isinstance(app.state.config, dict) else {}
+            try:
+                outcome = await ingest_video_to_skill(
+                    source,
+                    vision_model_cfg=vision_model_cfg,
+                    stt_url=stt_url,
+                    force=force,
+                    cua_trace_config=CuaTraceConfig.from_config(cfg_now),
+                )
+                if outcome.get("status") != "ok":
+                    _lr_log.warning(
+                        "video ingestion of %s did not produce a draft: %s",
+                        label, outcome.get("error") or outcome.get("reason"),
+                    )
+                    await _emit_draft_signal("video_ingest_failed", {
+                        "source": label,
+                        "status": outcome.get("status"),
+                        "detail": outcome.get("error") or outcome.get("reason") or "",
+                    })
+                    return
+
+                skill = outcome["skill"]
+                sidecar = _skill_draft_store().create(
+                    skill["content"],
+                    source="video_ingestion",
+                    provenance={
+                        "video_source": label,
+                        "session_dir": outcome.get("session_dir"),
+                        "vision_model": {k: v for k, v in vision_model_cfg.items()
+                                         if "key" not in k.lower()},
+                        "quality_gate": outcome.get("quality_gate"),
+                        "digest_stats": outcome.get("digest_stats"),
+                        "step_count": skill.get("step_count"),
+                        "parameter_count": skill.get("parameter_count"),
+                    },
+                )
+                await _emit_draft_signal("skill_draft_created", {
+                    "draft_id": sidecar["draft_id"],
+                    "title": sidecar.get("title"),
+                    "source": "video_ingestion",
+                    "video_source": label,
+                })
+            finally:
+                if cleanup_path is not None:
+                    try:
+                        cleanup_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        def _on_ingest_done(t: Any) -> None:
+            _video_ingest_tasks.discard(t)
+            if cleanup_path is not None:
+                try:
+                    cleanup_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        task = _vi_asyncio.create_task(_run_ingestion())
+        _video_ingest_tasks.add(task)
+        task.add_done_callback(_on_ingest_done)
+
+    @app.post("/api/learning/video-ingest")
+    async def video_ingest(body: dict):
+        vision_model_cfg, destination, stt_url, err_resp = _resolve_video_ingest_cfg()
+        if err_resp is not None or vision_model_cfg is None or destination is None:
+            return err_resp
 
         source = str(body.get("source", "")).strip()
         if not source:
@@ -5434,58 +5527,179 @@ def create_app(
                             source, destination.describe())
         force = bool(body.get("force", False))
 
-        async def _run_ingestion() -> None:
-            from prometheus.learning.cua_trace import CuaTraceConfig
-            from prometheus.learning.video_ingest.pipeline import ingest_video_to_skill
-
-            outcome = await ingest_video_to_skill(
-                source,
-                vision_model_cfg=vision_model_cfg,
-                force=force,
-                cua_trace_config=CuaTraceConfig.from_config(cfg),
-            )
-            if outcome.get("status") != "ok":
-                _lr_log.warning(
-                    "video ingestion of %s did not produce a draft: %s",
-                    source, outcome.get("error") or outcome.get("reason"),
-                )
-                await _emit_draft_signal("video_ingest_failed", {
-                    "source": source,
-                    "status": outcome.get("status"),
-                    "detail": outcome.get("error") or outcome.get("reason") or "",
-                })
-                return
-
-            skill = outcome["skill"]
-            sidecar = _skill_draft_store().create(
-                skill["content"],
-                source="video_ingestion",
-                provenance={
-                    "video_source": source,
-                    "session_dir": outcome.get("session_dir"),
-                    "vision_model": {k: v for k, v in vision_model_cfg.items()
-                                     if "key" not in k.lower()},
-                    "quality_gate": outcome.get("quality_gate"),
-                    "digest_stats": outcome.get("digest_stats"),
-                    "step_count": skill.get("step_count"),
-                    "parameter_count": skill.get("parameter_count"),
-                },
-            )
-            await _emit_draft_signal("skill_draft_created", {
-                "draft_id": sidecar["draft_id"],
-                "title": sidecar.get("title"),
-                "source": "video_ingestion",
-                "video_source": source,
-            })
-
-        task = _vi_asyncio.create_task(_run_ingestion())
-        _video_ingest_tasks.add(task)
-        task.add_done_callback(_video_ingest_tasks.discard)
+        _enqueue_video_ingest(
+            source,
+            vision_model_cfg=vision_model_cfg,
+            stt_url=stt_url,
+            force=force,
+        )
         return {"status": "started", "source": source,
                 "frames_go_to": {"kind": destination.kind, "provider": destination.provider,
                                  "model": destination.model, "host": destination.host},
                 "note": "a skill draft will appear in /api/learning/skill-drafts "
                         "when processing completes"}
+
+    @app.post("/api/learning/video-ingest/upload", status_code=202)
+    async def video_ingest_upload(request: Request):
+        """Owner-only multipart upload for remote Beacon Screen Lasso recordings.
+
+        Stages the uploaded video with 0600 permissions inside a 0700 backup-excluded
+        folder, runs the same video_ingest pipeline, and unlinks the temp file in finally.
+        """
+        nonlocal _video_upload_inflight
+        refused = _refuse_browser(request)
+        if refused is not None:
+            return refused
+
+        vision_model_cfg, destination, stt_url, err_resp = _resolve_video_ingest_cfg()
+        if err_resp is not None or vision_model_cfg is None or destination is None:
+            return err_resp
+
+        if (_video_upload_inflight + len(_video_ingest_tasks)) >= _MAX_CONCURRENT_VIDEO_UPLOADS:
+            return JSONResponse(
+                status_code=429,
+                content={"error": "too many video uploads in flight; try again shortly"},
+            )
+
+        _video_upload_inflight += 1
+        staged_path: Path | None = None
+        enqueued = False
+        form: Any = None
+        try:
+            import re as _vi_re
+            from starlette.formparsers import MultiPartException, MultiPartParser
+
+            class _UploadTooLarge(Exception):
+                pass
+
+            max_wire_bytes = _MAX_VIDEO_UPLOAD_BODY_BYTES + 64 * 1024
+
+            async def _bounded_stream():
+                seen = 0
+                async for chunk in request.stream():
+                    seen += len(chunk)
+                    if seen > max_wire_bytes:
+                        raise _UploadTooLarge()
+                    yield chunk
+
+            try:
+                parser = MultiPartParser(
+                    request.headers,
+                    _bounded_stream(),
+                    max_files=1,
+                    max_fields=8,
+                    max_part_size=16 * 1024,
+                )
+                form = await parser.parse()
+            except _UploadTooLarge:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": "video upload too large", "kind": "too_large"},
+                )
+            except MultiPartException as exc:
+                return JSONResponse(status_code=400, content={"error": f"invalid multipart upload: {exc}"})
+
+            upload = form.get("file")
+            if upload is None or not hasattr(upload, "read"):
+                return JSONResponse(status_code=400, content={"error": "multipart 'file' field is required"})
+
+            raw_candidate = str(getattr(upload, "filename", "") or "recording.mov").replace("\\", "/")
+            raw_candidate = _vi_re.sub(r"[\x00-\x1f\x7f]+", "", raw_candidate)
+            raw_name = Path(raw_candidate).name or "recording.mov"
+            ext = Path(raw_name).suffix.lower()
+            if len(raw_name) > 120:
+                raw_name = raw_name[: max(1, 120 - len(ext))] + ext
+            if ext not in _ALLOWED_VIDEO_EXTS:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "unsupported video format (allowed: .mov, .mp4, .mkv, .webm, .m4v)"},
+                )
+            force = str(form.get("force", "")).strip().lower() in ("1", "true", "yes")
+
+            from prometheus.config.paths import get_data_dir
+
+            stage_dir = get_data_dir() / "video_ingest_uploads"
+            stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                stage_dir.chmod(0o700)
+            except OSError:
+                pass
+            for marker, text in (
+                ("CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n# Temporary video-ingest upload staging.\n"),
+                (".nobackup", "excluded from backups\n"),
+            ):
+                mp = stage_dir / marker
+                if not mp.exists():
+                    try:
+                        mp.write_text(text, encoding="utf-8")
+                        mp.chmod(0o600)
+                    except OSError:
+                        pass
+
+            import os as _vi_os
+            import secrets as _vi_secrets
+
+            staged_path = stage_dir / f"upload-{_vi_secrets.token_hex(12)}{ext}"
+            fd = _vi_os.open(str(staged_path), _vi_os.O_WRONLY | _vi_os.O_CREAT | _vi_os.O_EXCL, 0o600)
+            total = 0
+            try:
+                with _vi_os.fdopen(fd, "wb") as out_f:
+                    while True:
+                        chunk = await upload.read(256 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > _MAX_VIDEO_UPLOAD_BODY_BYTES:
+                            return JSONResponse(
+                                status_code=413,
+                                content={"error": "video upload too large", "kind": "too_large"},
+                            )
+                        out_f.write(chunk)
+            except Exception:
+                staged_path.unlink(missing_ok=True)
+                raise
+
+            if total == 0:
+                staged_path.unlink(missing_ok=True)
+                return JSONResponse(status_code=400, content={"error": "uploaded video file is empty"})
+
+            if destination.hosted:
+                _lr_log.warning("video ingestion upload of %s: keyframes will go to a HOSTED vision model: %s",
+                                raw_name, destination.describe())
+            _enqueue_video_ingest(
+                str(staged_path),
+                vision_model_cfg=vision_model_cfg,
+                stt_url=stt_url,
+                force=force,
+                display_source=raw_name,
+                cleanup_path=staged_path,
+            )
+            enqueued = True
+            return {
+                "status": "started",
+                "source": raw_name,
+                "bytes": total,
+                "frames_go_to": {
+                    "kind": destination.kind,
+                    "provider": destination.provider,
+                    "model": destination.model,
+                    "host": destination.host,
+                },
+                "note": "a skill draft will appear in /api/learning/skill-drafts "
+                        "when processing completes",
+            }
+        finally:
+            if form is not None:
+                try:
+                    await form.close()
+                except Exception:
+                    pass
+            _video_upload_inflight = max(0, _video_upload_inflight - 1)
+            if not enqueued and staged_path is not None:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # ── Skill drafts (two-tier trust: human review before skills/auto/) ──
     # Vision-derived skills never auto-persist — they land as drafts a

@@ -66,6 +66,7 @@ async def ingest_video_to_skill(
     work_dir: Path | None = None,
     fps: float = 2.0,
     transcribe_audio: bool = True,
+    stt_url: str | None = None,
     force: bool = False,
     cua_trace_config: CuaTraceConfig | None = None,
 ) -> dict[str, Any]:
@@ -140,9 +141,9 @@ async def ingest_video_to_skill(
         )
         duration_seconds = int(round(frame_count / fps)) if fps > 0 else 0
 
-        # (c) Optional narration transcription — Whisper (best-effort)
+        # (c) Optional narration transcription — Whisper or local loopback STT (best-effort)
         transcription = (
-            await asyncio.to_thread(transcribe, video_path, session_dir)
+            await asyncio.to_thread(transcribe, video_path, session_dir, stt_url=stt_url)
             if transcribe_audio else None
         )
 

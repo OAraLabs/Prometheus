@@ -207,6 +207,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/learning/skill-drafts/{draft_id}/accept"),
     ("POST", "/api/learning/skill-drafts/{draft_id}/reject"),
     ("POST", "/api/learning/video-ingest"),
+    ("POST", "/api/learning/video-ingest/upload"),
     # /api/mcp
     ("GET", "/api/mcp/servers"),
     ("POST", "/api/mcp/servers"),
