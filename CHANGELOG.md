@@ -6,6 +6,20 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.2 (2026-12-13)
+
+### Before you upgrade
+
+- The agent's default working folder can change. When the daemon's own folder is outside every `security.workspace_root`, a conversation that has no workspace of its own now works in the first workspace root that exists instead of the daemon's folder, and file tools resolve relative paths there. If you relied on relative paths landing in the daemon's folder, give the session a workspace (`/workspace <folder>`) or use absolute paths.
+
+### Changes
+
+- Workspace: when the daemon's own working folder is outside every `security.workspace_root`, a conversation with no workspace of its own now works in the first workspace root that exists, as the bash tool already did. The system prompt names that folder, file tools resolve relative paths there (a relative write inside it is no longer asked about; `../` out of it still asks), `/workspace` with no argument and `GET /api/sessions/{id}/workspace` (new `work_folder` field) name it. The daemon's own folder, and what starts there (hooks, stdio MCP servers, scheduled jobs without a `cwd`), does not change.
+- Models: in `GET /api/models`, each model you added to a provider's list carries `"removable": true`, so a client offers a remove button only where `DELETE /api/models/{preset}/choices/{model}` accepts it (never the built-in list or the default model). The catalog note now says newer model names can be added from the chat model picker without a restart.
+- MCP: `POST /api/mcp/servers/{name}/oauth/start` accepts an optional `client_secret` with a pre-registered `client_id`, for providers that do not offer dynamic client registration. The secret is kept with the server's tokens in `~/.prometheus/data/mcp_oauth.json` (`0600`, which the agent's tools and shell cannot read), is used only when the daemon talks to the provider, and is never logged or returned. With Google as the provider, sign-in asks for offline access so the tokens refresh on their own.
+- Releases: the release build no longer fails with "disappeared after creation" when GitHub's release list lags behind the new draft; it waits for the list and re-fetches the draft by id.
+- Examples: a docstring and a test use a generic app instead of a product-specific one; the tracked-files check now reads `.mailmap` too.
+
 ## 0.10.1 (2026-12-12)
 
 ### Before you upgrade
