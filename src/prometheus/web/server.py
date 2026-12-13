@@ -6949,7 +6949,7 @@ def create_app(
             from prometheus.web import model_choices as _mc
             for model in choices:
                 is_default_model = model == preset.get("model")
-                catalog.append({
+                row: dict[str, Any] = {
                     "key": key if is_default_model else f"{key}{_MODEL_SEP}{model}",
                     "label": f"{base_label} · {model}" if multi else base_label,
                     "provider": preset.get("provider", "unknown"),
@@ -6964,8 +6964,10 @@ def create_app(
                     # model. Absence-is-not-permission, same posture as
                     # telegram_enabled.
                     "vision": bool(preset.get("vision", False)),
-                    "removable": _mc.is_removable(key, model, config),
-                })
+                }
+                if _mc.is_removable(key, model, config):
+                    row["removable"] = True
+                catalog.append(row)
         return catalog
 
     def _effective_model(router: Any, session_id: str) -> dict:

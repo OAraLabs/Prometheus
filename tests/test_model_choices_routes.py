@@ -315,23 +315,23 @@ def test_save_list_of_a_vanished_file_is_no_config_file(tmp_path):
 class TestRemovableFlag:
     def test_only_owner_added_models_are_removable(self, daemon):
         before = {row["key"]: row for row in daemon.call("GET", "/api/models").json()["models"] if not row.get("backend") and not row.get("is_default")}
-        assert before and all(row.get("removable") is False for row in before.values())
+        assert before and all("removable" not in row for row in before.values())
 
         post_rows = {row["key"]: row for row in daemon.add("qwen", NEW).json()["models"]}
-        assert post_rows[f"qwen:{NEW}"]["removable"] is True
-        assert post_rows["qwen"]["removable"] is False
-        assert post_rows[f"qwen:{PRESET_MODEL_CHOICES['qwen'][-1]}"]["removable"] is False
+        assert post_rows[f"qwen:{NEW}"].get("removable") is True
+        assert "removable" not in post_rows["qwen"]
+        assert "removable" not in post_rows[f"qwen:{PRESET_MODEL_CHOICES['qwen'][-1]}"]
 
         # Survives restart identically.
         daemon.boot()
         after_boot = {row["key"]: row for row in daemon.call("GET", "/api/models").json()["models"]}
-        assert after_boot[f"qwen:{NEW}"]["removable"] is True
-        assert after_boot["qwen"]["removable"] is False
+        assert after_boot[f"qwen:{NEW}"].get("removable") is True
+        assert "removable" not in after_boot["qwen"]
 
-        # After removal, the custom row is gone and every remaining cloud row is non-removable.
+        # After removal, the custom row is gone and every remaining cloud row omits removable.
         del_rows = {row["key"]: row for row in daemon.remove("qwen", NEW).json()["models"]}
         assert f"qwen:{NEW}" not in del_rows
-        assert all(row.get("removable") is False for row in del_rows.values() if not row.get("backend") and not row.get("is_default"))
+        assert all("removable" not in row for row in del_rows.values() if not row.get("backend") and not row.get("is_default"))
 
     def test_active_subscription_plan_is_preserved_when_adding_and_removing(self, daemon, monkeypatch):
         from prometheus.providers.plans import active_plan, plan_by_id
@@ -348,10 +348,10 @@ class TestRemovableFlag:
         assert active_plan("glm", daemon.config) == "coding-plan"
 
         rows = {row["key"]: row for row in resp.json()["models"]}
-        assert rows[f"glm:{added}"]["removable"] is True
+        assert rows[f"glm:{added}"].get("removable") is True
         for plan_model in coding_plan.models:
             key = "glm" if plan_model == _default("glm") else f"glm:{plan_model}"
-            assert key in rows and rows[key]["removable"] is False
+            assert key in rows and "removable" not in rows[key]
 
         rem = daemon.remove("glm", added)
         assert rem.status_code == 200, rem.text
@@ -360,7 +360,7 @@ class TestRemovableFlag:
         assert f"glm:{added}" not in rem_rows
         for plan_model in coding_plan.models:
             key = "glm" if plan_model == _default("glm") else f"glm:{plan_model}"
-            assert key in rem_rows and rem_rows[key]["removable"] is False
+            assert key in rem_rows and "removable" not in rem_rows[key]
 
     def test_catalog_note_reflects_live_adding(self, daemon):
         summary = daemon.call("GET", "/api/models").json()["catalog_note"]["summary"]
