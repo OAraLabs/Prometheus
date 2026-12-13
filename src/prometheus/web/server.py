@@ -3809,10 +3809,20 @@ def create_app(
             return JSONResponse(status_code=400, content={"error": "body needs redirect_uri"})
         raw_scopes = body.get("scopes")
         scopes = [s for s in raw_scopes if isinstance(s, str)] if isinstance(raw_scopes, list) else None
-        client_id = body.get("client_id") if isinstance(body.get("client_id"), str) else None
+        raw_cid = body.get("client_id")
+        if raw_cid is not None and not isinstance(raw_cid, str):
+            return JSONResponse(status_code=400, content={"error": "client_id must be a string"})
+        raw_csec = body.get("client_secret")
+        if raw_csec is not None and not isinstance(raw_csec, str):
+            return JSONResponse(status_code=400, content={"error": "client_secret must be a string"})
         try:
             started = await _mcp_oauth_manager().start(
-                name, url, redirect_uri, scopes=scopes, client_id=client_id
+                name,
+                url,
+                redirect_uri,
+                scopes=scopes,
+                client_id=raw_cid,
+                client_secret=raw_csec,
             )
         except McpOAuthError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})

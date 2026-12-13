@@ -754,6 +754,7 @@ class McpOAuthManager:
         *,
         scopes: list[str] | None = None,
         client_id: str | None = None,
+        client_secret: str | None = None,
         client_name: str = "OAra Prometheus",
     ) -> dict[str, Any]:
         """Begin OAuth 2.1 + PKCE sign-in and return the browser authorization URL + state."""
@@ -763,6 +764,18 @@ class McpOAuthManager:
         resolved_client_id: str | None = None
         if client_id is not None and client_id.strip():
             resolved_client_id = _validate_client_id(client_id, "client_id")
+
+        resolved_client_secret: str | None = None
+        if client_secret is not None:
+            if not isinstance(client_secret, str):
+                raise McpOAuthError("client_secret must be a string")
+            trimmed_secret = client_secret.strip()
+            if trimmed_secret:
+                if not resolved_client_id:
+                    raise McpOAuthError("client_secret requires client_id")
+                if len(trimmed_secret) > 1024 or _has_control_chars(trimmed_secret):
+                    raise McpOAuthError("client_secret is invalid")
+                resolved_client_secret = trimmed_secret
 
         scope_str: str | None = None
         if scopes:
@@ -774,7 +787,6 @@ class McpOAuthManager:
 
         async with self._client() as client:
             as_meta, resource, issuer, revocation_endpoint = await self._discover_metadata(client, clean_server_url)
-            resolved_client_secret: str | None = None
             if not resolved_client_id:
                 reg_ep = as_meta.get("registration_endpoint")
                 if not isinstance(reg_ep, str) or not reg_ep:
@@ -799,6 +811,10 @@ class McpOAuthManager:
         }
         if scope_str:
             auth_params["scope"] = scope_str
+        # Google Identity issues a refresh_token only when access_type=offline is requested.
+        if issuer.rstrip("/") == "https://accounts.google.com":
+            auth_params["access_type"] = "offline"
+            auth_params["prompt"] = "consent"
 
         auth_ep = str(as_meta["authorization_endpoint"])
         sep = "&" if "?" in auth_ep else "?"
