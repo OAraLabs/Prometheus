@@ -183,6 +183,7 @@ class TestRoutes:
         body = self._client(tmp_path).get("/api/sessions/desktop:a/workspace").json()
         assert body["workspace"] is None and body["source"] == "daemon"
         assert body["daemon_workspace_roots"]
+        assert body["work_folder"]   # the folder an unbound session works in (#1061)
 
     def test_set_get_delete(self, tmp_path) -> None:
         client = self._client(tmp_path)

@@ -719,6 +719,16 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     model_config = config.get("model", {})
     gateway_config = config.get("gateway", {})
     security_config = config.get("security", {})
+    # The agent's own working folder: the first workspace root when the daemon's folder (its deploy clone,
+    # or "/" under launchd) is outside every root. The daemon itself stays where it is; hooks, MCP servers
+    # and scheduled jobs keep starting there. See context/workspace.default_work_folder.
+    from prometheus.context.workspace import default_work_folder as _default_work_folder
+
+    _work_folder = _default_work_folder(security_config)
+    _agent_cwd = _work_folder or Path.cwd()
+    if _work_folder is not None:
+        logger.info("Agent working folder: %s (the first workspace root; the daemon runs in %s, outside every root)",
+                    _work_folder, Path.cwd())
 
     # ── Pause everything (engine/pause.py), read FIRST ──────────────────
     # Before any gateway, scheduler, timer or turn exists: a daemon that was paused comes back paused, and an
@@ -1564,6 +1574,8 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     agent_loop = AgentLoop(
         provider=provider,
         model=model_name,
+        cwd=_agent_cwd,
+        chosen_work_root=_work_folder,
         # Each request asks for its model's output cap, not one flat 4096 (max_tokens is the default for a
         # model the caps do not know). Built the same way for the web LoopContext below.
         output_caps=OutputCaps.from_config(config),
@@ -1838,7 +1850,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             from prometheus.context.prompt_assembler import build_runtime_system_prompt
             from prometheus.skills.loader import skills_for_prompt
             system_prompt = build_runtime_system_prompt(
-                cwd=str(Path.cwd()), config=config, project_files=False,
+                cwd=str(_agent_cwd), config=config, project_files=False,
                 skills=skills_for_prompt(),
                 memory_content=_boot_memory_content,
             )
@@ -2057,7 +2069,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 from prometheus.context.prompt_assembler import build_runtime_system_prompt
                 from prometheus.skills.loader import skills_for_prompt
                 system_prompt = build_runtime_system_prompt(
-                    cwd=str(Path.cwd()), config=config, project_files=False,
+                    cwd=str(_agent_cwd), config=config, project_files=False,
                     skills=skills_for_prompt(),
                     memory_content=_boot_memory_content,
                 )
@@ -2130,7 +2142,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 from prometheus.context.prompt_assembler import build_runtime_system_prompt
                 from prometheus.skills.loader import skills_for_prompt
                 system_prompt = build_runtime_system_prompt(
-                    cwd=str(Path.cwd()), config=config, project_files=False,
+                    cwd=str(_agent_cwd), config=config, project_files=False,
                     skills=skills_for_prompt(),
                     memory_content=_boot_memory_content,
                 )
@@ -3034,7 +3046,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 from prometheus.context.prompt_assembler import build_runtime_system_prompt
                 from prometheus.skills.loader import skills_for_prompt
                 system_prompt = build_runtime_system_prompt(
-                    cwd=str(Path.cwd()), config=config, project_files=False,
+                    cwd=str(_agent_cwd), config=config, project_files=False,
                     skills=skills_for_prompt(),
                     memory_content=_boot_memory_content,
                 )
@@ -3042,6 +3054,8 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             loop_context = LoopContext(
                 provider=provider,
                 model=model_name,
+                cwd=_agent_cwd,
+                chosen_work_root=_work_folder,
                 fallback=build_fallback_target(model_config, detected_model=model_name, registry=backend_registry),
                 system_prompt=system_prompt,
                 max_tokens=4096,

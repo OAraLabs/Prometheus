@@ -78,6 +78,32 @@ def describe_workspace(session_id: str, bound: str | None, daemon_cwd: str, root
         )
     return (
         "No workspace bound to this conversation — it follows the daemon: "
-        f"cwd {daemon_cwd}, write boundary {', '.join(roots) or '(none)'}.\n"
+        f"working folder {daemon_cwd}, write boundary {', '.join(roots) or '(none)'}.\n"
         "Set one: /workspace <absolute path>"
     )
+
+
+def default_work_folder(security_cfg: dict | None, daemon_cwd: Path | None = None) -> Path | None:
+    """The folder a conversation with no workspace of its own works in, when the daemon's own folder will not do.
+
+    The daemon's working folder is where IT runs (a deploy clone, or "/" under launchd), and it stays
+    there: hooks, stdio MCP servers and scheduled jobs without a folder start in it, so it is kept out
+    of the agent's writable set on purpose. When that folder lies outside every configured workspace
+    root, the agent's turns use the FIRST root instead: the folder named as the working directory in
+    the system prompt and the base for file tools' relative paths, the same fallback the bash tool
+    already makes for a command that names no folder.
+
+    Returns None when the daemon's folder is inside a root (it is then the agent's folder too, as
+    before) or when no root exists on disk. Only the turns' folder moves; nothing else does.
+    """
+    from prometheus.config.shipped_defaults import resolve_workspace_root
+
+    cwd = (daemon_cwd or Path.cwd()).resolve()
+    raw = resolve_workspace_root(security_cfg or {})
+    roots = [Path(r).expanduser().resolve() for r in ([raw] if isinstance(raw, str) else raw)]
+    if any(cwd == r or r in cwd.parents for r in roots):
+        return None
+    for root in roots:
+        if root.is_dir():
+            return root
+    return None
