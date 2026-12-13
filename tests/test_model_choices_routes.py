@@ -307,3 +307,62 @@ def test_save_list_of_a_vanished_file_is_no_config_file(tmp_path):
         mc.save_list(tmp_path / "gone.yaml", "qwen", [NEW])
     assert caught.value.code == "no_config_file"
     assert not (tmp_path / "gone.yaml").exists()
+
+
+# ── removable flag & subscription plan preservation ──────────────────────────
+
+
+class TestRemovableFlag:
+    def test_only_owner_added_models_are_removable(self, daemon):
+        before = {row["key"]: row for row in daemon.call("GET", "/api/models").json()["models"] if not row.get("backend") and not row.get("is_default")}
+        assert before and all(row.get("removable") is False for row in before.values())
+
+        post_rows = {row["key"]: row for row in daemon.add("qwen", NEW).json()["models"]}
+        assert post_rows[f"qwen:{NEW}"]["removable"] is True
+        assert post_rows["qwen"]["removable"] is False
+        assert post_rows[f"qwen:{PRESET_MODEL_CHOICES['qwen'][-1]}"]["removable"] is False
+
+        # Survives restart identically.
+        daemon.boot()
+        after_boot = {row["key"]: row for row in daemon.call("GET", "/api/models").json()["models"]}
+        assert after_boot[f"qwen:{NEW}"]["removable"] is True
+        assert after_boot["qwen"]["removable"] is False
+
+        # After removal, the custom row is gone and every remaining cloud row is non-removable.
+        del_rows = {row["key"]: row for row in daemon.remove("qwen", NEW).json()["models"]}
+        assert f"qwen:{NEW}" not in del_rows
+        assert all(row.get("removable") is False for row in del_rows.values() if not row.get("backend") and not row.get("is_default"))
+
+    def test_active_subscription_plan_is_preserved_when_adding_and_removing(self, daemon, monkeypatch):
+        from prometheus.providers.plans import active_plan, plan_by_id
+
+        coding_plan = plan_by_id("glm", "coding-plan")
+        assert coding_plan is not None and coding_plan.endpoint
+        monkeypatch.setenv("ZAI_API_KEY", _FAKE_KEY)
+        monkeypatch.setenv("ZAI_BASE_URL", coding_plan.endpoint)
+        assert active_plan("glm", daemon.config) == "coding-plan"
+
+        added = "glm-5.9-preview"
+        resp = daemon.add("glm", added)
+        assert resp.status_code == 200, resp.text
+        assert active_plan("glm", daemon.config) == "coding-plan"
+
+        rows = {row["key"]: row for row in resp.json()["models"]}
+        assert rows[f"glm:{added}"]["removable"] is True
+        for plan_model in coding_plan.models:
+            key = "glm" if plan_model == _default("glm") else f"glm:{plan_model}"
+            assert key in rows and rows[key]["removable"] is False
+
+        rem = daemon.remove("glm", added)
+        assert rem.status_code == 200, rem.text
+        assert active_plan("glm", daemon.config) == "coding-plan"
+        rem_rows = {row["key"]: row for row in rem.json()["models"]}
+        assert f"glm:{added}" not in rem_rows
+        for plan_model in coding_plan.models:
+            key = "glm" if plan_model == _default("glm") else f"glm:{plan_model}"
+            assert key in rem_rows and rem_rows[key]["removable"] is False
+
+    def test_catalog_note_reflects_live_adding(self, daemon):
+        summary = daemon.call("GET", "/api/models").json()["catalog_note"]["summary"]
+        assert "defaults, not limits" in summary.lower()
+        assert "no restart" in summary.lower()

@@ -6946,6 +6946,7 @@ def create_app(
             # single-model providers render exactly as they did before.
             choices = _resolve_choices(key, config) or (preset.get("model", "unknown"),)
             multi = len(choices) > 1
+            from prometheus.web import model_choices as _mc
             for model in choices:
                 is_default_model = model == preset.get("model")
                 catalog.append({
@@ -6963,6 +6964,7 @@ def create_app(
                     # model. Absence-is-not-permission, same posture as
                     # telegram_enabled.
                     "vision": bool(preset.get("vision", False)),
+                    "removable": _mc.is_removable(key, model, config),
                 })
         return catalog
 
@@ -7298,9 +7300,9 @@ def create_app(
     _CATALOG_NOTE = {
         "defaults_not_limits": True,
         "summary": (
-            "These are defaults, not limits. The model name in prometheus.yaml "
-            "is free-form — if your provider ships something newer, name it and "
-            "restart; no Prometheus update is needed."
+            "These are defaults, not limits. Model names are free-form — add a "
+            "newer version under any provider or from the chat model picker "
+            "(no restart or Prometheus update needed)."
         ),
         "run_any_model": "slash_commands.<key>.model",
         "extend_this_list": "slash_commands.<key>.models",

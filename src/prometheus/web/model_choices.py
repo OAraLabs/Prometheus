@@ -140,6 +140,26 @@ def list_with(preset: str, model: str, config: dict[str, Any]) -> list[str] | No
     return [m for m in offered if m != default] + [model]
 
 
+def is_removable(preset: str, model: str, config: dict[str, Any]) -> bool:
+    """True iff ``DELETE /api/models/{preset}/choices/{model}`` would accept *model*.
+
+    Single source of truth shared between ``GET /api/models`` (the ``removable`` flag on cloud rows) and
+    :func:`list_without`, so a client never offers a remove button the daemon would refuse.
+    """
+    from prometheus.router.model_router import _backend_spec, resolve_slash_command_target
+
+    if not model:
+        return False
+    target = resolve_slash_command_target(preset, config)
+    if target is None or _backend_spec(preset, config) is not None:
+        return False
+    default = str(target.get("model") or "")
+    if model == default:
+        return False
+    listed = _user_list(preset, config) or []
+    return model in listed and model not in built_in(preset, config)
+
+
 def list_without(preset: str, model: str, config: dict[str, Any]) -> list[str]:
     """The user list once *model* is taken out. Only a name the owner added can be."""
     default = _check_preset(preset, config)
@@ -147,9 +167,9 @@ def list_without(preset: str, model: str, config: dict[str, Any]) -> list[str]:
         raise ChoiceRefusal(409, IS_DEFAULT,
                             f"{model!r} is {preset!r}'s default model; change slash_commands.{preset}.model to "
                             "move the default first")
-    listed = _user_list(preset, config) or []
-    if model not in listed or model in built_in(preset, config):
+    if not is_removable(preset, model, config):
         raise ChoiceRefusal(404, NOT_LISTED, f"{model!r} is not a model added to {preset!r}'s list")
+    listed = _user_list(preset, config) or []
     return [m for m in listed if m != model]
 
 
