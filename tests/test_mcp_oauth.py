@@ -674,3 +674,171 @@ def test_mcp_oauth_store_and_tmp_are_floored_across_all_surfaces(tmp_path: Path,
             r_write = subprocess.run([C.SANDBOX_EXEC, "-p", sb, "/bin/sh", "-c", 'printf x >> "$1"', "sh", str(p)], capture_output=True, text=True)
             assert r_write.returncode != 0
 
+
+# ── Pre-registered OAuth client_id + client_secret & Google offline refresh ──
+
+
+@pytest.mark.asyncio
+async def test_preregistered_client_secret_and_google_offline_params(tmp_path: Path):
+    """Non-DCR providers (e.g. Google Workspace remote MCP) work with client_id + client_secret,
+    never leak client_secret into authorize_url or public status, and request offline refresh tokens for Google."""
+    token_calls: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1":
+            return httpx.Response(
+                200,
+                json={
+                    "resource": "https://gmailmcp.googleapis.com/mcp/v1",
+                    "authorization_servers": ["https://accounts.google.com/"],
+                },
+            )
+        if url == "https://accounts.google.com/.well-known/openid-configuration":
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://accounts.google.com",
+                    "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+                    "token_endpoint": "https://oauth2.googleapis.com/token",
+                    "revocation_endpoint": "https://oauth2.googleapis.com/revoke",
+                    "code_challenge_methods_supported": ["S256"],
+                },
+            )
+        if url == "https://oauth2.googleapis.com/token":
+            form = dict(parse_qs(request.content.decode("utf-8"), keep_blank_values=True))
+            flat = {k: v[0] for k, v in form.items()}
+            token_calls.append(flat)
+            if flat.get("grant_type") == "authorization_code":
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": "goog_acc_1",
+                        "refresh_token": "goog_ref_1",
+                        "expires_in": 1,
+                        "scope": "https://www.googleapis.com/auth/gmail.readonly",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"access_token": "goog_acc_2", "expires_in": 3600},
+            )
+        return httpx.Response(404)
+
+    store = McpOAuthStore(tmp_path / "mcp_oauth.json")
+    mgr = McpOAuthManager(
+        store,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False),
+    )
+
+    secret_val = "GOCSPX-top-secret-client-secret"
+    started = await mgr.start(
+        "gmail",
+        "https://gmailmcp.googleapis.com/mcp/v1",
+        "http://127.0.0.1:42111/oauth/callback",
+        scopes=["https://www.googleapis.com/auth/gmail.readonly"],
+        client_id="123456.apps.googleusercontent.com",
+        client_secret=secret_val,
+    )
+    assert secret_val not in json.dumps(started)
+    qs = parse_qs(urlparse(started["authorize_url"]).query)
+    assert qs["client_id"] == ["123456.apps.googleusercontent.com"]
+    assert qs["access_type"] == ["offline"]
+    assert qs["prompt"] == ["consent"]
+    assert qs["code_challenge_method"] == ["S256"]
+    assert qs["resource"] == ["https://gmailmcp.googleapis.com/mcp/v1"]
+    assert "client_secret" not in qs
+
+    completed = await mgr.complete("gmail", "auth-code-123", started["state"])
+    assert secret_val not in json.dumps(completed)
+    assert secret_val not in json.dumps(store.public_status("gmail"))
+    assert token_calls[0]["client_id"] == "123456.apps.googleusercontent.com"
+    assert token_calls[0]["client_secret"] == secret_val
+
+    # Force expiry and verify refresh uses stored client_secret
+    rec = store.get("gmail")
+    assert rec is not None
+    rec["expires_at"] = time.time() - 10
+    store.upsert("gmail", rec)
+    refreshed = await mgr.refresh("gmail")
+    assert refreshed == "goog_acc_2"
+    assert token_calls[1]["grant_type"] == "refresh_token"
+    assert token_calls[1]["client_secret"] == secret_val
+
+
+@pytest.mark.asyncio
+async def test_client_secret_validation_refuses_orphan_or_malformed(tmp_path: Path):
+    store = McpOAuthStore(tmp_path / "mcp_oauth.json")
+    mgr = McpOAuthManager(store)
+
+    # client_secret without client_id is refused before any network call
+    with pytest.raises(McpOAuthError, match="client_secret requires client_id"):
+        await mgr.start(
+            "gmail",
+            "https://gmailmcp.googleapis.com/mcp/v1",
+            "http://127.0.0.1:42111/oauth/callback",
+            client_secret="orphan-secret",
+        )
+
+    # Control chars and oversized secrets refused without echoing the secret
+    bad_secret = "secret\r\nX-Inject: 1"
+    with pytest.raises(McpOAuthError, match="client_secret is invalid") as exc_info:
+        await mgr.start(
+            "gmail",
+            "https://gmailmcp.googleapis.com/mcp/v1",
+            "http://127.0.0.1:42111/oauth/callback",
+            client_id="cid-123",
+            client_secret=bad_secret,
+        )
+    assert "X-Inject" not in str(exc_info.value)
+
+    with pytest.raises(McpOAuthError, match="client_secret is invalid"):
+        await mgr.start(
+            "gmail",
+            "https://gmailmcp.googleapis.com/mcp/v1",
+            "http://127.0.0.1:42111/oauth/callback",
+            client_id="cid-123",
+            client_secret="x" * 1025,
+        )
+
+
+def test_oauth_start_route_rejects_non_string_client_credentials(tmp_path: Path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from prometheus.web.server import create_app
+
+    monkeypatch.setattr("prometheus.config.paths.get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("prometheus.mcp.store.get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("prometheus.mcp.oauth.get_data_dir", lambda: tmp_path)
+
+    app = create_app({"web": {"api_token": "global-main-token"}})
+    client = TestClient(app)
+    hdrs = {"Authorization": "Bearer global-main-token"}
+    assert client.post(
+        "/api/mcp/servers",
+        json={"name": "gmail", "url": "https://gmailmcp.googleapis.com/mcp/v1", "transport": "streamable-http", "enabled": False},
+        headers=hdrs,
+    ).status_code == 200
+
+    r1 = client.post(
+        "/api/mcp/servers/gmail/oauth/start",
+        json={"redirect_uri": "http://127.0.0.1:41000/cb", "client_id": 123},
+        headers=hdrs,
+    )
+    assert r1.status_code == 400 and "client_id" in r1.json()["error"]
+
+    r2 = client.post(
+        "/api/mcp/servers/gmail/oauth/start",
+        json={"redirect_uri": "http://127.0.0.1:41000/cb", "client_id": "cid", "client_secret": ["bad"]},
+        headers=hdrs,
+    )
+    assert r2.status_code == 400 and "client_secret" in r2.json()["error"]
+
+    r3 = client.post(
+        "/api/mcp/servers/gmail/oauth/start",
+        json={"redirect_uri": "http://127.0.0.1:41000/cb", "client_secret": "orphan"},
+        headers=hdrs,
+    )
+    assert r3.status_code == 400 and "client_id" in r3.json()["error"]
+
+
