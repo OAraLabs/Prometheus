@@ -8,9 +8,9 @@ from prometheus.learning.skill_scoring import (
     score_skill,
 )
 
-GOLDEN = """# TrackerRMS: Repost a Job
+GOLDEN = """# JobBoard: Repost a Job
 
-**App:** TrackerRMS
+**App:** JobBoard
 **Task:** Repost a job listing
 
 ## Steps
@@ -32,11 +32,11 @@ GOLDEN = """# TrackerRMS: Repost a Job
 """
 
 PROMETHEUS_STYLE = """---
-name: trackerrms-repost-job
-description: Repost a job listing in TrackerRMS
+name: jobboard-repost-job
+description: Repost a job listing in JobBoard
 ---
 
-# TrackerRMS - Repost Job
+# JobBoard - Repost Job
 
 ## Steps
 
@@ -50,7 +50,7 @@ description: Repost a job listing in TrackerRMS
 
 def test_parse_golden_format():
     parsed = parse_skill_md(GOLDEN)
-    assert parsed["app_name"] == "TrackerRMS"
+    assert parsed["app_name"] == "JobBoard"
     assert parsed["task"] == "Repost a job listing"
     assert parsed["step_count"] == 5
     assert parsed["steps"][0] == "Navigate to Jobs section"
@@ -60,7 +60,7 @@ def test_parse_golden_format():
 
 def test_parse_prometheus_format():
     parsed = parse_skill_md(PROMETHEUS_STYLE)
-    assert parsed["name"] == "trackerrms-repost-job"
+    assert parsed["name"] == "jobboard-repost-job"
     assert parsed["step_count"] == 5
 
 
