@@ -61,6 +61,8 @@ class FakeGitHubClient:
         self.publish_calls: list[tuple[int, str, bool]] = []
         self.on_create_hook = None
         self.on_list_hook = None
+        self.hidden_from_list: set[int] = set()  # simulate GitHub's list lagging behind a create
+        self.get_release_missing: set[int] = set()
         self.corrupt_uploaded_size: dict[str, int] = {}
         self.drop_uploaded_asset: set[str] = set()
 
@@ -70,10 +72,10 @@ class FakeGitHubClient:
     def list_releases(self, repo: str) -> list[dict[str, Any]]:
         if self.on_list_hook is not None:
             self.on_list_hook(self)
-        return [copy.deepcopy(r) for r in self._releases.values()]
+        return [copy.deepcopy(r) for rid, r in self._releases.items() if rid not in self.hidden_from_list]
 
     def get_release(self, repo: str, release_id: int) -> dict[str, Any]:
-        if release_id not in self._releases:
+        if release_id not in self._releases or release_id in self.get_release_missing:
             raise ReleaseError(f"Release {release_id} not found")
         return copy.deepcopy(self._releases[release_id])
 
@@ -284,6 +286,62 @@ def test_concurrent_create_winner_refuses_if_duplicate_remains(tmp_path):
         MOD.attach_assets(client, "OAraLabs/Prometheus", "v0.10.1", [f], race_retry_delays=(0.0,))
 
     assert client.upload_calls == []
+
+
+def test_list_lag_after_create_is_waited_out_not_treated_as_loss(tmp_path):
+    """The v0.10.1 failure: the list right after our create does not show our draft yet."""
+    client = FakeGitHubClient(tags={"v0.10.1"})
+    lists = {"n": 0}
+
+    def hide_new_draft_briefly(fake: FakeGitHubClient, tag: str) -> None:
+        fake.hidden_from_list.add(100)
+
+    def show_on_third_list(fake: FakeGitHubClient) -> None:
+        lists["n"] += 1  # list #1 = initial check; #2 = post-create (lagging); #3 = retry (caught up)
+        if lists["n"] == 3:
+            fake.hidden_from_list.clear()
+
+    client.on_create_hook = hide_new_draft_briefly
+    client.on_list_hook = show_on_third_list
+    f = _mkfile(tmp_path, "oara_prometheus-0.10.1.tar.gz", b"tarball")
+
+    rel = MOD.attach_assets(client, "OAraLabs/Prometheus", "v0.10.1", [f], race_retry_delays=(0.0, 0.0))
+
+    assert rel["id"] == 100
+    assert client.create_calls == 1
+    assert client.delete_release_calls == []
+    assert {a["name"] for a in rel["assets"]} == {f.name}
+
+
+def test_list_that_never_catches_up_uses_the_draft_fetched_by_id(tmp_path, capsys):
+    client = FakeGitHubClient(tags={"v0.10.1"})
+    client.on_create_hook = lambda fake, tag: fake.hidden_from_list.add(100)
+    f = _mkfile(tmp_path, "oara_prometheus-0.10.1.tar.gz", b"tarball")
+
+    draft = MOD.ensure_single_draft(client, "OAraLabs/Prometheus", "v0.10.1", "t", "n", race_retry_delays=(0.0,))
+
+    assert draft["id"] == 100
+    assert client.create_calls == 1
+    assert client.delete_release_calls == []
+    assert "lags behind our create" in capsys.readouterr().err
+    assert f.exists()
+
+
+def test_draft_missing_from_list_and_by_id_is_reported_gone(tmp_path):
+    client = FakeGitHubClient(tags={"v0.10.1"})
+
+    def vanish(fake: FakeGitHubClient, tag: str) -> None:
+        fake.hidden_from_list.add(100)
+        fake.get_release_missing.add(100)
+
+    client.on_create_hook = vanish
+    f = _mkfile(tmp_path, "oara_prometheus-0.10.1.tar.gz", b"tarball")
+
+    with pytest.raises(ReleaseError, match=r"disappeared after creation.*fetching it by id fails"):
+        MOD.attach_assets(client, "OAraLabs/Prometheus", "v0.10.1", [f], race_retry_delays=(0.0, 0.0))
+
+    assert client.upload_calls == []
+    assert client.delete_release_calls == []
 
 
 def test_refuses_missing_tag_or_empty_or_missing_assets(tmp_path):

@@ -214,6 +214,57 @@ def _describe_releases(releases: list[dict[str, Any]]) -> str:
     )
 
 
+def _fetch_own_release(client: GitHubReleaseClient, repo: str, tag: str, release_id: int) -> dict[str, Any] | None:
+    """Fetch the release we just created by id; ``None`` if GitHub cannot return it for ``tag``."""
+    try:
+        rel = client.get_release(repo, release_id)
+    except ReleaseError:
+        return None
+    if int(rel.get("id") or -1) != release_id or rel.get("tag_name") != tag:
+        return None
+    return rel
+
+
+def _list_after_create(
+    client: GitHubReleaseClient,
+    repo: str,
+    tag: str,
+    created_id: int,
+    delays: tuple[float, ...],
+) -> list[dict[str, Any]]:
+    """List the releases for ``tag`` after our create, tolerating GitHub's list lag.
+
+    The create response is the proof that our draft exists. GitHub's list endpoint can lag a few
+    seconds behind a create, so a list without our id is lag, not loss: re-list after short waits,
+    and re-fetch the draft by id each time. Only a draft that neither the list nor a fetch by id
+    returns is treated as gone.
+    """
+    ours: dict[str, Any] | None = None
+    after = _releases_for_tag(client.list_releases(repo), tag)
+    for delay in (*delays, None):
+        if any(int(r["id"]) == created_id for r in after):
+            return after
+        fetched = _fetch_own_release(client, repo, tag, created_id)
+        if fetched is not None:
+            ours = fetched
+        if delay is None:
+            break
+        if delay > 0:
+            time.sleep(delay)
+        after = _releases_for_tag(client.list_releases(repo), tag)
+    if ours is None:
+        raise ReleaseError(
+            f"Draft for {tag} (id={created_id}) disappeared after creation on {repo}: "
+            "the release list does not show it and fetching it by id fails."
+        )
+    print(
+        f"::notice::The release list for {tag} still lags behind our create; using draft id={created_id} "
+        "as fetched by id.",
+        file=sys.stderr,
+    )
+    return sorted([*after, ours], key=lambda r: int(r["id"]))
+
+
 def ensure_single_draft(
     client: GitHubReleaseClient,
     repo: str,
@@ -255,7 +306,7 @@ def ensure_single_draft(
     created_id = int(created["id"])
 
     # Re-check to catch a concurrent workflow (release.yml vs release-macos.yml) creating at the same instant.
-    after = _releases_for_tag(client.list_releases(repo), tag)
+    after = _list_after_create(client, repo, tag, created_id, race_retry_delays)
     if any(not r.get("draft") for r in after):
         ours = next((r for r in after if int(r["id"]) == created_id), None)
         if ours is not None and ours.get("draft") and not (ours.get("assets") or []):
