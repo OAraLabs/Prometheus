@@ -6,6 +6,27 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.1 (2026-12-12)
+
+### Before you upgrade
+
+- Linux: the AppArmor profile `deploy/apparmor/prometheus-bash` changed (it now denies the agent's shell the new MCP sign-in token file, `~/.prometheus/data/mcp_oauth.json`). Reinstall the profile when you deploy this version.
+- `POST /api/chat` now answers `429`, `502` or `504` with a `kind` when the model provider fails (rate limit, provider error, timeout), instead of `500`. If you relay chat requests or use a scoped device token against this route, check that your client handles those codes.
+- With `security.approval_queue.enabled: true` and `web.enabled: true` and no Telegram, a call that needs approval now waits up to 30 minutes for an owner to answer in Beacon. Before, it was refused within seconds.
+- Beacon's browser sign-in for MCP connectors (Beacon 0.6.3) needs this version of the daemon.
+
+### Changes
+
+- MCP: remote (HTTP/SSE) MCP servers can sign in with OAuth 2.1 and PKCE, and their tokens refresh on their own. Owner-only routes start and finish a sign-in (`POST /api/mcp/servers/{name}/oauth/start`, `.../oauth/complete`) and sign out (`DELETE /api/mcp/servers/{name}/oauth`, which also revokes the token at the provider when it offers a revocation endpoint); `GET /api/mcp/servers` shows each server's sign-in status, never the token. Tokens are kept in `~/.prometheus/data/mcp_oauth.json` (`0600`), which the agent's tools and shell cannot read or write. Sign-in talks only to HTTPS servers on public addresses and checks the server's metadata before trusting it; a token is only ever sent to the server it was issued for. Deleting a server, or changing its URL, removes its tokens.
+- Computer use: opt-in local VLM candidate chooser and coordinate grounder (`computer_use.vlm_grounder`), hardened to refuse redirects, public/DNS-to-public IPs, and IPv6 transition forms while framing on-screen text as untrusted and staying behind `SecurityGate` approvals.
+- Learning: opt-in `cua-trace/1` trajectory exporter (`learning.cua_trace`) stored `0600` under `~/.prometheus/data/cua_traces/` with backup-exclusion markers, automatic expiry pruning, screenshot reuse without duplicating `live_recorder` blobs, capture-time redaction, and `oara scrub` coverage.
+- Video ingestion: keyframes (pictures of the recorded screen) now go to a local vision model by default. With no `learning.video_ingest.vision_model` set, the model the shipped template names (`llama_cpp` at `http://localhost:8080`) is used instead of a 503. When ingestion is on and its vision model is hosted (a cloud provider, or a server outside your own network), Prometheus says so: a WARNING at boot, a `Video ingest` row in `oara doctor`, `frames_go_to` in the `POST /api/learning/video-ingest` answer, and a warning from `oara ingest-video`. A hosted model you chose is still used.
+- **Video-to-skill remote upload & narration:** Added owner-only `POST /api/learning/video-ingest/upload` for remote Beacon Screen Lasso recordings, local loopback STT narration fallback, and Homebrew `ffmpeg` lookup. (#1047)
+- **Interactive artifact state & version history** — added operator-only `/api/artifacts/{id}/state` and `/api/artifacts/{id}/versions` endpoints with stable path-derived `state_key` persistence across file updates, bounded snapshots with reversible restore, and a bundled `skills/interactive-artifacts.md` skill.
+- `POST /api/chat` now classifies upstream provider failures via `classify_turn_error` and returns `429` (with `Retry-After` when sent by the provider), `504` on timeout, or `502` on all other upstream/turn failures (never `401`/`402`/`400` or raw `500`), with `{error, kind, provider, hint}` and redacted URLs; scoped-device callers and relays that previously expected `500` should check their handling for `429`/`502`/`504`.
+- CLI (`oara` and `oara --once`) now loads `~/.config/prometheus/env` before building the provider (matching `oara daemon`; `--worker` stays excluded), `oara doctor` checks the env file in `Cloud keys`, shows a macOS-accurate bash write-floor hint, and reports optional `Browser tool` (`playwright`) readiness, and `GET /api/status` exposes operator-only `capabilities` (`video_ingest`, `coding`, `browser`).
+- Approvals: with `security.approval_queue.enabled: true` and `web.enabled: true` (and no Telegram), Prometheus now builds `ApprovalQueue` when the web control plane is genuinely authenticated and the agent's shell cannot read the token (bash read floor active and token stored in `~/.config/prometheus/env`). Calls needing approval now WAIT up to the queue timeout (30 min default) for an owner to answer in Beacon instead of being refused within seconds; deliberate-open or shell-readable token setups keep today's immediate-refusal behavior and log why.
+
 ## 0.10.0 (2026-12-11)
 
 ### Security advisories
