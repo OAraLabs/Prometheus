@@ -3,6 +3,10 @@
 # Prometheus
 
 [![GitHub stars](https://img.shields.io/github/stars/OAraLabs/Prometheus?style=social)](https://github.com/OAraLabs/Prometheus/stargazers)
+[![PyPI](https://img.shields.io/pypi/v/oara-prometheus?style=flat-square&color=b8473a)](https://pypi.org/project/oara-prometheus/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-cebc8d?style=flat-square)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-cebc8d?style=flat-square)](LICENSE)
+[![Website](https://img.shields.io/badge/site-oara.ai-1b2030?style=flat-square)](https://oara.ai/prometheus)
 
 **Your local-first agent.**\
 Not a local model. A local agent.
@@ -13,14 +17,18 @@ Prometheus is an AI agent that runs as a daemon on hardware you own, and keeps w
 
 > If Prometheus is useful to you, or any of this code helps your own project, a ⭐ on the repo helps other people find it.
 
+![OAra Prometheus & Beacon walkthrough — Armilla telemetry sphere, live tool timeline, offline interactive HTML artifacts with PNG/PDF export, 21+ OAuth 2.1 MCP connectors, Screen Lasso & SkillForge, and sandboxed coding runs](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/oara-cockpit-demo.gif)
+
+*OAra Beacon (macOS / Linux, MIT) driving a live Prometheus daemon — Mission Home Armilla, inline tool timelines, zero-network interactive artifacts with PNG/PDF/HTML export, OAuth 2.1 MCP Connector Gallery, SkillForge workflow recording, and sandboxed coding runs.*
+
 ![Beacon on two devices reading the same daemon: on the desktop, the Mission home, with the Armilla telemetry sphere beside Mission Control (agent state, scheduled jobs, local backends and tool-call telemetry); on an iPhone, Beacon iOS's Status screen, with the same sphere, an ONLINE chip and the daemon idle](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/readme-hero-two-device.png)
 
 *Beacon's Mission home on the desktop (macOS / Linux) and Beacon iOS (public beta) on its Status screen, both connected to the same daemon. The counters are one rig's, not a benchmark. SENTINEL shows as active because that rig turned it on; it ships off.*
 
-Prometheus is two pieces that pair with a 6-digit code:
+Prometheus pairs with native clients over a 4- or 6-digit pairing code:
 
-- **The daemon** — an always-on Python agent runtime that you can run as a systemd user service on Linux: cron and background tasks stored on disk, chat gateways (Telegram, plus Slack and Discord gateways on the same command layer, not yet run in production; all off until a token is added), lossless memory, a registry of every local inference box you own, opt-in coding runs in a sandboxed clone, a security gate, a Model Adapter Layer that repairs open models' tool calls, and a bearer-token REST + WebSocket control plane — plus an OpenAI-compatible `/v1` surface so anything that already speaks OpenAI can talk to it.
-- **[Beacon](https://oara.ai/beacon)** — MIT-licensed, in beta. Its native desktop cockpit (macOS / Linux): chat with live tool timelines and `@`-references, Mission Control, coding runs, per-turn file checkpoints, a documents editor with AI redlines, Kanban, telemetry feeds, and per-provider key management — with per-turn unified diffs and owner-only Handoffs, OAra Blackboard overlay, and Bots surfaces arriving in the next Beacon release. [Beacon for iOS](https://oara.ai/beacon-ios) rides the same control plane (per-device tokens, pagination); it is a private beta — request access at [support@oara.ai](mailto:support@oara.ai?subject=Beacon%20iOS) with the subject "Beacon iOS".
+- **The daemon** — an always-on Python agent runtime (systemd user service on Linux, LaunchAgent on macOS): cron and background tasks stored on disk, chat gateways (Telegram, plus Slack and Discord on the same command layer; all off until a token is added), lossless SQLite memory + compiled Obsidian-compatible wiki, a registry of every local inference box you own, opt-in coding runs in a sandboxed clone, a security gate (with web/Beacon-only approval queues and Linux AppArmor/seccomp floor), a Model Adapter Layer that repairs open models' tool calls, OAuth 2.1 + PKCE remote MCP servers, SkillForge video-to-skill ingest, and a bearer-token REST + WebSocket control plane — plus an OpenAI-compatible `/v1` surface.
+- **[Beacon](https://github.com/OAraLabs/Beacon)** (`oara.ai/beacon`) — MIT-licensed native desktop cockpit (macOS / Linux): live tool timelines, **Screen Lasso** (`⌘⇧2`) & **SkillForge** workflow recording, **Visual Artifact Gallery** with offline zero-network HTML apps and 1-click **PNG/PDF/HTML export**, **21+ OAuth 2.1 MCP Connector presets** (Google Workspace, Notion, Linear, GitHub, Jira, Cloudflare, Sentry, Vercel, Railway, Home Assistant…), **Autonomous Bots** with 3D mini-Armillas, coding runs with unified turn diffs, outside-agent handoffs, OAra Blackboard overlay, and live OAra Gym telemetry. **[Beacon for iOS](https://oara.ai/beacon-ios)** (public TestFlight beta) and **OAra Beacon G2** (hardware preview for Even Realities G2 smart glasses & R1 ring) ride the same scoped control plane.
 
 ```bash
 pip install 'oara-prometheus[full]'   # Python 3.11+
@@ -66,8 +74,11 @@ That is the environment the CI test job runs in, so a local run exercises the sa
 - **Coding Mode (opt-in)** — point it at a repo and an acceptance command; it iterates to green in a sandboxed clone and hands you a reviewable branch. Never merges, never pushes. Off until you set `coding.enabled: true`.
 - **A working directory per conversation, with undo** — `/workspace <path>` points a chat at a repo; the security gate follows it, project instructions (`PROMETHEUS.md`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursorrules`…) load from it, and every turn takes a file checkpoint first so a bad edit is one REST call (or one Beacon click) from undone.
 - **Sees what you show it** — images reach a vision-capable model as images, not paraphrases; stored by reference so the bytes never bloat the transcript. `@file`, `@diff` and `@url` in the composer resolve on the daemon, scoped to the conversation's workspace.
-- **Telemetry that stays home** — every tool call, repair, and token count logged to SQLite on your own disk and sent nowhere. It's the raw material for tuning the adapter, and feeds the optional [OAra Gym](https://github.com/OAraLabs/oara-gym) Extension (MIT) for local fine-tuning: the data big labs keep for themselves, kept by you instead.
-- **A desktop cockpit** — Beacon (MIT-licensed, in beta) pairs to the daemon over your LAN or tailnet and gives every subsystem a native surface; the model picker groups your own boxes above the cloud presets with each box's health.
+- **OAuth 2.1 + PKCE remote MCP servers** — connect remote MCP tools (Google Workspace with offline refresh, Notion, Linear, GitHub, Jira, Cloudflare, Sentry, Vercel, Railway, Home Assistant, and custom servers) with browser OAuth 2.1 sign-in and auto-refresh, while every remote call stays behind the daemon's per-tool allowlist and approval gate.
+- **Record a Skill (SkillForge)** — show the agent a workflow once via Beacon's screen-region recorder (`POST /api/learning/video-ingest`) or `oara ingest-video`; keyframe extraction stages a reusable `SKILL.md` draft that waits for human approval before activation (off by default; requires a vision model and `ffmpeg`).
+- **Offline interactive Artifacts & Beacon-only approvals** — agent-built HTML apps persist scoped state and immutable version history on the daemon and run offline in Beacon's zero-network sandbox with 1-click PNG/PDF/HTML export. Approval queues work directly in Beacon even without Telegram when the token is read-floor-protected in `~/.config/prometheus/env` (failing closed otherwise).
+- **Telemetry that stays home** — every tool call, repair, and token count logged to SQLite on your own disk and sent nowhere. It's the raw material for tuning the adapter, and feeds the optional [OAra Gym](https://github.com/OAraLabs/oara-gym) Extension (MIT) for local fine-tuning (SFT + dual-adapter zero-extra-VRAM DPO on a single 24 GB GPU): the data big labs keep for themselves, kept by you instead.
+- **A desktop cockpit** — [Beacon](https://github.com/OAraLabs/Beacon) (MIT-licensed) pairs to the daemon over your LAN or tailnet and gives every subsystem a native surface; the model picker groups your own boxes above the cloud presets with each box's health.
 
 > **Status:** Active development. Expect rough edges. Fixes land weekly. Feedback welcome.
 
