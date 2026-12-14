@@ -323,6 +323,9 @@ class WebSocketBridge:
         # can only ask "is ANY client connected", and a desktop being open
         # would silently suppress the phone's push.
         self._ws_identity: dict[Any, Any] = {}
+        # Sockets admitted solely via web.cors.allow_loopback_ports (never explicit allowed_origins / own_ui_origin).
+        # Restricted to scoped devices and blocked from file uploads (chat_upload).
+        self._ws_loopback_origins: set[Any] = set()
         # Device scoping: the SAME ownership rule the REST layer applies
         # (web/session_scope.py). A device socket sees and drives only the
         # sessions its device owns; the global token's socket is the firehose,
@@ -906,19 +909,46 @@ class WebSocketBridge:
         # /acp is for the `prometheus acp` editor shim, which sends no Origin: ANY Origin there is refused, a
         # listed one and the daemon's own dashboard included.
         origin = _handshake_origin(websocket)
-        if origin is not None and (
-            self._is_acp_path(websocket)
-            or not (self._cors_policy().allows(origin, "/ws") or self._is_own_ui_origin(websocket, origin))
-        ):
-            logger.warning("refused a WebSocket handshake from a web page: Origin %r is not allowed on this path",
-                           origin[:100])
-            try:
-                await websocket.close(code=WS_CLOSE_ORIGIN_REFUSED, reason="origin not allowed")
-            except Exception:  # noqa: BLE001 - the peer is gone either way
-                pass
-            return
+        policy = self._cors_policy()
+        loopback_only_origin = False
+        if origin is not None:
+            if self._is_acp_path(websocket):
+                logger.warning("refused a WebSocket handshake from a web page: Origin %r is not allowed on this path",
+                               origin[:100])
+                try:
+                    await websocket.close(code=WS_CLOSE_ORIGIN_REFUSED, reason="origin not allowed")
+                except Exception:  # noqa: BLE001 - the peer is gone either way
+                    pass
+                return
+            # Precedence: explicitly listed allowed_origins and the daemon's own dashboard (own_ui_origin)
+            # keep their normal behaviour and are never downgraded to loopback-only restrictions.
+            explicit_or_own = policy.allows_explicit(origin, "/ws") or self._is_own_ui_origin(websocket, origin)
+            if not explicit_or_own:
+                if policy.allows(origin, "/ws"):
+                    loopback_only_origin = True
+                else:
+                    logger.warning("refused a WebSocket handshake from a web page: Origin %r is not allowed on this path",
+                                   origin[:100])
+                    try:
+                        await websocket.close(code=WS_CLOSE_ORIGIN_REFUSED, reason="origin not allowed")
+                    except Exception:  # noqa: BLE001 - the peer is gone either way
+                        pass
+                    return
         if self._is_acp_path(websocket):
             await self._acp_handler(websocket)
+            return
+        # Fail-closed: loopback-port browser origins require an authenticated scoped device token.
+        # When daemon auth is disabled (no token / open mode), refuse with 4403 before sending any frame.
+        if loopback_only_origin and not self.auth_required:
+            logger.warning("refused a WebSocket from loopback-port origin %r: daemon auth is disabled "
+                           "(scoped device token required)", (origin or "")[:100])
+            try:
+                await websocket.close(
+                    code=WS_CLOSE_ORIGIN_REFUSED,
+                    reason="loopback origin requires scoped device auth",
+                )
+            except Exception:  # noqa: BLE001 - the peer is gone either way
+                pass
             return
         if self.auth_required and not await self._authenticate(websocket):
             return  # _authenticate already closed the socket 4401
@@ -928,9 +958,34 @@ class WebSocketBridge:
         _ws_plat = str(getattr(identity, "platform", "") or "").strip().lower() if identity is not None else ""
         if _ws_plat == "acp" or _ws_plat.startswith("pillar:"):
             self._ws_identity.pop(websocket, None)
-            await self._close_unauthorized(websocket, f"{_ws_plat} credential refused on the bridge path")
+            if loopback_only_origin:
+                try:
+                    await websocket.close(
+                        code=WS_CLOSE_ORIGIN_REFUSED,
+                        reason="loopback origin requires scoped device token",
+                    )
+                except Exception:  # noqa: BLE001 - the peer is gone either way
+                    pass
+            else:
+                await self._close_unauthorized(websocket, f"{_ws_plat} credential refused on the bridge path")
+            return
+        # Loopback-port browser origins accept ONLY an authenticated scoped device token —
+        # NEVER the main/global API key, an owner device, or an upload-only credential.
+        if loopback_only_origin and (identity is None or identity.is_operator or identity.upload_only):
+            self._ws_identity.pop(websocket, None)
+            logger.warning("refused a WebSocket from loopback-port origin %r: scoped device token required",
+                           (origin or "")[:100])
+            try:
+                await websocket.close(
+                    code=WS_CLOSE_ORIGIN_REFUSED,
+                    reason="loopback origin requires scoped device token",
+                )
+            except Exception:  # noqa: BLE001 - the peer is gone either way
+                pass
             return
 
+        if loopback_only_origin:
+            self._ws_loopback_origins.add(websocket)
         self._clients.add(websocket)
         logger.info("Client connected (%d total)", len(self._clients))
 
@@ -996,6 +1051,7 @@ class WebSocketBridge:
                     )
         finally:
             self._clients.discard(websocket)
+            self._ws_loopback_origins.discard(websocket)
             self._ws_identity.pop(websocket, None)
             self._ws_filters.pop(websocket, None)
             self._ws_caps.pop(websocket, None)
@@ -1235,6 +1291,17 @@ class WebSocketBridge:
             # File upload from Beacon: { type: "chat_upload", payload: {
             #   session_id, filename, content_base64, mime_type, caption? } }
             session_id = payload.get("session_id", "")
+            if websocket in self._ws_loopback_origins:
+                await self._send_one(websocket, {
+                    "type": "error",
+                    "timestamp": time.time(),
+                    "payload": {
+                        "session_id": session_id,
+                        "message": "file uploads are not allowed from loopback-port browser origins",
+                        "kind": "forbidden",
+                    },
+                })
+                return
             filename = payload.get("filename", "file")
             content_b64 = payload.get("content_base64", "")
             mime_type = payload.get("mime_type", "")

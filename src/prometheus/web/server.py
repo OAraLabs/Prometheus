@@ -567,6 +567,24 @@ def create_app(
                     "error": "browser_not_allowed",
                     "detail": "this route is for the app on this Mac, not for a web page"})
             return await call_next(request)
+        # Loopback-port browser origins admitted ONLY via web.cors.allow_loopback_ports (not explicitly listed
+        # in web.cors.allowed_origins): strictly narrowed to authenticated SCOPED DEVICE tokens on permitted
+        # scoped routes (never /acp, approvals, uploads, OPERATOR_ONLY, MARKED_DEVICE_ALLOWED, or auth-off).
+        req_origin = request.headers.get("origin")
+        loopback_only_origin = req_origin is not None and _cors_policy.is_loopback_only(req_origin)
+        if loopback_only_origin:
+            # Fail-closed when daemon auth is disabled: there is no scoped device identity to verify.
+            if not _api_token:
+                return JSONResponse(status_code=403, content={
+                    "error": "loopback_origin_scoped_device_only",
+                    "detail": "loopback-port browser origins require an authenticated scoped device token; "
+                              "daemon auth is disabled"})
+            # Non-/api, non-/v1 paths (e.g. /acp, /health, /) never run bearer auth and are never permitted
+            # via allow_loopback_ports.
+            if not path.startswith(("/api/", "/v1/")):
+                return JSONResponse(status_code=403, content={
+                    "error": "loopback_origin_route_refused",
+                    "detail": "this route is not allowed from a loopback-port browser origin"})
         # /v1 is the OpenAI-compatible surface (web/openai_api.py): same
         # bearer, same device tokens. A route prefix outside this tuple is
         # an UNAUTHENTICATED route — widen here, never elsewhere.
@@ -581,6 +599,10 @@ def create_app(
 
             auth = request.headers.get("authorization", "")
             presented = auth[7:] if auth.startswith("Bearer ") else ""
+            if loopback_only_origin and not presented:
+                return JSONResponse(status_code=403, content={
+                    "error": "loopback_origin_scoped_device_only",
+                    "detail": "loopback-port browser origins require an authenticated scoped device token"})
             identity = _verify_token(presented, _api_token, _devices())
             if identity is None:
                 return JSONResponse(status_code=401, content={"error": "unauthorized — set Authorization: Bearer <token>"})
@@ -595,6 +617,10 @@ def create_app(
             # Blackboard action/read routes (never approvals, pairing, config, /api/code, /api/handoffs).
             _req_plat = str(identity.platform or "").strip().lower()
             if _req_plat.startswith("pillar:"):
+                if loopback_only_origin:
+                    return JSONResponse(status_code=403, content={
+                        "error": "loopback_origin_scoped_device_only",
+                        "detail": "loopback-port browser origins accept scoped device tokens only"})
                 from prometheus.web.route_access import is_blackboard_pillar_allowed
 
                 if _req_plat == "pillar:blackboard" and is_blackboard_pillar_allowed(request.method, path):
@@ -616,6 +642,19 @@ def create_app(
                 return JSONResponse(status_code=403, content={
                     "error": "pillar_scope_refused",
                     "detail": "Pillar credentials are restricted to their D22 scoped routes"})
+            # Loopback-port browser origins (admitted ONLY via web.cors.allow_loopback_ports):
+            # require an enrolled scoped device token (NEVER main/global API key, owner device, or upload-only)
+            # AND enforce route exclusions server-side (defense-in-depth for simple CORS requests without preflight).
+            if loopback_only_origin:
+                if identity.is_operator or identity.upload_only:
+                    return JSONResponse(status_code=403, content={
+                        "error": "loopback_origin_scoped_device_only",
+                        "detail": "loopback-port browser origins accept scoped device tokens only "
+                                  "(master API key, owner device, and upload-only credentials are refused)"})
+                if not _cors_policy.allows_loopback_route(request.method, path):
+                    return JSONResponse(status_code=403, content={
+                        "error": "loopback_origin_route_refused",
+                        "detail": "this route is not allowed from a loopback-port browser origin"})
             # DEFAULT-DENY for a scoped device (web/route_access.py): the global token and an owner device are
             # the operator, and everyone else holds a token that may use only what that module lists. 403, not
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
