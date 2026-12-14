@@ -109,12 +109,18 @@ def _make_rest_harness(
     allow_loopback_ports: bool = True,
     allowed_origins: list[str] | None = None,
     api_token: str = TOKEN,
+    api_port: int | None = None,
+    root_path: str = "",
 ):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     store = DeviceStore(tmp_path / "devices.db")
     cors_cfg: dict = {"allow_loopback_ports": allow_loopback_ports}
     if allowed_origins is not None:
         cors_cfg["allowed_origins"] = allowed_origins
-    app = create_app({"web": {"api_token": api_token, "cors": cors_cfg}}, device_store=store)
+    web_cfg: dict = {"api_token": api_token, "cors": cors_cfg}
+    if api_port is not None:
+        web_cfg["api_port"] = api_port
+    app = create_app({"web": web_cfg}, device_store=store)
     gate = SecurityGate(mode=PermissionMode.DEFAULT, audit_logger=None)
     queue = ApprovalQueue(security_gate=gate)
     app.state.approval_queue = queue
@@ -124,6 +130,7 @@ def _make_rest_harness(
     store.set_computer(marked["id"], True, by="test")
     uploader = store.mint_uploader("recorder", EXT_A)
     acp = store.mint("Editor", "acp")
+    acp_upper = store.mint("Editor Upper", "ACP")
     pillar = store.mint("BB Pillar", "pillar:blackboard")
     store.claim_session("web:scoped-1", scoped["id"])
     queue.pending["req-1"] = PendingAction(
@@ -133,8 +140,9 @@ def _make_rest_harness(
         grant_command="echo hi",
         session_id="web:scoped-1",
     )
-    client = TestClient(app, client=("127.0.0.1", 50123))
+    client = TestClient(app, client=("127.0.0.1", 50123), root_path=root_path)
     return {
+        "app": app,
         "client": client,
         "store": store,
         "queue": queue,
@@ -143,6 +151,7 @@ def _make_rest_harness(
         "marked": marked,
         "uploader": uploader,
         "acp": acp,
+        "acp_upper": acp_upper,
         "pillar": pillar,
     }
 
@@ -286,9 +295,10 @@ def test_rest_loopback_refuses_main_key_and_owner_with_403(tmp_path, method: str
         ("owner", h["owner"]["token"]),
         ("uploader", h["uploader"]["token"]),
         ("acp", h["acp"]["token"]),
+        ("acp_upper", h["acp_upper"]["token"]),
         ("pillar", h["pillar"]["token"]),
     ):
-        kwargs = {"json": {"session_id": "web:scoped-1", "content": "hi"}} if method == "POST" else {}
+        kwargs = {"json": {"session_id": "web:scoped-1", "message": "hi"}} if method == "POST" else {}
         resp = h["client"].request(
             method,
             path,
@@ -353,13 +363,13 @@ def test_rest_loopback_allows_scoped_device_on_permitted_routes(tmp_path, origin
     assert devices.status_code == 200, devices.text
     assert devices.headers.get("access-control-allow-origin") == origin
 
-    # /api/chat/send: reaches handler (even without a running ws_bridge -> 503, NOT 403) with CORS echoed
+    # /api/chat/send: reaches handler (without a wired ws_bridge -> 503, proving auth + CORS passed) with CORS echoed
     chat = h["client"].post(
         "/api/chat/send",
         headers=headers,
-        json={"session_id": "web:scoped-1", "content": "hello from glasses"},
+        json={"session_id": "web:scoped-1", "message": "hello from glasses"},
     )
-    assert chat.status_code != 403
+    assert chat.status_code == 503, chat.text
     assert chat.headers.get("access-control-allow-origin") == origin
 
 
@@ -548,8 +558,8 @@ def test_ws_loopback_enforces_scoped_device_only_and_zero_frames_on_refusal(tmp_
             # ACP / pillar credentials -> closed 4403, ZERO frames sent
             assert await roundtrip(port, acp["token"], LOOPBACK) == ("closed", WS_CLOSE_ORIGIN_REFUSED, [])
             assert await roundtrip(port, pillar["token"], LOOPBACK) == ("closed", WS_CLOSE_ORIGIN_REFUSED, [])
-            # Upload-only -> refused 4401, ZERO frames sent
-            assert await roundtrip(port, uploader["token"], LOOPBACK) == ("closed", WS_CLOSE_UNAUTHORIZED, [])
+            # Upload-only -> refused 4403 on loopback-only origin, ZERO frames sent
+            assert await roundtrip(port, uploader["token"], LOOPBACK) == ("closed", WS_CLOSE_ORIGIN_REFUSED, [])
             # Wrong token -> refused 4401, ZERO frames sent
             assert await roundtrip(port, "not-a-valid-token", LOOPBACK) == ("closed", WS_CLOSE_UNAUTHORIZED, [])
 
@@ -694,6 +704,330 @@ def test_ws_explicit_allowed_origins_and_own_ui_precedence(tmp_path):
             assert (status, kind) == ("connected", "connected")
             # Unlisted loopback port refuses main key
             assert await roundtrip(port, TOKEN, LOOPBACK) == ("closed", WS_CLOSE_ORIGIN_REFUSED, [])
+        finally:
+            await bridge.stop()
+
+    asyncio.run(run())
+
+
+# ── Security Review #1 regression tests (P0 / P1 / P2) ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("ui_origin", ["http://localhost:8005", "http://127.0.0.1:8005"])
+def test_rest_own_ui_origin_not_broken_and_gets_no_rest_cors(tmp_path, ui_origin: str):
+    """P0 #1: Mission Control dashboard (own_ui_origin) keeps same-origin REST writes with master key and
+    auth-off when allow_loopback_ports: true, AND never receives Access-Control-Allow-Origin on REST unless
+    explicitly listed in web.cors.allowed_origins."""
+    # 1. Auth ON: master key & owner device same-origin POST/GET succeed, NO ACAO echoed
+    h = _make_rest_harness(tmp_path / "on", allow_loopback_ports=True)
+    for token in (TOKEN, h["owner"]["token"]):
+        post = h["client"].post(
+            "/api/sessions",
+            headers={"Origin": ui_origin, "Authorization": f"Bearer {token}"},
+            json={"gateway": "desktop"},
+        )
+        assert post.status_code in (200, 201), f"{ui_origin}: {post.status_code} {post.text}"
+        assert post.headers.get("access-control-allow-origin") is None
+
+        skills = h["client"].get(
+            "/api/skills",
+            headers={"Origin": ui_origin, "Authorization": f"Bearer {token}"},
+        )
+        assert skills.status_code == 200
+        assert skills.headers.get("access-control-allow-origin") is None
+
+    # Scoped device with own_ui_origin also gets NO REST Access-Control-Allow-Origin (matches test_cors_allowlist:379)
+    scoped_get = h["client"].get(
+        "/api/speech",
+        headers={"Origin": ui_origin, "Authorization": f"Bearer {h['scoped']['token']}"},
+    )
+    assert scoped_get.status_code == 200
+    assert scoped_get.headers.get("access-control-allow-origin") is None
+
+    # 2. Auth OFF: dashboard same-origin POST/GET succeed, NO ACAO echoed
+    h_off = _make_rest_harness(tmp_path / "off", allow_loopback_ports=True, api_token="")
+    post_off = h_off["client"].post(
+        "/api/sessions",
+        headers={"Origin": ui_origin},
+        json={"gateway": "desktop"},
+    )
+    assert post_off.status_code in (200, 201), post_off.text
+    assert post_off.headers.get("access-control-allow-origin") is None
+
+    # 3. Custom api_port: http://localhost:9005 is own_ui_origin, while :8005 is loopback-only
+    h_custom = _make_rest_harness(tmp_path / "custom", allow_loopback_ports=True, api_port=9005)
+    ok_9005 = h_custom["client"].get(
+        "/api/skills",
+        headers={"Origin": "http://localhost:9005", "Authorization": f"Bearer {TOKEN}"},
+    )
+    assert ok_9005.status_code == 200
+    assert ok_9005.headers.get("access-control-allow-origin") is None
+
+    blocked_8005 = h_custom["client"].get(
+        "/api/skills",
+        headers={"Origin": "http://localhost:8005", "Authorization": f"Bearer {TOKEN}"},
+    )
+    assert blocked_8005.status_code == 403
+
+
+def test_rest_pair_requests_refused_with_loopback_origin(tmp_path):
+    """Public pairing route POST /api/pair/requests refuses loopback Origin on both preflight and direct call."""
+    h = _make_rest_harness(tmp_path, allow_loopback_ports=True)
+    pre = _preflight(h["client"], LOOPBACK, "/api/pair/requests", "POST")
+    assert pre.status_code == 400
+    assert pre.json()["error"] == "browser_not_allowed"
+    assert not _cors_headers(pre)
+
+    post = h["client"].post("/api/pair/requests", headers={"Origin": LOOPBACK}, json={})
+    assert post.status_code == 400
+    assert post.json()["error"] == "browser_not_allowed"
+    assert not _cors_headers(post)
+
+
+def test_rest_empty_acrm_bare_options_and_head_requests(tmp_path):
+    """P1 #4: Empty Access-Control-Request-Method, bare OPTIONS, and HEAD handling."""
+    h = _make_rest_harness(tmp_path, allow_loopback_ports=True)
+
+    # Empty / whitespace Access-Control-Request-Method MUST NOT take preflight fast-path or echo ACAO
+    for acrm in ("", "   "):
+        r_unauth = h["client"].options(
+            "/api/speech",
+            headers={"Origin": LOOPBACK, "Access-Control-Request-Method": acrm},
+        )
+        assert r_unauth.status_code == 403
+        assert not _cors_headers(r_unauth)
+
+        r_scoped = h["client"].options(
+            "/api/speech",
+            headers={
+                "Origin": LOOPBACK,
+                "Access-Control-Request-Method": acrm,
+                "Authorization": f"Bearer {h['scoped']['token']}",
+            },
+        )
+        assert r_scoped.status_code == 403
+        assert not _cors_headers(r_scoped)
+
+    # Bare OPTIONS without ACRM
+    bare = h["client"].options("/api/speech", headers={"Origin": LOOPBACK})
+    assert bare.status_code == 403
+    assert not _cors_headers(bare)
+
+    # HEAD on permitted GET route works with scoped token, refused on excluded routes
+    head_ok = h["client"].head(
+        "/api/speech",
+        headers={"Origin": LOOPBACK, "Authorization": f"Bearer {h['scoped']['token']}"},
+    )
+    assert head_ok.status_code != 403
+    assert head_ok.headers.get("access-control-allow-origin") == LOOPBACK
+
+    head_blocked = h["client"].head(
+        "/api/approvals",
+        headers={"Origin": LOOPBACK, "Authorization": f"Bearer {h['scoped']['token']}"},
+    )
+    assert head_blocked.status_code == 403
+    assert not _cors_headers(head_blocked)
+
+
+def test_rest_path_normalisation_variants(tmp_path):
+    """URL-encoded, double-slash, uppercase, and trailing-slash variants over REST TestClient."""
+    h = _make_rest_harness(tmp_path, allow_loopback_ports=True)
+    headers = {"Origin": LOOPBACK, "Authorization": f"Bearer {h['scoped']['token']}"}
+
+    for bad_path in ("/api/%61pprovals", "//api/approvals", "/api/APPROVALS", "/api/approvals/"):
+        pre = _preflight(h["client"], LOOPBACK, bad_path, "GET")
+        assert pre.status_code == 400, f"preflight {bad_path}: {pre.status_code}"
+        assert pre.headers.get("access-control-allow-origin") is None
+
+        direct = h["client"].get(bad_path, headers=headers)
+        assert direct.status_code == 403, f"direct {bad_path}: {direct.status_code}"
+        assert not _cors_headers(direct)
+
+    # Trailing slash on a permitted route works consistently
+    pre_ok = _preflight(h["client"], LOOPBACK, "/api/sessions/", "GET")
+    assert pre_ok.status_code == 200
+    assert pre_ok.headers.get("access-control-allow-origin") == LOOPBACK
+
+
+def test_rest_preflight_allow_methods_narrowed_for_loopback_only(tmp_path):
+    """P1 #5: Loopback-only preflights echo ONLY the methods permitted for that path in LOOPBACK_CORS_ALLOWED,
+    while explicitly configured web.cors.allowed_origins keeps normal allow_methods."""
+    listed = "http://localhost:3000"
+    h = _make_rest_harness(tmp_path, allow_loopback_ports=True, allowed_origins=[listed])
+
+    # /api/devices: only GET is scoped-allowed (POST is OPERATOR_ONLY)
+    pre_devices = _preflight(h["client"], LOOPBACK, "/api/devices", "GET")
+    assert pre_devices.status_code == 200
+    assert pre_devices.headers.get("access-control-allow-origin") == LOOPBACK
+    methods_devices = {m.strip().upper() for m in pre_devices.headers.get("access-control-allow-methods", "").split(",") if m.strip()}
+    assert methods_devices == {"GET"}
+
+    # /api/devices with HEAD preflight allows GET, HEAD (still never POST/PUT/DELETE)
+    pre_devices_head = _preflight(h["client"], LOOPBACK, "/api/devices", "HEAD")
+    assert pre_devices_head.status_code == 200
+    methods_head = {m.strip().upper() for m in pre_devices_head.headers.get("access-control-allow-methods", "").split(",") if m.strip()}
+    assert methods_head == {"GET", "HEAD"}
+
+    # /api/sessions: GET and POST only
+    pre_sessions = _preflight(h["client"], LOOPBACK, "/api/sessions", "POST")
+    assert pre_sessions.status_code == 200
+    methods_sessions = {m.strip().upper() for m in pre_sessions.headers.get("access-control-allow-methods", "").split(",") if m.strip()}
+    assert methods_sessions == {"GET", "POST"}
+
+    # /api/pause: GET only (PUT/DELETE are OPERATOR_ONLY)
+    pre_pause = _preflight(h["client"], LOOPBACK, "/api/pause", "GET")
+    assert pre_pause.status_code == 200
+    methods_pause = {m.strip().upper() for m in pre_pause.headers.get("access-control-allow-methods", "").split(",") if m.strip()}
+    assert methods_pause == {"GET"}
+
+    # Explicitly listed origin preserves full Starlette allow_methods (includes POST on /api/devices)
+    pre_listed = _preflight(h["client"], listed, "/api/devices", "GET")
+    assert pre_listed.status_code == 200
+    methods_listed = {m.strip().upper() for m in pre_listed.headers.get("access-control-allow-methods", "").split(",") if m.strip()}
+    assert {"GET", "POST", "PUT", "DELETE"}.issubset(methods_listed)
+
+
+def test_rest_root_path_handled_consistently_by_cors_middleware(tmp_path):
+    """P1 #8: AllowlistCORSMiddleware strips root_path identically to _routed_path(scope)."""
+    h = _make_rest_harness(tmp_path, allow_loopback_ports=True, root_path="/prom")
+    headers = {"Origin": LOOPBACK, "Authorization": f"Bearer {h['scoped']['token']}"}
+
+    # Calling /prom/api/... with root_path="/prom" sets scope["path"]="/prom/api/..." and
+    # scope["root_path"]="/prom", exercising routed_path() prefix stripping end-to-end.
+    pre_ok = _preflight(h["client"], LOOPBACK, "/prom/api/speech", "GET")
+    assert pre_ok.status_code == 200, pre_ok.text
+    assert pre_ok.headers.get("access-control-allow-origin") == LOOPBACK
+
+    got_ok = h["client"].get("/prom/api/speech", headers=headers)
+    assert got_ok.status_code == 200, got_ok.text
+    assert got_ok.headers.get("access-control-allow-origin") == LOOPBACK
+
+    for bad_path in ("/prom/api/approvals", "/prom/api/skills"):
+        pre_bad = _preflight(h["client"], LOOPBACK, bad_path, "GET")
+        assert pre_bad.status_code == 400
+        assert pre_bad.headers.get("access-control-allow-origin") is None
+
+        direct_bad = h["client"].get(bad_path, headers=headers)
+        assert direct_bad.status_code == 403
+        assert not _cors_headers(direct_bad)
+
+
+def test_rest_events_and_activity_feeds_filter_approval_rows_for_loopback(tmp_path, monkeypatch):
+    """P1 #6: /api/events/recent and /api/activity/recent withhold approval_pending / approval_resolved rows
+    when requested from a loopback-port-only origin, while still returning ordinary own-session rows."""
+    h = _make_rest_harness(tmp_path, allow_loopback_ports=True)
+    fake_rows = [
+        {
+            "id": 1,
+            "timestamp": "2026-12-14T00:00:00Z",
+            "signal_type": "approval_pending",
+            "payload": {"request_id": "req-1", "session_id": "web:scoped-1", "tool_name": "bash"},
+            "source_subsystem": "permissions",
+        },
+        {
+            "id": 2,
+            "timestamp": "2026-12-14T00:00:01Z",
+            "signal_type": "approval_resolved",
+            "payload": {"request_id": "req-1", "session_id": "web:scoped-1", "resolution": "denied"},
+            "source_subsystem": "permissions",
+        },
+        {
+            "id": 3,
+            "timestamp": "2026-12-14T00:00:02Z",
+            "signal_type": "turn_completed",
+            "payload": {"session_id": "web:scoped-1", "summary": "done"},
+            "source_subsystem": "agent",
+        },
+    ]
+
+    class _FakeTel:
+        def signal_events_since(self, *_args, **_kwargs):
+            return list(fake_rows)
+
+    import prometheus.telemetry.tracker as tracker_mod
+
+    monkeypatch.setattr(tracker_mod, "get_telemetry_handle", lambda: _FakeTel())
+
+    for endpoint in ("/api/events/recent", "/api/activity/recent"):
+        # Loopback-only origin: approval rows MUST be filtered out
+        lb = h["client"].get(
+            endpoint,
+            headers={"Origin": LOOPBACK, "Authorization": f"Bearer {h['scoped']['token']}"},
+        )
+        assert lb.status_code == 200, lb.text
+        assert lb.headers.get("access-control-allow-origin") == LOOPBACK
+        assert [r["signal_type"] for r in lb.json()] == ["turn_completed"]
+
+        # Native client (no Origin): sees own session's approval rows as before
+        native = h["client"].get(
+            endpoint,
+            headers={"Authorization": f"Bearer {h['scoped']['token']}"},
+        )
+        assert native.status_code == 200, native.text
+        assert {r["signal_type"] for r in native.json()} == {
+            "approval_pending", "approval_resolved", "turn_completed",
+        }
+
+
+def test_ws_loopback_suppresses_thumbnails_and_approval_frames(tmp_path):
+    """P0 #3 & P1 #6: Computer-marked scoped device over a loopback-port origin has viewer_count == 0,
+    receives zero computer_step_thumbnail frames, and receives zero approval_pending / approval_resolved frames,
+    while normal own-session chat_message frames still arrive."""
+    websockets = pytest.importorskip("websockets")
+
+    from prometheus.web.ws_server import WebSocketBridge
+
+    async def run():
+        store = DeviceStore(tmp_path / "ws-suppress.db")
+        marked = store.mint("Marked Glasses", "ios")
+        store.set_computer(marked["id"], True, by="test")
+        store.claim_session("web:marked-1", marked["id"])
+        cfg = {"web": {"cors": {"allow_loopback_ports": True}}}
+        bridge = WebSocketBridge(api_token=TOKEN, device_store=store, config=cfg)
+        await bridge.start(host="127.0.0.1", port=0)
+        port = bridge._server.sockets[0].getsockname()[1]
+        try:
+            async with websockets.connect(
+                f"ws://127.0.0.1:{port}",
+                additional_headers={"Origin": LOOPBACK},
+            ) as ws_lb:
+                await ws_lb.send(json.dumps({"type": "auth", "token": marked["token"]}))
+                welcome = json.loads(await asyncio.wait_for(ws_lb.recv(), timeout=5))
+                assert welcome["type"] == "connected"
+
+                # Subscribe with computer-thumbnails capability
+                await ws_lb.send(json.dumps({
+                    "type": "subscribe",
+                    "payload": {"sessions": ["web:marked-1"], "capabilities": ["computer-thumbnails"]},
+                }))
+                sub = json.loads(await asyncio.wait_for(ws_lb.recv(), timeout=5))
+                assert sub["type"] == "subscribed"
+
+                # P0 #3: loopback socket is NEVER eligible for desktop screenshots
+                assert bridge.viewer_count("web:marked-1") == 0
+                await bridge.send_thumbnail("web:marked-1", {"session_id": "web:marked-1", "jpeg_base64": "AAAA"})
+
+                # P1 #6: approval_pending and approval_resolved are suppressed on loopback WS sockets
+                await bridge.broadcast({
+                    "type": "approval_pending",
+                    "timestamp": 1.0,
+                    "payload": {"request_id": "req-1", "session_id": "web:marked-1", "tool_name": "bash"},
+                })
+                await bridge.broadcast({
+                    "type": "approval_resolved",
+                    "timestamp": 2.0,
+                    "payload": {"request_id": "req-1", "session_id": "web:marked-1", "resolution": "denied"},
+                })
+
+                # Send a normal own-session chat_message as a sentinel: it MUST be the FIRST and ONLY frame received!
+                await bridge.broadcast({
+                    "type": "chat_message",
+                    "timestamp": 3.0,
+                    "payload": {"session_id": "web:marked-1", "role": "assistant", "content": "sentinel"},
+                })
+                got = json.loads(await asyncio.wait_for(ws_lb.recv(), timeout=5))
+                assert got["type"] == "chat_message"
+                assert got["payload"]["content"] == "sentinel"
         finally:
             await bridge.stop()
 

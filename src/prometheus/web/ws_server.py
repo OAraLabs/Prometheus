@@ -248,6 +248,9 @@ def _relayed_by_serve(connection: Any, headers: Any, serve: Any) -> bool:
         return False
 
 
+#: Rejection reason returned by ``_auth_decision`` for an upload-only device token.
+_UPLOAD_ONLY_AUTH_REASON = "this credential may only upload a recording"
+
 #: The frames that carry a tool call awaiting approval (``serialize_pending`` / its resolution).
 _APPROVAL_FRAMES = APPROVAL_SIGNAL_TYPES
 
@@ -435,7 +438,7 @@ class WebSocketBridge:
         if identity is not None and identity.upload_only:
             # The browser extension's credential uploads a recording over REST and nothing else: it is no chat
             # client, so it never gets a WebSocket session.
-            return None, "this credential may only upload a recording", None
+            return None, _UPLOAD_ONLY_AUTH_REASON, None
         if identity is not None:
             return identity, "", None
         revoked = None
@@ -950,8 +953,8 @@ class WebSocketBridge:
             except Exception:  # noqa: BLE001 - the peer is gone either way
                 pass
             return
-        if self.auth_required and not await self._authenticate(websocket):
-            return  # _authenticate already closed the socket 4401
+        if self.auth_required and not await self._authenticate(websocket, loopback_only_origin=loopback_only_origin):
+            return  # _authenticate already closed the socket (4401, or 4403 for upload_only on loopback origin)
         # An ACP device's credential is for /acp ONLY (the platform gate's
         # mirror): on the bridge path it is refused before any session surface.
         identity = self._ws_identity.get(websocket)
@@ -970,8 +973,9 @@ class WebSocketBridge:
                 await self._close_unauthorized(websocket, f"{_ws_plat} credential refused on the bridge path")
             return
         # Loopback-port browser origins accept ONLY an authenticated scoped device token —
-        # NEVER the main/global API key, an owner device, or an upload-only credential.
-        if loopback_only_origin and (identity is None or identity.is_operator or identity.upload_only):
+        # NEVER the main/global API key or an owner device (upload-only tokens are already closed
+        # 4403 in _authenticate above).
+        if loopback_only_origin and (identity is None or identity.is_operator):
             self._ws_identity.pop(websocket, None)
             logger.warning("refused a WebSocket from loopback-port origin %r: scoped device token required",
                            (origin or "")[:100])
@@ -1057,8 +1061,9 @@ class WebSocketBridge:
             self._ws_caps.pop(websocket, None)
             logger.info("Client disconnected (%d remain)", len(self._clients))
 
-    async def _authenticate(self, websocket: Any) -> bool:
-        """Await + validate the first-frame auth token. Closes 4401 on failure.
+    async def _authenticate(self, websocket: Any, *, loopback_only_origin: bool = False) -> bool:
+        """Await + validate the first-frame auth token. Closes 4401 on failure (or 4403 for
+        non-scoped ``upload_only`` tokens on a loopback-port-only browser origin).
 
         Returns True only when a well-formed ``{"type":"auth","token":...}``
         frame with the correct token arrives within the timeout. The socket is
@@ -1082,6 +1087,16 @@ class WebSocketBridge:
             # up in _handler's finally alongside _clients.
             self._ws_identity[websocket] = identity
             return True
+        if loopback_only_origin and reason == _UPLOAD_ONLY_AUTH_REASON:
+            self._log_rejection(websocket, reason, revoked)
+            try:
+                await websocket.close(
+                    code=WS_CLOSE_ORIGIN_REFUSED,
+                    reason="loopback origin requires scoped device token",
+                )
+            except Exception:  # noqa: BLE001 - the peer is gone either way
+                pass
+            return False
         await self._close_unauthorized(websocket, reason, revoked=revoked)
         return False
 
@@ -3117,6 +3132,10 @@ class WebSocketBridge:
         No filter (the default, and `sessions: []`) → everything, today's
         firehose. A frame outside _SESSION_SCOPED_TYPES, or one carrying no
         session_id, is always delivered."""
+        # Loopback-port browser origins are excluded from all approval surfaces,
+        # including live approval_pending / approval_resolved lifecycle pushes.
+        if ws in self._ws_loopback_origins and event.get("type") in _APPROVAL_FRAMES:
+            return False
         # Ownership comes first and is not the client's to widen: a device socket
         # receives a frame that names a session only if its device owns that session
         # (any frame type, flat or nested — see event_session_id), whatever it
@@ -3270,6 +3289,8 @@ class WebSocketBridge:
     #      naming a session is not owning it.
 
     def _thumbnail_eligible(self, ws: Any, session_id: str) -> bool:
+        if ws in self._ws_loopback_origins:
+            return False
         identity = self._ws_identity.get(ws)
         if identity is None or getattr(identity, "is_global", True):
             return False

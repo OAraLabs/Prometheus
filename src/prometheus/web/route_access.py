@@ -483,7 +483,7 @@ def _normalise_route_path(path: str) -> str:
 
 def is_loopback_cors_excluded_path(path: str) -> bool:
     """Paths NEVER permitted via ``web.cors.allow_loopback_ports``: ``/acp``, approvals, and uploads."""
-    norm = _normalise_route_path(path)
+    norm = _normalise_route_path(path).lower()
     if not norm:
         return True
     for prefix in _LOOPBACK_EXCLUDED_PREFIXES:
@@ -500,6 +500,23 @@ def is_loopback_cors_excluded_path(path: str) -> bool:
 LOOPBACK_CORS_ALLOWED: frozenset[tuple[str, str]] = frozenset(
     (m, p) for m, p in SCOPED_ALLOWED if not is_loopback_cors_excluded_path(p)
 )
+
+
+def loopback_cors_allowed_methods(path: str, *, requested_method: str | None = None) -> tuple[str, ...]:
+    """Sorted HTTP methods permitted for *path* under :data:`LOOPBACK_CORS_ALLOWED` (empty if disallowed).
+
+    Includes ``HEAD`` only when ``GET`` is allowed on *path* AND *requested_method* is ``HEAD``.
+    """
+    if not isinstance(path, str) or not path or is_loopback_cors_excluded_path(path):
+        return ()
+    clean = path[:-1] if len(path) > 1 and path.endswith("/") and not path.endswith("//") else path
+    methods = {
+        m for m, pattern in LOOPBACK_CORS_ALLOWED
+        if _matches(pattern, clean) and not _listed(_OPERATOR_ONLY_LITERALS, m, path)
+    }
+    if (requested_method or "").strip().upper() == "HEAD" and "GET" in methods:
+        methods.add("HEAD")
+    return tuple(sorted(methods))
 
 
 def is_loopback_cors_allowed(method: str | None, path: str) -> bool:

@@ -164,6 +164,27 @@ def _own_ui_host(host: str, *, local_ip: str | None, extra_hosts: Collection[str
     return str(candidate) in extra_hosts
 
 
+def routed_path(scope: Mapping[str, Any]) -> str:
+    """The path the router dispatches on: ``scope["path"]`` less any ``root_path`` prefix,
+    matching Starlette's routing and ``web/server.py:_routed_path``. Never reads ``request.url``."""
+    path = str(scope.get("path") or "")
+    root_path = str(scope.get("root_path") or "")
+    if root_path and path.startswith(root_path):
+        if path == root_path:
+            return ""
+        if path[len(root_path)] == "/":
+            return path[len(root_path):]
+    return path
+
+
+def scope_local_ip(scope: Mapping[str, Any]) -> str | None:
+    """The server socket's local host/IP from an ASGI scope, or None."""
+    server = scope.get("server")
+    if isinstance(server, (tuple, list)) and server:
+        return str(server[0])
+    return None
+
+
 class CorsPolicy:
     """The allow-list: configured origins and extension ids, live extension ids, and optional loopback-port policy."""
 
@@ -174,12 +195,14 @@ class CorsPolicy:
         registered_extension_ids: Callable[[], set[str]] | None = None,
         problems: tuple[str, ...] = (),
         allow_loopback_ports: bool = False,
+        config: Mapping[str, Any] | None = None,
     ) -> None:
         self._origins = frozenset(origins)
         self._extension_ids = extension_ids
         self._registered = registered_extension_ids
         self.problems = problems
         self._allow_loopback_ports = allow_loopback_ports is True
+        self._config = config
 
     @property
     def allow_loopback_ports(self) -> bool:
@@ -223,6 +246,7 @@ class CorsPolicy:
             registered_extension_ids,
             tuple(problems),
             allow_loopback_ports=allow_loopback_ports,
+            config=config,
         )
 
     def allows_explicit(self, origin: str, path: str | None = None) -> bool:
@@ -246,13 +270,22 @@ class CorsPolicy:
         normalised = normalise_origin(origin)
         return normalised is not None and normalised == origin and normalised in self._origins
 
-    def is_loopback_only(self, origin: str) -> bool:
-        """True when *origin* is admitted ONLY via ``web.cors.allow_loopback_ports`` (NOT explicitly listed)."""
+    def is_own_ui_origin(self, origin: str, *, local_ip: str | None = None) -> bool:
+        """Is *origin* the daemon's own dashboard page (exempt from loopback-only downgrading)?"""
+        return own_ui_origin(origin, self._config, local_ip=local_ip)
+
+    def is_loopback_only(self, origin: str, *, local_ip: str | None = None) -> bool:
+        """True when *origin* is admitted ONLY via ``web.cors.allow_loopback_ports``
+        (NOT explicitly listed in ``web.cors.allowed_origins`` and NOT the daemon's ``own_ui_origin``)."""
         if not self._allow_loopback_ports or not isinstance(origin, str) or not origin:
             return False
         if not is_loopback_origin(origin):
             return False
-        return origin not in self._origins
+        if origin in self._origins:
+            return False
+        if self.is_own_ui_origin(origin, local_ip=local_ip):
+            return False
+        return True
 
     def allows_loopback_route(self, method: str | None, path: str | None) -> bool:
         """May a loopback-port-only origin reach *method* *path*?
@@ -270,23 +303,41 @@ class CorsPolicy:
 
         return is_loopback_cors_allowed(method, path)
 
-    def allows(self, origin: str, path: str | None = None, *, method: str | None = None) -> bool:
+    def loopback_allowed_methods(self, path: str | None, *, requested_method: str | None = None) -> tuple[str, ...]:
+        """HTTP methods permitted for *path* under ``web.cors.allow_loopback_ports``."""
+        if not isinstance(path, str) or not path:
+            return ()
+        from prometheus.web.route_access import loopback_cors_allowed_methods
+
+        return loopback_cors_allowed_methods(path, requested_method=requested_method)
+
+    def allows(
+        self,
+        origin: str,
+        path: str | None = None,
+        *,
+        method: str | None = None,
+        local_ip: str | None = None,
+    ) -> bool:
         """May a page at *origin* read the answer for *path*?
 
         Explicitly configured origins (``web.cors.allowed_origins``) take precedence and keep normal allowlist
-        semantics. A registered extension is allowed only on :data:`EXTENSION_PATHS`. A loopback origin matched
-        only via ``web.cors.allow_loopback_ports`` is allowed only on permitted scoped-device routes or ``/ws``.
-        With no path given, neither extension nor loopback-only origins are allowed.
+        semantics. The daemon's own dashboard (``own_ui_origin``) is never treated as loopback-only on REST
+        (so it never receives REST CORS headers unless explicitly listed). A registered extension is allowed only
+        on :data:`EXTENSION_PATHS`. A loopback origin matched only via ``web.cors.allow_loopback_ports`` is
+        allowed only on permitted scoped-device routes or ``/ws``. With no path given, neither extension nor
+        loopback-only origins are allowed.
         """
         if self.allows_explicit(origin, path):
             return True
-        if self.is_loopback_only(origin):
+        if self.is_loopback_only(origin, local_ip=local_ip):
             return self.allows_loopback_route(method, path)
         return False
 
 
 _request_path: contextvars.ContextVar[str] = contextvars.ContextVar("cors_request_path", default="")
 _request_method: contextvars.ContextVar[str | None] = contextvars.ContextVar("cors_request_method", default=None)
+_request_local_ip: contextvars.ContextVar[str | None] = contextvars.ContextVar("cors_request_local_ip", default=None)
 
 
 class AllowlistCORSMiddleware(CORSMiddleware):
@@ -298,24 +349,48 @@ class AllowlistCORSMiddleware(CORSMiddleware):
         self._policy = policy
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        path = str(scope.get("path") or "") if scope.get("type") == "http" else ""
+        path = routed_path(scope) if scope.get("type") == "http" else ""
+        local_ip = scope_local_ip(scope) if scope.get("type") == "http" else None
         method: str | None = None
         if scope.get("type") == "http":
             raw_method = str(scope.get("method") or "").upper()
             if raw_method == "OPTIONS":
+                # Fail closed: an OPTIONS request with blank/missing Access-Control-Request-Method passes ""
+                # (never None), so is_loopback_cors_allowed("", path) returns False instead of path-only matching.
+                method = ""
                 for k, v in scope.get("headers") or ():
                     if k.lower() == b"access-control-request-method":
-                        method = v.decode("latin-1").strip().upper() or None
+                        method = v.decode("latin-1").strip().upper()
                         break
             else:
-                method = raw_method or None
+                method = raw_method or ""
         path_token = _request_path.set(path)
         method_token = _request_method.set(method)
+        local_ip_token = _request_local_ip.set(local_ip)
         try:
             await super().__call__(scope, receive, send)
         finally:
             _request_path.reset(path_token)
             _request_method.reset(method_token)
+            _request_local_ip.reset(local_ip_token)
 
     def is_allowed_origin(self, origin: str) -> bool:
-        return self._policy.allows(origin, _request_path.get(), method=_request_method.get())
+        return self._policy.allows(
+            origin,
+            _request_path.get(),
+            method=_request_method.get(),
+            local_ip=_request_local_ip.get(),
+        )
+
+    def preflight_response(self, request_headers: Any) -> Any:
+        response = super().preflight_response(request_headers)
+        requested_origin = request_headers.get("origin", "")
+        if response.status_code == 200 and self._policy.is_loopback_only(
+            requested_origin, local_ip=_request_local_ip.get()
+        ):
+            requested_method = request_headers.get("access-control-request-method", "")
+            allowed = self._policy.loopback_allowed_methods(
+                _request_path.get(), requested_method=requested_method
+            )
+            response.headers["Access-Control-Allow-Methods"] = ", ".join(allowed)
+        return response
