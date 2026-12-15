@@ -17,7 +17,7 @@ Prometheus is an AI agent that runs as a daemon on hardware you own, and keeps w
 
 > If Prometheus is useful to you, or any of this code helps your own project, a ⭐ on the repo helps other people find it.
 
-![OAra Prometheus & Beacon walkthrough — Armilla telemetry sphere, live tool timeline, offline interactive HTML artifacts with PNG/PDF export, 21+ OAuth 2.1 MCP connectors, Screen Lasso & SkillForge, and sandboxed coding runs](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/oara-cockpit-demo.gif)
+![OAra Prometheus & Beacon walkthrough — Armilla telemetry sphere, live tool timeline, offline interactive HTML artifacts with PNG/PDF export, 21+ OAuth 2.1 MCP connectors, Screen Lasso & SkillForge, and sandboxed coding runs](https://raw.githubusercontent.com/OAraLabs/Prometheus/main/docs/assets/shots/beacon-cockpit-demo.gif)
 
 *OAra Beacon (macOS / Linux, MIT) driving a live Prometheus daemon — Mission Home Armilla, inline tool timelines, zero-network interactive artifacts with PNG/PDF/HTML export, OAuth 2.1 MCP Connector Gallery, SkillForge workflow recording, and sandboxed coding runs.*
 

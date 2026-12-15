@@ -4,7 +4,7 @@ Prometheus can run inside an [OpenShell](https://github.com/ai-openshell/openshe
 
 [← README](../../README.md) · [Docker](docker.md)
 
-**Status of testing.** The sandbox image and policy were tested end to end with **OpenShell 0.1.3 on Linux `amd64`** (Ubuntu, Docker Engine 29.2.1, Docker driver) on 2026-10-11, using `packaging/openshell/smoke_openshell.py --openshell`. OpenShell's current stable release is **0.1.12** (2026-12-08); the CLI flags on this page were checked against 0.1.12 help output, while CI builds and smoke-tests the sandbox image on both `amd64` and `arm64` under plain Docker. See [What was tested](#what-was-tested) and [Not tested](#not-tested).
+**Status of testing.** Tested with OpenShell 0.1.3 on Linux amd64 (Ubuntu, Docker Engine 29.2.1, Docker driver) on 2026-10-11, using `packaging/openshell/smoke_openshell.py --openshell`. OpenShell's current stable release is **0.1.12** (2026-12-08); the CLI flags on this page were checked against 0.1.12 help output, while CI builds and smoke-tests the sandbox image on both `amd64` and `arm64` under plain Docker. See [What was tested](#what-was-tested) and [Not tested](#not-tested).
 
 ---
 
@@ -34,12 +34,12 @@ Prometheus can run inside an [OpenShell](https://github.com/ai-openshell/openshe
 
 | Platform | Architecture | Notes |
 |---|---|---|
-| NVIDIA DGX Spark (GB10) | `arm64` (`aarch64`) | Runs Prometheus alongside llama.cpp, vLLM, TensorFold, or Ollama on the same machine (`arm64` sandbox image is CI-tested under plain Docker; live OpenShell testing on DGX Spark is still pending). |
+| DGX Spark (GB10) | `arm64` (`aarch64`) | Runs Prometheus alongside llama.cpp, vLLM, TensorFold, or Ollama on the same machine (`arm64` sandbox image is CI-tested under plain Docker; live OpenShell testing on DGX Spark is still pending). |
 | Generic Linux PC or server | `amd64` | Configuration tested end to end with OpenShell 0.1.3. |
 
 ### Software
 
-- **Linux** with a kernel that meets OpenShell's [kernel requirements](https://docs.nvidia.com/openshell/latest/about/support-matrix#kernel-requirements): Landlock ABI 3 or newer (Linux 6.2+), with `landlock` in the active LSM list, plus the seccomp features OpenShell probes at launch.
+- **Linux** with a kernel that meets OpenShell's [kernel requirements](https://github.com/ai-openshell/openshell): Landlock ABI 3 or newer (Linux 6.2+), with `landlock` in the active LSM list, plus the seccomp features OpenShell probes at launch.
 - **Docker Engine 28.0 or later**, with your user able to run `docker ps` without `sudo`.
 - **git**, to clone this repository, and **curl**.
 - **A model server** on the same machine, with a model loaded that supports tool calling.
@@ -62,7 +62,7 @@ Install the CLI, the policy prover, and a local gateway with the official instal
 curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
 ```
 
-The repository moved to [`ai-openshell/openshell`](https://github.com/ai-openshell/openshell) when OpenShell joined the CNCF (the previous `NVIDIA/OpenShell` installer URL redirects to the same script). To pin a release, prefix the command with `OPENSHELL_VERSION=v0.1.12` (which publishes both `amd64` and `arm64` Debian packages, including `openshell_0.1.12-1_arm64.deb`).
+The official repository is [`ai-openshell/openshell`](https://github.com/ai-openshell/openshell) (CNCF). To pin a release, prefix the command with `OPENSHELL_VERSION=v0.1.12` (which publishes both `amd64` and `arm64` Debian packages, including `openshell_0.1.12-1_arm64.deb`).
 
 Open a new shell so `openshell` is on your `PATH`, then check the gateway:
 
@@ -341,7 +341,7 @@ CI builds the sandbox image on both `amd64` and `arm64` and runs `packaging/open
 ## Not tested
 
 - **OpenShell 0.1.4 through 0.1.12.** Only the CLI flags used on this page were checked against 0.1.12 help output.
-- **`arm64` inside OpenShell, including NVIDIA DGX Spark (GB10).** CI runs the `arm64` image under plain Docker only.
+- **`arm64` inside OpenShell, including DGX Spark (GB10).** CI runs the `arm64` image under plain Docker only.
 - **Real model servers inside OpenShell:** the automated run used a stub; llama.cpp, TensorFold, Ollama, and vLLM have not been run through this guide end to end.
 - **The trimmed local-only policy snippet on its own:** assembled from the shipped `policy.yaml`.
 - macOS, WSL, and the Podman, Kubernetes, and MicroVM drivers.
