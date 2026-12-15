@@ -912,9 +912,11 @@ class WebSocketBridge:
         # /acp is for the `prometheus acp` editor shim, which sends no Origin: ANY Origin there is refused, a
         # listed one and the daemon's own dashboard included.
         origin = _handshake_origin(websocket)
-        policy = self._cors_policy()
         loopback_only_origin = False
         if origin is not None:
+            # Built only when there is an Origin to judge: a native client (no Origin) never needs the
+            # allow-list, so a bridge without a device store still serves it.
+            policy = self._cors_policy()
             if self._is_acp_path(websocket):
                 logger.warning("refused a WebSocket handshake from a web page: Origin %r is not allowed on this path",
                                origin[:100])
@@ -1055,7 +1057,8 @@ class WebSocketBridge:
                     )
         finally:
             self._clients.discard(websocket)
-            self._ws_loopback_origins.discard(websocket)
+            if loopback_only_origin:  # mirrors the add: only a loopback-port socket was put in the set
+                self._ws_loopback_origins.discard(websocket)
             self._ws_identity.pop(websocket, None)
             self._ws_filters.pop(websocket, None)
             self._ws_caps.pop(websocket, None)
