@@ -301,7 +301,8 @@ def gate_path_for(
             return None, (
                 f"{tool_name} target {raw!r} is a relative path; the gate "
                 f"resolves no path against the working directory, so the "
-                f"target is unknown"
+                f"target is unknown — retry with an absolute path inside the "
+                f"workspace"
             )
     return str(candidate.resolve()), None
 

@@ -6521,8 +6521,25 @@ async def _execute_tool_call(
             # and `permission_prompt` being populated by NO site on ANY
             # surface is what it looks like when you rely on wiring instead.
             _prompt = context.permission_prompt
+            _no_approver = False
             if _prompt is None and context.permission_checker is not None:
-                _prompt = getattr(context.permission_checker, "request_approval", None)
+                _gate_req = getattr(context.permission_checker, "request_approval", None)
+                if _gate_req is not None:
+                    from prometheus.permissions.checker import SecurityGate as _SecurityGate
+
+                    # A bare SecurityGate with _approval_queue=None has no operator
+                    # channel wired (e.g. CLI / --once): request_approval() returns
+                    # False immediately without asking anyone. Treat that as
+                    # "no approver available" instead of mislabeling it "User denied",
+                    # while keeping custom gates/wrappers that override request_approval
+                    # working as before.
+                    if (
+                        getattr(_gate_req, "__func__", None) is _SecurityGate.request_approval
+                        and getattr(context.permission_checker, "_approval_queue", None) is None
+                    ):
+                        _no_approver = True
+                    else:
+                        _prompt = _gate_req
             if decision.requires_confirmation and _prompt is not None:
                 # THE ARGUMENTS ARE PART OF THE ASK. For a desktop action the
                 # reason names the app and the verb; only the arguments say
@@ -6557,13 +6574,23 @@ async def _execute_tool_call(
                 if confirmed and _asked is not None and _asked[0] == tool_name:
                     _approved_request_id = _asked
                 if not confirmed:
+                    _deny_detail = (
+                        f"User denied permission for {tool_name}: {decision.reason}"
+                        if decision.reason
+                        else f"User denied permission for {tool_name}"
+                    )
+                    _deny_content = (
+                        f"Permission denied for {tool_name}: {decision.reason}"
+                        if decision.reason
+                        else f"Permission denied for {tool_name}"
+                    )
                     if context.telemetry is not None:
                         context.telemetry.record(
                             model=_serving_model(context),
                             tool_name=tool_name,
                             success=False,
                             error_type="permission_denied",
-                            error_detail=f"User denied permission for {tool_name}",
+                            error_detail=_deny_detail,
                             repairs=len(repair_log),
                             served_model=served_model,
                             parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
@@ -6573,9 +6600,39 @@ async def _execute_tool_call(
                         )
                     return ToolResultBlock(
                         tool_use_id=tool_use_id,
-                        content=f"Permission denied for {tool_name}",
+                        content=_deny_content,
                         is_error=True,
                     )
+            elif decision.requires_confirmation and _no_approver:
+                _no_approver_detail = (
+                    f"No approver available for {tool_name}: {decision.reason}"
+                    if decision.reason
+                    else f"No approver available for {tool_name}"
+                )
+                _no_approver_content = (
+                    f"Permission denied for {tool_name} (no approver available): {decision.reason}"
+                    if decision.reason
+                    else f"Permission denied for {tool_name} (no approver available)"
+                )
+                if context.telemetry is not None:
+                    context.telemetry.record(
+                        model=_serving_model(context),
+                        tool_name=tool_name,
+                        success=False,
+                        error_type="permission_denied",
+                        error_detail=_no_approver_detail,
+                        repairs=len(repair_log),
+                        served_model=served_model,
+                        parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                        session_id=_row_session,
+                        **_v2_call(tool_name, tool_use_id, success=False,
+                                   repair_log=repair_log, raw_call=_raw_call),
+                    )
+                return ToolResultBlock(
+                    tool_use_id=tool_use_id,
+                    content=_no_approver_content,
+                    is_error=True,
+                )
             else:
                 if context.telemetry is not None:
                     context.telemetry.record(

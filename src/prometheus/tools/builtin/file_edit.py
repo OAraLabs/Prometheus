@@ -20,7 +20,9 @@ class FileEditToolInput(BaseModel):
     """Arguments for the file edit tool."""
 
     path: str = Field(
-        json_schema_extra=PATH_FIELD_WRITE,description="Path of the file to edit")
+        json_schema_extra=PATH_FIELD_WRITE,
+        description="Absolute path of the file to edit (inside the workspace)",
+    )
     old_str: str = Field(description="Existing text to replace")
     new_str: str = Field(description="Replacement text")
     replace_all: bool = Field(
@@ -37,7 +39,10 @@ class FileEditTool(BaseTool):
     """Replace text in an existing file."""
 
     name = "edit_file"
-    description = "Edit an existing file by replacing a string."
+    description = (
+        "Edit an existing file by replacing a string. "
+        "Pass an absolute path inside the workspace."
+    )
     input_model = FileEditToolInput
     find_me = ("edit a file by replacing text", "change part of a file")
     example_call = {"path": "/path/to/file", "old_str": "before", "new_str": "after"}
