@@ -882,6 +882,12 @@ class WebSocketBridge:
             local_ip = None
         return own_ui_origin(origin, self.config, local_ip=local_ip)
 
+    def _is_loopback_socket(self, ws: Any) -> bool:
+        """Was *ws* let in only through ``web.cors.allow_loopback_ports``? A socket gets into the set only through
+        the add in ``_handler``, which needs the set to exist, so a bridge without one has no such socket: it reads
+        as empty here, and a native client never depends on it."""
+        return ws in getattr(self, "_ws_loopback_origins", ())
+
     def _cors_policy(self) -> Any:
         """The web.cors allow-list, built once from this bridge's config (the REST layer's rule, the same module)."""
         policy = getattr(self, "_cors", None)
@@ -1309,7 +1315,7 @@ class WebSocketBridge:
             # File upload from Beacon: { type: "chat_upload", payload: {
             #   session_id, filename, content_base64, mime_type, caption? } }
             session_id = payload.get("session_id", "")
-            if websocket in self._ws_loopback_origins:
+            if self._is_loopback_socket(websocket):
                 await self._send_one(websocket, {
                     "type": "error",
                     "timestamp": time.time(),
@@ -3137,7 +3143,7 @@ class WebSocketBridge:
         session_id, is always delivered."""
         # Loopback-port browser origins are excluded from all approval surfaces,
         # including live approval_pending / approval_resolved lifecycle pushes.
-        if ws in self._ws_loopback_origins and event.get("type") in _APPROVAL_FRAMES:
+        if self._is_loopback_socket(ws) and event.get("type") in _APPROVAL_FRAMES:
             return False
         # Ownership comes first and is not the client's to widen: a device socket
         # receives a frame that names a session only if its device owns that session
@@ -3292,7 +3298,7 @@ class WebSocketBridge:
     #      naming a session is not owning it.
 
     def _thumbnail_eligible(self, ws: Any, session_id: str) -> bool:
-        if ws in self._ws_loopback_origins:
+        if self._is_loopback_socket(ws):
             return False
         identity = self._ws_identity.get(ws)
         if identity is None or getattr(identity, "is_global", True):
