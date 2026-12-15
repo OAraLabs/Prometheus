@@ -11,8 +11,8 @@ drive the daemon on loopback. Now an origin is allowed only when it is
   (:data:`EXTENSION_PATHS`): an extension is no web-UI origin. The registry is asked on every request, so
   revoking the device drops its origin at once, or
 * when ``web.cors.allow_loopback_ports`` is explicitly ``true``, a canonical loopback origin
-  (``http(s)://(127.0.0.1|localhost|[::1])(:<port>)?`` — e.g. an embedded WebView such as an Even Hub ``.ehpk``
-  app on an ephemeral loopback port) ONLY on scoped-device REST routes (:data:`route_access.LOOPBACK_CORS_ALLOWED`,
+  (``http(s)://(127.0.0.1|localhost|[::1])(:<port>)?`` — e.g. an embedded WebView such as a companion app's
+  bundle on an ephemeral loopback port) ONLY on scoped-device REST routes (:data:`route_access.LOOPBACK_CORS_ALLOWED`,
   never ``/acp``, approvals, uploads, ``OPERATOR_ONLY``, or non-scoped routes) and the WebSocket bridge ``/ws``.
   Both REST and WS additionally enforce that requests admitted solely via ``allow_loopback_ports`` present an
   authenticated **scoped device** token (never the master API key, owner device, or auth-off mode).

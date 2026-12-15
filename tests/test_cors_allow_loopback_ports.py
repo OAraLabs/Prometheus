@@ -1,6 +1,6 @@
 """Security-hardened tests for ``web.cors.allow_loopback_ports``.
 
-Motivation: embedded loopback WebViews (such as Even Hub ``.ehpk`` apps served from an
+Motivation: embedded loopback WebViews (such as a companion app's bundle served from an
 ephemeral ``http://127.0.0.1:<port>`` origin) cannot be pinned to a single static port in
 ``web.cors.allowed_origins``. Enabling ``web.cors.allow_loopback_ports: true`` admits
 canonical loopback origins ONLY under strict narrowing:
