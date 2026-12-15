@@ -3385,3 +3385,71 @@ async def test_the_compaction_settle_is_bounded_and_the_compaction_still_finishe
         assert rows, "the compaction call must still be billed after the turn returned"
     finally:
         lcm_engine.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_routine_scheduler_evaluates_cron_in_configured_timezone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BotRoutineScheduler evaluates cron expressions in gateway.cron_timezone (not UTC).
+
+    In winter (EST = UTC-5), ``0 9 * * *`` must NOT fire at 09:00 UTC (04:00 EST) and
+    MUST fire at 14:00 UTC (09:00 EST). Invalid timezone config falls back safely to UTC.
+    """
+    from prometheus.bots import BotRegistry, BotRoutineScheduler, BotRunner, BotSpendLedger, BotTurnExecution, create_bot
+    from prometheus.bots.runner import _resolve_routine_tz
+
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(tmp_path / "data"))
+    bots_dir = tmp_path / "cfg" / "bots"
+    create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "tzbot",
+            routines=[{"id": "morning", "schedule": "0 9 * * *", "prompt": "morning brief", "enabled": True}],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    reg = BotRegistry(bots_dir)
+    ledger = BotSpendLedger(tmp_path / "data" / "spend.db")
+    fired: list[str] = []
+
+    async def _exec(_m, session_id: str, prompt: str, _turns: int, _soul: str, **_kw):
+        fired.append(f"{session_id}:{prompt}")
+        return BotTurnExecution(reply="ok", model="claude-sonnet-4-6")
+
+    cfg = {"gateway": {"cron_timezone": "America/New_York"}}
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=ledger,
+        config_provider=lambda: cfg,
+        env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+        turn_executor=_exec,
+    )
+    sched = BotRoutineScheduler(runner)
+    try:
+        # Seed at 08:50 UTC (03:50 EST) on Dec 15, 2026
+        await sched.tick(now=datetime(2026, 12, 15, 8, 50, 0, tzinfo=timezone.utc), seed_only=True)
+
+        # 09:00 UTC is 04:00 EST — MUST NOT fire
+        d_utc_9 = await sched.tick(now=datetime(2026, 12, 15, 9, 0, 10, tzinfo=timezone.utc))
+        assert d_utc_9 == []
+        assert fired == []
+
+        # 13:59 UTC is 08:59 EST — still MUST NOT fire
+        d_est_859 = await sched.tick(now=datetime(2026, 12, 15, 13, 59, 30, tzinfo=timezone.utc))
+        assert d_est_859 == []
+
+        # 14:00 UTC is 09:00 EST — MUST fire exactly once
+        d_est_900 = await sched.tick(now=datetime(2026, 12, 15, 14, 0, 10, tzinfo=timezone.utc))
+        assert len(d_est_900) == 1
+        assert d_est_900[0]["status"] == "dispatched"
+        drained = await sched.drain(timeout=5.0)
+        assert len(drained) == 1 and drained[0]["status"] == "completed"
+        assert fired == ["bot:tzbot:routine-morning:morning brief"]
+
+        # Invalid timezone falls back cleanly to UTC without crashing
+        assert _resolve_routine_tz({"gateway": {"cron_timezone": "Not/A_Real_Zone"}}) == timezone.utc
+    finally:
+        ledger.close()
+

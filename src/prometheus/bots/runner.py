@@ -28,9 +28,10 @@ import uuid
 from urllib.parse import urlsplit
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from prometheus.bots.manifest import (
     INTERNET_FACING_SAFE_TOOLS,
@@ -1219,13 +1220,55 @@ class BotRunner:
             return result
 
 
-def _routine_occurrence_dt(schedule: str, now_dt: datetime) -> datetime | None:
-    """Most recent cron occurrence at or before *now_dt* (UTC datetime)."""
+def _resolve_routine_tz(config: Mapping[str, Any] | None = None) -> tzinfo:
+    """Resolve the timezone for evaluating bot routine cron expressions.
+
+    Matches :class:`prometheus.gateway.cron_scheduler.CronScheduler`: checks
+    ``gateway.cron_timezone`` from the live daemon config first, then falls back
+    to :func:`prometheus.gateway.cron_service._default_cron_tz` (which reads
+    ``prometheus.yaml`` or defaults to ``America/New_York``). Invalid timezone
+    names log a warning and fall back safely to UTC rather than crashing the
+    scheduler tick loop.
+    """
+    if isinstance(config, Mapping):
+        gw = config.get("gateway")
+        if isinstance(gw, Mapping):
+            configured = gw.get("cron_timezone")
+            if isinstance(configured, str) and configured.strip():
+                try:
+                    return ZoneInfo(configured.strip())
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "BotRoutineScheduler: invalid gateway.cron_timezone %r (%s); falling back to UTC",
+                        configured,
+                        exc,
+                    )
+                    return timezone.utc
+    try:
+        from prometheus.gateway.cron_service import _default_cron_tz
+
+        return _default_cron_tz()
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "BotRoutineScheduler: could not resolve default cron timezone (%s); falling back to UTC",
+            exc,
+        )
+        return timezone.utc
+
+
+def _routine_occurrence_dt(
+    schedule: str,
+    now_dt: datetime,
+    *,
+    tz: tzinfo | None = None,
+) -> datetime | None:
+    """Most recent cron occurrence at or before *now_dt*, evaluated in *tz* and returned in UTC."""
     try:
         from croniter import croniter
     except Exception:
         return None
-    base = now_dt.astimezone(timezone.utc)
+    target_tz = tz if tz is not None else timezone.utc
+    base = now_dt.astimezone(target_tz)
     try:
         # Advance to second=59 so an exact boundary minute matches itself.
         prev = croniter(schedule, base.replace(second=59, microsecond=0)).get_prev(datetime)
@@ -1268,8 +1311,15 @@ class BotRoutineScheduler:
       never kills the scheduler or stalls other bots (B-5).
     """
 
-    def __init__(self, runner: BotRunner, *, history_limit: int = 200) -> None:
+    def __init__(
+        self,
+        runner: BotRunner,
+        *,
+        history_limit: int = 200,
+        tz: tzinfo | None = None,
+    ) -> None:
         self.runner = runner
+        self._tz_override: tzinfo | None = tz
         self._watermarks: dict[tuple[str, str], str] = {}
         self._seeded: bool = False
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=max(1, history_limit))
@@ -1296,10 +1346,16 @@ class BotRoutineScheduler:
                 out.append(t.result())
         return out
 
-    def _seed_watermarks(self, manifests: list[BotManifest], now_dt: datetime) -> None:
+    def _seed_watermarks(
+        self,
+        manifests: list[BotManifest],
+        now_dt: datetime,
+        *,
+        tz: tzinfo | None = None,
+    ) -> None:
         for m in manifests:
             for r in m.routines:
-                occ_dt = _routine_occurrence_dt(r.schedule, now_dt)
+                occ_dt = _routine_occurrence_dt(r.schedule, now_dt, tz=tz)
                 if occ_dt is not None:
                     self._watermarks[(m.id, r.id)] = occ_dt.isoformat()
         self._seeded = True
@@ -1369,14 +1425,17 @@ class BotRoutineScheduler:
         )
         now_ts = now_dt.timestamp()
 
+        cfg = self.runner._config_provider() or {}
+        routine_tz = self._tz_override if self._tz_override is not None else _resolve_routine_tz(cfg)
+
         self.runner.registry.reload(
-            config=self.runner._config_provider() or {},
+            config=cfg,
             env=self.runner._env_provider(),
         )
         manifests = self.runner.registry.list_manifests()
 
         if seed_only or not self._seeded:
-            self._seed_watermarks(manifests, now_dt)
+            self._seed_watermarks(manifests, now_dt, tz=routine_tz)
             return []
 
         # Pause Everything holds the schedule and advances watermarks so resume
@@ -1384,7 +1443,7 @@ class BotRoutineScheduler:
         if _pause.current() is not None:
             for m in manifests:
                 for r in m.routines:
-                    occ_dt = _routine_occurrence_dt(r.schedule, now_dt)
+                    occ_dt = _routine_occurrence_dt(r.schedule, now_dt, tz=routine_tz)
                     if occ_dt is not None:
                         self._watermarks[(m.id, r.id)] = occ_dt.isoformat()
             return []
@@ -1409,7 +1468,7 @@ class BotRoutineScheduler:
             for r in m.routines:
                 if not r.enabled:
                     continue
-                occ_dt = _routine_occurrence_dt(r.schedule, now_dt)
+                occ_dt = _routine_occurrence_dt(r.schedule, now_dt, tz=routine_tz)
                 if occ_dt is None:
                     continue
                 occ = occ_dt.isoformat()
