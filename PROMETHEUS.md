@@ -207,3 +207,36 @@ flags any file whose claimed writer doesn't own its tree — a Prometheus wiki
 file claiming `writer: oara_extractor` is a violation, and vice versa.
 
 Detail: [loud-failure-law.md](docs/project/loud-failure-law.md)
+
+## Recording findings (agent sessions)
+
+**At the end of any session that produces findings, append them to
+`~/OAra-Brain/wiki/log.md` and commit.** This is not optional bookkeeping —
+findings have been surviving only because a human relayed them by hand
+through a coordination chat, and two were nearly lost that way in a single
+night. A finding that lives only in a transcript is a finding you will pay
+for twice.
+
+Where things go:
+
+| what | where |
+|---|---|
+| Durable rules — things true beyond today | `wiki/sources/concepts/Standing-Principles.md` |
+| Dated observations — what happened, what was measured | `wiki/log.md` |
+
+Use the existing entry format: `[FINDING]`, `[PRINCIPLE]`, `[CORRECTION]`,
+`[CLOSED]`, one entry per line, newest last.
+
+Two rules that matter more than the format:
+
+1. **Check the log tail for duplicates first.** Several entries per session
+   are often written mid-session; re-logging them buries the new ones.
+2. **Where a new entry supersedes an older one, mark it `SUPERSEDES`
+   explicitly.** The log is append-only and prior entries are never edited,
+   so without this you get two statements that were each true when written,
+   sitting unordered, and a later reader cannot tell which one still holds.
+   This has already happened once, with the deploy guard's behaviour when
+   the clone is behind `origin/main`.
+
+Zones: `wiki/` is machine-owned and these appends are in-zone. **Never write
+to `raw/` or `notes/`** — see `BRAIN.md` for the full ownership table.
