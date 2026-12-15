@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **544** of
+Every key in `config/prometheus.yaml.default` — **545** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -111,6 +111,7 @@ none either — the key is documented so its absence is visible.
 | `gateway.proxy_url` | *(empty — no code default)* |
 | `gateway.heartbeat_interval` | `30` |
 | `gateway.cron_enabled` | `True` |
+| `gateway.cron_timezone` | `America/New_York` |
 | `gateway.skill_event_notifications` | `quiet` |
 | `gateway.telegram` | *(section)* |
 | `gateway.telegram.probe_interval_seconds` | `60` |
