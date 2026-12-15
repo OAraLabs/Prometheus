@@ -133,7 +133,7 @@
   {
    "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-haiku-4-5-20251001\",\"id\":\"msg_011ChevEqhuv4LZf3mujHZYN\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"container\":null,\"stop_reason\":null,\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":348,\"cache_creation_input_tokens\":14806,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":14806,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":1,\"service_tier\":\"standard\",\"inference_geo\":\"not_available\",\"speed\":\"standard\"},\"diagnostics\":null}     }\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}     }\n\nevent: ping\ndata: {\"type\": \"ping\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"I\"}           }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"'m ready to help\"} }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" and\"}   }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" harbor\"}      }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" no\"}  }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" doub\"}              }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ts that\"}           }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" we\"}            }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"'ll make great\"}       }\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" progress together!\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0        }\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"stop_details\":null,\"container\":null},\"usage\":{\"input_tokens\":348,\"cache_creation_input_tokens\":14806,\"cache_read_input_tokens\":0,\"output_tokens\":21}       }\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"            }\n\n",
    "content_type": "text/event-stream; charset=utf-8",
-   "fingerprint": "ffcaf79f0263dab3",
+   "fingerprint": "fff5bc286ca499e3",
    "method": "POST",
    "path": "/v1/messages",
    "request": {
@@ -378,7 +378,7 @@
       "name": "read_file"
      },
      {
-      "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
+      "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Pass an absolute path inside the workspace. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
       "input_schema": {
        "description": "Arguments for the file write tool.",
        "properties": {
@@ -394,7 +394,7 @@
          "type": "boolean"
         },
         "path": {
-         "description": "Path of the file to write",
+         "description": "Absolute path of the file to write (inside the workspace)",
          "title": "Path",
          "type": "string",
          "x-prometheus-path": "file",
@@ -411,7 +411,7 @@
       "name": "write_file"
      },
      {
-      "description": "Edit an existing file by replacing a string.",
+      "description": "Edit an existing file by replacing a string. Pass an absolute path inside the workspace.",
       "input_schema": {
        "description": "Arguments for the file edit tool.",
        "properties": {
@@ -426,7 +426,7 @@
          "type": "string"
         },
         "path": {
-         "description": "Path of the file to edit",
+         "description": "Absolute path of the file to edit (inside the workspace)",
          "title": "Path",
          "type": "string",
          "x-prometheus-path": "file",
