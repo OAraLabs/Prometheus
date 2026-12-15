@@ -5,11 +5,17 @@ mostly inert (a page cannot make an authenticated cross-origin call without the 
 answers a preflight 401 before this layer), but with auth off it let any web page in the owner's browser read and
 drive the daemon on loopback. Now an origin is allowed only when it is
 
-* one the owner listed in ``web.cors.allowed_origins`` (an exact ``scheme://host[:port]``), or
+* one the owner listed in ``web.cors.allowed_origins`` (an exact ``scheme://host[:port]``),
 * a browser extension the owner registered: an id in ``web.cors.extension_ids`` or the id of a live upload-only
   device (``DeviceStore.mint_uploader``), as ``chrome-extension://<id>``, and for the recording upload route ONLY
   (:data:`EXTENSION_PATHS`): an extension is no web-UI origin. The registry is asked on every request, so
-  revoking the device drops its origin at once.
+  revoking the device drops its origin at once, or
+* when ``web.cors.allow_loopback_ports`` is explicitly ``true``, a canonical loopback origin
+  (``http(s)://(127.0.0.1|localhost|[::1])(:<port>)?`` — e.g. an embedded WebView such as a companion app's
+  bundle on an ephemeral loopback port) ONLY on scoped-device REST routes (:data:`route_access.LOOPBACK_CORS_ALLOWED`,
+  never ``/acp``, approvals, uploads, ``OPERATOR_ONLY``, or non-scoped routes) and the WebSocket bridge ``/ws``.
+  Both REST and WS additionally enforce that requests admitted solely via ``allow_loopback_ports`` present an
+  authenticated **scoped device** token (never the master API key, owner device, or auth-off mode).
 
 Everything else gets no CORS header at all. ``*`` and ``null`` are refused wherever they appear: a wildcard in the
 list is dropped with a boot WARNING (``CorsPolicy.problems``), never honoured. Native clients (Beacon's
@@ -35,6 +41,9 @@ _EXTENSION_SCHEME = "chrome-extension://"
 #: The only routes a registered extension's origin is allowed on: the recording upload.
 EXTENSION_PATHS: frozenset[str] = frozenset({"/api/learning/live-upload"})
 
+_LOOPBACK_ORIGIN_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOOPBACK_ORIGIN_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+
 
 def normalise_origin(value: object) -> str | None:
     """``scheme://host[:port]`` lowercased, or None when *value* is not one concrete web origin.
@@ -47,7 +56,16 @@ def normalise_origin(value: object) -> str | None:
     if not text or "*" in text or text.lower() == "null":
         return None
     parts = urlsplit(text)
-    if not parts.scheme or not parts.hostname or parts.path or parts.query or parts.fragment or parts.username:
+    if (
+        not parts.scheme
+        or not parts.hostname
+        or parts.path
+        or parts.query
+        or parts.fragment
+        or parts.username is not None
+        or parts.password is not None
+        or "@" in parts.netloc
+    ):
         return None
     try:
         port = parts.port
@@ -57,6 +75,26 @@ def normalise_origin(value: object) -> str | None:
     if ":" in host:
         host = f"[{host}]"
     return f"{parts.scheme.lower()}://{host}" + (f":{port}" if port is not None else "")
+
+
+def is_loopback_origin(origin: object) -> bool:
+    """Is *origin* a canonical ``http(s)://(127.0.0.1|localhost|[::1])(:<port>)?`` origin?
+
+    Uses :func:`normalise_origin` + ``urlsplit`` and requires an exact canonical match: never matches
+    ``*``, ``null``, userinfo, paths, queries, fragments, non-HTTP(S) schemes, subdomains such as
+    ``127.0.0.1.evil.com`` or ``localhost.evil.com``, or port 0.
+    """
+    normalised = normalise_origin(origin)
+    if normalised is None or normalised != origin:
+        return False
+    parts = urlsplit(normalised)
+    if parts.scheme not in _LOOPBACK_ORIGIN_SCHEMES:
+        return False
+    if (parts.hostname or "") not in _LOOPBACK_ORIGIN_HOSTS:
+        return False
+    if parts.port is not None and not (1 <= parts.port <= 65535):
+        return False
+    return True
 
 
 def own_ui_origin(origin: str, config: Mapping[str, Any] | None, *, local_ip: str | None = None) -> bool:
@@ -126,8 +164,29 @@ def _own_ui_host(host: str, *, local_ip: str | None, extra_hosts: Collection[str
     return str(candidate) in extra_hosts
 
 
+def routed_path(scope: Mapping[str, Any]) -> str:
+    """The path the router dispatches on: ``scope["path"]`` less any ``root_path`` prefix,
+    matching Starlette's routing and ``web/server.py:_routed_path``. Never reads ``request.url``."""
+    path = str(scope.get("path") or "")
+    root_path = str(scope.get("root_path") or "")
+    if root_path and path.startswith(root_path):
+        if path == root_path:
+            return ""
+        if path[len(root_path)] == "/":
+            return path[len(root_path):]
+    return path
+
+
+def scope_local_ip(scope: Mapping[str, Any]) -> str | None:
+    """The server socket's local host/IP from an ASGI scope, or None."""
+    server = scope.get("server")
+    if isinstance(server, (tuple, list)) and server:
+        return str(server[0])
+    return None
+
+
 class CorsPolicy:
-    """The allow-list: configured origins and extension ids, plus the registry's live extension ids."""
+    """The allow-list: configured origins and extension ids, live extension ids, and optional loopback-port policy."""
 
     def __init__(
         self,
@@ -135,11 +194,19 @@ class CorsPolicy:
         extension_ids: frozenset[str] = frozenset(),
         registered_extension_ids: Callable[[], set[str]] | None = None,
         problems: tuple[str, ...] = (),
+        allow_loopback_ports: bool = False,
+        config: Mapping[str, Any] | None = None,
     ) -> None:
         self._origins = frozenset(origins)
         self._extension_ids = extension_ids
         self._registered = registered_extension_ids
         self.problems = problems
+        self._allow_loopback_ports = allow_loopback_ports is True
+        self._config = config
+
+    @property
+    def allow_loopback_ports(self) -> bool:
+        return self._allow_loopback_ports
 
     @classmethod
     def from_config(
@@ -166,11 +233,24 @@ class CorsPolicy:
                 ids.add(text)
             else:
                 problems.append(f"extension_ids entry {raw!r} is not a Chrome extension id (32 letters a to p): ignored")
-        return cls(tuple(origins), frozenset(ids), registered_extension_ids, tuple(problems))
+        raw_loopback = section.get("allow_loopback_ports", False)
+        if isinstance(raw_loopback, bool):
+            allow_loopback_ports = raw_loopback is True
+        else:
+            allow_loopback_ports = False
+            problems.append(
+                f"allow_loopback_ports value {raw_loopback!r} is not a boolean (true/false): ignored")
+        return cls(
+            tuple(origins),
+            frozenset(ids),
+            registered_extension_ids,
+            tuple(problems),
+            allow_loopback_ports=allow_loopback_ports,
+            config=config,
+        )
 
-    def allows(self, origin: str, path: str | None = None) -> bool:
-        """May a page at *origin* read the answer for *path*? A registered extension only on :data:`EXTENSION_PATHS`;
-        with no path given an extension origin is never allowed."""
+    def allows_explicit(self, origin: str, path: str | None = None) -> bool:
+        """Is *origin* allowed via ``web.cors.allowed_origins`` or a registered extension on :data:`EXTENSION_PATHS`?"""
         if not isinstance(origin, str) or not origin:
             return False
         if origin.startswith(_EXTENSION_SCHEME):
@@ -190,8 +270,74 @@ class CorsPolicy:
         normalised = normalise_origin(origin)
         return normalised is not None and normalised == origin and normalised in self._origins
 
+    def is_own_ui_origin(self, origin: str, *, local_ip: str | None = None) -> bool:
+        """Is *origin* the daemon's own dashboard page (exempt from loopback-only downgrading)?"""
+        return own_ui_origin(origin, self._config, local_ip=local_ip)
+
+    def is_loopback_only(self, origin: str, *, local_ip: str | None = None) -> bool:
+        """True when *origin* is admitted ONLY via ``web.cors.allow_loopback_ports``
+        (NOT explicitly listed in ``web.cors.allowed_origins`` and NOT the daemon's ``own_ui_origin``)."""
+        if not self._allow_loopback_ports or not isinstance(origin, str) or not origin:
+            return False
+        if not is_loopback_origin(origin):
+            return False
+        if origin in self._origins:
+            return False
+        if self.is_own_ui_origin(origin, local_ip=local_ip):
+            return False
+        return True
+
+    def allows_loopback_route(self, method: str | None, path: str | None) -> bool:
+        """May a loopback-port-only origin reach *method* *path*?
+
+        Permits ``/ws`` (WebSocket bridge; first-frame scoped-device check enforced by ``ws_server.py``) and
+        the narrowed scoped-device REST allowlist (:func:`route_access.is_loopback_cors_allowed`), which
+        excludes ``/acp``, approvals, uploads, ``OPERATOR_ONLY``, ``MARKED_DEVICE_ALLOWED``, and public/non-scoped
+        routes. Fails closed when *path* is absent.
+        """
+        if not isinstance(path, str) or not path:
+            return False
+        if path == "/ws":
+            return True
+        from prometheus.web.route_access import is_loopback_cors_allowed
+
+        return is_loopback_cors_allowed(method, path)
+
+    def loopback_allowed_methods(self, path: str | None, *, requested_method: str | None = None) -> tuple[str, ...]:
+        """HTTP methods permitted for *path* under ``web.cors.allow_loopback_ports``."""
+        if not isinstance(path, str) or not path:
+            return ()
+        from prometheus.web.route_access import loopback_cors_allowed_methods
+
+        return loopback_cors_allowed_methods(path, requested_method=requested_method)
+
+    def allows(
+        self,
+        origin: str,
+        path: str | None = None,
+        *,
+        method: str | None = None,
+        local_ip: str | None = None,
+    ) -> bool:
+        """May a page at *origin* read the answer for *path*?
+
+        Explicitly configured origins (``web.cors.allowed_origins``) take precedence and keep normal allowlist
+        semantics. The daemon's own dashboard (``own_ui_origin``) is never treated as loopback-only on REST
+        (so it never receives REST CORS headers unless explicitly listed). A registered extension is allowed only
+        on :data:`EXTENSION_PATHS`. A loopback origin matched only via ``web.cors.allow_loopback_ports`` is
+        allowed only on permitted scoped-device routes or ``/ws``. With no path given, neither extension nor
+        loopback-only origins are allowed.
+        """
+        if self.allows_explicit(origin, path):
+            return True
+        if self.is_loopback_only(origin, local_ip=local_ip):
+            return self.allows_loopback_route(method, path)
+        return False
+
 
 _request_path: contextvars.ContextVar[str] = contextvars.ContextVar("cors_request_path", default="")
+_request_method: contextvars.ContextVar[str | None] = contextvars.ContextVar("cors_request_method", default=None)
+_request_local_ip: contextvars.ContextVar[str | None] = contextvars.ContextVar("cors_request_local_ip", default=None)
 
 
 class AllowlistCORSMiddleware(CORSMiddleware):
@@ -203,11 +349,48 @@ class AllowlistCORSMiddleware(CORSMiddleware):
         self._policy = policy
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        token = _request_path.set(str(scope.get("path") or "") if scope.get("type") == "http" else "")
+        path = routed_path(scope) if scope.get("type") == "http" else ""
+        local_ip = scope_local_ip(scope) if scope.get("type") == "http" else None
+        method: str | None = None
+        if scope.get("type") == "http":
+            raw_method = str(scope.get("method") or "").upper()
+            if raw_method == "OPTIONS":
+                # Fail closed: an OPTIONS request with blank/missing Access-Control-Request-Method passes ""
+                # (never None), so is_loopback_cors_allowed("", path) returns False instead of path-only matching.
+                method = ""
+                for k, v in scope.get("headers") or ():
+                    if k.lower() == b"access-control-request-method":
+                        method = v.decode("latin-1").strip().upper()
+                        break
+            else:
+                method = raw_method or ""
+        path_token = _request_path.set(path)
+        method_token = _request_method.set(method)
+        local_ip_token = _request_local_ip.set(local_ip)
         try:
             await super().__call__(scope, receive, send)
         finally:
-            _request_path.reset(token)
+            _request_path.reset(path_token)
+            _request_method.reset(method_token)
+            _request_local_ip.reset(local_ip_token)
 
     def is_allowed_origin(self, origin: str) -> bool:
-        return self._policy.allows(origin, _request_path.get())
+        return self._policy.allows(
+            origin,
+            _request_path.get(),
+            method=_request_method.get(),
+            local_ip=_request_local_ip.get(),
+        )
+
+    def preflight_response(self, request_headers: Any) -> Any:
+        response = super().preflight_response(request_headers)
+        requested_origin = request_headers.get("origin", "")
+        if response.status_code == 200 and self._policy.is_loopback_only(
+            requested_origin, local_ip=_request_local_ip.get()
+        ):
+            requested_method = request_headers.get("access-control-request-method", "")
+            allowed = self._policy.loopback_allowed_methods(
+                _request_path.get(), requested_method=requested_method
+            )
+            response.headers["Access-Control-Allow-Methods"] = ", ".join(allowed)
+        return response

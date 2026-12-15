@@ -1316,9 +1316,14 @@ web:
   # listed here (an exact scheme://host[:port], e.g. a dev UI on http://localhost:3000) or from a registered
   # browser extension (an id here, or the id of a live upload-only device, which is registered when it is
   # created). Apps that are not web pages (Beacon's main process, iOS) send no Origin and are unaffected.
+  # Setting allow_loopback_ports: true additionally permits loopback origins (http(s)://127.0.0.1[:port],
+  # localhost[:port], [::1][:port] — e.g. embedded WebViews such as a companion app's bundle on ephemeral loopback
+  # ports) ONLY for enrolled scoped device tokens (never the master API key, owner device, or auth-off mode)
+  # and ONLY on permitted scoped-device routes (never /acp, approvals, uploads, or operator-only routes).
   cors:
     allowed_origins: []
     extension_ids: []
+    allow_loopback_ports: false
   # The home network's TLS ports (pairing PR 5). Only used when network.home_network is on and the bind
   # reaches beyond this machine: the LAN is then served over TLS here, with a self-signed certificate over
   # the instance key (node/instance.crt), and api_port/ws_port above stay plain HTTP on 127.0.0.1 only.

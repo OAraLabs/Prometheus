@@ -382,7 +382,7 @@ def create_app(
     # CORS: a web page may read this API only from an origin the owner listed (web.cors.allowed_origins) or
     # from a registered extension (web.cors.extension_ids plus the upload-only devices' extension ids). Never
     # a wildcard. web/cors.py; the registry is read on every request, so a revoked device drops its origin.
-    from prometheus.web.cors import AllowlistCORSMiddleware, CorsPolicy
+    from prometheus.web.cors import AllowlistCORSMiddleware, CorsPolicy, scope_local_ip
 
     def _registered_extension_ids() -> set[str]:
         store = _device_store_holder[0]
@@ -546,7 +546,7 @@ def create_app(
         if (
             request.method == "OPTIONS"
             and request.headers.get("origin") is not None
-            and "access-control-request-method" in request.headers
+            and request.headers.get("access-control-request-method", "").strip()
         ):
             pre_origin = request.headers.get("origin") or ""
             req_method = request.headers.get("access-control-request-method", "").strip().upper()
@@ -567,6 +567,29 @@ def create_app(
                     "error": "browser_not_allowed",
                     "detail": "this route is for the app on this Mac, not for a web page"})
             return await call_next(request)
+        # Loopback-port browser origins admitted ONLY via web.cors.allow_loopback_ports (not explicitly listed
+        # in web.cors.allowed_origins and not own_ui_origin): strictly narrowed to authenticated SCOPED DEVICE
+        # tokens on permitted scoped routes (never /acp, approvals, uploads, OPERATOR_ONLY,
+        # MARKED_DEVICE_ALLOWED, or auth-off).
+        req_origin = request.headers.get("origin")
+        loopback_only_origin = (
+            req_origin is not None
+            and _cors_policy.is_loopback_only(req_origin, local_ip=scope_local_ip(request.scope))
+        )
+        request.state.loopback_only_origin = loopback_only_origin
+        if loopback_only_origin:
+            # Fail-closed when daemon auth is disabled: there is no scoped device identity to verify.
+            if not _api_token:
+                return JSONResponse(status_code=403, content={
+                    "error": "loopback_origin_scoped_device_only",
+                    "detail": "loopback-port browser origins require an authenticated scoped device token; "
+                              "daemon auth is disabled"})
+            # Non-/api, non-/v1 paths (e.g. /acp, /health, /) never run bearer auth and are never permitted
+            # via allow_loopback_ports.
+            if not path.startswith(("/api/", "/v1/")):
+                return JSONResponse(status_code=403, content={
+                    "error": "loopback_origin_route_refused",
+                    "detail": "this route is not allowed from a loopback-port browser origin"})
         # /v1 is the OpenAI-compatible surface (web/openai_api.py): same
         # bearer, same device tokens. A route prefix outside this tuple is
         # an UNAUTHENTICATED route — widen here, never elsewhere.
@@ -581,20 +604,28 @@ def create_app(
 
             auth = request.headers.get("authorization", "")
             presented = auth[7:] if auth.startswith("Bearer ") else ""
+            if loopback_only_origin and not presented:
+                return JSONResponse(status_code=403, content={
+                    "error": "loopback_origin_scoped_device_only",
+                    "detail": "loopback-port browser origins require an authenticated scoped device token"})
             identity = _verify_token(presented, _api_token, _devices())
             if identity is None:
                 return JSONResponse(status_code=401, content={"error": "unauthorized — set Authorization: Bearer <token>"})
             request.state.device_identity = identity
             # ACP devices are bound strictly to /acp (mirrors ws_server's bridge-path refusal):
             # never grant a platform="acp" credential any /api or /v1 REST route.
-            if identity.platform == "acp":
+            _req_plat = str(identity.platform or "").strip().lower()
+            if _req_plat == "acp":
                 return JSONResponse(status_code=403, content={
                     "error": "acp_device_rest_refused",
                     "detail": "ACP devices may only connect to /acp; REST routes are refused"})
             # D22 limited scope: a Blackboard pillar credential may ONLY call the five
             # Blackboard action/read routes (never approvals, pairing, config, /api/code, /api/handoffs).
-            _req_plat = str(identity.platform or "").strip().lower()
             if _req_plat.startswith("pillar:"):
+                if loopback_only_origin:
+                    return JSONResponse(status_code=403, content={
+                        "error": "loopback_origin_scoped_device_only",
+                        "detail": "loopback-port browser origins accept scoped device tokens only"})
                 from prometheus.web.route_access import is_blackboard_pillar_allowed
 
                 if _req_plat == "pillar:blackboard" and is_blackboard_pillar_allowed(request.method, path):
@@ -616,6 +647,19 @@ def create_app(
                 return JSONResponse(status_code=403, content={
                     "error": "pillar_scope_refused",
                     "detail": "Pillar credentials are restricted to their D22 scoped routes"})
+            # Loopback-port browser origins (admitted ONLY via web.cors.allow_loopback_ports):
+            # require an enrolled scoped device token (NEVER main/global API key, owner device, or upload-only)
+            # AND enforce route exclusions server-side (defense-in-depth for simple CORS requests without preflight).
+            if loopback_only_origin:
+                if identity.is_operator or identity.upload_only:
+                    return JSONResponse(status_code=403, content={
+                        "error": "loopback_origin_scoped_device_only",
+                        "detail": "loopback-port browser origins accept scoped device tokens only "
+                                  "(master API key, owner device, and upload-only credentials are refused)"})
+                if not _cors_policy.allows_loopback_route(request.method, path):
+                    return JSONResponse(status_code=403, content={
+                        "error": "loopback_origin_route_refused",
+                        "detail": "this route is not allowed from a loopback-port browser origin"})
             # DEFAULT-DENY for a scoped device (web/route_access.py): the global token and an owner device are
             # the operator, and everyone else holds a token that may use only what that module lists. 403, not
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
@@ -4441,13 +4485,17 @@ def create_app(
 
     # ── Events (SignalBus Persistence sprint) ──────────────────────
 
-    def _feed_row_visible(who: Scope, row: dict[str, Any]) -> bool:
+    def _feed_row_visible(who: Scope, row: dict[str, Any], *, loopback_only_origin: bool = False) -> bool:
         """May *who* read this stored signal row? The WebSocket's rule, applied to the stored feeds.
 
         A row that names a session goes to that session's owner. An approval row names none, yet it carries
         another session's pending call (tool, description, extents, redacted arguments), so it goes through
         ``SessionAccess.approval_visible`` exactly as the live frame does (GHSA-ff4g-4jxf-f2xr). Fails closed.
+        Loopback-port browser origins are excluded from all approval surfaces, so approval rows are always
+        withheld for them.
         """
+        if loopback_only_origin and row.get("signal_type") in APPROVAL_SIGNAL_TYPES:
+            return False
         event = {"payload": row.get("payload")}
         try:
             if not _access.frame_visible(who, event):
@@ -4507,7 +4555,8 @@ def create_app(
         # signal_type, payload, source_subsystem). A device gets the rows that name
         # its sessions plus the daemon-level ones that name none, so it can come
         # back with fewer than `limit` rows. An approval row is never daemon-level.
-        return [r for r in rows if _feed_row_visible(who, r)]
+        loopback_only = bool(getattr(request.state, "loopback_only_origin", False))
+        return [r for r in rows if _feed_row_visible(who, r, loopback_only_origin=loopback_only)]
 
     # ── Activity feed (Polish sprint WS2) ──────────────────────────
     # Alias for /api/events/recent under the "activity" namespace. The
@@ -4527,7 +4576,8 @@ def create_app(
         # Same rule as /api/events/recent: a device's feed holds only its own sessions' events
         # and the daemon-level ones.
         who = _scope(request)
-        return [r for r in rows if _feed_row_visible(who, r)]
+        loopback_only = bool(getattr(request.state, "loopback_only_origin", False))
+        return [r for r in rows if _feed_row_visible(who, r, loopback_only_origin=loopback_only)]
 
     # ── Persona ────────────────────────────────────────────────────
 

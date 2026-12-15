@@ -52,6 +52,7 @@ Source: novel code for Prometheus, 2026-10-09.
 
 from __future__ import annotations
 
+import re as _re
 from collections.abc import Callable
 
 from prometheus.web.public_routes import _matches
@@ -457,3 +458,85 @@ def is_scoped_allowed(method: str, path: str, *, marked: Callable[[], bool] | No
         except Exception:                                  # noqa: BLE001 - fail closed on any doubt
             return False
     return False
+
+
+#: Prefixes NEVER permitted via ``web.cors.allow_loopback_ports`` on REST (defense-in-depth alongside
+#: default-deny against :data:`LOOPBACK_CORS_ALLOWED`).
+_LOOPBACK_EXCLUDED_PREFIXES: tuple[str, ...] = ("/acp", "/api/approvals")
+
+#: Upload paths NEVER permitted via ``web.cors.allow_loopback_ports`` (in addition to default-deny).
+_LOOPBACK_EXCLUDED_UPLOAD_PATHS: frozenset[str] = frozenset({
+    "/api/learning/live-upload",
+    "/api/learning/video-ingest/upload",
+    "/api/chat/upload",
+    "/api/files/upload",
+    "/api/uploads",
+})
+
+
+def _normalise_route_path(path: str) -> str:
+    norm = _re.sub(r"/{2,}", "/", path or "")
+    if len(norm) > 1 and norm.endswith("/"):
+        norm = norm[:-1]
+    return norm
+
+
+def is_loopback_cors_excluded_path(path: str) -> bool:
+    """Paths NEVER permitted via ``web.cors.allow_loopback_ports``: ``/acp``, approvals, and uploads."""
+    norm = _normalise_route_path(path).lower()
+    if not norm:
+        return True
+    for prefix in _LOOPBACK_EXCLUDED_PREFIXES:
+        if norm == prefix or norm.startswith(prefix + "/"):
+            return True
+    if norm in _LOOPBACK_EXCLUDED_UPLOAD_PATHS or norm.endswith(("/upload", "/uploads")):
+        return True
+    return False
+
+
+#: Exact subset of :data:`SCOPED_ALLOWED` permitted via ``web.cors.allow_loopback_ports``:
+#: excludes approvals, uploads, ``/acp``, ``OPERATOR_ONLY``, ``MARKED_DEVICE_ALLOWED``,
+#: ``UPLOAD_ONLY_ALLOWED``, ``PUBLIC_ROUTES``, and ``OUTSIDE_THE_GATE``.
+LOOPBACK_CORS_ALLOWED: frozenset[tuple[str, str]] = frozenset(
+    (m, p) for m, p in SCOPED_ALLOWED if not is_loopback_cors_excluded_path(p)
+)
+
+
+def loopback_cors_allowed_methods(path: str, *, requested_method: str | None = None) -> tuple[str, ...]:
+    """Sorted HTTP methods permitted for *path* under :data:`LOOPBACK_CORS_ALLOWED` (empty if disallowed).
+
+    Includes ``HEAD`` only when ``GET`` is allowed on *path* AND *requested_method* is ``HEAD``.
+    """
+    if not isinstance(path, str) or not path or is_loopback_cors_excluded_path(path):
+        return ()
+    clean = path[:-1] if len(path) > 1 and path.endswith("/") and not path.endswith("//") else path
+    methods = {
+        m for m, pattern in LOOPBACK_CORS_ALLOWED
+        if _matches(pattern, clean) and not _listed(_OPERATOR_ONLY_LITERALS, m, path)
+    }
+    if (requested_method or "").strip().upper() == "HEAD" and "GET" in methods:
+        methods.add("HEAD")
+    return tuple(sorted(methods))
+
+
+def is_loopback_cors_allowed(method: str | None, path: str) -> bool:
+    """May a request admitted ONLY via ``web.cors.allow_loopback_ports`` reach *method* *path*?
+
+    Default-deny: only :data:`LOOPBACK_CORS_ALLOWED` (``SCOPED_ALLOWED`` minus approvals).
+    ``/acp``, approvals, uploads, ``OPERATOR_ONLY``, ``MARKED_DEVICE_ALLOWED``, ``PUBLIC_ROUTES``,
+    and any non-scoped route are always refused.
+    """
+    if not isinstance(path, str) or not path or is_loopback_cors_excluded_path(path):
+        return False
+    if method is not None:
+        if _listed(_OPERATOR_ONLY_LITERALS, method, path):
+            return False
+        return _listed(LOOPBACK_CORS_ALLOWED, method, path)
+    # Path-only query (e.g. CorsPolicy.allows(origin, path) without method):
+    # allow only when at least one LOOPBACK_CORS_ALLOWED route matches this path
+    # without being overridden by an operator-only literal for that method.
+    clean = path[:-1] if len(path) > 1 and path.endswith("/") and not path.endswith("//") else path
+    return any(
+        _matches(pattern, clean) and not _listed(_OPERATOR_ONLY_LITERALS, m, path)
+        for m, pattern in LOOPBACK_CORS_ALLOWED
+    )
