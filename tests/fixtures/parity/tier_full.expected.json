@@ -2537,7 +2537,7 @@
        "desktop:parity-tierfull",
        {
         "$json": {
-         "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
+         "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Pass an absolute path inside the workspace. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
          "name": "write_file",
          "parameters": {
           "description": "Arguments for the file write tool.",
