@@ -622,6 +622,9 @@ gateway:
   proxy_url: null
   heartbeat_interval: 30
   cron_enabled: true
+  # IANA timezone used by both the gateway cron scheduler and bot routines
+  # (e.g. "0 9 * * *" means 09:00 in this timezone, not UTC).
+  cron_timezone: America/New_York
   # Sprint S1: user-visible signals (skill_created / skill_refined /
   # memory_updated / curator_report) post a short notification to the
   # last active Telegram chat. Modes: off | quiet | verbose.

@@ -1233,7 +1233,7 @@ def _resolve_routine_tz(config: Mapping[str, Any] | None = None) -> tzinfo:
     if isinstance(config, Mapping):
         gw = config.get("gateway")
         if isinstance(gw, Mapping):
-            configured = gw.get("cron_timezone")
+            configured = gw.get("cron_timezone", "America/New_York")
             if isinstance(configured, str) and configured.strip():
                 try:
                     return ZoneInfo(configured.strip())
