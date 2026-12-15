@@ -1220,6 +1220,9 @@ class BotRunner:
             return result
 
 
+_WARNED_INVALID_ROUTINE_TZS: set[str] = set()
+
+
 def _resolve_routine_tz(config: Mapping[str, Any] | None = None) -> tzinfo:
     """Resolve the timezone for evaluating bot routine cron expressions.
 
@@ -1227,22 +1230,25 @@ def _resolve_routine_tz(config: Mapping[str, Any] | None = None) -> tzinfo:
     ``gateway.cron_timezone`` from the live daemon config first, then falls back
     to :func:`prometheus.gateway.cron_service._default_cron_tz` (which reads
     ``prometheus.yaml`` or defaults to ``America/New_York``). Invalid timezone
-    names log a warning and fall back safely to UTC rather than crashing the
-    scheduler tick loop.
+    names log a warning once per value and fall back safely to UTC rather than
+    crashing the scheduler tick loop.
     """
     if isinstance(config, Mapping):
         gw = config.get("gateway")
         if isinstance(gw, Mapping):
             configured = gw.get("cron_timezone", "America/New_York")
             if isinstance(configured, str) and configured.strip():
+                tz_name = configured.strip()
                 try:
-                    return ZoneInfo(configured.strip())
+                    return ZoneInfo(tz_name)
                 except Exception as exc:  # noqa: BLE001
-                    log.warning(
-                        "BotRoutineScheduler: invalid gateway.cron_timezone %r (%s); falling back to UTC",
-                        configured,
-                        exc,
-                    )
+                    if tz_name not in _WARNED_INVALID_ROUTINE_TZS:
+                        _WARNED_INVALID_ROUTINE_TZS.add(tz_name)
+                        log.warning(
+                            "BotRoutineScheduler: invalid gateway.cron_timezone %r (%s); falling back to UTC",
+                            configured,
+                            exc,
+                        )
                     return timezone.utc
     try:
         from prometheus.gateway.cron_service import _default_cron_tz
