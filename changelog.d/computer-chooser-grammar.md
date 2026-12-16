@@ -1,1 +1,0 @@
-- Computer use: expand `RuleChooser` deterministic spoken-command grammar (polite conversational lead-ins when followed by a recognised action verb, `press key <key>` and two-word spoken key names, symmetric sequenced key folding, and NFKD/`Cf`/`Mn`/`Cc` label normalization) so natural voice commands resolve locally without falling through to ambiguous matching.

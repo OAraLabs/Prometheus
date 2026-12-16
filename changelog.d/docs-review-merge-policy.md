@@ -1,1 +1,0 @@
-- Docs: CONTRIBUTING.md now explains how changes are reviewed and merged, and pull requests open with a checklist.
