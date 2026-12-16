@@ -33,8 +33,9 @@ import json
 import logging
 import os
 import re
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from prometheus.config.paths import get_data_dir
@@ -42,6 +43,7 @@ from prometheus.config.paths import get_data_dir
 logger = logging.getLogger(__name__)
 
 _STORE_FILENAME = "mcp_servers.json"
+_STORE_LOCK = threading.RLock()
 
 # Server names become tool-name prefixes and file keys; same shape the
 # sanitizer accepts cleanly, enforced at the door instead of mangled later.
@@ -56,6 +58,7 @@ _ALLOWED_KEYS = {
     "command", "args", "env", "cwd", "workingDirectory",
     "connectionTimeoutMs", "url", "headers", "transport",
     "allowed_tools", "unattended_safe_tools", "enabled",
+    "ssrf_guard",
 }
 
 # The per-server maps whose VALUES are credentials — ``env`` for a stdio
@@ -202,13 +205,29 @@ class McpServerStore:
         # an env value.
         url = definition.get("url")
         if url is not None:
-            if not isinstance(url, str) or _has_control_chars(url) or any(c.isspace() for c in url):
-                raise McpStoreError("url must be a string with no spaces or control characters")
+            if (
+                not isinstance(url, str)
+                or len(url) > 2048
+                or _has_control_chars(url)
+                or any(c.isspace() for c in url)
+                or "\\" in url
+            ):
+                raise McpStoreError("url must be a string with no spaces, backslashes, or control characters")
             parsed = urlparse(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise McpStoreError("url must be an http:// or https:// address with a host")
+            if parsed.fragment:
+                raise McpStoreError("url must not contain a fragment")
+            try:
+                port = parsed.port
+            except ValueError:
+                raise McpStoreError("url has an invalid port") from None
+            if port is not None and not (1 <= port <= 65535):
+                raise McpStoreError("url has an invalid port")
         if definition.get("headers") is not None:
             check_header_map(definition["headers"])
+        if definition.get("ssrf_guard") is not None and not isinstance(definition["ssrf_guard"], bool):
+            raise McpStoreError("ssrf_guard must be a boolean")
         # ── command / args / cwd ───────────────────────────────────────
         # Previously unchecked in full: presence of `command` was the ONLY
         # test, and args/cwd were never looked at on any path. These reach
@@ -293,30 +312,58 @@ class McpServerStore:
 
     def upsert(self, name: str, definition: dict[str, Any]) -> None:
         definition = self.validate(name, definition)
-        servers = self.load()
-        servers[name] = definition
-        self._save(servers)
+        with _STORE_LOCK:
+            servers = self.load()
+            servers[name] = definition
+            self._save(servers)
         logger.info("MCP store: upserted server %r", name)
 
-    def patch(self, name: str, changes: dict[str, Any]) -> dict[str, Any]:
-        servers = self.load()
-        if name not in servers:
-            raise KeyError(name)
-        merged = {**servers[name], **changes}
-        # A PATCH that explicitly nulls a key removes it.
-        merged = {k: v for k, v in merged.items() if v is not None}
-        self.validate(name, merged)
-        servers[name] = merged
-        self._save(servers)
+    def patch(
+        self,
+        name: str,
+        changes: dict[str, Any],
+        *,
+        guard: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        with _STORE_LOCK:
+            servers = self.load()
+            if name not in servers:
+                raise KeyError(name)
+            prev = dict(servers[name])
+            merged = {**prev, **changes}
+            # A PATCH that explicitly nulls a key removes it.
+            merged = {k: v for k, v in merged.items() if v is not None}
+            # Write-only static headers are bound to the server URL they were configured for:
+            # changing the URL without explicitly supplying replacement headers drops the old
+            # headers so stored credentials can never be redirected to a different endpoint.
+            if (
+                prev.get("url") != merged.get("url")
+                and "headers" not in changes
+                and "headers" in merged
+            ):
+                merged.pop("headers", None)
+            if guard is not None:
+                guard(prev, merged)
+            self.validate(name, merged)
+            servers[name] = merged
+            self._save(servers)
         logger.info("MCP store: patched server %r (%s)", name, sorted(changes))
         return merged
 
-    def delete(self, name: str) -> bool:
-        servers = self.load()
-        if name not in servers:
-            return False
-        del servers[name]
-        self._save(servers)
+    def delete(
+        self,
+        name: str,
+        *,
+        guard: Callable[[dict[str, Any]], None] | None = None,
+    ) -> bool:
+        with _STORE_LOCK:
+            servers = self.load()
+            if name not in servers:
+                return False
+            if guard is not None:
+                guard(dict(servers[name]))
+            del servers[name]
+            self._save(servers)
         logger.info("MCP store: deleted server %r", name)
         return True
 

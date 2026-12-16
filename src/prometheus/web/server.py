@@ -3490,21 +3490,100 @@ def create_app(
     # credential (McpServerStore.public_view), and a phone that can see which
     # connectors are live while being unable to change them is the split that
     # makes the read surface worth keeping.
-    def _mcp_write_allowed(request: "Request") -> JSONResponse | None:
-        """None when this request may change the MCP server set; else the 4xx."""
+    _MCP_STDIO_KEYS = frozenset({"command", "args", "cwd", "workingDirectory", "env"})
+    _MCP_REMOTE_TRANSPORTS = frozenset({"streamable-http", "sse"})
+
+    class _McpOwnerScopeError(PermissionError):
+        """Raised inside store guards when an owner device hits a global-only server."""
+
+        def __init__(self, response: JSONResponse) -> None:
+            super().__init__("owner scope denied")
+            self.response = response
+
+    def _is_owner_device_request(request: "Request") -> bool:
+        """True iff this request is authenticated as a non-global owner device."""
+        if not _api_token:
+            return False
+        identity = getattr(request.state, "device_identity", None)
+        return identity is not None and not identity.is_global and bool(identity.owner)
+
+    def _is_remote_https_mcp_definition(definition: Any) -> bool:
+        """True iff *definition* is strictly a public remote HTTPS URL server (no local process, no plain HTTP, no LAN/loopback/metadata)."""
+        from prometheus.mcp.oauth import McpOAuthError, validate_oauth_url
+
+        if not isinstance(definition, dict):
+            return False
+        if any(k in definition for k in _MCP_STDIO_KEYS):
+            return False
+        transport = definition.get("transport")
+        if transport is not None and (
+            not isinstance(transport, str)
+            or transport.lower() not in _MCP_REMOTE_TRANSPORTS
+        ):
+            return False
+        url = definition.get("url")
+        if not isinstance(url, str) or not url:
+            return False
+        try:
+            validate_oauth_url(url, label="MCP server URL", resolve_dns=False)
+        except McpOAuthError:
+            return False
+        return True
+
+    def _mcp_write_scope(request: "Request") -> str:
+        """What MCP writes this request's identity is allowed to perform."""
+        mcp_cfg = config.get("mcp") or {}
+        if isinstance(mcp_cfg, dict) and not mcp_cfg.get("rest_management", True):
+            return "none"
+        if not _api_token:
+            return "all"
+        identity = getattr(request.state, "device_identity", None)
+        if identity is None:
+            return "none"
+        if identity.is_global:
+            return "all"
+        if identity.owner:
+            return "remote_https"
+        return "none"
+
+    def _mcp_write_allowed(
+        request: "Request", *, remote_https: bool = False
+    ) -> JSONResponse | None:
+        """None when this request may change the MCP server set; else the 4xx.
+
+        Local stdio servers (which spawn a host process) and plain-HTTP URL
+        servers require the global token. An owner device (e.g. Beacon paired
+        as owner on this Mac) may manage remote HTTPS URL servers only, since
+        connecting to a remote HTTPS MCP endpoint does not spawn a process on
+        this host. Scoped (non-owner) devices remain denied on every MCP write.
+        """
         mcp_cfg = config.get("mcp") or {}
         if isinstance(mcp_cfg, dict) and not mcp_cfg.get("rest_management", True):
             return JSONResponse(status_code=403, content={
                 "error": "MCP server management over REST is disabled "
                          "(mcp.rest_management: false) — define servers in "
                          "prometheus.yaml under mcp_servers"})
+        if not _api_token:
+            return None
         identity = getattr(request.state, "device_identity", None)
-        if _api_token and (identity is None or not identity.is_global):
+        if identity is None:
             return JSONResponse(status_code=401, content={
                 "error": "defining an MCP server starts a process on this "
                          "host; that requires the global token, not a device "
                          "token"})
-        return None
+        if identity.is_global:
+            return None
+        if remote_https and identity.owner:
+            return None
+        if identity.owner:
+            return JSONResponse(status_code=403, content={
+                "error": "defining a local or plain-HTTP MCP server starts a "
+                         "process or sends plaintext traffic on this host; "
+                         "that requires the global token, not a device token"})
+        return JSONResponse(status_code=401, content={
+            "error": "defining an MCP server starts a process on this "
+                     "host; that requires the global token, not a device "
+                     "token"})
 
     def _mcp_audit_spawn(request: "Request", name: str, definition: dict,
                          outcome: str) -> None:
@@ -3527,6 +3606,8 @@ def create_app(
             from prometheus.config.paths import get_data_dir
 
             identity = getattr(request.state, "device_identity", None)
+            raw_url = definition.get("url")
+            audit_url = raw_url.split("?", 1)[0] if isinstance(raw_url, str) else None
             AuditLogger(get_data_dir()).log(
                 tool_name="mcp.rest_define_server",
                 decision=AuditDecision.ALLOW,
@@ -3538,9 +3619,11 @@ def create_app(
                     "args": definition.get("args"),
                     "cwd": definition.get("cwd")
                            or definition.get("workingDirectory"),
-                    "url": definition.get("url"),
+                    "url": audit_url,
                     "env_names": sorted(definition.get("env") or {}),
                     "header_names": sorted(definition.get("headers") or {}),
+                    "is_global": bool(getattr(identity, "is_global", False)),
+                    "is_owner": bool(getattr(identity, "owner", False)),
                 },
                 user_id=getattr(identity, "id", None) or "global-token",
             )
@@ -3573,7 +3656,12 @@ def create_app(
                 decision=AuditDecision.ALLOW,
                 trust_level=0,
                 reason=f"MCP OAuth {action} for {name!r} → {outcome}",
-                tool_input={"name": name, "action": action},
+                tool_input={
+                    "name": name,
+                    "action": action,
+                    "is_global": bool(getattr(identity, "is_global", False)),
+                    "is_owner": bool(getattr(identity, "owner", False)),
+                },
                 user_id=getattr(identity, "id", None) or "global-token",
             )
         except Exception:  # noqa: BLE001 — an audit sink must not fail the route
@@ -3719,13 +3807,14 @@ def create_app(
         })
 
     @app.get("/api/mcp/servers")
-    async def get_mcp_servers():
+    async def get_mcp_servers(request: Request):
         cards = [
             await _mcp_server_card(name, definition, source, probe=True)
             for name, definition, source in _mcp_all_definitions()
         ]
         return {
             "wired": getattr(app.state, "mcp_runtime", None) is not None,
+            "write_scope": _mcp_write_scope(request),
             "servers": cards,
         }
 
@@ -3733,10 +3822,16 @@ def create_app(
     async def post_mcp_server(body: dict, request: Request):
         from prometheus.mcp.store import McpStoreError
 
-        if (err := _mcp_write_allowed(request)) is not None:
-            return err
         name = body.get("name")
         definition = {k: v for k, v in body.items() if k != "name"}
+        owner_remote_ok = (
+            _is_remote_https_mcp_definition(definition)
+            and definition.get("ssrf_guard", True) is True
+        )
+        if (err := _mcp_write_allowed(request, remote_https=owner_remote_ok)) is not None:
+            return err
+        if _is_owner_device_request(request):
+            definition["ssrf_guard"] = True
         if not isinstance(name, str) or not name:
             return JSONResponse(status_code=400,
                                 content={"error": "body needs a server name"})
@@ -3767,20 +3862,40 @@ def create_app(
     async def patch_mcp_server(name: str, body: dict, request: Request):
         from prometheus.mcp.store import McpStoreError
 
-        if (err := _mcp_write_allowed(request)) is not None:
+        if (err := _mcp_write_allowed(request, remote_https=True)) is not None:
             return err
         if name in _mcp_yaml_servers():
             return JSONResponse(status_code=409, content={
                 "error": f"{name!r} is config-managed (prometheus.yaml) — "
                          "edit it there"})
-        prev_def = _mcp_store().load().get(name)
+        is_owner_only = _is_owner_device_request(request)
+        if is_owner_only and "ssrf_guard" in body and body["ssrf_guard"] is not True:
+            err = _mcp_write_allowed(request, remote_https=False)
+            assert err is not None
+            return err
+        patch_body = {**body, "ssrf_guard": True} if is_owner_only else dict(body)
+        prev_holder: list[dict] = []
+
+        def _patch_guard(prev: dict, merged: dict) -> None:
+            prev_holder.append(prev)
+            allow_remote = (
+                _is_remote_https_mcp_definition(prev)
+                and not any(k in body for k in _MCP_STDIO_KEYS)
+                and _is_remote_https_mcp_definition(merged)
+            )
+            if (err := _mcp_write_allowed(request, remote_https=allow_remote)) is not None:
+                raise _McpOwnerScopeError(err)
+
         try:
-            merged = _mcp_store().patch(name, body)
+            merged = _mcp_store().patch(name, patch_body, guard=_patch_guard)
+        except _McpOwnerScopeError as exc:
+            return exc.response
         except KeyError:
             return JSONResponse(status_code=404,
                                 content={"error": f"unknown server {name!r}"})
         except McpStoreError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
+        prev_def = prev_holder[0] if prev_holder else None
         # Revoke OAuth tokens + pending PKCE flows whenever the server's URL changes (or ceases to be HTTP)
         # so stored tokens bound to the old origin can never be sent to a different endpoint.
         if prev_def is not None and prev_def.get("url") != merged.get("url"):
@@ -3810,13 +3925,24 @@ def create_app(
 
     @app.delete("/api/mcp/servers/{name}")
     async def delete_mcp_server(name: str, request: Request):
-        if (err := _mcp_write_allowed(request)) is not None:
+        if (err := _mcp_write_allowed(request, remote_https=True)) is not None:
             return err
         if name in _mcp_yaml_servers():
             return JSONResponse(status_code=409, content={
                 "error": f"{name!r} is config-managed (prometheus.yaml) — "
                          "edit it there"})
-        if not _mcp_store().delete(name):
+
+        def _delete_guard(prev: dict) -> None:
+            if (err := _mcp_write_allowed(
+                request, remote_https=_is_remote_https_mcp_definition(prev)
+            )) is not None:
+                raise _McpOwnerScopeError(err)
+
+        try:
+            deleted = _mcp_store().delete(name, guard=_delete_guard)
+        except _McpOwnerScopeError as exc:
+            return exc.response
+        if not deleted:
             return JSONResponse(status_code=404,
                                 content={"error": f"unknown server {name!r}"})
         await _mcp_oauth_manager().revoke_with_provider(name)
@@ -3836,12 +3962,16 @@ def create_app(
     async def post_mcp_oauth_start(name: str, body: dict, request: Request):
         from prometheus.mcp.oauth import McpOAuthError
 
-        if (err := _mcp_write_allowed(request)) is not None:
+        if (err := _mcp_write_allowed(request, remote_https=True)) is not None:
             return err
         found = _mcp_find_definition(name)
         if found is None:
             return JSONResponse(status_code=404, content={"error": f"unknown server {name!r}"})
         definition, _source = found
+        if (err := _mcp_write_allowed(
+            request, remote_https=_is_remote_https_mcp_definition(definition)
+        )) is not None:
+            return err
         url = definition.get("url")
         if not isinstance(url, str) or not url:
             return JSONResponse(
@@ -3877,12 +4007,16 @@ def create_app(
     async def post_mcp_oauth_complete(name: str, body: dict, request: Request):
         from prometheus.mcp.oauth import McpOAuthError
 
-        if (err := _mcp_write_allowed(request)) is not None:
+        if (err := _mcp_write_allowed(request, remote_https=True)) is not None:
             return err
         found = _mcp_find_definition(name)
         if found is None:
             return JSONResponse(status_code=404, content={"error": f"unknown server {name!r}"})
         definition, source = found
+        if (err := _mcp_write_allowed(
+            request, remote_https=_is_remote_https_mcp_definition(definition)
+        )) is not None:
+            return err
         code = body.get("code")
         state = body.get("state")
         if not isinstance(code, str) or not isinstance(state, str):
@@ -3903,12 +4037,16 @@ def create_app(
 
     @app.delete("/api/mcp/servers/{name}/oauth")
     async def delete_mcp_oauth(name: str, request: Request):
-        if (err := _mcp_write_allowed(request)) is not None:
+        if (err := _mcp_write_allowed(request, remote_https=True)) is not None:
             return err
         found = _mcp_find_definition(name)
         if found is None:
             return JSONResponse(status_code=404, content={"error": f"unknown server {name!r}"})
         definition, source = found
+        if (err := _mcp_write_allowed(
+            request, remote_https=_is_remote_https_mcp_definition(definition)
+        )) is not None:
+            return err
         rev = await _mcp_oauth_manager().revoke_with_provider(name)
         applies = "live"
         if definition.get("enabled", True):
