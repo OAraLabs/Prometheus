@@ -569,6 +569,16 @@ def names_a_present_person(session_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+#: Start of the reason for a hit on the operator's own ``denied_commands`` list. The operator chose those words, so
+#: the model is shown the (capped) reason; every other floor refusal is a safety check and is not.
+DENY_LIST_PREFIX = "Command matches deny list entry:"
+
+
+def _is_safety_floor(reason: str) -> bool:
+    """True for an always-blocked floor refusal (a blocked pattern, an rm of a protected root), not a deny-list hit."""
+    return not reason.startswith(DENY_LIST_PREFIX)
+
+
 @dataclass(frozen=True)
 class PermissionDecision:
     """Result of a permission evaluation.
@@ -583,6 +593,10 @@ class PermissionDecision:
     reason: str
     action: str  # "ALLOW" | "DENY" | "APPROVE"
     trust_level: TrustLevel = TrustLevel.AUTO
+    #: Set by a SAFETY check (exfiltration, the always-blocked floor, the network/install approval patterns). The
+    #: model is then told only that a safety check stopped the call: the detail would teach an injected instruction
+    #: which spelling to avoid. The full reason still goes to the audit log, telemetry and the approval card.
+    safety: bool = False
 
     @classmethod
     def allow(cls, reason: str = "", level: TrustLevel = TrustLevel.AUTO) -> PermissionDecision:
@@ -590,14 +604,14 @@ class PermissionDecision:
                    action="ALLOW", trust_level=level)
 
     @classmethod
-    def approve(cls, reason: str = "") -> PermissionDecision:
+    def approve(cls, reason: str = "", *, safety: bool = False) -> PermissionDecision:
         return cls(allowed=False, requires_confirmation=True, reason=reason,
-                   action="APPROVE", trust_level=TrustLevel.APPROVE)
+                   action="APPROVE", trust_level=TrustLevel.APPROVE, safety=safety)
 
     @classmethod
-    def deny(cls, reason: str) -> PermissionDecision:
+    def deny(cls, reason: str, *, safety: bool = False) -> PermissionDecision:
         return cls(allowed=False, requires_confirmation=False, reason=reason,
-                   action="DENY", trust_level=TrustLevel.BLOCKED)
+                   action="DENY", trust_level=TrustLevel.BLOCKED, safety=safety)
 
 
 # ---------------------------------------------------------------------------
@@ -1661,14 +1675,14 @@ class SecurityGate:
             if exfil_match and (not is_user or self._mode == PermissionMode.AUTONOMOUS):
                 reason = f"Exfiltration blocked: {exfil_match.reason}"
                 self._audit_log(tool_name, AuditDecision.DENY, reason, command)
-                return PermissionDecision.deny(reason)
+                return PermissionDecision.deny(reason, safety=True)
             if exfil_match:
                 # The floor first: an always-blocked pattern or a denied_commands entry in the same line is refused,
                 # as it would be without the upload (appending an upload must never make a refused command askable).
                 floor = self._check_blocked_command(command)
                 if floor:
                     self._audit_log(tool_name, AuditDecision.DENY, floor, command)
-                    return PermissionDecision.deny(floor)
+                    return PermissionDecision.deny(floor, safety=_is_safety_floor(floor))
                 from prometheus.permissions.audit import AuditLogger
                 from prometheus.permissions.exfiltration import (
                     SENSITIVE_UPLOAD_PREFIX,
@@ -1706,7 +1720,7 @@ class SecurityGate:
                 # no lasting scope. A grant could never cover this check (it runs before grants), and offering
                 # /remember for it would be consent under a false description.
                 self._remember_approve_target(reason, file_path=None, command=None)
-                return PermissionDecision.approve(reason)
+                return PermissionDecision.approve(reason, safety=True)
 
         # AUTONOMOUS mode: suppress the APPROVAL tiers — never the FLOOR.
         #
@@ -1785,7 +1799,7 @@ class SecurityGate:
             if command and self._is_always_blocked(command):
                 reason = f"Blocked command pattern: {command!r}"
                 self._audit_log(tool_name, AuditDecision.DENY, reason, command)
-                return PermissionDecision.deny(reason)
+                return PermissionDecision.deny(reason, safety=True)
             if file_path:
                 reason = self._check_denied_path(file_path)
                 if reason:
@@ -1799,7 +1813,7 @@ class SecurityGate:
             reason = self._check_blocked_command(command)
             if reason:
                 self._audit_log(tool_name, AuditDecision.DENY, reason, command)
-                return PermissionDecision.deny(reason)
+                return PermissionDecision.deny(reason, safety=_is_safety_floor(reason))
 
         # --- Check denied_paths (both origins) ---
         if file_path:
@@ -2021,7 +2035,7 @@ class SecurityGate:
                     reason = f"Command requires approval: {command!r}"
                     self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command)
                     self._remember_approve_target(reason, file_path=None, command=command)
-                    return PermissionDecision.approve(reason)
+                    return PermissionDecision.approve(reason, safety=True)
 
         # --- LEVEL 2 / 3: allow ---
         level = TrustLevel.AUTO if not is_read_only else TrustLevel.AUTO
@@ -2478,7 +2492,7 @@ class SecurityGate:
             return reason
         for denied in self._denied_commands:
             if denied.lower() in command.lower():
-                return f"Command matches deny list entry: {denied!r}"
+                return f"{DENY_LIST_PREFIX} {denied!r}"
         return ""
 
     def _owner_critical_tools(self) -> tuple[str, ...]:
