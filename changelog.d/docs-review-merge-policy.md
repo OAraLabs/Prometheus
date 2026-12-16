@@ -1,1 +1,1 @@
-- Docs: add review and merge policy to `CONTRIBUTING.md`, add PR checklist template and `CODEOWNERS`, and remove internal agent-session findings note from `CONTRIBUTING.md`.
+- Docs: CONTRIBUTING.md now explains how changes are reviewed and merged, and pull requests open with a checklist.
