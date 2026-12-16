@@ -85,6 +85,18 @@ def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
 
 
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard IPv4/IPv6 literals AND legacy POSIX IPv4 shorthands (decimal, hex, octal, 127.1)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except OSError:
+        return None
+
+
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Reject non-public, loopback, private, link-local, metadata, CGNAT, NAT64, 6to4, and Teredo IPs."""
     if isinstance(ip_obj, ipaddress.IPv6Address):
@@ -171,10 +183,7 @@ def validate_oauth_url(
     if host == "localhost" or any(host.endswith(suf) for suf in _FORBIDDEN_HOST_SUFFIXES):
         raise McpOAuthError(f"{label} host {host!r} is not allowed for OAuth")
 
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
+    ip_obj = _parse_ip_literal(host)
 
     if ip_obj is not None:
         if _is_forbidden_ip(ip_obj):
@@ -328,10 +337,7 @@ class _SsrfSafeNetworkBackend(httpcore.AsyncNetworkBackend):
         if not norm or norm == "localhost" or any(norm.endswith(s) for s in _FORBIDDEN_HOST_SUFFIXES):
             raise httpcore.ConnectError(f"OAuth connection to host {host!r} is forbidden")
 
-        try:
-            literal_ip = ipaddress.ip_address(norm)
-        except ValueError:
-            literal_ip = None
+        literal_ip = _parse_ip_literal(norm)
 
         if literal_ip is not None:
             if _is_forbidden_ip(literal_ip):

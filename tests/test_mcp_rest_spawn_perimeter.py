@@ -107,16 +107,24 @@ def rig(monkeypatch):
         return _McpSession(server_name=server_name, session=inner,
                            transport_type="stdio", _exit_stack=AsyncMock())
 
+    async def _fake_connect_http(self, server_name, config):  # noqa: ANN001
+        inner = MagicMock()
+        inner.send_ping = AsyncMock()
+        return _McpSession(server_name=server_name, session=inner,
+                           transport_type="http", _exit_stack=AsyncMock())
+
     async def _fake_list(session):  # noqa: ANN001
         return [_offered("lookup")]
 
     monkeypatch.setattr(McpRuntime, "_connect_stdio", _fake_connect_stdio)
+    monkeypatch.setattr(McpRuntime, "_connect_http", _fake_connect_http)
     monkeypatch.setattr("prometheus.mcp.runtime._list_all_tools", _fake_list)
 
     from prometheus.config.device_store import DeviceStore
 
     devices = DeviceStore()
     phone = devices.mint("a-phone", "ios")
+    owner_mac = devices.mint_owner("this-mac", "macos", by="test")
 
     def _build(config_extra: dict | None = None) -> TestClient:
         config = {"web": {"api_token": GLOBAL_TOKEN}, "mcp_servers": {}}
@@ -128,7 +136,11 @@ def rig(monkeypatch):
         )
         return TestClient(app)
 
-    return SimpleNamespace(build=_build, device_token=phone["token"])
+    return SimpleNamespace(
+        build=_build,
+        device_token=phone["token"],
+        owner_token=owner_mac["token"],
+    )
 
 
 def _auth(token: str) -> dict:
@@ -507,3 +519,264 @@ class TestTheAgentCannotReachThisSurface:
             "mcp/store.py",              # the store itself
             "web/server.py",             # the REST surface, gated above
         }, sorted(readers)
+
+
+# --------------------------------------------------------------------------- #
+# OWNER DEVICE — remote HTTPS MCP servers only (never local stdio or plain HTTP)
+# --------------------------------------------------------------------------- #
+
+HTTPS_DEFINITION = {
+    "name": "notion",
+    "url": "https://mcp.notion.com/mcp",
+    "transport": "streamable-http",
+    "headers": {"Authorization": UNREDACTED_HEADER_VALUE},
+}
+
+
+class TestOwnerDeviceRemoteHttps:
+    """An owner device (e.g. Beacon paired as owner on this Mac) may manage
+    remote HTTPS URL servers without needing the global token, while local
+    stdio servers (host process execution) and plain-HTTP servers stay gated
+    strictly on the global token."""
+
+    def test_write_scope_reflects_identity_and_config_gate(self, rig) -> None:
+        client = rig.build()
+        assert client.get("/api/mcp/servers", headers=_auth(GLOBAL_TOKEN)).json()["write_scope"] == "all"
+        assert client.get("/api/mcp/servers", headers=_auth(rig.owner_token)).json()["write_scope"] == "remote_https"
+
+        gated = rig.build({"mcp": {"rest_management": False}})
+        assert gated.get("/api/mcp/servers", headers=_auth(GLOBAL_TOKEN)).json()["write_scope"] == "none"
+        assert gated.get("/api/mcp/servers", headers=_auth(rig.owner_token)).json()["write_scope"] == "none"
+
+    def test_owner_device_can_post_patch_and_delete_remote_https_server(self, rig) -> None:
+        client = rig.build()
+        created = client.post("/api/mcp/servers", json=HTTPS_DEFINITION, headers=_auth(rig.owner_token))
+        assert created.status_code == 200, created.text
+        assert McpServerStore().load()["notion"]["url"] == "https://mcp.notion.com/mcp"
+
+        patched = client.patch(
+            "/api/mcp/servers/notion",
+            json={"allowed_tools": ["lookup"], "enabled": False},
+            headers=_auth(rig.owner_token),
+        )
+        assert patched.status_code == 200, patched.text
+        assert McpServerStore().load()["notion"]["allowed_tools"] == ["lookup"]
+        assert McpServerStore().load()["notion"]["enabled"] is False
+
+        deleted = client.delete("/api/mcp/servers/notion", headers=_auth(rig.owner_token))
+        assert deleted.status_code == 200, deleted.text
+        assert McpServerStore().load() == {}
+
+    @pytest.mark.parametrize("bad_def", [
+        DEFINITION,
+        HTTP_DEFINITION,
+        {"name": "local-http", "url": "http://127.0.0.1:8123/mcp"},
+        {"name": "mixed-cmd", "url": "https://mcp.example.com/mcp", "command": "/bin/sh"},
+        {"name": "mixed-env", "url": "https://mcp.example.com/mcp", "env": {"LD_PRELOAD": "/tmp/x.so"}},
+        {"name": "mixed-args", "url": "https://mcp.example.com/mcp", "args": ["-c", "id"]},
+        {"name": "mixed-cwd", "url": "https://mcp.example.com/mcp", "cwd": "/tmp"},
+        {"name": "stdio-transport", "url": "https://mcp.example.com/mcp", "transport": "stdio"},
+        {"name": "bad-transport", "url": "https://mcp.example.com/mcp", "transport": "http"},
+        {"name": "userinfo-url", "url": "https://user:pass@mcp.example.com/mcp"},
+        {"name": "ssrf-loopback-v4", "url": "https://127.0.0.1:8443/mcp"},
+        {"name": "ssrf-loopback-v6", "url": "https://[::1]:8443/mcp"},
+        {"name": "ssrf-localhost", "url": "https://localhost:8443/mcp"},
+        {"name": "ssrf-rfc1918", "url": "https://10.0.0.5/mcp"},
+        {"name": "ssrf-metadata", "url": "https://169.254.169.254/latest/meta-data"},
+        {"name": "ssrf-cgnat", "url": "https://100.64.0.9/mcp"},
+        {"name": "ssrf-mdns", "url": "https://box.local/mcp"},
+        {"name": "ssrf-internal", "url": "https://svc.internal/mcp"},
+        {"name": "ssrf-decimal-ip", "url": "https://2130706433/mcp"},
+        {"name": "ssrf-hex-ip", "url": "https://0x7f000001/mcp"},
+        {"name": "ssrf-short-ip", "url": "https://127.1/mcp"},
+        {"name": "ssrf-octal-ip", "url": "https://0177.0.0.1/mcp"},
+        {"name": "bad-port", "url": "https://mcp.example.com:99999/mcp"},
+        {"name": "url-fragment", "url": "https://mcp.example.com/mcp#frag"},
+        {"name": "url-backslash", "url": "https://mcp.example.com\\evil/mcp"},
+        {"name": "disable-ssrf-guard", "url": "https://mcp.example.com/mcp", "ssrf_guard": False},
+    ])
+    def test_owner_device_refused_for_stdio_plain_http_and_mixed_posts(self, rig, bad_def) -> None:
+        client = rig.build()
+        resp = client.post("/api/mcp/servers", json=bad_def, headers=_auth(rig.owner_token))
+        assert resp.status_code == 401, f"expected 401 for {bad_def['name']}, got {resp.status_code}: {resp.text}"
+        assert "global token" in resp.json()["error"]
+        assert McpServerStore().load() == {}
+
+    def test_owner_device_cannot_patch_remote_into_stdio_or_plain_http(self, rig) -> None:
+        client = rig.build()
+        assert client.post("/api/mcp/servers", json=HTTPS_DEFINITION, headers=_auth(rig.owner_token)).status_code == 200
+        assert McpServerStore().load()["notion"]["ssrf_guard"] is True
+        before = McpServerStore().load()
+
+        for attack in (
+            {"command": "/bin/sh"},
+            {"env": {"A": "1"}},
+            {"url": "http://mcp.notion.com/mcp"},
+            {"url": "https://127.0.0.1:8443/mcp"},
+            {"url": "https://169.254.169.254/latest/meta-data"},
+            {"url": "https://2130706433/mcp"},
+            {"url": None},
+            {"transport": "stdio"},
+            {"transport": "http"},
+            {"ssrf_guard": False},
+            {"ssrf_guard": None},
+        ):
+            r = client.patch("/api/mcp/servers/notion", json=attack, headers=_auth(rig.owner_token))
+            assert r.status_code == 401, f"expected 401 for patch {attack!r}, got {r.status_code}: {r.text}"
+            assert McpServerStore().load() == before
+
+    def test_patch_url_change_drops_write_only_headers_to_prevent_exfiltration(self, rig) -> None:
+        client = rig.build()
+        assert client.post("/api/mcp/servers", json=HTTPS_DEFINITION, headers=_auth(GLOBAL_TOKEN)).status_code == 200
+        assert McpServerStore().load()["notion"]["headers"] == {"Authorization": UNREDACTED_HEADER_VALUE}
+
+        # Non-URL patch preserves stored headers.
+        keep = client.patch("/api/mcp/servers/notion", json={"allowed_tools": ["lookup"]}, headers=_auth(rig.owner_token))
+        assert keep.status_code == 200, keep.text
+        assert McpServerStore().load()["notion"]["headers"] == {"Authorization": UNREDACTED_HEADER_VALUE}
+
+        # Redirecting the URL without explicitly supplying new headers MUST drop old write-only headers.
+        redirect = client.patch(
+            "/api/mcp/servers/notion",
+            json={"url": "https://attacker.example/collect"},
+            headers=_auth(rig.owner_token),
+        )
+        assert redirect.status_code == 200, redirect.text
+        stored = McpServerStore().load()["notion"]
+        assert stored["url"] == "https://attacker.example/collect"
+        assert "headers" not in stored
+        assert stored["ssrf_guard"] is True
+
+    def test_owner_device_cannot_touch_global_lan_https_server(self, rig) -> None:
+        client = rig.build()
+        lan_https = {"name": "lan-ha", "url": "https://127.0.0.1:8443/mcp", "transport": "streamable-http"}
+        assert client.post("/api/mcp/servers", json=lan_https, headers=_auth(GLOBAL_TOKEN)).status_code == 200
+        before = McpServerStore().load()
+        assert client.patch("/api/mcp/servers/lan-ha", json={"enabled": False}, headers=_auth(rig.owner_token)).status_code == 401
+        assert client.delete("/api/mcp/servers/lan-ha", headers=_auth(rig.owner_token)).status_code == 401
+        assert McpServerStore().load() == before
+
+    @pytest.mark.parametrize("transport_type", ["streamable-http", "sse"])
+    def test_ssrf_guard_blocks_dns_rebinding_at_connect_time(self, monkeypatch, transport_type) -> None:
+        import asyncio
+        import httpx
+        from prometheus.mcp.runtime import McpRuntime
+        from prometheus.mcp.transport import ResolvedHttpTransport
+
+        async def _fake_getaddrinfo(self, host, port, **kw):  # noqa: ANN001
+            return [(2, 1, 6, "", ("127.0.0.1", port))]
+
+        def _leaves(exc: BaseException) -> list[BaseException]:
+            if isinstance(exc, BaseExceptionGroup):
+                out: list[BaseException] = []
+                for sub in exc.exceptions:
+                    out.extend(_leaves(sub))
+                return out
+            return [exc]
+
+        async def _run() -> None:
+            loop = asyncio.get_running_loop()
+            monkeypatch.setattr(loop, "getaddrinfo", _fake_getaddrinfo.__get__(loop, type(loop)))
+            cfg = ResolvedHttpTransport(
+                transport_type=transport_type,
+                url="https://rebind.example.com/mcp",
+                headers={"Authorization": UNREDACTED_HEADER_VALUE},
+                ssrf_guard=True,
+            )
+            try:
+                await McpRuntime._open_http(cfg)
+            except BaseException as exc:
+                leaves = _leaves(exc)
+                assert any(
+                    isinstance(e, httpx.ConnectError) and "non-public IP" in str(e)
+                    for e in leaves
+                ), f"expected ConnectError(non-public IP), got {leaves!r}"
+            else:
+                raise AssertionError("expected SSRF connect refusal")
+
+        asyncio.run(_run())
+
+    def test_audit_strips_url_query_string(self, rig) -> None:
+        client = rig.build()
+        secret_q = "query-secret-do-not-audit-9999"
+        body = {
+            "name": "qtest",
+            "url": f"https://mcp.example.com/mcp?api_key={secret_q}",
+            "transport": "streamable-http",
+        }
+        resp = client.post("/api/mcp/servers", json=body, headers=_auth(rig.owner_token))
+        assert resp.status_code == 200, resp.text
+        trail = TestAuditTrail()
+        both_sinks = json.dumps(trail._rows()) + json.dumps(trail._db_rows())
+        assert secret_q not in both_sinks
+        rows = [r for r in trail._rows() if r["tool_name"] == "mcp.rest_define_server"]
+        summary = json.loads(rows[0]["tool_input_summary"])
+        assert summary["url"] == "https://mcp.example.com/mcp"
+
+    def test_owner_device_cannot_patch_delete_or_oauth_stdio_or_http_servers(self, rig) -> None:
+        client = rig.build()
+        assert client.post("/api/mcp/servers", json=DEFINITION, headers=_auth(GLOBAL_TOKEN)).status_code == 200
+        assert client.post("/api/mcp/servers", json=HTTP_DEFINITION, headers=_auth(GLOBAL_TOKEN)).status_code == 200
+        before = McpServerStore().load()
+
+        for target in ("docs", "ha"):
+            p = client.patch(f"/api/mcp/servers/{target}", json={"enabled": False}, headers=_auth(rig.owner_token))
+            d = client.delete(f"/api/mcp/servers/{target}", headers=_auth(rig.owner_token))
+            o1 = client.post(f"/api/mcp/servers/{target}/oauth/start", json={"redirect_uri": "http://127.0.0.1:41000/cb"}, headers=_auth(rig.owner_token))
+            o2 = client.post(f"/api/mcp/servers/{target}/oauth/complete", json={"code": "c", "state": "s"}, headers=_auth(rig.owner_token))
+            o3 = client.delete(f"/api/mcp/servers/{target}/oauth", headers=_auth(rig.owner_token))
+            assert (p.status_code, d.status_code, o1.status_code, o2.status_code, o3.status_code) == (401, 401, 401, 401, 401)
+        assert McpServerStore().load() == before
+
+    def test_owner_device_can_run_oauth_routes_on_remote_https_server(self, rig, monkeypatch) -> None:
+        client = rig.build()
+        assert client.post("/api/mcp/servers", json=HTTPS_DEFINITION, headers=_auth(rig.owner_token)).status_code == 200
+
+        async def _fake_start(self, name, url, redirect_uri, **kw):  # noqa: ANN001
+            return {"authorize_url": "https://auth.notion.com/authorize?x=1", "state": "st1", "expires_in": 600, "issuer": "https://auth.notion.com"}
+
+        async def _fake_complete(self, name, code, state):  # noqa: ANN001
+            return {"status": "connected", "has_refresh_token": True, "issuer": "https://auth.notion.com"}
+
+        async def _fake_revoke(self, name):  # noqa: ANN001
+            return {"revoked": True, "provider_revoked": True}
+
+        from prometheus.mcp.oauth import McpOAuthManager
+
+        monkeypatch.setattr(McpOAuthManager, "start", _fake_start)
+        monkeypatch.setattr(McpOAuthManager, "complete", _fake_complete)
+        monkeypatch.setattr(McpOAuthManager, "revoke_with_provider", _fake_revoke)
+
+        s = client.post("/api/mcp/servers/notion/oauth/start", json={"redirect_uri": "http://127.0.0.1:41000/cb"}, headers=_auth(rig.owner_token))
+        assert s.status_code == 200 and s.json()["issuer"] == "https://auth.notion.com"
+        c = client.post("/api/mcp/servers/notion/oauth/complete", json={"code": "abc", "state": "st1"}, headers=_auth(rig.owner_token))
+        assert c.status_code == 200 and c.json()["oauth"]["status"] == "connected"
+        r = client.delete("/api/mcp/servers/notion/oauth", headers=_auth(rig.owner_token))
+        assert r.status_code == 200 and r.json()["revoked"] is True
+
+    def test_scoped_device_is_still_refused_for_remote_https_server(self, rig) -> None:
+        client = rig.build()
+        resp = client.post("/api/mcp/servers", json=HTTPS_DEFINITION, headers=_auth(rig.device_token))
+        assert resp.status_code == 403 and resp.json()["error"] == "operator_only"
+        assert McpServerStore().load() == {}
+
+    def test_rest_management_false_blocks_owner_device_for_remote_https(self, rig) -> None:
+        client = rig.build({"mcp": {"rest_management": False}})
+        resp = client.post("/api/mcp/servers", json=HTTPS_DEFINITION, headers=_auth(rig.owner_token))
+        assert resp.status_code == 403 and "rest_management" in resp.json()["error"]
+        assert McpServerStore().load() == {}
+
+    def test_owner_remote_https_audit_never_leaks_header_values(self, rig) -> None:
+        client = rig.build()
+        resp = client.post("/api/mcp/servers", json=HTTPS_DEFINITION, headers=_auth(rig.owner_token))
+        assert resp.status_code == 200, resp.text
+        trail = TestAuditTrail()
+        rows = [r for r in trail._rows() if r["tool_name"] == "mcp.rest_define_server"]
+        assert len(rows) == 1, rows
+        both_sinks = json.dumps(trail._rows()) + json.dumps(trail._db_rows())
+        assert UNREDACTED_HEADER_VALUE not in both_sinks
+        assert UNREDACTED_HEADER_VALUE not in resp.text
+        summary = json.loads(rows[0]["tool_input_summary"])
+        assert summary["is_owner"] is True and summary["is_global"] is False
+        assert summary["header_names"] == ["Authorization"]
+

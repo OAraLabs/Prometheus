@@ -393,7 +393,45 @@ class McpRuntime:
         stack = AsyncExitStack()
         timeout_s = config.timeout_ms / 1000
         try:
-            if config.transport_type == "streamable-http":
+            if config.ssrf_guard:
+                from prometheus.mcp.oauth import _SsrfSafeAsyncTransport
+
+                def _guarded_client_factory(
+                    headers: dict[str, str] | None = None,
+                    timeout: httpx.Timeout | None = None,
+                    auth: httpx.Auth | None = None,
+                ) -> httpx.AsyncClient:
+                    return httpx.AsyncClient(
+                        headers=headers,
+                        timeout=timeout or httpx.Timeout(timeout_s, read=300.0),
+                        auth=auth,
+                        follow_redirects=False,
+                        trust_env=False,
+                        transport=_SsrfSafeAsyncTransport(),
+                    )
+
+                if config.transport_type == "streamable-http":
+                    http_client = await stack.enter_async_context(
+                        _guarded_client_factory(
+                            headers=config.headers,
+                            timeout=httpx.Timeout(timeout_s, read=300.0),
+                            auth=auth,
+                        )
+                    )
+                    read_stream, write_stream, _session_id = await stack.enter_async_context(
+                        streamable_http_client(config.url, http_client=http_client)
+                    )
+                else:
+                    read_stream, write_stream = await stack.enter_async_context(
+                        sse_client(
+                            config.url,
+                            headers=config.headers,
+                            timeout=timeout_s,
+                            httpx_client_factory=_guarded_client_factory,
+                            auth=auth,
+                        )
+                    )
+            elif config.transport_type == "streamable-http":
                 # The SDK's own client factory (redirect and origin handling), with
                 # the stored headers (and OAuth auth adapter when signed in); the
                 # SDK's 300 s read timeout for the stream.
