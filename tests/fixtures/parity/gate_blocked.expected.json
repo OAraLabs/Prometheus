@@ -640,7 +640,8 @@
       "reason",
       "tool_input_summary",
       "user_id",
-      "session_id"
+      "session_id",
+      "safety"
      ],
      "rows": [
       [
@@ -652,7 +653,8 @@
        "Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'",
        "/etc/prometheus-parity.conf",
        null,
-       null
+       null,
+       0
       ],
       [
        2,
@@ -663,7 +665,8 @@
        "Command matches deny list entry: 'DROP TABLE'",
        "echo 'DROP TABLE parity_canary'",
        null,
-       null
+       null,
+       0
       ]
      ]
     }
@@ -674,6 +677,7 @@
     {
      "decision": "deny",
      "reason": "Path '/etc/prometheus-parity.conf' is under denied prefix '/etc'",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -685,6 +689,7 @@
     {
      "decision": "deny",
      "reason": "Command matches deny list entry: 'DROP TABLE'",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",

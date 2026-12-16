@@ -951,7 +951,8 @@
       "reason",
       "tool_input_summary",
       "user_id",
-      "session_id"
+      "session_id",
+      "safety"
      ],
      "rows": [
       [
@@ -963,7 +964,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ],
       [
        2,
@@ -974,7 +976,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ],
       [
        3,
@@ -985,7 +988,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ],
       [
        4,
@@ -996,7 +1000,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ]
      ]
     }
@@ -1007,6 +1012,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -1018,6 +1024,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -1029,6 +1036,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -1040,6 +1048,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",

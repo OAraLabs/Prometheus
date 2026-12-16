@@ -551,3 +551,103 @@ def test_an_older_audit_database_gains_the_safety_column(tmp_path: Path) -> None
     audit.log(tool_name="bash", decision=AuditDecision.DENY, trust_level=0, reason="new", safety=True)
     rows = {e.reason: e.safety for e in audit.query_recent(limit=10)}
     assert rows == {"old row": False, "new": True}
+
+
+def _old_schema_db(d: Path, reasons: tuple[str, ...]) -> None:
+    import sqlite3 as _sqlite3
+
+    d.mkdir()
+    with _sqlite3.connect(d / "audit.db") as conn:
+        conn.execute(
+            "CREATE TABLE permission_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp REAL NOT NULL, "
+            "tool_name TEXT NOT NULL, decision TEXT NOT NULL, trust_level INTEGER NOT NULL, reason TEXT, "
+            "tool_input_summary TEXT, user_id TEXT, session_id TEXT)"
+        )
+        # The indexes every shipped database already has (so a read-only one needs no write to open).
+        conn.execute("CREATE INDEX idx_audit_ts ON permission_audit(timestamp DESC)")
+        conn.execute("CREATE INDEX idx_audit_decision ON permission_audit(decision)")
+        conn.execute("CREATE INDEX idx_audit_tool ON permission_audit(tool_name)")
+        for n, reason in enumerate(reasons):
+            conn.execute(
+                "INSERT INTO permission_audit (timestamp, tool_name, decision, trust_level, reason) "
+                "VALUES (?, 'bash', 'deny', 0, ?)",
+                (float(n + 1), reason),
+            )
+
+
+def test_older_safety_rows_are_flagged_once_on_upgrade(tmp_path: Path) -> None:
+    from prometheus.permissions.audit import AuditLogger
+
+    d = tmp_path / "audit"
+    _old_schema_db(d, (
+        "Exfiltration blocked: Network command 'curl' accessing sensitive path '~/.ssh/'",
+        "Command requires approval: 'pip install requests'",
+        "Blocked: recursive rm aimed at a protected root — '/' resolves to /",
+        "Command matches deny list entry: 'DROP TABLE'",
+        "write_file targets path outside workspace: /x",
+    ))
+    flagged = {e.reason.split(":")[0]: e.safety for e in AuditLogger(d).query_recent(limit=10)}
+    assert flagged == {
+        "Exfiltration blocked": True,
+        "Command requires approval": True,
+        "Blocked": True,
+        "Command matches deny list entry": False,
+        "write_file targets path outside workspace": False,
+    }
+
+
+def test_a_read_only_older_database_still_opens_and_logs_nothing_lost(tmp_path: Path) -> None:
+    """The upgrade cannot add the column to a read-only database: the logger is still built, never raises."""
+    import os
+
+    from prometheus.permissions.audit import AuditDecision, AuditLogger
+
+    d = tmp_path / "audit"
+    _old_schema_db(d, ("old row",))
+    os.chmod(d / "audit.db", 0o444)
+    try:
+        audit = AuditLogger(d)
+        assert audit._has_safety is False
+        audit.log(tool_name="bash", decision=AuditDecision.DENY, trust_level=0, reason="new", safety=True)
+        assert [e.reason for e in audit.query_recent(limit=10)] == ["old row"]
+        assert '"reason": "new"' in (d / "permission_audit.jsonl").read_text()  # the JSONL line is still written
+    finally:
+        os.chmod(d / "audit.db", 0o644)
+
+
+def test_a_second_opener_after_the_column_exists_is_fine(tmp_path: Path) -> None:
+    """Two loggers on one older database (two processes starting after an upgrade): both build, both write flagged."""
+    from prometheus.permissions.audit import AuditDecision, AuditLogger
+
+    d = tmp_path / "audit"
+    _old_schema_db(d, ())
+    first, second = AuditLogger(d), AuditLogger(d)
+    second.log(tool_name="bash", decision=AuditDecision.DENY, trust_level=0, reason="a", safety=True)
+    first.log(tool_name="bash", decision=AuditDecision.DENY, trust_level=0, reason="b", safety=True)
+    assert all(e.safety for e in first.query_recent(limit=10))
+
+
+def test_losing_the_add_column_race_is_not_an_error(tmp_path: Path) -> None:
+    """The other opener added the column between our check and our ALTER: we report the column present."""
+    import sqlite3 as _sqlite3
+
+    from prometheus.permissions.audit import AuditLogger
+
+    d = tmp_path / "audit"
+    _old_schema_db(d, ())
+    with _sqlite3.connect(d / "audit.db") as conn:
+        conn.execute("ALTER TABLE permission_audit ADD COLUMN safety INTEGER NOT NULL DEFAULT 0")
+
+        class _Raced:
+            """A connection whose first table_info answer predates the other opener's ALTER."""
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def execute(self, sql, *args):  # noqa: ANN001, ANN202
+                if sql.startswith("PRAGMA table_info") and self.calls == 0:
+                    self.calls += 1
+                    return iter([(0, "id"), (1, "reason")])
+                return conn.execute(sql, *args)
+
+        assert AuditLogger._ensure_safety_column(_Raced()) is True  # type: ignore[arg-type]

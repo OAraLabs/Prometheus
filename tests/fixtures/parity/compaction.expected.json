@@ -897,7 +897,8 @@
       "reason",
       "tool_input_summary",
       "user_id",
-      "session_id"
+      "session_id",
+      "safety"
      ],
      "rows": []
     }
