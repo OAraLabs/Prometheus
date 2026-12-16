@@ -289,3 +289,116 @@ def test_bots_routes_r1_security_hardening(tmp_path: Path, monkeypatch: pytest.M
     assert any("curator" in k for k in reloaded_body["errors"])
 
     store.close()
+
+
+@pytest.mark.asyncio
+async def test_bots_routes_surface_last_run_after_completed_routine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/bots and GET /api/bots/{id} populate last_run_at, last_status, and last_routine
+    from BotRunner's run history after a routine completes (and reflect subsequent failures/manual runs)."""
+    pytest.importorskip("fastapi")
+    from datetime import datetime, timezone
+
+    from fastapi.testclient import TestClient
+
+    from prometheus.bots import BotRoutineScheduler, BotRunner, BotTurnExecution
+    from prometheus.web.server import create_app
+
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path / "config"))
+
+    bots_dir = tmp_path / "bots"
+    _write_bot_yaml(bots_dir, "reporter", exposure="internal", memory="isolated", deployment="light")
+    _write_bot_yaml(bots_dir, "idle-bot", exposure="internal", memory="isolated", deployment="light")
+
+    api_token = "test-bots-last-run-token-123456"
+    cfg: dict[str, object] = {
+        "web": {"api_token": api_token},
+        "gateway": {"cron_timezone": "America/New_York"},
+    }
+    app = create_app(cfg)
+    reg = BotRegistry(bots_dir=bots_dir, config=cfg, env={"ANTHROPIC_API_KEY": "sk-test"})
+    ledger = BotSpendLedger(tmp_path / "data" / "spend.db")
+
+    should_fail = False
+
+    async def _exec(_m, _sid: str, _prompt: str, _turns: int, _soul: str, **_kw):
+        if should_fail:
+            raise RuntimeError("upstream unavailable")
+        return BotTurnExecution(reply="digest ready", model="claude-sonnet-4-6")
+
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=ledger,
+        config_provider=lambda: cfg,
+        env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+        turn_executor=_exec,
+    )
+    sched = BotRoutineScheduler(runner)
+    app.state.bot_registry = reg
+    app.state.bot_spend_ledger = ledger
+    app.state.bot_runner = runner
+    app.state.bot_routine_scheduler = sched
+
+    client = TestClient(app)
+    hdr = {"Authorization": f"Bearer {api_token}"}
+
+    try:
+        # Before any run: last_run_at / last_status / last_routine are None for every bot.
+        r_before = client.get("/api/bots", headers=hdr)
+        assert r_before.status_code == 200
+        by_id = {b["id"]: b for b in r_before.json()["bots"]}
+        assert by_id["reporter"]["last_run_at"] is None
+        assert by_id["reporter"]["last_status"] is None
+        assert by_id["reporter"]["last_routine"] is None
+        assert by_id["idle-bot"]["last_run_at"] is None
+
+        # Complete a scheduled routine tick for reporter (09:00 EST == 14:00 UTC) while idle-bot
+        # has a later schedule so only reporter fires through BotRoutineScheduler.
+        idle_yaml = bots_dir / "idle-bot" / "bot.yaml"
+        idle_yaml.write_text(
+            idle_yaml.read_text(encoding="utf-8").replace('schedule: "0 9 * * *"', 'schedule: "0 18 * * *"'),
+            encoding="utf-8",
+        )
+        t_seed = datetime(2026, 12, 16, 13, 50, 0, tzinfo=timezone.utc)
+        t_fire = datetime(2026, 12, 16, 14, 0, 10, tzinfo=timezone.utc)
+        await sched.tick(now=t_seed, seed_only=True)
+        dispatched = await sched.tick(now=t_fire, wait=True)
+        assert len(dispatched) == 1
+        assert dispatched[0]["bot_id"] == "reporter"
+        assert dispatched[0]["status"] == "completed"
+
+        r_after = client.get("/api/bots", headers=hdr)
+        assert r_after.status_code == 200
+        by_id_after = {b["id"]: b for b in r_after.json()["bots"]}
+        assert by_id_after["reporter"]["last_run_at"] == pytest.approx(t_fire.timestamp())
+        assert by_id_after["reporter"]["last_status"] == "completed"
+        assert by_id_after["reporter"]["last_routine"] == "daily-digest"
+        assert by_id_after["idle-bot"]["last_run_at"] is None
+        assert by_id_after["idle-bot"]["last_status"] is None
+        assert by_id_after["idle-bot"]["last_routine"] is None
+
+        # Single-bot inspection endpoint surfaces the exact same last-run fields.
+        r_one = client.get("/api/bots/reporter", headers=hdr)
+        assert r_one.status_code == 200
+        bot_detail = r_one.json()["bot"]
+        assert bot_detail["last_run_at"] == pytest.approx(t_fire.timestamp())
+        assert bot_detail["last_status"] == "completed"
+        assert bot_detail["last_routine"] == "daily-digest"
+
+        # A subsequent failed routine run updates last_status to "failed" while keeping last_routine.
+        should_fail = True
+        t_fail = datetime(2026, 12, 17, 14, 0, 10, tzinfo=timezone.utc)
+        with pytest.raises(RuntimeError, match="upstream unavailable"):
+            await runner.run_routine("reporter", "daily-digest", now=t_fail.timestamp())
+
+        r_failed = client.get("/api/bots", headers=hdr)
+        assert r_failed.status_code == 200
+        rep_failed = next(b for b in r_failed.json()["bots"] if b["id"] == "reporter")
+        assert rep_failed["last_run_at"] == pytest.approx(t_fail.timestamp())
+        assert rep_failed["last_status"] == "failed"
+        assert rep_failed["last_routine"] == "daily-digest"
+    finally:
+        ledger.close()
