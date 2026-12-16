@@ -6,6 +6,31 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.3 (2026-12-16)
+
+### Before you upgrade
+
+- Bot routines now run on `gateway.cron_timezone` (default `America/New_York`), not UTC. If you moved a routine's schedule to make up for UTC, move it back when you upgrade, or it fires that many hours late.
+- Beacon's connector gallery for owner devices (Beacon 0.6.5) needs this version of the daemon.
+
+### Changes
+
+- MCP: owner devices (such as Beacon's one-click Mac pairing) can add, change, remove and sign in to MCP servers that are public remote `https://` URLs. Local `stdio` commands, plain `http://`, and loopback, LAN and other private addresses still need the main API key. `GET /api/mcp/servers` reports the caller's `write_scope` (`all`, `remote_https` or `none`). A server an owner device adds always connects through the SSRF guard (HTTPS, public addresses checked at connect time, no redirects), and changing a server's URL drops its stored headers unless new ones are given. `mcp.rest_management: false` still refuses everyone.
+- Computer use: normalize Unicode NFKD / format (`Cf`) / combining (`Mn`) / non-whitespace control (`Cc`) characters in high-consequence label checks and `cap_app_text`, fail closed on unresolved element tokens, and inspect enclosing dialog/alert ancestors (including nested layout containers and tokenless accessibility nodes) so generic buttons inside destructive confirmation dialogs always require approval.
+- Computer use: expand `RuleChooser` deterministic spoken-command grammar (polite conversational lead-ins when followed by a recognised action verb, `press key <key>` and two-word spoken key names, symmetric sequenced key folding, and NFKD/`Cf`/`Mn`/`Cc` label normalization) so natural voice commands resolve locally without falling through to ambiguous matching.
+- Web: `web.cors.allow_loopback_ports` (default `false`) lets a page served from a loopback port that
+  changes on each launch (`http(s)://127.0.0.1`, `localhost` or `[::1]` on any port) reach the API and
+  the WebSocket bridge, but only with a scoped device token and only on scoped-device routes. The main
+  API key, owner devices, upload-only and ACP credentials, and a daemon with auth off are refused
+  (`403`, or `4403` with no frames on the WebSocket). `/acp`, approvals (routes, push frames and feed
+  rows), uploads and operator-only routes are always refused to such a page. Listed
+  `web.cors.allowed_origins` and the daemon's own dashboard behave as before.
+- Bots: `BotRoutineScheduler` now evaluates bot routine cron schedules in `gateway.cron_timezone`
+  (default `America/New_York`, matching `CronScheduler`) instead of UTC, and `gateway.cron_timezone`
+  is documented in `config/prometheus.yaml.default`. Routines previously written for UTC will fire at
+  a different hour after upgrading.
+- Docs: CONTRIBUTING.md explains how changes are reviewed and merged, and pull requests open with a checklist; the README is refreshed for 0.10.2.
+
 ## 0.10.2 (2026-12-13)
 
 ### Before you upgrade

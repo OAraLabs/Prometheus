@@ -80,7 +80,13 @@ from prometheus.computer.driver import (
     DriverUnavailable,
     StaleSnapshot,
 )
-from prometheus.computer.types import Element, Observation, WindowCapture
+from prometheus.computer.types import (
+    ContextNode,
+    Element,
+    Observation,
+    WindowCapture,
+    is_content_or_document_role,
+)
 from prometheus.permissions.computer_schema import DELIVERY_BACKGROUND
 
 logger = logging.getLogger(__name__)
@@ -426,6 +432,7 @@ class CuaDriverAdapter:
             # Over the WHOLE walk, before the token filter above.
             web_content_seen=(
                 any(_is_web_or_document(e) for e in raw) if raw else None),
+            context_nodes=tuple(_context_node(e) for e in raw),
         )
 
     def capture(
@@ -708,6 +715,17 @@ def _window_capture(out: Any, target: str, app: str, pid: int,
         image_base64=data if isinstance(data, str) else None,
         image_width=_opt_int(getattr(out, "screenshot_width", None)),
         image_height=_opt_int(getattr(out, "screenshot_height", None)),
+    )
+
+
+def _context_node(e: Any) -> ContextNode:
+    role = str(getattr(e, "role", "") or "")
+    keep_label = not is_content_or_document_role(role)
+    return ContextNode(
+        element_index=int(getattr(e, "element_index", 0)),
+        role=role,
+        label=str(getattr(e, "label", "") or "") if keep_label else "",
+        parent_index=_opt_int(getattr(e, "parent_index", None)),
     )
 
 

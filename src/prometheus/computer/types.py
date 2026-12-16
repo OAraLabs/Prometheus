@@ -52,6 +52,36 @@ CONTENT_NAMED_ROLES: frozenset[str] = frozenset({
     "text box", "document text", "paragraph",
 })
 
+#: Editable or document/web roles whose accessible labels may carry arbitrary
+#: user/page content and must never be collected or descended into when
+#: scanning an enclosing dialog for confirmation prompt text.
+_DIALOG_SKIP_ROLES: frozenset[str] = CONTENT_NAMED_ROLES | frozenset({
+    "text", "entry", "password text", "embedded", "web area", "terminal",
+})
+
+
+def is_content_or_document_role(role: str) -> bool:
+    """True for editable, content-named, or document/web container roles."""
+    norm = str(role or "").strip().lower()
+    return norm in _DIALOG_SKIP_ROLES or "document" in norm
+
+
+@dataclass(frozen=True)
+class ContextNode:
+    """Minimal structural node from a window walk, tokenless nodes included.
+
+    ``Observation.elements`` holds only addressable (token-bearing) nodes, so a
+    tokenless enclosing dialog, intermediate layout container, or static prompt
+    label would otherwise be missing from parent chains. ``label`` is cleared
+    for content-named, editable, and document roles so document text is never
+    retained here.
+    """
+
+    element_index: int
+    role: str
+    label: str = ""
+    parent_index: int | None = None
+
 
 @dataclass(frozen=True)
 class Element:
@@ -84,7 +114,7 @@ class Element:
         Role first, then label: a chooser scanning ten candidates is looking
         for "the button" or "the text field" before it is looking for a name.
         """
-        if self.role.lower() in CONTENT_NAMED_ROLES:
+        if str(self.role or "").strip().lower() in CONTENT_NAMED_ROLES:
             return self.role.strip()
         label = f" {self.label!r}" if self.label else ""
         return f"{self.role}{label}".strip()
@@ -135,6 +165,10 @@ class Observation:
     #: the ``site`` consent term turns on (computer-use v1.1 §5.4). None means
     #: the driver returned no nodes to judge by: no evidence either way.
     web_content_seen: bool | None = None
+    #: Minimal structural snapshot of the whole walk (tokenless nodes included)
+    #: so consent can trace enclosing dialog/alert ancestors and nested prompt
+    #: labels even when containers or labels lack element tokens.
+    context_nodes: tuple[ContextNode, ...] = ()
 
     def element_by_index(self, index: int) -> Element | None:
         for el in self.elements:

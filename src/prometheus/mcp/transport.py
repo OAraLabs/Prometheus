@@ -50,6 +50,7 @@ class ResolvedHttpTransport:
     url: str = ""
     headers: dict[str, str] | None = None
     timeout_ms: int = DEFAULT_CONNECTION_TIMEOUT_MS
+    ssrf_guard: bool = False
 
     @property
     def description(self) -> str:
@@ -149,6 +150,7 @@ def resolve_http_config(
         url=url,
         headers=_coerce_string_dict(raw.get("headers")),
         timeout_ms=_coerce_timeout(raw),
+        ssrf_guard=bool(raw.get("ssrf_guard", False)),
     )
 
 
