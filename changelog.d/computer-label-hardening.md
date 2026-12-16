@@ -1,0 +1,1 @@
+- Computer use: normalize Unicode format (`Cf`) and NFKC compatibility characters in high-consequence label checks and `cap_app_text`, and inspect enclosing dialog/alert ancestor labels so generic buttons (like `OK` inside a destructive confirmation dialog) always require approval.

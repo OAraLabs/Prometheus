@@ -64,6 +64,7 @@ import datetime as _dt
 import logging
 import re
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping
@@ -100,7 +101,7 @@ from prometheus.computer.door import (
     TaskBusy,
 )
 from prometheus.computer.loop import VERB_FOR_TOOL_NAME, ComputerUseLoop
-from prometheus.computer.types import Observation
+from prometheus.computer.types import CONTENT_NAMED_ROLES, Observation
 #: PR 6b: the pre-capture tri-state, imported under local names so this module
 #: does not shadow its own `capture` verb.
 from prometheus.computer.thumbnails import (
@@ -151,6 +152,17 @@ HIGH_CONSEQUENCE: tuple[str, ...] = (
 
 _MENU_ROLES: frozenset[str] = frozenset({"menu", "menu item", "menu bar",
                                         "menubar", "menuitem"})
+
+#: Roles that wrap a confirmation dialog/alert. A plain "OK" or "Yes" button
+#: inside a dialog whose own label or prompt text carries a high-consequence
+#: word ("Delete account?") must ask just as if the button itself said Delete.
+_DIALOG_ROLES: frozenset[str] = frozenset({
+    "dialog", "alert", "alertdialog", "sheet", "option pane",
+    "confirmation", "file chooser",
+})
+_DIALOG_TEXT_ROLES: frozenset[str] = frozenset({
+    "label", "static text", "heading", "caption", "alert",
+})
 
 #: Verbs a binding never covers (payload or menu).
 _ALWAYS_ASK_VERBS: frozenset[str] = frozenset({"type_text", "set_value",
@@ -225,8 +237,21 @@ class TaskLimits:
         return out
 
 
+def _strip_format_chars(text: str) -> str:
+    """Drop Unicode Cf format characters (zero-width spaces/joiners, soft
+    hyphens, bidi overrides) so invisible characters cannot split a risky
+    word ('Se\\u200bnd' -> 'Send') or spoof approval prompts."""
+    return "".join(ch for ch in (text or "") if unicodedata.category(ch) != "Cf")
+
+
+def _is_dialog_role(role: str) -> bool:
+    r = (role or "").strip().lower()
+    return r in _DIALOG_ROLES or "dialog" in r or "alert" in r
+
+
 def _words(text: str) -> list[str]:
-    return [w for w in re.split(r"[^a-z0-9]+", (text or "").lower()) if w]
+    cleaned = unicodedata.normalize("NFKC", _strip_format_chars(text or "")).lower()
+    return [w for w in re.split(r"[^a-z0-9]+", cleaned) if w]
 
 
 def high_consequence(label: str) -> str | None:
@@ -239,7 +264,7 @@ def high_consequence(label: str) -> str | None:
 
 
 def cap_app_text(text: str, cap: int = APP_TEXT_CAP) -> str:
-    text = " ".join(str(text or "").split())
+    text = " ".join(_strip_format_chars(str(text or "")).split())
     return text if len(text) <= cap else text[: cap - 1] + "…"
 
 
@@ -394,6 +419,45 @@ class _SeeingDriver:
                 return el
         return None
 
+    def dialog_labels_for(self, arguments: Mapping[str, Any]) -> tuple[str, ...]:
+        """Labels of any enclosing dialog/alert ancestor (and its direct static
+        text children) for the target element in the remembered snapshot.
+
+        Used only by the high-consequence safety check so clicking a generic
+        'OK' / 'Yes' button inside a 'Delete account?' dialog always prompts.
+        Skips CONTENT_NAMED_ROLES so editable document text is never inspected.
+        """
+        obs = self._seen.get(str(arguments.get("snapshot_id") or ""))
+        token = arguments.get("element_token")
+        if obs is None or not token:
+            return ()
+        target = None
+        for el in obs.elements:
+            if el.element_token == token:
+                target = el
+                break
+        if target is None:
+            return ()
+        by_index = {el.element_index: el for el in obs.elements}
+        labels: list[str] = []
+        seen: set[int] = {target.element_index}
+        parent = target.parent_index
+        while parent is not None and parent not in seen:
+            seen.add(parent)
+            node = by_index.get(parent)
+            if node is None:
+                break
+            if _is_dialog_role(node.role):
+                if node.label and node.role.lower() not in CONTENT_NAMED_ROLES:
+                    labels.append(node.label)
+                for child in obs.elements:
+                    if (child.parent_index == node.element_index
+                            and child.label
+                            and child.role.lower() in _DIALOG_TEXT_ROLES):
+                        labels.append(child.label)
+            parent = node.parent_index
+        return tuple(labels)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._driver, name)
 
@@ -462,7 +526,7 @@ class SessionConsent:
 
         if (extent is not None and verb not in _ALWAYS_ASK_VERBS
                 and self._binding.covers(extent, arguments)
-                and not self._label_asks(element)):
+                and not self._label_asks(element, arguments)):
             self._runner._audit_binding(tool_name, self._binding, extent)
             self.consent = "binding"
             return True
@@ -507,12 +571,21 @@ class SessionConsent:
         self.consent = "prompt"
         return True
 
-    def _label_asks(self, element: Any) -> bool:
+    def _label_asks(self, element: Any,
+                    arguments: Mapping[str, Any] | None = None) -> bool:
         if element is None:
             return False
         if str(element.role or "").lower() in _MENU_ROLES:
             return True
-        return high_consequence(element.label or "") is not None
+        if high_consequence(element.label or "") is not None:
+            return True
+        if arguments is not None:
+            dialog_labels_fn = getattr(self._driver, "dialog_labels_for", None)
+            if callable(dialog_labels_fn):
+                for dlabel in dialog_labels_fn(arguments):
+                    if high_consequence(dlabel) is not None:
+                        return True
+        return False
 
     # ── before_act: the synchronous fence, no await before the dispatch ──
 
@@ -536,7 +609,7 @@ class SessionConsent:
                                      f"— refused rather than let through")
                 return False
             element = self._driver.element_for(arguments)
-            if self._label_asks(element) or high_consequence(label):
+            if self._label_asks(element, arguments) or high_consequence(label):
                 self.fence_reason = (
                     f"{cap_app_text(label)} always asks, and a remembered "
                     f"grant cannot ask — refused rather than let through")
