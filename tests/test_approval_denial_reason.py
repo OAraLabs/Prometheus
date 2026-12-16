@@ -486,3 +486,68 @@ def test_cron_refusal_carries_no_safety_detail(tmp_path: Path) -> None:
         assert allowed is False and "deny list" in reason
     finally:
         set_cron_security_gate(None)
+
+
+def test_audit_query_withholds_safety_reasons_from_the_model(tmp_path: Path) -> None:
+    """The model cannot read back through audit_query what the refused call's own result withheld. The audit store
+    keeps the full reason for the owner."""
+    from prometheus.permissions.audit import AuditLogger
+    from prometheus.tools.builtin.audit_query import AuditQueryTool
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    audit = AuditLogger(tmp_path / "audit")
+    gate = _real_gate(ws, audit_logger=audit, denied_commands=["DROP TABLE"])
+    reg = ToolRegistry()
+    bash = _Bash()
+    reg.register(bash)
+    reg.register(AuditQueryTool(audit))
+    ctx = LoopContext(
+        provider=None,
+        model="stub",
+        system_prompt="",
+        max_tokens=256,
+        tool_registry=reg,
+        permission_checker=gate,
+        cwd=ws,
+    )
+    for n, command in enumerate((_EXFIL, "rm -rf /", "pip install requests", "psql -c 'DROP TABLE x'")):
+        asyncio.run(_execute_tool_call(ctx, "bash", f"b{n}", {"command": command}))
+    assert bash.ran == []
+
+    for n, decision in enumerate(("deny", "all")):
+        out = asyncio.run(
+            _execute_tool_call(ctx, "audit_query", f"q{n}", {"decision": decision, "tool": "bash", "limit": 50})
+        )
+        assert out.is_error is False, out.content
+        assert _SAFETY_CHECK_TEXT in out.content
+        for leak in ("Exfiltration", "ssh", "curl", "recursive rm", "protected root", "pip install", "requires approval"):
+            assert leak not in out.content, (decision, leak, out.content)
+        assert "deny list" in out.content  # the owner's own list is not a safety check
+
+    stored = " ".join(e.reason for e in audit.query_recent(limit=50))
+    assert "Exfiltration blocked" in stored and "Command requires approval" in stored
+    assert sum(e.safety for e in audit.query_recent(limit=50)) == 3
+
+
+def test_an_older_audit_database_gains_the_safety_column(tmp_path: Path) -> None:
+    import sqlite3 as _sqlite3
+
+    from prometheus.permissions.audit import AuditDecision, AuditLogger
+
+    d = tmp_path / "audit"
+    d.mkdir()
+    with _sqlite3.connect(d / "audit.db") as conn:
+        conn.execute(
+            "CREATE TABLE permission_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp REAL NOT NULL, "
+            "tool_name TEXT NOT NULL, decision TEXT NOT NULL, trust_level INTEGER NOT NULL, reason TEXT, "
+            "tool_input_summary TEXT, user_id TEXT, session_id TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO permission_audit (timestamp, tool_name, decision, trust_level, reason) "
+            "VALUES (1.0, 'bash', 'deny', 0, 'old row')"
+        )
+    audit = AuditLogger(d)
+    audit.log(tool_name="bash", decision=AuditDecision.DENY, trust_level=0, reason="new", safety=True)
+    rows = {e.reason: e.safety for e in audit.query_recent(limit=10)}
+    assert rows == {"old row": False, "new": True}

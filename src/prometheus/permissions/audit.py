@@ -54,6 +54,9 @@ class AuditEntry:
     tool_input_summary: str = ""
     user_id: str | None = None
     session_id: str | None = None
+    #: The gate made this decision as a SAFETY check (``PermissionDecision.safety``). ``audit_query`` shows the
+    #: model only that a safety check fired, never this row's reason; the owner's own views keep the full text.
+    safety: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -416,6 +419,11 @@ class AuditLogger:
                     session_id TEXT
                 )
             """)
+            # Added after the table shipped: an older database gains the column here. Rows written before it
+            # read as not-safety (0), which is what they were recorded as.
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(permission_audit)")}
+            if "safety" not in cols:
+                conn.execute("ALTER TABLE permission_audit ADD COLUMN safety INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_ts ON permission_audit(timestamp DESC)"
             )
@@ -479,6 +487,7 @@ class AuditLogger:
         tool_input: dict | str | None = None,
         user_id: str | None = None,
         session_id: str | None = None,
+        safety: bool = False,
     ) -> AuditEntry:
         """Log a security decision to JSONL + SQLite + standard logger."""
         entry = AuditEntry(
@@ -505,6 +514,7 @@ class AuditLogger:
             tool_input_summary=self._summarize_input(tool_input),
             user_id=user_id,
             session_id=session_id,
+            safety=safety,
         )
 
         # Append to JSONL (append-only, crash-safe)
@@ -520,12 +530,12 @@ class AuditLogger:
                 conn.execute(
                     """INSERT INTO permission_audit
                        (timestamp, tool_name, decision, trust_level, reason,
-                        tool_input_summary, user_id, session_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        tool_input_summary, user_id, session_id, safety)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         entry.timestamp, entry.tool_name, entry.decision.value,
                         entry.trust_level, entry.reason, entry.tool_input_summary,
-                        entry.user_id, entry.session_id,
+                        entry.user_id, entry.session_id, int(entry.safety),
                     ),
                 )
         except sqlite3.Error as exc:
@@ -573,6 +583,7 @@ class AuditLogger:
                 tool_input_summary=row["tool_input_summary"] or "",
                 user_id=row["user_id"],
                 session_id=row["session_id"],
+                safety=bool(row["safety"]) if "safety" in row.keys() else False,
             )
             for row in rows
         ]

@@ -1548,17 +1548,21 @@ class SecurityGate:
         decision: AuditDecision,
         reason: str,
         tool_input: dict | str | None = None,
+        *,
+        safety: bool = False,
     ) -> None:
-        """Write to audit log if an AuditLogger is attached."""
+        """Write to audit log if an AuditLogger is attached. ``safety`` marks the row as a safety check's."""
         if self._audit is None:
             return
         trust_val = self._mode_trust_level()
+        kw: dict[str, Any] = {"safety": True} if safety else {}
         self._audit.log(
             tool_name=tool_name,
             decision=decision,
             trust_level=trust_val,
             reason=reason,
             tool_input=tool_input,
+            **kw,
         )
 
     # ------------------------------------------------------------------
@@ -1677,14 +1681,14 @@ class SecurityGate:
             exfil_match = self._exfil.check_command(command)
             if exfil_match and (not is_user or self._mode == PermissionMode.AUTONOMOUS):
                 reason = f"Exfiltration blocked: {exfil_match.reason}"
-                self._audit_log(tool_name, AuditDecision.DENY, reason, command)
+                self._audit_log(tool_name, AuditDecision.DENY, reason, command, safety=True)
                 return PermissionDecision.deny(reason, safety=True)
             if exfil_match:
                 # The floor first: an always-blocked pattern or a denied_commands entry in the same line is refused,
                 # as it would be without the upload (appending an upload must never make a refused command askable).
                 floor = self._check_blocked_command(command)
                 if floor:
-                    self._audit_log(tool_name, AuditDecision.DENY, floor, command)
+                    self._audit_log(tool_name, AuditDecision.DENY, floor, command, safety=_is_safety_floor(floor))
                     return PermissionDecision.deny(floor, safety=_is_safety_floor(floor))
                 from prometheus.permissions.audit import AuditLogger
                 from prometheus.permissions.exfiltration import (
@@ -1718,7 +1722,7 @@ class SecurityGate:
                     reason += ("\nWARNING: this request matches content the agent read (a tool result or a message "
                                "that is not yours), not something you asked for. Approve only if you meant to send "
                                "this file there.")
-                self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command)
+                self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command, safety=True)
                 # No command in the target: derive_grant then has no extent and mints nothing, so the prompt offers
                 # no lasting scope. A grant could never cover this check (it runs before grants), and offering
                 # /remember for it would be consent under a false description.
@@ -1801,7 +1805,7 @@ class SecurityGate:
         if self._mode == PermissionMode.AUTONOMOUS and not is_computer:
             if command and self._is_always_blocked(command):
                 reason = f"Blocked command pattern: {command!r}"
-                self._audit_log(tool_name, AuditDecision.DENY, reason, command)
+                self._audit_log(tool_name, AuditDecision.DENY, reason, command, safety=True)
                 return PermissionDecision.deny(reason, safety=True)
             if file_path:
                 reason = self._check_denied_path(file_path)
@@ -1815,7 +1819,7 @@ class SecurityGate:
         if command:
             reason = self._check_blocked_command(command)
             if reason:
-                self._audit_log(tool_name, AuditDecision.DENY, reason, command)
+                self._audit_log(tool_name, AuditDecision.DENY, reason, command, safety=_is_safety_floor(reason))
                 return PermissionDecision.deny(reason, safety=_is_safety_floor(reason))
 
         # --- Check denied_paths (both origins) ---
@@ -2036,7 +2040,7 @@ class SecurityGate:
             if self._is_approve_pattern(command):
                 if self._mode != PermissionMode.AUTONOMOUS:
                     reason = f"Command requires approval: {command!r}"
-                    self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command)
+                    self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command, safety=True)
                     self._remember_approve_target(reason, file_path=None, command=command)
                     return PermissionDecision.approve(reason, safety=True)
 
