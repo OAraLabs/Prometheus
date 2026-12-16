@@ -3576,7 +3576,7 @@ def create_app(
         if remote_https and identity.owner:
             return None
         if identity.owner:
-            return JSONResponse(status_code=403, content={
+            return JSONResponse(status_code=401, content={
                 "error": "defining a local or plain-HTTP MCP server starts a "
                          "process or sends plaintext traffic on this host; "
                          "that requires the global token, not a device token"})

@@ -598,7 +598,7 @@ class TestOwnerDeviceRemoteHttps:
     def test_owner_device_refused_for_stdio_plain_http_and_mixed_posts(self, rig, bad_def) -> None:
         client = rig.build()
         resp = client.post("/api/mcp/servers", json=bad_def, headers=_auth(rig.owner_token))
-        assert resp.status_code == 403, f"expected 403 for {bad_def['name']}, got {resp.status_code}: {resp.text}"
+        assert resp.status_code == 401, f"expected 401 for {bad_def['name']}, got {resp.status_code}: {resp.text}"
         assert "global token" in resp.json()["error"]
         assert McpServerStore().load() == {}
 
@@ -622,7 +622,7 @@ class TestOwnerDeviceRemoteHttps:
             {"ssrf_guard": None},
         ):
             r = client.patch("/api/mcp/servers/notion", json=attack, headers=_auth(rig.owner_token))
-            assert r.status_code == 403, f"expected 403 for patch {attack!r}, got {r.status_code}: {r.text}"
+            assert r.status_code == 401, f"expected 401 for patch {attack!r}, got {r.status_code}: {r.text}"
             assert McpServerStore().load() == before
 
     def test_patch_url_change_drops_write_only_headers_to_prevent_exfiltration(self, rig) -> None:
@@ -652,8 +652,8 @@ class TestOwnerDeviceRemoteHttps:
         lan_https = {"name": "lan-ha", "url": "https://127.0.0.1:8443/mcp", "transport": "streamable-http"}
         assert client.post("/api/mcp/servers", json=lan_https, headers=_auth(GLOBAL_TOKEN)).status_code == 200
         before = McpServerStore().load()
-        assert client.patch("/api/mcp/servers/lan-ha", json={"enabled": False}, headers=_auth(rig.owner_token)).status_code == 403
-        assert client.delete("/api/mcp/servers/lan-ha", headers=_auth(rig.owner_token)).status_code == 403
+        assert client.patch("/api/mcp/servers/lan-ha", json={"enabled": False}, headers=_auth(rig.owner_token)).status_code == 401
+        assert client.delete("/api/mcp/servers/lan-ha", headers=_auth(rig.owner_token)).status_code == 401
         assert McpServerStore().load() == before
 
     @pytest.mark.parametrize("transport_type", ["streamable-http", "sse"])
@@ -725,7 +725,7 @@ class TestOwnerDeviceRemoteHttps:
             o1 = client.post(f"/api/mcp/servers/{target}/oauth/start", json={"redirect_uri": "http://127.0.0.1:41000/cb"}, headers=_auth(rig.owner_token))
             o2 = client.post(f"/api/mcp/servers/{target}/oauth/complete", json={"code": "c", "state": "s"}, headers=_auth(rig.owner_token))
             o3 = client.delete(f"/api/mcp/servers/{target}/oauth", headers=_auth(rig.owner_token))
-            assert (p.status_code, d.status_code, o1.status_code, o2.status_code, o3.status_code) == (403, 403, 403, 403, 403)
+            assert (p.status_code, d.status_code, o1.status_code, o2.status_code, o3.status_code) == (401, 401, 401, 401, 401)
         assert McpServerStore().load() == before
 
     def test_owner_device_can_run_oauth_routes_on_remote_https_server(self, rig, monkeypatch) -> None:
