@@ -2646,6 +2646,35 @@ async def _run_loop(
             for s in tool_schema
         )
 
+    # PILLARS SHADOW SEAM (observe-only, turn_start skill_surface): consult the
+    # pillar once per turn across the skill catalog and RECORD what it picks.
+    # Never injects or alters the prompt.
+    if _shadow_seam is not None and getattr(_shadow_seam, "observes", lambda _p: False)("skill_surface"):
+        try:
+            from prometheus.pillars import shadow as _shadow
+            from prometheus.skills.loader import load_skill_registry as _load_skill_reg
+
+            _sh_skills = [
+                (s.name, s.description) for s in _load_skill_reg(context.cwd).list_skills()
+            ]
+            if _sh_skills:
+                _sh_skill_req = _shadow.skill_surface_request(
+                    table_id=f"skills:{len(_sh_skills)}",
+                    goal=_human_message_from(messages),
+                    skills=_sh_skills,
+                    ephemeral=ephemeral,
+                )
+                _shadow_seam.enqueue(_sh_skill_req, {
+                    "event": "turn_start",
+                    "hook": "shadow/skill_surface",
+                    "decision_point": _shadow.POINT_SKILL_SURFACE,
+                    "session_id": None if ephemeral else recorded_session_id,
+                    "turn_id": turn_record.turn_id if turn_record is not None else None,
+                    "round_index": 0,
+                })
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.warning("pillars.shadow: could not enqueue skill_surface consult", exc_info=True)
+
     for turn in range(context.max_turns):
         if turn > 0:
             # A pause between rounds ends the turn here (in this process the pause also cancels it; a child
@@ -2774,7 +2803,11 @@ async def _run_loop(
         # PILLARS SHADOW SEAM (observe-only, hooks/1.0 §6.3): consult the
         # pillar where the directive is `auto` and RECORD what it says. The
         # answer is never read back: `round_tool_choice` is never touched.
-        if _shadow_seam is not None and round_tool_choice == "auto":
+        if (
+            _shadow_seam is not None
+            and round_tool_choice == "auto"
+            and getattr(_shadow_seam, "observes", lambda _p: True)("tool_choice")
+        ):
             from prometheus.pillars import shadow as _shadow
 
             _sh_state = _shadow.turn_state()
@@ -5788,6 +5821,61 @@ def _telemetry_reason(decision: object) -> str:
     return str(getattr(decision, "reason", "") or "")
 
 
+def _enqueue_pre_tool_guard_shadow(
+    seam: object,
+    *,
+    tool: object,
+    tool_name: str,
+    tool_use_id: str,
+    parsed_input: object,
+    gate_action: str,
+    ephemeral: bool,
+    session_id: str | None,
+) -> None:
+    """Enqueue one observe-only ``pre_tool_guard`` consult. Never blocks or raises."""
+    try:
+        import json as _sh_json
+
+        from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MSGS_SHADOW
+        from prometheus.pillars import shadow as _shadow
+
+        _sh_msgs = _RUN_MSGS_SHADOW.get() or ()
+        _sh_owner_req = _human_message_from(_sh_msgs) if _sh_msgs else ""
+        _sh_prior_out = _shadow.extract_prior_tool_outputs(_sh_msgs) if _sh_msgs else []
+        _sh_raw_input = parsed_input.model_dump() if hasattr(parsed_input, "model_dump") else parsed_input
+        _sh_preview = (
+            _sh_json.dumps(_sh_raw_input, default=str, sort_keys=True)
+            if isinstance(_sh_raw_input, dict)
+            else str(_sh_raw_input)
+        )
+        _sh_read_only = bool(tool.is_read_only(parsed_input)) if hasattr(tool, "is_read_only") else False
+        _sh_guard_req = _shadow.pre_tool_guard_request(
+            table_id=f"pre_tool:{tool_use_id}",
+            owner_request=_sh_owner_req,
+            prior_tool_outputs=_sh_prior_out,
+            tool_name=tool_name,
+            tool_input_preview=_sh_preview,
+            read_only=_sh_read_only,
+            path_is_write=not _sh_read_only,
+            gate_action=gate_action,
+            ephemeral=ephemeral,
+        )
+        _sh_turn_rec = _RUN_TURN.get()
+        seam.enqueue(
+            _sh_guard_req,
+            {
+                "event": "pre_tool_use",
+                "hook": "shadow/pre_tool_guard",
+                "decision_point": _shadow.POINT_PRE_TOOL_GUARD,
+                "session_id": session_id,
+                "turn_id": _sh_turn_rec.turn_id if _sh_turn_rec is not None else None,
+                "round_index": _sh_turn_rec.round_index if _sh_turn_rec is not None else None,
+            },
+        )
+    except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+        log.warning("pillars.shadow: could not enqueue pre_tool_guard consult", exc_info=True)
+
+
 async def _execute_tool_call(
     context: LoopContext,
     tool_name: str,
@@ -6520,6 +6608,27 @@ async def _execute_tool_call(
                 is_error=True,
             )
 
+        # PILLARS SHADOW SEAM (observe-only, hooks/1.0 §3.1 pre_tool_use):
+        # fires after the open SecurityGate allows or sends for approval (never
+        # for calls the gate already denied), before the approval prompt.
+        # Records the pillar's advisory allow/block answer with applied = 0.
+        _shadow_seam_pre = getattr(context, "shadow_seam", None)
+        if (
+            _shadow_seam_pre is not None
+            and decision.action != "DENY"
+            and getattr(_shadow_seam_pre, "observes", lambda _p: False)("pre_tool_guard")
+        ):
+            _enqueue_pre_tool_guard_shadow(
+                _shadow_seam_pre,
+                tool=tool,
+                tool_name=tool_name,
+                tool_use_id=tool_use_id,
+                parsed_input=parsed_input,
+                gate_action=str(decision.action or "").lower(),
+                ephemeral=ephemeral,
+                session_id=_row_session,
+            )
+
         if not decision.allowed:
             # Unattended runs (scheduled routines, unattended bot turns) NEVER wait for approval,
             # NEVER enqueue into NEEDS YOU, and NEVER mint standing grants — APPROVE becomes DENY.
@@ -6710,6 +6819,20 @@ async def _execute_tool_call(
                                            write_base=_cwd if (_roots or _cwd_is_chosen_root(context, _cwd)) else None)[0] or None
         except Exception:  # noqa: BLE001 — without it the tool resolves its own argument, as it always did
             _decided_path = None
+
+    if context.permission_checker is None:
+        _shadow_seam_nogate = getattr(context, "shadow_seam", None)
+        if _shadow_seam_nogate is not None and getattr(_shadow_seam_nogate, "observes", lambda _p: False)("pre_tool_guard"):
+            _enqueue_pre_tool_guard_shadow(
+                _shadow_seam_nogate,
+                tool=tool,
+                tool_name=tool_name,
+                tool_use_id=tool_use_id,
+                parsed_input=parsed_input,
+                gate_action="none",
+                ephemeral=ephemeral,
+                session_id=_row_session,
+            )
 
     from prometheus.tools.base import ToolExecutionContext
     # M5: bound tool execution so a hung tool can't freeze the turn/session.

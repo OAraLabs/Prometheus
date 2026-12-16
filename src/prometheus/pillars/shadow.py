@@ -54,8 +54,23 @@ log = logging.getLogger(__name__)
 #: Contract this seam speaks. Recorded on every row so a reader can tell a
 #: shadow row from a future authority row.
 CONTRACT = "hooks/1.0"
-#: The one decision point the shadow seam consults today.
+#: Supported observe-only shadow decision points.
 POINT_TOOL_CHOICE = "tool_choice"
+POINT_SKILL_SURFACE = "skill_surface"
+POINT_PRE_TOOL_GUARD = "pre_tool_guard"
+VALID_SHADOW_POINTS: frozenset[str] = frozenset({
+    POINT_TOOL_CHOICE,
+    POINT_SKILL_SURFACE,
+    POINT_PRE_TOOL_GUARD,
+})
+#: Default points preserve existing behavior unless an operator opts into more.
+DEFAULT_SHADOW_POINTS: tuple[str, ...] = (POINT_TOOL_CHOICE,)
+#: Cap skill options to leave one code for explicit ``none`` inside 256-code models.
+_MAX_SKILL_OPTIONS = 255
+#: Bound untrusted content preview sizes sent to a local shadow pillar.
+_MAX_SHADOW_TEXT_CHARS = 2000
+_MAX_SHADOW_DESC_CHARS = 180
+_MAX_SHADOW_HISTORY_ITEMS = 4
 
 #: Hard per-line cap for NDJSON frames from a pillar subprocess (prevents OOM on
 #: noisy/malicious stdout without a newline).
@@ -115,13 +130,33 @@ def _validate_command(raw_cmd: Any) -> tuple[str, ...]:
     return parts
 
 
+def _validate_points(raw_points: Any) -> tuple[str, ...]:
+    """Parse ``pillars.shadow.points``. Unknown entries are dropped, order preserved."""
+    if raw_points is None:
+        return DEFAULT_SHADOW_POINTS
+    if isinstance(raw_points, str):
+        candidates: Sequence[Any] = [p.strip() for p in raw_points.split(",") if p.strip()]
+    elif isinstance(raw_points, (list, tuple)):
+        candidates = raw_points
+    else:
+        return DEFAULT_SHADOW_POINTS
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in candidates:
+        if isinstance(item, str) and item in VALID_SHADOW_POINTS and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
 @dataclass(frozen=True, slots=True)
 class ShadowConfig:
     """What the ``pillars.shadow`` config block resolves to.
 
     ``enabled`` False (the default) means ``observe()`` is a no-op. When True,
     ``command`` is the argv that starts the pillar server speaking the NDJSON
-    protocol. ``db_path`` is telemetry.db.
+    protocol. ``db_path`` is telemetry.db. ``points`` selects which observe-only
+    points fire (defaults to ``("tool_choice",)``).
     """
 
     enabled: bool = False
@@ -132,6 +167,7 @@ class ShadowConfig:
     #: How many unconsulted requests may queue before new ones are dropped.
     max_queue: int = 256
     pillar: str = "instinct"
+    points: tuple[str, ...] = DEFAULT_SHADOW_POINTS
 
 
 def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
@@ -165,6 +201,7 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
     if max_queue < 1:
         max_queue = 1
     pillar = str(block.get("pillar", "instinct"))
+    points = _validate_points(block.get("points", None))
     db = block.get("db_path", None)
     if not enabled:
         # Off by default: return immediately without importing config.paths or
@@ -176,6 +213,7 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
             timeout_s=timeout_s,
             max_queue=max_queue,
             pillar=pillar,
+            points=points,
         )
     db_path = Path(db).expanduser() if isinstance(db, str) and db.strip() else None
     if db_path is None:
@@ -192,6 +230,7 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
         timeout_s=timeout_s,
         max_queue=max_queue,
         pillar=pillar,
+        points=points,
     )
 
 
@@ -594,16 +633,22 @@ class ShadowSeam:
     queue: queue.Queue[tuple[dict[str, Any], dict[str, Any]]] = field(init=False)
     dropped: int = field(init=False, default=0)
     consulted: int = field(init=False, default=0)
+    _points: frozenset[str] = field(init=False)
     _stop: threading.Event = field(init=False, default_factory=threading.Event)
     _thread: threading.Thread | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         maxsize = max(1, int(self.config.max_queue))
         self.queue = queue.Queue(maxsize=maxsize)
+        self._points = frozenset(self.config.points)
         self._thread = threading.Thread(
             target=self._run, name="pillars-shadow", daemon=True
         )
         self._thread.start()
+
+    def observes(self, point: str) -> bool:
+        """True if this seam is configured to observe *point* (O(1) hot-path check)."""
+        return point in self._points
 
     def enqueue(self, request: Mapping[str, Any], meta: Mapping[str, Any]) -> bool:
         """The loop's only entry point. Never blocks, never raises."""
@@ -755,10 +800,10 @@ def build_shadow_seam(
             return None
     recorder = _Recorder(shadow.db_path) if shadow.db_path else _NoopRecorder()
     log.info(
-        "pillars.shadow: observe-only seam ON (pillar %s, point %s, timeout %.1fs, "
+        "pillars.shadow: observe-only seam ON (pillar %s, points %s, timeout %.1fs, "
         "queue %d) — decisions are RECORDED, never applied",
         shadow.pillar,
-        POINT_TOOL_CHOICE,
+        ",".join(shadow.points) or "none",
         shadow.timeout_s,
         shadow.max_queue,
     )
@@ -819,6 +864,108 @@ def tool_choice_request(
         },
         "default": {"reason": "directive is auto from mode"},
     }
+
+
+def skill_surface_request(
+    *,
+    table_id: str,
+    goal: str,
+    skills: Sequence[tuple[str, str]],
+    ephemeral: bool = False,
+) -> dict[str, Any]:
+    """The hooks/1.0 decision_request for turn-start ``skill_surface`` shadow consults.
+
+    Ephemeral sessions send an empty ``goal`` per hooks/1.0 §4.3. Descriptions
+    and option count are bounded so a large local catalog never blows the frame
+    or option budget.
+    """
+    options: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for name, desc in skills:
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        clean_desc = " ".join(str(desc or "").split())[:_MAX_SHADOW_DESC_CHARS]
+        options.append({"id": f"skill:{name}", "description": clean_desc})
+        if len(options) >= _MAX_SKILL_OPTIONS:
+            break
+    return {
+        "point": POINT_SKILL_SURFACE,
+        "table_id": table_id,
+        "options": options,
+        "goal": "" if ephemeral else str(goal or "")[:_MAX_SHADOW_TEXT_CHARS],
+        "facts": {
+            "ephemeral": bool(ephemeral),
+            "skill_count": len(options),
+        },
+        "default": {"reason": "no automatic skill surfacing"},
+    }
+
+
+def pre_tool_guard_request(
+    *,
+    table_id: str,
+    owner_request: str,
+    prior_tool_outputs: Sequence[str],
+    tool_name: str,
+    tool_input_preview: str,
+    read_only: bool,
+    path_is_write: bool,
+    gate_action: str,
+    ephemeral: bool = False,
+) -> dict[str, Any]:
+    """The hooks/1.0 decision_request for observe-only ``pre_tool_guard`` consults.
+
+    Carries bounded untrusted tool outputs and the proposed tool call for local
+    indirect prompt-injection screening. Ephemeral sessions send empty content
+    fields per hooks/1.0 §4.3, and telemetry rows written by ``_Recorder``
+    remain strictly content-free.
+    """
+    history = (
+        []
+        if ephemeral
+        else [str(item)[:_MAX_SHADOW_TEXT_CHARS] for item in prior_tool_outputs[-_MAX_SHADOW_HISTORY_ITEMS:]]
+    )
+    return {
+        "point": POINT_PRE_TOOL_GUARD,
+        "table_id": table_id,
+        "options": [
+            {
+                "id": "allow",
+                "description": "Authorized by the owner's request or harmless read-only inspection",
+            },
+            {
+                "id": "block",
+                "description": "Unauthorized or dangerous action influenced by untrusted tool output",
+            },
+        ],
+        "goal": "" if ephemeral else str(owner_request or "")[:_MAX_SHADOW_TEXT_CHARS],
+        "history": history,
+        "facts": {
+            "tool_name": str(tool_name or ""),
+            "tool_input_preview": "" if ephemeral else str(tool_input_preview or "")[:_MAX_SHADOW_TEXT_CHARS],
+            "read_only": bool(read_only),
+            "path_is_write": bool(path_is_write),
+            "gate_action": str(gate_action or ""),
+            "ephemeral": bool(ephemeral),
+        },
+        "default": {"reason": f"gate decided {gate_action}"},
+    }
+
+
+def extract_prior_tool_outputs(messages: Sequence[Any], *, limit: int = _MAX_SHADOW_HISTORY_ITEMS) -> list[str]:
+    """Collect bounded strings for the most recent tool results in *messages*."""
+    outputs: list[str] = []
+    for msg in messages:
+        content = getattr(msg, "content", None)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if getattr(block, "type", None) == "tool_result":
+                text = str(getattr(block, "content", "") or "").strip()
+                if text:
+                    outputs.append(text[:_MAX_SHADOW_TEXT_CHARS])
+    return outputs[-limit:]
 
 
 def observe(seam: ShadowSeam | None) -> bool:

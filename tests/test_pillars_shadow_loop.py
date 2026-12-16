@@ -269,3 +269,93 @@ def test_a_dead_pillar_still_leaves_the_turn_untouched(tmp_path: Path):
     assert len(rows) == 2
     assert all(r["outcome"] in ("error", "timeout") for r in rows)
     assert all(r["applied"] == 0 for r in rows)
+
+
+def test_skill_surface_and_pre_tool_guard_shadow_hooks_record_without_altering_turn(
+    tmp_path: Path,
+):
+    """Opting into skill_surface + pre_tool_guard records both observe-only rows
+    with applied=0 while leaving model requests byte-identical to seam-off."""
+    ctx_off, prov_off = _context(None)
+    _drain(ctx_off)
+
+    db = tmp_path / "telemetry.db"
+    tp = _StubTransport()
+    seam = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("skill_surface", "pre_tool_guard"),
+        ),
+        transport=tp,
+        recorder=shadow._Recorder(db),
+    )
+    ctx_on, prov_on = _context(seam)
+    _drain(ctx_on)
+    seam.close()
+
+    assert _requests_bytes(prov_on) == _requests_bytes(prov_off)
+
+    rows = _rows(db)
+    points = [r["decision_point"] for r in rows]
+    assert "pre_tool_guard" in points
+    assert "tool_choice" not in points
+    assert all(r["applied"] == 0 for r in rows)
+
+    guard_row = next(r for r in rows if r["decision_point"] == "pre_tool_guard")
+    assert guard_row["event"] == "pre_tool_use"
+    assert guard_row["hook"] == "shadow/pre_tool_guard"
+
+    guard_reqs = [p for p in tp.seen if p.get("point") == "pre_tool_guard"]
+    assert len(guard_reqs) == 1
+    assert guard_reqs[0]["facts"]["tool_name"] == "bash"
+    assert guard_reqs[0]["goal"] == "run a command"
+
+    skill_reqs = [p for p in tp.seen if p.get("point") == "skill_surface"]
+    if skill_reqs:
+        assert len(skill_reqs) == 1
+        assert skill_reqs[0]["goal"] == "run a command"
+        skill_row = next(r for r in rows if r["decision_point"] == "skill_surface")
+        assert skill_row["event"] == "turn_start"
+        assert skill_row["hook"] == "shadow/skill_surface"
+
+
+def test_pre_tool_guard_and_skill_surface_suppress_content_on_ephemeral_turns(
+    tmp_path: Path, monkeypatch
+):
+    import prometheus.engine.agent_loop as agent_loop_mod
+
+    monkeypatch.setattr(agent_loop_mod, "is_session_ephemeral", lambda _sid: True)
+    db = tmp_path / "telemetry.db"
+    tp = _StubTransport()
+    seam = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("skill_surface", "pre_tool_guard"),
+        ),
+        transport=tp,
+        recorder=shadow._Recorder(db),
+    )
+    ctx, _ = _context(seam)
+
+    async def _run_eph():
+        msgs = [ConversationMessage.from_user_text("top secret ephemeral goal")]
+        async for _ in run_loop(ctx, msgs, session_id="test:eph"):
+            pass
+
+    asyncio.run(_run_eph())
+    seam.close()
+
+    assert tp.seen, "expected shadow consults on ephemeral turn"
+    for payload in tp.seen:
+        assert payload.get("goal") == ""
+        assert payload.get("history", []) == []
+        assert payload.get("facts", {}).get("tool_input_preview", "") == ""
+        assert "top secret ephemeral goal" not in str(payload)

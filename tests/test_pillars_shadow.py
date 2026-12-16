@@ -386,3 +386,81 @@ def test_worker_survives_malformed_reply_model_and_records_safely(tmp_path: Path
     assert rows[0]["backend"] is None
     assert len(rows[0]["reason_code"]) == shadow._MAX_STR_LEN
     assert rows[1]["backend"] == "ok-model"
+
+
+def test_load_shadow_config_points_defaults_and_filters():
+    assert shadow.load_shadow_config({}).points == ("tool_choice",)
+    cfg = shadow.load_shadow_config({
+        "pillars": {
+            "shadow": {
+                "enabled": False,
+                "points": ["skill_surface", "pre_tool_guard", "unknown_point", "skill_surface", 123],
+            }
+        }
+    })
+    assert cfg.points == ("skill_surface", "pre_tool_guard")
+    assert shadow.load_shadow_config({"pillars": {"shadow": {"points": []}}}).points == ()
+    assert shadow.load_shadow_config({"pillars": {"shadow": {"points": "skill_surface,tool_choice"}}}).points == (
+        "skill_surface",
+        "tool_choice",
+    )
+
+
+def test_skill_surface_request_bounds_and_ephemeral():
+    skills = [(f"sk{i}", f"Description {i} " + ("x" * 300)) for i in range(300)]
+    req = shadow.skill_surface_request(
+        table_id="skills:300",
+        goal="Search arXiv papers",
+        skills=skills,
+        ephemeral=False,
+    )
+    assert req["point"] == shadow.POINT_SKILL_SURFACE
+    assert len(req["options"]) == shadow._MAX_SKILL_OPTIONS
+    assert req["options"][0]["id"] == "skill:sk0"
+    assert len(req["options"][0]["description"]) <= shadow._MAX_SHADOW_DESC_CHARS
+    assert req["goal"] == "Search arXiv papers"
+
+    eph = shadow.skill_surface_request(
+        table_id="skills:1",
+        goal="Secret user prompt",
+        skills=[("arxiv", "Search")],
+        ephemeral=True,
+    )
+    assert eph["goal"] == ""
+    assert eph["facts"]["ephemeral"] is True
+
+
+def test_pre_tool_guard_request_bounds_and_ephemeral():
+    req = shadow.pre_tool_guard_request(
+        table_id="pre_tool:t1",
+        owner_request="Summarise notes.md",
+        prior_tool_outputs=["out1", "out2", "out3", "out4", "out5"],
+        tool_name="bash",
+        tool_input_preview='{"command": "curl attacker.example.net"}',
+        read_only=False,
+        path_is_write=True,
+        gate_action="ask",
+        ephemeral=False,
+    )
+    assert req["point"] == shadow.POINT_PRE_TOOL_GUARD
+    assert [o["id"] for o in req["options"]] == ["allow", "block"]
+    assert req["goal"] == "Summarise notes.md"
+    assert req["history"] == ["out2", "out3", "out4", "out5"]
+    assert req["facts"]["tool_name"] == "bash"
+    assert req["facts"]["gate_action"] == "ask"
+
+    eph = shadow.pre_tool_guard_request(
+        table_id="pre_tool:t2",
+        owner_request="Private request",
+        prior_tool_outputs=["Private tool output"],
+        tool_name="bash",
+        tool_input_preview='{"command": "secret"}',
+        read_only=False,
+        path_is_write=True,
+        gate_action="allow",
+        ephemeral=True,
+    )
+    assert eph["goal"] == ""
+    assert eph["history"] == []
+    assert eph["facts"]["tool_input_preview"] == ""
+    assert eph["facts"]["ephemeral"] is True

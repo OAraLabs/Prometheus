@@ -1,0 +1,1 @@
+- **Pillar shadow seam (`pillars.shadow.points`):** adds opt-in observe-only `skill_surface` (`turn_start`) and `pre_tool_guard` (`pre_tool_use`) shadow consults beside `tool_choice`. Off by default (`pillars.shadow.enabled: false`; `points` defaults to `[tool_choice]`); answers are recorded in `hook_calls` with `applied = 0` and never alter turns or tool approvals.
