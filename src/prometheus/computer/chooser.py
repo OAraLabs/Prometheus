@@ -76,18 +76,18 @@ KIND_CLICK, KIND_KEY, KIND_SET = "click", "key", "set"
 
 #: The goal's leading verb → the kind it asks for. ``press``/``hit`` are
 #: special: ``press tab`` is a key, ``press send`` is a button (a click).
-#: ``open``/``toggle`` act as click verbs only when followed by a target
-#: (``open preferences`` clicks "Preferences", while bare ``open`` still
-#: matches a button literally named "Open").
+#: Gesture verbs only — words like ``open``, ``check``, ``uncheck``, and
+#: ``toggle`` stay in the goal words so they still disambiguate sibling UI
+#: labels ("Open file" vs "Close file", "Check all" vs "Uncheck all").
 _PRESS_VERBS = frozenset({"press", "hit", "push"})
 _CLICK_VERBS = frozenset({"click", "tap", "select", "choose", "pick"})
-_OBJECT_CLICK_VERBS = frozenset({"open", "toggle", "check", "uncheck"})
 _SET_VERBS = frozenset({"type", "fill", "set", "write", "input"})
+_ACTION_VERBS = _PRESS_VERBS | _CLICK_VERBS | _SET_VERBS
 
-#: Polite or conversational spoken lead-ins stripped before the action verb so
-#: voice-transcribed goals ("hey, can you press tab", "go ahead and click save")
-#: still resolve deterministically in <1 ms instead of falling through to
-#: ``kind=None`` (and risking a match against "New tab").
+#: Polite or conversational spoken lead-ins stripped ONLY when a recognised
+#: action verb immediately follows, so voice-transcribed goals ("hey, can you
+#: press tab", "go ahead and click save") resolve deterministically without
+#: stripping bare button labels like "OK", "OK button", or "Go ahead".
 _LEAD_IN_PHRASES: tuple[tuple[str, ...], ...] = (
     ("go", "ahead", "and"),
     ("go", "ahead"),
@@ -111,7 +111,7 @@ _KEY_ALIASES = {
     "pgdown": "pagedown",
 }
 
-#: Two-word spoken key names right after ``press``/``hit``/``push``.
+#: Two-word spoken key names in key goals ("press page down", "press up arrow").
 _KEY_BIGRAM_ALIASES: dict[tuple[str, str], str] = {
     ("page", "up"): "pageup",
     ("page", "down"): "pagedown",
@@ -136,7 +136,7 @@ _SEQUENCING = frozenset({
 })
 
 
-def _words(text: str) -> list[str]:
+def _normalize_text(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", str(text or ""))
     cleaned: list[str] = []
     for ch in decomposed:
@@ -146,40 +146,75 @@ def _words(text: str) -> list[str]:
         if cat == "Cc" and not ch.isspace():
             continue
         cleaned.append(ch)
-    return _WORD.findall("".join(cleaned).lower())
+    return "".join(cleaned).lower()
+
+
+def _words(text: str) -> list[str]:
+    return _WORD.findall(_normalize_text(text))
 
 
 def _strip_lead_in(words: list[str]) -> list[str]:
-    """Strip polite/conversational spoken prefixes before the action verb."""
-    out = list(words)
-    while out:
-        if out[0] in _LEAD_IN_WORDS:
-            out = out[1:]
+    """Strip polite/conversational spoken prefixes ONLY when a recognised
+    action verb follows, in O(N) time."""
+    n = len(words)
+    i = 0
+    while i < n:
+        if words[i] in _LEAD_IN_WORDS:
+            i += 1
             continue
         matched = False
         for phrase in _LEAD_IN_PHRASES:
-            n = len(phrase)
-            if len(out) >= n and tuple(out[:n]) == phrase:
-                out = out[n:]
+            plen = len(phrase)
+            if i + plen <= n and tuple(words[i : i + plen]) == phrase:
+                i += plen
                 matched = True
                 break
         if not matched:
             break
-    return out
+    if i < n and words[i] in _ACTION_VERBS:
+        return words[i:]
+    return words
 
 
 def _leading_key(rest: list[str]) -> tuple[str | None, list[str]]:
-    """Extract an allowed key from the start of ``rest`` (handling 2-word
-    spoken names like ``page down`` or ``up arrow``)."""
-    if len(rest) >= 2:
-        bigram = _KEY_BIGRAM_ALIASES.get((rest[0], rest[1]))
-        if bigram and bigram in ALLOWED_KEYS:
-            return bigram, [bigram, *rest[2:]]
-    if rest:
-        single = _KEY_ALIASES.get(rest[0], rest[0])
-        if single in ALLOWED_KEYS:
-            return single, [single, *rest[1:]]
-    return None, rest
+    """Extract an allowed key from the start of ``rest`` (handling optional
+    leading ``key`` as in ``press key tab`` and 2-word spoken names like
+    ``page down`` or ``up arrow``)."""
+    def _match_at(tokens: list[str]) -> tuple[str | None, list[str]]:
+        if len(tokens) >= 2:
+            bigram = _KEY_BIGRAM_ALIASES.get((tokens[0], tokens[1]))
+            if bigram and bigram in ALLOWED_KEYS:
+                return bigram, [bigram, *tokens[2:]]
+        if tokens:
+            single = _KEY_ALIASES.get(tokens[0], tokens[0])
+            if single in ALLOWED_KEYS:
+                return single, [single, *tokens[1:]]
+        return None, tokens
+
+    if len(rest) >= 2 and rest[0] == "key":
+        key, folded = _match_at(rest[1:])
+        if key is not None:
+            return key, folded
+    return _match_at(rest)
+
+
+def _fold_key_tokens(tokens: list[str]) -> set[str]:
+    """Fold both 2-word and 1-word key aliases across the entire key goal so
+    sequenced key goals ('press tab then press page down') score every named
+    key symmetrically and still tie-abstain."""
+    out: set[str] = set()
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if i + 1 < n:
+            bigram = _KEY_BIGRAM_ALIASES.get((tokens[i], tokens[i + 1]))
+            if bigram and bigram in ALLOWED_KEYS:
+                out.add(bigram)
+                i += 2
+                continue
+        out.add(_KEY_ALIASES.get(tokens[i], tokens[i]))
+        i += 1
+    return out
 
 
 def _row_kind(description: str) -> str | None:
@@ -187,30 +222,35 @@ def _row_kind(description: str) -> str | None:
     return _KIND_OF_FIRST_WORD.get(first[0]) if first else None
 
 
-def goal_kind_and_words(goal: str) -> tuple[str | None, set[str]]:
-    """The action kind the goal's verb asks for, and the words that pick a row.
-
-    The kind is None when the goal starts with no recognised verb ("save",
-    "tab"). Spoken polite lead-ins ("hey, can you", "go ahead and", "please")
-    are stripped before matching the verb. The returned words never include
-    the verb or a filler word, and a key named after ``press`` is spelled the
-    way the table spells it.
-    """
+def _parse_goal(goal: str) -> tuple[list[str], str | None, set[str]]:
     words = _strip_lead_in(_words(goal))
     if not words:
-        return None, set()
+        return words, None, set()
     verb, rest = words[0], [w for w in words[1:] if w not in _FILLER]
     kind: str | None = None
     if verb in _PRESS_VERBS:
         key, rest = _leading_key(rest)
         kind = KIND_KEY if key is not None else KIND_CLICK
-    elif verb in _CLICK_VERBS or (verb in _OBJECT_CLICK_VERBS and bool(rest)):
+    elif verb in _CLICK_VERBS:
         kind = KIND_CLICK
     elif verb in _SET_VERBS:
         kind = KIND_SET
     if kind is None:
         rest = [w for w in words if w not in _FILLER]
-    content = {_KEY_ALIASES.get(w, w) if kind == KIND_KEY else w for w in rest}
+    content = _fold_key_tokens(rest) if kind == KIND_KEY else set(rest)
+    return words, kind, content
+
+
+def goal_kind_and_words(goal: str) -> tuple[str | None, set[str]]:
+    """The action kind the goal's verb asks for, and the words that pick a row.
+
+    The kind is None when the goal starts with no recognised verb ("save",
+    "tab", "OK"). Spoken polite lead-ins ("hey, can you", "go ahead and",
+    "please") are stripped when a recognised action verb immediately follows.
+    The returned words never include the verb or a filler word, and keys named
+    after ``press`` are spelled the way the table spells them.
+    """
+    _, kind, content = _parse_goal(goal)
     return kind, content
 
 
@@ -241,13 +281,12 @@ def is_single_action_goal(goal: str) -> bool:
     """Does the goal name exactly one action, which the task can end after (#668)?
 
     True when its leading verb (after any spoken polite lead-in) is one this
-    module recognises (press/hit, click/tap/select/open/toggle, type/fill/set)
-    and nothing after the lead-in sequences actions ("then", "again", "twice",
-    "and", …). "save" or "save it" (no verb) is not: the task cannot tell when
-    such a goal is met, so it runs until the chooser has nothing more to do.
+    module recognises (press/hit, click/tap/select, type/fill/set) and nothing
+    after the lead-in sequences actions ("then", "again", "twice", "and", …).
+    "save" or "save it" (no verb) is not: the task cannot tell when such a
+    goal is met, so it runs until the chooser has nothing more to do.
     """
-    stripped = _strip_lead_in(_words(goal))
-    kind, _ = goal_kind_and_words(goal)
+    stripped, kind, _ = _parse_goal(goal)
     return kind is not None and not (_SEQUENCING & set(stripped))
 
 
@@ -259,13 +298,16 @@ class RuleChooser:
     and the entire value of this implementation is that a test can assert
     exactly which candidate it will pick. The rules (#667):
 
-    1. **The goal's verb picks the kind.** ``press <key>`` presses a key;
-       ``press``/``hit`` anything else presses a button, which is a click;
-       ``click``/``tap``/``select`` click; ``type``/``fill``/``set``/``write``
-       set a field. Rows of another kind are not considered, and when no row
-       of that kind matches, the answer is abstain — never a row of another
-       kind. (The goal "press Tab in the editor" clicked the editor's "New
-       tab" button five times before this.)
+    1. **The goal's verb picks the kind.** Polite spoken lead-ins ("hey, can
+       you", "go ahead and", "please") are stripped when a recognised verb
+       follows. ``press <key>`` (including ``press key <key>`` and two-word
+       spoken keys like ``page down``) presses a key; ``press``/``hit``
+       anything else presses a button, which is a click; ``click``/``tap``/
+       ``select`` click; ``type``/``fill``/``set``/``write`` set a field. Rows
+       of another kind are not considered, and when no row of that kind
+       matches, the answer is abstain — never a row of another kind. (The goal
+       "press Tab in the editor" clicked the editor's "New tab" button five
+       times before this.)
     2. **Words match whole, and filler words never score.** "tab" is not in
        "Table", and "the" is in every "Click the …".
     3. **No guess by position.** A tie at the top abstains — between kinds
@@ -289,7 +331,7 @@ class RuleChooser:
     def __init__(self, prefer: tuple[str, ...] = ()) -> None:
         #: Substrings that raise a candidate's score, highest priority first.
         #: The caller states its goal in terms the table uses.
-        self._prefer = tuple(p.lower() for p in prefer)
+        self._prefer = tuple(_normalize_text(p) for p in prefer)
 
     def choose(self, request: ChoiceRequest) -> Choice:
         if not request.candidates:
@@ -328,14 +370,14 @@ class RuleChooser:
         )
 
     def _score(self, description: str, goal_words: set[str]) -> float:
-        text = description.lower()
+        text = _normalize_text(description)
         score = 0.0
         # Explicit preferences dominate, in the order given.
         for i, token in enumerate(self._prefer):
-            if token in text:
+            if token and token in text:
                 score += 10.0 - i
         # Then whole-word overlap with the goal (rule 2).
-        score += len(goal_words & set(_words(description)))
+        score += len(goal_words & set(_WORD.findall(text)))
         return score
 
 
