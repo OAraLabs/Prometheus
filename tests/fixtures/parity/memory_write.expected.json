@@ -23,7 +23,7 @@
      "content_json": {
       "$json": [
        {
-        "id": "JnInPgy6PHuZy3VNj0POr64GBmNgAcA6",
+        "id": "8FVl6GfZvvUXu5EdCNMwzl3kz1ZghqGn",
         "input": {
          "entry": "The parity canary colour is teal.",
          "operation": "add",
@@ -45,7 +45,7 @@
        {
         "content": "Permission denied for memory",
         "is_error": true,
-        "tool_use_id": "JnInPgy6PHuZy3VNj0POr64GBmNgAcA6",
+        "tool_use_id": "8FVl6GfZvvUXu5EdCNMwzl3kz1ZghqGn",
         "type": "tool_result"
        }
       ]
@@ -55,11 +55,11 @@
      "role": "user"
     },
     {
-     "content": "I couldn't save it — the memory tool call was denied by your permission settings. If you want it stored, allow the `memory` tool (or tell me which target you'd prefer, `memory` vs `user`) and I'll retry.",
+     "content": "I attempted to save it with the memory tool, but the call was **denied by the permission system** (the user/permission mode blocked the `memory` tool), so the entry was not written.\n\nIf you'd like me to proceed, you can:\n- Approve the `memory` tool when prompted and I'll retry, or\n- Confirm you'd like me to try again so the approval prompt fires.",
      "content_json": {
       "$json": [
        {
-        "text": "I couldn't save it — the memory tool call was denied by your permission settings. If you want it stored, allow the `memory` tool (or tell me which target you'd prefer, `memory` vs `user`) and I'll retry.",
+        "text": "I attempted to save it with the memory tool, but the call was **denied by the permission system** (the user/permission mode blocked the `memory` tool), so the entry was not written.\n\nIf you'd like me to proceed, you can:\n- Approve the `memory` tool when prompted and I'll retry, or\n- Confirm you'd like me to try again so the approval prompt fires.",
         "type": "text"
        }
       ]
@@ -70,7 +70,7 @@
     }
    ],
    "op": "chat",
-   "reply": "I couldn't save it — the memory tool call was denied by your permission settings. If you want it stored, allow the `memory` tool (or tell me which target you'd prefer, `memory` vs `user`) and I'll retry.",
+   "reply": "I attempted to save it with the memory tool, but the call was **denied by the permission system** (the user/permission mode blocked the `memory` tool), so the entry was not written.\n\nIf you'd like me to proceed, you can:\n- Approve the `memory` tool when prompted and I'll retry, or\n- Confirm you'd like me to try again so the approval prompt fires.",
    "session": "desktop:parity-memory"
   }
  ],
@@ -253,7 +253,7 @@
        {
         "$json": [
          {
-          "id": "JnInPgy6PHuZy3VNj0POr64GBmNgAcA6",
+          "id": "8FVl6GfZvvUXu5EdCNMwzl3kz1ZghqGn",
           "input": {
            "entry": "The parity canary colour is teal.",
            "operation": "add",
@@ -282,7 +282,7 @@
          {
           "content": "Permission denied for memory",
           "is_error": true,
-          "tool_use_id": "JnInPgy6PHuZy3VNj0POr64GBmNgAcA6",
+          "tool_use_id": "8FVl6GfZvvUXu5EdCNMwzl3kz1ZghqGn",
           "type": "tool_result"
          }
         ]
@@ -299,16 +299,16 @@
        "desktop:parity-memory",
        3,
        "assistant",
-       "I couldn't save it — the memory tool call was denied by your permission settings. If you want it stored, allow the `memory` tool (or tell me which target you'd prefer, `memory` vs `user`) and I'll retry.",
+       "I attempted to save it with the memory tool, but the call was **denied by the permission system** (the user/permission mode blocked the `memory` tool), so the entry was not written.\n\nIf you'd like me to proceed, you can:\n- Approve the `memory` tool when prompted and I'll retry, or\n- Confirm you'd like me to try again so the approval prompt fires.",
        {
         "$json": [
          {
-          "text": "I couldn't save it — the memory tool call was denied by your permission settings. If you want it stored, allow the `memory` tool (or tell me which target you'd prefer, `memory` vs `user`) and I'll retry.",
+          "text": "I attempted to save it with the memory tool, but the call was **denied by the permission system** (the user/permission mode blocked the `memory` tool), so the entry was not written.\n\nIf you'd like me to proceed, you can:\n- Approve the `memory` tool when prompted and I'll retry, or\n- Confirm you'd like me to try again so the approval prompt fires.",
           "type": "text"
          }
         ]
        },
-       50,
+       87,
        "<time>",
        0,
        "user",
@@ -332,7 +332,7 @@
        ""
       ],
       [
-       "I couldn't save it — the memory tool call was denied by your permission settings. If you want it stored, allow the `memory` tool (or tell me which target you'd prefer, `memory` vs `user`) and I'll retry."
+       "I attempted to save it with the memory tool, but the call was **denied by the permission system** (the user/permission mode blocked the `memory` tool), so the entry was not written.\n\nIf you'd like me to proceed, you can:\n- Approve the `memory` tool when prompted and I'll retry, or\n- Confirm you'd like me to try again so the approval prompt fires."
       ]
      ]
     },
@@ -357,7 +357,7 @@
       [
        1,
        {
-        "$bytes_sha256": "0a5e1f2ece5f4bea",
+        "$bytes_sha256": "4ea2b41b49852d31",
         "len": 2
        }
       ],
@@ -378,8 +378,8 @@
       [
        274877906945,
        {
-        "$bytes_sha256": "a0910a6657ee87f7",
-        "len": 309
+        "$bytes_sha256": "0e81a6d300f888f8",
+        "len": 432
        }
       ]
      ]
@@ -414,7 +414,7 @@
       [
        4,
        {
-        "$bytes_sha256": "265fda17a34611b1",
+        "$bytes_sha256": "559aead08264d579",
         "len": 1
        }
       ]
@@ -581,7 +581,7 @@
      "rows": [
       [
        "desktop:parity-memory",
-       "Memory Tool Access Denied",
+       "Memory Tool Permission Denied",
        "<time>"
       ]
      ]
@@ -959,8 +959,8 @@
        "ace59500b5eb5a30",
        "prose",
        0,
-       203,
-       "I couldn't save it — the memory tool call was denied by your permission settings. If you want it stored, allow the `memory` tool (or tell me which target you'd prefer, `memory` vs `user`) and I'll retry.",
+       348,
+       "I attempted to save it with the memory tool, but the call was **denied by the permission system** (the user/permission mode blocked the `memory` tool), so the entry was not written.\n\nIf you'd like me to proceed, you can:\n- Approve the `memory` tool when prompted and I'll retry, or\n- Confirm you'd like me to try again so the approval prompt fires.",
        "agent",
        "beacon",
        null
@@ -1718,13 +1718,13 @@
          "stop_reason": "tool_calls"
         }
        },
-       7459,
+       7490,
        56,
        0,
        "desktop:parity-memory",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       5410,
+       5441,
        null,
        "<node>",
        "local",
@@ -1745,13 +1745,13 @@
          "stop_reason": "stop"
         }
        },
-       7536,
-       52,
+       7567,
+       88,
        1,
        "desktop:parity-memory",
        "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf",
        0,
-       7514,
+       7545,
        null,
        "<node>",
        "local",
@@ -1772,7 +1772,7 @@
          "stop_reason": "stop"
         }
        },
-       137,
+       173,
        5,
        null,
        "desktop:parity-memory",
@@ -1847,7 +1847,7 @@
        "<node>",
        "<turn:1>",
        0,
-       "JnInPgy6PHuZy3VNj0POr64GBmNgAcA6",
+       "8FVl6GfZvvUXu5EdCNMwzl3kz1ZghqGn",
        null,
        null,
        0,
@@ -1988,8 +1988,8 @@
        "<time>",
        "<time>",
        2,
-       14995,
-       108,
+       15057,
+       144,
        {
         "$json": [
          "/models-root/models/Qwen3.8-27B-UD-Q4_K_XL.gguf"

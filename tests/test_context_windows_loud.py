@@ -110,6 +110,22 @@ def test_the_cloud_default_warns_once_per_model(fresh_warnings, caplog):
     assert len(lines) == 1 and "qwen3.8-max" in lines[0]
 
 
+def test_a_known_cloud_primary_model_uses_its_documented_window_when_unconfigured(fresh_warnings):
+    """Primary cloud model with no context.effective_limit must not fall back to unknown/24k."""
+    assert resolve_effective_limit({}, model="qwen4-max", local_model="qwen4-max") == (1_000_000, "known")
+    assert resolve_effective_limit({}, model="glm-5.3", local_model="glm-5.3") == (1_000_000, "known")
+    # Explicit operator effective_limit still wins over the primary-cloud known window.
+    assert resolve_effective_limit(
+        {"effective_limit": 64_000}, model="qwen4-max", local_model="qwen4-max"
+    ) == (64_000, "config")
+    # Explicit cloud_default_limit still caps the known window.
+    assert resolve_effective_limit(
+        {"cloud_default_limit": 200_000}, model="qwen4-max", local_model="qwen4-max"
+    ) == (200_000, "known")
+    # Unprobed local model NOT in KNOWN_CLOUD_WINDOWS still stays unknown.
+    assert resolve_effective_limit({}, model=SERVED, local_model=SERVED) == (None, "unknown")
+
+
 # ---------------------------------------------------------------- startup report
 
 
