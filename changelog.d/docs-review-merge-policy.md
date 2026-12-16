@@ -1,0 +1,1 @@
+- Docs: add review and merge policy to `CONTRIBUTING.md`, add PR checklist template and `CODEOWNERS`, and remove internal agent-session findings note from `CONTRIBUTING.md`.
