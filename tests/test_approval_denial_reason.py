@@ -441,3 +441,48 @@ def test_other_reasons_are_capped_and_kept_on_one_line() -> None:
     assert shown.endswith("…")
     assert _model_visible_reason("first line\nsecond line") == "first line second line"
     assert _model_visible_reason("") == "" and _model_visible_reason(None) == ""
+
+
+def test_cli_install_with_no_approver_gets_the_safety_line_and_no_hint(tmp_path: Path) -> None:
+    """A marked APPROVE (the network/install pattern) at system origin with nobody to ask: refused, nothing runs, the
+    model sees the safety line with no retry hint."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    reg = ToolRegistry()
+    bash = _Bash()
+    reg.register(bash)
+    ctx = LoopContext(
+        provider=None,
+        model="stub",
+        system_prompt="",
+        max_tokens=256,
+        tool_registry=reg,
+        permission_checker=_real_gate(ws),
+        cwd=ws,
+    )
+    result = asyncio.run(_execute_tool_call(ctx, "bash", "t1", {"command": "pip install requests"}))
+    assert result.is_error is True
+    assert result.content == f"Permission denied for bash (no approver available): {_SAFETY_CHECK_TEXT}"
+    assert bash.ran == []
+
+
+def test_one_safety_line_everywhere() -> None:
+    from prometheus.permissions.checker import SAFETY_CHECK_TEXT
+
+    assert _SAFETY_CHECK_TEXT == SAFETY_CHECK_TEXT
+
+
+def test_cron_refusal_carries_no_safety_detail(tmp_path: Path) -> None:
+    """cron_create hands vet_cron_command's reason to the model: a safety refusal says only that."""
+    from prometheus.gateway.cron_scheduler import set_cron_security_gate, vet_cron_command
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    set_cron_security_gate(_real_gate(ws, denied_commands=["DROP TABLE"]))
+    try:
+        for command in (_EXFIL, "pip install requests", "rm -rf /"):
+            assert vet_cron_command(command, cwd=None) == (False, _SAFETY_CHECK_TEXT), command
+        allowed, reason = vet_cron_command("psql -c 'DROP TABLE x'", cwd=None)
+        assert allowed is False and "deny list" in reason
+    finally:
+        set_cron_security_gate(None)

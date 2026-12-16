@@ -1022,6 +1022,13 @@ class BackgroundTaskManager:
         action = getattr(decision, "action", "DENY")
         if action == "ALLOW":
             return None
+        if getattr(decision, "safety", False):
+            # A safety check's detail would let a model probe the detector through this tool: the record (which
+            # task_create and task_get return) says only that a safety check stopped it. The gate's audit row keeps
+            # the full reason.
+            from prometheus.permissions.checker import SAFETY_CHECK_TEXT
+
+            return f"blocked: {SAFETY_CHECK_TEXT}"
         reason = getattr(decision, "reason", "") or f"SecurityGate verdict {action}"
         return f"blocked: {reason}"
 

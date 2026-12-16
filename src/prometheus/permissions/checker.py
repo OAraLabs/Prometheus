@@ -569,6 +569,9 @@ def names_a_present_person(session_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+#: The only words of a SAFETY decision (``PermissionDecision.safety``) any model-visible text may carry: the agent
+#: loop's tool result, a refused background task, a refused cron job. The full reason is in the audit log.
+SAFETY_CHECK_TEXT = "Blocked by a safety check."
 #: Start of the reason for a hit on the operator's own ``denied_commands`` list. The operator chose those words, so
 #: the model is shown the (capped) reason; every other floor refusal is a safety check and is not.
 DENY_LIST_PREFIX = "Command matches deny list entry:"
