@@ -101,7 +101,10 @@ from prometheus.computer.door import (
     TaskBusy,
 )
 from prometheus.computer.loop import VERB_FOR_TOOL_NAME, ComputerUseLoop
-from prometheus.computer.types import CONTENT_NAMED_ROLES, Observation
+from prometheus.computer.types import (
+    Observation,
+    is_content_or_document_role,
+)
 #: PR 6b: the pre-capture tri-state, imported under local names so this module
 #: does not shadow its own `capture` verb.
 from prometheus.computer.thumbnails import (
@@ -161,8 +164,12 @@ _DIALOG_ROLES: frozenset[str] = frozenset({
     "confirmation", "file chooser",
 })
 _DIALOG_TEXT_ROLES: frozenset[str] = frozenset({
-    "label", "static text", "heading", "caption", "alert",
+    "label", "static text", "statictext", "static",
+    "heading", "caption", "alert",
 })
+_MAX_DIALOG_DEPTH = 64
+_MAX_DIALOG_DESCENDANTS = 256
+_MAX_DIALOG_LABELS = 64
 
 #: Verbs a binding never covers (payload or menu).
 _ALWAYS_ASK_VERBS: frozenset[str] = frozenset({"type_text", "set_value",
@@ -237,20 +244,49 @@ class TaskLimits:
         return out
 
 
-def _strip_format_chars(text: str) -> str:
+def _norm_role(role: Any) -> str:
+    return str(role or "").strip().lower()
+
+
+def _strip_invisible_and_control(text: str) -> str:
     """Drop Unicode Cf format characters (zero-width spaces/joiners, soft
-    hyphens, bidi overrides) so invisible characters cannot split a risky
-    word ('Se\\u200bnd' -> 'Send') or spoof approval prompts."""
-    return "".join(ch for ch in (text or "") if unicodedata.category(ch) != "Cf")
+    hyphens, bidi overrides) and non-whitespace Cc control characters (NUL,
+    ANSI ESC, backspace, BEL) while preserving whitespace word boundaries."""
+    out: list[str] = []
+    for ch in text or "":
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat == "Cc" and not ch.isspace():
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
-def _is_dialog_role(role: str) -> bool:
-    r = (role or "").strip().lower()
+def _is_dialog_role(role: Any) -> bool:
+    r = _norm_role(role)
     return r in _DIALOG_ROLES or "dialog" in r or "alert" in r
 
 
 def _words(text: str) -> list[str]:
-    cleaned = unicodedata.normalize("NFKC", _strip_format_chars(text or "")).lower()
+    """Tokenize app text for high-consequence denylist matching.
+
+    Runs NFKD first and drops Cf (zero-width/bidi/soft-hyphen), Mn (combining
+    marks, variation selectors, combining grapheme joiner), and non-whitespace
+    Cc control characters before lowercasing and splitting. Known boundary of
+    denylist normalization (see HIGH_CONSEQUENCE): cross-script homoglyphs
+    (e.g. Cyrillic 'е') and invisible Lo fillers are not folded here.
+    """
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    cleaned_chars: list[str] = []
+    for ch in decomposed:
+        cat = unicodedata.category(ch)
+        if cat in ("Cf", "Mn"):
+            continue
+        if cat == "Cc" and not ch.isspace():
+            continue
+        cleaned_chars.append(ch)
+    cleaned = "".join(cleaned_chars).lower()
     return [w for w in re.split(r"[^a-z0-9]+", cleaned) if w]
 
 
@@ -264,7 +300,7 @@ def high_consequence(label: str) -> str | None:
 
 
 def cap_app_text(text: str, cap: int = APP_TEXT_CAP) -> str:
-    text = " ".join(_strip_format_chars(str(text or "")).split())
+    text = " ".join(_strip_invisible_and_control(str(text or "")).split())
     return text if len(text) <= cap else text[: cap - 1] + "…"
 
 
@@ -394,6 +430,7 @@ class _SeeingDriver:
     def __init__(self, driver: Any) -> None:
         self._driver = driver
         self._seen: dict[str, Observation] = {}
+        self._trees: dict[str, tuple[dict[int, Any], dict[int, list[Any]]]] = {}
         self._order: list[str] = []
 
     def observe(self, target: str, app: str, pid: int, window_id: int):
@@ -401,10 +438,36 @@ class _SeeingDriver:
         sid = getattr(obs, "snapshot_id", None)
         if sid:
             self._seen[sid] = obs
+            self._trees.pop(sid, None)
             self._order.append(sid)
             while len(self._order) > 4:
-                self._seen.pop(self._order.pop(0), None)
+                evicted = self._order.pop(0)
+                self._seen.pop(evicted, None)
+                self._trees.pop(evicted, None)
         return obs
+
+    def _tree_for(self, sid: str, obs: Observation) -> tuple[dict[int, Any], dict[int, list[Any]]]:
+        cached = self._trees.get(sid)
+        if cached is not None:
+            return cached
+        by_index: dict[int, Any] = {}
+        ctx_nodes = getattr(obs, "context_nodes", ()) or ()
+        if ctx_nodes:
+            for node in ctx_nodes:
+                by_index[node.element_index] = node
+            for el in obs.elements:
+                by_index.setdefault(el.element_index, el)
+        else:
+            for el in obs.elements:
+                by_index[el.element_index] = el
+        children_by_parent: dict[int, list[Any]] = {}
+        for node in by_index.values():
+            pidx = node.parent_index
+            if pidx is not None and pidx >= 0:
+                children_by_parent.setdefault(pidx, []).append(node)
+        tree = (by_index, children_by_parent)
+        self._trees[sid] = tree
+        return tree
 
     def act(self, verb: str, arguments: dict[str, Any]):
         return self._driver.act(verb, arguments)
@@ -420,41 +483,60 @@ class _SeeingDriver:
         return None
 
     def dialog_labels_for(self, arguments: Mapping[str, Any]) -> tuple[str, ...]:
-        """Labels of any enclosing dialog/alert ancestor (and its direct static
-        text children) for the target element in the remembered snapshot.
+        """Labels of any enclosing dialog/alert ancestor (and its non-editable
+        static-text descendants) for the target element in the remembered
+        snapshot.
 
         Used only by the high-consequence safety check so clicking a generic
-        'OK' / 'Yes' button inside a 'Delete account?' dialog always prompts.
-        Skips CONTENT_NAMED_ROLES so editable document text is never inspected.
+        'OK' / 'Yes' button inside a 'Delete account?' dialog always prompts,
+        including when prompt text sits inside nested layout panels or when
+        containers/labels arrive without element tokens. Refuses to read or
+        descend into editable, content-named, or document/web roles.
         """
-        obs = self._seen.get(str(arguments.get("snapshot_id") or ""))
+        sid = str(arguments.get("snapshot_id") or "")
+        obs = self._seen.get(sid)
         token = arguments.get("element_token")
         if obs is None or not token:
             return ()
-        target = None
-        for el in obs.elements:
-            if el.element_token == token:
-                target = el
-                break
+        target = self.element_for(arguments)
         if target is None:
             return ()
-        by_index = {el.element_index: el for el in obs.elements}
+        by_index, children_by_parent = self._tree_for(sid, obs)
         labels: list[str] = []
-        seen: set[int] = {target.element_index}
+        seen_ancestors: set[int] = {target.element_index}
+        visited_descendants: set[int] = set()
         parent = target.parent_index
-        while parent is not None and parent not in seen:
-            seen.add(parent)
+        hops = 0
+        while (parent is not None and parent >= 0
+               and parent not in seen_ancestors
+               and hops < _MAX_DIALOG_DEPTH
+               and len(labels) < _MAX_DIALOG_LABELS):
+            hops += 1
+            seen_ancestors.add(parent)
             node = by_index.get(parent)
             if node is None:
                 break
             if _is_dialog_role(node.role):
-                if node.label and node.role.lower() not in CONTENT_NAMED_ROLES:
+                if node.label and not is_content_or_document_role(node.role):
                     labels.append(node.label)
-                for child in obs.elements:
-                    if (child.parent_index == node.element_index
-                            and child.label
-                            and child.role.lower() in _DIALOG_TEXT_ROLES):
+                visited_descendants.add(node.element_index)
+                stack = list(reversed(children_by_parent.get(node.element_index, ())))
+                while (stack
+                       and len(visited_descendants) < _MAX_DIALOG_DESCENDANTS
+                       and len(labels) < _MAX_DIALOG_LABELS):
+                    child = stack.pop()
+                    cidx = child.element_index
+                    if cidx in visited_descendants:
+                        continue
+                    visited_descendants.add(cidx)
+                    crole = _norm_role(child.role)
+                    if is_content_or_document_role(crole):
+                        continue
+                    if child.label and crole in _DIALOG_TEXT_ROLES:
                         labels.append(child.label)
+                    for grand in reversed(children_by_parent.get(cidx, ())):
+                        if grand.element_index not in visited_descendants:
+                            stack.append(grand)
             parent = node.parent_index
         return tuple(labels)
 
@@ -539,6 +621,10 @@ class SessionConsent:
             return False
         self._task.approvals += 1
         what = _what(verb or tool_name, element, arguments)
+        if element is not None and high_consequence(element.label or "") is None:
+            risky_dialog = self._risky_dialog_label(arguments)
+            if risky_dialog:
+                what = f"{what} (in dialog {cap_app_text(risky_dialog)!r})"
         description = f"{what} — {reason}" if reason else what
         shown = {k: arguments[k] for k in ("text", "key") if k in arguments}
         started = self._runner._clock()
@@ -571,21 +657,31 @@ class SessionConsent:
         self.consent = "prompt"
         return True
 
+    def _risky_dialog_label(self,
+                            arguments: Mapping[str, Any] | None) -> str | None:
+        if arguments is None:
+            return None
+        dialog_labels_fn = getattr(self._driver, "dialog_labels_for", None)
+        if not callable(dialog_labels_fn):
+            return None
+        for dlabel in dialog_labels_fn(arguments):
+            if high_consequence(dlabel) is not None:
+                return dlabel
+        return None
+
     def _label_asks(self, element: Any,
                     arguments: Mapping[str, Any] | None = None) -> bool:
         if element is None:
-            return False
-        if str(element.role or "").lower() in _MENU_ROLES:
+            # Fail closed when an element-targeted action cannot be resolved
+            # against the remembered observation (missing/mismatched snapshot
+            # or unknown element_token). Tokenless actions (e.g. Tab/Escape)
+            # carry no element_token and follow binding rules.
+            return bool(arguments and arguments.get("element_token"))
+        if _norm_role(element.role) in _MENU_ROLES:
             return True
         if high_consequence(element.label or "") is not None:
             return True
-        if arguments is not None:
-            dialog_labels_fn = getattr(self._driver, "dialog_labels_for", None)
-            if callable(dialog_labels_fn):
-                for dlabel in dialog_labels_fn(arguments):
-                    if high_consequence(dlabel) is not None:
-                        return True
-        return False
+        return self._risky_dialog_label(arguments) is not None
 
     # ── before_act: the synchronous fence, no await before the dispatch ──
 
