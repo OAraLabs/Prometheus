@@ -5757,6 +5757,37 @@ async def _maybe_suggest_printing_press(
     )
 
 
+#: What the model is told when the owner declined a call, or the approval timed out or failed. Nothing else: no
+#: reason and no path hint, so a "no" never reads as "try it another way".
+_OWNER_DECLINED_TEXT = "The owner did not approve this action. Do not retry it another way; ask the owner."
+#: What the model is told for a refusal by a safety check (exfiltration, injection, the network/install patterns,
+#: always-blocked commands): the detail would tell an injected instruction which words to avoid next time.
+_SAFETY_CHECK_TEXT = "Blocked by a safety check."
+#: Longest reason the model is shown; the full reason stays in the audit log, telemetry and the approval card.
+_MODEL_REASON_MAX = 300
+_SAFETY_REASON_PREFIXES = ("Command requires approval:", "Blocked command pattern:")
+
+
+def _model_visible_reason(reason: str | None) -> str:
+    """The part of a gate reason the MODEL may see: none of a safety check's, at most 300 characters of any other."""
+    if not reason:
+        return ""
+    from prometheus.permissions.exfiltration import SENSITIVE_UPLOAD_PREFIX
+
+    lowered = reason.lower()
+    if (
+        reason.startswith(SENSITIVE_UPLOAD_PREFIX)
+        or reason.startswith(_SAFETY_REASON_PREFIXES)
+        or "injection" in lowered
+        or "matches content the agent read" in lowered
+    ):
+        return _SAFETY_CHECK_TEXT
+    shown = " ".join(reason.split())
+    if len(shown) > _MODEL_REASON_MAX:
+        shown = shown[: _MODEL_REASON_MAX - 1].rstrip() + "…"
+    return shown
+
+
 async def _execute_tool_call(
     context: LoopContext,
     tool_name: str,
@@ -6532,10 +6563,13 @@ async def _execute_tool_call(
                     # False immediately without asking anyone. Treat that as
                     # "no approver available" instead of mislabeling it "User denied",
                     # while keeping custom gates/wrappers that override request_approval
-                    # working as before.
+                    # working as before. The queue is read from the gate the method is
+                    # BOUND to, which is where request_approval reads it and where the
+                    # daemon wires it (security_gate._approval_queue): a wrapper that
+                    # hands out an inner gate's request_approval asks that gate's queue.
                     if (
                         getattr(_gate_req, "__func__", None) is _SecurityGate.request_approval
-                        and getattr(context.permission_checker, "_approval_queue", None) is None
+                        and getattr(getattr(_gate_req, "__self__", None), "_approval_queue", None) is None
                     ):
                         _no_approver = True
                     else:
@@ -6579,11 +6613,9 @@ async def _execute_tool_call(
                         if decision.reason
                         else f"User denied permission for {tool_name}"
                     )
-                    _deny_content = (
-                        f"Permission denied for {tool_name}: {decision.reason}"
-                        if decision.reason
-                        else f"Permission denied for {tool_name}"
-                    )
+                    # The owner said no, or the approval timed out or failed: the model is told only that, never the
+                    # gate's reason (which can name a path or a form the gate would let through without asking).
+                    _deny_content = f"Permission denied for {tool_name}: {_OWNER_DECLINED_TEXT}"
                     if context.telemetry is not None:
                         context.telemetry.record(
                             model=_serving_model(context),
@@ -6609,9 +6641,17 @@ async def _execute_tool_call(
                     if decision.reason
                     else f"No approver available for {tool_name}"
                 )
+                from prometheus.permissions.tool_paths import (
+                    RELATIVE_PATH_RETRY_HINT as _RETRY_HINT,
+                    is_relative_path_reason as _is_relative_reason,
+                )
+
+                _shown = _model_visible_reason(decision.reason)
+                if _shown and _is_relative_reason(decision.reason):
+                    _shown = f"{_shown} — {_RETRY_HINT}"
                 _no_approver_content = (
-                    f"Permission denied for {tool_name} (no approver available): {decision.reason}"
-                    if decision.reason
+                    f"Permission denied for {tool_name} (no approver available): {_shown}"
+                    if _shown
                     else f"Permission denied for {tool_name} (no approver available)"
                 )
                 if context.telemetry is not None:
@@ -6650,7 +6690,7 @@ async def _execute_tool_call(
                     )
                 return ToolResultBlock(
                     tool_use_id=tool_use_id,
-                    content=decision.reason or f"Permission denied for {tool_name}",
+                    content=_model_visible_reason(decision.reason) or f"Permission denied for {tool_name}",
                     is_error=True,
                 )
 
