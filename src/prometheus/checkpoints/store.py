@@ -772,7 +772,7 @@ class FileCheckpointStore:
 
         *workspace* is the caller's, never the manifest's: the conversation's
         own binding. See "What a restore trusts" above."""
-        from prometheus.permissions.checker import own_state_entries
+        from prometheus.permissions.checker import restore_refused_entries
 
         rec = self.get(cid)
         if rec is None:
@@ -791,7 +791,7 @@ class FileCheckpointStore:
         d = self.diff(cid)
         if d.get("workspace_missing"):
             raise CheckpointRefused(f"workspace {rec.workspace} no longer exists")
-        own = [*own_state_entries(), str(self.root.resolve())]
+        own = [*restore_refused_entries(), str(self.root.resolve())]
         meta = {f["rel_path"]: f for f in rec.files_detail}
         result: dict[str, Any] = {"checkpoint": cid, "dry_run": dry_run,
                                   "restored": [], "deleted": [], "unchanged": d["unchanged"],

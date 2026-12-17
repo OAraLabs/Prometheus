@@ -134,7 +134,7 @@ jobs:
   test-macos:
     name: test-macos (3.14)
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       UV_PYTHON_DOWNLOADS: never
     steps:

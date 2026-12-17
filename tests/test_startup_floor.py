@@ -131,9 +131,13 @@ def test_the_gate_refuses_writing_this_processs_own_install(cfg, monkeypatch, tm
 
 def test_the_gate_still_allows_an_ordinary_write():
     gate = create_security_gate({"workspace_root": str(Path.home())})
-    for rel in ("projects/app/main.py", ".config/systemd/user/other.service", "Library/LaunchAgents/other.plist"):
+    d = gate.evaluate("write_file", file_path=str(Path.home() / "projects/app/main.py"), path_is_write=True)
+    assert d.allowed, d
+    # Another service's unit or LaunchAgent runs at login too, outside every floor: refused like ours
+    # (tests/test_session_start_floor.py).
+    for rel in (".config/systemd/user/other.service", "Library/LaunchAgents/other.plist"):
         d = gate.evaluate("write_file", file_path=str(Path.home() / rel), path_is_write=True)
-        assert d.allowed, (rel, d)
+        assert not d.allowed and "log in" in d.reason, (rel, d)
 
 
 def test_a_checkpoint_restore_never_writes_what_starts_prometheus():
@@ -306,7 +310,10 @@ def test_a_shell_can_still_read_and_run_the_install_and_write_beside_it(tmp_path
     _seed(home)
     assert _sh(home, f'cat "{home}/prometheus-deploy/scripts/deploy_guard.sh" >/dev/null') == 0
     assert _sh(home, f'printf x > "{home}/.config/systemd/user/other.service"') == 0
-    assert _sh(home, f'printf x > "{home}/Library/LaunchAgents/other.plist"') == 0
+    # Another LaunchAgent runs at the next login outside every floor: refused like ours
+    # (tests/test_session_start_floor.py).
+    assert _sh(home, f'printf x > "{home}/Library/LaunchAgents/other.plist"') != 0
+    assert not (home / "Library" / "LaunchAgents" / "other.plist").exists()
     rc = subprocess.run([C.SANDBOX_EXEC, "-p", C.seatbelt_profile(home), sys.executable, "-I", "-c", "print(1)"],
                         capture_output=True, text=True, timeout=30)
     assert rc.returncode == 0 and rc.stdout.strip() == "1", rc.stderr

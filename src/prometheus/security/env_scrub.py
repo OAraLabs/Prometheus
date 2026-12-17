@@ -106,6 +106,13 @@ def is_secret_name(name: str) -> bool:
     return any(p.search(name) for p in _SECRET_NAME_PATTERNS)
 
 
+#: The ssh and gpg agents' handles. Not secrets in themselves, but a shell holding one can ask the agent to sign
+#: with the owner's keys, and so log in as the owner (``ssh localhost`` on a Mac with Remote Login on: sshd runs the
+#: command outside every floor). No model-run child gets them; the floors also refuse the sockets themselves
+#: (confinement.agent_socket_rules), since a shell can find launchd's without the variable.
+AGENT_HANDLE_NAMES: tuple[str, ...] = ("SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO")
+
+
 def scrubbed_env(
     base: "os._Environ[str] | dict[str, str] | None" = None,
     *,
@@ -123,12 +130,14 @@ def scrubbed_env(
     instead of being encoded as an exception inside this function. The task
     manager's daemon-built children keep the provider keys this way
     (tasks/child_env.py); bash does not get to keep anything.
+
+    The agents' handles (:data:`AGENT_HANDLE_NAMES`) are dropped whatever *extra_keep* says.
     """
     src = os.environ if base is None else base
     keep = set(extra_keep or ())
     return {
         k: v for k, v in src.items()
-        if k in keep or not is_secret_name(k)
+        if k not in AGENT_HANDLE_NAMES and (k in keep or not is_secret_name(k))
     }
 
 

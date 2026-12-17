@@ -93,7 +93,7 @@ def test_a_store_moved_with_the_data_dir_is_floored_where_it_went(tmp_path, monk
                    str(elsewhere / "security" / "audit.db"))
     assert result.is_error is True and "Exfiltration" not in result.content, result.content
     profile = C.seatbelt_profile(tmp_path.resolve() / "home")
-    assert f'(subpath "{elsewhere}/security")' in profile.split("(deny file-write*\n", 1)[0]
+    assert f'(subpath "{elsewhere}/security")' in profile.split("(deny file-read* file-write*", 1)[1].split("(deny file-write*", 1)[0]
 
 
 def test_the_store_is_in_the_floor_and_the_newest_shipped_list():
@@ -109,7 +109,7 @@ def test_the_seatbelt_profile_denies_the_store_and_renaming_it(tmp_path):
     home = tmp_path.resolve() / "home"
     profile = C.seatbelt_profile(home)
     store = f"{home}/.prometheus/data/security"
-    read_block = profile.split("(deny file-write*\n", 1)[0]
+    read_block = profile.split("(deny file-read* file-write*", 1)[1].split("(deny file-write*", 1)[0]
     assert f'(subpath "{store}")' in read_block
 
 
@@ -120,7 +120,7 @@ def test_a_store_the_owner_linked_elsewhere_is_named_at_its_target(tmp_path):
     target.mkdir()
     (home / ".prometheus" / "data").mkdir(parents=True)
     (home / ".prometheus" / "data" / "security").symlink_to(target)
-    read_block = C.seatbelt_profile(home).split("(deny file-write*\n", 1)[0]
+    read_block = C.seatbelt_profile(home).split("(deny file-read* file-write*", 1)[1].split("(deny file-write*", 1)[0]
     assert f'(subpath "{target}")' in read_block
 
 

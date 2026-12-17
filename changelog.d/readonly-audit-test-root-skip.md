@@ -1,1 +1,0 @@
-- Tests: the read-only audit database test is skipped when the suite runs as root, which ignores the file mode it relies on.
