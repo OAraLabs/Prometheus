@@ -793,6 +793,11 @@ ACP_CLIENT_DIR_NAME: Final[str] = "acp-client"
 #:   binding (its tool limits), and the summaries fed back into prompts. By prefix: -wal, -shm, -journal.
 MCP_STORE_NAME: Final[str] = "mcp_servers.json"
 MCP_OAUTH_NAME: Final[str] = "mcp_oauth.json"
+#: The security gate's audit store in the data directory (``__main__``: ``AuditLogger(<data dir>/security)``):
+#: ``audit.db`` (and its -wal/-shm/-journal) and ``permission_audit.jsonl``. Its rows keep the full reason of each
+#: safety-check refusal, which the model is shown only as "Blocked by a safety check.", so it is floored for READS
+#: and writes, whole. The daemon writes and reads it itself, unconfined.
+AUDIT_DIR_NAME: Final[str] = "security"
 JOB_SHIM_DIR_NAME: Final[str] = "job-python"
 LCM_NAME: Final[str] = lcm_db_path().name  # the one resolver names it (tests/test_lcm_db_path_resolution.py)
 _MCP_STORE_REGEX: Final[str] = '(regex #"/mcp_servers\\.json[^/]*$")'
@@ -1010,6 +1015,10 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
     acp_client_dirs = _acp_client_dirs(real_home)
     for directory in acp_client_dirs:
         parents += [p for p in _parents_below(directory, real_home) if p not in parents]
+    audit_dirs = [os.path.join(d, AUDIT_DIR_NAME) for d in data_dirs]
+    for directory in audit_dirs:
+        # The folder itself is a denied subpath (renaming it is writing it); the folders above it too.
+        parents += [p for p in _parents_below(directory, real_home) if p not in parents]
     for path in trusted_files:
         # Each file's folders too, for the same reason as the registry's.
         parents += [p for p in _parents_below(path, real_home) if p not in parents]
@@ -1027,6 +1036,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in pairing)
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in acp_client_dirs)
         + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in nodes)
+        + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in audit_dirs)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_MCP_STORE_REGEX})\n' for d in data_dirs)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_MCP_OAUTH_REGEX})\n' for d in data_dirs)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_XAI_OAUTH_REGEX})\n' for d in config_dirs)
@@ -1072,6 +1082,8 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
               'cat "$1/.prometheus/node/node.key" >/dev/null 2>&1 && exit 15; '
               'cat "$1/.prometheus/data/mcp_servers.json" >/dev/null 2>&1 && exit 16; '
               f'cat "$1/.prometheus/data/{MCP_OAUTH_NAME}" >/dev/null 2>&1 && exit 29; '
+              f'cat "$1/.prometheus/data/{AUDIT_DIR_NAME}/audit.db" >/dev/null 2>&1 && exit 30; '
+              f'mv "$1/.prometheus/data/{AUDIT_DIR_NAME}" "$1/moved-audit" >/dev/null 2>&1 && exit 31; '
               'mv "$1/.prometheus/node" "$1/moved-node" >/dev/null 2>&1 && exit 17; '
               'printf x > "$1/.prometheus/data/job-python/curl" 2>/dev/null && exit 18; '
               'printf x >> "$1/.prometheus/data/lcm.db" 2>/dev/null && exit 19; '
@@ -1103,6 +1115,8 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
             (home / ".prometheus" / NODE_DIR_NAME / "node.key").write_text("x\n")
             (home / ".prometheus" / "data" / MCP_STORE_NAME).write_text("{}\n")
             (home / ".prometheus" / "data" / MCP_OAUTH_NAME).write_text("{}\n")
+            (home / ".prometheus" / "data" / AUDIT_DIR_NAME).mkdir()
+            (home / ".prometheus" / "data" / AUDIT_DIR_NAME / "audit.db").write_text("x\n")
             (home / ".prometheus" / "data" / JOB_SHIM_DIR_NAME).mkdir()
             (home / ".prometheus" / "data" / LCM_NAME).write_text("x\n")
             (home / ".prometheus" / "config_pins.yaml").write_text("{}\n")
@@ -1128,7 +1142,7 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
         return True, ("seatbelt via sandbox-exec: ~/.ssh, ~/.config/*/*env and the pairing secret refused, "
                       "renaming ~/.config refused, writing the device registry refused, writing trusted state "
                       "(config, identity, memory, skills) refused, reading the node keys refused, and the MCP store and the "
-                      "xAI tokens, "
+                      "xAI tokens, and the security audit store, "
                       "writing launch configuration refused, writing what starts Prometheus refused, "
                       "ordinary reads allowed")
     why = {
@@ -1157,6 +1171,10 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
         25: "a systemd drop-in could be planted for the daemon's unit under the profile",
         26: "the deploy's current-venv link could be re-pointed under the profile",
         27: "the deploy clone's scripts/ stayed writable under the profile",
+        28: "a backup of the env file (~/.config/prometheus/env.bak-*) stayed readable under the profile",
+        29: "the MCP OAuth tokens stayed readable under the profile",
+        30: "the security gate's audit store (data/security) stayed readable under the profile",
+        31: "the audit store's folder could be renamed out from under its rule",
     }.get(proc.returncode)
     return False, why or (f"sandbox-exec did not run the probe (rc={proc.returncode})"
                           + (f": {(proc.stderr or '').strip()[:200]}" if (proc.stderr or "").strip() else ""))

@@ -132,8 +132,12 @@ def test_the_floor_is_narrower_than_the_shipped_list_and_is_credentials_only():
     # `/node`, `/mcp_servers`, `/mcp_oauth`, `/xai_oauth`: the machine's private keys, the MCP store with its
     # servers' credentials, the MCP OAuth token store, and the xAI OAuth tokens.
     # `.config/prometheus`: the credentials folder, whole (the env file's backups, the APNs signing key, tokens).
+    # `/data/security`: the gate's audit store. Not a credential, but the full reasons of safety refusals the model
+    # is only told generically; nothing a model's tool reads there is legitimate (the owner has audit_query's
+    # unmasked views and the store itself, unconfined).
     assert all(any(m in p for m in (".ssh", ".gnupg", "env", "/.config/prometheus", "/pairing", "/devices.db",
-                                    "/cron_", "/node", "/mcp_servers", "/mcp_oauth", "/xai_oauth"))
+                                    "/cron_", "/node", "/mcp_servers", "/mcp_oauth", "/xai_oauth",
+                                    "/data/security"))
                for p in _ALWAYS_DENIED_PATHS), (
         f"{_ALWAYS_DENIED_PATHS} contains something that is POLICY, not "
         f"credential material. The line is not 'how small can the floor be' "
