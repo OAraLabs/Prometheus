@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +103,7 @@ def _serialize_bot(
     paused: bool,
     include_detail: bool = False,
     bot_root: Path | None = None,
+    last_run: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     spent = ledger.spent_today(manifest.id)
     remaining = ledger.remaining_usd(manifest.id, manifest.limits.spend_daily_usd)
@@ -144,6 +145,17 @@ def _serialize_bot(
         "spent_today_usd": round(spent, 4),
         "remaining_usd": round(remaining, 4),
         "grants_count": grants_count,
+        "last_run_at": (
+            last_run.get("finished_at")
+            if isinstance(last_run, Mapping) and last_run.get("finished_at") is not None
+            else (last_run.get("started_at") if isinstance(last_run, Mapping) else None)
+        ),
+        "last_status": (
+            last_run.get("status") if isinstance(last_run, Mapping) else None
+        ),
+        "last_routine": (
+            last_run.get("routine_id") if isinstance(last_run, Mapping) else None
+        ),
         "allowed_tools": list(manifest.allowed_tools),
         "extra_critical": {
             "tools": list(manifest.extra_critical.tools),
@@ -396,6 +408,19 @@ def register_bots_routes(
         if _sm is not None and hasattr(_sm, "bot_budget_meter_factory"):
             _sm.bot_budget_meter_factory = _make_bot_compaction_meter
 
+    def _last_run_for(bot_id: str) -> dict[str, Any] | None:
+        runner = getattr(app.state, "bot_runner", None)
+        if runner is not None and hasattr(runner, "last_run"):
+            rec = runner.last_run(bot_id)
+            if isinstance(rec, dict):
+                return rec
+        scheduler = getattr(app.state, "bot_routine_scheduler", None)
+        if scheduler is not None and hasattr(scheduler, "history"):
+            for item in reversed(scheduler.history):
+                if isinstance(item, dict) and item.get("bot_id") == bot_id:
+                    return item
+        return None
+
     def _roster_payload(*, reload_manifests: bool) -> dict[str, Any]:
         reg, ledger = _registry_and_ledger(reload_manifests=reload_manifests)
         manifests, errors = reg.snapshot()
@@ -408,6 +433,7 @@ def register_bots_routes(
                 grants_count=len(_bot_grants(gate, m.id)),
                 paused=paused,
                 include_detail=False,
+                last_run=_last_run_for(m.id),
             )
             for m in manifests
         ]
@@ -475,6 +501,7 @@ def register_bots_routes(
                     paused=paused,
                     include_detail=True,
                     bot_root=reg.bots_dir / manifest.id,
+                    last_run=_last_run_for(manifest.id),
                 ),
             },
         )
@@ -498,6 +525,7 @@ def register_bots_routes(
                 paused=paused,
                 include_detail=True,
                 bot_root=reg.bots_dir / manifest.id,
+                last_run=_last_run_for(manifest.id),
             ),
             "grants": grants,
             "recent_spend": ledger.recent_entries(manifest.id, limit=20),
@@ -564,6 +592,7 @@ def register_bots_routes(
                 paused=paused,
                 include_detail=True,
                 bot_root=reg.bots_dir / manifest.id,
+                last_run=_last_run_for(manifest.id),
             ),
         }
 
@@ -701,6 +730,7 @@ def register_bots_routes(
                 paused=paused,
                 include_detail=True,
                 bot_root=reg.bots_dir / manifest.id,
+                last_run=_last_run_for(manifest.id),
             ),
         }
 
@@ -745,6 +775,7 @@ def register_bots_routes(
                 paused=paused,
                 include_detail=True,
                 bot_root=reg.bots_dir / manifest.id,
+                last_run=_last_run_for(manifest.id),
             ),
         }
 

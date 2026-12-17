@@ -709,7 +709,10 @@ async def test_pause_everything_cancels_active_bot_and_holds_routine_scheduler(
         drained = await scheduler.drain(timeout=5.0)
         assert len(drained) == 1
         assert drained[0]["status"] == "completed"
-        assert routine_calls == [("bot:schedbot:routine-every-min", "tick")]
+        assert len(routine_calls) == 1
+        assert routine_calls[0][0] == "bot:schedbot:routine-every-min"
+        assert "2026-06-01" in routine_calls[0][1]
+        assert routine_calls[0][1].endswith("tick")
 
         # Same minute does not double-fire
         d_same = await scheduler.tick(now=datetime(2026, 6, 1, 10, 2, 45, tzinfo=timezone.utc))
@@ -3446,10 +3449,111 @@ async def test_bot_routine_scheduler_evaluates_cron_in_configured_timezone(
         assert d_est_900[0]["status"] == "dispatched"
         drained = await sched.drain(timeout=5.0)
         assert len(drained) == 1 and drained[0]["status"] == "completed"
-        assert fired == ["bot:tzbot:routine-morning:morning brief"]
+        assert len(fired) == 1
+        assert fired[0].startswith("bot:tzbot:routine-morning:[Current local date/time: 2026-12-15 09:00 EST (America/New_York)]")
+        assert fired[0].endswith("morning brief")
 
         # Invalid timezone falls back cleanly to UTC without crashing
         assert _resolve_routine_tz({"gateway": {"cron_timezone": "Not/A_Real_Zone"}}) == timezone.utc
+    finally:
+        ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_routine_ticks_on_different_days_write_distinct_dated_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Persistent routine sessions receive the current local date/time (gateway.cron_timezone)
+    on every tick so consecutive days write distinct dated files instead of reusing a stale date."""
+    import re
+
+    from prometheus.bots import BotRegistry, BotRoutineScheduler, BotRunner, BotSpendLedger, BotTurnExecution, create_bot
+
+    monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(tmp_path / "data"))
+    bots_dir = tmp_path / "cfg" / "bots"
+    create_bot(
+        bots_dir,
+        _base_bot_payload(
+            "dailybot",
+            routines=[
+                {
+                    "id": "daily-report",
+                    "schedule": "0 9 * * *",
+                    "prompt": "Write today's report to reports/report-YYYY-MM-DD.md",
+                    "enabled": True,
+                },
+                {
+                    "id": "evening-check",
+                    "schedule": "30 21 * * *",
+                    "prompt": "Write evening check to reports/evening-YYYY-MM-DD.md",
+                    "enabled": True,
+                },
+            ],
+        ),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    reg = BotRegistry(bots_dir)
+    ledger = BotSpendLedger(tmp_path / "data" / "spend.db")
+    session_messages: dict[str, list[str]] = {}
+    written_files: list[Path] = []
+
+    async def _writing_exec(manifest, session_id: str, prompt: str, _turns: int, _soul: str, **_kw):
+        # Simulate a persistent routine session accumulating messages across ticks.
+        msgs = session_messages.setdefault(session_id, [])
+        msgs.append(prompt)
+        latest = msgs[-1]
+        m = re.search(r"\[Current local date/time:\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})[^\]]*\]", latest)
+        assert m is not None, f"routine tick message missing local date/time header: {latest!r}"
+        day_str, time_str = m.group(1), m.group(2)
+        prefix = "evening" if "evening" in latest else "report"
+        reports_dir = manifest.workspace / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        out_file = reports_dir / f"{prefix}-{day_str}.md"
+        out_file.write_text(f"run={len(msgs)} date={day_str} time={time_str}\n", encoding="utf-8")
+        written_files.append(out_file)
+        return BotTurnExecution(reply=f"wrote {out_file.name}", model="claude-sonnet-4-6")
+
+    cfg = {"gateway": {"cron_timezone": "America/New_York"}}
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=ledger,
+        config_provider=lambda: cfg,
+        env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+        turn_executor=_writing_exec,
+    )
+    sched = BotRoutineScheduler(runner)
+    try:
+        # Seed before Day 1 09:00 EST (13:50 UTC = 08:50 EST on Dec 15)
+        await sched.tick(now=datetime(2026, 12, 15, 13, 50, 0, tzinfo=timezone.utc), seed_only=True)
+
+        # Day 1 tick: 2026-12-15 09:00 EST (14:00:10 UTC)
+        d1 = await sched.tick(now=datetime(2026, 12, 15, 14, 0, 10, tzinfo=timezone.utc), wait=True)
+        assert len(d1) == 1 and d1[0]["routine_id"] == "daily-report" and d1[0]["status"] == "completed"
+
+        # Evening tick across UTC midnight: 2026-12-16 02:30:10 UTC == 2026-12-15 21:30 EST
+        d_eve = await sched.tick(now=datetime(2026, 12, 16, 2, 30, 10, tzinfo=timezone.utc), wait=True)
+        assert len(d_eve) == 1 and d_eve[0]["routine_id"] == "evening-check" and d_eve[0]["status"] == "completed"
+
+        # Day 2 tick: 2026-12-16 09:00 EST (14:00:10 UTC) on the SAME persistent routine session
+        d2 = await sched.tick(now=datetime(2026, 12, 16, 14, 0, 10, tzinfo=timezone.utc), wait=True)
+        assert len(d2) == 1 and d2[0]["routine_id"] == "daily-report" and d2[0]["status"] == "completed"
+
+        ws_reports = bots_dir / "dailybot" / "workspace" / "reports"
+        f_day1 = ws_reports / "report-2026-12-15.md"
+        f_day2 = ws_reports / "report-2026-12-16.md"
+        f_eve = ws_reports / "evening-2026-12-15.md"
+
+        assert f_day1.is_file()
+        assert f_day2.is_file()
+        assert f_eve.is_file()
+        assert not (ws_reports / "evening-2026-12-16.md").exists()
+        assert f_day1.read_text(encoding="utf-8") == "run=1 date=2026-12-15 time=09:00\n"
+        assert f_day2.read_text(encoding="utf-8") == "run=2 date=2026-12-16 time=09:00\n"
+        assert f_eve.read_text(encoding="utf-8") == "run=1 date=2026-12-15 time=21:30\n"
+        assert len(session_messages["bot:dailybot:routine-daily-report"]) == 2
+        assert "2026-12-15 09:00 EST (America/New_York)" in session_messages["bot:dailybot:routine-daily-report"][0]
+        assert "2026-12-16 09:00 EST (America/New_York)" in session_messages["bot:dailybot:routine-daily-report"][1]
     finally:
         ledger.close()
 

@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import os
+import time
 import uuid
 from urllib.parse import urlsplit
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -855,6 +856,7 @@ class BotRunner:
         env_provider: Callable[[], Mapping[str, str]] | None = None,
         turn_executor: TurnExecutor | None = None,
         app: Any | None = None,
+        history_limit: int = 200,
     ) -> None:
         self.registry = registry
         self.spend_ledger = spend_ledger
@@ -864,6 +866,49 @@ class BotRunner:
         self._app = app
         self._active_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._bot_locks: dict[str, asyncio.Lock] = {}
+        self._run_history: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=max(1, history_limit)
+        )
+        self._last_run_by_bot: dict[str, dict[str, Any]] = {}
+
+    @property
+    def run_history(self) -> list[dict[str, Any]]:
+        """Recent bot run history across scheduled routines and manual turns."""
+        return [dict(item) for item in self._run_history]
+
+    def last_run(self, bot_id: str) -> dict[str, Any] | None:
+        """Most recent recorded run entry for *bot_id*, or ``None`` if never run."""
+        entry = self._last_run_by_bot.get(bot_id)
+        return dict(entry) if entry is not None else None
+
+    def _record_run(
+        self,
+        *,
+        bot_id: str,
+        status: str,
+        finished_at: float,
+        started_at: float | None = None,
+        routine_id: str | None = None,
+        run_id: str | None = None,
+        cost_usd: float | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "bot_id": bot_id,
+            "routine_id": routine_id,
+            "status": status,
+            "started_at": started_at if started_at is not None else finished_at,
+            "finished_at": finished_at,
+        }
+        if run_id is not None:
+            entry["run_id"] = run_id
+        if cost_usd is not None:
+            entry["cost_usd"] = round(float(cost_usd), 6)
+        if error is not None:
+            entry["error"] = error
+        self._run_history.append(entry)
+        self._last_run_by_bot[bot_id] = entry
+        return dict(entry)
 
     @staticmethod
     async def _settle_compaction(partial_usage: dict[str, Any]) -> None:
@@ -1024,6 +1069,7 @@ class BotRunner:
             manifest = self._resolve_manifest(bot_id)
             soul_text = resolve_bot_soul(manifest, bot_root=self._bot_root_for(manifest))
             run_id = uuid.uuid4().hex
+            started_ts = float(now) if now is not None else time.time()
             delegated_by = f"bot_routine:{routine_id}" if routine_id else "owner"
             effective_unattended = True if routine_id else bool(unattended)
             cfg = self._config_provider() or {}
@@ -1079,13 +1125,33 @@ class BotRunner:
             execution: BotTurnExecution | None = None
             try:
                 execution = await asyncio.wait_for(child_task, timeout=effective_timeout)
-            except BaseException:
+            except BaseException as exc:
                 if not child_task.done():
                     child_task.cancel()
                     try:
                         await child_task
                     except BaseException:
                         pass
+                finished_ts = float(now) if now is not None else time.time()
+                if isinstance(exc, _pause.Paused):
+                    err_status, err_msg = "paused", None
+                elif isinstance(exc, BotBudgetExceededError):
+                    err_status, err_msg = "budget_exceeded", str(exc)
+                elif isinstance(exc, asyncio.TimeoutError):
+                    err_status, err_msg = "timed_out", None
+                elif isinstance(exc, asyncio.CancelledError):
+                    err_status, err_msg = "cancelled", None
+                else:
+                    err_status, err_msg = "failed", str(exc)
+                self._record_run(
+                    bot_id=manifest.id,
+                    status=err_status,
+                    started_at=started_ts,
+                    finished_at=finished_ts,
+                    routine_id=routine_id,
+                    run_id=run_id,
+                    error=err_msg,
+                )
                 raise
             finally:
                 bucket.discard(child_task)
@@ -1104,6 +1170,16 @@ class BotRunner:
             spent_today = self.spend_ledger.spent_today(manifest.id, now=now)
             remaining = self.spend_ledger.remaining_usd(
                 manifest.id, manifest.limits.spend_daily_usd, now=now
+            )
+            finished_ts = float(now) if now is not None else time.time()
+            self._record_run(
+                bot_id=manifest.id,
+                status="completed",
+                started_at=started_ts,
+                finished_at=finished_ts,
+                routine_id=routine_id,
+                run_id=run_id,
+                cost_usd=cost_usd,
             )
             return BotTurnResult(
                 run_id=run_id,
@@ -1129,6 +1205,7 @@ class BotRunner:
         requested_max_turns: int | None = None,
         now: float | None = None,
         timeout_seconds: float | None = None,
+        tz: tzinfo | None = None,
     ) -> BotTurnResult:
         """Execute a declared routine for *bot_id* strictly unattended through :meth:`run_turn`."""
         manifest = self._resolve_manifest(bot_id)
@@ -1137,9 +1214,12 @@ class BotRunner:
             raise LookupError(f"unknown routine {routine_id!r} for bot {bot_id!r}")
         if not routine.enabled:
             raise BotManifestError(f"routine {routine_id!r} for bot {bot_id!r} is disabled")
+        cfg = self._config_provider() or {}
+        routine_tz = tz if tz is not None else _resolve_routine_tz(cfg)
+        stamped_prompt = _format_routine_prompt(routine.prompt, now=now, tz=routine_tz)
         return await self.run_turn(
             bot_id,
-            routine.prompt,
+            stamped_prompt,
             session_suffix=f"routine-{routine.id}",
             routine_id=routine.id,
             requested_max_turns=requested_max_turns,
@@ -1262,6 +1342,39 @@ def _resolve_routine_tz(config: Mapping[str, Any] | None = None) -> tzinfo:
         return timezone.utc
 
 
+def _format_routine_prompt(
+    prompt: str,
+    *,
+    now: float | None = None,
+    tz: tzinfo | None = None,
+) -> str:
+    """Prepend the current local date and time in *tz* to a routine prompt.
+
+    Persistent routine sessions (``bot:<id>:routine-<routine_id>``) reuse prior
+    conversation turns, so stamping every tick with the current local date and
+    time in ``gateway.cron_timezone`` prevents a bot from carrying forward a
+    stale date from an earlier run.
+    """
+    target_tz = tz if tz is not None else timezone.utc
+    dt_utc = (
+        datetime.fromtimestamp(now, tz=timezone.utc)
+        if now is not None
+        else datetime.now(timezone.utc)
+    )
+    local_dt = dt_utc.astimezone(target_tz)
+    tz_label = local_dt.tzname() or ""
+    if isinstance(target_tz, ZoneInfo):
+        tz_suffix = (
+            f" {tz_label} ({target_tz.key})"
+            if tz_label and tz_label != target_tz.key
+            else f" {target_tz.key}"
+        )
+    else:
+        tz_suffix = f" {tz_label}" if tz_label else ""
+    stamp = f"{local_dt.strftime('%Y-%m-%d %H:%M')}{tz_suffix}"
+    return f"[Current local date/time: {stamp}]\n\n{prompt.strip()}"
+
+
 def _routine_occurrence_dt(
     schedule: str,
     now_dt: datetime,
@@ -1374,6 +1487,7 @@ class BotRoutineScheduler:
         started_ts: float,
         *,
         clock_override: float | None = None,
+        routine_tz: tzinfo | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "bot_id": bot_id,
@@ -1384,7 +1498,12 @@ class BotRoutineScheduler:
         try:
             # Pass now=clock_override ONLY if the caller injected a synthetic clock; in production
             # clock_override is None so spend is stamped at record time (never stale tick start time).
-            result = await self.runner.run_routine(bot_id, routine_id, now=clock_override)
+            result = await self.runner.run_routine(
+                bot_id,
+                routine_id,
+                now=clock_override,
+                tz=routine_tz,
+            )
             entry["status"] = "completed"
             entry["run_id"] = result.run_id
             entry["cost_usd"] = result.cost_usd
@@ -1500,6 +1619,7 @@ class BotRoutineScheduler:
                         occ,
                         now_ts,
                         clock_override=clock_override,
+                        routine_tz=routine_tz,
                     ),
                     name=f"bot-routine-{m.id}-{r.id}",
                 )
