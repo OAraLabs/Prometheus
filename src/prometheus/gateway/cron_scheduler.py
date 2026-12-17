@@ -322,6 +322,12 @@ def vet_cron_command(command: str, cwd: str | None = None) -> tuple[bool, str]:
         return False, f"SecurityGate error: {exc}"
     if decision.action == "ALLOW":
         return True, ""
+    if getattr(decision, "safety", False):
+        # cron_create hands this text to the model: a safety check's detail would let it probe the detector. The
+        # gate's audit row keeps the full reason.
+        from prometheus.permissions.checker import SAFETY_CHECK_TEXT
+
+        return False, SAFETY_CHECK_TEXT
     return False, decision.reason or f"blocked by SecurityGate ({decision.action})"
 
 

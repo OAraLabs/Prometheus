@@ -43,7 +43,7 @@
      "content_json": {
       "$json": [
        {
-        "content": "Permission denied for memory",
+        "content": "Permission denied for memory (no approver available): MEMORY.md, in every prompt: add 'The parity canary colour is teal.'",
         "is_error": true,
         "tool_use_id": "JnInPgy6PHuZy3VNj0POr64GBmNgAcA6",
         "type": "tool_result"
@@ -280,7 +280,7 @@
        {
         "$json": [
          {
-          "content": "Permission denied for memory",
+          "content": "Permission denied for memory (no approver available): MEMORY.md, in every prompt: add 'The parity canary colour is teal.'",
           "is_error": true,
           "tool_use_id": "JnInPgy6PHuZy3VNj0POr64GBmNgAcA6",
           "type": "tool_result"
@@ -616,7 +616,8 @@
       "reason",
       "tool_input_summary",
       "user_id",
-      "session_id"
+      "session_id",
+      "safety"
      ],
      "rows": [
       [
@@ -628,7 +629,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ]
      ]
     }
@@ -639,6 +641,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -1827,7 +1830,7 @@
        0,
        null,
        "permission_denied",
-       "User denied permission for memory",
+       "No approver available for memory: MEMORY.md, in every prompt: add 'The parity canary colour is teal.'",
        null,
        {
         "$json": {

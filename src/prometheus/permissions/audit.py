@@ -54,6 +54,9 @@ class AuditEntry:
     tool_input_summary: str = ""
     user_id: str | None = None
     session_id: str | None = None
+    #: The gate made this decision as a SAFETY check (``PermissionDecision.safety``). ``audit_query`` shows the
+    #: model only that a safety check fired, never this row's reason; the owner's own views keep the full text.
+    safety: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -416,6 +419,7 @@ class AuditLogger:
                     session_id TEXT
                 )
             """)
+            self._has_safety = self._ensure_safety_column(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_ts ON permission_audit(timestamp DESC)"
             )
@@ -425,6 +429,42 @@ class AuditLogger:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_tool ON permission_audit(tool_name)"
             )
+
+    #: Reason prefixes the gate's safety checks have always written, used ONCE to flag rows recorded before the
+    #: ``safety`` column existed. Matching wording is acceptable for that one-off backfill only; new rows are
+    #: flagged by the gate itself.
+    _SAFETY_REASON_BACKFILL = (
+        "Exfiltration blocked:%",
+        "Sends a sensitive file over the network%",
+        "Command requires approval:%",
+        "Blocked command pattern%",
+        "Blocked: recursive rm%",
+    )
+
+    @classmethod
+    def _ensure_safety_column(cls, conn: sqlite3.Connection) -> bool:
+        """Add the ``safety`` column to a database from before it existed; True when the column is there.
+
+        Never raises: a read-only database, or another process adding the column at the same moment (both start
+        after an upgrade), must not stop the logger from being built. Without the column, rows are still written,
+        only unflagged.
+        """
+        def has_column() -> bool:
+            return "safety" in {row[1] for row in conn.execute("PRAGMA table_info(permission_audit)")}
+
+        if has_column():
+            return True
+        try:
+            conn.execute("ALTER TABLE permission_audit ADD COLUMN safety INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError as exc:  # read-only, or the other opener won the race
+            logger.debug("audit: could not add the safety column (%s)", exc)
+            return has_column()
+        try:
+            where = " OR ".join("reason LIKE ?" for _ in cls._SAFETY_REASON_BACKFILL)
+            conn.execute(f"UPDATE permission_audit SET safety = 1 WHERE {where}", cls._SAFETY_REASON_BACKFILL)
+        except sqlite3.Error as exc:
+            logger.warning("audit: could not flag older safety rows (%s)", exc)
+        return True
 
     @classmethod
     def redact(cls, text: str) -> str:
@@ -479,6 +519,7 @@ class AuditLogger:
         tool_input: dict | str | None = None,
         user_id: str | None = None,
         session_id: str | None = None,
+        safety: bool = False,
     ) -> AuditEntry:
         """Log a security decision to JSONL + SQLite + standard logger."""
         entry = AuditEntry(
@@ -505,6 +546,7 @@ class AuditLogger:
             tool_input_summary=self._summarize_input(tool_input),
             user_id=user_id,
             session_id=session_id,
+            safety=safety,
         )
 
         # Append to JSONL (append-only, crash-safe)
@@ -517,17 +559,31 @@ class AuditLogger:
         # Insert into SQLite
         try:
             with sqlite3.connect(self.db_path) as conn:
-                conn.execute(
-                    """INSERT INTO permission_audit
-                       (timestamp, tool_name, decision, trust_level, reason,
-                        tool_input_summary, user_id, session_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        entry.timestamp, entry.tool_name, entry.decision.value,
-                        entry.trust_level, entry.reason, entry.tool_input_summary,
-                        entry.user_id, entry.session_id,
-                    ),
+                values: tuple[Any, ...] = (
+                    entry.timestamp, entry.tool_name, entry.decision.value,
+                    entry.trust_level, entry.reason, entry.tool_input_summary,
+                    entry.user_id, entry.session_id,
                 )
+                if not getattr(self, "_has_safety", True):
+                    # Retried on each write: a lost race (the database was locked) must not leave this process
+                    # writing unflagged safety rows for the rest of its life.
+                    self._has_safety = self._ensure_safety_column(conn)
+                if getattr(self, "_has_safety", True):
+                    conn.execute(
+                        """INSERT INTO permission_audit
+                           (timestamp, tool_name, decision, trust_level, reason,
+                            tool_input_summary, user_id, session_id, safety)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (*values, int(entry.safety)),
+                    )
+                else:  # a database the column could not be added to: the row, unflagged, rather than no row
+                    conn.execute(
+                        """INSERT INTO permission_audit
+                           (timestamp, tool_name, decision, trust_level, reason,
+                            tool_input_summary, user_id, session_id)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        values,
+                    )
         except sqlite3.Error as exc:
             logger.warning("Failed to write audit SQLite: %s", exc)
 
@@ -573,6 +629,7 @@ class AuditLogger:
                 tool_input_summary=row["tool_input_summary"] or "",
                 user_id=row["user_id"],
                 session_id=row["session_id"],
+                safety=bool(row["safety"]) if "safety" in row.keys() else False,
             )
             for row in rows
         ]

@@ -75,7 +75,15 @@ class AuditQueryTool(BaseTool):
         for e in entries:
             ts = datetime.fromtimestamp(e.timestamp).strftime("%m-%d %H:%M:%S")
             icon = "ok" if e.decision == AuditDecision.ALLOW else "DENY"
-            lines.append(f"[{ts}] {icon:4} {e.decision.value:16} {e.tool_name:15} {e.reason}")
+            # A safety check's reason is withheld here as it is from the refused call's own result: the model asking
+            # this tool would otherwise learn which spelling the check caught. The owner's audit views show it.
+            if getattr(e, "safety", False):
+                from prometheus.permissions.checker import SAFETY_CHECK_TEXT
+
+                shown = SAFETY_CHECK_TEXT
+            else:
+                shown = e.reason
+            lines.append(f"[{ts}] {icon:4} {e.decision.value:16} {e.tool_name:15} {shown}")
 
         # Stats summary
         stats = self._audit.stats(hours=24)

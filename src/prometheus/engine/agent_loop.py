@@ -5757,6 +5757,29 @@ async def _maybe_suggest_printing_press(
     )
 
 
+#: What the model is told when the owner declined a call, or the approval timed out or failed. Nothing else: no
+#: reason and no path hint, so a "no" never reads as "try it another way".
+_OWNER_DECLINED_TEXT = "The owner did not approve this action. Do not retry it another way; ask the owner."
+#: What the model is told for a refusal by a safety check (exfiltration, the always-blocked floor, the network/install
+#: patterns): the detail would tell an injected instruction which words to avoid next time. The gate marks those
+#: decisions (``PermissionDecision.safety``) where it makes them; nothing here guesses from the wording.
+_SAFETY_CHECK_TEXT = "Blocked by a safety check."
+#: Longest reason the model is shown; the full reason stays in the audit log, telemetry and the approval card.
+_MODEL_REASON_MAX = 300
+
+
+def _model_visible_reason(reason: str | None, *, safety: bool = False) -> str:
+    """The part of a gate reason the MODEL may see: none of a safety check's, at most 300 characters of any other."""
+    if safety:
+        return _SAFETY_CHECK_TEXT
+    if not reason:
+        return ""
+    shown = " ".join(reason.split())
+    if len(shown) > _MODEL_REASON_MAX:
+        shown = shown[: _MODEL_REASON_MAX - 1].rstrip() + "…"
+    return shown
+
+
 async def _execute_tool_call(
     context: LoopContext,
     tool_name: str,
@@ -6521,8 +6544,28 @@ async def _execute_tool_call(
             # and `permission_prompt` being populated by NO site on ANY
             # surface is what it looks like when you rely on wiring instead.
             _prompt = context.permission_prompt
+            _no_approver = False
             if _prompt is None and context.permission_checker is not None:
-                _prompt = getattr(context.permission_checker, "request_approval", None)
+                _gate_req = getattr(context.permission_checker, "request_approval", None)
+                if _gate_req is not None:
+                    from prometheus.permissions.checker import SecurityGate as _SecurityGate
+
+                    # A bare SecurityGate with _approval_queue=None has no operator
+                    # channel wired (e.g. CLI / --once): request_approval() returns
+                    # False immediately without asking anyone. Treat that as
+                    # "no approver available" instead of mislabeling it "User denied",
+                    # while keeping custom gates/wrappers that override request_approval
+                    # working as before. The queue is read from the gate the method is
+                    # BOUND to, which is where request_approval reads it and where the
+                    # daemon wires it (security_gate._approval_queue): a wrapper that
+                    # hands out an inner gate's request_approval asks that gate's queue.
+                    if (
+                        getattr(_gate_req, "__func__", None) is _SecurityGate.request_approval
+                        and getattr(getattr(_gate_req, "__self__", None), "_approval_queue", None) is None
+                    ):
+                        _no_approver = True
+                    else:
+                        _prompt = _gate_req
             if decision.requires_confirmation and _prompt is not None:
                 # THE ARGUMENTS ARE PART OF THE ASK. For a desktop action the
                 # reason names the app and the verb; only the arguments say
@@ -6557,13 +6600,21 @@ async def _execute_tool_call(
                 if confirmed and _asked is not None and _asked[0] == tool_name:
                     _approved_request_id = _asked
                 if not confirmed:
+                    _deny_detail = (
+                        f"User denied permission for {tool_name}: {decision.reason}"
+                        if decision.reason
+                        else f"User denied permission for {tool_name}"
+                    )
+                    # The owner said no, or the approval timed out or failed: the model is told only that, never the
+                    # gate's reason (which can name a path or a form the gate would let through without asking).
+                    _deny_content = f"Permission denied for {tool_name}: {_OWNER_DECLINED_TEXT}"
                     if context.telemetry is not None:
                         context.telemetry.record(
                             model=_serving_model(context),
                             tool_name=tool_name,
                             success=False,
                             error_type="permission_denied",
-                            error_detail=f"User denied permission for {tool_name}",
+                            error_detail=_deny_detail,
                             repairs=len(repair_log),
                             served_model=served_model,
                             parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
@@ -6573,9 +6624,48 @@ async def _execute_tool_call(
                         )
                     return ToolResultBlock(
                         tool_use_id=tool_use_id,
-                        content=f"Permission denied for {tool_name}",
+                        content=_deny_content,
                         is_error=True,
                     )
+            elif decision.requires_confirmation and _no_approver:
+                _no_approver_detail = (
+                    f"No approver available for {tool_name}: {decision.reason}"
+                    if decision.reason
+                    else f"No approver available for {tool_name}"
+                )
+                from prometheus.permissions.tool_paths import (
+                    RELATIVE_PATH_RETRY_HINT as _RETRY_HINT,
+                    is_relative_path_reason as _is_relative_reason,
+                )
+
+                _safety = bool(getattr(decision, "safety", False))
+                _shown = _model_visible_reason(decision.reason, safety=_safety)
+                if _shown and not _safety and _is_relative_reason(decision.reason):
+                    _shown = f"{_shown} — {_RETRY_HINT}"
+                _no_approver_content = (
+                    f"Permission denied for {tool_name} (no approver available): {_shown}"
+                    if _shown
+                    else f"Permission denied for {tool_name} (no approver available)"
+                )
+                if context.telemetry is not None:
+                    context.telemetry.record(
+                        model=_serving_model(context),
+                        tool_name=tool_name,
+                        success=False,
+                        error_type="permission_denied",
+                        error_detail=_no_approver_detail,
+                        repairs=len(repair_log),
+                        served_model=served_model,
+                        parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                        session_id=_row_session,
+                        **_v2_call(tool_name, tool_use_id, success=False,
+                                   repair_log=repair_log, raw_call=_raw_call),
+                    )
+                return ToolResultBlock(
+                    tool_use_id=tool_use_id,
+                    content=_no_approver_content,
+                    is_error=True,
+                )
             else:
                 if context.telemetry is not None:
                     context.telemetry.record(
@@ -6593,7 +6683,10 @@ async def _execute_tool_call(
                     )
                 return ToolResultBlock(
                     tool_use_id=tool_use_id,
-                    content=decision.reason or f"Permission denied for {tool_name}",
+                    content=(
+                        _model_visible_reason(decision.reason, safety=bool(getattr(decision, "safety", False)))
+                        or f"Permission denied for {tool_name}"
+                    ),
                     is_error=True,
                 )
 

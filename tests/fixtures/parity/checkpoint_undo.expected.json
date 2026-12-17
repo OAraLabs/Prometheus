@@ -801,7 +801,8 @@
       "reason",
       "tool_input_summary",
       "user_id",
-      "session_id"
+      "session_id",
+      "safety"
      ],
      "rows": [
       [
@@ -813,7 +814,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ],
       [
        2,
@@ -824,7 +826,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ],
       [
        3,
@@ -835,7 +838,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ],
       [
        4,
@@ -846,7 +850,8 @@
        "Auto-allowed (user-initiated)",
        "",
        null,
-       null
+       null,
+       0
       ]
      ]
     }
@@ -857,6 +862,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -868,6 +874,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -879,6 +886,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -890,6 +898,7 @@
     {
      "decision": "allow",
      "reason": "Auto-allowed (user-initiated)",
+     "safety": false,
      "session_id": null,
      "timestamp": "<time>",
      "timestamp_iso": "<time>",
@@ -2095,7 +2104,7 @@
        "desktop:parity-undo",
        {
         "$json": {
-         "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
+         "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Pass an absolute path inside the workspace. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
          "name": "write_file",
          "parameters": {
           "description": "Arguments for the file write tool.",
@@ -2112,7 +2121,7 @@
             "type": "boolean"
            },
            "path": {
-            "description": "Path of the file to write",
+            "description": "Absolute path of the file to write (inside the workspace)",
             "title": "Path",
             "type": "string",
             "x-prometheus-path": "file",
@@ -2165,7 +2174,7 @@
        "desktop:parity-undo",
        {
         "$json": {
-         "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
+         "description": "Create or overwrite a file with UTF-8 text content, written verbatim. Pass an absolute path inside the workspace. Handles any text-based format (.md, .py, .json, .csv, .svg, .html). For binary or converted formats (.pdf, .docx, .xlsx, images), write the source as text with this tool, then convert it via bash (e.g. pandoc, python-docx, libreoffice) — do not refuse these formats.",
          "name": "write_file",
          "parameters": {
           "description": "Arguments for the file write tool.",
@@ -2182,7 +2191,7 @@
             "type": "boolean"
            },
            "path": {
-            "description": "Path of the file to write",
+            "description": "Absolute path of the file to write (inside the workspace)",
             "title": "Path",
             "type": "string",
             "x-prometheus-path": "file",
