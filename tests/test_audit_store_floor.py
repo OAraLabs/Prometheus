@@ -178,6 +178,9 @@ def test_the_daemon_stops_at_startup_when_its_store_cannot_open(tmp_path, monkey
     ("prometheus-bash (enforce)", True),
     ("prometheus-bash//null-/usr/bin/cat (enforce)", True),
     ("prometheus-bash", True),
+    ("prometheus-bash (kill)", True),
+    ("prometheus-bash (complain)", False),
+    ("prometheus-bash (unconfined)", False),
     ("unconfined", False),
     ("prometheus-bash-other (enforce)", False),
     ("snap.prometheus-bash (enforce)", False),
@@ -189,6 +192,21 @@ def test_the_linux_marker_is_the_floors_own_label(label, floored):
 
 def test_an_ordinary_process_is_not_floored():
     assert C.this_process_is_floored() is False
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the Seatbelt marker is macOS's")
+@pytest.mark.parametrize(("err", "floored"), [(1, True), (13, False), (2, False)])  # EPERM, EACCES, ENOENT
+def test_only_seatbelts_own_refusal_is_the_marker(monkeypatch, err, floored):
+    """Seatbelt refuses with EPERM. A folder made 0700 (EACCES) is ordinary file modes, not the floor."""
+    real_listdir = os.listdir
+
+    def listdir(path="."):
+        if path == C.SEATBELT_MARKER_DIR:
+            raise OSError(err, os.strerror(err), path)
+        return real_listdir(path)
+
+    monkeypatch.setattr(C.os, "listdir", listdir)
+    assert C.this_process_is_floored() is floored
 
 
 # ── the real thing (macOS only) ──────────────────────────────────────────────

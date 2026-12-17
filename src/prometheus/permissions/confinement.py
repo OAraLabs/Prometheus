@@ -53,6 +53,7 @@ reports for itself from ``/proc/self/attr/current``.
 from __future__ import annotations
 
 import atexit
+import errno
 import glob as _glob
 import logging
 import os
@@ -720,10 +721,10 @@ def this_process_is_floored() -> bool:
             return False
         try:
             os.listdir(SEATBELT_MARKER_DIR)
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+        except OSError as exc:
+            # Seatbelt refuses with EPERM; ordinary file modes refuse with EACCES, which is NOT the marker (a
+            # hardening script making the folder 0700 must not turn every process into a "floored" one).
+            return exc.errno == errno.EPERM
         return False
     if sys.platform.startswith("linux"):
         for attr in ("/proc/self/attr/apparmor/current", "/proc/self/attr/current"):
@@ -736,8 +737,12 @@ def this_process_is_floored() -> bool:
 
 
 def label_is_the_floor(label: str) -> bool:
-    """Is an AppArmor label (as ``/proc/self/attr/current`` reports it) the floor's profile, or a child of it?"""
-    return label.split(" ", 1)[0].split("//", 1)[0] == PROFILE
+    """Is an AppArmor label (as ``/proc/self/attr/current`` reports it) the floor's profile, or a child of it, ENFORCING?
+
+    A profile in complain (or AppArmor 4's unconfined) mode refuses nothing, so a process under it is not floored.
+    """
+    name, _, mode = label.partition(" ")
+    return name.split("//", 1)[0] == PROFILE and mode in ("", "(enforce)", "(kill)")
 
 
 def seatbelt_possible() -> bool:
