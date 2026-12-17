@@ -600,6 +600,11 @@ def test_a_read_only_older_database_still_opens_and_logs_nothing_lost(tmp_path: 
     """The upgrade cannot add the column to a read-only database: the logger is still built, never raises."""
     import os
 
+    import pytest
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores the 0444 mode this test relies on")
+
     from prometheus.permissions.audit import AuditDecision, AuditLogger
 
     d = tmp_path / "audit"
