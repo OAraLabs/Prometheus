@@ -24,7 +24,7 @@ from prometheus.config import shipped_defaults
 from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
 from prometheus.permissions import checker
 from prometheus.permissions import confinement as C
-from prometheus.permissions.audit import AuditDecision, AuditLogger
+from prometheus.permissions.audit import AuditDecision, AuditLogger, AuditStoreUnavailable
 from prometheus.permissions.checker import SecurityGate
 from prometheus.tools.base import ToolRegistry
 from prometheus.tools.builtin.file_read import FileReadTool
@@ -137,15 +137,58 @@ def test_the_log_line_of_a_safety_decision_carries_no_reason(tmp_path, caplog):
     assert any(r.reason.startswith("Exfiltration blocked") for r in rows)  # the store keeps the full reason
 
 
-def test_a_process_that_cannot_open_the_store_starts_without_it(tmp_path, caplog):
-    """A Prometheus started inside a confined shell is refused the store: it runs without an audit trail, saying so,
-    instead of failing to start."""
+def test_a_process_the_floor_does_not_confine_refuses_to_run_without_the_store(tmp_path, monkeypatch):
+    """Only a process the shell's floor confines may run without the store; anywhere else, failing to open it is an
+    error that names the folder, not a warning."""
+    monkeypatch.setattr(C, "this_process_is_floored", lambda: False)
+    blocker = tmp_path / "data"
+    blocker.write_text("a file where the folder would go\n")
+    with pytest.raises(AuditStoreUnavailable, match="does not run without its audit trail") as raised:
+        AuditLogger.open_for_this_process(blocker / "security")
+    assert str(blocker / "security") in str(raised.value)
+    assert AuditLogger.open_for_this_process(tmp_path / "ok" / "security") is not None
+
+
+def test_a_process_inside_the_floor_runs_without_the_store_and_says_so(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(C, "this_process_is_floored", lambda: True)
     blocker = tmp_path / "data"
     blocker.write_text("a file where the folder would go\n")
     with caplog.at_level(logging.WARNING, logger="prometheus.permissions.audit"):
-        assert AuditLogger.open_or_none(blocker / "security") is None
-    assert "keeps no audit trail" in caplog.text
-    assert AuditLogger.open_or_none(tmp_path / "ok" / "security") is not None
+        assert AuditLogger.open_for_this_process(blocker / "security") is None
+    assert "inside the confined shell" in caplog.text and "keeps no audit trail" in caplog.text
+
+
+def test_the_daemon_stops_at_startup_when_its_store_cannot_open(tmp_path, monkeypatch, capsys, caplog):
+    """The factory the daemon, the CLI and the gym build their gate with exits 2 with an ERROR line, not a
+    traceback and not a gate with no audit trail."""
+    from prometheus.__main__ import create_security_gate
+
+    monkeypatch.setattr(C, "this_process_is_floored", lambda: False)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "security").write_text("a file where the store's folder would go\n")
+    monkeypatch.setenv("PROMETHEUS_DATA_DIR", str(tmp_path / "data"))
+    with caplog.at_level(logging.CRITICAL, logger="prometheus"), pytest.raises(SystemExit) as stopped:
+        create_security_gate({})
+    assert stopped.value.code == 2
+    assert "error: the audit store at" in capsys.readouterr().err
+    assert any(r.levelno == logging.CRITICAL and "audit store" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(("label", "floored"), [
+    ("prometheus-bash (enforce)", True),
+    ("prometheus-bash//null-/usr/bin/cat (enforce)", True),
+    ("prometheus-bash", True),
+    ("unconfined", False),
+    ("prometheus-bash-other (enforce)", False),
+    ("snap.prometheus-bash (enforce)", False),
+    ("", False),
+])
+def test_the_linux_marker_is_the_floors_own_label(label, floored):
+    assert C.label_is_the_floor(label) is floored
+
+
+def test_an_ordinary_process_is_not_floored():
+    assert C.this_process_is_floored() is False
 
 
 # ── the real thing (macOS only) ──────────────────────────────────────────────
@@ -212,3 +255,55 @@ def test_the_real_preflight_still_holds():
     ok, detail = C._probe_seatbelt()
     assert ok, detail
     assert "audit store" in detail
+
+
+_CHILD = """
+import logging, sys
+from pathlib import Path
+logging.basicConfig(level=logging.WARNING, stream=sys.stdout, format="%(message)s")
+from prometheus.permissions.confinement import this_process_is_floored
+from prometheus.permissions.audit import AuditLogger, AuditStoreUnavailable
+print("floored", this_process_is_floored())
+try:
+    print("store", AuditLogger.open_for_this_process(Path(sys.argv[1])))
+except AuditStoreUnavailable as exc:
+    print("refused", exc)
+"""
+
+
+def _child(home: Path, store: Path, *, floored: bool) -> str:
+    src = str(Path(__file__).resolve().parent.parent / "src")
+    argv = [sys.executable, "-P", "-s", "-c", _CHILD, str(store)]
+    if floored:
+        argv = [C.SANDBOX_EXEC, "-p", C.seatbelt_profile(home), *argv]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "HOME": str(home), "PYTHONPATH": src})
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+@real
+def test_the_real_floor_carries_its_marker_and_nothing_else_does(tmp_path):
+    home = _home_with_store(tmp_path)
+    assert "listed" not in _sh(home, f'ls "{C.SEATBELT_MARKER_DIR}" && echo listed').stdout
+    assert _sh(home, f'ls -d "{C.SEATBELT_MARKER_DIR}" >/dev/null && ls /private/var >/dev/null && echo ok'
+               ).stdout.strip() == "ok"
+    assert C.this_process_is_floored() is False
+
+
+@real
+def test_a_prometheus_started_inside_the_real_floor_runs_without_the_store(tmp_path):
+    home = _home_with_store(tmp_path)
+    out = _child(home, home / ".prometheus" / "data" / "security", floored=True)
+    assert "floored True" in out
+    assert "store None" in out and "inside the confined shell" in out
+
+
+@real
+def test_the_same_failure_outside_the_floor_refuses_to_run(tmp_path):
+    home = tmp_path.resolve() / "home"
+    (home / ".prometheus").mkdir(parents=True)
+    (home / ".prometheus" / "data").write_text("a file where the folder would go\n")
+    out = _child(home, home / ".prometheus" / "data" / "security", floored=False)
+    assert "floored False" in out
+    assert "refused the audit store at" in out and "store None" not in out

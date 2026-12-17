@@ -697,6 +697,49 @@ MECHANISM_APPARMOR: Final[str] = "apparmor"
 MECHANISM_SEATBELT: Final[str] = "seatbelt"
 _SEATBELT_CACHE_KEY: Final[str] = "seatbelt:sandbox-exec"
 
+#: The floor's own marker on macOS. The Seatbelt profile refuses LISTING this always-empty, root-owned folder, which
+#: nothing needs to read; it can still be stat'ed, and its parent listed. So a process that can list ``/private/var``
+#: and stat this folder but not list it runs under the shell's floor (:func:`this_process_is_floored`). Set by the
+#: kernel's own enforcement, not by an environment variable a process could set or clear.
+SEATBELT_MARKER_DIR: Final[str] = "/private/var/empty"
+
+
+def this_process_is_floored() -> bool:
+    """Does the shell's read floor confine THIS process? Read from the floor's own marker, by outcome.
+
+    macOS: the Seatbelt profile's marker (:data:`SEATBELT_MARKER_DIR`); a sandbox that refuses more than the marker
+    (the parent too, or the stat) is not this floor. Linux: the AppArmor label the kernel reports for this process
+    is :data:`PROFILE`. Anything else, or anything that cannot be read, is False: the caller then treats the process
+    as unconfined, which is the side that fails loudly.
+    """
+    if sys.platform == "darwin":
+        try:
+            os.stat(SEATBELT_MARKER_DIR)
+            os.listdir(os.path.dirname(SEATBELT_MARKER_DIR))
+        except OSError:
+            return False
+        try:
+            os.listdir(SEATBELT_MARKER_DIR)
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return False
+    if sys.platform.startswith("linux"):
+        for attr in ("/proc/self/attr/apparmor/current", "/proc/self/attr/current"):
+            try:
+                label = Path(attr).read_text(errors="replace").replace("\x00", "").strip()
+            except OSError:
+                continue
+            return label_is_the_floor(label)
+    return False
+
+
+def label_is_the_floor(label: str) -> bool:
+    """Is an AppArmor label (as ``/proc/self/attr/current`` reports it) the floor's profile, or a child of it?"""
+    return label.split(" ", 1)[0].split("//", 1)[0] == PROFILE
+
+
 def seatbelt_possible() -> bool:
     """A Mac with ``sandbox-exec``. Nothing to load: the profile travels on each command line."""
     return sys.platform == "darwin" and os.path.exists(SANDBOX_EXEC)
@@ -1046,6 +1089,8 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         # The credentials folder, whole (the env file's backups, the APNs signing key, any token beside it).
         + f'  (subpath "{base}/.config/prometheus")\n'
         f'  (require-all (subpath "{base}/.config") (regex #"/\\.config/[^/]+/[^/]*env$")))\n'
+        # The floor's own marker (this_process_is_floored): listing an always-empty folder, nothing else.
+        f'(deny file-read-data (literal "{SEATBELT_MARKER_DIR}"))\n'
         "(deny file-write*\n"
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_REGISTRY_REGEX})\n' for d in data_dirs)
         + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_CRON_REGEX})\n' for d in data_dirs)

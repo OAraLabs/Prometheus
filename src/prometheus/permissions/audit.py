@@ -68,6 +68,17 @@ class AuditEntry:
         return json.dumps(self.to_dict())
 
 
+class AuditStoreUnavailable(RuntimeError):
+    """The audit store cannot be opened by a process the floor does not confine: startup must stop and say why."""
+
+    def __init__(self, data_dir: Path, cause: BaseException) -> None:
+        self.data_dir = data_dir
+        super().__init__(
+            f"the audit store at {data_dir} cannot be opened ({cause}). Prometheus does not run without its audit "
+            f"trail: check that the folder exists, is a folder, and is owned and writable by this user, then start "
+            f"it again.")
+
+
 class AuditLogger:
     """Persistent audit log for security decisions."""
 
@@ -404,19 +415,25 @@ class AuditLogger:
         self._init_db()
 
     @classmethod
-    def open_or_none(cls, data_dir: Path) -> AuditLogger | None:
-        """The store, or None (with a warning) when this process cannot open it.
+    def open_for_this_process(cls, data_dir: Path) -> AuditLogger | None:
+        """The store; None ONLY when this process runs under the shell's floor; otherwise a failure is raised.
 
-        A Prometheus started from inside a confined shell (a model running ``oara`` itself) is refused the store by
-        the shell's own floor; it runs without an audit trail rather than failing to start. The gate still decides
-        every call; only the record of it is missing, and the warning says so.
+        A Prometheus started from inside the confined shell (a model running ``oara`` itself) is refused the store
+        by that floor, which is the point of it: that process runs without an audit trail, says so, and the gate
+        still decides every call. Whether it is that process is read from the floor's own marker
+        (``confinement.this_process_is_floored``), never from the kind of error. Anywhere else (the daemon, the CLI
+        on the owner's terminal) a store that cannot be opened raises :class:`AuditStoreUnavailable`: the process
+        must not run unaudited without anyone being told.
         """
         try:
             return cls(data_dir)
         except (OSError, sqlite3.Error) as exc:
-            logger.warning("audit: the audit store at %s cannot be opened (%s); this process keeps no audit trail",
-                           data_dir, exc)
-            return None
+            from prometheus.permissions.confinement import this_process_is_floored
+            if this_process_is_floored():
+                logger.warning("audit: this process runs inside the confined shell, whose floor refuses the audit "
+                               "store at %s (%s); it keeps no audit trail", data_dir, exc)
+                return None
+            raise AuditStoreUnavailable(data_dir, exc) from exc
 
     def _init_db(self) -> None:
         """Create audit table if it doesn't exist."""
