@@ -430,6 +430,33 @@ def test_skill_surface_request_bounds_and_ephemeral():
     assert eph["facts"]["ephemeral"] is True
 
 
+def test_tool_surface_request_bounds_and_ephemeral():
+    req = shadow.tool_surface_request(
+        table_id="tools:2",
+        goal="Schedule a cron job every Monday",
+        tools=[
+            ("cron_create", "Create or replace a local cron job  " + "x" * 300),
+            ("cron_create", "duplicate ignored"),
+            ("vault_search", "Search the Brain Vault"),
+        ],
+        ephemeral=False,
+    )
+    assert req["point"] == shadow.POINT_TOOL_SURFACE
+    assert [o["id"] for o in req["options"]] == ["tool:cron_create", "tool:vault_search"]
+    assert len(req["options"][0]["description"]) <= shadow._MAX_SHADOW_DESC_CHARS
+    assert req["goal"] == "Schedule a cron job every Monday"
+    assert req["facts"]["tool_count"] == 2
+
+    eph = shadow.tool_surface_request(
+        table_id="tools:1",
+        goal="Secret user prompt",
+        tools=[("vault_search", "Search")],
+        ephemeral=True,
+    )
+    assert eph["goal"] == ""
+    assert eph["facts"]["ephemeral"] is True
+
+
 def test_pre_tool_guard_request_bounds_and_ephemeral():
     req = shadow.pre_tool_guard_request(
         table_id="pre_tool:t1",

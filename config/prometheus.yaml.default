@@ -1783,7 +1783,7 @@ pillars:
     enabled: false
     command: []          # argv that starts the pillar server; required when enabled
     pillar: instinct     # recorded on every hook_calls row (description only)
-    points: [tool_choice]  # observe-only points: tool_choice, skill_surface, pre_tool_guard
+    points: [tool_choice]  # observe-only points: tool_choice, skill_surface, tool_surface, pre_tool_guard
     timeout_s: 2.0       # per-consult deadline; a miss is recorded, never waited on
     max_queue: 256       # unconsulted requests buffered; a full queue DROPS and counts
     db_path: null        # where `hook_calls` rows land (null defaults to telemetry.db)

@@ -2675,6 +2675,54 @@ async def _run_loop(
         except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
             log.warning("pillars.shadow: could not enqueue skill_surface consult", exc_info=True)
 
+    # PILLARS SHADOW SEAM (observe-only, turn_start tool_surface): consult the
+    # pillar once per turn across registered non-core/deferred tools (built-in
+    # + MCP) and RECORD what it picks. Never alters tool schemas or turns.
+    if (
+        _shadow_seam is not None
+        and tools_enabled
+        and getattr(_shadow_seam, "observes", lambda _p: False)("tool_surface")
+    ):
+        try:
+            from prometheus.config.profiles import (
+                current_run_profile as _sh_run_profile,
+                profile_permits as _sh_profile_permits,
+            )
+            from prometheus.context.tool_stubs import FULL_SCHEMA_TOOLS as _SH_CORE_TOOLS
+            from prometheus.pillars import shadow as _shadow
+
+            _sh_reg = context.tool_registry
+            if _sh_reg is not None and hasattr(_sh_reg, "list_tools"):
+                _sh_prof = _sh_run_profile()
+                _sh_skip = set(_SH_CORE_TOOLS) | {"skill", "tool_search"}
+                _sh_deferred_tools = sorted(
+                    (
+                        (str(t.name), str(getattr(t, "description", "") or ""))
+                        for t in _sh_reg.list_tools()
+                        if getattr(t, "name", None)
+                        and str(t.name) not in _sh_skip
+                        and _sh_profile_permits(_sh_prof, str(t.name))
+                    ),
+                    key=lambda item: item[0],
+                )
+                if _sh_deferred_tools:
+                    _sh_tool_req = _shadow.tool_surface_request(
+                        table_id=f"tools:{len(_sh_deferred_tools)}",
+                        goal=_human_message_from(messages),
+                        tools=_sh_deferred_tools,
+                        ephemeral=ephemeral,
+                    )
+                    _shadow_seam.enqueue(_sh_tool_req, {
+                        "event": "turn_start",
+                        "hook": "shadow/tool_surface",
+                        "decision_point": _shadow.POINT_TOOL_SURFACE,
+                        "session_id": None if ephemeral else recorded_session_id,
+                        "turn_id": turn_record.turn_id if turn_record is not None else None,
+                        "round_index": 0,
+                    })
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.warning("pillars.shadow: could not enqueue tool_surface consult", exc_info=True)
+
     for turn in range(context.max_turns):
         if turn > 0:
             # A pause between rounds ends the turn here (in this process the pause also cancels it; a child

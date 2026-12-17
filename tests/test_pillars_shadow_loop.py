@@ -359,3 +359,58 @@ def test_pre_tool_guard_and_skill_surface_suppress_content_on_ephemeral_turns(
         assert payload.get("history", []) == []
         assert payload.get("facts", {}).get("tool_input_preview", "") == ""
         assert "top secret ephemeral goal" not in str(payload)
+
+
+class _StubDeferredTool(BaseTool):
+    name = "cron_create"
+    description = "Create or replace a local cron job"
+    input_model = _EmptyInput
+
+    async def execute(self, arguments: Any, context: Any) -> ToolResult:
+        return ToolResult(output="ok")
+
+
+def test_tool_surface_shadow_hook_excludes_core_tools_and_preserves_turn(tmp_path: Path):
+    db = tmp_path / "telemetry.db"
+    tp = _StubTransport()
+    seam = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("tool_surface",),
+        ),
+        transport=tp,
+        recorder=shadow._Recorder(db),
+    )
+
+    def _ctx_with_deferred(s: Any) -> tuple[LoopContext, _ToolThenText]:
+        ctx, prov = _context(s)
+        assert ctx.tool_registry is not None
+        ctx.tool_registry.register(_StubDeferredTool())
+        return ctx, prov
+
+    ctx_off, prov_off = _ctx_with_deferred(None)
+    _drain(ctx_off)
+
+    ctx_on, prov_on = _ctx_with_deferred(seam)
+    _drain(ctx_on)
+    seam.close()
+
+    assert _requests_bytes(prov_on) == _requests_bytes(prov_off)
+
+    tool_reqs = [p for p in tp.seen if p.get("point") == "tool_surface"]
+    assert len(tool_reqs) == 1
+    opt_ids = [o["id"] for o in tool_reqs[0]["options"]]
+    assert "tool:cron_create" in opt_ids
+    assert "tool:bash" not in opt_ids
+    assert tool_reqs[0]["goal"] == "run a command"
+
+    rows = _rows(db)
+    assert len(rows) == 1
+    assert rows[0]["event"] == "turn_start"
+    assert rows[0]["hook"] == "shadow/tool_surface"
+    assert rows[0]["decision_point"] == "tool_surface"
+    assert rows[0]["applied"] == 0

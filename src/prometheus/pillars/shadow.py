@@ -57,16 +57,19 @@ CONTRACT = "hooks/1.0"
 #: Supported observe-only shadow decision points.
 POINT_TOOL_CHOICE = "tool_choice"
 POINT_SKILL_SURFACE = "skill_surface"
+POINT_TOOL_SURFACE = "tool_surface"
 POINT_PRE_TOOL_GUARD = "pre_tool_guard"
 VALID_SHADOW_POINTS: frozenset[str] = frozenset({
     POINT_TOOL_CHOICE,
     POINT_SKILL_SURFACE,
+    POINT_TOOL_SURFACE,
     POINT_PRE_TOOL_GUARD,
 })
 #: Default points preserve existing behavior unless an operator opts into more.
 DEFAULT_SHADOW_POINTS: tuple[str, ...] = (POINT_TOOL_CHOICE,)
-#: Cap skill options to leave one code for explicit ``none`` inside 256-code models.
+#: Cap skill/tool options to leave one code for explicit ``none`` inside 256-code models.
 _MAX_SKILL_OPTIONS = 255
+_MAX_TOOL_OPTIONS = 255
 #: Bound untrusted content preview sizes sent to a local shadow pillar.
 _MAX_SHADOW_TEXT_CHARS = 2000
 _MAX_SHADOW_DESC_CHARS = 180
@@ -899,6 +902,42 @@ def skill_surface_request(
             "skill_count": len(options),
         },
         "default": {"reason": "no automatic skill surfacing"},
+    }
+
+
+def tool_surface_request(
+    *,
+    table_id: str,
+    goal: str,
+    tools: Sequence[tuple[str, str]],
+    ephemeral: bool = False,
+) -> dict[str, Any]:
+    """The hooks/1.0 decision_request for turn-start ``tool_surface`` shadow consults.
+
+    Carries non-core/deferred tools (built-in + MCP) with bounded descriptions so
+    a fast decision pillar can advise which deferred tool schema to promote at
+    turn start. Ephemeral sessions send an empty ``goal`` per hooks/1.0 §4.3.
+    """
+    options: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for name, desc in tools:
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        clean_desc = " ".join(str(desc or "").split())[:_MAX_SHADOW_DESC_CHARS]
+        options.append({"id": f"tool:{name}", "description": clean_desc})
+        if len(options) >= _MAX_TOOL_OPTIONS:
+            break
+    return {
+        "point": POINT_TOOL_SURFACE,
+        "table_id": table_id,
+        "options": options,
+        "goal": "" if ephemeral else str(goal or "")[:_MAX_SHADOW_TEXT_CHARS],
+        "facts": {
+            "ephemeral": bool(ephemeral),
+            "tool_count": len(options),
+        },
+        "default": {"reason": "no automatic deferred tool surfacing"},
     }
 
 
