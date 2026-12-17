@@ -1761,19 +1761,33 @@ hooks: {}
 
 # Local pillars (hooks/1.0, hooks/1.1) — observe-only shadow seam, off by default.
 # A pillar is a locally installed package reached over a stdio NDJSON subprocess
-# transport (e.g. an advisory classifier or local coordination pillar).
+# transport (``pillars.shadow.command``). Every consult is sent ONLY to that
+# local subprocess; never configure a content-bearing shadow point to forward
+# user data to a hosted API.
 #
-# OBSERVE-ONLY: with `enabled: true` the daemon sends one content-free decision
-# request per model round to the pillar, RECORDS its answer in telemetry.db's
-# `hook_calls` table with `applied = 0`, and never acts on the reply. The turn
-# is byte-identical with the seam on or off; any action a pillar takes goes
-# through the daemon API with its own scoped token, never through the seam reply.
+# OBSERVE-ONLY: with `enabled: true` the daemon sends decision requests at the
+# configured points (`tool_choice` at `before_model_call`; `skill_surface` and
+# `tool_surface` at `turn_start`; `pre_tool_guard` at `pre_tool_use` after open
+# SecurityGate allows or asks, never on DENY), RECORDS the reply in
+# telemetry.db's `hook_calls` table with `applied = 0` (always content-free),
+# and never acts on the reply. The turn is byte-identical with the seam on or
+# off; any action a pillar takes goes through the daemon API with its own
+# scoped token, never through the seam reply.
+#
+# PRIVACY (`content`, default false): `tool_choice` is always content-free.
+# `skill_surface`, `tool_surface`, and `pre_tool_guard` ALSO send empty `goal`,
+# `history`, and `tool_input_preview` unless `pillars.shadow.content: true` is
+# explicitly set (and the session is not ephemeral). Even with `content: true`,
+# every text field passes through the same secret redactor as approval cards
+# (permissions/argument_view.py + AuditLogger) and is length-bounded before
+# leaving the daemon; ephemeral sessions always suppress content.
 #
 # `enabled: false` (the shipped default) constructs nothing — no thread, no
 # subprocess, no `hook_calls` table. Example:
 #   pillars:
 #     shadow:
 #       enabled: true
+#       content: false       # opt-in to send redacted, bounded goal/tool text to local pillar
 #       command:
 #         - /path/to/pillar/.venv/bin/python
 #         - -m
@@ -1781,7 +1795,8 @@ hooks: {}
 pillars:
   shadow:
     enabled: false
-    command: []          # argv that starts the pillar server; required when enabled
+    content: false       # opt-in: send redacted user/tool content on non-ephemeral turns (local pillar only)
+    command: []          # argv that starts the local pillar server; required when enabled
     pillar: instinct     # recorded on every hook_calls row (description only)
     points: [tool_choice]  # observe-only points: tool_choice, skill_surface, tool_surface, pre_tool_guard
     timeout_s: 2.0       # per-consult deadline; a miss is recorded, never waited on

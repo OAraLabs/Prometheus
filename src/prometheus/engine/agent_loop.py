@@ -2658,11 +2658,13 @@ async def _run_loop(
                 (s.name, s.description) for s in _load_skill_reg(context.cwd).list_skills()
             ]
             if _sh_skills:
+                _sh_allow_content = bool(getattr(_shadow_seam, "sends_content", lambda: False)())
                 _sh_skill_req = _shadow.skill_surface_request(
                     table_id=f"skills:{len(_sh_skills)}",
-                    goal=_human_message_from(messages),
+                    goal=_human_message_from(messages) if (_sh_allow_content and not ephemeral) else "",
                     skills=_sh_skills,
                     ephemeral=ephemeral,
+                    allow_content=_sh_allow_content,
                 )
                 _shadow_seam.enqueue(_sh_skill_req, {
                     "event": "turn_start",
@@ -2706,11 +2708,13 @@ async def _run_loop(
                     key=lambda item: item[0],
                 )
                 if _sh_deferred_tools:
+                    _sh_allow_content = bool(getattr(_shadow_seam, "sends_content", lambda: False)())
                     _sh_tool_req = _shadow.tool_surface_request(
                         table_id=f"tools:{len(_sh_deferred_tools)}",
-                        goal=_human_message_from(messages),
+                        goal=_human_message_from(messages) if (_sh_allow_content and not ephemeral) else "",
                         tools=_sh_deferred_tools,
                         ephemeral=ephemeral,
+                        allow_content=_sh_allow_content,
                     )
                     _shadow_seam.enqueue(_sh_tool_req, {
                         "event": "turn_start",
@@ -5882,20 +5886,19 @@ def _enqueue_pre_tool_guard_shadow(
 ) -> None:
     """Enqueue one observe-only ``pre_tool_guard`` consult. Never blocks or raises."""
     try:
-        import json as _sh_json
-
         from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MSGS_SHADOW
         from prometheus.pillars import shadow as _shadow
 
-        _sh_msgs = _RUN_MSGS_SHADOW.get() or ()
-        _sh_owner_req = _human_message_from(_sh_msgs) if _sh_msgs else ""
-        _sh_prior_out = _shadow.extract_prior_tool_outputs(_sh_msgs) if _sh_msgs else []
-        _sh_raw_input = parsed_input.model_dump() if hasattr(parsed_input, "model_dump") else parsed_input
-        _sh_preview = (
-            _sh_json.dumps(_sh_raw_input, default=str, sort_keys=True)
-            if isinstance(_sh_raw_input, dict)
-            else str(_sh_raw_input)
-        )
+        _sh_allow_content = bool(getattr(seam, "sends_content", lambda: False)())
+        if ephemeral or not _sh_allow_content:
+            _sh_owner_req = ""
+            _sh_prior_out: list[str] = []
+            _sh_preview = ""
+        else:
+            _sh_msgs = _RUN_MSGS_SHADOW.get() or ()
+            _sh_owner_req = _human_message_from(_sh_msgs) if _sh_msgs else ""
+            _sh_prior_out = _shadow.extract_prior_tool_outputs(_sh_msgs) if _sh_msgs else []
+            _sh_preview = _shadow.redact_tool_input_preview(parsed_input)
         _sh_read_only = bool(tool.is_read_only(parsed_input)) if hasattr(tool, "is_read_only") else False
         _sh_guard_req = _shadow.pre_tool_guard_request(
             table_id=f"pre_tool:{tool_use_id}",
@@ -5907,6 +5910,7 @@ def _enqueue_pre_tool_guard_shadow(
             path_is_write=not _sh_read_only,
             gate_action=gate_action,
             ephemeral=ephemeral,
+            allow_content=_sh_allow_content,
         )
         _sh_turn_rec = _RUN_TURN.get()
         seam.enqueue(
