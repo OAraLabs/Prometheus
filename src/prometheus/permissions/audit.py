@@ -403,6 +403,21 @@ class AuditLogger:
 
         self._init_db()
 
+    @classmethod
+    def open_or_none(cls, data_dir: Path) -> AuditLogger | None:
+        """The store, or None (with a warning) when this process cannot open it.
+
+        A Prometheus started from inside a confined shell (a model running ``oara`` itself) is refused the store by
+        the shell's own floor; it runs without an audit trail rather than failing to start. The gate still decides
+        every call; only the record of it is missing, and the warning says so.
+        """
+        try:
+            return cls(data_dir)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("audit: the audit store at %s cannot be opened (%s); this process keeps no audit trail",
+                           data_dir, exc)
+            return None
+
     def _init_db(self) -> None:
         """Create audit table if it doesn't exist."""
         with sqlite3.connect(self.db_path) as conn:
@@ -587,9 +602,17 @@ class AuditLogger:
         except sqlite3.Error as exc:
             logger.warning("Failed to write audit SQLite: %s", exc)
 
-        # Standard logger
+        # Standard logger. A SAFETY decision's reason stays in this store only: the logs (daemon.log, cli.log, the
+        # journal) are not floored, and a model's file tool or shell can read them, so they get the same generic line
+        # the model is shown, plus the row's timestamp for the owner to find it here.
         level = logging.WARNING if decision == AuditDecision.DENY else logging.INFO
-        logger.log(level, "[AUDIT] %s: %s - %s", decision.value.upper(), tool_name, reason)
+        if entry.safety:
+            from prometheus.permissions.checker import SAFETY_CHECK_TEXT
+
+            logger.log(level, "[AUDIT] %s: %s - %s (full reason in the audit store, timestamp %.6f)",
+                       decision.value.upper(), tool_name, SAFETY_CHECK_TEXT, entry.timestamp)
+        else:
+            logger.log(level, "[AUDIT] %s: %s - %s", decision.value.upper(), tool_name, reason)
 
         return entry
 

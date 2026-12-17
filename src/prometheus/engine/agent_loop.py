@@ -5780,6 +5780,14 @@ def _model_visible_reason(reason: str | None, *, safety: bool = False) -> str:
     return shown
 
 
+def _telemetry_reason(decision: object) -> str:
+    """A gate reason as telemetry records it: a safety check's only as the generic line. telemetry.db is not floored
+    (a model's file tool or shell can read it), so the full reason stays in the audit store alone."""
+    if getattr(decision, "safety", False):
+        return _SAFETY_CHECK_TEXT
+    return str(getattr(decision, "reason", "") or "")
+
+
 async def _execute_tool_call(
     context: LoopContext,
     tool_name: str,
@@ -6601,7 +6609,7 @@ async def _execute_tool_call(
                     _approved_request_id = _asked
                 if not confirmed:
                     _deny_detail = (
-                        f"User denied permission for {tool_name}: {decision.reason}"
+                        f"User denied permission for {tool_name}: {_telemetry_reason(decision)}"
                         if decision.reason
                         else f"User denied permission for {tool_name}"
                     )
@@ -6629,7 +6637,7 @@ async def _execute_tool_call(
                     )
             elif decision.requires_confirmation and _no_approver:
                 _no_approver_detail = (
-                    f"No approver available for {tool_name}: {decision.reason}"
+                    f"No approver available for {tool_name}: {_telemetry_reason(decision)}"
                     if decision.reason
                     else f"No approver available for {tool_name}"
                 )
@@ -6673,7 +6681,7 @@ async def _execute_tool_call(
                         tool_name=tool_name,
                         success=False,
                         error_type="permission_denied",
-                        error_detail=decision.reason or f"Permission denied for {tool_name}",
+                        error_detail=_telemetry_reason(decision) or f"Permission denied for {tool_name}",
                         repairs=len(repair_log),
                         served_model=served_model,
                         parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),

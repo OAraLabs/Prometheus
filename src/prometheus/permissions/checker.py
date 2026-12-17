@@ -1525,7 +1525,7 @@ class SecurityGate:
         audit_cfg = sec.get("audit", {})
         if audit_cfg.get("enabled", True):
             from prometheus.config.paths import get_data_dir
-            audit_logger = AuditLogger(get_data_dir() / "security")
+            audit_logger = AuditLogger.open_or_none(get_data_dir() / "security")
 
         exfil_cfg = sec.get("exfiltration", {})
         if exfil_cfg.get("enabled", True):

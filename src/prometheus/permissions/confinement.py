@@ -1016,6 +1016,9 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
     for directory in acp_client_dirs:
         parents += [p for p in _parents_below(directory, real_home) if p not in parents]
     audit_dirs = [os.path.join(d, AUDIT_DIR_NAME) for d in data_dirs]
+    # A store the owner linked elsewhere: Seatbelt matches the path a file is opened by after links are followed, so
+    # the link's target is named as well.
+    audit_dirs += [r for r in (os.path.realpath(d) for d in audit_dirs) if r not in audit_dirs]
     for directory in audit_dirs:
         # The folder itself is a denied subpath (renaming it is writing it); the folders above it too.
         parents += [p for p in _parents_below(directory, real_home) if p not in parents]

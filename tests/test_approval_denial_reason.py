@@ -28,6 +28,7 @@ import asyncio
 import sqlite3
 from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 
 from prometheus.engine.agent_loop import (
@@ -391,7 +392,8 @@ def test_real_gate_marks_its_safety_decisions(tmp_path: Path) -> None:
 
 def test_system_origin_exfiltration_refusal_tells_the_model_nothing_specific(tmp_path: Path) -> None:
     """End to end: a background turn's exfiltration attempt is refused, runs nothing, and the model learns only that a
-    safety check stopped it. Telemetry keeps the full reason."""
+    safety check stopped it. Telemetry (telemetry.db is not floored) records the generic line too; the full reason is
+    in the floored audit store alone."""
     ws = tmp_path / "ws"
     ws.mkdir()
     db_path = tmp_path / "telemetry.db"
@@ -417,8 +419,9 @@ def test_system_origin_exfiltration_refusal_tells_the_model_nothing_specific(tmp
     assert bash.ran == []
     with sqlite3.connect(db_path) as conn:
         details = [str(r[0]) for r in conn.execute("SELECT error_detail FROM tool_calls")]
-    assert any(d.startswith("Exfiltration blocked:") for d in details), details
-    assert any(d.startswith("Blocked: recursive rm") for d in details), details
+    assert details and all(_SAFETY_CHECK_TEXT in d for d in details), details
+    for leak in ("ssh", "curl", "Exfiltration", "protected root"):
+        assert not any(leak in d for d in details), details
 
 
 def test_a_path_the_model_chose_cannot_trigger_the_safety_line(tmp_path: Path) -> None:
@@ -651,3 +654,35 @@ def test_losing_the_add_column_race_is_not_an_error(tmp_path: Path) -> None:
                 return conn.execute(sql, *args)
 
         assert AuditLogger._ensure_safety_column(_Raced()) is True  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("prompt", [None, "deny"])
+def test_a_safety_approval_that_is_not_given_records_only_the_generic_line(tmp_path: Path, prompt) -> None:
+    """A safety check that ASKS (the network/install pattern) and gets no yes, with no approver or with the owner
+    saying no: telemetry.db is not floored, so its row says only that a safety check stopped it."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    db_path = tmp_path / "telemetry.db"
+    reg = ToolRegistry()
+    bash = _Bash()
+    reg.register(bash)
+
+    async def deny(tool_name: str, reason: str, **_kw) -> bool:
+        return False
+
+    ctx = LoopContext(
+        provider=None,
+        model="stub",
+        system_prompt="",
+        max_tokens=256,
+        tool_registry=reg,
+        permission_checker=_real_gate(ws),
+        permission_prompt=deny if prompt == "deny" else None,
+        telemetry=ToolCallTelemetry(db_path=db_path),
+        cwd=ws,
+    )
+    result = asyncio.run(_execute_tool_call(ctx, "bash", "t1", {"command": "pip install requests"}))
+    assert result.is_error is True and bash.ran == []
+    detail = _latest_telemetry_error_detail(db_path)
+    assert _SAFETY_CHECK_TEXT in detail, detail
+    assert "pip" not in detail and "requests" not in detail, detail

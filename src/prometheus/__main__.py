@@ -910,7 +910,7 @@ def create_security_gate(security_cfg: dict[str, Any], config_path: str | None =
     audit_logger = None
     audit_cfg = security_cfg.get("audit", {})
     if audit_cfg.get("enabled", True):
-        audit_logger = AuditLogger(get_data_dir() / "security")
+        audit_logger = AuditLogger.open_or_none(get_data_dir() / "security")
 
     # Sprint 11: exfiltration detector
     from prometheus.config.shipped_defaults import (
