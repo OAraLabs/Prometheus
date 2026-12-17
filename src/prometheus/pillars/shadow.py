@@ -31,11 +31,14 @@ When ``pillars.shadow.content`` is ``true`` on a non-ephemeral turn, every
 content field (``goal``, prior tool outputs, and tool inputs) is passed
 through the same secret redaction used for approval cards
 (``permissions/argument_view.py`` + ``permissions/audit.AuditLogger``) and
-length-bounded before leaving the daemon. As noted in ``argument_view.py``,
-pattern/name redaction cannot catch an arbitrary unlabelled passphrase, so
-``pillars.shadow.content`` defaults to ``false`` and the pillar process must
-remain local. Telemetry rows written to ``hook_calls`` are ALWAYS content-free
-regardless of ``pillars.shadow.content``.
+length-bounded before leaving the daemon. **Additionally, the pillar must
+explicitly declare ``{"network": "loopback-only"}`` in its startup ``hello``
+frame**; if that declaration is missing or anything else, Prometheus logs a
+WARNING and strips all content fields to empty before writing to the pillar's
+stdin. As noted in ``argument_view.py``, pattern/name redaction cannot catch an
+arbitrary unlabelled passphrase, so ``pillars.shadow.content`` defaults to
+``false`` and the pillar process must remain local. Telemetry rows written to
+``hook_calls`` are ALWAYS content-free regardless of ``pillars.shadow.content``.
 
 Design constraints, each load-bearing:
 
@@ -107,6 +110,9 @@ _MAX_SHADOW_HISTORY_ITEMS = 4
 #: Pre-redaction bound per half-end (matches ``argument_view._REDACT_CAP``) so
 #: huge strings never stall regex redaction.
 _SHADOW_REDACT_CAP = 8192
+#: Startup ``hello`` frame ``network`` value required before any content field
+#: (``goal``, ``history``, ``facts.tool_input_preview``) is sent to a pillar.
+REQUIRED_CONTENT_NETWORK = "loopback-only"
 
 #: Hard per-line cap for NDJSON frames from a pillar subprocess (prevents OOM on
 #: noisy/malicious stdout without a newline).
@@ -277,8 +283,44 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
     )
 
 
+def _request_has_content(payload: Mapping[str, Any]) -> bool:
+    """True if *payload* carries any non-empty user/tool content field."""
+    if payload.get("goal"):
+        return True
+    history = payload.get("history")
+    if isinstance(history, Sequence) and not isinstance(history, (str, bytes)) and len(history) > 0:
+        return True
+    facts = payload.get("facts")
+    if isinstance(facts, Mapping) and facts.get("tool_input_preview"):
+        return True
+    return False
+
+
+def _strip_request_content(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of *payload* with all content fields blanked out."""
+    out = dict(payload)
+    if "goal" in out:
+        out["goal"] = ""
+    if "history" in out:
+        out["history"] = []
+    raw_facts = out.get("facts")
+    if isinstance(raw_facts, Mapping):
+        facts = dict(raw_facts)
+        if "tool_input_preview" in facts:
+            facts["tool_input_preview"] = ""
+        if "content_sent" in facts:
+            facts["content_sent"] = False
+        out["facts"] = facts
+    return out
+
+
 class Transport:
     """One request in, one reply out. The seam's only view of the pillar."""
+
+    #: Declared network posture from the pillar's startup ``hello`` frame
+    #: (e.g. ``"loopback-only"``). Content fields are sent only when this equals
+    #: :data:`REQUIRED_CONTENT_NETWORK`.
+    declared_network: str | None = None
 
     def consult(self, payload: Mapping[str, Any], timeout_s: float) -> Mapping[str, Any] | None:
         """Return the reply mapping, or None on any failure (timeout, EOF, bad
@@ -360,6 +402,8 @@ class SubprocessTransport(Transport):
         self._disabled = False
         self._consecutive_deaths = 0
         self._recent_failures: deque[float] = deque()
+        self.declared_network: str | None = None
+        self._warned_network = False
 
     def _spawn(self) -> bool:
         try:
@@ -393,12 +437,17 @@ class SubprocessTransport(Transport):
                 return False
             raw_backend = hello.get("backend")
             backend = raw_backend if isinstance(raw_backend, Mapping) else {}
+            raw_net = hello.get("network")
+            self.declared_network = (
+                str(raw_net).strip() if isinstance(raw_net, str) and raw_net.strip() else None
+            )
             log.info(
-                "pillars.shadow: %s %s up (backend %s %s)",
+                "pillars.shadow: %s %s up (backend %s %s, network %s)",
                 str(hello.get("package") or "")[:64],
                 str(hello.get("version") or "")[:64],
                 str(backend.get("name") or "")[:64],
                 str(backend.get("version") or "")[:40],
+                self.declared_network or "undeclared",
             )
         except (ValueError, OSError) as exc:
             log.warning("pillars.shadow: bad hello from %r: %s", self._command[:1], exc)
@@ -413,6 +462,7 @@ class SubprocessTransport(Transport):
     def _kill(self, *, graceful: bool = False) -> None:
         proc = self._proc
         self._proc = None
+        self.declared_network = None
         if proc is not None:
             _kill_proc_group(proc, graceful=graceful)
 
@@ -452,9 +502,20 @@ class SubprocessTransport(Transport):
                     if not self._spawn():
                         self._note_failed_consult()
                         return None
+                outbound: Mapping[str, Any] = payload
+                if _request_has_content(payload) and self.declared_network != REQUIRED_CONTENT_NETWORK:
+                    if not self._warned_network:
+                        self._warned_network = True
+                        log.warning(
+                            "pillars.shadow: pillar did not declare network=%r in hello "
+                            "(got %r); sending empty content fields",
+                            REQUIRED_CONTENT_NETWORK,
+                            self.declared_network,
+                        )
+                    outbound = _strip_request_content(payload)
                 self._next_id += 1
                 rid = f"s{self._next_id}"
-                wire = (json.dumps({"id": rid, "request": dict(payload)}, sort_keys=True) + "\n").encode(
+                wire = (json.dumps({"id": rid, "request": dict(outbound)}, sort_keys=True) + "\n").encode(
                     "utf-8"
                 )
                 try:
@@ -679,6 +740,7 @@ class ShadowSeam:
     _points: frozenset[str] = field(init=False)
     _stop: threading.Event = field(init=False, default_factory=threading.Event)
     _thread: threading.Thread | None = field(init=False, default=None)
+    _warned_network: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         maxsize = max(1, int(self.config.max_queue))
@@ -714,6 +776,27 @@ class ShadowSeam:
                 )
             return False
 
+    def _prepare_outbound(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Enforce the ``network="loopback-only"`` declaration on non-subprocess transports.
+
+        ``SubprocessTransport`` enforces the same rule inside ``consult()`` right
+        after its lazy ``_spawn()`` reads the startup ``hello`` frame.
+        """
+        if isinstance(self.transport, SubprocessTransport):
+            return request
+        declared = getattr(self.transport, "declared_network", None)
+        if _request_has_content(request) and declared != REQUIRED_CONTENT_NETWORK:
+            if not self._warned_network:
+                self._warned_network = True
+                log.warning(
+                    "pillars.shadow: pillar did not declare network=%r in hello "
+                    "(got %r); sending empty content fields",
+                    REQUIRED_CONTENT_NETWORK,
+                    declared,
+                )
+            return _strip_request_content(request)
+        return request
+
     def _run(self) -> None:
         deadline_ms = int(self.config.timeout_s * 1000)
         while not self._stop.is_set():
@@ -725,7 +808,9 @@ class ShadowSeam:
                 started = time.perf_counter()
                 reply = None
                 try:
-                    reply = self.transport.consult(request, self.config.timeout_s)
+                    reply = self.transport.consult(
+                        self._prepare_outbound(request), self.config.timeout_s
+                    )
                 except Exception:  # noqa: BLE001 - the worker must survive any transport bug
                     log.warning("pillars.shadow: consult raised", exc_info=True)
                 duration_ms = (time.perf_counter() - started) * 1000.0
@@ -809,7 +894,7 @@ class ShadowSeam:
                 started = time.perf_counter()
                 reply = None
                 try:
-                    reply = self.transport.consult(request, remaining)
+                    reply = self.transport.consult(self._prepare_outbound(request), remaining)
                 except Exception:  # noqa: BLE001
                     pass
                 duration_ms = (time.perf_counter() - started) * 1000.0

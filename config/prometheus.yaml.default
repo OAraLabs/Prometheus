@@ -1777,7 +1777,9 @@ hooks: {}
 # PRIVACY (`content`, default false): `tool_choice` is always content-free.
 # `skill_surface`, `tool_surface`, and `pre_tool_guard` ALSO send empty `goal`,
 # `history`, and `tool_input_preview` unless `pillars.shadow.content: true` is
-# explicitly set (and the session is not ephemeral). Even with `content: true`,
+# explicitly set (and the session is not ephemeral) AND the pillar declares
+# `{"network": "loopback-only"}` in its startup `hello` frame (otherwise the
+# daemon logs a warning and sends empty content). Even with `content: true`,
 # every text field passes through the same secret redactor as approval cards
 # (permissions/argument_view.py + AuditLogger) and is length-bounded before
 # leaving the daemon; ephemeral sessions always suppress content.

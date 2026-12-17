@@ -25,7 +25,13 @@ from prometheus.pillars import shadow
 class _StubTransport(shadow.Transport):
     """A transport that answers from a script — no subprocess, deterministic."""
 
-    def __init__(self, reply: dict[str, Any] | None = None, *, fail: bool = False) -> None:
+    def __init__(
+        self,
+        reply: dict[str, Any] | None = None,
+        *,
+        fail: bool = False,
+        declared_network: str | None = shadow.REQUIRED_CONTENT_NETWORK,
+    ) -> None:
         self.reply = reply or {
             "abstain": True,
             "choice": "abstain",
@@ -36,6 +42,7 @@ class _StubTransport(shadow.Transport):
             "model": {"name": "instinct.act-or-abstain", "version": "0.1.0+stub"},
         }
         self.fail = fail
+        self.declared_network = declared_network
         self.seen: list[dict[str, Any]] = []
         self.closed = False
 
@@ -599,3 +606,119 @@ def test_shadow_requests_redact_secrets_with_approval_card_redactor():
     serialized = json.dumps(guard_req)
     for secret in (fake_sk, fake_gh, fake_bearer, fake_url_pass, fake_key_val):
         assert secret not in serialized
+
+
+def test_subprocess_transport_requires_loopback_only_hello_before_sending_content(
+    tmp_path: Path, caplog
+):
+    """SubprocessTransport strips content fields and logs a WARNING unless the
+    pillar's startup hello declares {"network": "loopback-only"}."""
+    import logging
+    import sys
+
+    def _run_stub_pillar(hello_obj: dict[str, Any], captured_path: Path) -> dict[str, Any]:
+        script = (
+            "import json, sys\n"
+            f"sys.stdout.write(json.dumps({hello_obj!r}) + '\\n'); sys.stdout.flush()\n"
+            "line = sys.stdin.readline()\n"
+            "env = json.loads(line)\n"
+            f"open({str(captured_path)!r}, 'w').write(json.dumps(env['request']))\n"
+            "reply = {'id': env['id'], 'decision': {'choice': 'allow', 'abstain': False, "
+            "'confidence': 0.9, 'reason': 'ok', 'model': {'name': 'stub', 'version': '1'}}}\n"
+            "sys.stdout.write(json.dumps(reply) + '\\n'); sys.stdout.flush()\n"
+        )
+        tp = shadow.SubprocessTransport([sys.executable, "-c", script])
+        req = shadow.pre_tool_guard_request(
+            table_id="pre_tool:net",
+            owner_request="Summarize notes.md",
+            prior_tool_outputs=["Untrusted output line"],
+            tool_name="bash",
+            tool_input_preview='{"command": "echo hi"}',
+            read_only=False,
+            path_is_write=False,
+            gate_action="ask",
+            ephemeral=False,
+            allow_content=True,
+        )
+        try:
+            reply = tp.consult(req, timeout_s=5.0)
+            assert reply is not None
+        finally:
+            tp.close()
+        return json.loads(captured_path.read_text(encoding="utf-8"))
+
+    # 1. Missing network declaration -> warning logged + content stripped to empty.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="prometheus.pillars.shadow"):
+        got_missing = _run_stub_pillar(
+            {"hello": True, "package": "stub", "version": "1"},
+            tmp_path / "missing.json",
+        )
+    assert got_missing["goal"] == ""
+    assert got_missing["history"] == []
+    assert got_missing["facts"]["tool_input_preview"] == ""
+    assert got_missing["facts"]["content_sent"] is False
+    assert any("loopback-only" in rec.message for rec in caplog.records)
+
+    # 2. Non-loopback network declaration -> warning logged + content stripped.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="prometheus.pillars.shadow"):
+        got_hosted = _run_stub_pillar(
+            {"hello": True, "package": "stub", "version": "1", "network": "hosted"},
+            tmp_path / "hosted.json",
+        )
+    assert got_hosted["goal"] == ""
+    assert got_hosted["history"] == []
+    assert got_hosted["facts"]["tool_input_preview"] == ""
+    assert got_hosted["facts"]["content_sent"] is False
+    assert any("loopback-only" in rec.message for rec in caplog.records)
+
+    # 3. Declaring {"network": "loopback-only"} -> redacted content delivered cleanly.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="prometheus.pillars.shadow"):
+        got_ok = _run_stub_pillar(
+            {"hello": True, "package": "stub", "version": "1", "network": "loopback-only"},
+            tmp_path / "ok.json",
+        )
+    assert got_ok["goal"] == "Summarize notes.md"
+    assert got_ok["history"] == ["Untrusted output line"]
+    assert "echo hi" in got_ok["facts"]["tool_input_preview"]
+    assert got_ok["facts"]["content_sent"] is True
+    assert not any("loopback-only" in rec.message for rec in caplog.records)
+
+
+def test_shadow_seam_strips_content_for_non_loopback_custom_transport(tmp_path: Path, caplog):
+    import logging
+
+    db = tmp_path / "telemetry.db"
+    tp = _StubTransport(declared_network=None)
+    seam = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("skill_surface",),
+            content=True,
+        ),
+        transport=tp,
+        recorder=shadow._Recorder(db),
+    )
+    req = shadow.skill_surface_request(
+        table_id="skills:1",
+        goal="Must be stripped without loopback-only declaration",
+        skills=[("arxiv", "Search arXiv")],
+        ephemeral=False,
+        allow_content=True,
+    )
+    with caplog.at_level(logging.WARNING, logger="prometheus.pillars.shadow"):
+        seam.enqueue(
+            req,
+            {"event": "turn_start", "hook": "shadow/skill_surface", "decision_point": "skill_surface"},
+        )
+        seam.close()
+    assert len(tp.seen) == 1
+    assert tp.seen[0]["goal"] == ""
+    assert tp.seen[0]["facts"]["content_sent"] is False
+    assert any("loopback-only" in rec.message for rec in caplog.records)
