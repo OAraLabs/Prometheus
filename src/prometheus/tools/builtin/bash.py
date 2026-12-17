@@ -352,11 +352,8 @@ class BashTool(BaseTool):
                 argv = list(floored.argv)
                 write_floor = floored.write_floor
                 read_floor = floored.read_floor
-                # Strip agent sockets in bot runs so macOS SSH_AUTH_SOCK / GPG_AGENT_INFO
-                # are never exposed to confined bot shells.
+                # The scrub drops the agents' handles (SSH_AUTH_SOCK, GPG_AGENT_INFO) for every shell.
                 child_env = _scrubbed_env()
-                child_env.pop("SSH_AUTH_SOCK", None)
-                child_env.pop("GPG_AGENT_INFO", None)
                 if bot_child_tmpdir is not None:
                     child_env["TMPDIR"] = str(bot_child_tmpdir)
                 if git_env_overrides:

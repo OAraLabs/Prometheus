@@ -296,6 +296,17 @@ def own_state_entries() -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def restore_refused_entries() -> list[str]:
+    """What a checkpoint restore never writes: :func:`own_state_entries`, and what runs when the owner logs in,
+    opens a shell or runs git (``confinement.session_start_paths``), so a restore cannot bring back a LaunchAgent or
+    a startup-file line the owner deleted since the checkpoint. Kept apart from :func:`own_state_entries`, which
+    also bounds what bots may read."""
+    from prometheus.permissions.confinement import session_start_globs, session_start_paths
+
+    files, dirs = session_start_paths(linux_dirs=True)
+    return list(dict.fromkeys([*own_state_entries(), *files, *dirs, *session_start_globs()]))
+
+
 def bot_owner_state_entries() -> list[str]:
     """Owner state roots denied to bot runs (except the active bot's own workspace).
 
@@ -1441,6 +1452,10 @@ class SecurityGate:
         for _p in _this_process_startup():
             if _p not in self._startup_paths:
                 self._startup_paths.append(_p)
+        from prometheus.permissions.confinement import session_start_globs, session_start_paths
+
+        _sf, _sd = session_start_paths(linux_dirs=True)
+        self._session_start_paths: list[str] = list(dict.fromkeys([*_sf, *_sd, *session_start_globs()]))
         self._config_path = config_path
         # MULTI-ROOT. A single root did not survive contact: of 871 recorded
         # file-tool calls on the live box only 16 were under ~/projects, so a
@@ -1793,6 +1808,12 @@ class SecurityGate:
             if startup is not None:
                 reason = (f"{file_path} is part of what starts Prometheus ({startup!r}): its service files and its "
                           f"install are written by its installers, never by an agent tool")
+                self._audit_log(tool_name, AuditDecision.DENY, reason, file_path)
+                return PermissionDecision.deny(reason)
+            session = denying_entry(str(Path(file_path).expanduser().resolve()), self._session_start_paths)
+            if session is not None:
+                reason = (f"{file_path} runs, or is read, as you when you log in, open a shell or run git "
+                          f"({session!r}), outside every Prometheus floor: you edit it yourself, never an agent tool")
                 self._audit_log(tool_name, AuditDecision.DENY, reason, file_path)
                 return PermissionDecision.deny(reason)
             trusted = denying_entry(str(Path(file_path).expanduser().resolve()), self._trusted_paths)

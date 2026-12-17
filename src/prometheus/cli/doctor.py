@@ -1121,6 +1121,28 @@ def check_coding_sandbox(config: dict[str, Any]) -> DiagnosticCheck:
     )
 
 
+def check_mounts_over_denied(home: str | None = None) -> DiagnosticCheck:
+    """A folder the Mac shell floor denies writing that is a mount point. Seatbelt's denies are by path, so a
+    volume mounted there replaces what they protect without a write under it (the floor refuses mounting from the
+    agent's shell; this is the check that nothing got there another way)."""
+    from prometheus.permissions import confinement as C
+
+    found = C.mounts_over_denied(home)
+    if found:
+        # A warning, not an error: a folder kept on its own volume on purpose is a mount point too, and this process
+        # has no record of how things were when the daemon started (the daemon logs a change since then at ERROR).
+        return DiagnosticCheck(
+            name="Mounts over denied folders", category="platform", status="warning",
+            message=f"{len(found)} folder(s) the shell floor denies writing are a mount point: "
+                    + ", ".join(found[:5]) + ". What is mounted there replaces what the floor protects; expected "
+                    "only if you keep the folder on its own volume on purpose.",
+            fix="If you did not put it there: unmount it (diskutil unmount <folder>, or hdiutil detach), then check "
+                "what the folder holds, and look in the daemon log for 'became a MOUNT POINT'.",
+        )
+    return DiagnosticCheck(name="Mounts over denied folders", category="platform", status="ok",
+                           message="no folder the shell floor denies writing is a mount point")
+
+
 def check_bash_floors(config: dict[str, Any]) -> list[DiagnosticCheck]:
     """The two kernel floors around bash: asked for, and actually happening.
 
@@ -1257,6 +1279,8 @@ def check_bash_floors(config: dict[str, Any]) -> list[DiagnosticCheck]:
                     "cron jobs (no origin, or created through /api/cron) "
                     "and not command hooks: those run as before",
         ))
+    if sys.platform == "darwin":
+        rows.append(check_mounts_over_denied())
     return rows
 
 
