@@ -1,0 +1,1 @@
+- Tests: the phrase cutter's hostile-input test compares CPU time with ordinary prose of the same size and with a quarter of the same input, instead of a one-second wall-clock limit that a slow CI runner exceeded.
