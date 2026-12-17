@@ -68,6 +68,17 @@ class AuditEntry:
         return json.dumps(self.to_dict())
 
 
+class AuditStoreUnavailable(RuntimeError):
+    """The audit store cannot be opened by a process the floor does not confine: startup must stop and say why."""
+
+    def __init__(self, data_dir: Path, cause: BaseException) -> None:
+        self.data_dir = data_dir
+        super().__init__(
+            f"the audit store at {data_dir} cannot be opened ({cause}). Prometheus does not run without its audit "
+            f"trail: check that the folder exists, is a folder, and is owned and writable by this user, then start "
+            f"it again.")
+
+
 class AuditLogger:
     """Persistent audit log for security decisions."""
 
@@ -403,6 +414,27 @@ class AuditLogger:
 
         self._init_db()
 
+    @classmethod
+    def open_for_this_process(cls, data_dir: Path) -> AuditLogger | None:
+        """The store; None ONLY when this process runs under the shell's floor; otherwise a failure is raised.
+
+        A Prometheus started from inside the confined shell (a model running ``oara`` itself) is refused the store
+        by that floor, which is the point of it: that process runs without an audit trail, says so, and the gate
+        still decides every call. Whether it is that process is read from the floor's own marker
+        (``confinement.this_process_is_floored``), never from the kind of error. Anywhere else (the daemon, the CLI
+        on the owner's terminal) a store that cannot be opened raises :class:`AuditStoreUnavailable`: the process
+        must not run unaudited without anyone being told.
+        """
+        try:
+            return cls(data_dir)
+        except (OSError, sqlite3.Error) as exc:
+            from prometheus.permissions.confinement import this_process_is_floored
+            if this_process_is_floored():
+                logger.warning("audit: this process runs inside the confined shell, whose floor refuses the audit "
+                               "store at %s (%s); it keeps no audit trail", data_dir, exc)
+                return None
+            raise AuditStoreUnavailable(data_dir, exc) from exc
+
     def _init_db(self) -> None:
         """Create audit table if it doesn't exist."""
         with sqlite3.connect(self.db_path) as conn:
@@ -587,9 +619,17 @@ class AuditLogger:
         except sqlite3.Error as exc:
             logger.warning("Failed to write audit SQLite: %s", exc)
 
-        # Standard logger
+        # Standard logger. A SAFETY decision's reason stays in this store only: the logs (daemon.log, cli.log, the
+        # journal) are not floored, and a model's file tool or shell can read them, so they get the same generic line
+        # the model is shown, plus the row's timestamp for the owner to find it here.
         level = logging.WARNING if decision == AuditDecision.DENY else logging.INFO
-        logger.log(level, "[AUDIT] %s: %s - %s", decision.value.upper(), tool_name, reason)
+        if entry.safety:
+            from prometheus.permissions.checker import SAFETY_CHECK_TEXT
+
+            logger.log(level, "[AUDIT] %s: %s - %s (full reason in the audit store, timestamp %.6f)",
+                       decision.value.upper(), tool_name, SAFETY_CHECK_TEXT, entry.timestamp)
+        else:
+            logger.log(level, "[AUDIT] %s: %s - %s", decision.value.upper(), tool_name, reason)
 
         return entry
 

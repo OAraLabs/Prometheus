@@ -207,6 +207,10 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
     "/*/.prometheus/data/mcp_oauth.json*",
     # The xAI OAuth tokens (providers/xai_oauth.py), and their .tmp side file.
     "/*/.prometheus/xai_oauth.json*",
+    # The security gate's own audit store (audit.db with its -wal/-shm/-journal, permission_audit.jsonl), whole: it
+    # holds the full reason of every safety-check refusal, which the model is shown only as "Blocked by a safety
+    # check." (agent_loop, task/cron records, audit_query). The daemon writes and reads it itself, unconfined.
+    "/*/.prometheus/data/security",
 )
 
 # ⚠ LAUNCH CONFIGURATION: refused for WRITES, whatever the mode, the workspace or a grant says. Reading stays
@@ -254,6 +258,7 @@ def _this_process_state(*, writes: bool) -> list[str]:
     from prometheus.config.paths import lcm_db_path, node_dir_path
     from prometheus.permissions.confinement import (
         ACP_CLIENT_DIR_NAME,
+        AUDIT_DIR_NAME,
         CONFIG_LAUNCH_DIRS,
         CONFIG_LAUNCH_FILES,
         JOB_SHIM_DIR_NAME,
@@ -270,7 +275,7 @@ def _this_process_state(*, writes: bool) -> list[str]:
                 str((Path.home() / ".prometheus" / ACP_CLIENT_DIR_NAME).resolve()),
                 str(cfg / ACP_CLIENT_DIR_NAME),
                 str(data / MCP_STORE_NAME) + "*", str(data / MCP_OAUTH_NAME) + "*",
-                str(cfg / XAI_OAUTH_NAME) + "*"]
+                str(cfg / XAI_OAUTH_NAME) + "*", str(data / AUDIT_DIR_NAME)]
     return [str(data / JOB_SHIM_DIR_NAME), str(lcm_db_path().expanduser().resolve()) + "*",
             str(data / "bot_spend_ledger.db") + "*",
             *(str(cfg / n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS))]
@@ -1520,7 +1525,7 @@ class SecurityGate:
         audit_cfg = sec.get("audit", {})
         if audit_cfg.get("enabled", True):
             from prometheus.config.paths import get_data_dir
-            audit_logger = AuditLogger(get_data_dir() / "security")
+            audit_logger = AuditLogger.open_for_this_process(get_data_dir() / "security")
 
         exfil_cfg = sec.get("exfiltration", {})
         if exfil_cfg.get("enabled", True):

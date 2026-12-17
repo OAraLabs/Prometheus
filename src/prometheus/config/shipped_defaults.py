@@ -324,6 +324,23 @@ DENIED_PATHS_DEFAULTS_SHIPPED: tuple[tuple[str, ...], ...] = (
      "/*/.prometheus/data/pause.json*",
      "/*/.config/prometheus",
      "/*/.prometheus/data/mcp_oauth.json*"),
+    # + the security gate's audit store (data/security: audit.db and permission_audit.jsonl), whose rows hold the
+    # full reasons of safety-check refusals the model is shown only generically; it sits in the floor too.
+    ("/etc", "/sys", "/boot", "/*/.ssh", "/*/.gnupg", "/*/.config/*/*env",
+     "/*/Library/Application Support/Prometheus/pairing",
+     "/*/.local/share/prometheus/pairing",
+     "/*/.prometheus/data/devices.db*",
+     "/*/.prometheus/data/cron_jobs.json*",
+     "/*/.prometheus/data/cron_history.jsonl*",
+     "/*/.prometheus/data/cron_undelivered.jsonl*",
+     "/*/.prometheus/data/cron_scheduler.pid*",
+     "/*/.prometheus/node",
+     "/*/.prometheus/data/mcp_servers.json*",
+     "/*/.prometheus/xai_oauth.json*",
+     "/*/.prometheus/data/pause.json*",
+     "/*/.config/prometheus",
+     "/*/.prometheus/data/mcp_oauth.json*",
+     "/*/.prometheus/data/security"),
 )
 
 SHIPPED_DENIED_PATHS: tuple[str, ...] = DENIED_PATHS_DEFAULTS_SHIPPED[-1]
