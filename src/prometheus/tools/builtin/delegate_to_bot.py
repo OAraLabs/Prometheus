@@ -83,7 +83,7 @@ class DelegateToBotTool(BaseTool):
     def is_read_only(self, _arguments: Any = None) -> bool:
         return False
 
-    async def execute(
+    async def execute(  # type: ignore[override]
         self, arguments: DelegateToBotInput, context: ToolExecutionContext
     ) -> ToolResult:
         meta_sid = (

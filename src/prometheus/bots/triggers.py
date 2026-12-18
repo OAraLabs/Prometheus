@@ -180,9 +180,9 @@ def extract_webhook_event_type(headers: Mapping[str, str], raw_body: bytes) -> s
         parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
         if isinstance(parsed, dict):
             for key in ("event", "type", "action"):
-                val = parsed.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()[:64]
+                body_val = parsed.get(key)
+                if isinstance(body_val, str) and body_val.strip():
+                    return body_val.strip()[:64]
     except Exception:  # noqa: BLE001
         pass
     return "webhook"
@@ -470,7 +470,7 @@ class BotTriggerDispatcher:
         track_fn = getattr(runner, "_track_task", None)
         if callable(track_fn):
             bucket = track_fn(manifest.id, task)
-            task.add_done_callback(lambda t, b=bucket: b.discard(t))
+            task.add_done_callback(bucket.discard)
         return 202, {
             "ok": True,
             "queued": True,
