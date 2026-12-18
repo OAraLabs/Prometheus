@@ -248,7 +248,7 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
     if max_queue < 1:
         max_queue = 1
     pillar = str(block.get("pillar", "instinct"))
-    points = _validate_points(block.get("points", None))
+    points = _validate_points(block.get("points", ["tool_choice"]))
     db = block.get("db_path", None)
     if not enabled:
         # Off by default: return immediately without importing config.paths or
