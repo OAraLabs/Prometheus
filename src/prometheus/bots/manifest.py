@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,7 +64,11 @@ INTERNET_FACING_SAFE_TOOLS: frozenset[str] = frozenset({
     "todo_write",
     "memory",
     "wiki_query",
+    "skill",
 })
+
+_BOT_SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$")
+_MAX_BOT_SKILLS = 64
 
 #: Strict allowlist of top-level bot manifest keys so unknown fields can never bypass validation or widening checks.
 KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
@@ -79,6 +84,7 @@ KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
     "group",
     "tags",
     "allowed_tools",
+    "skills",
     "model",
     "limits",
     "extra_critical",
@@ -212,6 +218,7 @@ class BotManifest:
     exposure: ExposureMode = "internal"
     deployment: DeploymentMode = "light"
     allowed_tools: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
     routines: tuple[BotRoutineSpec, ...] = ()
     limits: BotLimits = field(default_factory=BotLimits)
     extra_critical: BotExtraCritical = field(default_factory=BotExtraCritical)
@@ -274,6 +281,7 @@ class BotManifest:
                 "max_turns_per_run": self.limits.max_turns_per_run,
             },
             "routines_count": len(self.routines),
+            "skills": list(self.skills),
             "enabled": self.enabled,
             "group": self.group,
             "tags": list(self.tags),
@@ -933,6 +941,38 @@ def _parse_tags(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _parse_skills(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise BotManifestError("skills must be a list of skill names")
+    if len(raw) > _MAX_BOT_SKILLS:
+        raise BotManifestError(f"skills may contain at most {_MAX_BOT_SKILLS} entries")
+    out: list[str] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise BotManifestError(f"skills[{i}] must be a non-empty string")
+        clean = item.strip()
+        if (
+            ".." in clean
+            or "/" in clean
+            or "\\" in clean
+            or any(ord(ch) < 32 for ch in clean)
+            or not _BOT_SKILL_NAME_RE.fullmatch(clean)
+        ):
+            raise BotManifestError(
+                f"skills[{i}] must be a valid skill name (letters, digits, '.', '_', '-', spaces; no paths): {item!r}"
+            )
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    if len(out) > _MAX_BOT_SKILLS:
+        raise BotManifestError(f"skills may contain at most {_MAX_BOT_SKILLS} entries")
+    return tuple(out)
+
+
 def _is_within(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -1052,6 +1092,8 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
         doc["tags"] = list(manifest.tags)
     if manifest.allowed_tools:
         doc["allowed_tools"] = list(manifest.allowed_tools)
+    if manifest.skills:
+        doc["skills"] = list(manifest.skills)
     if (
         manifest.extra_critical.tools
         or manifest.extra_critical.commands
@@ -1157,6 +1199,7 @@ def parse_bot_manifest(
     exposure: ExposureMode = "internal" if exposure_raw == "internal" else "internet-facing"
 
     allowed_tools = _string_tuple(data.get("allowed_tools"), "allowed_tools")
+    skills = _parse_skills(data.get("skills"))
 
     # B-3 + Review #2 #5: internet-facing bots MUST use isolated memory, a restricted profile
     # (never full or owner profiles), and a non-empty explicit allowed_tools allowlist drawn
@@ -1258,6 +1301,7 @@ def parse_bot_manifest(
         exposure=exposure,
         deployment=deployment,
         allowed_tools=allowed_tools,
+        skills=skills,
         routines=routines,
         limits=limits,
         extra_critical=extra_critical,

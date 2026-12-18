@@ -652,6 +652,7 @@ class BotRunGuard:
                     extra_critical=extra_rules,
                     memory_scope=memory_scope,
                     unattended=unattended,
+                    allowed_skills=manifest.skills,
                 ):
                     return await coro_factory(sid, effective_max_turns)
             finally:

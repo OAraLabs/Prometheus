@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
@@ -270,6 +271,14 @@ RUN_BOT_MEMORY_SCOPE: contextvars.ContextVar[BotMemoryScope | None] = contextvar
     default=None,
 )
 
+#: Normalized lowercase skill names explicitly assigned to the active bot (``manifest.skills``),
+#: or ``None`` outside a bot run. Read by ``SkillTool`` and ``ToolSearchTool`` so a bot can only
+#: discover and load its own assigned skills (never arbitrary owner skills).
+RUN_BOT_SKILLS: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
+    "prometheus_run_bot_skills",
+    default=None,
+)
+
 #: True when the current run is unattended (scheduled bot routine, manual unattended bot run).
 #: Unattended runs fail closed on any APPROVE decision (no approval queue entry, no wait, no lock
 #: held, never minting standing grants) and restrict MCP tools strictly to ``unattended_safe_tools``.
@@ -411,6 +420,34 @@ def bot_can_read_main_memory() -> bool:
     return bool(scope is not None and scope.can_read_main_memory)
 
 
+def active_bot_skills() -> frozenset[str] | None:
+    """Return normalized skill names allowed for the active bot, or ``None`` outside a bot run.
+
+    Fails closed: inside any bot run context (including malformed ``bot:`` session ids),
+    returns ``frozenset()`` when no skills were explicitly bound.
+    """
+    if not is_bot_run_context():
+        return None
+    if active_bot_id() is None:
+        return frozenset()
+    bound = RUN_BOT_SKILLS.get()
+    return bound if bound is not None else frozenset()
+
+
+def bot_skill_permitted(skill_name: str, *, file_stem: str | None = None) -> bool:
+    """True iff *skill_name* (or its *file_stem*) may be discovered/loaded in the current run."""
+    allowed = active_bot_skills()
+    if allowed is None:
+        return True
+    if not allowed:
+        return False
+    if isinstance(skill_name, str) and skill_name.strip().lower() in allowed:
+        return True
+    if isinstance(file_stem, str) and file_stem.strip().lower() in allowed:
+        return True
+    return False
+
+
 @contextlib.contextmanager
 def bot_run_context(
     bot_id: str,
@@ -418,8 +455,9 @@ def bot_run_context(
     *,
     memory_scope: BotMemoryScope | None = None,
     unattended: bool = False,
+    allowed_skills: Iterable[str] | None = None,
 ) -> Iterator[None]:
-    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, and *unattended*."""
+    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, *unattended*, and *allowed_skills*."""
     from prometheus.memory.session_kind import BOT_ID_PATTERN
 
     if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
@@ -429,13 +467,21 @@ def bot_run_context(
         raise ValueError(
             f"memory_scope.bot_id ({memory_scope.bot_id!r}) does not match bot_id ({clean_bot_id!r})"
         )
+    norm_skills = frozenset(
+        s.strip().lower() for s in (allowed_skills or ()) if isinstance(s, str) and s.strip()
+    )
     bot_tok = RUN_BOT_ID.set(clean_bot_id)
     crit_tok = RUN_EXTRA_CRITICAL.set(extra_critical)
     scope_tok = RUN_BOT_MEMORY_SCOPE.set(memory_scope)
     unatt_tok = RUN_UNATTENDED.set(bool(unattended))
+    skills_tok = RUN_BOT_SKILLS.set(norm_skills)
     try:
         yield
     finally:
+        try:
+            RUN_BOT_SKILLS.reset(skills_tok)
+        except ValueError:
+            RUN_BOT_SKILLS.set(None)
         try:
             RUN_UNATTENDED.reset(unatt_tok)
         except ValueError:

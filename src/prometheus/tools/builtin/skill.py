@@ -38,12 +38,38 @@ class SkillTool(BaseTool):
         return True
 
     async def execute(self, arguments: SkillToolInput, context: ToolExecutionContext) -> ToolResult:
+        from prometheus.engine.tool_context import (
+            active_bot_skills,
+            bot_skill_permitted,
+            is_bot_run_context,
+        )
+
         registry = load_skill_registry(context.cwd)
+        in_bot = is_bot_run_context()
         skill = registry.get(arguments.name)
+        if skill is None:
+            req_lower = arguments.name.strip().lower()
+            for cand in registry.list_skills():
+                if cand.name.strip().lower() == req_lower or (
+                    cand.path and Path(cand.path).stem.lower() == req_lower
+                ):
+                    skill = cand
+                    break
+
+        if in_bot and skill is not None:
+            stem = Path(skill.path).stem if skill.path else None
+            if not bot_skill_permitted(skill.name, file_stem=stem):
+                skill = None
+
         _record_load(context, requested=arguments.name, skill=skill)
         if skill is None:
-            available = ", ".join(s.name for s in registry.list_skills())
-            msg = f"Skill not found: {arguments.name}"
+            if in_bot:
+                allowed = sorted(active_bot_skills() or ())
+                available = ", ".join(allowed)
+                msg = f"Skill not found or not assigned to this bot: {arguments.name}"
+            else:
+                available = ", ".join(s.name for s in registry.list_skills())
+                msg = f"Skill not found: {arguments.name}"
             if available:
                 msg += f". Available: {available}"
             return ToolResult(output=msg, is_error=True)

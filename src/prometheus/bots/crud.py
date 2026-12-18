@@ -316,6 +316,11 @@ def detect_power_widening(
         added = ", ".join(sorted(new_tools - old_tools))
         reasons.append(f"allowed_tools widened with: {added}")
 
+    old_skills = {s.lower() for s in old.skills}
+    added_skills = sorted(s for s in new.skills if s.lower() not in old_skills)
+    if added_skills:
+        reasons.append(f"skills added: {', '.join(added_skills)}")
+
     removed_ec_tools = set(old.extra_critical.tools) - set(new.extra_critical.tools)
     if removed_ec_tools:
         reasons.append(f"extra_critical.tools removed: {', '.join(sorted(removed_ec_tools))}")
@@ -488,6 +493,7 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
         "group": existing.group,
         "tags": list(existing.tags),
         "allowed_tools": list(existing.allowed_tools),
+        "skills": list(existing.skills),
         "model": {
             "backend": existing.model.backend,
             "plan": existing.model.plan,
