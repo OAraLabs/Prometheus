@@ -319,6 +319,21 @@ def detect_power_widening(
         added = ", ".join(sorted(new_tools - old_tools))
         reasons.append(f"allowed_tools widened with: {added}")
 
+    old_mcp = set(old.mcp_tools)
+    new_mcp = set(new.mcp_tools)
+    if old_mcp and not new_mcp:
+        from prometheus.config.profiles import _BUILTINS, ProfileStore
+
+        try:
+            resolved_prof = ProfileStore().get(new.profile)
+        except Exception:  # noqa: BLE001
+            resolved_prof = _BUILTINS.get(new.profile)
+        if resolved_prof is None or resolved_prof.tools is None:
+            reasons.append("mcp_tools widened from explicit allowlist to unrestricted")
+    elif new_mcp - old_mcp:
+        added_mcp = ", ".join(sorted(new_mcp - old_mcp))
+        reasons.append(f"mcp_tools widened with: {added_mcp}")
+
     removed_ec_tools = set(old.extra_critical.tools) - set(new.extra_critical.tools)
     if removed_ec_tools:
         reasons.append(f"extra_critical.tools removed: {', '.join(sorted(removed_ec_tools))}")
@@ -492,6 +507,7 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
         "group": existing.group,
         "tags": list(existing.tags),
         "allowed_tools": list(existing.allowed_tools),
+        "mcp_tools": list(existing.mcp_tools),
         "model": {
             "backend": existing.model.backend,
             "plan": existing.model.plan,
