@@ -287,7 +287,7 @@ def is_private_or_local_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str.strip().strip("[]"))
     except ValueError:
         return True
-    if getattr(ip, "ipv4_mapped", None) is not None:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     if (
         ip.is_private
