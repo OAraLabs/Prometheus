@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,6 +80,7 @@ KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
     "group",
     "tags",
     "allowed_tools",
+    "mcp_tools",
     "model",
     "limits",
     "extra_critical",
@@ -98,6 +100,10 @@ _FORBIDDEN_CRITICAL_RELAXATION_KEYS = frozenset({
     "allow_critical",
     "exclude_critical",
 })
+
+#: Canonical MCP registry tool name (``mcp__<server>__<tool>``). Enforced on ``mcp_tools``
+#: so a manifest can never smuggle built-in tools (e.g. ``bash`` or ``cron_create``) via ``mcp_tools``.
+_MCP_TOOL_NAME_RE = re.compile(r"^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$")
 
 #: Sensitive directories a bot workspace may never equal or reside under.
 _FORBIDDEN_WORKSPACE_SUBTREES = (
@@ -212,6 +218,7 @@ class BotManifest:
     exposure: ExposureMode = "internal"
     deployment: DeploymentMode = "light"
     allowed_tools: tuple[str, ...] = ()
+    mcp_tools: tuple[str, ...] = ()
     routines: tuple[BotRoutineSpec, ...] = ()
     limits: BotLimits = field(default_factory=BotLimits)
     extra_critical: BotExtraCritical = field(default_factory=BotExtraCritical)
@@ -274,6 +281,7 @@ class BotManifest:
                 "max_turns_per_run": self.limits.max_turns_per_run,
             },
             "routines_count": len(self.routines),
+            "mcp_tools": list(self.mcp_tools),
             "enabled": self.enabled,
             "group": self.group,
             "tags": list(self.tags),
@@ -778,6 +786,22 @@ def _string_tuple(value: Any, field_name: str) -> tuple[str, ...]:
     return tuple(v.strip() for v in value if v.strip())
 
 
+def _parse_mcp_tools(value: Any) -> tuple[str, ...]:
+    """Validate and deduplicate ``mcp_tools`` (canonical ``mcp__<server>__<tool>`` names only)."""
+    items = _string_tuple(value, "mcp_tools")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not _MCP_TOOL_NAME_RE.fullmatch(item):
+            raise BotManifestError(
+                f"mcp_tools entries must be canonical MCP tool names (mcp__<server>__<tool>), got {item!r}"
+            )
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
 def _parse_model(raw: Any) -> BotModelSpec:
     if isinstance(raw, str) and raw.strip():
         return BotModelSpec(backend=raw.strip())
@@ -1052,6 +1076,8 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
         doc["tags"] = list(manifest.tags)
     if manifest.allowed_tools:
         doc["allowed_tools"] = list(manifest.allowed_tools)
+    if manifest.mcp_tools:
+        doc["mcp_tools"] = list(manifest.mcp_tools)
     if (
         manifest.extra_critical.tools
         or manifest.extra_critical.commands
@@ -1157,11 +1183,17 @@ def parse_bot_manifest(
     exposure: ExposureMode = "internal" if exposure_raw == "internal" else "internet-facing"
 
     allowed_tools = _string_tuple(data.get("allowed_tools"), "allowed_tools")
+    mcp_tools = _parse_mcp_tools(data.get("mcp_tools"))
 
     # B-3 + Review #2 #5: internet-facing bots MUST use isolated memory, a restricted profile
     # (never full or owner profiles), and a non-empty explicit allowed_tools allowlist drawn
-    # strictly from INTERNET_FACING_SAFE_TOOLS.
+    # strictly from INTERNET_FACING_SAFE_TOOLS (and never MCP connector tools).
     if exposure == "internet-facing":
+        if mcp_tools:
+            raise BotManifestError(
+                "internet-facing bots may not declare mcp_tools "
+                "(MCP connector tools are restricted to internal bots)"
+            )
         if memory != "isolated":
             raise BotManifestError(
                 "internet-facing bots must use memory: isolated "
@@ -1258,6 +1290,7 @@ def parse_bot_manifest(
         exposure=exposure,
         deployment=deployment,
         allowed_tools=allowed_tools,
+        mcp_tools=mcp_tools,
         routines=routines,
         limits=limits,
         extra_critical=extra_critical,

@@ -48,6 +48,11 @@ class AgentProfile:
     # ``manifest.profile ∩ manifest.allowed_tools`` (never parsed from YAML). Keeps fail-closed tool
     # holding while still allowing the bot to read its own isolated memory namespace.
     bot_owned: bool = False
+    # Optional fail-closed allowlist for MCP tools (``mcp__*``). None = no extra MCP restriction
+    # beyond ``tools`` / ``exclude_tools``; a list (including ``[]``) permits ONLY listed ``mcp__*``
+    # names even when ``tools`` is None (e.g. ``profile: full``) or a connector registers new tools
+    # mid-turn. Never parsed from YAML — populated only by ``_build_bot_profile``.
+    allowed_mcp_tools: list[str] | None = None
 
 
 # ------------------------------------------------------------------
@@ -333,13 +338,20 @@ def profile_permits(profile: AgentProfile | None, tool_name: str) -> bool:
         return True
     if profile.tools is not None and tool_name not in profile.tools:
         return False
+    if profile.allowed_mcp_tools is not None and tool_name.startswith("mcp__"):
+        if tool_name not in profile.allowed_mcp_tools:
+            return False
     return tool_name not in (profile.exclude_tools or [])
 
 
 def profile_restricts(profile: AgentProfile | None) -> bool:
     """Whether *profile* leaves any tool out. A worker process cannot be held to a profile (it builds its
     own registry), so a run whose profile restricts tools does not start one."""
-    return profile is not None and (profile.tools is not None or bool(profile.exclude_tools))
+    return profile is not None and (
+        profile.tools is not None
+        or bool(profile.exclude_tools)
+        or profile.allowed_mcp_tools is not None
+    )
 
 
 def spawn_refusal(tool_name: str, *, starts: str) -> str | None:
@@ -383,6 +395,14 @@ def filter_tools_by_profile(
         schemas = [s for s in all_schemas if s.get("name") in allowed]
     else:
         schemas = list(all_schemas)
+
+    if profile.allowed_mcp_tools is not None:
+        allowed_mcp = set(profile.allowed_mcp_tools)
+        schemas = [
+            s
+            for s in schemas
+            if not str(s.get("name", "")).startswith("mcp__") or s.get("name") in allowed_mcp
+        ]
 
     if profile.exclude_tools:
         excluded = set(profile.exclude_tools)

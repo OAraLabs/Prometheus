@@ -157,6 +157,7 @@ def _serialize_bot(
             last_run.get("routine_id") if isinstance(last_run, Mapping) else None
         ),
         "allowed_tools": list(manifest.allowed_tools),
+        "mcp_tools": list(getattr(manifest, "mcp_tools", ()) or ()),
         "extra_critical": {
             "tools": list(manifest.extra_critical.tools),
             "commands": list(manifest.extra_critical.commands),
