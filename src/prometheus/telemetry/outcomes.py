@@ -81,6 +81,9 @@ ERROR_TERMINAL_REASONS = frozenset({
     "context_overflow",
     # #772: the model's output was unreadable twice in a row; nothing was kept.
     "degenerate_output",
+    # Reply hit finish_reason=length / max_tokens and exhausted truncation retries
+    # (or context headroom) without completing.
+    "output_truncated",
 })
 
 

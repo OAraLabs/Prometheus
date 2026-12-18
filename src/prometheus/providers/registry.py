@@ -207,7 +207,10 @@ PROVIDER_CONFIG_KEYS: dict[str, frozenset[str]] = {
         for name in _OPENAI_COMPAT_PROVIDERS | _LOCAL_OPENAI_COMPAT_PROVIDERS
     },
     "anthropic": _KEYED_ENDPOINT_KEYS | {"prompt_caching"},
-    "llama_cpp": frozenset({"provider", "base_url", "timeout", "suppress_thinking", "api_key", "api_key_env"}),
+    "llama_cpp": frozenset({
+        "provider", "base_url", "timeout", "suppress_thinking",
+        "api_key", "api_key_env", "max_tokens", "reasoning_budget",
+    }),
     "ollama": frozenset({"provider", "base_url", "timeout"}),
     "stub": frozenset({"provider", "base_url", "timeout"}),
 }
@@ -515,7 +518,7 @@ class ProviderRegistry:
                 base_url=_resolve_base_url(config, provider_name),
                 api_key=api_key,
                 model=config.get("model", defaults.get("model", "")),
-                route_max_tokens=config.get("max_tokens"),
+                route_max_tokens=config.get("max_tokens", 0) or None,
                 timeout=config.get("timeout", 120.0),
                 # The registry is the only place that still knows which
                 # service this is; the provider instance cannot infer it.
@@ -564,6 +567,8 @@ class ProviderRegistry:
                 # empty content (briefing, memory extractor, tool calls).
                 suppress_thinking=config.get("suppress_thinking", True),
                 api_key=_resolve_optional_key(config),
+                route_max_tokens=config.get("max_tokens", 0) or None,
+                reasoning_budget=config.get("reasoning_budget", 0) or None,
             )
 
         if provider_name == "ollama":

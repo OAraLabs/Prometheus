@@ -58,6 +58,38 @@ LOCAL_ROOM_FRACTION = 0.25
 #: anything at all, and a window this small is already a misconfiguration.
 MIN_OUTPUT_CAP = 1024
 
+#: Ceiling for automatic local thinking-enabled output caps on large measured
+#: windows. Scales as ``window // LOCAL_THINKING_WINDOW_DIVISOR`` so 32K stays
+#: at 4096 (preserving #813's 80% compaction line), 64K gets 8192, and 128K+
+#: gets 16384 — always leaving ``window - cap - 2000 >= 0.80 * window``.
+LOCAL_THINKING_OUTPUT_CAP = 16384
+LOCAL_THINKING_WINDOW_DIVISOR = 8
+
+#: Minimum tokens always reserved for the visible answer or tool call when
+#: computing a bounded reasoning budget (unless ``max_tokens`` itself is small,
+#: in which case at least half of ``max_tokens`` is reserved).
+MIN_ANSWER_TOKENS_RESERVE = 2048
+
+
+def compute_reasoning_budget(
+    max_tokens: int,
+    configured_budget: int | None = None,
+) -> int:
+    """Bounded reasoning budget that always leaves room for the answer/tool call.
+
+    When ``configured_budget`` is a positive integer, it is clamped so at least
+    ``min(MIN_ANSWER_TOKENS_RESERVE, max(512, max_tokens // 2))`` tokens stay
+    reserved for non-reasoning output. When unset/zero (auto), reasoning gets
+    at most half of ``max_tokens`` (never starving the answer reserve).
+    """
+    cap = max(256, int(max_tokens))
+    reserve = min(MIN_ANSWER_TOKENS_RESERVE, max(256, cap // 2))
+    max_reasoning = max(128, cap - reserve)
+    explicit = _positive_int(configured_budget)
+    if explicit is not None:
+        return min(explicit, max_reasoning)
+    return min(max_reasoning, max(128, cap // 2))
+
 
 @dataclass(frozen=True)
 class ModelOutputLimit:
@@ -158,11 +190,13 @@ class OutputCaps:
         default: int,
         window: int = 0,
         window_measured: bool = False,
+        thinking: bool = False,
     ) -> tuple[int, str]:
         """The cap for a request to ``model`` served by ``provider``, and
         where it came from (``model_override``, ``route``, ``table``,
-        ``local`` or ``default``, with ``+clamped`` when the model's maximum
-        lowered it and ``+room`` when a measured window did)."""
+        ``local``, ``local+thinking`` or ``default``, with ``+clamped`` when
+        the model's maximum lowered it and ``+room`` when a measured window
+        did)."""
         known = MODEL_OUTPUT_LIMITS.get(model)
         route = _positive_int(getattr(provider, "route_max_tokens", None))
         key = override_key(model, self.model_overrides)
@@ -173,7 +207,17 @@ class OutputCaps:
         elif known is not None:
             cap, source = known.cap, "table"
         elif getattr(provider, "provider_name", "") == "llama_cpp":
-            cap, source = LOCAL_OUTPUT_CAP, "local"
+            if thinking and window_measured and window > 0:
+                scaled = min(
+                    LOCAL_THINKING_OUTPUT_CAP,
+                    window // LOCAL_THINKING_WINDOW_DIVISOR,
+                )
+                if scaled > LOCAL_OUTPUT_CAP:
+                    cap, source = scaled, "local+thinking"
+                else:
+                    cap, source = LOCAL_OUTPUT_CAP, "local"
+            else:
+                cap, source = LOCAL_OUTPUT_CAP, "local"
         else:
             cap, source = default, "default"
         if known is not None and known.maximum is not None and cap > known.maximum:
@@ -209,6 +253,7 @@ def reply_room(
     window_measured: bool = False,
     provider: object = None,
     default: int = DEFAULT_REPLY_TOKENS,
+    thinking: bool = False,
 ) -> tuple[int, str]:
     """The room a reply to ``model`` gets: the ``max_tokens`` its requests ask for.
 
@@ -223,7 +268,8 @@ def reply_room(
     """
     served = provider if provider is not None else _ServedBy(provider_name="llama_cpp" if local else "")
     return OutputCaps.from_config(config).resolve(
-        model, provider=served, default=default, window=window, window_measured=window_measured,
+        model, provider=served, default=default, window=window,
+        window_measured=window_measured, thinking=thinking,
     )
 
 
