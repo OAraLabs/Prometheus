@@ -61,6 +61,13 @@ from prometheus.context.budget import (
     LEGACY_FALLBACK_LIMIT,
     resolve_effective_limit,
 )
+from prometheus.context.summarizer_profile import (
+    DEFAULT_SUMMARIZER_MAX_TOKENS,
+    DEFAULT_SUMMARIZER_THINKING,
+    DEFAULT_SUMMARIZER_TIMEOUT_SECONDS,
+    SummarizerProfile,
+    extractive_fallback_summary,
+)
 from prometheus.context.token_estimation import (
     estimate_message_tokens,
     estimate_tokens,
@@ -299,6 +306,9 @@ class ContextCompactor:
         windows: Callable[[], Mapping[str, Any]] | None = None,
         backend_hints: Mapping[str, int] | None = None,
         threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        summarizer_thinking: str = DEFAULT_SUMMARIZER_THINKING,
+        summarizer_max_tokens: int = DEFAULT_SUMMARIZER_MAX_TOKENS,
+        summarizer_timeout_seconds: float = DEFAULT_SUMMARIZER_TIMEOUT_SECONDS,
     ) -> None:
         from prometheus.learning.llm_envelope import LLMCallEnvelope
 
@@ -331,6 +341,11 @@ class ContextCompactor:
         self._reserve_tokens = int(reserve_tokens)
         self._protect_recent_turns = int(protect_recent_turns)
         self._max_summary_tokens = int(max_summary_tokens)
+        self._summarizer_profile = SummarizerProfile(
+            thinking=summarizer_thinking,
+            max_tokens=max(64, int(summarizer_max_tokens)),
+            timeout_seconds=max(1.0, float(summarizer_timeout_seconds)),
+        )
         self._telemetry = telemetry
         self._signal_bus = signal_bus
         # span-content-hash -> summary text (FIFO-bounded)
@@ -462,6 +477,7 @@ class ContextCompactor:
                 if picked:
                     threshold_overrides[str(name)] = picked
 
+        profile = SummarizerProfile.from_config(cfg)
         return cls(
             provider=provider,
             model=model,
@@ -486,6 +502,9 @@ class ContextCompactor:
                 "protect_recent_turns", DEFAULT_PROTECT_RECENT_TURNS),
             max_summary_tokens=comp.get(
                 "max_summary_tokens", DEFAULT_MAX_SUMMARY_TOKENS),
+            summarizer_thinking=profile.thinking,
+            summarizer_max_tokens=profile.max_tokens,
+            summarizer_timeout_seconds=profile.timeout_seconds,
             telemetry=telemetry,
             signal_bus=signal_bus,
         )
@@ -920,17 +939,24 @@ class ContextCompactor:
     async def _call_summarizer(
         self, prompt: str, max_tokens: int, session_id: str, span_len: int, part: str,
     ) -> str | None:
+        effective_max = min(int(max_tokens), self._summarizer_profile.max_tokens)
+        suppress_thinking, reasoning_budget = self._summarizer_profile.request_overrides(
+            effective_max
+        )
         raw = await self._envelope.call(
             provider=self._provider,
             model=self._model,
             prompt=prompt,
-            max_tokens=max_tokens,
+            max_tokens=effective_max,
             operation="summarize_span",
             context={"session_id": session_id, "span_messages": span_len, "part": part},
             # The row's own column (WP-X.21 T10), under the loop's rule:
             # the conversation, and none at all on an ephemeral turn. The
             # anchor and cache keep the full id either way.
             session_id=recorded_session_id(session_id),
+            suppress_thinking=suppress_thinking,
+            reasoning_budget=reasoning_budget,
+            timeout_seconds=self._summarizer_profile.timeout_seconds,
         )
         if raw is None or not str(raw).strip():
             return None
@@ -1248,6 +1274,7 @@ class ContextCompactor:
         summary: str | None = None
         cache_hit = False
         paid = False
+        used_fallback = False
         chunks = 0
         truncated = 0
         duration_ms = 0.0
@@ -1280,21 +1307,39 @@ class ContextCompactor:
                     await _live_failed(f"summarizer raised {type(exc).__name__}")
                     raise
                 duration_ms = (time.time() - started) * 1000.0
-                # Sanity gate: empty, or not actually smaller than what it
-                # replaces → loud failure + explicit fallback.
+                # Sanity gate: empty/timed-out, or not actually smaller than
+                # what it replaces → record loud failure AND fall back to a
+                # fast deterministic extractive summary so compaction shrinks
+                # the prompt instead of stalling or killing the active turn.
+                fallback_reason: str | None = None
                 if summary is None:
-                    reason = "summarizer returned empty/failed"
-                    await self._fail_loud(reason, session_id, len(span))
-                    await _live_failed(reason)
-                    return messages
-                if estimate_tokens(summary) >= span_tokens:
-                    reason = (
+                    fallback_reason = "summarizer returned empty/failed"
+                elif estimate_tokens(summary) >= span_tokens:
+                    fallback_reason = (
                         f"summary ({estimate_tokens(summary)} tok) not smaller "
                         f"than the span it replaces ({span_tokens} tok)"
                     )
-                    await self._fail_loud(reason, session_id, len(span))
-                    await _live_failed(reason)
-                    return messages
+                if fallback_reason is not None:
+                    await self._fail_loud(fallback_reason, session_id, len(span))
+                    await _live_failed(fallback_reason)
+                    fallback_budget = min(
+                        self._final_budget(span_tokens),
+                        max(32, span_tokens - 32),
+                    )
+                    fallback = extractive_fallback_summary(
+                        [self._render_message(m) for m in span],
+                        max_tokens=fallback_budget,
+                        reason=fallback_reason,
+                    )
+                    if estimate_tokens(fallback) >= span_tokens:
+                        return messages
+                    summary = fallback
+                    used_fallback = True
+                    log.warning(
+                        "ContextCompactor: using deterministic extractive fallback "
+                        "for session %s (%d msgs, %d -> %d tok)",
+                        session_id, len(span), span_tokens, estimate_tokens(summary),
+                    )
                 self._cache[key] = summary
                 while len(self._cache) > _CACHE_MAX_ENTRIES:
                     self._cache.popitem(last=False)
@@ -1402,7 +1447,7 @@ class ContextCompactor:
             "calibration": round(ratio, 3),
             "tokens_before_estimated": estimated_before,
         })
-        if paid:
+        if paid and not used_fallback:
             await self._report("done", {
                 **live,
                 "tokens_after": tokens_after,

@@ -282,28 +282,47 @@ class ContextCompressor:
         return result, len(summaries)
 
     @staticmethod
-    async def _call_summarize(provider: ModelProvider, text: str) -> str:
+    async def _call_summarize(
+        provider: ModelProvider,
+        text: str,
+        *,
+        profile: object | None = None,
+    ) -> str:
         """Call the provider to summarize a batch of messages."""
+        import asyncio
+
+        from prometheus.context.summarizer_profile import SummarizerProfile
         from prometheus.engine.messages import ConversationMessage
         from prometheus.providers.base import (
             ApiMessageCompleteEvent,
             ApiMessageRequest,
         )
 
+        active_profile = (
+            profile if isinstance(profile, SummarizerProfile) else SummarizerProfile()
+        )
+        max_tokens = min(300, active_profile.max_tokens)
+        suppress_thinking, reasoning_budget = active_profile.request_overrides(max_tokens)
+
         request = ApiMessageRequest(
             model="",
             messages=[ConversationMessage.from_user_text(_SUMMARY_PROMPT.format(text=text))],
             system_prompt="You are a concise summarizer.",
-            max_tokens=300,
+            max_tokens=max_tokens,
+            suppress_thinking=suppress_thinking,
             suppress_tools=True,
             tool_choice="none",
+            reasoning_budget=reasoning_budget,
         )
 
         parts: list[str] = []
-        async for event in provider.stream_message(request):
-            if isinstance(event, ApiMessageCompleteEvent) and event.message.text:
-                parts.append(event.message.text)
-            elif hasattr(event, "text"):
-                parts.append(event.text)
 
+        async def _consume() -> None:
+            async for event in provider.stream_message(request):
+                if isinstance(event, ApiMessageCompleteEvent) and event.message.text:
+                    parts.append(event.message.text)
+                elif hasattr(event, "text"):
+                    parts.append(event.text)
+
+        await asyncio.wait_for(_consume(), timeout=active_profile.timeout_seconds)
         return "".join(parts).strip()

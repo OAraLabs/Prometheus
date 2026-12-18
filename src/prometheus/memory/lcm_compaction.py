@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from prometheus.context.summarizer_profile import extractive_fallback_summary
 from prometheus.context.token_estimation import estimate_tokens
 from prometheus.memory.lcm_summarize import LCMCircuitBreakerOpen, LCMSummarizer
 from prometheus.memory.lcm_types import (
@@ -113,12 +114,6 @@ class LCMCompactor:
                 msg_ids = [m.message_id for m in batch]
                 self._conv_store.mark_compacted(msg_ids)
 
-            except LCMCircuitBreakerOpen:
-                logger.warning(
-                    "Circuit breaker open -- aborting compaction for session %s",
-                    session_id,
-                )
-                break
             except Paused:
                 # Pause everything (engine/pause.py): stop here; the batches stay uncompacted for the next pass.
                 logger.info("Prometheus is paused -- stopping compaction for session %s", session_id)
@@ -126,15 +121,30 @@ class LCMCompactor:
             except BotGuardRefusalError as exc:
                 logger.info("Bot compaction stopped for session %s: %s", session_id, exc)
                 return result
-            except Exception:
-                logger.exception(
-                    "Failed to summarize batch of %d messages in session %s",
+            except (LCMCircuitBreakerOpen, Exception) as exc:
+                logger.warning(
+                    "LCM summarizer failed/timed out for batch of %d messages in "
+                    "session %s (%s) — falling back to deterministic extractive summary",
                     len(batch),
                     session_id,
+                    type(exc).__name__,
                 )
-                # Circuit breaker in the summarizer tracks consecutive failures.
-                # If we hit 3, the next iteration will trip the breaker above.
-                continue
+                fallback_text = extractive_fallback_summary(
+                    [f"[{m.role}] {m.content}" for m in batch],
+                    max_tokens=self._config.summarizer_max_tokens,
+                    reason=f"failed ({type(exc).__name__})",
+                )
+                node = SummaryNode(
+                    source_message_ids=[m.message_id for m in batch],
+                    summary_text=fallback_text,
+                    depth=0,
+                    token_count=estimate_tokens(fallback_text),
+                    is_leaf=True,
+                )
+                self._sum_store.add_summary(session_id, node)
+                self._conv_store.mark_compacted([m.message_id for m in batch])
+                result.summaries_created += 1
+                result.messages_compacted += len(batch)
 
         # 5. Cascade summaries if needed.
         try:
@@ -218,7 +228,28 @@ class LCMCompactor:
         self, nodes: list[SummaryNode], new_depth: int, session_id: str
     ) -> SummaryNode:
         """Create a higher-depth summary node from child nodes."""
-        summary_text = await self._summarizer.summarize_summaries(nodes, session_id=session_id)
+        from prometheus.engine.pause import Paused
+        from prometheus.engine.tool_context import BotGuardRefusalError
+
+        try:
+            summary_text = await self._summarizer.summarize_summaries(
+                nodes, session_id=session_id
+            )
+        except (Paused, BotGuardRefusalError):
+            raise
+        except (LCMCircuitBreakerOpen, Exception) as exc:
+            logger.warning(
+                "LCM cascade summarizer failed/timed out at depth %d in session %s "
+                "(%s) — falling back to deterministic extractive summary",
+                new_depth,
+                session_id,
+                type(exc).__name__,
+            )
+            summary_text = extractive_fallback_summary(
+                [f"[depth={n.depth}] {n.summary_text}" for n in nodes],
+                max_tokens=self._config.summarizer_max_tokens,
+                reason=f"cascade failed ({type(exc).__name__})",
+            )
 
         node = SummaryNode(
             parent_ids=[n.id for n in nodes],

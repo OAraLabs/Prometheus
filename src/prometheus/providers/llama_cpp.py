@@ -698,6 +698,10 @@ class LlamaCppProvider(ModelProvider):
             merged.setdefault("thinking", False)
             merged.setdefault("enable_thinking", False)
             payload["chat_template_kwargs"] = merged
+        else:
+            budget = getattr(request, "reasoning_budget", None)
+            if isinstance(budget, int) and not isinstance(budget, bool) and budget > 0:
+                payload["thinking_budget_tokens"] = budget
 
         return payload
 

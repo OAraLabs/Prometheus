@@ -262,7 +262,9 @@ async def test_failure_path_is_loud_and_falls_back(tmp_path):
     history = _history()
 
     out = await compactor.apply(history, session_id="s1")
-    assert out is history  # explicit fallback: unmodified prompt
+    assert out is not history  # loud failure + deterministic extractive fallback
+    assert len(out) < len(history)
+    assert "[Extractive fallback summary" in (out[0].text or "")
 
     conn = sqlite3.connect(tmp_path / "telemetry.db")
     failed = conn.execute(
@@ -282,7 +284,9 @@ async def test_summary_not_smaller_than_span_is_rejected(tmp_path):
     history = _history()
 
     out = await compactor.apply(history, session_id="s1")
-    assert out is history
+    assert out is not history
+    assert len(out) < len(history)
+    assert "[Extractive fallback summary" in (out[0].text or "")
     conn = sqlite3.connect(tmp_path / "telemetry.db")
     n = conn.execute(
         "SELECT COUNT(*) FROM signal_events"
