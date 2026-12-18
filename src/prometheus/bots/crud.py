@@ -386,6 +386,58 @@ def detect_power_widening(
             elif r.enabled and (r.schedule != prev.schedule or r.prompt != prev.prompt):
                 reasons.append(f"enabled routine modified: {r.id!r}")
 
+    added_delegates = set(new.delegates_to) - set(old.delegates_to)
+    if added_delegates:
+        reasons.append(f"delegates_to widened with: {', '.join(sorted(added_delegates))}")
+
+    old_triggers = {t.id: t for t in old.triggers}
+    for t in new.triggers:
+        prev_t = old_triggers.get(t.id)
+        if prev_t is None:
+            if t.enabled:
+                reasons.append(f"enabled {t.kind} trigger added: {t.id!r}")
+        else:
+            if not prev_t.enabled and t.enabled:
+                reasons.append(f"{t.kind} trigger enabled: {t.id!r}")
+            elif t.enabled:
+                widened_fields: list[str] = []
+                if t.kind != prev_t.kind:
+                    widened_fields.append("kind")
+                if t.prompt_template != prev_t.prompt_template:
+                    widened_fields.append("prompt_template")
+                if t.rate_limit_per_minute > prev_t.rate_limit_per_minute:
+                    widened_fields.append("rate_limit_per_minute")
+                if t.kind == "webhook":
+                    if t.secret_env != prev_t.secret_env:
+                        widened_fields.append("secret_env")
+                    if t.signature_header != prev_t.signature_header:
+                        widened_fields.append("signature_header")
+                    if t.replay_window_seconds > prev_t.replay_window_seconds:
+                        widened_fields.append("replay_window_seconds")
+                    if prev_t.require_timestamp and not t.require_timestamp:
+                        widened_fields.append("require_timestamp")
+                    old_ev = set(prev_t.allowed_events)
+                    new_ev = set(t.allowed_events)
+                    if (old_ev and not new_ev) or (old_ev and (new_ev - old_ev)):
+                        widened_fields.append("allowed_events")
+                else:
+                    if t.platform != prev_t.platform:
+                        widened_fields.append("platform")
+                    if t.channel_id != prev_t.channel_id:
+                        widened_fields.append("channel_id")
+                    if prev_t.mention_only and not t.mention_only:
+                        widened_fields.append("mention_only")
+                    if t.prefix != prev_t.prefix:
+                        widened_fields.append("prefix")
+                    old_senders = set(prev_t.sender_allowlist)
+                    new_senders = set(t.sender_allowlist)
+                    if (old_senders and not new_senders) or (old_senders and (new_senders - old_senders)):
+                        widened_fields.append("sender_allowlist")
+                if widened_fields:
+                    reasons.append(
+                        f"enabled {t.kind} trigger widened ({', '.join(widened_fields)}): {t.id!r}"
+                    )
+
     return reasons
 
 
@@ -528,6 +580,8 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
             }
             for r in existing.routines
         ],
+        "triggers": [t.to_dict() for t in existing.triggers],
+        "delegates_to": list(existing.delegates_to),
     }
     for key, value in payload.items():
         if key in _ALLOWED_CRUD_EXTRA_KEYS:

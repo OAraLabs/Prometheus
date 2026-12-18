@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
+import contextvars
 import copy
 import dataclasses
 import json
@@ -186,6 +188,8 @@ def _estimate_request_input_tokens(request: Any) -> int:
 #: the turn's reported cost includes it. Not part of the run timeout; compaction still finishes (and is
 #: billed per call) if it outlasts this.
 _COMPACTION_SETTLE_SECONDS = 30.0
+#: Maximum seconds a delegated bot handoff waits to acquire the target bot's run lock.
+_DELEGATION_LOCK_TIMEOUT_SECONDS = 15.0
 
 
 class _BotBudgetProviderProxy:
@@ -539,6 +543,10 @@ def _build_bot_profile(
     exclude = set(_BOT_FORBIDDEN_TOOLS)
     if base_profile is not None and getattr(base_profile, "exclude_tools", None):
         exclude.update(base_profile.exclude_tools)
+    # Phase 5: scoped opt-in delegate_to_bot is excluded unless this internal bot declares delegates_to.
+    allow_delegation = bool(manifest.delegates_to and manifest.exposure == "internal")
+    if not allow_delegation:
+        exclude.add("delegate_to_bot")
     # Apply unattended_safe_tools fail-closed on EVERY bot path.
     kept_mcp_names, dropped_mcp_names = _classify_mcp_tools_for_bot(
         base_ctx, mcp_server_configs or {}
@@ -596,6 +604,11 @@ def _build_bot_profile(
     else:
         bot_allowed_mcp = sorted(t for t in kept_mcp_names if t not in exclude)
 
+    # Phase 5: add delegate_to_bot explicitly when declared on an internal bot.
+    if allow_delegation and base_profile is not None and effective_tools is not None:
+        if "delegate_to_bot" not in effective_tools:
+            effective_tools.append("delegate_to_bot")
+
     # Defense in depth: internet-facing bots may NEVER receive any tool outside INTERNET_FACING_SAFE_TOOLS.
     if manifest.exposure == "internet-facing":
         bot_allowed_mcp = []
@@ -632,6 +645,7 @@ def build_bot_loop_context(
     unattended: bool = False,
     now_provider: Callable[[], float | None] | None = None,
     provider_override: Any | None = None,
+    bot_runner: Any | None = None,
 ) -> Any:
     """Clone *base_ctx* into an isolated per-bot ``LoopContext`` without mutating *base_ctx*.
 
@@ -651,13 +665,19 @@ def build_bot_loop_context(
     assert_provider_matches_manifest(manifest, raw_provider, unattended=unattended)
 
     mcp_server_configs = _mcp_server_configs_from(config, base_ctx=base_ctx)
+    delegation_line = (
+        f"- Scoped bot-to-bot handoff is enabled via `delegate_to_bot` strictly for: "
+        f"{', '.join(manifest.delegates_to)}. Direct `sessions_send` remains disabled.\n"
+        if (manifest.delegates_to and manifest.exposure == "internal")
+        else "- Cron management and bot-to-bot messaging are disabled.\n"
+    )
     bot_prompt = (
         f"# Bot Persona: {manifest.name} (`{manifest.id}`)\n\n"
         f"{soul_text}\n\n"
         f"Operating rules:\n"
         f"- You are running as bot `{manifest.id}` in isolated workspace `{manifest.workspace}`.\n"
         f"- Memory mode: `{manifest.memory}` (main memory is never writable by bots).\n"
-        f"- Cron management and bot-to-bot messaging are disabled.\n"
+        f"{delegation_line}"
     )
     bot_profile = _build_bot_profile(
         manifest,
@@ -723,6 +743,22 @@ def build_bot_loop_context(
         updates["workspace_resolver"] = lambda _sid, _ws=ws: _ws
     if hasattr(base_ctx, "profile_resolver"):
         updates["profile_resolver"] = lambda *_args, _p=bot_profile: _p
+    # Phase 5: register DelegateToBotTool dynamically on a cloned ToolRegistry (never mutating base_ctx).
+    if (
+        manifest.delegates_to
+        and manifest.exposure == "internal"
+        and bot_runner is not None
+        and hasattr(base_ctx, "tool_registry")
+    ):
+        base_reg = getattr(base_ctx, "tool_registry", None)
+        if base_reg is not None and hasattr(base_reg, "_tools"):
+            from prometheus.tools.base import ToolRegistry
+            from prometheus.tools.builtin.delegate_to_bot import DelegateToBotTool
+
+            cloned_reg = ToolRegistry()
+            cloned_reg._tools = dict(base_reg._tools)
+            cloned_reg.register(DelegateToBotTool(runner=bot_runner))
+            updates["tool_registry"] = cloned_reg
     if manifest.model.model and hasattr(base_ctx, "model"):
         updates["model"] = manifest.model.model
     return dataclasses.replace(base_ctx, **updates)
@@ -743,6 +779,7 @@ async def default_app_turn_executor(
     config: Mapping[str, Any] | None = None,
     unattended: bool = True,
     now_provider: Callable[[], float | None] | None = None,
+    bot_runner: Any | None = None,
 ) -> BotTurnExecution:
     """Execute one bot turn through the daemon's real ``run_loop`` + ``session_mgr``.
 
@@ -776,6 +813,7 @@ async def default_app_turn_executor(
         config=config,
         unattended=unattended,
         now_provider=now_provider,
+        bot_runner=bot_runner,
     )
 
     from contextlib import nullcontext
@@ -915,6 +953,8 @@ class BotRunner:
         self._app = app
         self._active_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._bot_locks: dict[str, asyncio.Lock] = {}
+        # Active wait-for edges (waiting_bot_id -> target_bot_id) for AB-BA deadlock detection.
+        self._waiting_for: dict[str, str] = {}
         self._run_history: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=max(1, history_limit)
         )
@@ -1091,6 +1131,49 @@ class BotRunner:
             now=now,
         )
 
+    @contextlib.asynccontextmanager
+    async def _acquire_bot_lock(
+        self,
+        target_bot_id: str,
+        *,
+        delegation_chain: tuple[str, ...] | None = None,
+        lock_timeout_seconds: float | None = None,
+    ) -> AsyncIterator[None]:
+        """Acquire the per-bot lock with wait-for cycle detection and bounded delegation wait."""
+        lock = self._lock_for(target_bot_id)
+        caller_id: str | None = None
+        if delegation_chain:
+            chain_set = set(delegation_chain)
+            caller_id = delegation_chain[-1]
+            cur: str | None = target_bot_id
+            seen: set[str] = set()
+            while cur is not None and cur not in seen:
+                if cur in chain_set:
+                    raise RuntimeError(
+                        f"bot delegation deadlock detected: {caller_id!r} -> {target_bot_id!r} "
+                        f"conflicts with active wait cycle involving {cur!r}"
+                    )
+                seen.add(cur)
+                cur = self._waiting_for.get(cur)
+            self._waiting_for[caller_id] = target_bot_id
+        try:
+            if lock_timeout_seconds is not None and lock_timeout_seconds > 0:
+                try:
+                    await asyncio.wait_for(lock.acquire(), timeout=lock_timeout_seconds)
+                except asyncio.TimeoutError as exc:
+                    raise RuntimeError(
+                        f"bot {target_bot_id!r} is busy; delegation lock acquisition timed out"
+                    ) from exc
+            else:
+                await lock.acquire()
+        finally:
+            if caller_id is not None and self._waiting_for.get(caller_id) == target_bot_id:
+                self._waiting_for.pop(caller_id, None)
+        try:
+            yield
+        finally:
+            lock.release()
+
     async def run_turn(
         self,
         bot_id: str,
@@ -1102,8 +1185,10 @@ class BotRunner:
         now: float | None = None,
         unattended: bool = True,
         timeout_seconds: float | None = None,
+        delegated_by: str | None = None,
+        delegation_chain: tuple[str, ...] | None = None,
     ) -> BotTurnResult:
-        """Run one guarded bot turn (manual run-now or routine) and persist real usage spend.
+        """Run one guarded bot turn (manual run-now, routine, trigger, or peer handoff) and persist real usage spend.
 
         Defaults to ``unattended=True`` (approvals fail closed with zero wait). Both unattended
         and attended manual runs enforce a configurable wall-clock cap (``bots.*_run_timeout_seconds``)
@@ -1113,14 +1198,34 @@ class BotRunner:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
         manifest = self._resolve_manifest(bot_id)
-        async with self._lock_for(manifest.id):
+        cfg = self._config_provider() or {}
+        effective_unattended_pre = True if (routine_id or delegation_chain) else bool(unattended)
+        if timeout_seconds is not None and timeout_seconds > 0:
+            lock_wait_cap: float | None = min(float(timeout_seconds), _DELEGATION_LOCK_TIMEOUT_SECONDS)
+        elif delegation_chain:
+            lock_wait_cap = min(
+                _configured_run_timeout(cfg, unattended=effective_unattended_pre),
+                _DELEGATION_LOCK_TIMEOUT_SECONDS,
+            )
+        else:
+            lock_wait_cap = None
+
+        async with self._acquire_bot_lock(
+            manifest.id,
+            delegation_chain=delegation_chain,
+            lock_timeout_seconds=lock_wait_cap if delegation_chain else None,
+        ):
             # Re-validate after acquiring per-bot lock in case bot was disabled/edited while waiting.
             manifest = self._resolve_manifest(bot_id)
             soul_text = resolve_bot_soul(manifest, bot_root=self._bot_root_for(manifest))
             run_id = uuid.uuid4().hex
             started_ts = float(now) if now is not None else time.time()
-            delegated_by = f"bot_routine:{routine_id}" if routine_id else "owner"
-            effective_unattended = True if routine_id else bool(unattended)
+            effective_delegated_by = (
+                delegated_by
+                if isinstance(delegated_by, str) and delegated_by.strip()
+                else (f"bot_routine:{routine_id}" if routine_id else "owner")
+            )
+            effective_unattended = True if (routine_id or delegation_chain) else bool(unattended)
             cfg = self._config_provider() or {}
             if timeout_seconds is not None and timeout_seconds > 0:
                 effective_timeout = min(float(timeout_seconds), _MAX_BOT_RUN_TIMEOUT_SECONDS)
@@ -1148,18 +1253,21 @@ class BotRunner:
                         prompt.strip(),
                         effective_max_turns,
                         soul_text,
-                        delegated_by=delegated_by,
+                        delegated_by=effective_delegated_by,
                         partial_usage=partial_usage,
                         spend_ledger=self.spend_ledger,
                         run_id=run_id,
                         config=cfg,
                         unattended=effective_unattended,
                         now_provider=now_fn,
+                        bot_runner=self,
                     )
                 raise RuntimeError("no bot turn executor wired")
 
-            # Run inside a dedicated child task so cancel_bot() NEVER cancels a caller's outer task
-            # (such as BotRoutineScheduler.run_loop) (B-5).
+            # Run inside a dedicated child task with a fresh empty contextvars.Context so:
+            # 1) cancel_bot() NEVER cancels a caller's outer task (B-5), and
+            # 2) zero ambient caller ContextVars (TURN_MCP_HEADERS, OWNER_APPROVED,
+            #    RUN_BOT_BUDGET_METER, etc.) can ever bleed into the target bot run.
             child_task: asyncio.Task[BotTurnExecution] = asyncio.create_task(
                 self._guard().run(
                     manifest,
@@ -1168,7 +1276,9 @@ class BotRunner:
                     requested_max_turns=requested_max_turns,
                     now=now,
                     unattended=effective_unattended,
-                )
+                    delegation_chain=delegation_chain,
+                ),
+                context=contextvars.Context(),
             )
             bucket = self._track_task(manifest.id, child_task)
             execution: BotTurnExecution | None = None

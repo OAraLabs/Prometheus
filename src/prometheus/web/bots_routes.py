@@ -158,6 +158,8 @@ def _serialize_bot(
         ),
         "allowed_tools": list(manifest.allowed_tools),
         "mcp_tools": list(getattr(manifest, "mcp_tools", ()) or ()),
+        "delegates_to": list(getattr(manifest, "delegates_to", ()) or ()),
+        "triggers": [t.to_dict() for t in (getattr(manifest, "triggers", ()) or ())],
         "extra_critical": {
             "tools": list(manifest.extra_critical.tools),
             "commands": list(manifest.extra_critical.commands),
@@ -315,6 +317,7 @@ def register_bots_routes(
                     run_id=partial_usage.get("run_id"),
                     config=partial_usage.get("config"),
                     unattended=False,
+                    bot_runner=runner,
                 )
                 if base_ctx is not None
                 else None
@@ -1002,8 +1005,136 @@ def register_bots_routes(
             "grant": _serialize_grant(updated),
         }
 
+    # ── Phase 5: Inbound bot triggers (signed webhook & channel status) ───────
 
-def attach_bridge(app: FastAPI, bridge: Any) -> None:
+    def _get_trigger_dispatcher() -> Any:
+        from prometheus.bots.triggers import BotTriggerDispatcher
+
+        disp = getattr(app.state, "bot_trigger_dispatcher", None)
+        if not isinstance(disp, BotTriggerDispatcher):
+            disp = BotTriggerDispatcher()
+            app.state.bot_trigger_dispatcher = disp
+        return disp
+
+    app.state.get_bot_trigger_dispatcher = _get_trigger_dispatcher
+
+    async def _dispatch_bot_channel_event(
+        *,
+        platform: str,
+        channel_id: str,
+        sender_id: str,
+        text: str,
+        mentioned: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not _has_bot_manifest_files(_resolved_bots_dir()):
+            return []
+        reg, _ledger = _registry_and_ledger(reload_manifests=True)
+        manifests, _errs = reg.snapshot()
+        if not any(m.enabled and any(t.enabled and t.kind == "channel" for t in m.triggers) for m in manifests):
+            return []
+        runner = _get_runner(reload_manifests=False)
+        disp = _get_trigger_dispatcher()
+        return await disp.dispatch_channel_event(
+            manifests=manifests,
+            platform=platform,
+            channel_id=channel_id,
+            sender_id=sender_id,
+            text=text,
+            runner=runner,
+            mentioned=mentioned,
+        )
+
+    app.state.dispatch_bot_channel_event = _dispatch_bot_channel_event
+
+    @app.get("/api/bots/{bot_id}/triggers")
+    async def get_bot_triggers_route(bot_id: str) -> Any:
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        reg, _ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        if manifest is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown bot: {bot_id!r}"})
+        disp = _get_trigger_dispatcher()
+        triggers_out = []
+        for t in manifest.triggers:
+            item = t.to_dict()
+            if t.kind == "webhook":
+                item["webhook_path"] = f"/api/bots/{manifest.id}/triggers/{t.id}"
+                item["secret_configured"] = disp.secret_configured(t)
+            triggers_out.append(item)
+        return {
+            "bot_id": manifest.id,
+            "triggers": triggers_out,
+            "recent": disp.recent_for_bot(manifest.id, limit=20),
+        }
+
+    @app.post("/api/bots/{bot_id}/triggers/{trigger_id}")
+    async def invoke_bot_webhook_trigger_route(
+        bot_id: str, trigger_id: str, request: Request
+    ) -> Any:
+        from prometheus.bots.triggers import MAX_WEBHOOK_BODY_BYTES
+
+        disp = _get_trigger_dispatcher()
+        client_ip = (request.client.host if request.client else "") or "unknown"
+
+        # Rate-limit offending IPs BEFORE streaming body or reloading manifests from disk.
+        if not disp.check_failed_auth_rate_limit(client_ip):
+            return JSONResponse(
+                status_code=429,
+                content={"error": "rate_limited", "detail": "too many failed authentication attempts"},
+            )
+
+        # Enforce hard 64 KiB body cap BEFORE reading entire request into memory.
+        raw_cl = request.headers.get("content-length")
+        if raw_cl is not None:
+            try:
+                if int(raw_cl) > MAX_WEBHOOK_BODY_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"error": "payload_too_large", "max_bytes": MAX_WEBHOOK_BODY_BYTES},
+                    )
+            except ValueError:
+                return JSONResponse(status_code=400, content={"error": "invalid content-length"})
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_WEBHOOK_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"error": "payload_too_large", "max_bytes": MAX_WEBHOOK_BODY_BYTES},
+                )
+            chunks.append(chunk)
+        raw_body = b"".join(chunks)
+
+        # Uniform 401 for malformed bot_id/trigger_id as well so callers cannot probe identifiers.
+        from prometheus.bots.manifest import _TRIGGER_ID_RE
+
+        if (
+            not isinstance(bot_id, str)
+            or not BOT_ID_PATTERN.fullmatch(bot_id)
+            or not isinstance(trigger_id, str)
+            or not _TRIGGER_ID_RE.fullmatch(trigger_id)
+        ):
+            disp.record_failed_auth(client_ip)
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
+
+        reg, _ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        runner = _get_runner(reload_manifests=False)
+        status_code, payload = await disp.dispatch_webhook(
+            manifest=manifest,
+            trigger_id=trigger_id,
+            raw_body=raw_body,
+            headers=request.headers,
+            client_ip=client_ip,
+            runner=runner,
+        )
+        return JSONResponse(status_code=status_code, content=payload)
+
+
+def attach_bridge(app: FastAPI, bridge: Any, *, gateway_registry: Any = None) -> None:
     """Attach the lazy bot-session runner hook to *bridge* and wire lazy scheduler lifecycle.
 
     Uses zero top-level ``prometheus.bots`` imports: on daemon startup, checks with pure
@@ -1012,6 +1143,9 @@ def attach_bridge(app: FastAPI, bridge: Any) -> None:
     hook = getattr(app.state, "run_bot_session_turn", None)
     if hook is not None:
         bridge.bot_session_runner = hook
+    chan_hook = getattr(app.state, "dispatch_bot_channel_event", None)
+    if chan_hook is not None and gateway_registry is not None and hasattr(gateway_registry, "attach"):
+        gateway_registry.attach("bot_channel_trigger_hook", chan_hook)
     meter_factory = getattr(app.state, "bot_budget_meter_factory", None)
     if meter_factory is not None:
         for _sm in (

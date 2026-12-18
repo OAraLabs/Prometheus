@@ -36,7 +36,16 @@ from prometheus.bots.manifest import (
 from prometheus.config.paths import data_dir_path
 from prometheus.engine import pause as _pause
 from prometheus.engine.tool_context import (
+    APPROVAL_REQUEST_ID,
+    APPROVED_CARD,
+    OWNER_APPROVED,
+    RUN_ACTING,
+    RUN_BOT_BUDGET_METER,
+    RUN_DELEGATED,
     RUN_SESSION,
+    TOOL_EXECUTION,
+    TURN_MCP_HEADERS,
+    TURN_TRUST,
     BotGuardRefusalError,
     bot_run_context,
     is_bot_run_context,
@@ -608,14 +617,16 @@ class BotRunGuard:
         requested_max_turns: int | None = None,
         now: float | None = None,
         unattended: bool = False,
+        delegation_chain: tuple[str, ...] | None = None,
     ) -> T:
         """Execute *coro_factory(session_id, effective_max_turns)* under all bot guards.
 
         * Refuses immediately if Pause Everything is active (raises ``pause.Paused``).
         * Refuses disabled bots, interactive-only plans (B-5), or exhausted daily budgets.
-        * Scopes ``RUN_BOT_ID``, ``RUN_SESSION``, and additive ``RUN_EXTRA_CRITICAL``
-          for the duration of the turn, and tracks the task under ``pause.run_as_turn``
-          so activating Pause Everything mid-run cancels it.
+        * Scopes ``RUN_BOT_ID``, ``RUN_SESSION``, additive ``RUN_EXTRA_CRITICAL``,
+          ``RUN_BOT_MEMORY_SCOPE``, and ``RUN_BOT_DELEGATION_SCOPE`` for the duration of
+          the turn, and tracks the task under ``pause.run_as_turn`` so activating Pause
+          Everything mid-run cancels it.
         """
         if not manifest.enabled:
             raise BotManifestError(f"bot {manifest.id!r} is disabled")
@@ -643,21 +654,38 @@ class BotRunGuard:
         sid = manifest.session_id(session_suffix)
         extra_rules = manifest.extra_critical.to_critical_rules()
         memory_scope = manifest.memory_namespace().to_scope()
+        delegation_scope = manifest.delegation_scope()
 
         async def _scoped() -> T:
-            session_tok = RUN_SESSION.set(sid)
+            # Clear ambient caller ContextVars (per-turn MCP headers, prior tool approval flags,
+            # caller budget meter) as defense-in-depth so nothing leaks across bot handoffs.
+            cleared_tokens = (
+                (RUN_SESSION, RUN_SESSION.set(sid), None),
+                (TURN_MCP_HEADERS, TURN_MCP_HEADERS.set(None), None),
+                (OWNER_APPROVED, OWNER_APPROVED.set(False), False),
+                (APPROVED_CARD, APPROVED_CARD.set(None), None),
+                (APPROVAL_REQUEST_ID, APPROVAL_REQUEST_ID.set(None), None),
+                (TOOL_EXECUTION, TOOL_EXECUTION.set(None), None),
+                (RUN_BOT_BUDGET_METER, RUN_BOT_BUDGET_METER.set(None), None),
+                (RUN_ACTING, RUN_ACTING.set(None), None),
+                (RUN_DELEGATED, RUN_DELEGATED.set(None), None),
+                (TURN_TRUST, TURN_TRUST.set((True, None)), (True, None)),
+            )
             try:
                 with bot_run_context(
                     manifest.id,
                     extra_critical=extra_rules,
                     memory_scope=memory_scope,
                     unattended=unattended,
+                    delegation_scope=delegation_scope,
+                    delegation_chain=delegation_chain,
                 ):
                     return await coro_factory(sid, effective_max_turns)
             finally:
-                try:
-                    RUN_SESSION.reset(session_tok)
-                except ValueError:
-                    RUN_SESSION.set(None)
+                for var, tok, fallback in reversed(cleared_tokens):
+                    try:
+                        var.reset(tok)  # type: ignore[arg-type]
+                    except ValueError:
+                        var.set(fallback)  # type: ignore[arg-type]
 
         return await _pause.run_as_turn(_scoped())

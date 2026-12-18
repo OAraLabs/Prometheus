@@ -401,6 +401,7 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/bots/{bot_id}/run"),
     ("DELETE", "/api/bots/{bot_id}/grants"),
     ("PUT", "/api/bots/{bot_id}/grants/{grant_id}/run-mode"),
+    ("GET", "/api/bots/{bot_id}/triggers"),
 })
 
 #: D22 limited scope for a Blackboard coordination pillar credential (``platform == "pillar:blackboard"``).

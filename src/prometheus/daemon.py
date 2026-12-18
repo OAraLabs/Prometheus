@@ -3433,6 +3433,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                     lan_tls=lan_tls,
                     **loopback_only,
                     request_restart=_request_restart,
+                    gateway_registry=gateway_registry,
                 ))
             if web_task is not None:
                 # M1 fail-closed guard: launch_web runs asynchronously inside
