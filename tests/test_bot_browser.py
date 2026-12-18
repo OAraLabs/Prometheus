@@ -19,7 +19,6 @@ from prometheus.bots.runtime import BotRunGuard, BotSpendLedger
 from prometheus.engine.tool_context import (
     RUN_SESSION,
     bot_browser_url_allowed,
-    bot_run_context,
     is_private_or_local_host,
     is_private_or_local_ip,
     normalize_browser_domain,
@@ -269,7 +268,8 @@ def test_bot_browser_profile_is_floored_across_all_surfaces(
     assert r'#"/bots/[^/]+$"' in sb
     assert "os.path.isdir" in confinement._READ_PROBE and "os.listdir" in confinement._READ_PROBE
 
-    # Gate refuses read_file, grep, and write_file on bot browser-profile under custom PROMETHEUS_CONFIG_DIR.
+    # Gate refuses read_file, grep, and write_file on bot browser-profile through real _execute_tool_call
+    # dispatch (never consulting the approval prompt and never modifying the file).
     cfg_dir = tmp_path / "prom_cfg"
     bp_dir = cfg_dir / "bots" / "ops-bot" / "browser-profile" / "Default"
     bp_dir.mkdir(parents=True)
@@ -277,10 +277,41 @@ def test_bot_browser_profile_is_floored_across_all_surfaces(
     cookies_file.write_text("secret-cookie", encoding="utf-8")
     monkeypatch.setenv("PROMETHEUS_CONFIG_DIR", str(cfg_dir))
 
+    from prometheus.__main__ import create_tool_registry
+    from prometheus.engine.agent_loop import LoopContext, _execute_tool_call
+
     gate = checker.SecurityGate(workspace_root=str(tmp_path))
-    for tool in ("read_file", "grep", "write_file"):
-        dec = gate.evaluate(tool, file_path=str(cookies_file))
-        assert dec.allowed is False and dec.action == "DENY", f"{tool} should be DENIED on {cookies_file}"
+    prompted: list[str] = []
+
+    async def _always_yes(_tool_name: str, reason: str) -> bool:
+        prompted.append(reason)
+        return True
+
+    ctx = LoopContext(
+        provider=None,  # type: ignore[arg-type]
+        model="t",
+        system_prompt="",
+        max_tokens=512,
+        tool_registry=create_tool_registry({}, gate),
+        permission_checker=gate,
+        permission_prompt=_always_yes,
+        cwd=tmp_path,
+    )
+    for tool_name, tool_args in (
+        ("read_file", {"path": str(cookies_file)}),
+        ("grep", {"pattern": "secret", "root": str(bp_dir)}),
+        ("write_file", {"path": str(cookies_file), "content": "overwritten"}),
+    ):
+        res = asyncio.run(_execute_tool_call(ctx, tool_name, "t1", tool_args))
+        assert res.is_error is True, f"{tool_name} should be DENIED on {cookies_file}"
+    # Grepping from parent config dir must also prune browser-profile so cookie content never leaks.
+    res_parent_grep = asyncio.run(
+        _execute_tool_call(ctx, "grep", "t2", {"pattern": "secret-cookie", "root": str(cfg_dir)})
+    )
+    assert "secret-cookie" not in str(res_parent_grep.content)
+    assert "withheld" in str(res_parent_grep.content)
+    assert prompted == [], f"DENY must never degrade to a prompt (got {prompted!r})"
+    assert cookies_file.read_text(encoding="utf-8") == "secret-cookie"
 
     # ACP outside-agent hidden dirs include the bot's browser-profile directory.
     hidden_dirs, _hidden_files = _outside_agent_hidden_targets(())

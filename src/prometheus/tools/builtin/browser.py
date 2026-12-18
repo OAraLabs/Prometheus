@@ -14,7 +14,6 @@ import socket
 import weakref
 from collections import OrderedDict
 from enum import Enum
-from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse, urlsplit
 
