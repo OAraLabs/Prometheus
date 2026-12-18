@@ -607,6 +607,11 @@ security:
   # edit it by hand only when you know the row you want.
   grants: []
 
+  # Extra tool names or globs that ALWAYS require fresh per-call owner approval
+  # (never silenced by standing grants or autonomous mode), in addition to the
+  # built-in financial/payment/outbound-telephony floor.
+  always_ask_tools: []
+
   allowed_commands: []
 infrastructure:
   archive_enabled: true
@@ -2038,3 +2043,6 @@ acp:
 bots:
   unattended_run_timeout_seconds: 300
   attended_run_timeout_seconds: 600
+  # Extra wall-clock budget (seconds) granted to unattended internal bots with
+  # `approval_mode: ask` while suspended waiting for owner approval.
+  unattended_approval_timeout_seconds: 1800

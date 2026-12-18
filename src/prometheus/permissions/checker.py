@@ -1388,8 +1388,12 @@ class SecurityGate:
         allowed_commands: list[str] | None = None,
         config_path: str | Path | None = None,
         grants: list[Grant] | None = None,
+        always_ask_tools: list[str] | None = None,
     ) -> None:
         self._denied_commands: list[str] = denied_commands or []
+        self._always_ask_tools: tuple[str, ...] = tuple(
+            str(p).strip() for p in (always_ask_tools or ()) if str(p).strip()
+        )
         # The floor first, then the configured policy. Order is cosmetic —
         # both are checked — but it reads the way the guarantee works: the
         # floor is present before any config is consulted.
@@ -1556,6 +1560,7 @@ class SecurityGate:
             audit_logger=audit_logger,
             exfiltration_detector=exfil_detector,
             grants=load_configured_grants(sec),
+            always_ask_tools=sec.get("always_ask_tools") or [],
         )
 
     # ------------------------------------------------------------------
@@ -1838,6 +1843,21 @@ class SecurityGate:
                 if reason:
                     self._audit_log(tool_name, AuditDecision.DENY, reason, file_path)
                     return PermissionDecision.deny(reason)
+            from prometheus.permissions.always_ask import always_ask_match as _always_ask_match
+
+            aa_reason = _always_ask_match(
+                tool_name,
+                is_read_only=is_read_only,
+                extra_patterns=self._always_ask_tools,
+                trust_read_only=False,
+            )
+            if aa_reason is not None:
+                reason = f"Always-ask action requires per-call owner approval ({aa_reason}): {tool_name}"
+                self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command or file_path)
+                self._remember_approve_target(
+                    reason, file_path=file_path, command=command, always_ask=True,
+                )
+                return PermissionDecision.approve(reason)
             self._audit_log(tool_name, AuditDecision.ALLOW, "Auto-allowed (autonomous)")
             return PermissionDecision.allow(level=TrustLevel.AUTONOMOUS)
 
@@ -1854,6 +1874,25 @@ class SecurityGate:
             if reason:
                 self._audit_log(tool_name, AuditDecision.DENY, reason, file_path)
                 return PermissionDecision.deny(reason)
+
+        # --- Non-grantable always-ask floor (Phase 2) → APPROVE, never silenced by grants ---
+        # Financial/payment/checkout/outbound-telephony actions and owner-listed
+        # `security.always_ask_tools` always require fresh per-call human consent.
+        from prometheus.permissions.always_ask import always_ask_match as _always_ask_match
+
+        always_ask_reason = _always_ask_match(
+            tool_name,
+            is_read_only=is_read_only,
+            extra_patterns=self._always_ask_tools,
+            trust_read_only=True,
+        )
+        if always_ask_reason is not None:
+            reason = f"Always-ask action requires per-call owner approval ({always_ask_reason}): {tool_name}"
+            self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command or file_path)
+            self._remember_approve_target(
+                reason, file_path=file_path, command=command, always_ask=True,
+            )
+            return PermissionDecision.approve(reason)
 
         # --- Approval grants (both origins) → ALLOW ---
         # Remembered approvals. Same position as the trusted allowlist: after
@@ -2012,7 +2051,9 @@ class SecurityGate:
                 f"({claim})"
             )
             self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason)
-            self._remember_approve_target(reason, file_path=file_path, command=command)
+            self._remember_approve_target(
+                reason, file_path=file_path, command=command, is_read_only=is_read_only,
+            )
             return PermissionDecision.approve(reason)
 
         # --- LEVEL 1: a WRITE outside the workspace → APPROVE
@@ -2185,6 +2226,9 @@ class SecurityGate:
     def _remember_approve_target(
         self, reason: str, file_path: str | None, command: str | None,
         computer_action: ComputerExtent | None = None,
+        *,
+        is_read_only: bool = False,
+        always_ask: bool = False,
     ) -> None:
         """Keep the structured target behind an APPROVE reason so the
         approval queue can derive a Grant without parsing free text."""
@@ -2192,6 +2236,8 @@ class SecurityGate:
             "file_path": file_path,
             "command": command,
             "computer_action": computer_action,
+            "is_read_only": is_read_only,
+            "always_ask": always_ask,
         }
         if len(self._approve_targets) > 128:  # bounded; oldest entries drop
             for key in list(self._approve_targets)[:32]:
@@ -2272,6 +2318,17 @@ class SecurityGate:
             return None
         if match.run_mode == run_mode:
             return match
+        if run_mode == GRANT_RUN_MODE_UNATTENDED:
+            from prometheus.permissions.always_ask import is_always_ask as _is_always_ask
+
+            if _is_always_ask(
+                match.tool_name,
+                is_read_only=False,
+                extra_patterns=self._always_ask_tools,
+            ):
+                raise ValueError(
+                    f"tool {match.tool_name!r} is always-ask and cannot be promoted to unattended"
+                )
         previous_mode = match.run_mode
         match.run_mode = run_mode
         if match.scope == "persistent":
@@ -2615,12 +2672,28 @@ class SecurityGate:
         try:
             from prometheus.permissions.approval_queue import ApprovalResult
             try:
+                from prometheus.permissions.always_ask import is_always_ask as _is_always_ask
+
                 extra_kw: dict[str, Any] = {}
                 if grant_tool_target is not None:
                     extra_kw["grant_tool_target"] = grant_tool_target
                     extra_kw["grant_tool_args_digest"] = tool_target_args_digest(arguments) or ""
                 if card is not None:
                     extra_kw["card"] = card
+                target_is_ro = bool(target.get("is_read_only", False))
+                target_always_ask = bool(target.get("always_ask", False))
+                trust_ro = self._mode != PermissionMode.AUTONOMOUS
+                is_aa = target_always_ask or _is_always_ask(
+                    tool_name,
+                    is_read_only=target_is_ro,
+                    extra_patterns=self._always_ask_tools,
+                    trust_read_only=trust_ro,
+                )
+                if is_aa:
+                    extra_kw["once_only"] = True
+                    extra_kw["always_ask"] = True
+                elif target_is_ro and trust_ro:
+                    extra_kw["is_read_only"] = True
                 result = await queue.request_approval(
                     tool_name, reason,
                     grant_file_path=target.get("file_path"),

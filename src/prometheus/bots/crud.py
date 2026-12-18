@@ -308,6 +308,9 @@ def detect_power_widening(
     if old.memory == "isolated" and new.memory == "read_main":
         reasons.append("memory widened from isolated to read_main (grants read-only main memory access)")
 
+    if old.approval_mode != "ask" and new.approval_mode == "ask":
+        reasons.append("approval_mode widened from fail to ask (unattended runs will pause and push approval prompts)")
+
     old_tools = set(old.allowed_tools)
     new_tools = set(new.allowed_tools)
     if old_tools and not new_tools:
@@ -484,6 +487,7 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
         "deployment": existing.deployment,
         "exposure": existing.exposure,
         "memory": existing.memory,
+        "approval_mode": existing.approval_mode,
         "enabled": existing.enabled,
         "group": existing.group,
         "tags": list(existing.tags),

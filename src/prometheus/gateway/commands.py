@@ -2751,7 +2751,14 @@ async def approve_detail(
         # it widens what that device may run, so it is read on its own. Nor is a change to what the agent
         # remembers: the owner reads the entry it will write (GHSA-f68r-xfv4-83fr).
         def _alone(a: Any) -> bool:
-            return is_desktop_request(a) or is_worker_request(a) or is_hold_request(a) or is_private_request(a)
+            return (
+                is_desktop_request(a)
+                or is_worker_request(a)
+                or is_hold_request(a)
+                or is_private_request(a)
+                or bool(getattr(a, "always_ask", False))
+                or bool(getattr(a, "unattended", False))
+            )
 
         skipped = [a for a in pending if _alone(a)]
         approved: list[str] = []
@@ -2761,7 +2768,7 @@ async def approve_detail(
             rid = getattr(act, "request_id", "")
             if rid and await queue.approve(rid, by=by):
                 approved.append(rid)
-        note = (f" — skipped {len(skipped)} desktop, worker or hold request(s); answer "
+        note = (f" — skipped {len(skipped)} desktop, worker, hold, always-ask or unattended request(s); answer "
                 f"each with {prefix}approve <id>" if skipped else "")
         if not approved:
             if skipped:

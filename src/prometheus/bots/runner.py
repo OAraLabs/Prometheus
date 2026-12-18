@@ -648,7 +648,11 @@ def build_bot_loop_context(
         updates["provider"] = effective_provider
     if hasattr(base_ctx, "tool_metadata"):
         updates["tool_metadata"] = merged_meta
-    if unattended and hasattr(base_ctx, "permission_prompt"):
+    if (
+        unattended
+        and (manifest.approval_mode != "ask" or manifest.exposure != "internal")
+        and hasattr(base_ctx, "permission_prompt")
+    ):
         updates["permission_prompt"] = None
     if hasattr(base_ctx, "compactor") and spend_ledger is not None:
         updates["compactor"] = _wrap_side_model_compactor(
@@ -1077,6 +1081,34 @@ class BotRunner:
                 effective_timeout = min(float(timeout_seconds), _MAX_BOT_RUN_TIMEOUT_SECONDS)
             else:
                 effective_timeout = _configured_run_timeout(cfg, unattended=effective_unattended)
+                if (
+                    effective_unattended
+                    and manifest.approval_mode == "ask"
+                    and manifest.exposure == "internal"
+                ):
+                    from prometheus.permissions.approval_queue import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+
+                    bots_cfg = cfg.get("bots", {}) if isinstance(cfg, Mapping) else {}
+                    raw_wait = (
+                        bots_cfg.get(
+                            "unattended_approval_timeout_seconds",
+                            DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+                        )
+                        if isinstance(bots_cfg, Mapping)
+                        else DEFAULT_APPROVAL_TIMEOUT_SECONDS
+                    )
+                    wait_budget = (
+                        float(raw_wait)
+                        if not isinstance(raw_wait, bool)
+                        and isinstance(raw_wait, (int, float))
+                        and math.isfinite(float(raw_wait))
+                        and float(raw_wait) > 0
+                        else float(DEFAULT_APPROVAL_TIMEOUT_SECONDS)
+                    )
+                    effective_timeout = min(
+                        effective_timeout + wait_budget,
+                        _MAX_BOT_RUN_TIMEOUT_SECONDS,
+                    )
             partial_usage: dict[str, Any] = {
                 "input_tokens": 0,
                 "output_tokens": 0,
