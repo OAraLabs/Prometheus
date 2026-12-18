@@ -21,12 +21,14 @@ from prometheus.engine.messages import ConversationMessage, TextBlock
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.retry import stream_with_retry
 from prometheus.providers.base import (
+    OUTPUT_LIMIT_STOPS,
     ApiMessageCompleteEvent,
     ApiMessageRequest,
     ApiStreamEvent,
     ApiTextDeltaEvent,
     ModelProvider,
 )
+from prometheus.providers.output_caps import _positive_int
 from prometheus.providers.stub import (
     MAX_RETRIES,
     RETRYABLE_STATUS_CODES,
@@ -167,6 +169,8 @@ class LlamaCppProvider(ModelProvider):
         grammar: str | None = None,
         suppress_thinking: bool = True,
         api_key: str | None = None,
+        route_max_tokens: int | None = None,
+        reasoning_budget: int | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         # A server started with --api-key: the key goes out as a bearer token on every request this provider
@@ -175,6 +179,10 @@ class LlamaCppProvider(ModelProvider):
         self._auth: dict[str, str] = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._timeout = timeout
         self._grammar = grammar
+        # Optional per-route output cap (model.max_tokens) and explicit reasoning
+        # budget ceiling (model.reasoning_budget), normalized so 0/None means unset.
+        self.route_max_tokens: int | None = _positive_int(route_max_tokens)
+        self._reasoning_budget: int | None = _positive_int(reasoning_budget)
         # When True (the default), every completion sends BOTH
         # chat_template_kwargs.thinking=False and .enable_thinking=False so
         # whichever toggle the loaded model's chat template responds to gets
@@ -698,6 +706,18 @@ class LlamaCppProvider(ModelProvider):
             merged.setdefault("thinking", False)
             merged.setdefault("enable_thinking", False)
             payload["chat_template_kwargs"] = merged
+        else:
+            # Thinking is enabled: forward a bounded per-request reasoning
+            # budget when supplied (or configured on the provider) so thinking
+            # cannot starve the answer or tool call within ``max_tokens``.
+            # llama-server reads ``thinking_budget_tokens`` when --reasoning-budget
+            # is not pinned at launch; older servers ignore unknown fields.
+            effective_budget = (
+                _positive_int(getattr(request, "reasoning_budget", None))
+                or self._reasoning_budget
+            )
+            if effective_budget is not None:
+                payload["thinking_budget_tokens"] = effective_budget
 
         return payload
 
@@ -955,6 +975,14 @@ class LlamaCppProvider(ModelProvider):
                 content_chars=len(accumulated_text),
             )
 
+        # Detect output-limit truncation that stopped before any visible text
+        # or tool call was emitted (thinking consumed the full token budget).
+        truncated_mid_reasoning = (
+            finish_reason in OUTPUT_LIMIT_STOPS
+            and not (accumulated_text and accumulated_text.strip())
+            and not accumulated_tool_calls
+        )
+
         # Empty-content handling: log + record + best-effort fallback to
         # reasoning_content so the call returns SOMETHING actionable instead
         # of silently swallowing the answer.
@@ -995,4 +1023,5 @@ class LlamaCppProvider(ModelProvider):
             dropped_malformed=dropped_malformed,
             unreadable_tool_calls=_unreadable_call_ids(final_choice, finish_reason),
             served_model=served_model,
+            truncated_mid_reasoning=truncated_mid_reasoning,
         )

@@ -44,6 +44,11 @@ class ApiMessageRequest:
     # (Ollama's ``options.num_ctx``) is asked for exactly this, so the window
     # served is the window budgeted. Every other provider ignores it.
     context_window: int | None = None
+    # Optional per-request reasoning/thinking token budget. When thinking is
+    # enabled on a local llama.cpp server, forwarding this reserves guaranteed
+    # room within ``max_tokens`` for the final answer or tool call so thinking
+    # cannot starve the response. ``None`` leaves provider/server defaults alone.
+    reasoning_budget: int | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,12 @@ class ApiMessageCompleteEvent:
     # required", and the model, never told it had run out of room, sent the
     # same oversized call again.
     unreadable_tool_calls: tuple[str, ...] = ()
+    # True when the output token limit stopped this completion BEFORE any
+    # visible answer text or tool call was emitted (e.g., reasoning consumed
+    # the full budget). The agent loop drops the truncated reasoning block and
+    # retries with increased headroom instead of treating it as a finished turn
+    # or continuing raw chain-of-thought.
+    truncated_mid_reasoning: bool = False
 
 
 ApiStreamEvent = ApiTextDeltaEvent | ApiMessageCompleteEvent

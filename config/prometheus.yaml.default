@@ -128,6 +128,9 @@ model:
   max_tool_iterations: 500              # Max tool calls per user message before hard stop (local/llama)
   max_tool_iterations_cloud: 500        # Cloud (tier=off) cap. EQUAL to local since 2026-09-07: one ceiling per session, so a turn that routes to cloud mid-run does not change its iteration budget. Cost is governed by the budget/quota layer + the provider plan, not by this backstop.
   max_turns: 500                        # Max MODEL ROUNDS in one turn (a round can carry several tool calls). Reaching it is a budget stop, not a failure: the turn's work is kept and saved, and the next message continues from it (#774).
+  max_tokens: 0                         # Optional per-route output token cap (0 = auto: per-model table, or 4096 on llama.cpp when thinking is off; scales with measured window when thinking is on while preserving the 80% compaction line).
+  reasoning_budget: 0                   # Max reasoning/thinking tokens per request when thinking is enabled (0 = auto-bounded from max_tokens so at least 2048 tokens — or half of small caps — stay reserved for the visible answer or tool call).
+  max_truncation_retries: 2             # Max retries/continuations when a reply hits finish_reason=length / max_tokens without completing. Exhaustion ends the turn with stop_reason=output_truncated instead of silent success.
 
 # Assembly-time context compaction (the relief valve). Sprint 2 (OAra):
 # this was config-dark since birth — the compactor only exists when

@@ -1607,6 +1607,8 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         max_tool_iterations_cloud=resolve_max_tool_iterations_cloud(model_config),
         # #774: the ROUND cap, separate from the tool-call caps above.
         max_turns=resolve_max_turns(model_config),
+        reasoning_budget=int(model_config.get("reasoning_budget", 0) or 0),
+        max_truncation_retries=int(model_config.get("max_truncation_retries", 2)),
         tool_loader=tool_loader,
         nudge=nudge,
         file_mutation_verifier=fmv,
@@ -3060,6 +3062,8 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 system_prompt=system_prompt,
                 max_tokens=4096,
                 output_caps=OutputCaps.from_config(config),
+                reasoning_budget=int(model_config.get("reasoning_budget", 0) or 0),
+                max_truncation_retries=int(model_config.get("max_truncation_retries", 2)),
                 acting_agent=_delegation_acting(config),
                 delegated_by=_delegation_grantor(config),
                 tool_registry=registry,

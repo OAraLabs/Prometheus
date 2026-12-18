@@ -140,6 +140,8 @@ class _IterationReason:
     # #772: the round's output was garbage (control bytes, or a one-character
     # flood) and was dropped before anything kept or ran it.
     DEGENERATE_OUTPUT = "degenerate_output"
+    # Reply hit finish_reason=length / max_tokens without completing.
+    OUTPUT_TRUNCATED = "output_truncated"
 
 
 _FAILURE_CATEGORIES = (
@@ -707,6 +709,13 @@ class LoopContext:
     # default. The F1 envelope records the effective flag per call
     # (subsystem_runs.thinking), which is how tests assert it.
     suppress_thinking: bool | None = None
+    # Explicit per-request reasoning token ceiling when thinking is enabled
+    # (0 = auto-bounded from the resolved output cap so the answer/tool call
+    # always keeps guaranteed headroom).
+    reasoning_budget: int = 0
+    # Max retries/continuations when a reply ends at the output token limit
+    # (finish_reason=length / max_tokens) without completing.
+    max_truncation_retries: int = 2
     # M5: hard ceiling on a single tool's execution. A hung tool (browser,
     # LSP, MCP, TTS — anything without its own deadline) otherwise freezes the
     # turn AND the session. Generous default so legitimate slow tools survive;
@@ -1336,6 +1345,7 @@ class _StopReason:
     DIVERGENCE_HALT = _IterationReason.DIVERGENCE_HALT
     EMPTY_RESPONSE = _IterationReason.EMPTY_RESPONSE
     DEGENERATE_OUTPUT = _IterationReason.DEGENERATE_OUTPUT
+    OUTPUT_TRUNCATED = _IterationReason.OUTPUT_TRUNCATED
     CONTEXT_PREFLIGHT = "context_preflight_refusal"
     CONTEXT_OVERFLOW = "context_overflow"
     BOUNDARY_ESCAPE = "boundary_escape"
@@ -2490,6 +2500,14 @@ async def _run_loop(
     # refusal said (the real token count, the real window). Reset by a round
     # the provider accepts, like the degenerate guard.
     overflow_retried = False
+    # Output-truncation recovery: a finish_reason=length / max_tokens stop is
+    # NEVER treated as a completed turn. Retries/continuations are bounded by
+    # context.max_truncation_retries and checked against context headroom, and
+    # reset on normal completion or tool progress.
+    truncation_retries = 0
+    pending_truncation_nudge: str | None = None
+    truncation_cap_override: int | None = None
+    truncation_reasoning_override: int | None = None
 
     # SUNRISE PeriodicNudge — completed assistant rounds THIS run, and the
     # nudge text (if any) owed to the next model call. Counted in the loop
@@ -2686,6 +2704,7 @@ async def _run_loop(
         # _build_request; a list because that closure rebinds it). Never run.
         unreadable_calls: frozenset[str] = frozenset()
         round_stop_reason: str | None = None
+        round_truncated_mid_reasoning = False
         round_max_tokens: list[int] = [context.max_tokens]
         served_model_this_turn: str | None = None
         # Per-TURN, like served_model above. A list rather than a plain name because the
@@ -2732,6 +2751,11 @@ async def _run_loop(
                 "Respond again, normally.]"
             )
             pending_degenerate_nudge = False
+        if pending_truncation_nudge:
+            per_call_system_prompt = (
+                f"{per_call_system_prompt}\n\n{pending_truncation_nudge}"
+            )
+            pending_truncation_nudge = None
 
         # SUNRISE PeriodicNudge — the same request-only channel as steers,
         # the empty-retry nudge and passive recall. It rides THIS call's
@@ -2878,8 +2902,13 @@ async def _run_loop(
                     model=context.model,
                     # #773: the projected-overflow rule — this request's output
                     # room is part of whether the next round fits. The model's
-                    # own cap, the one _build_request sends.
-                    max_tokens=_output_cap(context, context.model),
+                    # own cap, the one _build_request sends (including any
+                    # increased headroom on a truncation retry).
+                    max_tokens=(
+                        max(_output_cap(context, context.model), truncation_cap_override)
+                        if truncation_cap_override is not None
+                        else _output_cap(context, context.model)
+                    ),
                 )
             except Exception:
                 log.exception(
@@ -2892,7 +2921,27 @@ async def _run_loop(
             # Rebuilt per attempt: the model name is part of the payload, so reusing the failed
             # request would ask the local backend to serve the cloud model's name. The output
             # cap follows the model the same way, and the one sent is kept for the round.
-            round_max_tokens[0] = _output_cap(context, _model)
+            base_cap = _output_cap(context, _model)
+            effective_cap = (
+                max(base_cap, truncation_cap_override)
+                if truncation_cap_override is not None
+                else base_cap
+            )
+            round_max_tokens[0] = effective_cap
+            serving_provider = _serving_provider_for(context, _model)
+            round_reasoning_budget: int | None = None
+            if _thinking_enabled(context, serving_provider):
+                from prometheus.providers.output_caps import compute_reasoning_budget
+
+                auto_budget = compute_reasoning_budget(
+                    effective_cap,
+                    context.reasoning_budget or None,
+                )
+                round_reasoning_budget = (
+                    min(truncation_reasoning_override, auto_budget)
+                    if truncation_reasoning_override is not None
+                    else auto_budget
+                )
             return ApiMessageRequest(
                 model=_model,
                 # Context-assembly: fence any untrusted injected turns (task
@@ -2908,6 +2957,7 @@ async def _run_loop(
                 tool_choice=round_tool_choice,
                 # The window this round was budgeted for: Ollama loads exactly it.
                 context_window=_budgeted_window(context, _model),
+                reasoning_budget=round_reasoning_budget,
             )
 
         def _window_for(_model: str) -> tuple[int, bool]:
@@ -3137,6 +3187,9 @@ async def _run_loop(
                 dropped_malformed = getattr(event, "dropped_malformed", 0)
                 unreadable_calls = frozenset(getattr(event, "unreadable_tool_calls", ()))
                 round_stop_reason = event.stop_reason
+                round_truncated_mid_reasoning = bool(
+                    getattr(event, "truncated_mid_reasoning", False)
+                )
                 # Per-TURN, never stored on the shared LoopContext: concurrent
                 # turns would cross-talk (the per-message `mode` precedent).
                 # Threaded as a parameter exactly like raw_model_output.
@@ -3473,6 +3526,82 @@ async def _run_loop(
             yield AssistantTurnComplete(message=error_msg, usage=usage, stop_reason=_StopReason.CIRCUIT_BREAKER), usage
             return
 
+        # ── Output-limit truncation guard (mid-reasoning / empty reply) ──
+        # A reply that hit finish_reason=length / max_tokens before emitting
+        # any visible answer or tool call (e.g., reasoning consumed the full
+        # cap) must NEVER be committed as a completed turn or continued as raw
+        # chain-of-thought. Discard the truncated reasoning block and retry
+        # with more headroom (within context bounds), or fail loudly once the
+        # retry budget or context headroom is exhausted.
+        from prometheus.providers.base import OUTPUT_LIMIT_STOPS as _OUTPUT_LIMIT_STOPS
+
+        _hit_output_limit = round_stop_reason in _OUTPUT_LIMIT_STOPS
+        if (
+            _hit_output_limit
+            and not final_message.tool_uses
+            and (round_truncated_mid_reasoning or not (final_message.text or "").strip())
+        ):
+            _v2_response("error", None)
+            _log_iteration(
+                context,
+                _IterationReason.OUTPUT_TRUNCATED,
+                turn,
+                tool_iteration,
+                f"mid_reasoning stop={round_stop_reason} cap={round_max_tokens[0]} "
+                f"retry={truncation_retries}/{context.max_truncation_retries}",
+            )
+            yield RoundDiscarded(reason="output_truncated_mid_reasoning"), None
+            _next_cap = _next_truncation_cap(
+                context,
+                context.model,
+                current_cap=round_max_tokens[0],
+                window=_window_now,
+                window_measured=_window_measured,
+                estimated_prompt_tokens=_estimate_tokens(),
+            )
+            if (
+                truncation_retries < max(0, int(context.max_truncation_retries))
+                and _next_cap is not None
+            ):
+                from prometheus.providers.output_caps import compute_reasoning_budget
+
+                truncation_retries += 1
+                truncation_cap_override = _next_cap
+                truncation_reasoning_override = compute_reasoning_budget(
+                    _next_cap,
+                    context.reasoning_budget or None,
+                )
+                pending_truncation_nudge = (
+                    "[RETRY: your previous response hit the output token limit "
+                    f"({round_max_tokens[0]} tokens) while reasoning before producing "
+                    "an answer or tool call. Keep your reasoning concise and emit "
+                    "your tool call or final answer directly.]"
+                )
+                log.warning(
+                    "output truncated mid-reasoning (stop=%s, cap=%d -> retry %d/%d "
+                    "with cap=%d, reasoning_budget=%d, session=%s)",
+                    round_stop_reason, round_max_tokens[0], truncation_retries,
+                    context.max_truncation_retries, _next_cap,
+                    truncation_reasoning_override, effective_session_id,
+                )
+                continue
+            error_msg = _make_assistant_msg(
+                f"Response truncated at the output token limit ({round_max_tokens[0]} "
+                f"tokens, finish_reason={round_stop_reason}) before producing a final "
+                f"answer or tool call after {truncation_retries + 1} attempt(s). "
+                "Raise model.max_tokens or lower model.reasoning_budget to leave more "
+                "room for the response."
+            )
+            messages.append(error_msg)
+            yield AssistantTextDelta(text=error_msg.text), None
+            if turn_record is not None:
+                turn_record.stop(_StopReason.OUTPUT_TRUNCATED)
+            yield AssistantTurnComplete(
+                message=error_msg, usage=usage,
+                stop_reason=_StopReason.OUTPUT_TRUNCATED,
+            ), usage
+            return
+
         # ── Empty-response guard ──
         # A genuinely empty assistant turn — no text, no tool calls, and NOT the
         # malformed-tool-call case handled below (dropped_malformed). Committing
@@ -3597,6 +3726,70 @@ async def _run_loop(
             pending_periodic_nudge = _maybe_periodic_nudge(context, nudge_turns)
 
         if not final_message.tool_uses:
+            # Output-limit truncation guard (mid-answer prose): never silently
+            # accept a finish_reason=length / max_tokens reply as completed.
+            # Continue up to max_truncation_retries while context headroom
+            # allows (counting the partial reply and continuation prompt
+            # against context), then fail loudly with OUTPUT_TRUNCATED.
+            if _hit_output_limit:
+                _log_iteration(
+                    context,
+                    _IterationReason.OUTPUT_TRUNCATED,
+                    turn,
+                    tool_iteration,
+                    f"mid_answer stop={round_stop_reason} cap={round_max_tokens[0]} "
+                    f"retry={truncation_retries}/{context.max_truncation_retries}",
+                )
+                _can_continue = _can_continue_truncation(
+                    context,
+                    window=_window_now,
+                    window_measured=_window_measured,
+                    estimated_prompt_tokens=_estimate_tokens(),
+                    partial_text=final_message.text or "",
+                )
+                if (
+                    truncation_retries < max(0, int(context.max_truncation_retries))
+                    and _can_continue
+                ):
+                    truncation_retries += 1
+                    messages.append(
+                        ConversationMessage.from_injected(
+                            "[CONTINUATION: your previous response was cut off at "
+                            f"the output token limit ({round_max_tokens[0]} tokens, "
+                            f"finish_reason={round_stop_reason}) before completing. "
+                            "Continue directly from where you stopped without "
+                            "repeating prior text, or issue the next tool call.]",
+                            provenance="orchestrator",
+                            is_trusted=True,
+                        )
+                    )
+                    log.warning(
+                        "output truncated mid-answer (stop=%s, cap=%d -> continuation "
+                        "%d/%d, session=%s)",
+                        round_stop_reason, round_max_tokens[0], truncation_retries,
+                        context.max_truncation_retries, effective_session_id,
+                    )
+                    continue
+                error_msg = _make_assistant_msg(
+                    f"Response truncated at the output token limit ({round_max_tokens[0]} "
+                    f"tokens, finish_reason={round_stop_reason}) and could not finish "
+                    f"after {truncation_retries + 1} attempt(s)."
+                )
+                messages.append(error_msg)
+                yield AssistantTextDelta(text=f"\n\n{error_msg.text}"), None
+                if turn_record is not None:
+                    turn_record.stop(_StopReason.OUTPUT_TRUNCATED)
+                yield AssistantTurnComplete(
+                    message=error_msg, usage=usage,
+                    stop_reason=_StopReason.OUTPUT_TRUNCATED,
+                ), usage
+                return
+
+            # Normal completion without truncation: reset retry state.
+            truncation_retries = 0
+            truncation_cap_override = None
+            truncation_reasoning_override = None
+
             # malformed_empty guard: the provider dropped every tool call in
             # this turn as structurally empty and the model produced no prose
             # either. Silently ending the turn here is the old dead-turn
@@ -3711,6 +3904,11 @@ async def _run_loop(
             return
 
         tool_calls = final_message.tool_uses
+        # A round that emitted tool calls made forward progress; clear any
+        # prior truncation retry escalation so later rounds start fresh.
+        truncation_retries = 0
+        truncation_cap_override = None
+        truncation_reasoning_override = None
         tool_iteration += len(tool_calls)
 
         # --- Guard: max_tool_iterations ---
@@ -4486,6 +4684,85 @@ def _budgeted_window(context: LoopContext, model: str) -> int | None:
         return None
 
 
+def _serving_provider_for(context: LoopContext, model: str) -> object:
+    """The provider that will serve ``model`` (the fallback's when degraded)."""
+    provider = context.provider
+    target = getattr(context, "fallback", None)
+    if target is not None and model != context.model and model == getattr(target, "model", None):
+        return getattr(target, "provider", provider)
+    return provider
+
+
+def _thinking_enabled(context: LoopContext, provider: object) -> bool:
+    """True when chain-of-thought reasoning is enabled for a call on ``provider``."""
+    override = getattr(context, "suppress_thinking", None)
+    if override is not None:
+        return not bool(override)
+    return getattr(provider, "_suppress_thinking", True) is False
+
+
+def _next_truncation_cap(
+    context: LoopContext,
+    model: str,
+    *,
+    current_cap: int,
+    window: int,
+    window_measured: bool,
+    estimated_prompt_tokens: int,
+) -> int | None:
+    """Compute an increased output cap for a mid-reasoning truncation retry,
+    bounded by remaining context headroom and the model's documented maximum.
+
+    Returns ``None`` when the measured context window cannot fit even a minimal
+    retry reply.
+    """
+    from prometheus.providers.output_caps import (
+        MIN_OUTPUT_CAP,
+        MODEL_OUTPUT_LIMITS,
+    )
+
+    ceiling = 32768
+    known = MODEL_OUTPUT_LIMITS.get(model)
+    if known is not None and known.maximum is not None:
+        ceiling = min(ceiling, known.maximum)
+
+    # Grow by 1.5x (at least +2048 tokens) to give the retry real headroom.
+    target = min(ceiling, max(current_cap + 2048, int(current_cap * 1.5)))
+
+    if window_measured and window > 0:
+        # Leave margin for the retry nudge and tokenization estimation error.
+        remaining = window - estimated_prompt_tokens - 512
+        if remaining < MIN_OUTPUT_CAP:
+            return None
+        return max(MIN_OUTPUT_CAP, min(target, remaining))
+    return max(MIN_OUTPUT_CAP, target)
+
+
+def _can_continue_truncation(
+    context: LoopContext,
+    *,
+    window: int,
+    window_measured: bool,
+    estimated_prompt_tokens: int,
+    partial_text: str,
+) -> bool:
+    """Check whether a mid-answer continuation retry fits in the context window."""
+    if not (window_measured and window > 0):
+        return True
+    from prometheus.context.token_estimation import estimate_tokens
+    from prometheus.providers.output_caps import MIN_OUTPUT_CAP
+
+    partial_tokens = estimate_tokens(partial_text) + 64
+    projected = estimated_prompt_tokens + partial_tokens
+    if projected <= window - MIN_OUTPUT_CAP:
+        return True
+    # With a compactor wired, older turns may be compacted on the next round —
+    # unless the partial reply itself leaves no room even after compaction.
+    if context.compactor is not None and partial_tokens < (window // 2):
+        return True
+    return False
+
+
 def _output_cap(context: LoopContext, model: str) -> int:
     """The ``max_tokens`` a request to ``model`` asks for.
 
@@ -4499,10 +4776,7 @@ def _output_cap(context: LoopContext, model: str) -> int:
     caps = getattr(context, "output_caps", None)
     if caps is None:
         return context.max_tokens
-    provider = context.provider
-    target = getattr(context, "fallback", None)
-    if target is not None and model != context.model and model == getattr(target, "model", None):
-        provider = getattr(target, "provider", provider)
+    provider = _serving_provider_for(context, model)
     try:
         window, measured = _serving_window(context, model)
     except Exception:
@@ -4511,6 +4785,7 @@ def _output_cap(context: LoopContext, model: str) -> int:
     cap, source = caps.resolve(  # type: ignore[attr-defined]
         model, provider=provider, default=context.max_tokens,
         window=window, window_measured=measured,
+        thinking=_thinking_enabled(context, provider),
     )
     log.debug("output cap for %s: %d (%s)", model, cap, source)
     return int(cap)
@@ -7040,6 +7315,8 @@ class AgentLoop:
         max_turns: int = SHIPPED_MAX_TURNS,
         max_tool_iterations: int = SHIPPED_MAX_TOOL_ITERATIONS,
         max_tool_iterations_cloud: int | None = None,
+        reasoning_budget: int = 0,
+        max_truncation_retries: int = 2,
         tool_registry=None,
         hook_executor=None,
         permission_checker=None,
@@ -7110,6 +7387,8 @@ class AgentLoop:
         self._max_turns = max_turns
         self._max_tool_iterations = max_tool_iterations
         self._max_tool_iterations_cloud = max_tool_iterations_cloud
+        self._reasoning_budget = reasoning_budget
+        self._max_truncation_retries = max_truncation_retries
         self._tool_registry = tool_registry
         self._hook_executor = hook_executor
         self._permission_checker = permission_checker
@@ -7259,6 +7538,8 @@ class AgentLoop:
             max_turns=self._max_turns,
             max_tool_iterations=self._max_tool_iterations,
             max_tool_iterations_cloud=self._max_tool_iterations_cloud,
+            reasoning_budget=self._reasoning_budget,
+            max_truncation_retries=self._max_truncation_retries,
             tool_registry=self._tool_registry,
             hook_executor=self._hook_executor,
             permission_checker=self._permission_checker,

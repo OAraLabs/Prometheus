@@ -2467,6 +2467,8 @@ def main() -> None:
         max_tool_iterations_cloud=resolve_max_tool_iterations_cloud(config.get("model", {})),
         # #774: the ROUND cap, separate from the tool-call caps above.
         max_turns=resolve_max_turns(config.get("model", {})),
+        reasoning_budget=int(config.get("model", {}).get("reasoning_budget", 0) or 0),
+        max_truncation_retries=int(config.get("model", {}).get("max_truncation_retries", 2)),
         tool_result_max=ctx_cfg.get("tool_result_max", 4000),
         tool_results_turn_budget=ctx_cfg.get("tool_results_turn_budget", 8000),
         microcompact_after_turns=ctx_cfg.get("microcompact_after_turns", 3),

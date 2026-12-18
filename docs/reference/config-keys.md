@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **545** of
+Every key in `config/prometheus.yaml.default` — **548** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -36,6 +36,9 @@ none either — the key is documented so its absence is visible.
 | `model.max_tool_iterations` | `500` |
 | `model.max_tool_iterations_cloud` | `500` |
 | `model.max_turns` | `500` |
+| `model.max_tokens` | `0` |
+| `model.reasoning_budget` | `0` |
+| `model.max_truncation_retries` | `2` |
 | `compaction` | *(section)* |
 | `compaction.enabled` | `True` |
 | `compaction.max_summary_tokens` | `512` |
