@@ -137,7 +137,7 @@ def test_the_floor_is_narrower_than_the_shipped_list_and_is_credentials_only():
     # unmasked views and the store itself, unconfined).
     assert all(any(m in p for m in (".ssh", ".gnupg", "env", "/.config/prometheus", "/pairing", "/devices.db",
                                     "/cron_", "/node", "/mcp_servers", "/mcp_oauth", "/xai_oauth",
-                                    "/data/security"))
+                                    "/data/security", "/browser-profile"))
                for p in _ALWAYS_DENIED_PATHS), (
         f"{_ALWAYS_DENIED_PATHS} contains something that is POLICY, not "
         f"credential material. The line is not 'how small can the floor be' "

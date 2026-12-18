@@ -81,6 +81,7 @@ KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
     "tags",
     "allowed_tools",
     "mcp_tools",
+    "browser",
     "model",
     "limits",
     "extra_critical",
@@ -205,6 +206,15 @@ class BotMemoryNamespace:
 
 
 @dataclass(frozen=True)
+class BotBrowserSpec:
+    """Declarative domain-fenced browser profile policy for an internal bot (Phase 4)."""
+
+    enabled: bool = False
+    persistent: bool = False
+    allowed_domains: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class BotManifest:
     """Validated declarative package for one ongoing Bot persona."""
 
@@ -219,6 +229,7 @@ class BotManifest:
     deployment: DeploymentMode = "light"
     allowed_tools: tuple[str, ...] = ()
     mcp_tools: tuple[str, ...] = ()
+    browser: BotBrowserSpec = field(default_factory=BotBrowserSpec)
     routines: tuple[BotRoutineSpec, ...] = ()
     limits: BotLimits = field(default_factory=BotLimits)
     extra_critical: BotExtraCritical = field(default_factory=BotExtraCritical)
@@ -247,6 +258,35 @@ class BotManifest:
             lcm_db=lcm_db_path_in(mem_dir),
             can_read_main_memory=(self.memory == "read_main" and self.exposure == "internal"),
             can_write_main_memory=False,
+        )
+
+    def browser_profile_dir(self, *, bots_dir: Path | None = None) -> Path:
+        """Return the OS-floored ``browser-profile`` folder strictly inside the bot folder and outside workspace."""
+        from prometheus.config.paths import config_dir_path
+
+        if bots_dir is not None:
+            bot_root = bots_dir.expanduser().resolve() / self.id
+        elif self.source_path is not None and self.source_path.name in ("bot.yaml", "bot.yml"):
+            bot_root = self.source_path.expanduser().resolve().parent
+        elif self.workspace.parent.name == self.id:
+            bot_root = self.workspace.parent
+        else:
+            bot_root = config_dir_path().expanduser().resolve() / "bots" / self.id
+        return bot_root / "browser-profile"
+
+    def browser_scope(self, *, bots_dir: Path | None = None) -> Any:
+        """Build the runtime :class:`prometheus.engine.tool_context.BotBrowserScope`."""
+        from prometheus.engine.tool_context import BotBrowserScope
+
+        enabled = bool(self.browser.enabled and self.exposure == "internal")
+        persistent = bool(enabled and self.browser.persistent)
+        return BotBrowserScope(
+            bot_id=self.id,
+            enabled=enabled,
+            persistent=persistent,
+            profile_dir=self.browser_profile_dir(bots_dir=bots_dir) if persistent else None,
+            allowed_domains=self.browser.allowed_domains if enabled else (),
+            workspace=self.workspace,
         )
 
     def effective_critical_rules(self, base: CriticalRules | None = None) -> CriticalRules:
@@ -282,6 +322,11 @@ class BotManifest:
             },
             "routines_count": len(self.routines),
             "mcp_tools": list(self.mcp_tools),
+            "browser": {
+                "enabled": self.browser.enabled,
+                "persistent": self.browser.persistent,
+                "allowed_domains": list(self.browser.allowed_domains),
+            },
             "enabled": self.enabled,
             "group": self.group,
             "tags": list(self.tags),
@@ -761,6 +806,10 @@ def _validate_workspace(
                 f"workspace refused: {resolved} is under denied path {entries[hit]}"
             )
 
+    # Refuse workspaces equal to or overlapping `<bot_folder>/browser-profile` even under custom PROMETHEUS_CONFIG_DIR.
+    if "browser-profile" in resolved.parts:
+        raise BotManifestError("workspace may not overlap a bot browser-profile directory")
+
     # B-1: a bot's writable workspace must NEVER contain its own manifest file (or equal its
     # package root folder), otherwise the bot could edit bot.yaml and escalate privileges.
     if source_path is not None:
@@ -957,6 +1006,69 @@ def _parse_tags(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+_KNOWN_BROWSER_KEYS: frozenset[str] = frozenset({"enabled", "persistent", "allowed_domains"})
+
+
+def _parse_browser(raw: Any, *, exposure: ExposureMode) -> BotBrowserSpec:
+    if raw is None:
+        return BotBrowserSpec()
+    if not isinstance(raw, Mapping):
+        raise BotManifestError("browser must be a mapping")
+    unknown = set(raw.keys()) - _KNOWN_BROWSER_KEYS
+    if unknown:
+        raise BotManifestError(
+            f"unknown key(s) in browser config: {', '.join(sorted(str(k) for k in unknown))}"
+        )
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise BotManifestError("browser.enabled must be a boolean")
+    persistent = raw.get("persistent", False)
+    if not isinstance(persistent, bool):
+        raise BotManifestError("browser.persistent must be a boolean")
+    if persistent and not enabled:
+        raise BotManifestError("browser.persistent requires browser.enabled: true")
+    if enabled and exposure == "internet-facing":
+        raise BotManifestError(
+            "internet-facing bots may not enable browser automation or persistent browser profiles"
+        )
+
+    from prometheus.engine.tool_context import (
+        MAX_BOT_BROWSER_DOMAINS,
+        normalize_browser_domain,
+    )
+
+    raw_domains = raw.get("allowed_domains")
+    domains_out: list[str] = []
+    seen: set[str] = set()
+    if raw_domains is not None:
+        if not isinstance(raw_domains, (list, tuple)):
+            raise BotManifestError("browser.allowed_domains must be a list of domain names")
+        if len(raw_domains) > MAX_BOT_BROWSER_DOMAINS:
+            raise BotManifestError(
+                f"browser.allowed_domains may contain at most {MAX_BOT_BROWSER_DOMAINS} entries"
+            )
+        for i, item in enumerate(raw_domains):
+            norm = normalize_browser_domain(item) if isinstance(item, str) else None
+            if norm is None:
+                raise BotManifestError(
+                    f"browser.allowed_domains[{i}] must be a valid public domain or '*.domain.tld' "
+                    f"(no schemes, paths, IPs, localhost, or private suffixes): {item!r}"
+                )
+            if norm not in seen:
+                seen.add(norm)
+                domains_out.append(norm)
+
+    if enabled and not domains_out:
+        raise BotManifestError(
+            "browser.allowed_domains must be a non-empty list of public domains when browser.enabled is true"
+        )
+    return BotBrowserSpec(
+        enabled=enabled,
+        persistent=persistent,
+        allowed_domains=tuple(domains_out),
+    )
+
+
 def _is_within(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
@@ -1078,6 +1190,12 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
         doc["allowed_tools"] = list(manifest.allowed_tools)
     if manifest.mcp_tools:
         doc["mcp_tools"] = list(manifest.mcp_tools)
+    if manifest.browser.enabled:
+        doc["browser"] = {
+            "enabled": True,
+            "persistent": bool(manifest.browser.persistent),
+            "allowed_domains": list(manifest.browser.allowed_domains),
+        }
     if (
         manifest.extra_critical.tools
         or manifest.extra_critical.commands
@@ -1184,6 +1302,7 @@ def parse_bot_manifest(
 
     allowed_tools = _string_tuple(data.get("allowed_tools"), "allowed_tools")
     mcp_tools = _parse_mcp_tools(data.get("mcp_tools"))
+    browser = _parse_browser(data.get("browser"), exposure=exposure)
 
     # B-3 + Review #2 #5: internet-facing bots MUST use isolated memory, a restricted profile
     # (never full or owner profiles), and a non-empty explicit allowed_tools allowlist drawn
@@ -1291,6 +1410,7 @@ def parse_bot_manifest(
         deployment=deployment,
         allowed_tools=allowed_tools,
         mcp_tools=mcp_tools,
+        browser=browser,
         routines=routines,
         limits=limits,
         extra_critical=extra_critical,
