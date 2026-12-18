@@ -1455,25 +1455,50 @@ def run_coding_task(args) -> int:
 # One-shot mode
 # ---------------------------------------------------------------------------
 
-async def run_once(context: LoopContext, query: str) -> None:
-    """Run a single query and print the result."""
+async def run_once(context: LoopContext, query: str) -> int:
+    """Run a single query and print the result.
+
+    Returns ``0`` when the turn completed normally and ``1`` when the loop
+    ended abnormally (any non-None ``AssistantTurnComplete.stop_reason`` or
+    ``MaxTurnsExhausted``), matching ``oara --worker``'s exit contract.
+    """
+    from prometheus.engine.agent_loop import MaxTurnsExhausted
+
     messages = [ConversationMessage.from_user_text(query)]
     response_text = ""
+    stop_reason: str | None = None
 
-    async for event, usage in run_loop(context, messages, surface="cli"):
-        if isinstance(event, AssistantTextDelta):
-            print(event.text, end="", flush=True)
-            response_text += event.text
-        elif isinstance(event, ToolExecutionStarted):
-            print(f"\n[tool] {event.tool_name}...", end="", flush=True)
-        elif isinstance(event, ToolExecutionCompleted):
-            status = "error" if event.is_error else "ok"
-            print(f" {status}", flush=True)
-        elif isinstance(event, AssistantTurnComplete):
-            if event.message.text and not response_text:
-                print(event.message.text, end="", flush=True)
+    try:
+        async for event, usage in run_loop(context, messages, surface="cli"):
+            if isinstance(event, AssistantTextDelta):
+                print(event.text, end="", flush=True)
+                response_text += event.text
+            elif isinstance(event, ToolExecutionStarted):
+                print(f"\n[tool] {event.tool_name}...", end="", flush=True)
+            elif isinstance(event, ToolExecutionCompleted):
+                status = "error" if event.is_error else "ok"
+                print(f" {status}", flush=True)
+            elif isinstance(event, AssistantTurnComplete):
+                if event.message.text and not response_text:
+                    print(event.message.text, end="", flush=True)
+                    response_text = event.message.text
+                stop = getattr(event, "stop_reason", None)
+                if stop:
+                    stop_reason = str(stop)
+    except MaxTurnsExhausted as cap:
+        print()
+        print(
+            f"[stopped] reached the limit of {cap.max_turns} model rounds "
+            "(model.max_turns)",
+            file=sys.stderr,
+        )
+        return 1
 
     print()
+    if stop_reason is not None:
+        print(f"[stopped] turn ended abnormally ({stop_reason})", file=sys.stderr)
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -2492,9 +2517,10 @@ def main() -> None:
         sys.exit(2)
 
     worker_exit = 0
+    once_exit = 0
 
     async def _async_main() -> None:
-        nonlocal worker_exit
+        nonlocal worker_exit, once_exit
         # FOUNDATION Part 3: node identity is minted at first run — the CLI
         # is a first run as much as the daemon is. Idempotent afterwards.
         # This runs BEFORE telemetry writes so a first CLI session's traces
@@ -2531,7 +2557,7 @@ def main() -> None:
 
                 worker_exit = await run_worker(context, route=args.route)
             elif args.once:
-                await run_once(context, args.once)
+                once_exit = await run_once(context, args.once)
             else:
                 # Voice-mode plumbing: pull gateway.voice block from the
                 # loaded config so CLI and Telegram share engine/model
@@ -2561,6 +2587,8 @@ def main() -> None:
         lcm_engine.close()
     if args.worker:
         sys.exit(worker_exit)
+    if args.once and once_exit:
+        sys.exit(once_exit)
 
 
 if __name__ == "__main__":
