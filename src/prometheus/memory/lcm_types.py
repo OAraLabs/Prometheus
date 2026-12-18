@@ -81,6 +81,15 @@ class CompactionConfig:
     compaction_batch_size: int = 10
     """Number of messages to compact in a single pass."""
 
+    summarizer_thinking: str = ""
+    """Internal summarizer thinking profile ('', 'off', 'low', 'on')."""
+
+    summarizer_max_tokens: int = 1024
+    """Hard output token cap for internal LCM summary calls."""
+
+    summarizer_timeout_seconds: float = 45.0
+    """Wall-clock timeout in seconds for each internal LCM summary call."""
+
 
 @dataclass
 class AssemblyResult:

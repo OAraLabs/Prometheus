@@ -44,6 +44,10 @@ class ApiMessageRequest:
     # (Ollama's ``options.num_ctx``) is asked for exactly this, so the window
     # served is the window budgeted. Every other provider ignores it.
     context_window: int | None = None
+    # Optional per-request reasoning/thinking token budget (e.g. for the
+    # compaction summarizer's "low" thinking profile). Forwarded to llama.cpp
+    # when thinking is enabled; None leaves server defaults untouched.
+    reasoning_budget: int | None = None
 
 
 @dataclass(frozen=True)

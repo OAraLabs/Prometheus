@@ -97,6 +97,12 @@ def _load_config_from_yaml() -> CompactionConfig:
             cfg.max_summary_depth = int(ctx["max_summary_depth"])
         if "summary_model" in ctx:
             cfg.summary_model = str(ctx["summary_model"])
+        from prometheus.context.summarizer_profile import SummarizerProfile
+
+        profile = SummarizerProfile.from_config(data)
+        cfg.summarizer_thinking = profile.thinking
+        cfg.summarizer_max_tokens = profile.max_tokens
+        cfg.summarizer_timeout_seconds = profile.timeout_seconds
     except Exception:
         logger.warning("Failed to parse prometheus.yaml -- using default CompactionConfig", exc_info=True)
     else:
@@ -148,6 +154,9 @@ class LCMEngine:
         self._summarizer = LCMSummarizer(
             provider,
             model=self._config.summary_model,
+            thinking=self._config.summarizer_thinking,
+            max_tokens=self._config.summarizer_max_tokens,
+            timeout_seconds=self._config.summarizer_timeout_seconds,
         )
         self._compactor = LCMCompactor(
             self._conv_store,

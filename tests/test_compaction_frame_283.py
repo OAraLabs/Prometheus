@@ -216,7 +216,9 @@ async def test_a_summarizer_that_returns_nothing_reports_failed():
 
     out = await _apply_reporting(c, msgs, reports, session_id="s", model="cloud-model")
 
-    assert out is msgs, "fails loud and sends the uncompacted prompt, as before"
+    assert out is not msgs, "falls back to a compact extractive summary so the turn survives"
+    assert len(out) < len(msgs)
+    assert "[Extractive fallback summary" in (out[0].text or "")
     assert reports.stages()[0] == "start"
     assert reports.stages()[-1] == "failed"
     assert "done" not in reports.stages()
@@ -254,7 +256,9 @@ async def test_a_summarizer_backend_that_raises_reports_failed():
 
     out = await _apply_reporting(c, msgs, reports, session_id="s", model="cloud-model")
 
-    assert out is msgs
+    assert out is not msgs
+    assert len(out) < len(msgs)
+    assert "[Extractive fallback summary" in (out[0].text or "")
     assert reports.stages() == ["start", "failed"]
 
 

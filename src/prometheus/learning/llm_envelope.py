@@ -216,6 +216,9 @@ class LLMCallEnvelope:
         operation: str = "_call_model",
         context: dict[str, Any] | None = None,
         session_id: str | None = None,
+        suppress_thinking: bool | None = None,
+        reasoning_budget: int | None = None,
+        timeout_seconds: float | None = None,
     ) -> Any:
         """Invoke the model and return concatenated text on success.
 
@@ -265,8 +268,10 @@ class LLMCallEnvelope:
                 )
             ],
             max_tokens=max_tokens,
+            suppress_thinking=suppress_thinking,
             suppress_tools=True,
             tool_choice="none",
+            reasoning_budget=reasoning_budget,
         )
 
         # PAUSE EVERYTHING (engine/pause.py): no side model call while paused (titles, compaction, extraction, the
@@ -299,11 +304,18 @@ class LLMCallEnvelope:
         text_parts: list[str] = []
         usage = None
         try:
-            async for event in provider.stream_message(request):
-                if isinstance(event, ApiTextDeltaEvent):
-                    text_parts.append(event.text)
-                elif isinstance(event, ApiMessageCompleteEvent):
-                    usage = event.usage
+            async def _drain_stream() -> None:
+                nonlocal usage
+                async for event in provider.stream_message(request):
+                    if isinstance(event, ApiTextDeltaEvent):
+                        text_parts.append(event.text)
+                    elif isinstance(event, ApiMessageCompleteEvent):
+                        usage = event.usage
+
+            if timeout_seconds is not None and timeout_seconds > 0:
+                await asyncio.wait_for(_drain_stream(), timeout=float(timeout_seconds))
+            else:
+                await _drain_stream()
         except BaseException as exc:  # noqa: BLE001 — we re-raise per policy
             duration_ms = (time.time() - started) * 1000.0
             if isinstance(exc, _CANCELLATION):

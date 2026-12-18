@@ -150,6 +150,14 @@ compaction:
   # max_tokens + the largest recent tool result over the window. Per-model
   # thresholds go in context.model_overrides (see there).
   threshold_pct: 0.8
+  # Dedicated internal profile for compaction/LCM summarizer calls so they do
+  # not inherit interactive session thinking, output caps, or client timeouts.
+  # summarizer_thinking accepts "off" | "low" | "on" | "" (default "" stays
+  # undecided / inherits provider default until the empirical off/low/on
+  # fact-retention and latency sweep selects the shipped default).
+  summarizer_thinking: ""
+  summarizer_max_tokens: 1024
+  summarizer_timeout_seconds: 45.0
 
 # Per-turn file checkpoints (item 4, 2026-09-01): the undo an agent that
 # edits your files needs. For a conversation that has a workspace

@@ -7,9 +7,17 @@ cascading timeouts during compaction.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
+from prometheus.context.summarizer_profile import (
+    DEFAULT_SUMMARIZER_LOW_REASONING_BUDGET,
+    DEFAULT_SUMMARIZER_MAX_TOKENS,
+    DEFAULT_SUMMARIZER_THINKING,
+    DEFAULT_SUMMARIZER_TIMEOUT_SECONDS,
+    SummarizerProfile,
+)
 from prometheus.memory.lcm_types import MessagePart, SummaryNode
 from prometheus.providers.base import ApiMessageRequest, ModelProvider
 from prometheus.security.log_redaction import redact_secrets
@@ -80,10 +88,20 @@ class LCMSummarizer:
         *,
         model: str = "default",
         max_retries: int = 2,
+        thinking: str = DEFAULT_SUMMARIZER_THINKING,
+        max_tokens: int = DEFAULT_SUMMARIZER_MAX_TOKENS,
+        timeout_seconds: float = DEFAULT_SUMMARIZER_TIMEOUT_SECONDS,
+        low_reasoning_budget: int = DEFAULT_SUMMARIZER_LOW_REASONING_BUDGET,
     ) -> None:
         self._provider = provider
         self._model = model
         self._max_retries = max_retries
+        self._profile = SummarizerProfile(
+            thinking=thinking,
+            max_tokens=max(64, int(max_tokens)),
+            timeout_seconds=max(1.0, float(timeout_seconds)),
+            low_reasoning_budget=max(64, int(low_reasoning_budget)),
+        )
         self._consecutive_failures: int = 0
 
     # ------------------------------------------------------------------
@@ -168,6 +186,9 @@ class LCMSummarizer:
                 # Build a minimal single-user-turn request.
                 from prometheus.engine.messages import ConversationMessage, TextBlock
 
+                suppress_thinking, reasoning_budget = self._profile.request_overrides(
+                    self._profile.max_tokens
+                )
                 request = ApiMessageRequest(
                     model=self._model,
                     messages=[
@@ -179,9 +200,11 @@ class LCMSummarizer:
                         "You are a precise summarization engine.  "
                         "Respond ONLY with the requested summary."
                     ),
-                    max_tokens=1024,
+                    max_tokens=self._profile.max_tokens,
+                    suppress_thinking=suppress_thinking,
                     suppress_tools=True,
                     tool_choice="none",
+                    reasoning_budget=reasoning_budget,
                 )
 
                 # Consume the stream and extract the complete text. Through the
@@ -201,32 +224,42 @@ class LCMSummarizer:
                 )
                 envelope = LLMCallEnvelope("lcm_summarizer", telemetry=get_telemetry_handle())
                 full_text = ""
-                # The conversation being compacted, under the loop's rule.
-                async for event in envelope.stream(provider=metered_provider, request=request,
-                                                   operation="summarize",
-                                                   session_id=recorded_session_id(session_id)):
-                    from prometheus.providers.base import (
-                        ApiMessageCompleteEvent,
-                        ApiTextDeltaEvent,
-                    )
 
-                    if isinstance(event, ApiTextDeltaEvent):
-                        full_text += event.text
-                    elif isinstance(event, ApiMessageCompleteEvent):
-                        # If the complete event carries a text content block,
-                        # prefer that as the authoritative response.
-                        if hasattr(event.message, "content"):
-                            content = event.message.content
-                            if isinstance(content, str) and content:
-                                full_text = content
-                            elif isinstance(content, list):
-                                # Extract text from content blocks
-                                parts = []
-                                for block in content:
-                                    if hasattr(block, "text"):
-                                        parts.append(block.text)
-                                if parts:
-                                    full_text = "".join(parts)
+                async def _consume() -> None:
+                    nonlocal full_text
+                    # The conversation being compacted, under the loop's rule.
+                    async for event in envelope.stream(
+                        provider=metered_provider,
+                        request=request,
+                        operation="summarize",
+                        session_id=recorded_session_id(session_id),
+                    ):
+                        from prometheus.providers.base import (
+                            ApiMessageCompleteEvent,
+                            ApiTextDeltaEvent,
+                        )
+
+                        if isinstance(event, ApiTextDeltaEvent):
+                            full_text += event.text
+                        elif isinstance(event, ApiMessageCompleteEvent):
+                            # If the complete event carries a text content block,
+                            # prefer that as the authoritative response.
+                            if hasattr(event.message, "content"):
+                                content = event.message.content
+                                if isinstance(content, str) and content:
+                                    full_text = content
+                                elif isinstance(content, list):
+                                    # Extract text from content blocks
+                                    parts = []
+                                    for block in content:
+                                        if hasattr(block, "text"):
+                                            parts.append(block.text)
+                                    if parts:
+                                        full_text = "".join(parts)
+
+                await asyncio.wait_for(
+                    _consume(), timeout=self._profile.timeout_seconds
+                )
 
                 if not full_text.strip():
                     raise RuntimeError("Model returned empty summary")
