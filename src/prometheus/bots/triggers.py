@@ -576,6 +576,6 @@ class BotTriggerDispatcher:
                     track_fn = getattr(runner, "_track_task", None)
                     if callable(track_fn):
                         bucket = track_fn(manifest.id, task)
-                        task.add_done_callback(lambda t, b=bucket: b.discard(t))
+                        task.add_done_callback(bucket.discard)
                 dispatched.append(dict(record))
         return dispatched
