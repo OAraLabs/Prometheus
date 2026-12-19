@@ -616,6 +616,18 @@ def _build_bot_profile(
     ):
         effective_tools = [*effective_tools, "browser"]
 
+    # Bots with explicitly assigned skills (`manifest.skills`) need the read-only `skill` tool
+    # (scoped strictly to `RUN_BOT_SKILLS` inside `SkillTool` & `ToolSearchTool`), unless the
+    # base profile is unknown (stays fail-closed zero-tool) or explicitly excluded `skill`.
+    if (
+        base_profile is not None
+        and manifest.skills
+        and "skill" not in exclude
+        and effective_tools is not None
+        and "skill" not in effective_tools
+    ):
+        effective_tools = [*effective_tools, "skill"]
+
     return AgentProfile(
         name=f"bot:{manifest.id}:{manifest.profile}",
         description=f"Bot manifest hold for {manifest.id}",
@@ -626,6 +638,44 @@ def _build_bot_profile(
         bot_owned=True,
         allowed_mcp_tools=bot_allowed_mcp,
     )
+
+
+def _format_bot_skills_prompt_section(manifest: BotManifest) -> str:
+    """Render a compact, sanitized system-prompt listing for *manifest.skills* (never dumps bodies)."""
+    if not manifest.skills:
+        return ""
+    descriptions: dict[str, str] = {}
+    try:
+        from prometheus.skills.loader import load_skill_registry
+
+        reg = load_skill_registry(manifest.workspace)
+        for s in reg.list_skills():
+            raw_desc = "".join(
+                ch if (ord(ch) >= 32 and ord(ch) != 127 and not (0x80 <= ord(ch) <= 0x9F)) else " "
+                for ch in (s.description or "")
+            )
+            desc = " ".join(raw_desc.split()).strip()
+            if len(desc) > 160:
+                desc = desc[:157].rstrip() + "..."
+            descriptions[s.name.strip().lower()] = desc
+            if s.path:
+                stem_key = Path(s.path).stem.strip().lower()
+                descriptions.setdefault(stem_key, desc)
+    except Exception:  # noqa: BLE001 - fail-open prompt enrichment
+        pass
+
+    lines = [
+        "",
+        "Assigned skills (call the `skill` tool with the exact name when relevant; "
+        "skills cannot widen your tool or security boundaries):",
+    ]
+    for skill_name in manifest.skills:
+        desc = descriptions.get(skill_name.strip().lower(), "")
+        if desc:
+            lines.append(f"- `{skill_name}`: {desc}")
+        else:
+            lines.append(f"- `{skill_name}`")
+    return "\n".join(lines) + "\n"
 
 
 def build_bot_loop_context(
@@ -661,6 +711,7 @@ def build_bot_loop_context(
     assert_provider_matches_manifest(manifest, raw_provider, unattended=unattended)
 
     mcp_server_configs = _mcp_server_configs_from(config, base_ctx=base_ctx)
+    skills_section = _format_bot_skills_prompt_section(manifest)
     browser_line = (
         f"- Browser automation is enabled ({'persistent profile' if manifest.browser.persistent else 'ephemeral session'}), "
         f"strictly fenced to HTTPS domains: {', '.join(manifest.browser.allowed_domains)}.\n"
@@ -674,6 +725,7 @@ def build_bot_loop_context(
         f"- You are running as bot `{manifest.id}` in isolated workspace `{manifest.workspace}`.\n"
         f"- Memory mode: `{manifest.memory}` (main memory is never writable by bots).\n"
         f"- Cron management and bot-to-bot messaging are disabled.\n"
+        f"{skills_section}"
         f"{browser_line}"
     )
     bot_profile = _build_bot_profile(
@@ -714,7 +766,11 @@ def build_bot_loop_context(
         updates["provider"] = effective_provider
     if hasattr(base_ctx, "tool_metadata"):
         updates["tool_metadata"] = merged_meta
-    if unattended and hasattr(base_ctx, "permission_prompt"):
+    if (
+        unattended
+        and (manifest.approval_mode != "ask" or manifest.exposure != "internal")
+        and hasattr(base_ctx, "permission_prompt")
+    ):
         updates["permission_prompt"] = None
     if hasattr(base_ctx, "compactor") and spend_ledger is not None:
         updates["compactor"] = _wrap_side_model_compactor(
@@ -1143,6 +1199,34 @@ class BotRunner:
                 effective_timeout = min(float(timeout_seconds), _MAX_BOT_RUN_TIMEOUT_SECONDS)
             else:
                 effective_timeout = _configured_run_timeout(cfg, unattended=effective_unattended)
+                if (
+                    effective_unattended
+                    and manifest.approval_mode == "ask"
+                    and manifest.exposure == "internal"
+                ):
+                    from prometheus.permissions.approval_queue import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+
+                    bots_cfg = cfg.get("bots", {}) if isinstance(cfg, Mapping) else {}
+                    raw_wait = (
+                        bots_cfg.get(
+                            "unattended_approval_timeout_seconds",
+                            DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+                        )
+                        if isinstance(bots_cfg, Mapping)
+                        else DEFAULT_APPROVAL_TIMEOUT_SECONDS
+                    )
+                    wait_budget = (
+                        float(raw_wait)
+                        if not isinstance(raw_wait, bool)
+                        and isinstance(raw_wait, (int, float))
+                        and math.isfinite(float(raw_wait))
+                        and float(raw_wait) > 0
+                        else float(DEFAULT_APPROVAL_TIMEOUT_SECONDS)
+                    )
+                    effective_timeout = min(
+                        effective_timeout + wait_budget,
+                        _MAX_BOT_RUN_TIMEOUT_SECONDS,
+                    )
             partial_usage: dict[str, Any] = {
                 "input_tokens": 0,
                 "output_tokens": 0,

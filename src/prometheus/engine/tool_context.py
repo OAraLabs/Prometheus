@@ -22,6 +22,7 @@ import contextvars
 import ipaddress
 import re
 import socket
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
@@ -274,6 +275,14 @@ RUN_BOT_MEMORY_SCOPE: contextvars.ContextVar[BotMemoryScope | None] = contextvar
     default=None,
 )
 
+#: Normalized lowercase skill names explicitly assigned to the active bot (``manifest.skills``),
+#: or ``None`` outside a bot run. Read by ``SkillTool`` and ``ToolSearchTool`` so a bot can only
+#: discover and load its own assigned skills (never arbitrary owner skills).
+RUN_BOT_SKILLS: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
+    "prometheus_run_bot_skills",
+    default=None,
+)
+
 MAX_BOT_BROWSER_DOMAINS = 32
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _NUMERIC_OR_HEX_LABEL_RE = re.compile(r"^(?:\d+|0x[0-9a-f]+)$", re.IGNORECASE)
@@ -510,9 +519,22 @@ RUN_BOT_BUDGET_METER: contextvars.ContextVar[Any] = contextvars.ContextVar(
 )
 
 
+#: True iff an unattended bot run has opted into suspending for owner approvals (`approval_mode: ask`).
+#: Only ever set by ``bot_run_context`` when ``unattended=True`` and ``unattended_ask=True``.
+RUN_UNATTENDED_ASK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "prometheus_run_unattended_ask",
+    default=False,
+)
+
+
 def is_unattended_run() -> bool:
-    """True iff the current task is executing an unattended run (approvals fail closed)."""
+    """True iff the current task is executing an unattended run."""
     return bool(RUN_UNATTENDED.get())
+
+
+def is_unattended_approval_allowed() -> bool:
+    """True iff the current unattended bot run explicitly opted into ``approval_mode: ask``."""
+    return bool(RUN_UNATTENDED.get() and RUN_UNATTENDED_ASK.get() and active_bot_id() is not None)
 
 
 class BotGuardRefusalError(RuntimeError):
@@ -635,6 +657,34 @@ def bot_can_read_main_memory() -> bool:
     return bool(scope is not None and scope.can_read_main_memory)
 
 
+def active_bot_skills() -> frozenset[str] | None:
+    """Return normalized skill names allowed for the active bot, or ``None`` outside a bot run.
+
+    Fails closed: inside any bot run context (including malformed ``bot:`` session ids),
+    returns ``frozenset()`` when no skills were explicitly bound.
+    """
+    if not is_bot_run_context():
+        return None
+    if active_bot_id() is None:
+        return frozenset()
+    bound = RUN_BOT_SKILLS.get()
+    return bound if bound is not None else frozenset()
+
+
+def bot_skill_permitted(skill_name: str, *, file_stem: str | None = None) -> bool:
+    """True iff *skill_name* (or its *file_stem*) may be discovered/loaded in the current run."""
+    allowed = active_bot_skills()
+    if allowed is None:
+        return True
+    if not allowed:
+        return False
+    if isinstance(skill_name, str) and skill_name.strip().lower() in allowed:
+        return True
+    if isinstance(file_stem, str) and file_stem.strip().lower() in allowed:
+        return True
+    return False
+
+
 def active_bot_browser_scope() -> BotBrowserScope | None:
     """Return the active bot's validated :class:`BotBrowserScope`, or ``None`` (fail-closed)."""
     if not is_bot_run_context():
@@ -655,9 +705,11 @@ def bot_run_context(
     *,
     memory_scope: BotMemoryScope | None = None,
     unattended: bool = False,
+    unattended_ask: bool = False,
+    allowed_skills: Iterable[str] | None = None,
     browser_scope: BotBrowserScope | None = None,
 ) -> Iterator[None]:
-    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, *unattended*, and *browser_scope*."""
+    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, *unattended*, *allowed_skills*, and *browser_scope*."""
     from prometheus.memory.session_kind import BOT_ID_PATTERN
 
     if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
@@ -671,10 +723,15 @@ def bot_run_context(
         raise ValueError(
             f"browser_scope.bot_id ({browser_scope.bot_id!r}) does not match bot_id ({clean_bot_id!r})"
         )
+    norm_skills = frozenset(
+        s.strip().lower() for s in (allowed_skills or ()) if isinstance(s, str) and s.strip()
+    )
     bot_tok = RUN_BOT_ID.set(clean_bot_id)
     crit_tok = RUN_EXTRA_CRITICAL.set(extra_critical)
     scope_tok = RUN_BOT_MEMORY_SCOPE.set(memory_scope)
     unatt_tok = RUN_UNATTENDED.set(bool(unattended))
+    unatt_ask_tok = RUN_UNATTENDED_ASK.set(bool(unattended and unattended_ask))
+    skills_tok = RUN_BOT_SKILLS.set(norm_skills)
     browser_tok = RUN_BOT_BROWSER_SCOPE.set(browser_scope)
     try:
         yield
@@ -683,6 +740,14 @@ def bot_run_context(
             RUN_BOT_BROWSER_SCOPE.reset(browser_tok)
         except ValueError:
             RUN_BOT_BROWSER_SCOPE.set(None)
+        try:
+            RUN_BOT_SKILLS.reset(skills_tok)
+        except ValueError:
+            RUN_BOT_SKILLS.set(None)
+        try:
+            RUN_UNATTENDED_ASK.reset(unatt_ask_tok)
+        except ValueError:
+            RUN_UNATTENDED_ASK.set(False)
         try:
             RUN_UNATTENDED.reset(unatt_tok)
         except ValueError:

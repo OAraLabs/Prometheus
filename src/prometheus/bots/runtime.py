@@ -643,6 +643,9 @@ class BotRunGuard:
         sid = manifest.session_id(session_suffix)
         extra_rules = manifest.extra_critical.to_critical_rules()
         memory_scope = manifest.memory_namespace().to_scope()
+        effective_unattended_ask = bool(
+            unattended and manifest.approval_mode == "ask" and manifest.exposure == "internal"
+        )
         browser_scope = manifest.browser_scope()
 
         async def _scoped() -> T:
@@ -653,6 +656,8 @@ class BotRunGuard:
                     extra_critical=extra_rules,
                     memory_scope=memory_scope,
                     unattended=unattended,
+                    unattended_ask=effective_unattended_ask,
+                    allowed_skills=manifest.skills,
                     browser_scope=browser_scope,
                 ):
                     return await coro_factory(sid, effective_max_turns)

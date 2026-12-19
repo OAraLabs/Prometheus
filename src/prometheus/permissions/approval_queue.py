@@ -125,6 +125,12 @@ class PendingAction:
     #: is the lasting consent; ``prospective_extents`` offers nothing and the
     #: channel refuses any scope but once.
     once_only: bool = False
+    #: Non-grantable always-ask floor (money-moving, outbound calls, or owner-listed
+    #: ``security.always_ask_tools``): always approve-once and critical.
+    always_ask: bool = False
+    #: True when raised by a suspended unattended bot routine (`approval_mode: ask`):
+    #: always approve-once (never silently mints standing grants).
+    unattended: bool = False
     #: The length of the text a desktop action would type, counted from the
     #: RAW text. What a stored or backfilled copy carries instead of the text
     #: itself (computer-use v1.1 §5.2.2).
@@ -686,6 +692,10 @@ class ApprovalQueue:
             # so the owner always knows which bot asked. ABSENT for non-bot requests.
             **({"bot_id": action.bot_id, "session_id": action.session_id}
                if action.bot_id is not None else {}),
+            # Non-grantable always-ask floor (absent when false so ordinary payloads stay byte-identical).
+            **({"always_ask": True, "once_only": True} if action.always_ask else {}),
+            # Suspended unattended bot approval (absent when false).
+            **({"unattended": True, "once_only": True} if action.unattended else {}),
             # Owner-only structured card payload supplied by an Extension.
             **({"card": action.card}
                if include_card and action.card is not None else {}),
@@ -758,6 +768,8 @@ class ApprovalQueue:
         grant_tool_args_digest: str = "",
         *,
         once_only: bool = False,
+        always_ask: bool = False,
+        is_read_only: bool = False,
         worker_task_id: str | None = None,
         session_id: str | None = None,
     ) -> ApprovalResult:
@@ -797,11 +809,16 @@ class ApprovalQueue:
         is identical to ``/approve`` and is pure noise carrying a multi-request
         verb, so it is omitted rather than described.
         """
-        from prometheus.engine.tool_context import is_unattended_run
+        from prometheus.engine.tool_context import (
+            is_unattended_approval_allowed,
+            is_unattended_run,
+        )
+        from prometheus.permissions.always_ask import is_always_ask
 
-        if is_unattended_run():
-            # Unattended runs (scheduled routines, unattended bot turns) fail closed immediately:
-            # never enqueue, never wait holding a lock, never mint standing grants.
+        unattended_ask = is_unattended_approval_allowed()
+        if is_unattended_run() and not unattended_ask:
+            # Unattended runs (scheduled routines, unattended bot turns) fail closed immediately
+            # unless the bot manifest explicitly opted into `approval_mode: ask`.
             logger.info("approval for %s denied fail-closed in unattended run", tool_name)
             return ApprovalResult.DENIED
         if arguments and len(arguments) > MAX_ARGUMENTS:
@@ -820,7 +837,13 @@ class ApprovalQueue:
         effective_session = session_id or RUN_SESSION.get()
         ambient_bot = RUN_BOT_ID.get()
         captured_bot_id: str | None = None
-        effective_once_only = once_only
+        gate_patterns = getattr(self._security_gate, "_always_ask_tools", ()) or ()
+        effective_always_ask = bool(always_ask) or is_always_ask(
+            tool_name,
+            is_read_only=bool(is_read_only),
+            extra_patterns=gate_patterns,
+        )
+        effective_once_only = bool(once_only) or effective_always_ask or unattended_ask
         if ambient_bot:
             captured_bot_id = ambient_bot
             if effective_session is None:
@@ -856,6 +879,8 @@ class ApprovalQueue:
             session_id=effective_session,
             bot_id=captured_bot_id,
             once_only=effective_once_only,
+            always_ask=effective_always_ask,
+            unattended=unattended_ask,
             worker_task_id=worker_task_id,
             notify_chat=chat_id or self._default_chat_id,
         )
@@ -1115,6 +1140,18 @@ class ApprovalQueue:
         if by.kind == _approver.ACP and ((scope is not None and scope != SCOPE_ONCE) or grant is not None):
             logger.warning("approval %s: refused a lasting scope/grant over ACP from %s", request_id, by.label)
             return False
+        # ONCE-ONLY REQUESTS (always_ask, unattended bot pauses, memory/private,
+        # mismatched bot session): never accept a lasting scope or grant from ANY
+        # caller — enforced HERE in the queue so direct callers cannot diverge
+        # from REST / Telegram.
+        if getattr(action, "once_only", False) and (
+            (scope is not None and scope != SCOPE_ONCE) or grant is not None
+        ):
+            logger.warning(
+                "approval %s: refused lasting scope=%r/grant on once_only request from %s",
+                request_id, scope, by.label,
+            )
+            return False
         action._result = ApprovalResult.APPROVED
         action._event.set()
         self._remember_end(request_id, "approved")
@@ -1195,6 +1232,11 @@ class ApprovalQueue:
     async def withdraw_worker(self, worker_task_id: str, *, why: str) -> list[str]:
         """Withdraw every pending request a worker raised (its process ended). Returns their ids."""
         ids = [a.request_id for a in list(self.pending.values()) if a.worker_task_id == worker_task_id]
+        return [rid for rid in ids if await self.withdraw(rid, why=why)]
+
+    async def withdraw_bot(self, bot_id: str, *, why: str) -> list[str]:
+        """Withdraw every pending request raised by *bot_id* (bot disabled, deleted, or tightened). Returns their ids."""
+        ids = [a.request_id for a in list(self.pending.values()) if getattr(a, "bot_id", None) == bot_id]
         return [rid for rid in ids if await self.withdraw(rid, why=why)]
 
     async def withdraw_all(self, *, why: str) -> list[str]:
@@ -1343,6 +1385,14 @@ class ApprovalQueues:
         withdrawn: list[str] = []
         for q in self._queues:
             withdrawn += await q.withdraw_worker(worker_task_id, why=why)
+        return withdrawn
+
+    async def withdraw_bot(self, bot_id: str, *, why: str) -> list[str]:
+        withdrawn: list[str] = []
+        for q in self._queues:
+            fn = getattr(q, "withdraw_bot", None)
+            if callable(fn):
+                withdrawn += await fn(bot_id, why=why)
         return withdrawn
 
     async def withdraw_all(self, *, why: str) -> list[str]:

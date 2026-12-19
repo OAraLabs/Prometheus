@@ -6494,6 +6494,7 @@ async def _execute_tool_call(
             decision = PermissionDecision.approve(_owner_reason)
         from prometheus.engine.tool_context import (
             is_bot_run_context as _call_is_bot,
+            is_unattended_approval_allowed as _call_is_unattended_approval_allowed,
             is_unattended_run as _call_is_unattended,
         )
 
@@ -6521,9 +6522,12 @@ async def _execute_tool_call(
             )
 
         if not decision.allowed:
-            # Unattended runs (scheduled routines, unattended bot turns) NEVER wait for approval,
-            # NEVER enqueue into NEEDS YOU, and NEVER mint standing grants — APPROVE becomes DENY.
-            if _call_is_unattended():
+            # Unattended runs (scheduled routines, unattended bot turns) fail closed
+            # immediately unless the bot manifest explicitly opted into `approval_mode: ask`
+            # and the decision is a confirmation prompt (never a DENY).
+            if _call_is_unattended() and not (
+                decision.requires_confirmation and _call_is_unattended_approval_allowed()
+            ):
                 if context.telemetry is not None:
                     context.telemetry.record(
                         model=_serving_model(context),

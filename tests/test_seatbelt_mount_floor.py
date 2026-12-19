@@ -55,14 +55,35 @@ def test_the_services_denied_are_the_traced_ones():
     assert "storagekitd" not in "".join(C.SEATBELT_ESCAPE_DENIES)
 
 
+def _own_probe_image(monkeypatch) -> list[Path]:
+    """Record the disk image THIS test's probe makes, so a leak is judged by its own image, not by any other run's."""
+    images: list[Path] = []
+    real = C._probe_seatbelt_mount
+
+    def spy(home: Path, profile: str) -> tuple[str, str]:
+        images.append(home / "mount-probe" / "probe.dmg")
+        return real(home, profile)
+
+    monkeypatch.setattr(C, "_probe_seatbelt_mount", spy)
+    return images
+
+
+def _assert_detached(images: list[Path]) -> None:
+    assert images, "the mount probe did not run"
+    for image in images:
+        assert C.attached_image_devices(image) == [], f"{image} is still attached"
+
+
 @live
-def test_live_the_boot_probe_refuses_every_mount_route_and_leaves_nothing():
+def test_live_the_boot_probe_refuses_every_mount_route_and_leaves_nothing(monkeypatch):
+    images = _own_probe_image(monkeypatch)
     ok, detail = C._probe_seatbelt()
     assert ok, detail
     assert C.seatbelt_mount_state == "refused", detail
     assert "mounting over a denied folder refused" in detail
+    assert "diskutil not measured" not in detail
     assert "prometheus-read-floor" not in subprocess.run(["/sbin/mount"], capture_output=True, text=True).stdout
-    assert "probe.dmg" not in subprocess.run(["/usr/bin/hdiutil", "info"], capture_output=True, text=True).stdout
+    _assert_detached(images)
 
 
 def _layers(monkeypatch, **off: bool) -> None:
@@ -70,14 +91,32 @@ def _layers(monkeypatch, **off: bool) -> None:
 
 
 @live
+def test_live_an_image_the_attach_output_did_not_name_is_still_detached(monkeypatch):
+    """The CI leak (2026-12-18): the probe's own lookup of the attached device comes back empty, and the image must
+    still be found by its path and detached."""
+    real, calls = C._image_devices, {"n": 0}
+
+    def first_lookup_fails(entities):
+        calls["n"] += 1
+        return ("", "") if calls["n"] == 1 else real(entities)
+
+    monkeypatch.setattr(C, "_image_devices", first_lookup_fails)
+    images = _own_probe_image(monkeypatch)
+    ok, detail = C._probe_seatbelt()
+    assert ok and "diskutil not measured" in detail, detail
+    _assert_detached(images)
+
+
+@live
 def test_live_without_the_denies_the_probe_sees_the_mount_and_cleans_up(monkeypatch):
     """The probe is not passing for another reason: with the mount rules gone, hdiutil mounts and the probe fails."""
     _layers(monkeypatch, mount=True, mount_services=True, programs=True)
+    images = _own_probe_image(monkeypatch)
     ok, detail = C._probe_seatbelt()
     assert not ok and "mount" in detail
     assert C.seatbelt_mount_state == "mounted"
     assert "prometheus-read-floor" not in subprocess.run(["/sbin/mount"], capture_output=True, text=True).stdout
-    assert "probe.dmg" not in subprocess.run(["/usr/bin/hdiutil", "info"], capture_output=True, text=True).stdout
+    _assert_detached(images)
 
 
 @live
@@ -210,3 +249,83 @@ def test_live_a_real_mount_over_a_watched_folder_is_found(tmp_path):
         subprocess.run(["/usr/bin/hdiutil", "detach", "-force", target], capture_output=True, timeout=60)
         C._mount_baseline.clear()
     assert not os.path.ismount(target)
+
+
+# The probe's device lookup and cleanup, without a Mac: hdiutil names an HFS+ partition ``Apple_HFS`` in ``attach``
+# output and by its GUID in ``info`` output (both seen on macOS 15.6); a GitHub macOS 15 runner left the probe's image
+# attached (2026-12-18), so the lookup must take either spelling and the cleanup must not depend on it.
+_HFS_GUID = "48465300-0000-11AA-AA11-00306543ECAC"
+
+
+@pytest.mark.parametrize("hint", ["Apple_HFS", _HFS_GUID])
+def test_the_image_devices_are_found_in_either_spelling(hint):
+    entities = [{"dev-entry": "/dev/disk5", "content-hint": "GUID_partition_scheme"},
+                {"dev-entry": "/dev/disk5s1", "content-hint": hint}]
+    assert C._image_devices(entities) == ("/dev/disk5", "/dev/disk5s1")
+
+
+def test_an_unhinted_single_partition_is_still_found_and_nothing_is_guessed_among_several():
+    one = [{"dev-entry": "/dev/disk7"}, {"dev-entry": "/dev/disk7s1", "content-hint": "something-new"}]
+    assert C._image_devices(one) == ("/dev/disk7", "/dev/disk7s1")
+    two = [{"dev-entry": "/dev/disk7"}, {"dev-entry": "/dev/disk7s1"}, {"dev-entry": "/dev/disk7s2"}]
+    assert C._image_devices(two) == ("/dev/disk7", "")
+    assert C._image_devices([]) == ("", "")
+
+
+def _hdiutil_info(monkeypatch, images: list[dict]) -> None:
+    import plistlib
+
+    def run(argv, **kw):
+        assert argv[:3] == ["/usr/bin/hdiutil", "info", "-plist"]
+        return subprocess.CompletedProcess(argv, 0, plistlib.dumps({"images": images}), b"")
+
+    monkeypatch.setattr(C.subprocess, "run", run)
+
+
+def test_attached_image_devices_matches_only_this_image(tmp_path, monkeypatch):
+    mine, other = tmp_path / "mine" / "probe.dmg", tmp_path / "other" / "probe.dmg"
+    _hdiutil_info(monkeypatch, [
+        {"image-path": str(other), "system-entities": [{"dev-entry": "/dev/disk4"}, {"dev-entry": "/dev/disk4s1"}]},
+        {"image-path": str(mine), "system-entities": [{"dev-entry": "/dev/disk5"},
+                                                      {"dev-entry": "/dev/disk5s1", "content-hint": _HFS_GUID}]},
+    ])
+    assert C.attached_image_devices(mine) == ["/dev/disk5"]
+    assert C.attached_image_devices(tmp_path / "none.dmg") == []
+
+
+def test_attached_image_devices_is_none_when_hdiutil_info_cannot_be_read(tmp_path, monkeypatch):
+    def run(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, b"", b"hdiutil: info failed")
+
+    monkeypatch.setattr(C.subprocess, "run", run)
+    assert C.attached_image_devices(tmp_path / "probe.dmg") is None
+
+
+def test_detach_retries_plainly_then_forces_and_reports_whether_it_is_gone(monkeypatch):
+    calls: list[list[str]] = []
+    gone_after = {"n": 3}
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0 if len(calls) >= gone_after["n"] else 16, b"", b"")
+
+    monkeypatch.setattr(C.subprocess, "run", run)
+    monkeypatch.setattr(C, "_attached", lambda target: len(calls) < gone_after["n"])
+    monkeypatch.setattr(C.time, "sleep", lambda s: None)
+    assert C._detach("/dev/disk9", tries=4) is True
+    assert calls == [["/usr/bin/hdiutil", "detach", "/dev/disk9"]] * 3  # gone on the third plain try, no -force
+
+    calls.clear()
+    gone_after["n"] = 99
+    assert C._detach("/dev/disk9", tries=3) is False
+    assert calls[:2] == [["/usr/bin/hdiutil", "detach", "/dev/disk9"]] * 2
+    assert calls[2] == ["/usr/bin/hdiutil", "detach", "-force", "/dev/disk9"]  # -force only as the last resort
+
+
+def test_a_leftover_probe_image_is_logged(tmp_path, monkeypatch, caplog):
+    image = tmp_path / "probe.dmg"
+    monkeypatch.setattr(C, "attached_image_devices", lambda img: ["/dev/disk6"])
+    monkeypatch.setattr(C, "_detach", lambda target, **kw: False)
+    with caplog.at_level(logging.WARNING, logger=C.__name__):
+        C._detach_image(image)
+    assert "still attached as /dev/disk6" in caplog.text

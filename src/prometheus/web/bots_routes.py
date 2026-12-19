@@ -104,6 +104,7 @@ def _serialize_bot(
     include_detail: bool = False,
     bot_root: Path | None = None,
     last_run: Mapping[str, Any] | None = None,
+    pending_approvals_count: int = 0,
 ) -> dict[str, Any]:
     spent = ledger.spent_today(manifest.id)
     remaining = ledger.remaining_usd(manifest.id, manifest.limits.spend_daily_usd)
@@ -125,6 +126,7 @@ def _serialize_bot(
         "deployment": manifest.deployment,
         "exposure": manifest.exposure,
         "memory": manifest.memory,
+        "approval_mode": getattr(manifest, "approval_mode", "fail"),
         "can_read_main_memory": ns.can_read_main_memory,
         "can_write_main_memory": ns.can_write_main_memory,
         "profile": manifest.profile,
@@ -145,6 +147,7 @@ def _serialize_bot(
         "spent_today_usd": round(spent, 4),
         "remaining_usd": round(remaining, 4),
         "grants_count": grants_count,
+        "pending_approvals_count": max(0, int(pending_approvals_count)),
         "last_run_at": (
             last_run.get("finished_at")
             if isinstance(last_run, Mapping) and last_run.get("finished_at") is not None
@@ -158,6 +161,7 @@ def _serialize_bot(
         ),
         "allowed_tools": list(manifest.allowed_tools),
         "mcp_tools": list(getattr(manifest, "mcp_tools", ()) or ()),
+        "skills": list(getattr(manifest, "skills", ()) or ()),
         "browser": {
             "enabled": bool(getattr(getattr(manifest, "browser", None), "enabled", False)),
             "persistent": bool(getattr(getattr(manifest, "browser", None), "persistent", False)),
@@ -427,6 +431,29 @@ def register_bots_routes(
                     return item
         return None
 
+    def _pending_approvals_for(bot_id: str) -> int:
+        queue = getattr(app.state, "approval_queue", None)
+        if queue is None or not hasattr(queue, "list_pending"):
+            return 0
+        try:
+            return sum(
+                1 for a in queue.list_pending() if getattr(a, "bot_id", None) == bot_id
+            )
+        except Exception:  # noqa: BLE001
+            return 0
+
+    async def _cancel_and_withdraw_bot(bot_id: str, *, why: str) -> tuple[int, list[str]]:
+        runner = getattr(app.state, "bot_runner", None)
+        cancelled = runner.cancel_bot(bot_id) if runner is not None and hasattr(runner, "cancel_bot") else 0
+        queue = getattr(app.state, "approval_queue", None)
+        withdrawn: list[str] = []
+        if queue is not None and hasattr(queue, "withdraw_bot"):
+            try:
+                withdrawn = await queue.withdraw_bot(bot_id, why=why)
+            except Exception:  # noqa: BLE001 - best-effort withdrawal
+                logger.warning("failed to withdraw pending approvals for bot %s", bot_id, exc_info=True)
+        return cancelled, withdrawn
+
     def _roster_payload(*, reload_manifests: bool) -> dict[str, Any]:
         reg, ledger = _registry_and_ledger(reload_manifests=reload_manifests)
         manifests, errors = reg.snapshot()
@@ -440,6 +467,7 @@ def register_bots_routes(
                 paused=paused,
                 include_detail=False,
                 last_run=_last_run_for(m.id),
+                pending_approvals_count=_pending_approvals_for(m.id),
             )
             for m in manifests
         ]
@@ -532,6 +560,7 @@ def register_bots_routes(
                 include_detail=True,
                 bot_root=reg.bots_dir / manifest.id,
                 last_run=_last_run_for(manifest.id),
+                pending_approvals_count=_pending_approvals_for(manifest.id),
             ),
             "grants": grants,
             "recent_spend": ledger.recent_entries(manifest.id, limit=20),
@@ -585,6 +614,15 @@ def register_bots_routes(
 
         reg.reload(config=cfg, env=os.environ)
         if (
+            not manifest.enabled
+            or manifest.approval_mode != "ask"
+            or manifest.exposure != "internal"
+        ):
+            await _cancel_and_withdraw_bot(
+                bot_id,
+                why=f"bot {bot_id!r} was updated (disabled or tightened)",
+            )
+        if (
             old_manifest is None
             or manifest.browser != old_manifest.browser
             or manifest.exposure != old_manifest.exposure
@@ -610,6 +648,7 @@ def register_bots_routes(
                 include_detail=True,
                 bot_root=reg.bots_dir / manifest.id,
                 last_run=_last_run_for(manifest.id),
+                pending_approvals_count=_pending_approvals_for(manifest.id),
             ),
         }
 
@@ -673,8 +712,10 @@ def register_bots_routes(
         except BotManifestError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
-        runner = getattr(app.state, "bot_runner", None)
-        cancelled = runner.cancel_bot(bot_id) if runner is not None and hasattr(runner, "cancel_bot") else 0
+        cancelled, _withdrawn = await _cancel_and_withdraw_bot(
+            bot_id,
+            why=f"bot {bot_id!r} was deleted",
+        )
         await _cancel_browser_sign_in(bot_id)
         from prometheus.tools.builtin.browser import close_bot_browser_contexts
 
@@ -752,6 +793,7 @@ def register_bots_routes(
                 include_detail=True,
                 bot_root=reg.bots_dir / manifest.id,
                 last_run=_last_run_for(manifest.id),
+                pending_approvals_count=_pending_approvals_for(manifest.id),
             ),
         }
 
@@ -780,8 +822,10 @@ def register_bots_routes(
         except BotManifestError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
-        runner = getattr(app.state, "bot_runner", None)
-        cancelled = runner.cancel_bot(bot_id) if runner is not None and hasattr(runner, "cancel_bot") else 0
+        cancelled, _withdrawn = await _cancel_and_withdraw_bot(
+            bot_id,
+            why=f"bot {bot_id!r} was disabled",
+        )
         await _cancel_browser_sign_in(bot_id)
         from prometheus.tools.builtin.browser import close_bot_browser_contexts
 
@@ -801,6 +845,7 @@ def register_bots_routes(
                 include_detail=True,
                 bot_root=reg.bots_dir / manifest.id,
                 last_run=_last_run_for(manifest.id),
+                pending_approvals_count=_pending_approvals_for(manifest.id),
             ),
         }
 
@@ -963,6 +1008,16 @@ def register_bots_routes(
 
         current_mode = getattr(match, "run_mode", "attended") or "attended"
         if run_mode == "unattended" and current_mode != "unattended":
+            from prometheus.permissions.always_ask import is_always_ask as _is_always_ask
+
+            extra_aa = getattr(gate, "_always_ask_tools", ()) or ()
+            if _is_always_ask(match.tool_name, is_read_only=False, extra_patterns=extra_aa):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": f"tool {match.tool_name!r} is always-ask and cannot be promoted to unattended"
+                    },
+                )
             from prometheus.bots import BotConfirmationRequiredError, canonical_payload_digest
 
             reasons = [
@@ -1013,6 +1068,8 @@ def register_bots_routes(
                 bot_id=bot_id,
                 run_mode=run_mode,
             )
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
         except OSError as exc:
             return JSONResponse(status_code=500, content={"error": str(exc)})
         if updated is None:
