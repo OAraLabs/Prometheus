@@ -722,6 +722,7 @@ def build_bot_loop_context(
     provider_override: Any | None = None,
     bot_runner: Any | None = None,
     local_priority_gate: LocalInferenceGate | None = None,
+    caller_holds_local_slot: bool = False,
 ) -> Any:
     """Clone *base_ctx* into an isolated per-bot ``LoopContext`` without mutating *base_ctx*.
 
@@ -857,7 +858,14 @@ def build_bot_loop_context(
 
             cloned_reg = ToolRegistry()
             cloned_reg._tools = dict(base_reg._tools)
-            cloned_reg.register(DelegateToBotTool(runner=bot_runner))
+            cloned_reg.register(
+                DelegateToBotTool(
+                    runner=bot_runner,
+                    caller_holds_local_slot=bool(
+                        caller_holds_local_slot or local_priority_gate is not None
+                    ),
+                )
+            )
             updates["tool_registry"] = cloned_reg
     if manifest.model.model and hasattr(base_ctx, "model"):
         updates["model"] = manifest.model.model
@@ -881,6 +889,7 @@ async def default_app_turn_executor(
     now_provider: Callable[[], float | None] | None = None,
     bot_runner: Any | None = None,
     local_priority_gate: LocalInferenceGate | None = None,
+    caller_holds_local_slot: bool = False,
 ) -> BotTurnExecution:
     """Execute one bot turn through the daemon's real ``run_loop`` + ``session_mgr``.
 
@@ -916,6 +925,7 @@ async def default_app_turn_executor(
         now_provider=now_provider,
         bot_runner=bot_runner,
         local_priority_gate=local_priority_gate,
+        caller_holds_local_slot=caller_holds_local_slot,
     )
 
     from contextlib import nullcontext
@@ -1059,6 +1069,9 @@ class BotRunner:
         self._bot_locks: dict[str, asyncio.Lock] = {}
         # Active wait-for edges (waiting_bot_id -> target_bot_id) for AB-BA deadlock detection.
         self._waiting_for: dict[str, str] = {}
+        # Bots currently executing inside (or inheriting) a LocalInferenceGate background slot,
+        # so delegated peer handoffs re-enter the caller's slot instead of deadlocking.
+        self._local_slot_holders: set[str] = set()
         self._run_history: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=max(1, history_limit)
         )
@@ -1127,6 +1140,10 @@ class BotRunner:
             "catch_up": catch_up,
             "cost_usd": round(cost_usd, 4),
         }
+
+    def bot_holds_local_slot(self, bot_id: str) -> bool:
+        """Return True while *bot_id* is executing under an active local background slot."""
+        return bot_id in self._local_slot_holders
 
     def _effective_local_gate(self, cfg: Mapping[str, Any] | None = None) -> LocalInferenceGate:
         gate = self._local_gate if self._local_gate is not None else get_local_inference_gate()
@@ -1361,6 +1378,7 @@ class BotRunner:
         delegated_by: str | None = None,
         delegation_chain: tuple[str, ...] | None = None,
         catch_up: bool = False,
+        caller_holds_local_slot: bool = False,
     ) -> BotTurnResult:
         """Run one guarded bot turn (manual run-now, routine, trigger, or peer handoff) and persist real usage spend.
 
@@ -1454,7 +1472,16 @@ class BotRunner:
             use_local_bg_gate = effective_unattended and is_local_bot_backend(
                 manifest.model.backend, manifest.model.plan
             )
+            # Option A (re-entrant local slot): only honored on an actual delegated
+            # handoff (delegation_chain non-empty). While the caller is awaiting
+            # delegate_to_bot it is idle and already owns a local background slot;
+            # re-entering that slot prevents self-deadlock on A -> B (and A -> B -> C,
+            # including A(local) -> B(cloud) -> C(local)) under max_concurrent_bg=1
+            # while keeping local inference serialized and still yielding to interactive turns.
+            caller_slot_held = bool(delegation_chain and caller_holds_local_slot)
             local_gate = self._effective_local_gate(cfg) if use_local_bg_gate else None
+            needs_new_local_slot = bool(local_gate is not None and not caller_slot_held)
+            run_holds_local_slot = bool(local_gate is not None or caller_slot_held)
 
             async def _execute_inner(session_id: str, effective_max_turns: int) -> BotTurnExecution:
                 if self._turn_executor is not None:
@@ -1478,13 +1505,24 @@ class BotRunner:
                         now_provider=now_fn,
                         bot_runner=self,
                         local_priority_gate=local_gate,
+                        caller_holds_local_slot=run_holds_local_slot,
                     )
                 raise RuntimeError("no bot turn executor wired")
 
             async def _execute(session_id: str, effective_max_turns: int) -> BotTurnExecution:
-                if local_gate is not None:
+                if local_gate is not None and needs_new_local_slot:
                     async with local_gate.background():
+                        self._local_slot_holders.add(manifest.id)
+                        try:
+                            return await _execute_inner(session_id, effective_max_turns)
+                        finally:
+                            self._local_slot_holders.discard(manifest.id)
+                if run_holds_local_slot:
+                    self._local_slot_holders.add(manifest.id)
+                    try:
                         return await _execute_inner(session_id, effective_max_turns)
+                    finally:
+                        self._local_slot_holders.discard(manifest.id)
                 return await _execute_inner(session_id, effective_max_turns)
 
             # Run inside a dedicated child task with a fresh empty contextvars.Context so:

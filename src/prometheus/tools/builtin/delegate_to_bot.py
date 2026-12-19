@@ -77,8 +77,14 @@ class DelegateToBotTool(BaseTool):
     )
     input_model = DelegateToBotInput
 
-    def __init__(self, runner: Any) -> None:
+    def __init__(
+        self,
+        runner: Any,
+        *,
+        caller_holds_local_slot: bool = False,
+    ) -> None:
         self._runner = runner
+        self._caller_holds_local_slot = bool(caller_holds_local_slot)
 
     def is_read_only(self, _arguments: Any = None) -> bool:
         return False
@@ -180,6 +186,14 @@ class DelegateToBotTool(BaseTool):
 
         counter[0] += 1
 
+        caller_holds_slot = bool(
+            self._caller_holds_local_slot
+            or (
+                callable(getattr(self._runner, "bot_holds_local_slot", None))
+                and self._runner.bot_holds_local_slot(scope.bot_id)
+            )
+        )
+
         framed_prompt = _format_handoff_prompt(scope.bot_id, len(chain), task_text)
         try:
             result = await self._runner.run_turn(
@@ -189,6 +203,7 @@ class DelegateToBotTool(BaseTool):
                 unattended=True,
                 delegated_by=f"bot:{scope.bot_id}",
                 delegation_chain=chain,
+                caller_holds_local_slot=caller_holds_slot,
             )
         except Exception as exc:  # noqa: BLE001
             return ToolResult(

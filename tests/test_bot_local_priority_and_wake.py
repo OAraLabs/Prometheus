@@ -527,3 +527,147 @@ def test_bots_routes_expose_local_queue_runs_summary_and_missed_policy(
     assert det_body["recent_runs"] == []
     assert det_body["bot"]["routines"][0]["missed_policy"] == "run_once"
     assert det_body["bot"]["routines"][0]["missed_window_hours"] == 8
+
+
+@pytest.mark.asyncio
+async def test_delegated_local_bot_chains_reenter_slot_without_deadlock(
+    tmp_path: Path,
+) -> None:
+    """Option A regression (#1092 + #1094): with max_concurrent_local_background=1,
+    A -> B, A -> B -> C, and A(local) -> B(cloud) -> C(local) all re-enter the
+    caller's held background slot instead of deadlocking, while non-delegated runs
+    cannot bypass the gate."""
+    from prometheus.tools.base import ToolExecutionContext
+    from prometheus.tools.builtin.delegate_to_bot import DelegateToBotInput, DelegateToBotTool
+
+    bots_dir = tmp_path / "bots"
+    create_bot(
+        bots_dir,
+        {**_local_bot_payload("bot-a"), "delegates_to": ["bot-b", "bot-cloud"]},
+    )
+    create_bot(
+        bots_dir,
+        {**_local_bot_payload("bot-b"), "delegates_to": ["bot-c"]},
+    )
+    create_bot(
+        bots_dir,
+        _local_bot_payload("bot-c"),
+    )
+    create_bot(
+        bots_dir,
+        {
+            "id": "bot-cloud",
+            "name": "Bot Cloud",
+            "soul": "Cloud relay.",
+            "profile": "minimal",
+            "exposure": "internal",
+            "memory": "isolated",
+            "model": {"backend": "openai", "model": "gpt-5.6-luna"},
+            "delegates_to": ["bot-c"],
+        },
+    )
+
+    reg = BotRegistry(bots_dir)
+    reg.reload()
+
+    gate = LocalInferenceGate(max_concurrent_bg=1)
+    observed_active: list[tuple[str, int, bool]] = []
+    runner_ref: list[BotRunner] = []
+
+    async def _exec(
+        manifest: Any, session_id: str, prompt: str, _mt: int, _soul: str
+    ) -> BotTurnExecution:
+        snap = gate.snapshot()
+        observed_active.append(
+            (manifest.id, snap["background_active"], runner_ref[0].bot_holds_local_slot(manifest.id))
+        )
+        tool = DelegateToBotTool(
+            runner=runner_ref[0],
+            caller_holds_local_slot=runner_ref[0].bot_holds_local_slot(manifest.id),
+        )
+        ctx = ToolExecutionContext(cwd=tmp_path, metadata={"session_id": session_id})
+
+        if manifest.id == "bot-a" and "hop_three_step" in prompt:
+            res = await tool.execute(DelegateToBotInput(target_bot_id="bot-b", task="to_c"), ctx)
+            assert res.is_error is False, res.output
+            return BotTurnExecution(reply=f"A->{res.output}", model="local")
+
+        if manifest.id == "bot-a" and "hop_two_step" in prompt:
+            res = await tool.execute(DelegateToBotInput(target_bot_id="bot-b", task="leaf"), ctx)
+            assert res.is_error is False, res.output
+            return BotTurnExecution(reply=f"A->{res.output}", model="local")
+
+        if manifest.id == "bot-b" and "to_c" in prompt:
+            res = await tool.execute(DelegateToBotInput(target_bot_id="bot-c", task="leaf"), ctx)
+            assert res.is_error is False, res.output
+            return BotTurnExecution(reply=f"B->{res.output}", model="local")
+
+        if manifest.id == "bot-a" and "hop_cloud_c" in prompt:
+            res = await tool.execute(DelegateToBotInput(target_bot_id="bot-cloud", task="to_c"), ctx)
+            assert res.is_error is False, res.output
+            return BotTurnExecution(reply=f"A->{res.output}", model="local")
+
+        if manifest.id == "bot-cloud" and "to_c" in prompt:
+            res = await tool.execute(DelegateToBotInput(target_bot_id="bot-c", task="leaf"), ctx)
+            assert res.is_error is False, res.output
+            return BotTurnExecution(reply=f"CLOUD->{res.output}", model="gpt-5.6-luna")
+
+        return BotTurnExecution(reply=f"done:{manifest.id}", model="local")
+
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=BotSpendLedger(),
+        config_provider=lambda: {"bots": {"max_concurrent_local_background": 1}},
+        turn_executor=_exec,
+        local_gate=gate,
+    )
+    runner_ref.append(runner)
+
+    # 1. A -> B with max_concurrent_local_background=1 finishes without timeout.
+    res_ab = await asyncio.wait_for(
+        runner.run_turn("bot-a", "hop_two_step", unattended=True, timeout_seconds=5.0),
+        timeout=5.0,
+    )
+    assert "done:bot-b" in res_ab.reply
+    assert gate.snapshot()["background_active"] == 0
+    assert not runner.bot_holds_local_slot("bot-a")
+    assert not runner.bot_holds_local_slot("bot-b")
+
+    # 2. A -> B -> C with max_concurrent_local_background=1 finishes without timeout.
+    observed_active.clear()
+    res_abc = await asyncio.wait_for(
+        runner.run_turn("bot-a", "hop_three_step", unattended=True, timeout_seconds=5.0),
+        timeout=5.0,
+    )
+    assert "done:bot-c" in res_abc.reply
+    assert [(b, active) for b, active, _ in observed_active] == [
+        ("bot-a", 1),
+        ("bot-b", 1),
+        ("bot-c", 1),
+    ]
+    assert all(held for _, _, held in observed_active)
+    assert gate.snapshot()["background_active"] == 0
+
+    # 3. A(local) -> B(cloud) -> C(local) preserves the caller's held slot across cloud hop.
+    observed_active.clear()
+    res_mixed = await asyncio.wait_for(
+        runner.run_turn("bot-a", "hop_cloud_c", unattended=True, timeout_seconds=5.0),
+        timeout=5.0,
+    )
+    assert "done:bot-c" in res_mixed.reply
+    assert [(b, active) for b, active, _ in observed_active] == [
+        ("bot-a", 1),
+        ("bot-cloud", 1),
+        ("bot-c", 1),
+    ]
+    assert gate.snapshot()["background_active"] == 0
+
+    # 4. Non-delegated calls CANNOT spoof caller_holds_local_slot=True to bypass the gate.
+    observed_active.clear()
+    await asyncio.wait_for(
+        runner.run_turn("bot-c", "direct", unattended=True, caller_holds_local_slot=True),
+        timeout=5.0,
+    )
+    assert observed_active == [("bot-c", 1, True)]
+    assert gate.snapshot()["background_active"] == 0
+
