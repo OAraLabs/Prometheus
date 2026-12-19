@@ -45,6 +45,7 @@ from prometheus.bots.manifest import (
     BotModelSpec,
     BotPlanNotAllowedError,
     BotRoutineSpec,
+    BotTriggerSpec,
     assert_provider_matches_manifest,
     assert_provider_unattended_eligible,
     check_unattended_plan_eligibility,
@@ -69,6 +70,11 @@ from prometheus.bots.runtime import (
     assert_no_bot_to_bot_message,
     default_spend_ledger_path,
 )
+from prometheus.bots.triggers import (
+    BotTriggerDispatcher,
+    format_trigger_prompt,
+    verify_webhook_signature,
+)
 
 __all__ = [
     "BotAlreadyExistsError",
@@ -90,6 +96,8 @@ __all__ = [
     "BotRunGuard",
     "BotRunner",
     "BotSpendLedger",
+    "BotTriggerDispatcher",
+    "BotTriggerSpec",
     "BotTurnExecution",
     "BotTurnResult",
     "DEFAULT_MAX_CONCURRENT_LOCAL_BG",
@@ -111,10 +119,12 @@ __all__ = [
     "is_local_bot_backend",
     "reset_local_inference_gate",
     "detect_power_widening",
+    "format_trigger_prompt",
     "load_bot_manifest",
     "parse_bot_manifest",
     "resolve_bot_soul",
     "serialize_manifest_yaml",
     "set_bot_enabled",
     "update_bot",
+    "verify_webhook_signature",
 ]

@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 197 paths
+## Daemon app — 201 paths
 
 | Path | Methods |
 |---|---|
@@ -45,11 +45,15 @@ one is the explanation.
 | `/api/bots` | GET, POST |
 | `/api/bots/reload` | POST |
 | `/api/bots/{bot_id}` | DELETE, GET, PUT |
+| `/api/bots/{bot_id}/browser-session` | DELETE, GET |
+| `/api/bots/{bot_id}/browser-session/sign-in` | POST |
 | `/api/bots/{bot_id}/disable` | POST |
 | `/api/bots/{bot_id}/enable` | POST |
 | `/api/bots/{bot_id}/grants` | DELETE |
 | `/api/bots/{bot_id}/grants/{grant_id}/run-mode` | PUT |
 | `/api/bots/{bot_id}/run` | POST |
+| `/api/bots/{bot_id}/triggers` | GET |
+| `/api/bots/{bot_id}/triggers/{trigger_id}` | POST |
 | `/api/chat` | POST |
 | `/api/chat-project-suggestions` | GET |
 | `/api/chat-projects` | GET, POST |

@@ -521,7 +521,10 @@ class SlackAdapter(BasePlatformAdapter):
         # background task — the same non-blocking start the Discord adapter
         # uses.
         self._handler = AsyncSocketModeHandler(self._app, self.config.app_token)
-        await self._app.client.auth_test()  # bot token (xoxb-...) — raises on bad auth
+        auth_info = await self._app.client.auth_test()  # bot token (xoxb-...) — raises on bad auth
+        self._bot_user_id = (
+            auth_info.get("user_id") if isinstance(auth_info, dict) else getattr(auth_info, "get", lambda *_: None)("user_id")
+        )
         # App-level token (xapp-...): apps.connections.open raises on bad
         # auth; cache the issued WSS URL so connect_async doesn't re-fetch.
         self._handler.client.wss_uri = await self._handler.client.issue_new_wss_url()
@@ -692,6 +695,7 @@ class SlackAdapter(BasePlatformAdapter):
             ts=event.get("ts", ""),
             thread_ts=event.get("thread_ts"),
             say=say,
+            mentioned=True,
         )
 
     async def _dispatch_to_agent(
@@ -702,8 +706,17 @@ class SlackAdapter(BasePlatformAdapter):
         ts: str,
         thread_ts: str | None,
         say: Any,
+        *,
+        mentioned: bool = False,
     ) -> None:
         """Route a message through AgentLoop and send the response."""
+        bot_uid = getattr(self, "_bot_user_id", None)
+        await self._maybe_dispatch_bot_channel_triggers(
+            channel_id=channel,
+            sender_id=user,
+            text=text,
+            mentioned=bool(mentioned or (bot_uid and f"<@{bot_uid}>" in (text or ""))),
+        )
         # Add eyes reaction to acknowledge receipt
         await self._add_reaction(channel, ts, "eyes")
 

@@ -140,6 +140,12 @@ profile prometheus-bash flags=(attach_disconnected) {
   deny @{HOME}/.prometheus/data/mcp_oauth.json* rwlk,
   # The xAI OAuth tokens (and their .tmp file): a credential, read and write.
   deny @{HOME}/.prometheus/xai_oauth.json* rwlk,
+  # Per-bot persistent Chromium browser profiles (cookies/session storage): read and write.
+  # Parent dirs (`bots/`, `bots/*/`) are write-denied so a shell cannot rename them out
+  # from under the rule while leaving `bots/*/workspace/**` writable.
+  deny @{HOME}/.prometheus/bots/ w,
+  deny @{HOME}/.prometheus/bots/*/ w,
+  deny @{HOME}/.prometheus/bots/*/browser-profile/{,**} rwlkmx,
 
   # Launch configuration: what the daemon runs, or binds a conversation to.
   # Reading is not refused. job-python/ is first on PATH for the owner's cron
