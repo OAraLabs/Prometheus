@@ -401,6 +401,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/bots/{bot_id}/run"),
     ("DELETE", "/api/bots/{bot_id}/grants"),
     ("PUT", "/api/bots/{bot_id}/grants/{grant_id}/run-mode"),
+    ("GET", "/api/bots/{bot_id}/browser-session"),
+    ("POST", "/api/bots/{bot_id}/browser-session/sign-in"),
+    ("DELETE", "/api/bots/{bot_id}/browser-session"),
     ("GET", "/api/bots/{bot_id}/triggers"),
 })
 

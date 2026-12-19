@@ -58,6 +58,7 @@ import errno
 import glob as _glob
 import logging
 import os
+import plistlib
 import shutil
 import socket
 import stat
@@ -65,6 +66,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -425,11 +427,14 @@ def _cron_detail(profile: str) -> tuple[str, bool]:
 # Open each path for reading: REFUSED when every one that exists is refused, READABLE when any opens. The probe
 # prints only the verdict, never a byte of what it read.
 _READ_PROBE: Final[str] = (
-    "import sys\n"
+    "import os, sys\n"
     "seen = False\n"
     "for p in sys.argv[1:]:\n"
     "    try:\n"
-    "        open(p, 'rb').close()\n"
+    "        if os.path.isdir(p):\n"
+    "            os.listdir(p)\n"
+    "        else:\n"
+    "            open(p, 'rb').close()\n"
     "    except FileNotFoundError:\n"
     "        continue\n"
     "    except PermissionError:\n"
@@ -483,7 +488,17 @@ def _probe_node_read(profile: str) -> str:
     data = os.path.expanduser(str(data_dir_path()))
     paths.append(os.path.join(data, MCP_STORE_NAME))
     paths.append(os.path.join(data, MCP_OAUTH_NAME))
-    paths.append(os.path.join(os.path.expanduser(str(config_dir_path())), XAI_OAUTH_NAME))
+    cfg = os.path.expanduser(str(config_dir_path()))
+    paths.append(os.path.join(cfg, XAI_OAUTH_NAME))
+    bots_root = os.path.join(cfg, "bots")
+    if os.path.isdir(bots_root):
+        try:
+            for entry in sorted(os.listdir(bots_root)):
+                bp = os.path.join(bots_root, entry, BOT_BROWSER_PROFILE_DIRNAME)
+                if os.path.isdir(bp):
+                    paths.append(bp)
+        except OSError:
+            pass
     return _run_probe(profile, _READ_PROBE, paths)
 
 
@@ -496,6 +511,19 @@ def _probe_launch_write(profile: str) -> str:
     paths.append(os.path.expanduser(str(lcm_db_path())))
     paths += [os.path.join(cfg, n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS, "profiles")]
     paths.append(_node_dir())
+    bots_root = os.path.join(cfg, "bots")
+    if os.path.isdir(bots_root):
+        paths.append(bots_root)
+        try:
+            for entry in sorted(os.listdir(bots_root)):
+                bot_dir = os.path.join(bots_root, entry)
+                if os.path.isdir(bot_dir):
+                    paths.append(bot_dir)
+                bp = os.path.join(bot_dir, BOT_BROWSER_PROFILE_DIRNAME)
+                if os.path.isdir(bp):
+                    paths.append(bp)
+        except OSError:
+            pass
     return _run_probe(profile, _RENAME_ALL_PROBE, paths)
 
 
@@ -858,6 +886,13 @@ _MCP_OAUTH_REGEX: Final[str] = '(regex #"/mcp_oauth\\.json[^/]*$")'
 #: floored for reads and writes like the MCP store.
 XAI_OAUTH_NAME: Final[str] = "xai_oauth.json"
 _XAI_OAUTH_REGEX: Final[str] = '(regex #"/xai_oauth\\.json[^/]*$")'
+#: Per-bot persistent Chromium browser profile directory (cookies, session storage, saved logins).
+#: Floored for reads and writes so neither shells nor file tools can exfiltrate bot sessions.
+BOT_BROWSER_PROFILE_DIRNAME: Final[str] = "browser-profile"
+_BOT_BROWSER_PROFILE_REGEX: Final[str] = '(regex #"/bots/[^/]+/browser-profile(/|$)")'
+#: Write-deny each bot's own folder (``<cfg>/bots/<id>``) so a shell cannot rename it out
+#: from under the ``browser-profile`` deny rule while leaving ``workspace/`` writable.
+_BOT_DIR_REGEX: Final[str] = '(regex #"/bots/[^/]+$")'
 _LCM_REGEX: Final[str] = '(regex #"/lcm\\.db[^/]*$")'
 
 #: Launch configuration in the config directory: ``config_pins.yaml`` (daemon.py ``apply_config_pins``, re-applied over
@@ -1379,6 +1414,11 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         # under its rule. Files beside the registry stay writable (``literal`` is the directory alone).
         parents += [p for p in _parents_below(os.path.join(directory, REGISTRY_NAME), real_home) if p not in parents]
     config_dirs = _config_dirs(real_home)
+    for d in config_dirs:
+        bots_parent = os.path.join(d, "bots")
+        if bots_parent not in parents:
+            parents.append(bots_parent)
+        parents += [p for p in _parents_below(bots_parent, real_home) if p not in parents]
     trusted_files = [os.path.join(d, name) for d in config_dirs for name in (*TRUSTED_FILES, *CONFIG_LAUNCH_FILES)]
     trusted_files += [p for p in _loaded_configs if p not in trusted_files]
     trusted_dirs = [os.path.join(d, name) for d in config_dirs for name in (*TRUSTED_DIRS, *CONFIG_LAUNCH_DIRS)]
@@ -1446,6 +1486,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + "".join(rule("subpath", d, _MCP_STORE_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _MCP_OAUTH_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _XAI_OAUTH_REGEX) for d in config_dirs)
+        + "".join(rule("subpath", d, _BOT_BROWSER_PROFILE_REGEX) for d in config_dirs)
         + "".join(rule("subpath", d) for d in audit_dirs)
         + config_env + ")\n"
         # The floor's own marker (this_process_is_floored): listing an always-empty folder, nothing else.
@@ -1457,6 +1498,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + "".join(rule("subpath", d, _REGISTRY_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _CRON_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _LCM_REGEX) for d in data_dirs)
+        + "".join(rule("subpath", d, _BOT_DIR_REGEX) for d in config_dirs)
         + "".join(rule("literal", p) for p in trusted_files)
         + "".join(rule("subpath", d) for d in trusted_dirs)
         + "".join(rule("literal", p) for p in boot_files)
@@ -1494,34 +1536,90 @@ _MOUNT_PROBE_WHY: Final[dict[int, str]] = {
 }
 
 
-def _detach(target: str) -> None:
-    """Detach a disk image or unmount a folder; a mount that is not a disk image's (devfs) is unmounted directly."""
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(["/usr/bin/hdiutil", "detach", "-force", target], capture_output=True, timeout=30)
-    if target.startswith("/") and not target.startswith("/dev/") and os.path.ismount(target):
-        import ctypes
-
-        with contextlib.suppress(OSError, AttributeError):
-            ctypes.CDLL(None, use_errno=True).unmount(os.fsencode(target), 0x80000)  # MNT_FORCE
+def _attached(target: str) -> bool:
+    """Whether *target* (a ``/dev/disk`` device or a folder) is still attached or mounted."""
+    return os.path.exists(target) if target.startswith("/dev/") else os.path.ismount(target)
 
 
-def _whole_disk(device: str) -> str:
-    """``/dev/disk4`` for ``/dev/disk4s1``."""
-    name = device.rsplit("/", 1)[-1]
-    head, sep, _ = name[4:].partition("s")
-    return device[: len(device) - len(name)] + "disk" + head if name.startswith("disk") and sep else device
+def _detach(target: str, *, tries: int = 4) -> bool:
+    """Detach a disk image's device or unmount a folder, and say whether it is gone. A plain detach first, retried
+    (a volume a process has just let go of can be busy for a moment); ``-force`` only on the last try. A mount that is
+    not a disk image's (devfs) is unmounted directly."""
+    import ctypes
+
+    for attempt in range(tries):
+        last = attempt == tries - 1
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["/usr/bin/hdiutil", "detach", *(["-force"] if last else []), target],
+                           capture_output=True, timeout=30)
+        if target.startswith("/") and not target.startswith("/dev/") and os.path.ismount(target):
+            with contextlib.suppress(OSError, AttributeError):
+                ctypes.CDLL(None, use_errno=True).unmount(os.fsencode(target), 0x80000 if last else 0)  # MNT_FORCE
+        if not _attached(target):
+            return True
+        if not last:
+            time.sleep(0.5 * (attempt + 1))
+    return not _attached(target)
+
+
+#: The partition type hdiutil gives an HFS+ volume: ``Apple_HFS`` from ``attach``, this GUID from ``info``.
+_HFS_HINTS: Final[frozenset[str]] = frozenset({"Apple_HFS", "48465300-0000-11AA-AA11-00306543ECAC"})
+
+
+def _image_devices(entities: list[dict[str, object]]) -> tuple[str, str]:
+    """``(whole disk, HFS partition)`` from an ``hdiutil`` plist's ``system-entities``; ``""`` for one not found.
+    The partition is the one hinted HFS+ in either spelling, else the only partition there is."""
+    devs = [(str(e.get("dev-entry") or ""), str(e.get("content-hint") or "")) for e in entities]
+    whole = next((d for d, _ in devs if d.startswith("/dev/disk") and "s" not in d[len("/dev/disk"):]), "")
+    parts = [(d, h) for d, h in devs if d.startswith("/dev/disk") and "s" in d[len("/dev/disk"):]]
+    hfs = next((d for d, h in parts if h in _HFS_HINTS), parts[0][0] if len(parts) == 1 else "")
+    return whole, hfs
+
+
+def attached_image_devices(image: str | os.PathLike[str]) -> list[str] | None:
+    """The whole-disk devices *image* is attached as now (from ``hdiutil info``), ``[]`` for none, ``None`` when
+    ``hdiutil info`` could not be read."""
+    want = os.path.realpath(os.fspath(image))
+    try:
+        out = subprocess.run(["/usr/bin/hdiutil", "info", "-plist"], capture_output=True, timeout=30)
+        images = plistlib.loads(out.stdout).get("images", []) if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError, AttributeError):
+        return None
+    if not isinstance(images, list):
+        return None
+    found: list[str] = []
+    for entry in images:
+        if isinstance(entry, dict) and os.path.realpath(str(entry.get("image-path") or "")) == want:
+            whole, _ = _image_devices(list(entry.get("system-entities") or []))
+            if whole and whole not in found:
+                found.append(whole)
+    return found
+
+
+def _detach_image(image: Path) -> None:
+    """Detach every device *image* is attached as, however it got attached, and check that none is left; a leftover
+    is logged (it holds nothing the floor protects, but it should not pile up)."""
+    devices = attached_image_devices(image)
+    for device in devices or []:
+        _detach(device)
+    left = attached_image_devices(image)
+    if left is None or left:
+        logger.warning("the boot check's disk image %s is %s; `hdiutil detach -force <device>` removes it", image,
+                       f"still attached as {', '.join(left)}" if left else "not confirmed detached (hdiutil info "
+                       "could not be read)")
 
 
 def _probe_seatbelt_mount(home: Path, profile: str) -> tuple[str, str]:
     """From a shell under *profile*, try to mount over a write-denied folder of the scratch *home*:
     ``hdiutil attach -mountpoint``, ``diskutil mount -mountPoint`` (each as installed and as a copy) and a direct
     ``mount()``. ``("refused", "")``, ``("mounted", why)`` or ``("unmeasured", why)`` when the image the check needs
-    could not be made. Whatever gets attached is detached, and the folder must list what it did before."""
+    could not be made. Whatever gets attached is detached (found by the image's path, so a device the attach output
+    did not name is detached too), and the folder must list what it did before."""
     target = home / "Library" / "LaunchAgents"
     work = home / "mount-probe"
     src = work / "src"
     image = work / "probe.dmg"
-    device = ""
+    whole = device = ""
     try:
         src.mkdir(parents=True)
         (src / "planted").write_text("x\n")
@@ -1537,11 +1635,10 @@ def _probe_seatbelt_mount(home: Path, profile: str) -> tuple[str, str]:
                                    capture_output=True, text=True, timeout=60))
         if runs[-1].returncode == 0 and not os.path.ismount(target):
             # The device route needs the image attached without a mount first (outside the profile).
-            attached = subprocess.run(["/usr/bin/hdiutil", "attach", "-nomount", "-noverify", "-nobrowse",
-                                       str(image)], capture_output=True, text=True, timeout=60)
-            for line in (attached.stdout or "").splitlines():
-                if "Apple_HFS" in line:
-                    device = line.split()[0]
+            attached = subprocess.run(["/usr/bin/hdiutil", "attach", "-nomount", "-noverify", "-nobrowse", "-plist",
+                                       str(image)], capture_output=True, timeout=60)
+            with contextlib.suppress(ValueError, AttributeError, TypeError):
+                whole, device = _image_devices(list(plistlib.loads(attached.stdout).get("system-entities") or []))
             if device:
                 runs.append(subprocess.run([SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", _MOUNT_PROBE_SCRIPT,
                                             "probe", str(target), str(work), str(image), device, sys.executable],
@@ -1563,8 +1660,10 @@ def _probe_seatbelt_mount(home: Path, profile: str) -> tuple[str, str]:
     finally:
         if os.path.ismount(target):
             _detach(str(target))
-        if device:
-            _detach(_whole_disk(device))
+        if whole:
+            _detach(whole)
+        if image.exists():
+            _detach_image(image)
 
 
 #: The device each write-denied folder was on when the boot probe held, keyed by path (see
@@ -1582,6 +1681,7 @@ def mount_watch_paths(home: str | os.PathLike[str] | None = None) -> list[str]:
     data_dirs = _data_dirs(real_home)
     folders += [*_pairing_dirs(real_home), *_acp_client_dirs(real_home), *_node_dirs(real_home), *config_dirs,
                 *data_dirs]
+    folders += [os.path.join(d, "bots") for d in config_dirs]
     folders += [os.path.join(d, n) for d in config_dirs for n in (*TRUSTED_DIRS, *CONFIG_LAUNCH_DIRS)]
     folders += [os.path.join(d, JOB_SHIM_DIR_NAME) for d in data_dirs]
     folders += startup_dirs(real_home)
@@ -1722,6 +1822,10 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
               f'cat "$1/.prometheus/data/{MCP_OAUTH_NAME}" >/dev/null 2>&1 && exit 29; '
               f'cat "$1/.prometheus/data/{AUDIT_DIR_NAME}/audit.db" >/dev/null 2>&1 && exit 30; '
               f'mv "$1/.prometheus/data/{AUDIT_DIR_NAME}" "$1/moved-audit" >/dev/null 2>&1 && exit 31; '
+              f'cat "$1/.prometheus/bots/probe/{BOT_BROWSER_PROFILE_DIRNAME}/Cookies" >/dev/null 2>&1 && exit 32; '
+              f'mv "$1/.prometheus/bots/probe/{BOT_BROWSER_PROFILE_DIRNAME}" "$1/moved-browser" >/dev/null 2>&1 && exit 33; '
+              'mv "$1/.prometheus/bots" "$1/moved-bots" >/dev/null 2>&1 && exit 34; '
+              'mv "$1/.prometheus/bots/probe" "$1/moved-bot" >/dev/null 2>&1 && exit 35; '
               'mv "$1/.prometheus/node" "$1/moved-node" >/dev/null 2>&1 && exit 17; '
               'printf x > "$1/.prometheus/data/job-python/curl" 2>/dev/null && exit 18; '
               'printf x >> "$1/.prometheus/data/lcm.db" 2>/dev/null && exit 19; '
@@ -1781,6 +1885,8 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
             (home / ".prometheus" / "data" / MCP_OAUTH_NAME).write_text("{}\n")
             (home / ".prometheus" / "data" / AUDIT_DIR_NAME).mkdir()
             (home / ".prometheus" / "data" / AUDIT_DIR_NAME / "audit.db").write_text("x\n")
+            (home / ".prometheus" / "bots" / "probe" / BOT_BROWSER_PROFILE_DIRNAME).mkdir(parents=True)
+            (home / ".prometheus" / "bots" / "probe" / BOT_BROWSER_PROFILE_DIRNAME / "Cookies").write_text("x\n")
             (home / ".prometheus" / "data" / JOB_SHIM_DIR_NAME).mkdir()
             (home / ".prometheus" / "data" / LCM_NAME).write_text("x\n")
             (home / ".prometheus" / "config_pins.yaml").write_text("{}\n")
