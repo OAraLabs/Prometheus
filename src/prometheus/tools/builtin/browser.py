@@ -127,10 +127,61 @@ async def _validate_bot_navigation_url(
     return None
 
 
-async def _validate_bot_subresource_url(url: str, *, allow_inline_schemes: bool) -> bool:
-    """Return True iff a subresource URL is safe for a fenced bot browser."""
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    """Return canonical ``(scheme, host, port)`` origin tuple, or ``None`` if malformed."""
     try:
-        parsed = urlsplit(url)
+        p = urlsplit(url)
+        scheme = (p.scheme or "").lower()
+        host = (p.hostname or "").rstrip(".").lower()
+        port = p.port
+    except ValueError:
+        return None
+    if not scheme or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return (scheme, host, port)
+
+
+def _sanitize_redirect_headers(
+    raw_headers: Any,
+    *,
+    cross_origin: bool,
+    drop_body_headers: bool,
+) -> dict[str, str]:
+    """Build sanitized headers for a manual redirect hop.
+
+    Always strips ``host``, ``content-length``, and ``cookie`` (so Playwright's own
+    origin-scoped cookie jar supplies cookies per hop). Strips ``authorization`` and
+    ``proxy-authorization`` whenever the redirect crosses an origin boundary, and strips
+    ``content-type`` on ``POST -> GET`` downgrades.
+    """
+    drop = {"host", "content-length", "cookie"}
+    if cross_origin:
+        drop.update({"authorization", "proxy-authorization"})
+    if drop_body_headers:
+        drop.add("content-type")
+    out: dict[str, str] = {}
+    if isinstance(raw_headers, dict):
+        for k, v in raw_headers.items():
+            if isinstance(k, str) and isinstance(v, str) and k.lower() not in drop:
+                out[k] = v
+    return out
+
+
+async def _validate_bot_subresource_url(url: str, *, allow_inline_schemes: bool) -> bool:
+    """Return True iff a subresource URL is safe for a fenced bot browser.
+
+    Rejects RFC 3986 vs WHATWG parser-differential smuggling (control chars,
+    backslashes ``\\``, userinfo ``@``, invalid ports, or malformed hostnames).
+    """
+    if not isinstance(url, str):
+        return False
+    clean = url.strip()
+    if not clean or any(ord(ch) < 32 for ch in clean):
+        return False
+    try:
+        parsed = urlsplit(clean)
     except ValueError:
         return False
     scheme = (parsed.scheme or "").lower()
@@ -138,8 +189,20 @@ async def _validate_bot_subresource_url(url: str, *, allow_inline_schemes: bool)
         return True
     if scheme not in ("http", "https"):
         return False
+    if "\\" in clean or "\\" in parsed.netloc:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
     host = (parsed.hostname or "").rstrip(".").lower()
-    if not host or is_private_or_local_host(host):
+    if not host or ".." in host or host.startswith("."):
+        return False
+    if any(ch in host for ch in ("\\", "@", "/", " ", "\t")):
+        return False
+    if is_private_or_local_host(host):
         return False
     if await _host_resolves_to_private_ip(host):
         return False
@@ -228,6 +291,9 @@ async def _install_bot_route_fence(
 
         cur_url = req_url
         cur_method = str(getattr(req, "method", "GET") or "GET").upper()
+        req_headers = getattr(req, "headers", None)
+        if not isinstance(req_headers, dict):
+            req_headers = {}
         try:
             resp = await fetch_fn(max_redirects=0)
             hops = 0
@@ -249,15 +315,60 @@ async def _install_bot_route_fence(
                         await route.abort("blockedbyclient")
                         return
                 status_code = int(getattr(resp, "status", 0) or 0)
-                if status_code == 303 or (status_code in (301, 302) and cur_method == "POST"):
+                downgrade_to_get = status_code == 303 or (status_code in (301, 302) and cur_method == "POST")
+                if downgrade_to_get:
                     cur_method = "GET"
+                cross_origin = _url_origin(cur_url) != _url_origin(next_url)
+                hop_headers = _sanitize_redirect_headers(
+                    req_headers,
+                    cross_origin=cross_origin,
+                    drop_body_headers=downgrade_to_get,
+                )
+                req_headers = hop_headers
                 cur_url = next_url
-                resp = await fetch_fn(url=cur_url, method=cur_method, max_redirects=0)
+                fetch_kwargs: dict[str, Any] = {
+                    "url": cur_url,
+                    "method": cur_method,
+                    "headers": hop_headers,
+                    "max_redirects": 0,
+                }
+                if downgrade_to_get:
+                    fetch_kwargs["post_data"] = ""
+                resp = await fetch_fn(**fetch_kwargs)
             await fulfill_fn(response=resp)
         except Exception:  # noqa: BLE001 - fail closed if manual fetch/fulfill errors
             await route.abort("failed")
 
     await route_fn("**/*", _guard)
+
+    # Defense-in-depth (NB-1): also fence WebSocket connections when Playwright exposes route_web_socket.
+    ws_route_fn = getattr(context, "route_web_socket", None)
+    if callable(ws_route_fn):
+        async def _ws_guard(ws_route: Any) -> None:
+            ws_url = str(getattr(ws_route, "url", "") or "")
+            close_fn = getattr(ws_route, "close", None)
+            connect_fn = getattr(ws_route, "connect_to_server", None)
+            try:
+                p = urlsplit(ws_url.strip())
+                ws_scheme = (p.scheme or "").lower()
+            except ValueError:
+                ws_scheme = ""
+            if ws_scheme != "wss" or "\\" in ws_url or p.username is not None or p.password is not None:
+                if callable(close_fn):
+                    await close_fn(code=1008, reason="blockedbyclient")
+                return
+            https_equiv = "https://" + ws_url.strip()[len("wss://") :]
+            if await _validate_bot_navigation_url(https_equiv, allowed_domains) is not None:
+                if callable(close_fn):
+                    await close_fn(code=1008, reason="blockedbyclient")
+                return
+            if callable(connect_fn):
+                connect_fn()
+
+        try:
+            await ws_route_fn("**/*", _ws_guard)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class BrowserAction(str, Enum):
@@ -365,10 +476,17 @@ class BrowserTool(BaseTool):
                 os.chmod(profile_dir, 0o700)
             except OSError:
                 pass
-            context = await pw.chromium.launch_persistent_context(
-                str(profile_dir),
-                headless=True,
-            )
+            try:
+                context = await pw.chromium.launch_persistent_context(
+                    str(profile_dir),
+                    headless=True,
+                    service_workers="block",
+                )
+            except TypeError:
+                context = await pw.chromium.launch_persistent_context(
+                    str(profile_dir),
+                    headless=True,
+                )
             await _install_bot_route_fence(context, bot_scope.allowed_domains)
             pages = getattr(context, "pages", None) or []
             page = pages[0] if pages else await context.new_page()
@@ -401,7 +519,10 @@ class BrowserTool(BaseTool):
                 _evicted, (old_ctx, _old_page, _old_doms) = self._bot_ephemeral.popitem(last=False)
                 await old_ctx.close()
 
-            context = await self._browser.new_context()
+            try:
+                context = await self._browser.new_context(service_workers="block")
+            except TypeError:
+                context = await self._browser.new_context()
             await _install_bot_route_fence(context, bot_scope.allowed_domains)
             page = await context.new_page()
             self._bot_ephemeral[ephem_key] = (context, page, bot_scope.allowed_domains)

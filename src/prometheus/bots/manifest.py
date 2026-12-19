@@ -264,14 +264,15 @@ class BotManifest:
         """Return the OS-floored ``browser-profile`` folder strictly inside the bot folder and outside workspace."""
         from prometheus.config.paths import config_dir_path
 
+        # Keep path unresolved so BotBrowserScope.safe_profile_dir() can inspect every ancestor for symlinks.
         if bots_dir is not None:
-            bot_root = bots_dir.expanduser().resolve() / self.id
+            bot_root = Path(bots_dir).expanduser() / self.id
         elif self.source_path is not None and self.source_path.name in ("bot.yaml", "bot.yml"):
-            bot_root = self.source_path.expanduser().resolve().parent
+            bot_root = Path(self.source_path).expanduser().parent
         elif self.workspace.parent.name == self.id:
             bot_root = self.workspace.parent
         else:
-            bot_root = config_dir_path().expanduser().resolve() / "bots" / self.id
+            bot_root = config_dir_path().expanduser() / "bots" / self.id
         return bot_root / "browser-profile"
 
     def browser_scope(self, *, bots_dir: Path | None = None) -> Any:
@@ -806,8 +807,8 @@ def _validate_workspace(
                 f"workspace refused: {resolved} is under denied path {entries[hit]}"
             )
 
-    # Refuse workspaces equal to or overlapping `<bot_folder>/browser-profile` even under custom PROMETHEUS_CONFIG_DIR.
-    if "browser-profile" in resolved.parts:
+    # Refuse workspaces equal to or overlapping `<bot_folder>/browser-profile` (case-insensitive for APFS).
+    if any(part.lower() == "browser-profile" for part in resolved.parts):
         raise BotManifestError("workspace may not overlap a bot browser-profile directory")
 
     # B-1: a bot's writable workspace must NEVER contain its own manifest file (or equal its

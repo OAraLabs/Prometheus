@@ -282,13 +282,23 @@ _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".localdom
 
 
 def is_private_or_local_ip(ip_str: str) -> bool:
-    """True iff *ip_str* is loopback, private, link-local, CGNAT/Tailscale, multicast, reserved, or unspecified."""
+    """True iff *ip_str* is loopback, private, link-local, site-local, CGNAT/Tailscale, transition, or non-global."""
     try:
         ip = ipaddress.ip_address(ip_str.strip().strip("[]"))
     except ValueError:
         return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        else:
+            if getattr(ip, "is_site_local", False):
+                return True
+            if ip.sixtofour is not None and is_private_or_local_ip(str(ip.sixtofour)):
+                return True
+            if ip.teredo is not None:
+                server_v4, client_v4 = ip.teredo
+                if is_private_or_local_ip(str(server_v4)) or is_private_or_local_ip(str(client_v4)):
+                    return True
     if (
         ip.is_private
         or ip.is_loopback
@@ -296,6 +306,7 @@ def is_private_or_local_ip(ip_str: str) -> bool:
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or not ip.is_global
     ):
         return True
     if ip.version == 4 and ip in _CGNAT_NET_V4:
@@ -384,21 +395,28 @@ def bot_browser_url_allowed(
     clean = url.strip()
     if not clean or any(ord(ch) < 32 for ch in clean):
         return False, "Blocked: browser URL is empty or contains control characters."
+    if "\\" in clean:
+        return False, "Blocked: browser URL may not contain backslashes."
     try:
         parsed = urlsplit(clean)
     except ValueError:
         return False, "Blocked: browser URL is malformed."
     if parsed.scheme.lower() != "https":
         return False, f"Blocked: bot browser requires https:// URLs (got {parsed.scheme or 'no scheme'})."
-    if parsed.username is not None or parsed.password is not None:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return False, "Blocked: bot browser URLs may not contain userinfo credentials."
+    if "\\" in parsed.netloc:
+        return False, "Blocked: browser URL authority may not contain backslashes."
     try:
         _ = parsed.port
     except ValueError:
         return False, "Blocked: browser URL has an invalid port."
     host = (parsed.hostname or "").rstrip(".").lower()
-    if not host:
-        return False, "Blocked: browser URL is missing a hostname."
+    if not host or ".." in host or host.startswith("."):
+        return False, "Blocked: browser URL is missing a valid hostname."
+    labels = host.split(".")
+    if len(labels) < 2 or any(not _DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False, "Blocked: browser URL hostname must be a valid public DNS name."
     if is_private_or_local_host(host):
         return False, "Blocked: bot browser cannot access localhost, private, or internal addresses."
     if not allowed_domains:
@@ -452,10 +470,15 @@ class BotBrowserScope:
                 return None
             if self.workspace is not None:
                 ws_res = Path(self.workspace).expanduser().resolve()
+                res_lc = str(resolved).lower()
+                ws_lc = str(ws_res).lower()
                 if (
                     resolved == ws_res
                     or resolved.is_relative_to(ws_res)
                     or ws_res.is_relative_to(resolved)
+                    or res_lc == ws_lc
+                    or res_lc.startswith(ws_lc + "/")
+                    or ws_lc.startswith(res_lc + "/")
                 ):
                     return None
             if resolved.parent.name != self.bot_id or resolved.parent.parent.name != "bots":

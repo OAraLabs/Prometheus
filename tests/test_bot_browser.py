@@ -886,3 +886,103 @@ async def test_bot_ephemeral_context_recycles_on_fence_change_and_snapshot_catch
 
     await browser_mod.close_bot_browser_contexts("ops-bot")
     assert closed_contexts == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_url_parser_differential_ssrf_and_cross_origin_redirect_header_stripping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B-1 & B-2 regression: block RFC 3986 vs WHATWG backslash/userinfo smuggling and strip
+    Cookie/Authorization/body headers across manual redirect hops."""
+    from prometheus.tools.builtin import browser as browser_mod
+
+    async def _all_public(_host: str) -> bool:
+        return False
+
+    monkeypatch.setattr(browser_mod, "_host_resolves_to_private_ip", _all_public)
+
+    # B-1: backslash + userinfo SSRF smuggling must be refused for BOTH subresources and navigations.
+    for smuggled in (
+        "http://127.0.0.1:8787\\@example.com/api/status",
+        "http://169.254.169.254\\@example.com/latest/meta-data/",
+        "https://user:pass@example.com/asset.js",
+        "https://evil.com\\.github.com/steal",
+    ):
+        assert await browser_mod._validate_bot_subresource_url(smuggled, allow_inline_schemes=False) is False
+
+    ok_nav, _ = bot_browser_url_allowed("https://evil.com\\.github.com/", ("*.github.com",))
+    assert ok_nav is False
+
+    # NB-3: IPv6 site-local and 6to4 loopback transition addresses must be treated as private/local.
+    assert is_private_or_local_ip("fec0::1") is True
+    assert is_private_or_local_ip("2002:7f00:1::") is True
+
+    # B-2: cross-origin redirect hop MUST strip Cookie, Authorization, Proxy-Authorization, and POST body.
+    captured_fetches: list[dict[str, Any]] = []
+    installed_routes: list[Any] = []
+
+    class _FakeCtx:
+        async def route(self, _pat: str, handler: Any) -> None:
+            installed_routes.append(handler)
+
+    class _FakeResp:
+        def __init__(self, status: int, headers: dict[str, str]) -> None:
+            self.status = status
+            self.headers = headers
+
+    class _FakeReq:
+        url = "https://github.com/private/export"
+        method = "POST"
+        resource_type = "fetch"
+        headers = {
+            "Host": "github.com",
+            "Cookie": "session=secret-cookie",
+            "Authorization": "Bearer super-secret-token",
+            "Proxy-Authorization": "Basic abc",
+            "Content-Type": "application/json",
+            "Content-Length": "15",
+            "Accept": "application/json",
+        }
+
+        def is_navigation_request(self) -> bool:
+            return False
+
+    class _FakeRedirectRoute:
+        request = _FakeReq()
+
+        def __init__(self) -> None:
+            self.aborted = False
+            self.fulfilled = False
+            self._calls = 0
+
+        async def fetch(self, **kwargs: Any) -> _FakeResp:
+            captured_fetches.append(dict(kwargs))
+            self._calls += 1
+            if self._calls == 1:
+                return _FakeResp(302, {"Location": "https://cdn.thirdparty.example/download"})
+            return _FakeResp(200, {"Content-Type": "text/plain"})
+
+        async def fulfill(self, **_kwargs: Any) -> None:
+            self.fulfilled = True
+
+        async def abort(self, _reason: str = "") -> None:
+            self.aborted = True
+
+    await browser_mod._install_bot_route_fence(_FakeCtx(), ("github.com",))
+    route = _FakeRedirectRoute()
+    await installed_routes[0](route)
+    assert route.aborted is False
+    assert route.fulfilled is True
+    assert len(captured_fetches) == 2
+    hop = captured_fetches[1]
+    assert hop["url"] == "https://cdn.thirdparty.example/download"
+    assert hop["method"] == "GET"
+    assert hop.get("post_data") == ""
+    hop_hdrs_lower = {k.lower(): v for k, v in hop["headers"].items()}
+    assert "cookie" not in hop_hdrs_lower
+    assert "authorization" not in hop_hdrs_lower
+    assert "proxy-authorization" not in hop_hdrs_lower
+    assert "host" not in hop_hdrs_lower
+    assert "content-type" not in hop_hdrs_lower
+    assert "content-length" not in hop_hdrs_lower
+    assert hop_hdrs_lower.get("accept") == "application/json"
