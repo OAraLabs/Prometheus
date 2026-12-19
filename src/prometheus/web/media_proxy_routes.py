@@ -1,0 +1,625 @@
+"""Owner-only media generation proxy routes (``/api/media/providers`` and ``/api/media/generate``).
+
+Mirrors Prometheus's speech proxy (``/api/speech/*``): companion extensions such as
+OAra Studio can generate images and videos through Prometheus's configured provider
+credentials (including SuperGrok xAI OAuth via ``xai_oauth`` or ``XAI_API_KEY`` /
+``GEMINI_API_KEY``) without ever reading credential files or receiving raw tokens.
+
+Contract v1:
+* ``GET /api/media/providers`` — cheap no-network status of media providers
+  (provider id, supported slots, active auth source ``oauth`` | ``api_key`` | ``none``,
+  ready flag). Never returns tokens, keys, or credential paths.
+* ``POST /api/media/generate`` — generates an image or video via an allowlisted
+  upstream provider and streams/returns the verified media bytes directly
+  (``image/png`` or ``video/mp4``) with ``X-Prometheus-Media-*`` provenance headers.
+
+**Who may call:** owner only (global token or owner device). Both routes are
+declared in ``route_access.OPERATOR_ONLY`` so scoped chat-only devices receive
+``403 operator_only`` from the bearer middleware before reaching these handlers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import ipaddress
+import json
+import logging
+import os
+import socket
+import urllib.parse
+from typing import Any, Literal
+
+import httpx
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
+
+from prometheus.providers.credentials import credential_status
+
+logger = logging.getLogger(__name__)
+
+_NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+BODY_CAP = 65_536
+MAX_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_VIDEO_BYTES = 128 * 1024 * 1024
+MAX_PROMPT_CHARS = 4_000
+
+XAI_BASE_URL = "https://api.x.ai"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
+
+DEFAULT_XAI_IMAGE_MODEL = "grok-2-image"
+DEFAULT_XAI_VIDEO_MODEL = "grok-imagine-video"
+DEFAULT_GEMINI_IMAGE_MODEL = "imagen-3.0-generate-002"
+DEFAULT_GEMINI_VIDEO_MODEL = "veo-3.0-generate-preview"
+
+ALLOWED_ASPECT_RATIOS = frozenset({"16:9", "9:16", "1:1"})
+ALLOWED_SLOTS = frozenset({"image", "video"})
+ALLOWED_PROVIDERS = frozenset({"xai", "gemini", "auto"})
+
+MediaSlot = Literal["image", "video"]
+
+
+def _scrub_secret(text: str, secret: str | None) -> str:
+    """Remove any occurrence (raw or base64) of a credential from upstream error text."""
+    out = text
+    if not secret:
+        return out
+    if len(secret) >= 6:
+        out = out.replace(secret, "[redacted]")
+        # Also catch truncated echoes (e.g. first 12 chars in a short error snippet)
+        if len(secret) >= 12:
+            out = out.replace(secret[:12], "[redacted]")
+        b64 = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+        out = out.replace(b64, "[redacted]")
+    elif secret in out:
+        return "[upstream error withheld]"
+    return out
+
+
+def _is_safe_public_https_url(raw_url: str, *, resolve_dns: bool = True) -> bool:
+    """Validate an upstream-returned media download URL: HTTPS only, non-private host."""
+    try:
+        u = urllib.parse.urlparse(raw_url.strip())
+    except Exception:
+        return False
+    if u.scheme != "https" or not u.hostname or u.username or u.password:
+        return False
+    host = u.hostname.strip().lower().rstrip(".")
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        return ip.is_global
+    except ValueError:
+        pass
+    if not resolve_dns:
+        return True
+    try:
+        infos = socket.getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            return False
+        try:
+            ip = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
+        except ValueError:
+            return False
+        if not ip.is_global:
+            return False
+    return True
+
+
+def _audit(request: Request, *, allowed: bool, reason: str, tool_input: dict[str, Any]) -> None:
+    """Write one security-audit row for a media generation request; never fail the route."""
+    try:
+        from prometheus.config.paths import get_data_dir
+        from prometheus.permissions.audit import AuditDecision, AuditLogger
+
+        identity = getattr(request.state, "device_identity", None)
+        AuditLogger(get_data_dir()).log(
+            tool_name="media.generate",
+            decision=AuditDecision.ALLOW if allowed else AuditDecision.DENY,
+            trust_level=0,
+            reason=reason,
+            tool_input=tool_input,
+            user_id=getattr(identity, "id", None) or "global-token",
+        )
+    except Exception:  # noqa: BLE001 - audit sink must not break the route
+        logger.warning("media proxy: failed to write security audit row", exc_info=True)
+
+
+async def _read_capped(request: Request, cap: int) -> bytes | None:
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > cap:
+            return None
+    return bytes(buf)
+
+
+def _provider_key_from_store(env_name: str) -> str | None:
+    """Read an API key from process env (and Prometheus's key store if available)."""
+    val = (os.environ.get(env_name) or "").strip()
+    return val or None
+
+
+def _resolve_xai_auth() -> tuple[str | None, str]:
+    """Return ``(token, auth_source)`` preferring SuperGrok OAuth over ``XAI_API_KEY``."""
+    from prometheus.providers import xai_oauth
+
+    if xai_oauth.is_logged_in():
+        tok = xai_oauth.get_access_token()
+        if tok:
+            return tok, "oauth"
+        # OAuth store exists but refresh failed; fall back cleanly to API key if set
+        key = _provider_key_from_store("XAI_API_KEY")
+        if key:
+            return key, "api_key"
+        return None, "oauth_expired"
+
+    key = _provider_key_from_store("XAI_API_KEY")
+    if key:
+        return key, "api_key"
+    return None, "none"
+
+
+def _resolve_gemini_auth() -> tuple[str | None, str]:
+    key = _provider_key_from_store("GEMINI_API_KEY") or _provider_key_from_store("GOOGLE_API_KEY")
+    return (key, "api_key") if key else (None, "none")
+
+
+def media_providers_snapshot() -> dict[str, Any]:
+    """Cheap no-network status of media generation providers Prometheus can proxy."""
+    xai_cred = credential_status("xai", "XAI_API_KEY")
+    if xai_cred["mode"] == "subscription":
+        xai_auth = "oauth"
+        xai_ready = True
+        xai_detail = "ok"
+    elif xai_cred["mode"] == "api_key":
+        xai_auth = "api_key"
+        xai_ready = True
+        xai_detail = "ok"
+    else:
+        xai_auth = "none"
+        xai_ready = False
+        xai_detail = "not_configured"
+
+    gem_key = _provider_key_from_store("GEMINI_API_KEY") or _provider_key_from_store("GOOGLE_API_KEY")
+    gem_ready = bool(gem_key)
+
+    return {
+        "version": 1,
+        "providers": [
+            {
+                "id": "xai",
+                "name": "xAI Grok Imagine",
+                "slots": ["image", "video"],
+                "auth_source": xai_auth,
+                "ready": xai_ready,
+                "detail": xai_detail,
+            },
+            {
+                "id": "gemini",
+                "name": "Google Gemini / Veo",
+                "slots": ["image", "video"],
+                "auth_source": "api_key" if gem_ready else "none",
+                "ready": gem_ready,
+                "detail": "ok" if gem_ready else "not_configured",
+            },
+        ],
+    }
+
+
+async def _download_verified_bytes(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_bytes: int,
+    headers: dict[str, str] | None = None,
+    validate_dns: bool = True,
+) -> bytes:
+    """Download media bytes from a verified public HTTPS URL with strict size + redirect guards."""
+    cur_url = url
+    for _ in range(4):
+        if not _is_safe_public_https_url(cur_url, resolve_dns=validate_dns):
+            raise ValueError("unsafe_media_url")
+        async with client.stream("GET", cur_url, headers=headers, follow_redirects=False) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location") or ""
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                continue
+            resp.raise_for_status()
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise ValueError("media_too_large")
+            return bytes(buf)
+    raise ValueError("too_many_redirects")
+
+
+async def _generate_xai(
+    client: httpx.AsyncClient,
+    *,
+    token: str,
+    slot: MediaSlot,
+    prompt: str,
+    aspect_ratio: str,
+    duration_s: int,
+    model: str | None,
+    validate_dns: bool,
+    poll_interval_s: float,
+    max_poll_s: float,
+) -> tuple[bytes, str, str, str]:
+    """Generate image or video through ``https://api.x.ai``.
+
+    Returns ``(raw_bytes, content_type, used_model, job_id)``.
+    """
+    hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    if slot == "image":
+        used_model = model or DEFAULT_XAI_IMAGE_MODEL
+        r = await client.post(
+            f"{XAI_BASE_URL}/v1/images/generations",
+            headers=hdrs,
+            json={"model": used_model, "prompt": prompt, "n": 1, "response_format": "b64_json"},
+        )
+        r.raise_for_status()
+        data = r.json().get("data") or []
+        if not data:
+            raise RuntimeError("xai_empty_image_response")
+        first = data[0]
+        if first.get("b64_json"):
+            raw = base64.b64decode(first["b64_json"])
+            if len(raw) > MAX_IMAGE_BYTES:
+                raise ValueError("media_too_large")
+            return raw, "image/png", used_model, ""
+        if first.get("url"):
+            raw = await _download_verified_bytes(
+                client, str(first["url"]), max_bytes=MAX_IMAGE_BYTES, validate_dns=validate_dns
+            )
+            return raw, "image/png", used_model, ""
+        raise RuntimeError("xai_no_image_payload")
+
+    # Video generation via /v1/videos/generations (async request_id poll)
+    used_model = model or DEFAULT_XAI_VIDEO_MODEL
+    sub = await client.post(
+        f"{XAI_BASE_URL}/v1/videos/generations",
+        headers=hdrs,
+        json={
+            "model": used_model,
+            "prompt": prompt,
+            "duration": max(1, min(15, int(duration_s))),
+            "aspect_ratio": aspect_ratio,
+        },
+    )
+    sub.raise_for_status()
+    sub_data = sub.json()
+    req_id = str(sub_data.get("request_id") or sub_data.get("id") or "")
+    video_url = (sub_data.get("video") or {}).get("url") or sub_data.get("url")
+    waited = 0.0
+    while not video_url and req_id and waited < max_poll_s:
+        await asyncio.sleep(poll_interval_s)
+        waited += poll_interval_s
+        poll = await client.get(f"{XAI_BASE_URL}/v1/videos/{urllib.parse.quote(req_id, safe='')}", headers=hdrs)
+        if poll.status_code == 202:
+            continue
+        poll.raise_for_status()
+        st = poll.json()
+        status = str(st.get("status") or "").lower()
+        if status in ("failed", "error", "cancelled", "expired"):
+            raise RuntimeError(f"xai_video_failed:{status}")
+        video_url = (st.get("video") or {}).get("url") or st.get("url")
+        if video_url:
+            break
+    if not video_url:
+        raise RuntimeError("xai_video_timeout")
+    raw = await _download_verified_bytes(
+        client, str(video_url), max_bytes=MAX_VIDEO_BYTES, validate_dns=validate_dns
+    )
+    return raw, "video/mp4", used_model, req_id
+
+
+async def _generate_gemini(
+    client: httpx.AsyncClient,
+    *,
+    api_key: str,
+    slot: MediaSlot,
+    prompt: str,
+    aspect_ratio: str,
+    duration_s: int,
+    model: str | None,
+    validate_dns: bool,
+    poll_interval_s: float,
+    max_poll_s: float,
+) -> tuple[bytes, str, str, str]:
+    """Generate image (Imagen) or video (Veo) through ``generativelanguage.googleapis.com``."""
+    hdrs = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    if slot == "image":
+        used_model = model or DEFAULT_GEMINI_IMAGE_MODEL
+        r = await client.post(
+            f"{GEMINI_BASE_URL}/v1beta/models/{urllib.parse.quote(used_model, safe='')}:predict",
+            headers=hdrs,
+            json={
+                "instances": [{"prompt": prompt}],
+                "parameters": {"sampleCount": 1, "aspectRatio": aspect_ratio},
+            },
+        )
+        r.raise_for_status()
+        preds = r.json().get("predictions") or []
+        if not preds or not preds[0].get("bytesBase64Encoded"):
+            raise RuntimeError("gemini_empty_image_response")
+        raw = base64.b64decode(preds[0]["bytesBase64Encoded"])
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError("media_too_large")
+        return raw, "image/png", used_model, ""
+
+    used_model = model or DEFAULT_GEMINI_VIDEO_MODEL
+    sub = await client.post(
+        f"{GEMINI_BASE_URL}/v1beta/models/{urllib.parse.quote(used_model, safe='')}:predictLongRunning",
+        headers=hdrs,
+        json={
+            "instances": [{"prompt": prompt}],
+            "parameters": {"aspectRatio": aspect_ratio, "durationSeconds": max(4, min(8, int(duration_s)))},
+        },
+    )
+    sub.raise_for_status()
+    op_name = str(sub.json().get("name") or "")
+    if not op_name or ".." in op_name or "://" in op_name:
+        raise RuntimeError("gemini_invalid_operation_name")
+    op_path = op_name.lstrip("/")
+    waited = 0.0
+    video_uri: str | None = None
+    while waited < max_poll_s:
+        await asyncio.sleep(poll_interval_s)
+        waited += poll_interval_s
+        poll = await client.get(f"{GEMINI_BASE_URL}/v1beta/{op_path}", headers={"x-goog-api-key": api_key})
+        poll.raise_for_status()
+        pdata = poll.json()
+        if not pdata.get("done"):
+            continue
+        if pdata.get("error"):
+            raise RuntimeError(f"gemini_video_error:{pdata['error']}")
+        samples = (
+            pdata.get("response", {})
+            .get("generateVideoResponse", {})
+            .get("generatedSamples", [])
+        )
+        if samples:
+            video_uri = (samples[0].get("video") or {}).get("uri")
+        break
+    if not video_uri:
+        raise RuntimeError("gemini_video_timeout")
+    raw = await _download_verified_bytes(
+        client,
+        str(video_uri),
+        max_bytes=MAX_VIDEO_BYTES,
+        headers={"x-goog-api-key": api_key},
+        validate_dns=validate_dns,
+    )
+    return raw, "video/mp4", used_model, op_name
+
+
+def register_media_proxy_routes(
+    app: Any,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    validate_dns: bool = True,
+    poll_interval_s: float = 3.0,
+    max_poll_s: float = 240.0,
+) -> None:
+    """Register owner-only ``GET /api/media/providers`` and ``POST /api/media/generate`` on *app*."""
+
+    @app.get("/api/media/providers")
+    async def api_media_providers() -> JSONResponse:
+        return JSONResponse(media_providers_snapshot(), headers=_NO_STORE)
+
+    @app.post("/api/media/generate", response_model=None)
+    async def api_media_generate(request: Request) -> Response:
+        raw_body = await _read_capped(request, BODY_CAP)
+        if raw_body is None:
+            _audit(request, allowed=False, reason="media generate refused: too_large", tool_input={})
+            return JSONResponse(
+                status_code=413,
+                content={"error": "too_large", "detail": f"Request body exceeds {BODY_CAP} bytes."},
+                headers=_NO_STORE,
+            )
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_json", "detail": "Request body must be a JSON object."},
+                headers=_NO_STORE,
+            )
+        if not isinstance(payload, dict):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_body", "detail": "Request body must be a JSON object."},
+                headers=_NO_STORE,
+            )
+
+        provider = str(payload.get("provider") or "auto").strip().lower()
+        slot = str(payload.get("slot") or "").strip().lower()
+        prompt = str(payload.get("prompt") or "").strip()
+        aspect_ratio = str(payload.get("aspect_ratio") or "16:9").strip()
+        raw_dur = payload.get("duration_s", 5)
+        model = str(payload["model"]).strip() if payload.get("model") else None
+
+        if provider not in ALLOWED_PROVIDERS:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_provider", "detail": f"Unsupported provider: {provider!r}"},
+                headers=_NO_STORE,
+            )
+        if slot not in ALLOWED_SLOTS:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_slot", "detail": "slot must be 'image' or 'video'."},
+                headers=_NO_STORE,
+            )
+        if not prompt or len(prompt) > MAX_PROMPT_CHARS:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_prompt", "detail": f"prompt must be 1..{MAX_PROMPT_CHARS} chars."},
+                headers=_NO_STORE,
+            )
+        if aspect_ratio not in ALLOWED_ASPECT_RATIOS:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_aspect_ratio", "detail": "aspect_ratio must be 16:9, 9:16, or 1:1."},
+                headers=_NO_STORE,
+            )
+        try:
+            duration_s = int(round(float(raw_dur)))
+        except (TypeError, ValueError):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_duration", "detail": "duration_s must be numeric."},
+                headers=_NO_STORE,
+            )
+        if model is not None and (len(model) > 120 or any(c in model for c in "/\\ \r\n\t?")):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "invalid_model", "detail": "model must be a plain identifier."},
+                headers=_NO_STORE,
+            )
+
+        # Resolve target provider + credential (OAuth wins over API key for xAI)
+        chosen_provider = provider
+        secret: str | None = None
+        auth_source = "none"
+        if provider == "auto":
+            secret, auth_source = _resolve_xai_auth()
+            if secret:
+                chosen_provider = "xai"
+            else:
+                g_secret, g_auth = _resolve_gemini_auth()
+                if g_secret:
+                    chosen_provider = "gemini"
+                    secret, auth_source = g_secret, g_auth
+                else:
+                    chosen_provider = "xai"
+        elif provider == "xai":
+            secret, auth_source = _resolve_xai_auth()
+        elif provider == "gemini":
+            secret, auth_source = _resolve_gemini_auth()
+
+        if not secret:
+            err_code = "xai_oauth_expired" if auth_source == "oauth_expired" else "provider_not_configured"
+            detail = (
+                "xAI OAuth session expired and refresh failed — sign in again via Beacon (Config → Models) or `oara` CLI."
+                if auth_source == "oauth_expired"
+                else f"No active credential configured in Prometheus for media provider '{chosen_provider}'."
+            )
+            _audit(
+                request,
+                allowed=False,
+                reason=f"media generate unavailable: {err_code}",
+                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source},
+            )
+            return JSONResponse(
+                status_code=503,
+                content={"error": err_code, "provider": chosen_provider, "auth_source": auth_source, "detail": detail},
+                headers=_NO_STORE,
+            )
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0), transport=transport) as client:
+                if chosen_provider == "xai":
+                    raw, ctype, used_model, job_id = await _generate_xai(
+                        client,
+                        token=secret,
+                        slot=slot,  # type: ignore[arg-type]
+                        prompt=prompt,
+                        aspect_ratio=aspect_ratio,
+                        duration_s=duration_s,
+                        model=model,
+                        validate_dns=validate_dns,
+                        poll_interval_s=poll_interval_s,
+                        max_poll_s=max_poll_s,
+                    )
+                else:
+                    raw, ctype, used_model, job_id = await _generate_gemini(
+                        client,
+                        api_key=secret,
+                        slot=slot,  # type: ignore[arg-type]
+                        prompt=prompt,
+                        aspect_ratio=aspect_ratio,
+                        duration_s=duration_s,
+                        model=model,
+                        validate_dns=validate_dns,
+                        poll_interval_s=poll_interval_s,
+                        max_poll_s=max_poll_s,
+                    )
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            body_snip = _scrub_secret((exc.response.text or "")[:300], secret)
+            _audit(
+                request,
+                allowed=False,
+                reason=f"media generate upstream HTTP {status}",
+                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source, "upstream_status": status},
+            )
+            return JSONResponse(
+                status_code=502 if status >= 500 else status,
+                content={
+                    "error": "upstream_refused",
+                    "provider": chosen_provider,
+                    "auth_source": auth_source,
+                    "upstream_status": status,
+                    "detail": body_snip or f"Upstream returned HTTP {status}",
+                },
+                headers=_NO_STORE,
+            )
+        except ValueError as exc:
+            code = str(exc)
+            _audit(
+                request,
+                allowed=False,
+                reason=f"media generate refused: {code}",
+                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source},
+            )
+            return JSONResponse(
+                status_code=502,
+                content={"error": code, "provider": chosen_provider, "detail": f"Upstream media response rejected ({code})."},
+                headers=_NO_STORE,
+            )
+        except Exception as exc:  # noqa: BLE001
+            detail = _scrub_secret(str(exc)[:300], secret)
+            _audit(
+                request,
+                allowed=False,
+                reason="media generate failed",
+                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source},
+            )
+            return JSONResponse(
+                status_code=502,
+                content={"error": "upstream_error", "provider": chosen_provider, "auth_source": auth_source, "detail": detail},
+                headers=_NO_STORE,
+            )
+
+        _audit(
+            request,
+            allowed=True,
+            reason=f"media generated via {chosen_provider} ({auth_source})",
+            tool_input={
+                "provider": chosen_provider,
+                "slot": slot,
+                "auth_source": auth_source,
+                "model": used_model,
+                "bytes": len(raw),
+            },
+        )
+        headers = {
+            **_NO_STORE,
+            "X-Prometheus-Media-Provider": chosen_provider,
+            "X-Prometheus-Media-Model": used_model,
+            "X-Prometheus-Media-Auth-Source": auth_source,
+            "X-Prometheus-Media-Job-Id": job_id,
+        }
+        return Response(content=raw, media_type=ctype, headers=headers)

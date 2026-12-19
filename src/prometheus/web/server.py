@@ -8654,6 +8654,13 @@ def create_app(
 
     register_speech_backends_routes(app)
 
+    # Owner-only media generation proxy (/api/media/providers, /api/media/generate):
+    # lets local companion apps (e.g. OAra Studio) generate images/video through Prometheus's
+    # xAI OAuth subscription or provider API keys without ever reading credential files.
+    from prometheus.web.media_proxy_routes import register_media_proxy_routes
+
+    register_media_proxy_routes(app)
+
     # ── Voice events: wake / PTT envelopes from the OAra Voice front ends (Phase 1) ────
     # One door for every node; the origin comes from the credential (permissions/origins.py).
     from prometheus.web.voice_events import register_voice_event_route
