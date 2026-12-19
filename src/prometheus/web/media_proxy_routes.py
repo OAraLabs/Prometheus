@@ -46,7 +46,8 @@ MAX_VIDEO_BYTES = 128 * 1024 * 1024
 MAX_PROMPT_CHARS = 4_000
 
 XAI_BASE_URL = "https://api.x.ai"
-GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
+GEMINI_API_HOST = "generativelanguage.googleapis.com"
+GEMINI_BASE_URL = f"https://{GEMINI_API_HOST}"
 
 DEFAULT_XAI_IMAGE_MODEL = "grok-imagine-image"
 DEFAULT_XAI_VIDEO_MODEL = "grok-imagine-video"
@@ -86,41 +87,62 @@ def _scrub_secret(text: str, secret: str | None) -> str:
     return out
 
 
-def _is_safe_public_https_url(raw_url: str, *, resolve_dns: bool = True) -> bool:
-    """Validate an upstream-returned media download URL: HTTPS only, non-private host."""
+def _safe_target_ips(raw_url: str, *, resolve_dns: bool = True) -> list[str] | None:
+    """Validate an upstream-returned media URL and return the addresses it may be fetched from.
+
+    ``None`` means the URL is unsafe (not HTTPS, userinfo, a local name, or any resolved
+    address that is not global). Otherwise the list holds the validated addresses: one
+    entry for an IP-literal host, every resolved address when ``resolve_dns`` is on, and
+    an empty list when the host is a name and resolution is off (tests only).
+    """
     try:
         u = urllib.parse.urlparse(raw_url.strip())
+        _ = u.port  # raises ValueError on a malformed port
     except Exception:
-        return False
+        return None
     if u.scheme != "https" or not u.hostname or u.username or u.password:
-        return False
+        return None
     host = u.hostname.strip().lower().rstrip(".")
     if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
-        return False
+        return None
     try:
         ip = ipaddress.ip_address(host.strip("[]"))
-        return ip.is_global
+        return [str(ip)] if ip.is_global else None
     except ValueError:
         pass
     if not resolve_dns:
-        return True
+        return []
     try:
         infos = socket.getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
     except OSError:
-        return False
+        return None
     if not infos:
-        return False
+        return None
+    out: list[str] = []
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
-            return False
+            return None
         try:
             ip = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
         except ValueError:
-            return False
+            return None
         if not ip.is_global:
-            return False
-    return True
+            return None
+        if str(ip) not in out:
+            out.append(str(ip))
+    return out
+
+
+def _is_safe_public_https_url(raw_url: str, *, resolve_dns: bool = True) -> bool:
+    """Validate an upstream-returned media download URL: HTTPS only, non-private host."""
+    return _safe_target_ips(raw_url, resolve_dns=resolve_dns) is not None
+
+
+def _origin(raw_url: str) -> tuple[str, str, int]:
+    u = urllib.parse.urlparse(raw_url.strip())
+    host = (u.hostname or "").lower().rstrip(".")
+    return (u.scheme.lower(), host, u.port or (443 if u.scheme.lower() == "https" else 80))
 
 
 def _audit(request: Request, *, allowed: bool, reason: str, tool_input: dict[str, Any]) -> None:
@@ -229,15 +251,58 @@ async def _download_verified_bytes(
     url: str,
     *,
     max_bytes: int,
-    headers: dict[str, str] | None = None,
+    auth_headers: dict[str, str] | None = None,
+    auth_host: str | None = None,
     validate_dns: bool = True,
 ) -> bytes:
-    """Download media bytes from a verified public HTTPS URL with strict size + redirect guards."""
+    """Download media bytes from a verified public HTTPS URL with strict size + redirect guards.
+
+    Credentials: ``auth_headers`` are sent only while the hop is on ``https://<auth_host>``
+    (exact host, port 443) and the chain has not left the first URL's origin. A first URL
+    on any other host gets no credential, and once a redirect crosses origins the
+    credential is dropped for the rest of the chain, even if a later hop comes back.
+
+    DNS pinning: with ``validate_dns`` on, each hop connects to an address that passed the
+    global-IP check (the first one ``getaddrinfo`` returned), while the ``Host`` header and
+    TLS SNI/certificate check still use the hostname. So httpx never resolves the name a
+    second time and a rebinding answer between check and connect cannot reach a private
+    address. Behind an HTTP(S) proxy httpcore verifies the certificate against the pinned
+    address instead, so the download fails closed there rather than going unpinned.
+    """
     cur_url = url
+    first_origin = _origin(url)
+    send_auth = bool(auth_headers) and bool(auth_host)
     for _ in range(4):
-        if not _is_safe_public_https_url(cur_url, resolve_dns=validate_dns):
+        ips = _safe_target_ips(cur_url, resolve_dns=validate_dns)
+        if ips is None:
             raise ValueError("unsafe_media_url")
-        async with client.stream("GET", cur_url, headers=headers, follow_redirects=False) as resp:
+        origin = _origin(cur_url)
+        if origin != first_origin or origin != ("https", (auth_host or "").lower(), 443):
+            send_auth = False
+        hop_headers: dict[str, str] = dict(auth_headers or {}) if send_auth else {}
+        req_url = cur_url
+        extensions: dict[str, Any] | None = None
+        u = urllib.parse.urlparse(cur_url.strip())
+        host = (u.hostname or "").lower().rstrip(".")
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            host_is_literal = True
+        except ValueError:
+            host_is_literal = False
+        if validate_dns and ips and not host_is_literal:
+            pin = ipaddress.ip_address(ips[0])
+            pin_host = f"[{pin}]" if pin.version == 6 else str(pin)
+            netloc = f"{pin_host}:{u.port}" if u.port else pin_host
+            req_url = urllib.parse.urlunparse(u._replace(netloc=netloc))
+            hop_headers["Host"] = f"{host}:{u.port}" if u.port else host
+            # The pool keys connections by address; close each pinned connection so a
+            # later hop to another host on the same IP never reuses a TLS session that
+            # was verified for this host.
+            hop_headers["Connection"] = "close"
+            extensions = {"sni_hostname": host}
+        async with client.stream(
+            "GET", req_url, headers=hop_headers, extensions=extensions, follow_redirects=False
+        ) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location") or ""
                 cur_url = urllib.parse.urljoin(cur_url, loc)
@@ -407,7 +472,8 @@ async def _generate_gemini(
         client,
         str(video_uri),
         max_bytes=MAX_VIDEO_BYTES,
-        headers={"x-goog-api-key": api_key},
+        auth_headers={"x-goog-api-key": api_key},
+        auth_host=GEMINI_API_HOST,
         validate_dns=validate_dns,
     )
     return raw, "video/mp4", used_model, op_name

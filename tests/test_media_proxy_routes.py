@@ -209,3 +209,119 @@ def test_url_and_secret_guards() -> None:
     assert _sniff_image_mime(b"\xff\xd8\xff\xe0\x00\x10JFIF") == "image/jpeg"
     assert _sniff_image_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
     assert _sniff_image_mime(b"\x89PNG\r\n\x1a\n") == "image/png"
+
+
+# --- #1098 review: the Gemini key stays on the Gemini API host -------------------
+
+_GEMINI_KEY = "AIzaTEST-gemini-key-0123456789"
+_GEMINI_FILE = "https://generativelanguage.googleapis.com/v1beta/files/vid123:download?alt=media"
+
+
+def _gemini_video_handler(seen: list[tuple[str, str | None]], *, video_uri: str, hops: dict[str, httpx.Response]) -> Any:
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        seen.append((url, req.headers.get("x-goog-api-key")))
+        if req.url.path.endswith(":predictLongRunning"):
+            return httpx.Response(200, json={"name": "operations/op-1"})
+        if req.url.path == "/v1beta/operations/op-1":
+            return httpx.Response(
+                200,
+                json={
+                    "done": True,
+                    "response": {"generateVideoResponse": {"generatedSamples": [{"video": {"uri": video_uri}}]}},
+                },
+            )
+        if url in hops:
+            return hops[url]
+        return httpx.Response(404)
+
+    return handler
+
+
+def _post_gemini_video(handler: Any, monkeypatch: pytest.MonkeyPatch) -> httpx.Response:
+    monkeypatch.setenv("GEMINI_API_KEY", _GEMINI_KEY)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    client = TestClient(_make_app(handler, validate_dns=False))
+    return client.post("/api/media/generate", json={"provider": "gemini", "slot": "video", "prompt": "waves"})
+
+
+def test_gemini_key_sent_on_api_host_and_dropped_on_cross_origin_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    mp4 = b"\x00\x00\x00\x18ftypmp42gemini"
+    cdn = "https://video-cdn.example.net/blob/vid123.mp4"
+    seen: list[tuple[str, str | None]] = []
+    handler = _gemini_video_handler(
+        seen,
+        video_uri=_GEMINI_FILE,
+        hops={_GEMINI_FILE: httpx.Response(302, headers={"location": cdn}), cdn: httpx.Response(200, content=mp4)},
+    )
+    resp = _post_gemini_video(handler, monkeypatch)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.content == mp4
+    by_url = dict(seen)
+    assert by_url[_GEMINI_FILE] == _GEMINI_KEY  # first hop, on the API host
+    assert cdn in by_url and by_url[cdn] is None  # cross-origin hop: no key header at all
+
+
+def test_gemini_key_never_sent_when_video_uri_is_off_the_api_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    other = "https://storage.example.com/vid123.mp4"
+    seen: list[tuple[str, str | None]] = []
+    handler = _gemini_video_handler(seen, video_uri=other, hops={other: httpx.Response(200, content=b"vid")})
+    resp = _post_gemini_video(handler, monkeypatch)
+
+    assert resp.status_code == 200, resp.text
+    assert dict(seen)[other] is None
+
+
+def test_gemini_key_stays_dropped_when_a_redirect_comes_back_to_the_api_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    bounce = "https://bounce.example.org/r"
+    back = "https://generativelanguage.googleapis.com/v1beta/files/vid123:final"
+    seen: list[tuple[str, str | None]] = []
+    handler = _gemini_video_handler(
+        seen,
+        video_uri=_GEMINI_FILE,
+        hops={
+            _GEMINI_FILE: httpx.Response(302, headers={"location": bounce}),
+            bounce: httpx.Response(302, headers={"location": back}),
+            back: httpx.Response(200, content=b"vid"),
+        },
+    )
+    resp = _post_gemini_video(handler, monkeypatch)
+
+    assert resp.status_code == 200, resp.text
+    by_url = dict(seen)
+    assert by_url[_GEMINI_FILE] == _GEMINI_KEY
+    assert by_url[bounce] is None
+    assert by_url[back] is None
+
+
+def test_download_pins_the_validated_address_and_keeps_host_and_sni(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from prometheus.web import media_proxy_routes as mpr
+
+    answers = iter(["93.184.216.34", "127.0.0.1", "127.0.0.1"])
+    lookups: list[str] = []
+
+    def fake_getaddrinfo(host: str, port: Any, *a: Any, **k: Any) -> list[Any]:
+        lookups.append(host)
+        return [(2, 1, 6, "", (next(answers), port))]
+
+    monkeypatch.setattr(mpr.socket, "getaddrinfo", fake_getaddrinfo)
+    reqs: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        reqs.append(req)
+        return httpx.Response(200, content=b"pinned")
+
+    async def run() -> bytes:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+            return await mpr._download_verified_bytes(c, "https://cdn.example.net/v.mp4", max_bytes=1024)
+
+    assert asyncio.run(run()) == b"pinned"
+    assert lookups == ["cdn.example.net"]  # resolved once, by us; a rebinding answer never gets used
+    (req,) = reqs
+    assert req.url.host == "93.184.216.34"
+    assert req.headers["host"] == "cdn.example.net"
+    assert req.extensions.get("sni_hostname") == "cdn.example.net"
+    assert req.headers["connection"] == "close"  # no cross-host reuse of the pinned connection
