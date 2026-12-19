@@ -93,6 +93,7 @@ KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
     "limits",
     "extra_critical",
     "routines",
+    "watch_folders",
 })
 
 #: Forbidden manifest keys that would attempt to weaken or replace the security gate's critical list.
@@ -148,6 +149,24 @@ class BotRoutineSpec:
     schedule: str
     prompt: str
     enabled: bool = True
+
+
+MAX_BOT_WATCH_FOLDERS: int = 16
+MIN_WATCH_COOLDOWN_SECONDS: int = 10
+MAX_WATCH_COOLDOWN_SECONDS: int = 86400
+DEFAULT_WATCH_COOLDOWN_SECONDS: int = 60
+
+
+@dataclass(frozen=True)
+class BotWatchFolderSpec:
+    """One local folder file-drop trigger belonging to an ``internal`` bot."""
+
+    id: str
+    path: str
+    prompt: str
+    glob: str = "*"
+    enabled: bool = True
+    cooldown_seconds: int = DEFAULT_WATCH_COOLDOWN_SECONDS
 
 
 @dataclass(frozen=True)
@@ -230,6 +249,7 @@ class BotManifest:
     mcp_tools: tuple[str, ...] = ()
     skills: tuple[str, ...] = ()
     routines: tuple[BotRoutineSpec, ...] = ()
+    watch_folders: tuple[BotWatchFolderSpec, ...] = ()
     limits: BotLimits = field(default_factory=BotLimits)
     extra_critical: BotExtraCritical = field(default_factory=BotExtraCritical)
     enabled: bool = True
@@ -934,6 +954,208 @@ def _parse_routines(raw: Any) -> tuple[BotRoutineSpec, ...]:
     return tuple(out)
 
 
+def _validate_watch_folder_path(
+    raw_path: Any,
+    *,
+    bot_id: str,
+    config: Mapping[str, Any] | None = None,
+) -> str:
+    """Validate a local watch-folder path, refusing sensitive roots, denied paths, and symlinks."""
+    from prometheus.config.paths import config_dir_path, data_dir_path
+    from prometheus.config.shipped_defaults import resolve_denied_paths
+    from prometheus.permissions.checker import _ALWAYS_DENIED_PATHS
+    from prometheus.security.path_guard import (
+        denied_entry_matches,
+        denying_entry,
+        file_identity,
+        fold_component,
+        volume_folds_case,
+    )
+
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise BotManifestError("watch_folders path must be a non-empty path string")
+    text = raw_path.strip()
+    if "\x00" in text:
+        raise BotManifestError("watch_folders path may not contain NUL bytes")
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        raise BotManifestError("watch_folders path must be an absolute path (or start with ~)")
+    if candidate.is_symlink():
+        raise BotManifestError(f"watch_folders path may not be a symlink: {candidate}")
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise BotManifestError(f"watch_folders path is invalid: {exc}") from exc
+
+    def _same_path(a: Path, b: Path) -> bool:
+        if a == b:
+            return True
+        # Compare inode identity when both exist (catches macOS /System/Volumes/Data firmlinks & APFS case-folding).
+        id_a = file_identity(a)
+        id_b = file_identity(b)
+        if id_a is not None and id_b is not None and id_a == id_b:
+            return True
+        if volume_folds_case(b.parent if b.parent != b else b):
+            if tuple(fold_component(p) for p in a.parts) == tuple(fold_component(p) for p in b.parts):
+                return True
+        # Also normalize macOS firmlink prefix (case-folded) when comparing non-existent paths.
+        def _strip_firmlink(p: Path) -> tuple[str, ...]:
+            if len(p.parts) >= 4 and tuple(fold_component(x) for x in p.parts[:4]) == (
+                "/",
+                "system",
+                "volumes",
+                "data",
+            ):
+                return p.parts[4:]
+            return p.parts[1:]
+
+        parts_a = _strip_firmlink(a)
+        parts_b = _strip_firmlink(b)
+        if volume_folds_case(b.parent if b.parent != b else b):
+            return tuple(fold_component(p) for p in parts_a) == tuple(fold_component(p) for p in parts_b)
+        return parts_a == parts_b
+
+    home = Path.home().resolve()
+    if resolved == Path(resolved.anchor) or _same_path(resolved, home):
+        raise BotManifestError(f"watch_folders path may not be {resolved}")
+
+    try:
+        data_root = data_dir_path().expanduser().resolve()
+    except (OSError, RuntimeError):
+        data_root = None
+    if data_root is not None and denying_entry(resolved, [str(data_root)]) is not None:
+        raise BotManifestError(
+            f"watch_folders path may not target Prometheus's shared data directory ({resolved})"
+        )
+
+    config_roots: list[Path] = [(home / ".prometheus").resolve()]
+    try:
+        cfg_root = config_dir_path().expanduser().resolve()
+        if cfg_root not in config_roots:
+            config_roots.append(cfg_root)
+    except (OSError, RuntimeError):
+        pass
+    for state_root in config_roots:
+        if denying_entry(resolved, [str(state_root)]) is not None:
+            own_bot_dir = (state_root / "bots" / bot_id).resolve()
+            under_own_bot = (
+                denying_entry(resolved, [str(own_bot_dir)]) is not None
+                and not _same_path(resolved, own_bot_dir)
+            )
+            if not under_own_bot:
+                raise BotManifestError(
+                    f"watch_folders under Prometheus state must reside inside the bot's own workspace ({own_bot_dir}/<subdir>)"
+                )
+
+    forbidden_entries = {str((home / rel).resolve()): rel for rel in _FORBIDDEN_WORKSPACE_SUBTREES}
+    sensitive_hit = denying_entry(resolved, forbidden_entries)
+    if sensitive_hit is not None:
+        raise BotManifestError(f"watch_folders path may not reside in sensitive directory {sensitive_hit}")
+
+    security_cfg: dict[str, Any] = {}
+    if isinstance(config, Mapping):
+        raw_sec = config.get("security")
+        if isinstance(raw_sec, Mapping):
+            security_cfg = dict(raw_sec)
+    raw_entries = [*_ALWAYS_DENIED_PATHS, *resolve_denied_paths(security_cfg)]
+    resolved_str = str(resolved)
+    for raw in raw_entries:
+        if denied_entry_matches(resolved_str, raw):
+            raise BotManifestError(f"watch_folders path refused: {resolved} is under denied path {raw}")
+    entries: dict[str, str] = {}
+    for raw in raw_entries:
+        entries.setdefault(str(Path(raw).expanduser()), raw)
+    hit = denying_entry(resolved, entries)
+    if hit is not None:
+        raise BotManifestError(
+            f"watch_folders path refused: {resolved} is under denied path {entries[hit]}"
+        )
+    return str(resolved)
+
+
+def _parse_watch_folders(
+    raw: Any,
+    *,
+    bot_id: str,
+    exposure: ExposureMode,
+    config: Mapping[str, Any] | None = None,
+) -> tuple[BotWatchFolderSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise BotManifestError("watch_folders must be a list")
+    if not raw:
+        return ()
+    if exposure != "internal":
+        raise BotManifestError("internet-facing bots cannot declare watch_folders")
+    if len(raw) > MAX_BOT_WATCH_FOLDERS:
+        raise BotManifestError(f"watch_folders may contain at most {MAX_BOT_WATCH_FOLDERS} entries")
+    out: list[BotWatchFolderSpec] = []
+    seen_ids: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise BotManifestError(f"watch_folders[{i}] must be a mapping")
+        wid = item.get("id")
+        if not isinstance(wid, str) or not BOT_ID_PATTERN.fullmatch(wid.strip()):
+            raise BotManifestError(f"watch_folders[{i}].id must be a valid slug")
+        wid = wid.strip()
+        if wid in seen_ids:
+            raise BotManifestError(f"duplicate watch_folders id {wid!r}")
+        seen_ids.add(wid)
+        resolved_path = _validate_watch_folder_path(item.get("path"), bot_id=bot_id, config=config)
+        raw_glob = item.get("glob", "*")
+        if raw_glob is None or raw_glob == "":
+            glob_clean = "*"
+        elif isinstance(raw_glob, str):
+            glob_clean = raw_glob.strip()
+            if (
+                not glob_clean
+                or len(glob_clean) > 128
+                or "/" in glob_clean
+                or "\\" in glob_clean
+                or ".." in glob_clean
+                or any(ord(c) < 32 or ord(c) == 127 for c in glob_clean)
+            ):
+                raise BotManifestError(
+                    f"watch_folders[{i}].glob must be a filename-only pattern without path separators"
+                )
+        else:
+            raise BotManifestError(f"watch_folders[{i}].glob must be a string")
+        prompt = item.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise BotManifestError(f"watch_folders[{i}].prompt must be a non-empty string")
+        if len(prompt.strip()) > 4000:
+            raise BotManifestError(f"watch_folders[{i}].prompt exceeds 4000 characters")
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise BotManifestError(f"watch_folders[{i}].enabled must be a boolean")
+        raw_cd = item.get("cooldown_seconds", DEFAULT_WATCH_COOLDOWN_SECONDS)
+        if raw_cd is None:
+            cooldown = DEFAULT_WATCH_COOLDOWN_SECONDS
+        elif (
+            isinstance(raw_cd, int)
+            and not isinstance(raw_cd, bool)
+            and MIN_WATCH_COOLDOWN_SECONDS <= raw_cd <= MAX_WATCH_COOLDOWN_SECONDS
+        ):
+            cooldown = raw_cd
+        else:
+            raise BotManifestError(
+                f"watch_folders[{i}].cooldown_seconds must be an integer between "
+                f"{MIN_WATCH_COOLDOWN_SECONDS} and {MAX_WATCH_COOLDOWN_SECONDS}"
+            )
+        out.append(
+            BotWatchFolderSpec(
+                id=wid,
+                path=resolved_path,
+                prompt=prompt.strip(),
+                glob=glob_clean,
+                enabled=enabled,
+                cooldown_seconds=cooldown,
+            )
+        )
+    return tuple(out)
+
+
 def _parse_group(raw: Any) -> str | None:
     if raw is None:
         return None
@@ -1148,6 +1370,18 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
             }
             for r in manifest.routines
         ]
+    if manifest.watch_folders:
+        doc["watch_folders"] = [
+            {
+                "id": w.id,
+                "path": w.path,
+                "glob": w.glob,
+                "prompt": w.prompt,
+                "enabled": w.enabled,
+                "cooldown_seconds": w.cooldown_seconds,
+            }
+            for w in manifest.watch_folders
+        ]
     return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
 
 
@@ -1331,6 +1565,12 @@ def parse_bot_manifest(
     limits = _parse_limits(data.get("limits"))
     extra_critical = _parse_extra_critical(data.get("extra_critical"))
     routines = _parse_routines(data.get("routines"))
+    watch_folders = _parse_watch_folders(
+        data.get("watch_folders"),
+        bot_id=bot_id,
+        exposure=exposure,
+        config=config,
+    )
 
     enabled = data.get("enabled", True)
     if not isinstance(enabled, bool):
@@ -1354,6 +1594,7 @@ def parse_bot_manifest(
         mcp_tools=mcp_tools,
         skills=skills,
         routines=routines,
+        watch_folders=watch_folders,
         limits=limits,
         extra_critical=extra_critical,
         enabled=enabled,
