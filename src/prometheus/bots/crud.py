@@ -394,6 +394,23 @@ def detect_power_widening(
             elif r.enabled and (r.schedule != prev.schedule or r.prompt != prev.prompt):
                 reasons.append(f"enabled routine modified: {r.id!r}")
 
+    old_watches = {w.id: w for w in old.watch_folders}
+    for w in new.watch_folders:
+        prev_w = old_watches.get(w.id)
+        if prev_w is None:
+            if w.enabled:
+                reasons.append(f"enabled watch_folder added: {w.id!r}")
+        else:
+            if not prev_w.enabled and w.enabled:
+                reasons.append(f"watch_folder enabled: {w.id!r}")
+            elif w.enabled and (
+                w.path != prev_w.path
+                or w.glob != prev_w.glob
+                or w.prompt != prev_w.prompt
+                or w.cooldown_seconds < prev_w.cooldown_seconds
+            ):
+                reasons.append(f"enabled watch_folder modified: {w.id!r}")
+
     return reasons
 
 
@@ -537,6 +554,17 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
                 "enabled": r.enabled,
             }
             for r in existing.routines
+        ],
+        "watch_folders": [
+            {
+                "id": w.id,
+                "path": w.path,
+                "glob": w.glob,
+                "prompt": w.prompt,
+                "enabled": w.enabled,
+                "cooldown_seconds": w.cooldown_seconds,
+            }
+            for w in existing.watch_folders
         ],
     }
     for key, value in payload.items():
@@ -757,7 +785,9 @@ def set_bot_enabled(
         )
         if enabled and not existing.enabled:
             reasons = [
-                f"enabling bot {bot_id!r} activates unattended runs and {sum(1 for r in existing.routines if r.enabled)} enabled routine(s)"
+                f"enabling bot {bot_id!r} activates unattended runs, "
+                f"{sum(1 for r in existing.routines if r.enabled)} enabled routine(s), "
+                f"and {sum(1 for w in existing.watch_folders if w.enabled)} enabled watch folder(s)"
             ]
             if confirm_store is not None:
                 try:

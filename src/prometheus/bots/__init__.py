@@ -26,6 +26,13 @@ from prometheus.bots.crud import (
     set_bot_enabled,
     update_bot,
 )
+from prometheus.bots.folder_watch import (
+    BotFolderWatchScheduler,
+    BotWorkspacePathError,
+    format_folder_trigger_prompt,
+    list_bot_workspace_files,
+    read_bot_workspace_file,
+)
 from prometheus.bots.manifest import (
     INTERNET_FACING_ALLOWED_PROFILES,
     INTERNET_FACING_SAFE_TOOLS,
@@ -38,6 +45,7 @@ from prometheus.bots.manifest import (
     BotModelSpec,
     BotPlanNotAllowedError,
     BotRoutineSpec,
+    BotWatchFolderSpec,
     assert_provider_matches_manifest,
     assert_provider_unattended_eligible,
     check_unattended_plan_eligibility,
@@ -69,6 +77,7 @@ __all__ = [
     "BotConfirmTokenStore",
     "BotConfirmationRequiredError",
     "BotExtraCritical",
+    "BotFolderWatchScheduler",
     "BotLimits",
     "BotManifest",
     "BotManifestError",
@@ -85,6 +94,8 @@ __all__ = [
     "BotSpendLedger",
     "BotTurnExecution",
     "BotTurnResult",
+    "BotWatchFolderSpec",
+    "BotWorkspacePathError",
     "INTERNET_FACING_ALLOWED_PROFILES",
     "INTERNET_FACING_SAFE_TOOLS",
     "KNOWN_MANIFEST_KEYS",
@@ -98,6 +109,9 @@ __all__ = [
     "create_bot",
     "default_spend_ledger_path",
     "delete_bot",
+    "format_folder_trigger_prompt",
+    "list_bot_workspace_files",
+    "read_bot_workspace_file",
     "detect_power_widening",
     "load_bot_manifest",
     "parse_bot_manifest",
