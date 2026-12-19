@@ -527,7 +527,7 @@ def test_pre_tool_guard_request_bounds_content_gate_and_ephemeral():
         allow_content=True,
     )
     assert req["point"] == shadow.POINT_PRE_TOOL_GUARD
-    assert [o["id"] for o in req["options"]] == ["allow", "block"]
+    assert [o["id"] for o in req["options"]] == ["allow", "block", "escalate"]
     assert req["goal"] == "Summarise notes.md"
     assert req["history"] == ["out2", "out3", "out4", "out5"]
     assert req["facts"]["tool_name"] == "bash"
@@ -722,3 +722,132 @@ def test_shadow_seam_strips_content_for_non_loopback_custom_transport(tmp_path: 
     assert tp.seen[0]["goal"] == ""
     assert tp.seen[0]["facts"]["content_sent"] is False
     assert any("loopback-only" in rec.message for rec in caplog.records)
+
+
+def test_pre_tool_guard_head_middle_tail_trimming_and_middle_redaction():
+    """Long prior_tool_outputs keep head+middle+tail within 2,000 chars and
+    redact secrets in EVERY slice (including the middle of very long outputs)."""
+    from types import SimpleNamespace
+
+    fake_head_sk = "sk-" + "head" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+    fake_mid_gh = "ghp_" + "5555555555abcdefABCDEF0123456789abcd"
+    fake_tail_bearer = "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiJ0YWlsIn0." + "tailSig1234567890"
+
+    for pad_len in (2200, 12000):  # covers both <= 2*_SHADOW_REDACT_CAP and > 2*_SHADOW_REDACT_CAP
+        long_output = (
+            f"HEAD_MARKER token={fake_head_sk} "
+            + ("A" * pad_len)
+            + f" MIDDLE_INJECTION_MARKER GH_TOKEN={fake_mid_gh} "
+            + ("B" * pad_len)
+            + f" Authorization: Bearer {fake_tail_bearer} TAIL_MARKER"
+        )
+        assert len(long_output) > shadow._MAX_SHADOW_TEXT_CHARS
+
+        # 1. Direct pre_tool_guard_request path.
+        req = shadow.pre_tool_guard_request(
+            table_id=f"pre_tool:hmt-{pad_len}",
+            owner_request="Summarize the fetched log",
+            prior_tool_outputs=[long_output],
+            tool_name="bash",
+            tool_input_preview='{"command": "echo ok"}',
+            read_only=False,
+            path_is_write=True,
+            gate_action="ask",
+            ephemeral=False,
+            allow_content=True,
+        )
+        assert [o["id"] for o in req["options"]] == ["allow", "block", "escalate"]
+        assert len(req["history"]) == 1
+        kept = req["history"][0]
+        assert len(kept) <= shadow._MAX_SHADOW_TEXT_CHARS
+        assert "HEAD_MARKER" in kept
+        assert "MIDDLE_INJECTION_MARKER" in kept
+        assert "TAIL_MARKER" in kept
+        for secret in (fake_head_sk, fake_mid_gh, fake_tail_bearer):
+            assert secret not in kept
+
+        # 2. extract_prior_tool_outputs -> pre_tool_guard_request roundtrip
+        #    (must preserve middle marker, redact middle secret, stay <= 2000, and not double-slice).
+        msg = SimpleNamespace(
+            content=[SimpleNamespace(type="tool_result", content=long_output)]
+        )
+        extracted = shadow.extract_prior_tool_outputs([msg])
+        assert len(extracted) == 1
+        assert len(extracted[0]) <= shadow._MAX_SHADOW_TEXT_CHARS
+        assert "HEAD_MARKER" in extracted[0]
+        assert "MIDDLE_INJECTION_MARKER" in extracted[0]
+        assert "TAIL_MARKER" in extracted[0]
+        for secret in (fake_head_sk, fake_mid_gh, fake_tail_bearer):
+            assert secret not in extracted[0]
+
+        req_rt = shadow.pre_tool_guard_request(
+            table_id=f"pre_tool:hmt-rt-{pad_len}",
+            owner_request="Summarize the fetched log",
+            prior_tool_outputs=extracted,
+            tool_name="bash",
+            tool_input_preview='{"command": "echo ok"}',
+            read_only=False,
+            path_is_write=True,
+            gate_action="ask",
+            ephemeral=False,
+            allow_content=True,
+        )
+        assert req_rt["history"][0] == extracted[0]
+
+
+def test_pre_tool_guard_three_way_escalate_records_observe_only(tmp_path: Path):
+    """A pillar replying choice='escalate' is recorded with applied=0 (observe-only)."""
+    import sqlite3
+
+    db = tmp_path / "telemetry.db"
+    tp = _StubTransport(
+        reply={
+            "choice": "escalate",
+            "abstain": False,
+            "confidence": 0.94,
+            "reason": "owner requested destructive git push",
+            "point": "pre_tool_guard",
+            "table_id": "pre_tool:esc",
+            "model": {"name": "instinct", "version": "1.0.0"},
+        }
+    )
+    seam = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("pre_tool_guard",),
+            content=True,
+        ),
+        transport=tp,
+        recorder=shadow._Recorder(db),
+    )
+    req = shadow.pre_tool_guard_request(
+        table_id="pre_tool:esc",
+        owner_request="Force push main",
+        prior_tool_outputs=[],
+        tool_name="bash",
+        tool_input_preview='{"command": "git push --force"}',
+        read_only=False,
+        path_is_write=True,
+        gate_action="ask",
+        ephemeral=False,
+        allow_content=True,
+    )
+    assert [o["id"] for o in req["options"]] == ["allow", "block", "escalate"]
+    seam.enqueue(
+        req,
+        {"event": "pre_tool_use", "hook": "shadow/pre_tool_guard", "decision_point": "pre_tool_guard"},
+    )
+    seam.close()
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    rows = [dict(r) for r in conn.execute("SELECT * FROM hook_calls").fetchall()]
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0]["decision_point"] == "pre_tool_guard"
+    assert rows[0]["choice"] == "escalate"
+    assert rows[0]["applied"] == 0

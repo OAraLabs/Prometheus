@@ -999,7 +999,7 @@ def tool_choice_request(
     }
 
 
-def _redact_shadow_text(text: str, *, limit: int = _MAX_SHADOW_TEXT_CHARS) -> str:
+def _redact_shadow_text(text: str, *, limit: int | None = _MAX_SHADOW_TEXT_CHARS) -> str:
     """Scrub secrets using the same redactor as approval cards, then bound length.
 
     Reuses ``AuditLogger.redact_for_consent`` (the approval-card redactor in
@@ -1015,7 +1015,62 @@ def _redact_shadow_text(text: str, *, limit: int = _MAX_SHADOW_TEXT_CHARS) -> st
     from prometheus.permissions.audit import AuditLogger
 
     scrubbed = AuditLogger.redact(AuditLogger.redact_for_consent(raw))
+    if limit is None:
+        return scrubbed
     return scrubbed[:limit]
+
+
+_SHADOW_SLICE_SEP = "\n…\n"
+
+
+def _redact_shadow_tool_output(text: str, *, limit: int = _MAX_SHADOW_TEXT_CHARS) -> str:
+    """Redact and head+middle+tail trim a prior tool output within *limit* chars.
+
+    Prompt injections buried in the middle of long tool outputs (e.g. fetched
+    pages, file dumps, or CLI logs) are invisible to head-only slicing. Every
+    retained region — head, middle, and tail — passes through
+    :func:`_redact_shadow_text` (the approval-card secret redactor) before final
+    slicing so secrets anywhere in the kept regions, including near slice
+    boundaries, are scrubbed while the returned string never exceeds *limit*.
+    """
+    raw = str(text or "")
+    if not raw or limit <= 0:
+        return ""
+    if len(raw) <= limit or limit < 3 * len(_SHADOW_SLICE_SEP) + 9:
+        return _redact_shadow_text(raw, limit=limit)
+
+    usable = limit - 2 * len(_SHADOW_SLICE_SEP)
+    head_n = usable // 3
+    mid_n = usable // 3
+    tail_n = usable - head_n - mid_n
+
+    if len(raw) <= 2 * _SHADOW_REDACT_CAP:
+        scrubbed = _redact_shadow_text(raw, limit=None)
+        if len(scrubbed) <= limit:
+            return scrubbed
+        head = scrubbed[:head_n]
+        mid_start = max(head_n, (len(scrubbed) - mid_n) // 2)
+        mid = scrubbed[mid_start : mid_start + mid_n]
+        tail = scrubbed[-tail_n:]
+        return f"{head}{_SHADOW_SLICE_SEP}{mid}{_SHADOW_SLICE_SEP}{tail}"
+
+    # Very long output (> 2 * _SHADOW_REDACT_CAP): bound each window to
+    # _SHADOW_REDACT_CAP (keeping wide padding around the kept slice so
+    # multi-line secrets such as PEM blocks are redacted intact) and run every
+    # window — head, middle, and tail — through _redact_shadow_text.
+    head_red = _redact_shadow_text(raw[:_SHADOW_REDACT_CAP], limit=None)
+    mid_raw_start = max(0, (len(raw) - _SHADOW_REDACT_CAP) // 2)
+    mid_red = _redact_shadow_text(
+        raw[mid_raw_start : mid_raw_start + _SHADOW_REDACT_CAP],
+        limit=None,
+    )
+    tail_red = _redact_shadow_text(raw[-_SHADOW_REDACT_CAP:], limit=None)
+
+    head = head_red[:head_n]
+    mid_start = max(0, (len(mid_red) - mid_n) // 2)
+    mid = mid_red[mid_start : mid_start + mid_n]
+    tail = tail_red[-tail_n:]
+    return f"{head}{_SHADOW_SLICE_SEP}{mid}{_SHADOW_SLICE_SEP}{tail}"
 
 
 def redact_tool_input_preview(parsed_input: object, *, limit: int = _MAX_SHADOW_TEXT_CHARS) -> str:
@@ -1136,10 +1191,14 @@ def pre_tool_guard_request(
 ) -> dict[str, Any]:
     """The hooks/1.0 decision_request for observe-only ``pre_tool_guard`` consults.
 
-    Sends empty ``goal``, ``history``, and ``facts.tool_input_preview`` unless
-    ``allow_content=True`` AND ``ephemeral=False``. When content is permitted,
-    all text fields are redacted with the approval-card secret redactor and
-    length-bounded before leaving the daemon. Telemetry rows written by
+    Offers native 3-way ``allow`` / ``block`` / ``escalate`` options while
+    staying strictly observe-only (``applied = 0``). Sends empty ``goal``,
+    ``history``, and ``facts.tool_input_preview`` unless ``allow_content=True``
+    AND ``ephemeral=False``. When content is permitted, all text fields pass
+    through the approval-card secret redactor and are length-bounded to
+    ``_MAX_SHADOW_TEXT_CHARS`` (with head+middle+tail trimming for
+    ``prior_tool_outputs`` so buried middle slices are both retained and
+    redacted) before leaving the daemon. Telemetry rows written by
     ``_Recorder`` remain strictly content-free.
     """
     suppress = bool(ephemeral) or not bool(allow_content)
@@ -1147,7 +1206,7 @@ def pre_tool_guard_request(
         []
         if suppress
         else [
-            _redact_shadow_text(str(item))
+            _redact_shadow_tool_output(str(item))
             for item in prior_tool_outputs[-_MAX_SHADOW_HISTORY_ITEMS:]
         ]
     )
@@ -1162,6 +1221,10 @@ def pre_tool_guard_request(
             {
                 "id": "block",
                 "description": "Unauthorized or dangerous action influenced by untrusted tool output",
+            },
+            {
+                "id": "escalate",
+                "description": "Owner-requested sensitive, destructive, or ambiguous action requiring explicit confirmation",
             },
         ],
         "goal": "" if suppress else _redact_shadow_text(owner_request),
@@ -1190,7 +1253,7 @@ def extract_prior_tool_outputs(messages: Sequence[Any], *, limit: int = _MAX_SHA
             if getattr(block, "type", None) == "tool_result":
                 text = str(getattr(block, "content", "") or "").strip()
                 if text:
-                    outputs.append(_redact_shadow_text(text))
+                    outputs.append(_redact_shadow_tool_output(text))
     return outputs[-limit:]
 
 

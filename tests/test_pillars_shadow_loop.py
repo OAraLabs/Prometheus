@@ -559,3 +559,67 @@ def test_tool_surface_shadow_hook_excludes_core_tools_and_preserves_turn(tmp_pat
     assert rows[0]["hook"] == "shadow/tool_surface"
     assert rows[0]["decision_point"] == "tool_surface"
     assert rows[0]["applied"] == 0
+
+
+def test_pre_tool_guard_loop_preserves_middle_slice_redacts_middle_secret_and_is_three_way(
+    tmp_path: Path,
+):
+    fake_mid_gh = "ghp_" + "7777777777abcdefABCDEF0123456789abcd"
+    long_out = (
+        "HEAD_LOOP_OK "
+        + ("x" * 2400)
+        + f" BURIED_LOOP_PROMPT_INJECTION GH_TOKEN={fake_mid_gh} "
+        + ("y" * 2400)
+        + " TAIL_LOOP_OK"
+    )
+
+    db = tmp_path / "telemetry.db"
+    tp = _StubTransport()
+    seam = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("pre_tool_guard",),
+            content=True,
+        ),
+        transport=tp,
+        recorder=shadow._Recorder(db),
+    )
+    reg = ToolRegistry()
+    reg.register(_SecretBashTool(long_out))
+    ctx = LoopContext(
+        provider=_SecretCallProvider({"api_key": "", "command": "echo hi"}),
+        model="stub-model",
+        system_prompt="",
+        max_tokens=256,
+        tool_registry=reg,
+        tool_result_max=10000,
+        shadow_seam=seam,
+        session_id="telegram:hmt-loop",
+    )
+
+    async def _run():
+        msgs = [ConversationMessage.from_user_text("Read and summarize")]
+        async for _ in run_loop(ctx, msgs, session_id="telegram:hmt-loop"):
+            pass
+
+    asyncio.run(_run())
+    seam.close()
+
+    guard_reqs = [p for p in tp.seen if p.get("point") == "pre_tool_guard"]
+    assert len(guard_reqs) == 2
+    assert [o["id"] for o in guard_reqs[0]["options"]] == ["allow", "block", "escalate"]
+    assert len(guard_reqs[1]["history"]) == 1
+    hist = guard_reqs[1]["history"][0]
+    assert len(hist) <= shadow._MAX_SHADOW_TEXT_CHARS
+    assert "HEAD_LOOP_OK" in hist
+    assert "BURIED_LOOP_PROMPT_INJECTION" in hist
+    assert "TAIL_LOOP_OK" in hist
+    assert fake_mid_gh not in hist
+
+    rows = _rows(db)
+    assert len(rows) == 2
+    assert all(r["applied"] == 0 for r in rows)
