@@ -437,16 +437,20 @@ def register_bots_routes(
         except Exception:  # noqa: BLE001
             return 0
 
+    async def _withdraw_bot_approvals(bot_id: str, *, why: str) -> list[str]:
+        queue = getattr(app.state, "approval_queue", None)
+        if queue is None or not hasattr(queue, "withdraw_bot"):
+            return []
+        try:
+            return list(await queue.withdraw_bot(bot_id, why=why))
+        except Exception:  # noqa: BLE001 - best-effort withdrawal
+            logger.warning("failed to withdraw pending approvals for bot %s", bot_id, exc_info=True)
+            return []
+
     async def _cancel_and_withdraw_bot(bot_id: str, *, why: str) -> tuple[int, list[str]]:
         runner = getattr(app.state, "bot_runner", None)
         cancelled = runner.cancel_bot(bot_id) if runner is not None and hasattr(runner, "cancel_bot") else 0
-        queue = getattr(app.state, "approval_queue", None)
-        withdrawn: list[str] = []
-        if queue is not None and hasattr(queue, "withdraw_bot"):
-            try:
-                withdrawn = await queue.withdraw_bot(bot_id, why=why)
-            except Exception:  # noqa: BLE001 - best-effort withdrawal
-                logger.warning("failed to withdraw pending approvals for bot %s", bot_id, exc_info=True)
+        withdrawn = await _withdraw_bot_approvals(bot_id, why=why)
         return cancelled, withdrawn
 
     def _roster_payload(*, reload_manifests: bool) -> dict[str, Any]:
@@ -586,6 +590,7 @@ def register_bots_routes(
 
         reg, ledger = _registry_and_ledger(reload_manifests=True)
         cfg = config_provider() or {}
+        access_reductions: list[str] = []
         try:
             manifest, widening = update_bot(
                 reg.bots_dir,
@@ -596,6 +601,7 @@ def register_bots_routes(
                 confirm_store=_get_confirm_store(),
                 config=cfg,
                 env=os.environ,
+                reductions_out=access_reductions,
             )
         except BotNotFoundError as exc:
             return JSONResponse(status_code=404, content={"error": str(exc)})
@@ -607,14 +613,15 @@ def register_bots_routes(
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
         reg.reload(config=cfg, env=os.environ)
-        if (
-            not manifest.enabled
-            or manifest.approval_mode != "ask"
-            or manifest.exposure != "internal"
-        ):
+        if not manifest.enabled or bool(access_reductions):
             await _cancel_and_withdraw_bot(
                 bot_id,
-                why=f"bot {bot_id!r} was updated (disabled or tightened)",
+                why=f"bot {bot_id!r} was updated (disabled or access reduced)",
+            )
+        elif manifest.approval_mode != "ask" or manifest.exposure != "internal":
+            await _withdraw_bot_approvals(
+                bot_id,
+                why=f"bot {bot_id!r} does not allow unattended ask approvals",
             )
         if manifest.routines and manifest.enabled:
             _ensure_scheduler_running()

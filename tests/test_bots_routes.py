@@ -402,3 +402,278 @@ async def test_bots_routes_surface_last_run_after_completed_routine(
         assert rep_failed["last_routine"] == "daily-digest"
     finally:
         ledger.close()
+
+
+def test_update_bot_route_cancels_runs_only_on_disable_or_access_reduction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PUT /api/bots/{id} must not cancel in-flight runs on non-reducing edits (even with default approval_mode=fail)."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from prometheus.bots import BotRegistry, BotSpendLedger, create_bot
+    from prometheus.web.server import create_app
+
+    bots_dir = tmp_path / "bots"
+    bots_dir.mkdir(parents=True)
+    create_bot(
+        bots_dir,
+        {
+            "id": "ops-bot",
+            "name": "Ops Bot",
+            "soul_text": "Operate safely.",
+            "profile": "research",
+            "exposure": "internal",
+            "memory": "read_main",
+            "approval_mode": "fail",
+            "allowed_tools": ["read_file", "web_fetch"],
+            "mcp_tools": ["mcp__gmail__list_messages"],
+            "skills": ["triage"],
+            "model": {"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+            "limits": {"spend_daily_usd": 10.0, "max_turns_per_run": 12},
+            "enabled": True,
+        },
+        config={},
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+
+    api_token = "update-cancel-narrow-token"
+    monkeypatch.setenv("PROMETHEUS_API_TOKEN", api_token)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.setattr("prometheus.web.bots_routes.config_dir_path", lambda: tmp_path)
+
+    cfg = {
+        "web": {"api_token": api_token, "host": "127.0.0.1", "port": 8080},
+        "security": {"workspace_root": [str(tmp_path)]},
+        "model": {"provider": "anthropic", "model": "claude-sonnet-4-6"},
+    }
+    app = create_app(cfg)
+    reg = BotRegistry(bots_dir=bots_dir, config=cfg, env={"ANTHROPIC_API_KEY": "sk-test"})
+    ledger = BotSpendLedger(tmp_path / "data" / "spend.db")
+
+    cancel_calls: list[str] = []
+    withdraw_calls: list[tuple[str, str]] = []
+
+    class _SpyRunner:
+        def cancel_bot(self, bot_id: str) -> int:
+            cancel_calls.append(bot_id)
+            return 1
+
+    class _SpyApprovalQueue:
+        def list_pending(self) -> list[object]:
+            return []
+
+        async def withdraw_bot(self, bot_id: str, *, why: str = "") -> list[str]:
+            withdraw_calls.append((bot_id, why))
+            return []
+
+    app.state.bot_registry = reg
+    app.state.bot_spend_ledger = ledger
+    app.state.bot_runner = _SpyRunner()
+    app.state.approval_queue = _SpyApprovalQueue()
+
+    client = TestClient(app)
+    hdr = {"Authorization": f"Bearer {api_token}"}
+
+    try:
+        # 1. Name/group/tags edit on default approval_mode="fail" must NOT cancel runs,
+        #    while plain approval withdrawal still runs.
+        r1 = client.put(
+            "/api/bots/ops-bot",
+            headers=hdr,
+            json={"name": "Ops Bot Renamed", "group": "ops", "tags": ["daily"]},
+        )
+        assert r1.status_code == 200
+        assert cancel_calls == []
+        assert len(withdraw_calls) == 1
+        assert withdraw_calls[0][0] == "ops-bot"
+
+        # 2. Removing an MCP tool reduces access -> cancels in-flight runs + withdraws approvals.
+        cancel_calls.clear()
+        withdraw_calls.clear()
+        r2 = client.put("/api/bots/ops-bot", headers=hdr, json={"mcp_tools": []})
+        assert r2.status_code == 200
+        assert cancel_calls == ["ops-bot"]
+        assert len(withdraw_calls) == 1
+
+        # 3. Lowering limits.spend_daily_usd reduces access -> cancels in-flight runs.
+        cancel_calls.clear()
+        withdraw_calls.clear()
+        r3 = client.put(
+            "/api/bots/ops-bot",
+            headers=hdr,
+            json={"limits": {"spend_daily_usd": 5.0, "max_turns_per_run": 12}},
+        )
+        assert r3.status_code == 200
+        assert cancel_calls == ["ops-bot"]
+        assert len(withdraw_calls) == 1
+
+        # 4. Tightening memory read_main -> isolated reduces access -> cancels in-flight runs.
+        cancel_calls.clear()
+        withdraw_calls.clear()
+        r4 = client.put("/api/bots/ops-bot", headers=hdr, json={"memory": "isolated"})
+        assert r4.status_code == 200
+        assert cancel_calls == ["ops-bot"]
+        assert len(withdraw_calls) == 1
+
+        # 5. Adding extra_critical rule reduces access -> cancels in-flight runs.
+        cancel_calls.clear()
+        withdraw_calls.clear()
+        r5 = client.put(
+            "/api/bots/ops-bot",
+            headers=hdr,
+            json={"extra_critical": {"tools": ["web_fetch"], "commands": [], "paths": []}},
+        )
+        assert r5.status_code == 200
+        assert cancel_calls == ["ops-bot"]
+        assert len(withdraw_calls) == 1
+
+        # 6. Narrowing allowed_tools reduces access -> cancels in-flight runs.
+        cancel_calls.clear()
+        withdraw_calls.clear()
+        r6 = client.put("/api/bots/ops-bot", headers=hdr, json={"allowed_tools": ["read_file"]})
+        assert r6.status_code == 200
+        assert cancel_calls == ["ops-bot"]
+        assert len(withdraw_calls) == 1
+
+        # 7. Disabling the bot cancels in-flight runs.
+        cancel_calls.clear()
+        withdraw_calls.clear()
+        r7 = client.put("/api/bots/ops-bot", headers=hdr, json={"enabled": False})
+        assert r7.status_code == 200
+        assert cancel_calls == ["ops-bot"]
+        assert len(withdraw_calls) == 1
+
+        # 8. approval_mode="ask": metadata edit neither cancels runs nor withdraws pending approvals,
+        #    while switching ask -> fail does both.
+        create_bot(
+            bots_dir,
+            {
+                "id": "ask-bot",
+                "name": "Ask Bot",
+                "soul_text": "Ask on gated actions.",
+                "profile": "full",
+                "exposure": "internal",
+                "memory": "isolated",
+                "approval_mode": "ask",
+                "model": {"backend": "anthropic", "plan": "api", "model": "claude-sonnet-4-6"},
+                "limits": {"spend_daily_usd": 10.0, "max_turns_per_run": 12},
+                "enabled": True,
+            },
+            config={},
+            env={"ANTHROPIC_API_KEY": "sk-test"},
+        )
+        cancel_calls.clear()
+        withdraw_calls.clear()
+        r8_meta = client.put("/api/bots/ask-bot", headers=hdr, json={"name": "Ask Bot v2"})
+        assert r8_meta.status_code == 200
+        assert cancel_calls == []
+        assert withdraw_calls == []
+
+        # 9. On profile="full" with allowed_tools=[] and mcp_tools=[], setting explicit mcp_tools
+        #    restricts previously unrestricted MCP access -> cancels runs (after confirm for widening).
+        r8_mcp_409 = client.put(
+            "/api/bots/ask-bot",
+            headers=hdr,
+            json={"mcp_tools": ["mcp__gmail__list_messages"]},
+        )
+        if r8_mcp_409.status_code == 409:
+            tok = r8_mcp_409.json()["confirm_token"]
+            r8_mcp = client.put(
+                "/api/bots/ask-bot",
+                headers=hdr,
+                json={"mcp_tools": ["mcp__gmail__list_messages"], "confirm": True, "confirm_token": tok},
+            )
+        else:
+            r8_mcp = r8_mcp_409
+        assert r8_mcp.status_code == 200
+        assert cancel_calls == ["ask-bot"]
+        assert len(withdraw_calls) == 1
+
+        # 10. Tightening approval_mode ask -> fail cancels runs AND withdraws pending approvals.
+        cancel_calls.clear()
+        withdraw_calls.clear()
+        r9_fail = client.put("/api/bots/ask-bot", headers=hdr, json={"approval_mode": "fail"})
+        assert r9_fail.status_code == 200
+        assert cancel_calls == ["ask-bot"]
+        assert len(withdraw_calls) == 1
+    finally:
+        ledger.close()
+
+
+def test_detect_access_reduction_covers_tightening_vs_metadata_edits(tmp_path: Path) -> None:
+    """detect_access_reduction returns [] for metadata/widening edits and reasons for access reductions."""
+    from prometheus.bots import detect_access_reduction, parse_bot_manifest
+
+    def _mk(**overrides: object):
+        raw: dict[str, object] = {
+            "id": "guard-bot",
+            "name": "Guard Bot",
+            "soul": "SOUL.md",
+            "workspace": str((tmp_path / "ws").resolve()),
+            "profile": "research",
+            "exposure": "internal",
+            "memory": "read_main",
+            "approval_mode": "ask",
+            "allowed_tools": ["read_file", "web_fetch"],
+            "mcp_tools": ["mcp__srv__tool_a"],
+            "skills": ["triage"],
+            "extra_critical": {"tools": [], "commands": [], "paths": []},
+            "model": {"backend": "local", "plan": "local"},
+            "limits": {"spend_daily_usd": 10.0, "max_turns_per_run": 15},
+            "enabled": True,
+        }
+        raw.update(overrides)
+        return parse_bot_manifest(raw, enforce_unattended_plan=False)
+
+    base = _mk()
+    # Metadata & widening edits do NOT reduce access.
+    assert detect_access_reduction(base, _mk(name="Renamed", group="ops", tags=["v2"])) == []
+    assert detect_access_reduction(
+        base,
+        _mk(
+            allowed_tools=["read_file", "web_fetch", "grep"],
+            mcp_tools=["mcp__srv__tool_a", "mcp__srv__tool_b"],
+            skills=["triage", "report"],
+            limits={"spend_daily_usd": 20.0, "max_turns_per_run": 25},
+        ),
+    ) == []
+
+    # Widening allowed_tools from explicit list to [] (profile default) is NOT a reduction.
+    assert detect_access_reduction(base, _mk(allowed_tools=[])) == []
+
+    # Access reductions are detected cleanly.
+    assert detect_access_reduction(base, _mk(enabled=False))
+    assert detect_access_reduction(
+        base,
+        _mk(exposure="internet-facing", memory="isolated", approval_mode="fail", mcp_tools=[]),
+    )
+    assert detect_access_reduction(base, _mk(memory="isolated"))
+    assert detect_access_reduction(base, _mk(approval_mode="fail"))
+    assert detect_access_reduction(base, _mk(profile="minimal"))
+    assert detect_access_reduction(base, _mk(allowed_tools=["read_file"]))
+    assert detect_access_reduction(base, _mk(mcp_tools=[]))
+    assert detect_access_reduction(
+        _mk(profile="full", allowed_tools=[], mcp_tools=[]),
+        _mk(profile="full", allowed_tools=[], mcp_tools=["mcp__srv__tool_a"]),
+    )
+    # Narrow profile with no mcp__* in allowed_tools: [] -> [mcp__...] is widening, not reduction.
+    assert (
+        detect_access_reduction(
+            _mk(profile="research", allowed_tools=["read_file"], mcp_tools=[]),
+            _mk(profile="research", allowed_tools=["read_file"], mcp_tools=["mcp__srv__tool_a"]),
+        )
+        == []
+    )
+    assert detect_access_reduction(base, _mk(skills=[]))
+    assert detect_access_reduction(base, _mk(extra_critical={"tools": ["web_fetch"], "commands": [], "paths": []}))
+    assert detect_access_reduction(base, _mk(extra_critical={"tools": [], "commands": ["rm"], "paths": []}))
+    assert detect_access_reduction(base, _mk(extra_critical={"tools": [], "commands": [], "paths": ["/etc"]}))
+    assert detect_access_reduction(base, _mk(workspace=str((tmp_path / "ws2").resolve())))
+    assert detect_access_reduction(base, _mk(limits={"spend_daily_usd": 5.0, "max_turns_per_run": 15}))
+    assert detect_access_reduction(base, _mk(limits={"spend_daily_usd": 10.0, "max_turns_per_run": 5}))
+    assert detect_access_reduction(
+        _mk(allowed_tools=[]),
+        _mk(allowed_tools=["read_file"]),
+    )
