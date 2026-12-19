@@ -99,9 +99,12 @@ def test_a_store_moved_with_the_data_dir_is_floored_where_it_went(tmp_path, monk
 def test_the_store_is_in_the_floor_and_the_newest_shipped_list():
     assert "/*/.prometheus/data/security" in checker._ALWAYS_DENIED_PATHS
     assert "/*/.prometheus/data/security" in shipped_defaults.SHIPPED_DENIED_PATHS
-    # The previous shipped list is the newest one minus this entry, so an install that wrote it upgrades.
-    assert (shipped_defaults.DENIED_PATHS_DEFAULTS_SHIPPED[-2] + ("/*/.prometheus/data/security",)
-            == shipped_defaults.DENIED_PATHS_DEFAULTS_SHIPPED[-1])
+    # The generation that introduced the audit store appended it cleanly onto the previous generation.
+    previous = [lst for lst in shipped_defaults.DENIED_PATHS_DEFAULTS_SHIPPED
+                if "/*/.prometheus/data/security" not in lst][-1]
+    introduced = [lst for lst in shipped_defaults.DENIED_PATHS_DEFAULTS_SHIPPED
+                  if "/*/.prometheus/data/security" in lst][0]
+    assert previous + ("/*/.prometheus/data/security",) == introduced
     assert '- "/*/.prometheus/data/security"' in TEMPLATE.read_text(encoding="utf-8")
 
 

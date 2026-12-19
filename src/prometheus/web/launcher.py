@@ -60,6 +60,7 @@ async def launch_web(
     ws_port: int = 8010,
     lan_tls: Any | None = None,
     request_restart: Any | None = None,
+    gateway_registry: Any | None = None,
 ) -> None:
     """Start both REST API and WebSocket servers.
 
@@ -278,7 +279,7 @@ async def launch_web(
     # starts the daemon-side routine scheduler only if bot manifests exist on disk (zero boot import).
     from prometheus.web.bots_routes import attach_bridge as attach_bots_bridge
 
-    attach_bots_bridge(app, bridge)
+    attach_bots_bridge(app, bridge, gateway_registry=gateway_registry)
     # POST /api/restart: the daemon's own restart, when it was started as the daemon.
     if request_restart is not None:
         app.state.request_restart = request_restart

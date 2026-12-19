@@ -457,6 +457,8 @@ security:
     - "/*/.prometheus/data/mcp_oauth.json*"
     # The security gate's audit store (audit.db, permission_audit.jsonl): the full reasons of safety refusals.
     - "/*/.prometheus/data/security"
+    # Per-bot persistent Chromium browser profiles (cookies, session storage, saved logins).
+    - "/*/.prometheus/bots/*/browser-profile"
   # THE ABOVE DOES NOT COVER bash. denied_paths is only consulted when a call
   # passes a file_path, and bash is handed a command string — so at BOTH
   # origins `cat ~/.ssh/id_*` is ALLOW. Measured, not inferred. Any check on
@@ -606,6 +608,11 @@ security:
   # lists them by id. `/grants` shows each in full; `/revoke <id>` removes one. Prometheus writes this key;
   # edit it by hand only when you know the row you want.
   grants: []
+
+  # Extra tool names or globs that ALWAYS require fresh per-call owner approval
+  # (never silenced by standing grants or autonomous mode), in addition to the
+  # built-in financial/payment/outbound-telephony floor.
+  always_ask_tools: []
 
   allowed_commands: []
 infrastructure:
@@ -2056,3 +2063,6 @@ acp:
 bots:
   unattended_run_timeout_seconds: 300
   attended_run_timeout_seconds: 600
+  # Extra wall-clock budget (seconds) granted to unattended internal bots with
+  # `approval_mode: ask` while suspended waiting for owner approval.
+  unattended_approval_timeout_seconds: 1800
