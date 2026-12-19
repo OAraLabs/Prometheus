@@ -161,6 +161,7 @@ def _serialize_bot(
         ),
         "allowed_tools": list(manifest.allowed_tools),
         "mcp_tools": list(getattr(manifest, "mcp_tools", ()) or ()),
+        "skills": list(getattr(manifest, "skills", ()) or ()),
         "extra_critical": {
             "tools": list(manifest.extra_critical.tools),
             "commands": list(manifest.extra_critical.commands),

@@ -209,18 +209,24 @@ class ToolSearchTool(BaseTool):
         if tool is not None and _permitted(tool.name):
             return self._tool_schema(tool)
 
-        # Check skills (a run whose profile does not permit the skill tool is not shown the skill catalogue)
-        if self._skill_registry is not None and _permitted("skill"):
-            skill = self._skill_registry.get(name)
+        # Check skills (a run whose profile does not permit the skill tool is not shown the skill catalogue;
+        # a bot run is restricted strictly to its assigned manifest.skills and never sees host paths).
+        visible_skills = self._visible_skills()
+        if visible_skills:
+            from prometheus.engine.tool_context import is_bot_run_context
+
+            skill = self._find_visible_skill(name, visible_skills)
             if skill is not None:
-                return ToolResult(output=json.dumps({
+                entry: dict[str, Any] = {
                     "type": "skill",
                     "name": skill.name,
                     "description": skill.description,
                     "source": skill.source,
-                    "path": skill.path,
                     "hint": f'Use skill(name="{skill.name}") to load full instructions.',
-                }, indent=2))
+                }
+                if not is_bot_run_context():
+                    entry["path"] = skill.path
+                return ToolResult(output=json.dumps(entry, indent=2))
 
         # After both exact lookups, so a skill named like a tool stays the skill.
         near = self._near_miss(name)
@@ -250,6 +256,39 @@ class ToolSearchTool(BaseTool):
         assert self._registry is not None
         return [t for t in self._registry.list_tools() if _permitted(t.name)]
 
+    def _visible_skills(self) -> list[Any]:
+        """Skills visible to the current run (scoped strictly to ``RUN_BOT_SKILLS`` during bot runs)."""
+        if self._skill_registry is None or not _permitted("skill"):
+            return []
+        from pathlib import Path as _Path
+
+        from prometheus.engine.tool_context import bot_skill_permitted, is_bot_run_context
+
+        skills = list(self._skill_registry.list_skills())
+        if not is_bot_run_context():
+            return skills
+        out: list[Any] = []
+        for s in skills:
+            raw_path = getattr(s, "path", None)
+            stem = _Path(raw_path).stem if raw_path else None
+            if bot_skill_permitted(getattr(s, "name", ""), file_stem=stem):
+                out.append(s)
+        return out
+
+    @staticmethod
+    def _find_visible_skill(name: str, visible_skills: list[Any]) -> Any | None:
+        from pathlib import Path as _Path
+
+        req_lower = name.strip().lower()
+        for s in visible_skills:
+            if getattr(s, "name", "").strip().lower() == req_lower:
+                return s
+        for s in visible_skills:
+            raw_path = getattr(s, "path", None)
+            if raw_path and _Path(raw_path).stem.lower() == req_lower:
+                return s
+        return None
+
     def _near_miss(self, query: str) -> BaseTool | None:
         """The one tool a near-miss *query* names (see :meth:`_handle_select`)."""
         assert self._registry is not None
@@ -270,8 +309,9 @@ class ToolSearchTool(BaseTool):
         assert self._registry is not None
         q = query.lower()
         scored = [(self._score_tool(t, q), t.name) for t in self._visible_tools()]
-        if self._skill_registry is not None and _permitted("skill"):
-            scored += [(self._score_skill(s, q), f"[skill] {s.name}") for s in self._skill_registry.list_skills()
+        visible_skills = self._visible_skills()
+        if visible_skills:
+            scored += [(self._score_skill(s, q), f"[skill] {s.name}") for s in visible_skills
                        if skill_match_score(query, s.name, s.description) >= SKILL_MIN_MATCH]
         return [n for _, n in sorted(scored)[:limit]]
 
@@ -291,8 +331,9 @@ class ToolSearchTool(BaseTool):
         if not query.strip():
             names = sorted(t.name for t in tools)
             result: dict[str, Any] = {"tools": names}
+            visible_skills = self._visible_skills()
             if self._skill_registry is not None and _permitted("skill"):
-                result["skills"] = sorted(s.name for s in self._skill_registry.list_skills())
+                result["skills"] = sorted(s.name for s in visible_skills)
             return ToolResult(output=json.dumps(result, indent=2))
 
         query_lower = query.lower()
@@ -308,19 +349,18 @@ class ToolSearchTool(BaseTool):
 
         # Score skills — only those that actually match the query (SKILL_MIN_MATCH);
         # edit distance alone never lists one.
-        if self._skill_registry is not None and _permitted("skill"):
-            for skill in self._skill_registry.list_skills():
-                if skill_match_score(query, skill.name, skill.description) < SKILL_MIN_MATCH:
-                    continue
-                score = self._score_skill(skill, query_lower)
-                entry = {
-                    "type": "skill",
-                    "name": skill.name,
-                    "description": skill.description,
-                    "source": skill.source,
-                    "match_score": round(score, 3),
-                }
-                scored.append((score, "skill", entry))
+        for skill in self._visible_skills():
+            if skill_match_score(query, skill.name, skill.description) < SKILL_MIN_MATCH:
+                continue
+            score = self._score_skill(skill, query_lower)
+            entry = {
+                "type": "skill",
+                "name": skill.name,
+                "description": skill.description,
+                "source": skill.source,
+                "match_score": round(score, 3),
+            }
+            scored.append((score, "skill", entry))
 
         scored.sort(key=lambda t: t[0])
         results = [entry for _, _, entry in scored[:5]]
