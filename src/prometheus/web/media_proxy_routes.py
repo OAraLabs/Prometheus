@@ -87,6 +87,34 @@ def _scrub_secret(text: str, secret: str | None) -> str:
     return out
 
 
+_NAT64_WKP = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+class MediaDownloadError(ValueError):
+    """A media download hop answered a non-2xx, non-followed status."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__("media_download_failed")
+        self.status = int(status)
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """``is_global`` plus the ranges it lets through: multicast, IPv4-compatible ``::/96``,
+    site-local ``fec0::/10``, Teredo, and IPv4-mapped / NAT64 / 6to4 forms of a private IPv4
+    (judged by the IPv4 address they carry)."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_public_ip(ip.ipv4_mapped)
+        if ip in _NAT64_WKP:
+            return _is_public_ip(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        if ip.sixtofour is not None:
+            return _is_public_ip(ip.sixtofour)
+        if ip.teredo is not None or ip.is_site_local or ip in _NAT64_LOCAL or int(ip) >> 32 == 0:
+            return False
+    return bool(ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified))
+
+
 def _safe_target_ips(raw_url: str, *, resolve_dns: bool = True) -> list[str] | None:
     """Validate an upstream-returned media URL and return the addresses it may be fetched from.
 
@@ -107,7 +135,7 @@ def _safe_target_ips(raw_url: str, *, resolve_dns: bool = True) -> list[str] | N
         return None
     try:
         ip = ipaddress.ip_address(host.strip("[]"))
-        return [str(ip)] if ip.is_global else None
+        return [str(ip)] if _is_public_ip(ip) else None
     except ValueError:
         pass
     if not resolve_dns:
@@ -127,7 +155,7 @@ def _safe_target_ips(raw_url: str, *, resolve_dns: bool = True) -> list[str] | N
             ip = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
         except ValueError:
             return None
-        if not ip.is_global:
+        if not _is_public_ip(ip):
             return None
         if str(ip) not in out:
             out.append(str(ip))
@@ -307,7 +335,10 @@ async def _download_verified_bytes(
                 loc = resp.headers.get("location") or ""
                 cur_url = urllib.parse.urljoin(cur_url, loc)
                 continue
-            resp.raise_for_status()
+            if not 200 <= resp.status_code < 300:
+                # A streamed body is unread here, so HTTPStatusError's .text would raise
+                # ResponseNotRead in the handler. Refuse with a code instead (status kept).
+                raise MediaDownloadError(resp.status_code)
             buf = bytearray()
             async for chunk in resp.aiter_bytes():
                 buf.extend(chunk)
@@ -633,7 +664,11 @@ def register_media_proxy_routes(
                     )
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            body_snip = _scrub_secret((exc.response.text or "")[:300], secret)
+            try:
+                upstream_text = exc.response.text or ""
+            except Exception:  # noqa: BLE001 - an unread or undecodable body is no reason to 500
+                upstream_text = ""
+            body_snip = _scrub_secret(upstream_text, secret)[:300]
             _audit(
                 request,
                 allowed=False,
@@ -641,7 +676,9 @@ def register_media_proxy_routes(
                 tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source, "upstream_status": status},
             )
             return JSONResponse(
-                status_code=502 if status >= 500 else status,
+                # Always 502: an upstream 401/403 passed through would read as OUR bearer
+                # refusing the caller (a client may then discard a healthy credential).
+                status_code=502,
                 content={
                     "error": "upstream_refused",
                     "provider": chosen_provider,
@@ -653,19 +690,18 @@ def register_media_proxy_routes(
             )
         except ValueError as exc:
             code = str(exc)
-            _audit(
-                request,
-                allowed=False,
-                reason=f"media generate refused: {code}",
-                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source},
-            )
-            return JSONResponse(
-                status_code=502,
-                content={"error": code, "provider": chosen_provider, "detail": f"Upstream media response rejected ({code})."},
-                headers=_NO_STORE,
-            )
+            refused: dict[str, Any] = {"provider": chosen_provider, "slot": slot, "auth_source": auth_source}
+            content: dict[str, Any] = {
+                "error": code,
+                "provider": chosen_provider,
+                "detail": f"Upstream media response rejected ({code}).",
+            }
+            if isinstance(exc, MediaDownloadError):
+                refused["upstream_status"] = content["upstream_status"] = exc.status
+            _audit(request, allowed=False, reason=f"media generate refused: {code}", tool_input=refused)
+            return JSONResponse(status_code=502, content=content, headers=_NO_STORE)
         except Exception as exc:  # noqa: BLE001
-            detail = _scrub_secret(str(exc)[:300], secret)
+            detail = _scrub_secret(str(exc), secret)[:300]
             _audit(
                 request,
                 allowed=False,

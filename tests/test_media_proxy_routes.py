@@ -173,7 +173,8 @@ def test_upstream_error_scrubs_oauth_token() -> None:
             json={"provider": "xai", "slot": "video", "prompt": "test"},
         )
 
-    assert resp.status_code == 403
+    assert resp.status_code == 502  # never the upstream's 403 as if it were our gate's
+    assert resp.json()["upstream_status"] == 403
     assert secret not in resp.text
     assert secret[:12] not in resp.text
     assert resp.json()["error"] == "upstream_refused"
@@ -325,3 +326,119 @@ def test_download_pins_the_validated_address_and_keeps_host_and_sni(monkeypatch:
     assert req.headers["host"] == "cdn.example.net"
     assert req.extensions.get("sni_hostname") == "cdn.example.net"
     assert req.headers["connection"] == "close"  # no cross-host reuse of the pinned connection
+
+
+# --- Review #1 on f23f8d4 ---------------------------------------------------------
+
+
+class _UnreadStreamTransport(httpx.AsyncBaseTransport):
+    """Like a real network transport: response bodies are streams nobody has read yet."""
+
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        resp: httpx.Response = self._handler(request)
+        body = resp.content if resp.is_stream_consumed or hasattr(resp, "_content") else b""
+
+        async def gen() -> Any:
+            yield body
+
+        class _Stream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> Any:
+                async for c in gen():
+                    yield c
+
+        return httpx.Response(resp.status_code, headers=resp.headers, stream=_Stream())
+
+
+def _xai_video_app_unread(download_status: int) -> FastAPI:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/videos/generations":
+            return httpx.Response(200, json={"video": {"url": "https://cdn.x.ai/r/expired.mp4"}})
+        if str(req.url) == "https://cdn.x.ai/r/expired.mp4":
+            return httpx.Response(download_status, content=b"signature expired")
+        return httpx.Response(404)
+
+    app = FastAPI()
+    register_media_proxy_routes(
+        app, transport=_UnreadStreamTransport(handler), validate_dns=False, poll_interval_s=0.01, max_poll_s=1.0
+    )
+    return app
+
+
+@pytest.mark.parametrize("status", [403, 404, 300, 304])
+def test_failed_media_download_is_a_502_with_an_audit_row_not_a_500(status: int) -> None:
+    rows: list[dict[str, Any]] = []
+    client = TestClient(_xai_video_app_unread(status), raise_server_exceptions=False)
+    with (
+        patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True),
+        patch("prometheus.providers.xai_oauth.get_access_token", return_value="oauth-tok-dl-fail-1"),
+        patch("prometheus.web.media_proxy_routes._audit", side_effect=lambda *a, **k: rows.append(k)),
+    ):
+        resp = client.post("/api/media/generate", json={"provider": "xai", "slot": "video", "prompt": "x"})
+
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["error"] == "media_download_failed"
+    assert resp.json()["upstream_status"] == status
+    assert rows and rows[-1]["allowed"] is False
+    assert rows[-1]["tool_input"]["upstream_status"] == status
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_upstream_api_refusal_is_never_passed_through_as_our_own_status(status: int) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, text="denied for oauth-tok-pass-through-77")
+
+    client = TestClient(_make_app(handler))
+    with (
+        patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True),
+        patch("prometheus.providers.xai_oauth.get_access_token", return_value="oauth-tok-pass-through-77"),
+    ):
+        resp = client.post("/api/media/generate", json={"provider": "xai", "slot": "image", "prompt": "x"})
+
+    assert resp.status_code == 502
+    assert resp.json()["upstream_status"] == status
+    assert "oauth-tok-pass-through-77" not in resp.text
+
+
+def test_secret_straddling_the_detail_cut_is_scrubbed_before_cutting() -> None:
+    secret = "oauth-straddle-0123456789abcdef"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text="x" * 290 + secret)  # the 300-char cut lands inside the secret
+
+    client = TestClient(_make_app(handler))
+    with (
+        patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True),
+        patch("prometheus.providers.xai_oauth.get_access_token", return_value=secret),
+    ):
+        resp = client.post("/api/media/generate", json={"provider": "xai", "slot": "image", "prompt": "x"})
+
+    assert resp.status_code == 502
+    assert secret[:8] not in resp.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "addr",
+    [
+        "::127.0.0.1",  # IPv4-compatible ::/96
+        "64:ff9b::a9fe:a9fe",  # NAT64 of 169.254.169.254
+        "64:ff9b::a00:1",  # NAT64 of 10.0.0.1
+        "64:ff9b:1::a00:1",  # local-use NAT64
+        "2002:a00:1::1",  # 6to4 of 10.0.0.1
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",  # Teredo
+        "fec0::1",  # site-local
+        "ff02::1",  # multicast
+        "::ffff:127.0.0.1",
+        "224.0.0.1",
+    ],
+)
+def test_non_public_ipv6_transition_and_multicast_addresses_are_refused(addr: str) -> None:
+    host = f"[{addr}]" if ":" in addr else addr
+    assert not _is_safe_public_https_url(f"https://{host}/v.mp4", resolve_dns=False)
+
+
+def test_public_addresses_still_pass() -> None:
+    for host in ("93.184.216.34", "[2606:2800:220:1:248:1893:25c8:1946]", "[64:ff9b::5db8:d822]"):
+        assert _is_safe_public_https_url(f"https://{host}/v.mp4", resolve_dns=False), host
