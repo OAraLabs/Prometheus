@@ -868,3 +868,114 @@ async def test_mutual_concurrent_delegation_detects_deadlock_and_isolates_contex
     )
     assert any("deadlock detected" in v for v in outcomes.values()), f"expected deadlock refusal, got {outcomes}"
     assert any(v.startswith("False:") for v in outcomes.values()), f"expected the other bot to succeed, got {outcomes}"
+
+
+@pytest.mark.asyncio
+async def test_webhook_replay_blocks_non_ascii_and_padded_timestamp_headers(tmp_path: Path) -> None:
+    """B-1 regression: non-ASCII whitespace (NBSP \\xa0, NEL \\x85) or ASCII OWS in X-Prometheus-Timestamp
+    must never bypass signature validation or replay-cache deduplication."""
+    secret = "s" * 32
+    body = b'{"event":"push"}'
+    now_ts = int(time.time())
+    ts_str = str(now_ts)
+
+    for req_ts in (False, True):
+        bot_id = f"ts-bot-{int(req_ts)}"
+        trig = {
+            "id": "wh-1",
+            "kind": "webhook",
+            "enabled": True,
+            "prompt_template": "Handle event",
+            "secret_env": "MY_TEST_WH_SECRET",
+            "signature_header": "X-Prometheus-Signature-256",
+            "require_timestamp": req_ts,
+            "replay_window_seconds": 300,
+        }
+        bots_root = tmp_path / f"bots_{int(req_ts)}"
+        bot_dir = bots_root / bot_id
+        ws = bot_dir / "workspace"
+        ws.mkdir(parents=True, exist_ok=True)
+        doc = _manifest_dict(tmp_path, bot_id=bot_id, workspace=str(ws), triggers=[trig])
+        manifest = parse_bot_manifest(doc)
+        (bot_dir / "bot.yaml").write_text(serialize_manifest_yaml(manifest), encoding="utf-8")
+        reg = BotRegistry(bots_root)
+        reg.reload()
+
+        async def _ok_exec(m, prompt, session_id):
+            return BotTurnExecution(reply="ok", model="local")
+
+        runner = BotRunner(registry=reg, spend_ledger=BotSpendLedger(), turn_executor=_ok_exec)
+        disp = BotTriggerDispatcher(env_provider=lambda: {"MY_TEST_WH_SECRET": secret})
+
+        if req_ts:
+            signed_payload = f"{ts_str}.".encode("utf-8") + body
+            sig = "sha256=" + hmac.new(secret.encode(), signed_payload, hashlib.sha256).hexdigest()
+            # 1. Non-ASCII NBSP/NEL whitespace in timestamp must be rejected with 401
+            for bad_ts in (f"\xa0{ts_str}", f"{ts_str}\xa0", f"\x85{ts_str}"):
+                st, _ = await disp.dispatch_webhook(
+                    manifest=manifest,
+                    trigger_id="wh-1",
+                    headers={"X-Prometheus-Signature-256": sig, "X-Prometheus-Timestamp": bad_ts},
+                    raw_body=body,
+                    client_ip="127.0.0.1",
+                    runner=runner,
+                    wait_for_completion=True,
+                )
+                assert st == 401
+            # 2. First valid delivery succeeds (202)
+            st1, _ = await disp.dispatch_webhook(
+                manifest=manifest,
+                trigger_id="wh-1",
+                headers={"X-Prometheus-Signature-256": sig, "X-Prometheus-Timestamp": ts_str},
+                raw_body=body,
+                client_ip="127.0.0.1",
+                runner=runner,
+                wait_for_completion=True,
+            )
+            assert st1 == 202
+            # 3. Replaying with ASCII space/tab padding around the same timestamp MUST hit 409 duplicate_delivery
+            st2, _ = await disp.dispatch_webhook(
+                manifest=manifest,
+                trigger_id="wh-1",
+                headers={"X-Prometheus-Signature-256": sig, "X-Prometheus-Timestamp": f" {ts_str}\t"},
+                raw_body=body,
+                client_ip="127.0.0.1",
+                runner=runner,
+                wait_for_completion=True,
+            )
+            assert st2 == 409
+        else:
+            sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+            # Non-ASCII whitespace or whitespace-only timestamp header must be rejected with 401 even when optional
+            for bad_ts in ("\xa0", "\xa0\xa0", "\x85", " ", "\t"):
+                st, _ = await disp.dispatch_webhook(
+                    manifest=manifest,
+                    trigger_id="wh-1",
+                    headers={"X-Prometheus-Signature-256": sig, "X-Prometheus-Timestamp": bad_ts},
+                    raw_body=body,
+                    client_ip="127.0.0.1",
+                    runner=runner,
+                    wait_for_completion=True,
+                )
+                assert st == 401
+            # Valid body-only delivery succeeds once, then replays hit 409
+            st1, _ = await disp.dispatch_webhook(
+                manifest=manifest,
+                trigger_id="wh-1",
+                headers={"X-Prometheus-Signature-256": sig},
+                raw_body=body,
+                client_ip="127.0.0.1",
+                runner=runner,
+                wait_for_completion=True,
+            )
+            assert st1 == 202
+            st2, _ = await disp.dispatch_webhook(
+                manifest=manifest,
+                trigger_id="wh-1",
+                headers={"X-Prometheus-Signature-256": sig, "X-Prometheus-Timestamp": ""},
+                raw_body=body,
+                client_ip="127.0.0.1",
+                runner=runner,
+                wait_for_completion=True,
+            )
+            assert st2 == 409

@@ -2395,7 +2395,12 @@ class TelegramAdapter(BasePlatformAdapter):
             sender_id=event.user_id,
             text=event.text,
             mentioned=bool(
-                bot_uname and f"@{bot_uname}".lower() in (event.text or "").lower()
+                bot_uname
+                and re.search(
+                    rf"(?<![A-Za-z0-9_])@{re.escape(bot_uname)}(?![A-Za-z0-9_])",
+                    event.text or "",
+                    re.IGNORECASE,
+                )
             ),
         )
         # feat/session-rehydrate — cold-start restore before the turn, same

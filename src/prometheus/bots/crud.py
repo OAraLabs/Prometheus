@@ -412,7 +412,7 @@ def detect_power_widening(
                         widened_fields.append("secret_env")
                     if t.signature_header != prev_t.signature_header:
                         widened_fields.append("signature_header")
-                    if t.replay_window_seconds > prev_t.replay_window_seconds:
+                    if t.replay_window_seconds != prev_t.replay_window_seconds:
                         widened_fields.append("replay_window_seconds")
                     if prev_t.require_timestamp and not t.require_timestamp:
                         widened_fields.append("require_timestamp")

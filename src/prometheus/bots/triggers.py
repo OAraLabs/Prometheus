@@ -58,6 +58,25 @@ _DUMMY_HMAC_KEY = b"prometheus-webhook-dummy-timing-equalizer"
 _SHA256_SIG_RE = re.compile(r"^(?:sha256=)?([0-9a-fA-F]{64})$")
 
 
+def _canonical_webhook_timestamp(timestamp_header_value: str | None) -> tuple[bool, str]:
+    """Validate and canonicalize ``X-Prometheus-Timestamp`` without stripping Unicode whitespace.
+
+    HTTP/1.1 parsers (h11) allow Latin-1 obs-text bytes such as ``\\xa0`` (NBSP) or
+    ``\\x85`` (NEL) in header values, which Python's ``str.strip()`` would silently remove.
+    Reject any non-ASCII bytes or whitespace-only header values before stripping ASCII OWS.
+    """
+    if timestamp_header_value is None:
+        return True, ""
+    if not isinstance(timestamp_header_value, str) or not timestamp_header_value.isascii():
+        return False, ""
+    if timestamp_header_value == "":
+        return True, ""
+    ts_clean = timestamp_header_value.strip(" \t")
+    if not ts_clean or not ts_clean.isdigit() or len(ts_clean) > 16:
+        return False, ""
+    return True, ts_clean
+
+
 def verify_webhook_signature(
     secret: str,
     raw_body: bytes,
@@ -74,22 +93,25 @@ def verify_webhook_signature(
     """
     if not isinstance(secret, str) or len(secret) < MIN_WEBHOOK_SECRET_LEN:
         return False, "webhook secret is unset or shorter than 16 characters", ""
-    if not isinstance(signature_header_value, str) or not signature_header_value.strip():
+    if not isinstance(signature_header_value, str) or not signature_header_value.isascii():
+        return False, "missing signature header", ""
+    sig_clean = signature_header_value.strip(" \t")
+    if not sig_clean:
         return False, "missing signature header", ""
 
-    m = _SHA256_SIG_RE.fullmatch(signature_header_value.strip())
+    m = _SHA256_SIG_RE.fullmatch(sig_clean)
     if not m:
         return False, "malformed signature header", ""
     provided_hex = m.group(1).lower()
 
-    ts_raw = timestamp_header_value.strip() if isinstance(timestamp_header_value, str) else ""
+    ts_ok, ts_raw = _canonical_webhook_timestamp(timestamp_header_value)
+    if not ts_ok:
+        return False, "invalid timestamp header", ""
     if require_timestamp and not ts_raw:
         return False, "missing required timestamp header", ""
 
     signed_payload = raw_body
     if ts_raw:
-        if not (ts_raw.isascii() and ts_raw.isdigit()) or len(ts_raw) > 16:
-            return False, "invalid timestamp header", ""
         ts_val = int(ts_raw)
         cur_now = time.time() if now is None else float(now)
         if abs(cur_now - ts_val) > replay_window_seconds:
@@ -373,10 +395,12 @@ class BotTriggerDispatcher:
         if _pause.current() is not None:
             return 423, {"error": "paused", "detail": "Prometheus is paused; bot triggers are suspended"}
 
-        # Replay protection: ALWAYS enforce the cryptographically authenticated signature key so an
-        # attacker cannot bypass replay rejection by attaching or varying unsigned delivery_id headers.
+        # Replay protection: ALWAYS enforce the cryptographically authenticated signature key bound
+        # to the canonical verified timestamp so an attacker cannot bypass replay rejection by
+        # varying header whitespace or attaching unsigned delivery_id headers.
         # When a delivery_id header is also present, check and record it IN ADDITION to sig_key.
-        sig_key = f"sig:{ts_val or ''}:{sig_hex}"
+        _, ts_clean = _canonical_webhook_timestamp(ts_val)
+        sig_key = f"sig:{ts_clean}:{sig_hex}"
         delivery_id = (
             lower_headers.get("x-prometheus-delivery")
             or lower_headers.get("x-github-delivery")
