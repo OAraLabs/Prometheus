@@ -3598,12 +3598,13 @@ async def _run_loop(
 
         if not final_message.tool_uses:
             # malformed_empty guard: the provider dropped every tool call in
-            # this turn as structurally empty and the model produced no prose
-            # either. Silently ending the turn here is the old dead-turn
-            # outcome (D1 collapse arcs) — instead, feed structured guidance
-            # back and retry, bounded by the same circuit breaker that guards
-            # tool-error loops.
-            if dropped_malformed and not final_message.text.strip():
+            # this turn as structurally empty (no function name). Even when
+            # accompanied by partial prose ("Let me check that file..."), the
+            # model attempted a tool call that could not be executed — silently
+            # ending the turn leaves the intended action undone. Feed structured
+            # guidance back and retry, bounded by the same circuit breaker that
+            # guards tool-error loops.
+            if dropped_malformed:
                 trip_reason = circuit_breaker.record_error(
                     "_malformed", "empty tool-call envelope (dropped at provider)"
                 )

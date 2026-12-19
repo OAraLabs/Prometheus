@@ -257,14 +257,21 @@ class TestLoopMalformedFeedback:
         assert provider.calls == 3
         assert "Circuit breaker tripped" in messages[-1].text
 
-    def test_dropped_calls_with_prose_end_turn_normally(self):
-        # If the model produced text alongside the dropped garbage, the
-        # turn ends normally — no synthetic feedback, no retry.
+    def test_dropped_calls_with_prose_get_feedback_and_retry(self):
+        # Partial prose alongside dropped malformed tool calls means the model
+        # attempted a tool call that could not execute — retry with structured
+        # feedback instead of silently ending the turn.
         provider = _ScriptedProvider([
-            (_text_assistant("here is my answer"), 2),
+            (_text_assistant("Let me check that for you."), 2),
+            (_text_assistant("here is my answer"), 0),
         ])
         messages = _drive(provider, _registry())
 
-        assert provider.calls == 1
-        assert all(m.provenance != "orchestrator" for m in messages)
+        assert provider.calls == 2
+        feedback = [
+            m for m in messages
+            if m.role == "user" and m.provenance == "orchestrator"
+        ]
+        assert len(feedback) == 1
+        assert "malformed tool call" in feedback[0].text
         assert messages[-1].text == "here is my answer"
