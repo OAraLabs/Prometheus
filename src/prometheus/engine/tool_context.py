@@ -411,6 +411,59 @@ def bot_can_read_main_memory() -> bool:
     return bool(scope is not None and scope.can_read_main_memory)
 
 
+#: Hard runtime ceilings for scoped opt-in bot-to-bot handoffs (Phase 5).
+MAX_BOT_DELEGATION_DEPTH = 3
+MAX_BOT_DELEGATIONS_PER_RUN = 5
+
+
+@dataclass(frozen=True)
+class BotDelegationScope:
+    """Runtime opt-in delegation descriptor for an active bot run (Phase 5).
+
+    Default is empty ``allowed_targets`` (zero bot-to-bot handoffs). Enforced by
+    ``DelegateToBotTool`` alongside cycle and depth checks on ``RUN_BOT_DELEGATION_CHAIN``.
+    """
+
+    bot_id: str
+    allowed_targets: tuple[str, ...] = ()
+    max_depth: int = MAX_BOT_DELEGATION_DEPTH
+    max_calls: int = MAX_BOT_DELEGATIONS_PER_RUN
+
+    def allows_target(self, target_bot_id: str) -> bool:
+        clean = (target_bot_id or "").strip()
+        return bool(clean and clean != self.bot_id and clean in self.allowed_targets)
+
+
+#: Active bot's validated delegation scope (None outside a bot run).
+RUN_BOT_DELEGATION_SCOPE: contextvars.ContextVar[BotDelegationScope | None] = contextvars.ContextVar(
+    "prometheus_run_bot_delegation_scope", default=None
+)
+
+#: Ordered chain of bot IDs in the active delegation stack (e.g. ``("triage", "researcher")``).
+#: Used to refuse cycles (A -> B -> A) and cap delegation depth.
+RUN_BOT_DELEGATION_CHAIN: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "prometheus_run_bot_delegation_chain", default=()
+)
+
+#: Per-run mutable fan-out counter ``[count]`` capping how many handoffs one bot run may initiate.
+RUN_BOT_DELEGATION_COUNTER: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
+    "prometheus_run_bot_delegation_counter", default=None
+)
+
+
+def active_bot_delegation_scope() -> BotDelegationScope | None:
+    """Return the active bot's validated :class:`BotDelegationScope`, or ``None`` (fail-closed)."""
+    if not is_bot_run_context():
+        return None
+    bid = active_bot_id()
+    if bid is None:
+        return None
+    scope = RUN_BOT_DELEGATION_SCOPE.get()
+    if scope is not None and scope.bot_id == bid:
+        return scope
+    return None
+
+
 @contextlib.contextmanager
 def bot_run_context(
     bot_id: str,
@@ -418,8 +471,10 @@ def bot_run_context(
     *,
     memory_scope: BotMemoryScope | None = None,
     unattended: bool = False,
+    delegation_scope: BotDelegationScope | None = None,
+    delegation_chain: tuple[str, ...] | None = None,
 ) -> Iterator[None]:
-    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, and *unattended*."""
+    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, *unattended*, and *delegation_scope*."""
     from prometheus.memory.session_kind import BOT_ID_PATTERN
 
     if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
@@ -429,27 +484,48 @@ def bot_run_context(
         raise ValueError(
             f"memory_scope.bot_id ({memory_scope.bot_id!r}) does not match bot_id ({clean_bot_id!r})"
         )
+    if delegation_scope is not None and delegation_scope.bot_id != clean_bot_id:
+        raise ValueError(
+            f"delegation_scope.bot_id ({delegation_scope.bot_id!r}) does not match bot_id ({clean_bot_id!r})"
+        )
+    base_chain = tuple(delegation_chain) if delegation_chain is not None else RUN_BOT_DELEGATION_CHAIN.get()
+    same_bot_reentry = bool(delegation_chain is None and base_chain and base_chain[-1] == clean_bot_id)
+    if same_bot_reentry:
+        # Same-bot re-entry (e.g., an internal subagent of the same bot) preserves the active chain and counter.
+        new_chain = base_chain
+        existing_counter = RUN_BOT_DELEGATION_COUNTER.get()
+        next_counter = existing_counter if existing_counter is not None else [0]
+    else:
+        if clean_bot_id in base_chain:
+            raise ValueError(f"bot delegation cycle detected for {clean_bot_id!r} in chain {base_chain!r}")
+        new_chain = (*base_chain, clean_bot_id)
+        next_counter = [0]
+    if len(new_chain) > MAX_BOT_DELEGATION_DEPTH:
+        raise ValueError(
+            f"bot delegation depth exceeded ({len(new_chain)} > {MAX_BOT_DELEGATION_DEPTH})"
+        )
+
     bot_tok = RUN_BOT_ID.set(clean_bot_id)
     crit_tok = RUN_EXTRA_CRITICAL.set(extra_critical)
     scope_tok = RUN_BOT_MEMORY_SCOPE.set(memory_scope)
     unatt_tok = RUN_UNATTENDED.set(bool(unattended))
+    del_scope_tok = RUN_BOT_DELEGATION_SCOPE.set(delegation_scope)
+    del_chain_tok = RUN_BOT_DELEGATION_CHAIN.set(new_chain)
+    del_count_tok = RUN_BOT_DELEGATION_COUNTER.set(next_counter)
     try:
         yield
     finally:
-        try:
-            RUN_UNATTENDED.reset(unatt_tok)
-        except ValueError:
-            RUN_UNATTENDED.set(False)
-        try:
-            RUN_BOT_MEMORY_SCOPE.reset(scope_tok)
-        except ValueError:
-            RUN_BOT_MEMORY_SCOPE.set(None)
-        try:
-            RUN_BOT_ID.reset(bot_tok)
-        except ValueError:
-            RUN_BOT_ID.set(None)
-        try:
-            RUN_EXTRA_CRITICAL.reset(crit_tok)
-        except ValueError:
-            RUN_EXTRA_CRITICAL.set(None)
+        for var, tok, fallback in (
+            (RUN_BOT_DELEGATION_COUNTER, del_count_tok, None),
+            (RUN_BOT_DELEGATION_CHAIN, del_chain_tok, ()),
+            (RUN_BOT_DELEGATION_SCOPE, del_scope_tok, None),
+            (RUN_UNATTENDED, unatt_tok, False),
+            (RUN_BOT_MEMORY_SCOPE, scope_tok, None),
+            (RUN_BOT_ID, bot_tok, None),
+            (RUN_EXTRA_CRITICAL, crit_tok, None),
+        ):
+            try:
+                var.reset(tok)  # type: ignore[arg-type]
+            except ValueError:
+                var.set(fallback)  # type: ignore[arg-type]
 

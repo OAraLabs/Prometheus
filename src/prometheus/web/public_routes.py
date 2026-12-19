@@ -38,6 +38,10 @@ PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset({
     # A spawned worker asks its parent conversation for approval with its own per-worker token (held in memory
     # by the task manager); loopback peer and Host only, and it approves nothing itself (web/server.py).
     ("POST", "/api/workers/approvals"),
+    # Signed inbound webhook trigger for a bot (Phase 5): authenticates every request in constant time via
+    # per-trigger HMAC-SHA256 over the raw body (with replay cache, 64 KiB body cap, per-IP auth failure cap,
+    # and per-trigger rate limit) and returns uniform 401 on any invalid/unknown/unconfigured target.
+    ("POST", "/api/bots/{bot_id}/triggers/{trigger_id}"),
 })
 
 
