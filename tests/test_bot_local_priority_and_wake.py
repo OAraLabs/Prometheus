@@ -1,0 +1,529 @@
+"""Tests for local-inference priority queueing, laptop sleep/wake routine catch-up, and bot run summaries."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from prometheus.bots import (
+    BotManifestError,
+    BotRegistry,
+    BotRoutineScheduler,
+    BotRunner,
+    BotSpendLedger,
+    BotTurnExecution,
+    LocalInferenceGate,
+    create_bot,
+    detect_power_widening,
+    is_local_bot_backend,
+    parse_bot_manifest,
+    serialize_manifest_yaml,
+)
+from prometheus.bots.runner import _BotBudgetProviderProxy
+from prometheus.engine import pause as _pause
+
+
+def _local_bot_payload(
+    bot_id: str,
+    *,
+    routines: list[dict[str, Any]] | None = None,
+    backend: str = "local",
+    plan: str = "local",
+    model: str = "qwen-local",
+) -> dict[str, Any]:
+    return {
+        "id": bot_id,
+        "name": f"Bot {bot_id}",
+        "deployment": "light",
+        "exposure": "internal",
+        "memory": "isolated",
+        "profile": "minimal",
+        "enabled": True,
+        "soul_text": f"You are {bot_id}.",
+        "model": {"backend": backend, "plan": plan, "model": model},
+        "limits": {"spend_daily_usd": 5.0, "max_turns_per_run": 10},
+        "routines": routines or [],
+    }
+
+
+def test_is_local_bot_backend_classification() -> None:
+    assert is_local_bot_backend("local", "local") is True
+    assert is_local_bot_backend("ollama", None) is True
+    assert is_local_bot_backend("llama_cpp", None) is True
+    assert is_local_bot_backend("mlx", None) is True
+    assert is_local_bot_backend("custom-box", "local") is True
+    assert is_local_bot_backend("anthropic", "api") is False
+    assert is_local_bot_backend("openai", "api") is False
+    assert is_local_bot_backend("glm", "coding") is False
+
+
+@pytest.mark.asyncio
+async def test_local_gate_prioritizes_interactive_and_serializes_background() -> None:
+    gate = LocalInferenceGate(max_concurrent_bg=1)
+    events: list[str] = []
+    bg1_entered = asyncio.Event()
+    bg1_release = asyncio.Event()
+    bg2_entered = asyncio.Event()
+
+    async def bg_worker(name: str, entered: asyncio.Event, release: asyncio.Event | None = None) -> None:
+        async with gate.background():
+            events.append(f"{name}:enter")
+            entered.set()
+            if release is not None:
+                await release.wait()
+            events.append(f"{name}:exit")
+
+    # 1. Interactive active blocks background until interactive completes
+    async with gate.interactive():
+        t1 = asyncio.create_task(bg_worker("bg1", bg1_entered, bg1_release))
+        t2 = asyncio.create_task(bg_worker("bg2", bg2_entered))
+        await asyncio.sleep(0.03)
+        assert not bg1_entered.is_set()
+        assert not bg2_entered.is_set()
+        snap = gate.snapshot()
+        assert snap["interactive_active"] == 1
+        assert snap["background_active"] == 0
+        assert snap["background_waiting"] == 2
+
+    # Interactive ended -> bg1 enters FIFO, bg2 waits behind bg1
+    await asyncio.wait_for(bg1_entered.wait(), timeout=2.0)
+    await asyncio.sleep(0.02)
+    assert not bg2_entered.is_set()
+    assert gate.snapshot()["background_active"] == 1
+    assert gate.snapshot()["background_waiting"] == 1
+
+    # Interactive entering while bg1 is running does NOT block interactive
+    async with gate.interactive():
+        events.append("interactive2:ran")
+
+    # Releasing bg1 lets bg2 run next
+    bg1_release.set()
+    await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+    assert events == [
+        "bg1:enter",
+        "interactive2:ran",
+        "bg1:exit",
+        "bg2:enter",
+        "bg2:exit",
+    ]
+    assert gate.snapshot() == {
+        "interactive_active": 0,
+        "background_active": 0,
+        "background_waiting": 0,
+        "max_concurrent_bg": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_local_gate_cancellation_wakes_next_waiter_without_leaking() -> None:
+    gate = LocalInferenceGate(max_concurrent_bg=1)
+    bg2_done = asyncio.Event()
+    bg1_queued = asyncio.Event()
+
+    async def bg1() -> None:
+        bg1_queued.set()
+        async with gate.background():
+            await asyncio.sleep(5)
+
+    async def bg2() -> None:
+        async with gate.background():
+            bg2_done.set()
+
+    async with gate.interactive():
+        t1 = asyncio.create_task(bg1())
+        await bg1_queued.wait()
+        await asyncio.sleep(0.01)
+        t2 = asyncio.create_task(bg2())
+        await asyncio.sleep(0.02)
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+    await asyncio.wait_for(bg2_done.wait(), timeout=2.0)
+    await t2
+    assert gate.snapshot()["background_active"] == 0
+    assert gate.snapshot()["background_waiting"] == 0
+
+
+@pytest.mark.asyncio
+async def test_local_gate_wakes_multiple_slots_when_max_concurrent_bg_gt_1() -> None:
+    gate = LocalInferenceGate(max_concurrent_bg=2)
+    entered_1 = asyncio.Event()
+    entered_2 = asyncio.Event()
+    release = asyncio.Event()
+
+    async def worker(ev: asyncio.Event) -> None:
+        async with gate.background():
+            ev.set()
+            await release.wait()
+
+    async with gate.interactive():
+        t1 = asyncio.create_task(worker(entered_1))
+        t2 = asyncio.create_task(worker(entered_2))
+        await asyncio.sleep(0.02)
+        assert not entered_1.is_set() and not entered_2.is_set()
+
+    # Both workers MUST wake concurrently when interactive exits (no lost wakeup on slot 2).
+    await asyncio.wait_for(asyncio.gather(entered_1.wait(), entered_2.wait()), timeout=2.0)
+    assert gate.snapshot()["background_active"] == 2
+    assert gate.snapshot()["background_waiting"] == 0
+    release.set()
+    await asyncio.gather(t1, t2)
+    assert gate.snapshot()["background_active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_runner_serializes_local_bg_but_not_cloud_bots(tmp_path: Path) -> None:
+    bots_dir = tmp_path / "bots"
+    create_bot(bots_dir, _local_bot_payload("local-a"))
+    create_bot(bots_dir, _local_bot_payload("local-b"))
+    create_bot(
+        bots_dir,
+        _local_bot_payload("cloud-c", backend="anthropic", plan="api", model="claude-sonnet-4-6"),
+        env={"ANTHROPIC_API_KEY": "sk-test"},
+    )
+    reg = BotRegistry(bots_dir)
+    ledger = BotSpendLedger(tmp_path / "spend.db")
+    gate = LocalInferenceGate(max_concurrent_bg=1)
+
+    active_local = 0
+    max_active_local = 0
+    cloud_ran_while_interactive = False
+
+    async def _exec(manifest: Any, _sid: str, _prompt: str, _turns: int, _soul: str) -> BotTurnExecution:
+        nonlocal active_local, max_active_local, cloud_ran_while_interactive
+        if manifest.id == "cloud-c":
+            cloud_ran_while_interactive = gate.snapshot()["interactive_active"] > 0
+            return BotTurnExecution(reply="cloud ok", model="claude-sonnet-4-6")
+        active_local += 1
+        max_active_local = max(max_active_local, active_local)
+        await asyncio.sleep(0.04)
+        active_local -= 1
+        return BotTurnExecution(reply="local ok", model="qwen-local")
+
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=ledger,
+        env_provider=lambda: {"ANTHROPIC_API_KEY": "sk-test"},
+        turn_executor=_exec,
+        local_gate=gate,
+    )
+
+    # Cloud bot runs immediately even while an interactive turn holds the local gate
+    async with gate.interactive():
+        res_cloud = await asyncio.wait_for(runner.run_turn("cloud-c", "ping", unattended=True), timeout=2.0)
+        assert res_cloud.reply == "cloud ok"
+        assert cloud_ran_while_interactive is True
+
+    # Two local background bots serialize through the local gate
+    r_a, r_b = await asyncio.wait_for(
+        asyncio.gather(
+            runner.run_turn("local-a", "job a", unattended=True),
+            runner.run_turn("local-b", "job b", unattended=True),
+        ),
+        timeout=3.0,
+    )
+    assert r_a.reply == "local ok"
+    assert r_b.reply == "local ok"
+    assert max_active_local == 1
+
+    summary = runner.run_summary()
+    assert summary["total"] == 3
+    assert summary["completed"] == 3
+    assert len(runner.recent_runs("local-a")) == 1
+    ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_budget_proxy_yields_between_local_bg_calls_for_interactive(tmp_path: Path) -> None:
+    bots_dir = tmp_path / "bots"
+    manifest = create_bot(bots_dir, _local_bot_payload("yieldbot"))
+    ledger = BotSpendLedger(tmp_path / "spend.db")
+    gate = LocalInferenceGate(max_concurrent_bg=1)
+    called = asyncio.Event()
+
+    class _FakeLocalProvider:
+        billing_mode = "local"
+
+        async def stream_message(self, _req: Any):
+            called.set()
+            yield SimpleNamespace(text="hello", usage={"input_tokens": 10, "output_tokens": 5}, model="qwen-local")
+
+    proxy = _BotBudgetProviderProxy(
+        _FakeLocalProvider(),
+        manifest=manifest,
+        spend_ledger=ledger,
+        run_id="r1",
+        local_priority_gate=gate,
+    )
+
+    async def _consume() -> str:
+        out = []
+        async for ev in proxy.stream_message(SimpleNamespace(model="qwen-local")):
+            out.append(ev.text)
+        return "".join(out)
+
+    async with gate.interactive():
+        task = asyncio.create_task(_consume())
+        await asyncio.sleep(0.03)
+        assert not called.is_set()
+
+    result = await asyncio.wait_for(task, timeout=2.0)
+    assert result == "hello"
+    ledger.close()
+
+
+def _manifest_payload(
+    bot_id: str,
+    *,
+    workspace: Path,
+    routines: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": bot_id,
+        "name": f"Bot {bot_id}",
+        "deployment": "light",
+        "exposure": "internal",
+        "memory": "isolated",
+        "profile": "minimal",
+        "enabled": True,
+        "soul": "SOUL.md",
+        "workspace": str(workspace),
+        "model": {"backend": "local", "plan": "local", "model": "qwen-local"},
+        "limits": {"spend_daily_usd": 5.0, "max_turns_per_run": 10},
+        "routines": routines or [],
+    }
+
+
+def test_manifest_missed_policy_validation_and_widening(tmp_path: Path) -> None:
+    ws = tmp_path / "wakebot" / "workspace"
+    # Valid round-trip
+    m = parse_bot_manifest(
+        _manifest_payload(
+            "wakebot",
+            workspace=ws,
+            routines=[
+                {
+                    "id": "morning",
+                    "schedule": "0 8 * * *",
+                    "prompt": "Morning check",
+                    "enabled": True,
+                    "missed_policy": "run_once",
+                    "missed_window_hours": 12,
+                }
+            ],
+        ),
+        bots_dir=tmp_path,
+    )
+    assert m.routines[0].missed_policy == "run_once"
+    assert m.routines[0].missed_window_hours == 12
+    dumped = serialize_manifest_yaml(m)
+    assert "missed_policy: run_once" in dumped
+    assert "missed_window_hours: 12" in dumped
+
+    # Invalid missed_policy / missed_window_hours rejected fail-closed
+    for bad in (
+        {"missed_policy": "replay_all"},
+        {"missed_window_hours": 0},
+        {"missed_window_hours": 73},
+        {"missed_window_hours": True},
+    ):
+        with pytest.raises(BotManifestError):
+            parse_bot_manifest(
+                _manifest_payload(
+                    "badbot",
+                    workspace=tmp_path / "badbot" / "workspace",
+                    routines=[{"id": "r1", "schedule": "0 8 * * *", "prompt": "hi", **bad}],
+                ),
+                bots_dir=tmp_path,
+            )
+
+    # Power-widening flags skip -> run_once and widening missed_window_hours
+    old_skip = parse_bot_manifest(
+        _manifest_payload(
+            "wakebot",
+            workspace=ws,
+            routines=[{"id": "morning", "schedule": "0 8 * * *", "prompt": "Morning check", "enabled": True}],
+        ),
+        bots_dir=tmp_path,
+    )
+    assert detect_power_widening(old_skip, m)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_sleep_wake_skip_vs_run_once_and_restart_persistence(
+    tmp_path: Path,
+) -> None:
+    prev_pause = _pause.installed()
+    pause_state = _pause.PauseState(tmp_path / "pause.json")
+    _pause.install(pause_state)
+    ledger = BotSpendLedger(tmp_path / "spend.db")
+    try:
+        bots_dir = tmp_path / "bots"
+        create_bot(
+            bots_dir,
+            _local_bot_payload(
+                "laptop-bot",
+                routines=[
+                    {
+                        "id": "skip-routine",
+                        "schedule": "0 8 * * *",
+                        "prompt": "Skip if asleep",
+                        "enabled": True,
+                        "missed_policy": "skip",
+                    },
+                    {
+                        "id": "wake-routine",
+                        "schedule": "0 8 * * *",
+                        "prompt": "Catch up on wake",
+                        "enabled": True,
+                        "missed_policy": "run_once",
+                        "missed_window_hours": 6,
+                    },
+                    {
+                        "id": "short-window",
+                        "schedule": "0 8 * * *",
+                        "prompt": "Short catch-up window",
+                        "enabled": True,
+                        "missed_policy": "run_once",
+                        "missed_window_hours": 2,
+                    },
+                ],
+            ),
+        )
+
+        calls: list[tuple[str, str]] = []
+
+        async def _exec(_m: Any, sid: str, prompt: str, _turns: int, _soul: str) -> BotTurnExecution:
+            calls.append((sid, prompt))
+            return BotTurnExecution(reply="ok", model="qwen-local")
+
+        reg = BotRegistry(bots_dir)
+        runner = BotRunner(registry=reg, spend_ledger=ledger, turn_executor=_exec)
+
+        # Seed on Day 1 at 07:30 UTC (persists watermarks inside floored bot_spend_ledger.db at 0600)
+        sched1 = BotRoutineScheduler(runner, watermark_ledger=ledger, tz=timezone.utc)
+        t_seed = datetime(2026, 6, 1, 7, 30, 0, tzinfo=timezone.utc)
+        assert await sched1.tick(now=t_seed, seed_only=True) == []
+        ledger_path = tmp_path / "spend.db"
+        assert ledger_path.exists()
+        assert stat.S_IMODE(os.stat(ledger_path).st_mode) == 0o600
+
+        # Simulate laptop sleep + daemon restart; wakes 3 hours late at 11:00 UTC
+        # - skip-routine: skipped (age 3h > 120s grace)
+        # - wake-routine (6h window): fires ONCE as catch_up
+        # - short-window (2h window): skipped (age 3h > 2h window)
+        sched2 = BotRoutineScheduler(runner, watermark_ledger=ledger, tz=timezone.utc)
+        t_wake = datetime(2026, 6, 1, 11, 0, 0, tzinfo=timezone.utc)
+        assert await sched2.tick(now=t_wake, seed_only=True) == []
+        receipts = await sched2.tick(now=t_wake + timedelta(seconds=5), wait=True)
+        assert len(receipts) == 1
+        assert receipts[0]["routine_id"] == "wake-routine"
+        assert receipts[0].get("catch_up") is True
+        assert len(calls) == 1
+        assert calls[0][0] == "bot:laptop-bot:routine-wake-routine"
+        assert "Catch-up run" in calls[0][1]
+
+        # A second tick right after does NOT double-fire
+        assert await sched2.tick(now=t_wake + timedelta(seconds=35), wait=True) == []
+
+        # Disabled bot advances watermarks so re-enabling later NEVER replays skipped slots
+        from prometheus.bots import set_bot_enabled
+
+        set_bot_enabled(bots_dir, "laptop-bot", enabled=False)
+        t_disabled_tick = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        assert await sched2.tick(now=t_disabled_tick, wait=True) == []
+        # Next day 09:00 while disabled: watermark advances past 08:00 without firing
+        t_day2_disabled = datetime(2026, 6, 2, 9, 0, 0, tzinfo=timezone.utc)
+        assert await sched2.tick(now=t_day2_disabled, wait=True) == []
+        # Re-enable at 09:30: MUST NOT replay Day 2 08:00 as catch-up
+        set_bot_enabled(bots_dir, "laptop-bot", enabled=True, confirm=True)
+        assert await sched2.tick(now=datetime(2026, 6, 2, 9, 30, 0, tzinfo=timezone.utc), wait=True) == []
+        assert len(calls) == 1
+
+        # Pause Everything STILL wins over run_once catch-up:
+        # Day 3: pause at 07:50, resume at 08:30, tick at 09:00 -> MUST NOT replay 08:00
+        t_pause = datetime(2026, 6, 3, 7, 50, 0, tzinfo=timezone.utc)
+        pause_state.pause(by="owner", reason="maintenance")
+        assert await sched2.tick(now=t_pause) == []
+        pause_state.resume(by="owner")
+        # Stamp resumed_at at 08:30 UTC in pause file so 08:00 is before resumed_at
+        import json
+
+        parsed_pause = json.loads(pause_state.path.read_text(encoding="utf-8"))
+        parsed_pause["resumed_at"] = datetime(2026, 6, 3, 8, 30, 0, tzinfo=timezone.utc).timestamp()
+        pause_state.path.write_text(json.dumps(parsed_pause), encoding="utf-8")
+
+        t_after_pause = datetime(2026, 6, 3, 9, 0, 0, tzinfo=timezone.utc)
+        assert await sched2.tick(now=t_after_pause, wait=True) == []
+        assert len(calls) == 1
+
+        # Day 4: on-time slot at 08:00:30 UTC fires ALL 3 routines normally (no catch_up flag)
+        t_ontime = datetime(2026, 6, 4, 8, 0, 30, tzinfo=timezone.utc)
+        on_time_res = await sched2.tick(now=t_ontime, wait=True)
+        assert {r["routine_id"] for r in on_time_res} == {"skip-routine", "wake-routine", "short-window"}
+        assert all("catch_up" not in r for r in on_time_res)
+
+        summary = runner.run_summary(now=t_ontime.timestamp())
+        assert summary["total"] == 3  # Day 1 catch-up is >24h old vs Day 4
+        assert summary["completed"] == 3
+        assert summary["paused"] == 0
+    finally:
+        ledger.close()
+        _pause.install(prev_pause)
+
+
+def test_bots_routes_expose_local_queue_runs_summary_and_missed_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from prometheus.web.bots_routes import register_bots_routes
+
+    bots_dir = tmp_path / "bots"
+    create_bot(
+        bots_dir,
+        _local_bot_payload(
+            "ops",
+            routines=[
+                {
+                    "id": "daily",
+                    "schedule": "0 8 * * *",
+                    "prompt": "Daily check",
+                    "enabled": True,
+                    "missed_policy": "run_once",
+                    "missed_window_hours": 8,
+                }
+            ],
+        ),
+    )
+    app = FastAPI()
+    monkeypatch.setattr("prometheus.config.paths.data_dir_path", lambda: tmp_path / "data")
+    monkeypatch.setattr("prometheus.bots.runtime.default_spend_ledger_path", lambda: tmp_path / "data" / "bot_spend_ledger.db")
+    register_bots_routes(app, config_provider=lambda: {}, bots_dir=bots_dir)
+    client = TestClient(app)
+
+    res = client.get("/api/bots")
+    assert res.status_code == 200
+    body = res.json()
+    assert "local_queue" in body
+    assert body["local_queue"]["max_concurrent_bg"] >= 1
+    assert "runs_summary" in body
+    assert body["runs_summary"]["total"] == 0
+    assert body["bots"][0]["routines"][0]["missed_policy"] == "run_once"
+    assert body["bots"][0]["routines"][0]["missed_window_hours"] == 8
+
+    det = client.get("/api/bots/ops")
+    assert det.status_code == 200
+    det_body = det.json()
+    assert det_body["recent_runs"] == []
+    assert det_body["bot"]["routines"][0]["missed_policy"] == "run_once"
+    assert det_body["bot"]["routines"][0]["missed_window_hours"] == 8

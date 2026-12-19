@@ -34,6 +34,12 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from prometheus.bots.local_queue import (
+    DEFAULT_MAX_CONCURRENT_LOCAL_BG,
+    LocalInferenceGate,
+    get_local_inference_gate,
+    is_local_bot_backend,
+)
 from prometheus.bots.manifest import (
     INTERNET_FACING_SAFE_TOOLS,
     BotManifest,
@@ -212,6 +218,7 @@ class _BotBudgetProviderProxy:
         run_id: str,
         now_provider: Callable[[], float | None] | None = None,
         parent: _BotBudgetProviderProxy | None = None,
+        local_priority_gate: LocalInferenceGate | None = None,
     ) -> None:
         self._provider = provider
         self._manifest = manifest
@@ -219,6 +226,7 @@ class _BotBudgetProviderProxy:
         self._run_id = run_id
         self._now_provider = now_provider
         self._parent = parent
+        self._local_priority_gate = local_priority_gate
         self.recorded_cost_usd: float = 0.0
         self.recorded_input_tokens: int = 0
         self.recorded_output_tokens: int = 0
@@ -257,6 +265,7 @@ class _BotBudgetProviderProxy:
             run_id=self._run_id,
             now_provider=self._now_provider,
             parent=root,
+            local_priority_gate=self._local_priority_gate,
         )
 
     def _accumulate(self, *, cost_usd: float, input_tokens: int, output_tokens: int) -> None:
@@ -337,6 +346,8 @@ class _BotBudgetProviderProxy:
     async def stream_message(self, request: Any) -> AsyncIterator[Any]:
         # Pre-call budget check: fails closed on budget exhaustion OR ledger error.
         self._spend_ledger.check_budget(self._manifest, now=self._current_now())
+        if self._local_priority_gate is not None:
+            await self._local_priority_gate.wait_for_interactive_idle()
         req_model = str(getattr(request, "model", None) or self._manifest.model.model or "")
         reported_in = 0
         reported_out = 0
@@ -372,6 +383,8 @@ class _BotBudgetProviderProxy:
     async def complete(self, *args: Any, **kwargs: Any) -> Any:
         """Proxy non-streaming side-model calls (e.g. compactor summaries) under the same cap."""
         self._spend_ledger.check_budget(self._manifest, now=self._current_now())
+        if self._local_priority_gate is not None:
+            await self._local_priority_gate.wait_for_interactive_idle()
         reported_in = 0
         reported_out = 0
         model_name = str(kwargs.get("model") or self._manifest.model.model or "")
@@ -402,6 +415,7 @@ def _wrap_side_model_compactor(
     run_id: str,
     now_provider: Callable[[], float | None] | None = None,
     parent: _BotBudgetProviderProxy | None = None,
+    local_priority_gate: LocalInferenceGate | None = None,
 ) -> Any | None:
     """Wrap any side-model provider inside *compactor* with the budget proxy, or disable if unwrappable."""
     if compactor is None:
@@ -421,6 +435,7 @@ def _wrap_side_model_compactor(
                         run_id=run_id,
                         now_provider=now_provider,
                         parent=parent,
+                        local_priority_gate=local_priority_gate,
                     ),
                 )
                 return cloned
@@ -682,6 +697,7 @@ def build_bot_loop_context(
     unattended: bool = False,
     now_provider: Callable[[], float | None] | None = None,
     provider_override: Any | None = None,
+    local_priority_gate: LocalInferenceGate | None = None,
 ) -> Any:
     """Clone *base_ctx* into an isolated per-bot ``LoopContext`` without mutating *base_ctx*.
 
@@ -722,6 +738,15 @@ def build_bot_loop_context(
 
     effective_provider = raw_provider
     budget_proxy: _BotBudgetProviderProxy | None = None
+    yield_gate = (
+        local_priority_gate
+        if (
+            local_priority_gate is not None
+            and unattended
+            and is_local_bot_backend(manifest.model.backend, manifest.model.plan)
+        )
+        else None
+    )
     if spend_ledger is not None and raw_provider is not None:
         budget_proxy = _BotBudgetProviderProxy(
             raw_provider,
@@ -729,6 +754,7 @@ def build_bot_loop_context(
             spend_ledger=spend_ledger,
             run_id=run_id or uuid.uuid4().hex,
             now_provider=now_provider,
+            local_priority_gate=yield_gate,
         )
         effective_provider = budget_proxy
     if effective_provider is not None:
@@ -763,6 +789,7 @@ def build_bot_loop_context(
             run_id=run_id or uuid.uuid4().hex,
             now_provider=now_provider,
             parent=budget_proxy,
+            local_priority_gate=yield_gate,
         )
     if hasattr(base_ctx, "max_tool_iterations_cloud"):
         cloud_cap = getattr(base_ctx, "max_tool_iterations_cloud", None)
@@ -799,6 +826,7 @@ async def default_app_turn_executor(
     config: Mapping[str, Any] | None = None,
     unattended: bool = True,
     now_provider: Callable[[], float | None] | None = None,
+    local_priority_gate: LocalInferenceGate | None = None,
 ) -> BotTurnExecution:
     """Execute one bot turn through the daemon's real ``run_loop`` + ``session_mgr``.
 
@@ -832,6 +860,7 @@ async def default_app_turn_executor(
         config=config,
         unattended=unattended,
         now_provider=now_provider,
+        local_priority_gate=local_priority_gate,
     )
 
     from contextlib import nullcontext
@@ -962,6 +991,7 @@ class BotRunner:
         turn_executor: TurnExecutor | None = None,
         app: Any | None = None,
         history_limit: int = 200,
+        local_gate: LocalInferenceGate | None = None,
     ) -> None:
         self.registry = registry
         self.spend_ledger = spend_ledger
@@ -969,6 +999,7 @@ class BotRunner:
         self._env_provider = env_provider or (lambda: os.environ)
         self._turn_executor = turn_executor
         self._app = app
+        self._local_gate = local_gate
         self._active_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._bot_locks: dict[str, asyncio.Lock] = {}
         self._run_history: collections.deque[dict[str, Any]] = collections.deque(
@@ -986,6 +1017,72 @@ class BotRunner:
         entry = self._last_run_by_bot.get(bot_id)
         return dict(entry) if entry is not None else None
 
+    def recent_runs(self, bot_id: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Most recent bot runs (newest first), optionally filtered to *bot_id*."""
+        cap = max(1, min(200, int(limit)))
+        out: list[dict[str, Any]] = []
+        for item in reversed(self._run_history):
+            if bot_id is not None and item.get("bot_id") != bot_id:
+                continue
+            out.append(dict(item))
+            if len(out) >= cap:
+                break
+        return out
+
+    def run_summary(self, *, window_seconds: float = 86400.0, now: float | None = None) -> dict[str, Any]:
+        """Compact operational summary of bot runs within the last *window_seconds*."""
+        ref = float(now) if now is not None else time.time()
+        cutoff = ref - max(60.0, float(window_seconds))
+        total = completed = failed = timed_out = budget_exceeded = cancelled = paused = catch_up = 0
+        cost_usd = 0.0
+        for item in self._run_history:
+            ts = item.get("finished_at") or item.get("started_at") or 0.0
+            if not isinstance(ts, (int, float)) or float(ts) < cutoff:
+                continue
+            total += 1
+            st = str(item.get("status") or "")
+            if st == "completed":
+                completed += 1
+            elif st == "failed":
+                failed += 1
+            elif st == "timed_out":
+                timed_out += 1
+            elif st == "budget_exceeded":
+                budget_exceeded += 1
+            elif st == "cancelled":
+                cancelled += 1
+            elif st == "paused":
+                paused += 1
+            if item.get("catch_up") is True:
+                catch_up += 1
+            c = item.get("cost_usd")
+            if isinstance(c, (int, float)) and math.isfinite(float(c)) and float(c) > 0:
+                cost_usd += float(c)
+        return {
+            "window_hours": round(max(60.0, float(window_seconds)) / 3600.0, 2),
+            "total": total,
+            "completed": completed,
+            "failed": failed,
+            "timed_out": timed_out,
+            "budget_exceeded": budget_exceeded,
+            "cancelled": cancelled,
+            "paused": paused,
+            "catch_up": catch_up,
+            "cost_usd": round(cost_usd, 4),
+        }
+
+    def _effective_local_gate(self, cfg: Mapping[str, Any] | None = None) -> LocalInferenceGate:
+        gate = self._local_gate if self._local_gate is not None else get_local_inference_gate()
+        if isinstance(cfg, Mapping):
+            bots_cfg = cfg.get("bots")
+            if isinstance(bots_cfg, Mapping) and "max_concurrent_local_background" in bots_cfg:
+                raw_lim = bots_cfg.get("max_concurrent_local_background")
+                if isinstance(raw_lim, int) and not isinstance(raw_lim, bool):
+                    gate.set_max_concurrent_bg(raw_lim)
+                else:
+                    gate.set_max_concurrent_bg(DEFAULT_MAX_CONCURRENT_LOCAL_BG)
+        return gate
+
     def _record_run(
         self,
         *,
@@ -997,6 +1094,7 @@ class BotRunner:
         run_id: str | None = None,
         cost_usd: float | None = None,
         error: str | None = None,
+        catch_up: bool = False,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "bot_id": bot_id,
@@ -1011,6 +1109,8 @@ class BotRunner:
             entry["cost_usd"] = round(float(cost_usd), 6)
         if error is not None:
             entry["error"] = error
+        if catch_up:
+            entry["catch_up"] = True
         self._run_history.append(entry)
         self._last_run_by_bot[bot_id] = entry
         return dict(entry)
@@ -1158,6 +1258,7 @@ class BotRunner:
         now: float | None = None,
         unattended: bool = True,
         timeout_seconds: float | None = None,
+        catch_up: bool = False,
     ) -> BotTurnResult:
         """Run one guarded bot turn (manual run-now or routine) and persist real usage spend.
 
@@ -1218,8 +1319,12 @@ class BotRunner:
                 "billed_by_proxy": False,
             }
             now_fn = (lambda: now) if now is not None else None
+            use_local_bg_gate = effective_unattended and is_local_bot_backend(
+                manifest.model.backend, manifest.model.plan
+            )
+            local_gate = self._effective_local_gate(cfg) if use_local_bg_gate else None
 
-            async def _execute(session_id: str, effective_max_turns: int) -> BotTurnExecution:
+            async def _execute_inner(session_id: str, effective_max_turns: int) -> BotTurnExecution:
                 if self._turn_executor is not None:
                     return await self._turn_executor(
                         manifest, session_id, prompt.strip(), effective_max_turns, soul_text
@@ -1239,8 +1344,15 @@ class BotRunner:
                         config=cfg,
                         unattended=effective_unattended,
                         now_provider=now_fn,
+                        local_priority_gate=local_gate,
                     )
                 raise RuntimeError("no bot turn executor wired")
+
+            async def _execute(session_id: str, effective_max_turns: int) -> BotTurnExecution:
+                if local_gate is not None:
+                    async with local_gate.background():
+                        return await _execute_inner(session_id, effective_max_turns)
+                return await _execute_inner(session_id, effective_max_turns)
 
             # Run inside a dedicated child task so cancel_bot() NEVER cancels a caller's outer task
             # (such as BotRoutineScheduler.run_loop) (B-5).
@@ -1284,6 +1396,7 @@ class BotRunner:
                     routine_id=routine_id,
                     run_id=run_id,
                     error=err_msg,
+                    catch_up=catch_up,
                 )
                 raise
             finally:
@@ -1313,6 +1426,7 @@ class BotRunner:
                 routine_id=routine_id,
                 run_id=run_id,
                 cost_usd=cost_usd,
+                catch_up=catch_up,
             )
             return BotTurnResult(
                 run_id=run_id,
@@ -1339,6 +1453,8 @@ class BotRunner:
         now: float | None = None,
         timeout_seconds: float | None = None,
         tz: tzinfo | None = None,
+        catch_up: bool = False,
+        scheduled_for: str | None = None,
     ) -> BotTurnResult:
         """Execute a declared routine for *bot_id* strictly unattended through :meth:`run_turn`."""
         manifest = self._resolve_manifest(bot_id)
@@ -1349,7 +1465,15 @@ class BotRunner:
             raise BotManifestError(f"routine {routine_id!r} for bot {bot_id!r} is disabled")
         cfg = self._config_provider() or {}
         routine_tz = tz if tz is not None else _resolve_routine_tz(cfg)
-        stamped_prompt = _format_routine_prompt(routine.prompt, now=now, tz=routine_tz)
+        base_prompt = routine.prompt
+        if catch_up:
+            note = (
+                f"[Catch-up run — originally scheduled for {scheduled_for}; host was asleep/offline]"
+                if scheduled_for
+                else "[Catch-up run — missed while host was asleep/offline]"
+            )
+            base_prompt = f"{note}\n\n{base_prompt.strip()}"
+        stamped_prompt = _format_routine_prompt(base_prompt, now=now, tz=routine_tz)
         return await self.run_turn(
             bot_id,
             stamped_prompt,
@@ -1359,6 +1483,7 @@ class BotRunner:
             now=now,
             unattended=True,
             timeout_seconds=timeout_seconds,
+            catch_up=catch_up,
         )
 
     async def run_guarded_session_turn(
@@ -1547,18 +1672,61 @@ def _last_resumed_at() -> float | None:
         return None
     if isinstance(data, dict) and data.get("paused") is False:
         val = data.get("resumed_at")
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
             return float(val)
     return None
+
+
+MISSED_GRACE_SECONDS: float = 120.0
+
+
+def _parse_utc_watermark(raw: str | None) -> datetime | None:
+    """Strictly parse a stored ISO-8601 watermark into a tz-aware UTC ``datetime``."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _load_watermarks_from_ledger(ledger: BotSpendLedger) -> dict[tuple[str, str], datetime]:
+    """Load and validate durable routine watermarks from the floored ``bot_spend_ledger.db``."""
+    try:
+        raw_map = ledger.load_routine_watermarks()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("bot scheduler could not load routine watermarks from ledger: %s", exc)
+        return {}
+    out: dict[tuple[str, str], datetime] = {}
+    for key, raw_occ in raw_map.items():
+        parsed = _parse_utc_watermark(raw_occ)
+        if parsed is not None:
+            out[key] = parsed
+    return out
 
 
 class BotRoutineScheduler:
     """Daemon-side scheduler for bot ``routines`` (stamped as each bot; bots cannot touch cron).
 
-    Pause Everything contract:
+    Pause Everything & laptop sleep/wake contract:
     - While paused, :meth:`tick` advances occurrence watermarks WITHOUT dispatching any routine.
     - When resumed (even after a short pause between poll ticks), any occurrence at or before
       ``resumed_at`` is watermarked and skipped; routines wait for their next natural slot.
+    - Disabled bots and disabled routines also advance their watermarks so re-enabling them
+      never replays missed slots as sleep catch-up.
+    - On-time occurrences (age <= ``MISSED_GRACE_SECONDS``) dispatch normally for all policies.
+    - Stale occurrences missed during OS sleep or daemon downtime (age > ``MISSED_GRACE_SECONDS``):
+      ``missed_policy="skip"`` advances the watermark without firing; ``missed_policy="run_once"``
+      dispatches AT MOST ONE catch-up run if within ``missed_window_hours`` (and never replays
+      occurrences covered by Pause Everything).
+    - Durable watermarks persist inside the existing OS-floored ``bot_spend_ledger.db`` SQLite
+      database when ``watermark_ledger`` is provided.
     - Each due routine executes in its own isolated child task so cancelling/disabling one bot
       never kills the scheduler or stalls other bots (B-5).
     """
@@ -1569,13 +1737,29 @@ class BotRoutineScheduler:
         *,
         history_limit: int = 200,
         tz: tzinfo | None = None,
+        watermark_ledger: BotSpendLedger | None = None,
+        missed_grace_seconds: float = MISSED_GRACE_SECONDS,
     ) -> None:
         self.runner = runner
         self._tz_override: tzinfo | None = tz
-        self._watermarks: dict[tuple[str, str], str] = {}
+        self._watermark_ledger: BotSpendLedger | None = watermark_ledger
+        self._missed_grace_seconds: float = max(1.0, float(missed_grace_seconds))
+        self._watermarks: dict[tuple[str, str], datetime] = (
+            _load_watermarks_from_ledger(watermark_ledger) if watermark_ledger is not None else {}
+        )
         self._seeded: bool = False
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=max(1, history_limit))
         self._inflight: set[asyncio.Task[dict[str, Any]]] = set()
+
+    def _persist_watermarks(self, updates: Mapping[tuple[str, str], datetime]) -> None:
+        if self._watermark_ledger is None or not updates:
+            return
+        try:
+            self._watermark_ledger.save_routine_watermarks(
+                {k: dt.astimezone(timezone.utc).isoformat() for k, dt in updates.items()}
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("bot scheduler could not persist routine watermarks: %s", exc)
 
     @property
     def history(self) -> list[dict[str, Any]]:
@@ -1605,12 +1789,22 @@ class BotRoutineScheduler:
         *,
         tz: tzinfo | None = None,
     ) -> None:
+        dirty: dict[tuple[str, str], datetime] = {}
         for m in manifests:
             for r in m.routines:
+                key = (m.id, r.id)
+                # Preserve a previously persisted watermark ONLY for enabled ``run_once`` routines
+                # on enabled bots so a daemon restart after laptop sleep can catch up once within
+                # ``missed_window_hours`` without ever replaying disabled bots/routines.
+                if m.enabled and r.enabled and r.missed_policy == "run_once" and key in self._watermarks:
+                    continue
                 occ_dt = _routine_occurrence_dt(r.schedule, now_dt, tz=tz)
-                if occ_dt is not None:
-                    self._watermarks[(m.id, r.id)] = occ_dt.isoformat()
+                if occ_dt is not None and self._watermarks.get(key) != occ_dt:
+                    self._watermarks[key] = occ_dt
+                    if r.missed_policy == "run_once":
+                        dirty[key] = occ_dt
         self._seeded = True
+        self._persist_watermarks(dirty)
 
     async def _run_one_routine(
         self,
@@ -1621,6 +1815,7 @@ class BotRoutineScheduler:
         *,
         clock_override: float | None = None,
         routine_tz: tzinfo | None = None,
+        catch_up: bool = False,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "bot_id": bot_id,
@@ -1628,6 +1823,8 @@ class BotRoutineScheduler:
             "occurrence": occ,
             "started_at": started_ts,
         }
+        if catch_up:
+            entry["catch_up"] = True
         try:
             # Pass now=clock_override ONLY if the caller injected a synthetic clock; in production
             # clock_override is None so spend is stamped at record time (never stale tick start time).
@@ -1636,6 +1833,8 @@ class BotRoutineScheduler:
                 routine_id,
                 now=clock_override,
                 tz=routine_tz,
+                catch_up=catch_up,
+                scheduled_for=occ if catch_up else None,
             )
             entry["status"] = "completed"
             entry["run_id"] = result.run_id
@@ -1699,16 +1898,21 @@ class BotRoutineScheduler:
         # Pause Everything holds the schedule and advances watermarks so resume
         # never replays ticks that fell while paused.
         if _pause.current() is not None:
+            dirty_paused: dict[tuple[str, str], datetime] = {}
             for m in manifests:
                 for r in m.routines:
                     occ_dt = _routine_occurrence_dt(r.schedule, now_dt, tz=routine_tz)
-                    if occ_dt is not None:
-                        self._watermarks[(m.id, r.id)] = occ_dt.isoformat()
+                    if occ_dt is not None and self._watermarks.get((m.id, r.id)) != occ_dt:
+                        self._watermarks[(m.id, r.id)] = occ_dt
+                        if r.missed_policy == "run_once":
+                            dirty_paused[(m.id, r.id)] = occ_dt
+            self._persist_watermarks(dirty_paused)
             return []
 
         resumed_at = _last_resumed_at()
         due_tasks: list[asyncio.Task[dict[str, Any]]] = []
         dispatched_receipts: list[dict[str, Any]] = []
+        dirty: dict[tuple[str, str], datetime] = {}
 
         def _on_done(t: asyncio.Task[dict[str, Any]]) -> None:
             self._inflight.discard(t)
@@ -1721,30 +1925,59 @@ class BotRoutineScheduler:
             self._history.append(t.result())
 
         for m in manifests:
-            if not m.enabled:
-                continue
             for r in m.routines:
-                if not r.enabled:
-                    continue
                 occ_dt = _routine_occurrence_dt(r.schedule, now_dt, tz=routine_tz)
                 if occ_dt is None:
                     continue
-                occ = occ_dt.isoformat()
                 key = (m.id, r.id)
+                if not m.enabled or not r.enabled:
+                    # Advance watermarks while disabled so re-enabling never replays skipped slots.
+                    if self._watermarks.get(key) != occ_dt:
+                        self._watermarks[key] = occ_dt
+                        if r.missed_policy == "run_once":
+                            dirty[key] = occ_dt
+                    continue
                 prev = self._watermarks.get(key)
                 if prev is None:
                     # Newly added routine: watermark to current slot; fires on next slot.
-                    self._watermarks[key] = occ
+                    self._watermarks[key] = occ_dt
+                    if r.missed_policy == "run_once":
+                        dirty[key] = occ_dt
                     continue
-                if occ <= prev:
+                if occ_dt <= prev:
                     continue
                 # NB-2: If a short pause started and resumed between scheduler polls,
                 # any occurrence at or before resumed_at is watermarked and skipped.
-                if resumed_at is not None and resumed_at <= now_ts and occ_dt.timestamp() <= resumed_at:
-                    self._watermarks[key] = occ
+                # Only skip resumed_at when a synthetic future/past test clock is explicitly
+                # earlier than wall-clock resumed_at; on live ticks, suppress even across
+                # backward NTP steps.
+                if (
+                    resumed_at is not None
+                    and (clock_override is None or resumed_at <= now_ts)
+                    and occ_dt.timestamp() <= resumed_at
+                ):
+                    self._watermarks[key] = occ_dt
+                    if r.missed_policy == "run_once":
+                        dirty[key] = occ_dt
                     continue
+                # Laptop sleep/wake missed-occurrence policy:
+                age_seconds = max(0.0, now_ts - occ_dt.timestamp())
+                is_catch_up = False
+                if age_seconds > self._missed_grace_seconds:
+                    if r.missed_policy != "run_once":
+                        self._watermarks[key] = occ_dt
+                        continue
+                    max_window_seconds = float(r.missed_window_hours) * 3600.0
+                    if age_seconds > max_window_seconds:
+                        self._watermarks[key] = occ_dt
+                        dirty[key] = occ_dt
+                        continue
+                    is_catch_up = True
                 # Remember dispatch BEFORE running so a crash never causes a runaway loop.
-                self._watermarks[key] = occ
+                occ = occ_dt.isoformat()
+                self._watermarks[key] = occ_dt
+                if r.missed_policy == "run_once":
+                    dirty[key] = occ_dt
                 task = asyncio.create_task(
                     self._run_one_routine(
                         m.id,
@@ -1753,21 +1986,25 @@ class BotRoutineScheduler:
                         now_ts,
                         clock_override=clock_override,
                         routine_tz=routine_tz,
+                        catch_up=is_catch_up,
                     ),
                     name=f"bot-routine-{m.id}-{r.id}",
                 )
                 self._inflight.add(task)
                 task.add_done_callback(_on_done)
                 due_tasks.append(task)
-                dispatched_receipts.append(
-                    {
-                        "bot_id": m.id,
-                        "routine_id": r.id,
-                        "occurrence": occ,
-                        "started_at": now_ts,
-                        "status": "dispatched",
-                    }
-                )
+                receipt: dict[str, Any] = {
+                    "bot_id": m.id,
+                    "routine_id": r.id,
+                    "occurrence": occ,
+                    "started_at": now_ts,
+                    "status": "dispatched",
+                }
+                if is_catch_up:
+                    receipt["catch_up"] = True
+                dispatched_receipts.append(receipt)
+
+        self._persist_watermarks(dirty)
 
         if not due_tasks:
             return []

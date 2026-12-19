@@ -99,6 +99,13 @@ CREATE TABLE IF NOT EXISTS bot_spend_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_spend_bot_day
     ON bot_spend_entries (bot_id, utc_day);
+CREATE TABLE IF NOT EXISTS bot_routine_watermarks (
+    bot_id TEXT NOT NULL,
+    routine_id TEXT NOT NULL,
+    last_occurrence TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (bot_id, routine_id)
+);
 """
 
 
@@ -185,6 +192,44 @@ class BotSpendLedger:
                     self._conn.close()
                 finally:
                     self._conn = None
+
+    def load_routine_watermarks(self) -> dict[tuple[str, str], str]:
+        """Read persisted routine occurrence watermarks from this floored SQLite ledger."""
+        with self._lock:
+            conn = self._ensure_conn_locked(create=False)
+            if conn is None:
+                return {}
+            rows = conn.execute(
+                "SELECT bot_id, routine_id, last_occurrence FROM bot_routine_watermarks"
+            ).fetchall()
+            out: dict[tuple[str, str], str] = {}
+            for bid, rid, occ in rows:
+                if isinstance(bid, str) and bid and isinstance(rid, str) and rid and isinstance(occ, str) and occ:
+                    out[(bid, rid)] = occ
+            return out
+
+    def save_routine_watermarks(self, entries: Mapping[tuple[str, str], str]) -> None:
+        """Persist routine occurrence watermarks atomically inside this floored SQLite ledger."""
+        if not entries:
+            return
+        now_ts = time.time()
+        with self._lock:
+            conn = self._ensure_conn_locked(create=True)
+            if conn is None:
+                return
+            conn.executemany(
+                """
+                INSERT INTO bot_routine_watermarks (bot_id, routine_id, last_occurrence, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(bot_id, routine_id) DO UPDATE SET
+                    last_occurrence = excluded.last_occurrence,
+                    updated_at = excluded.updated_at
+                """,
+                [(bid, rid, occ, now_ts) for (bid, rid), occ in entries.items()],
+            )
+            conn.commit()
+            if self._db_path is not None:
+                _chmod_ledger_files(self._db_path)
 
     def spent_today(self, bot_id: str, *, now: float | None = None) -> float:
         day = _utc_day(now)
