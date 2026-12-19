@@ -614,6 +614,14 @@ class DiscordAdapter(BasePlatformAdapter):
     async def _dispatch_to_agent(self, event: MessageEvent) -> None:
         """Route a message through AgentLoop and send the response."""
         message = (event.raw or {}).get("message")
+        bot_user = getattr(getattr(self, "_client", None), "user", None)
+        mentions = getattr(message, "mentions", None) or ()
+        await self._maybe_dispatch_bot_channel_triggers(
+            channel_id=event.chat_id,
+            sender_id=event.user_id,
+            text=event.text,
+            mentioned=bool(bot_user is not None and bot_user in mentions),
+        )
 
         # 👀 while processing (Discord's native twin of Slack's reaction ack)
         await self._add_reaction(message, REACTION_PROCESSING)
