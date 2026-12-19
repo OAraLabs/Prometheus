@@ -8,10 +8,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from prometheus.bots import (
+pytest.importorskip("fastapi")
+
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from prometheus.bots import (  # noqa: E402
     BotFolderWatchScheduler,
     BotManifestError,
     BotRegistry,
@@ -25,9 +28,9 @@ from prometheus.bots import (
     read_bot_workspace_file,
     serialize_manifest_yaml,
 )
-from prometheus.bots.folder_watch import BotWorkspacePathError
-from prometheus.engine import pause as _pause
-from prometheus.web.bots_routes import register_bots_routes
+from prometheus.bots.folder_watch import BotWorkspacePathError  # noqa: E402
+from prometheus.engine import pause as _pause  # noqa: E402
+from prometheus.web.bots_routes import register_bots_routes  # noqa: E402
 
 
 def _bot_payload(
