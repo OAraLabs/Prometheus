@@ -391,7 +391,12 @@ def detect_power_widening(
         else:
             if not prev.enabled and r.enabled:
                 reasons.append(f"routine enabled: {r.id!r}")
-            elif r.enabled and (r.schedule != prev.schedule or r.prompt != prev.prompt):
+            elif r.enabled and (
+                r.schedule != prev.schedule
+                or r.prompt != prev.prompt
+                or (prev.missed_policy != "run_once" and r.missed_policy == "run_once")
+                or (r.missed_policy == "run_once" and r.missed_window_hours > prev.missed_window_hours)
+            ):
                 reasons.append(f"enabled routine modified: {r.id!r}")
 
     return reasons
@@ -535,6 +540,8 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
                 "schedule": r.schedule,
                 "prompt": r.prompt,
                 "enabled": r.enabled,
+                "missed_policy": r.missed_policy,
+                "missed_window_hours": r.missed_window_hours,
             }
             for r in existing.routines
         ],

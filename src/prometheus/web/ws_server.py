@@ -2362,13 +2362,22 @@ class WebSocketBridge:
                             bot_ctx: Any,
                             usage_acc: dict[str, Any] | None = None,
                         ) -> tuple[str, Any]:
-                            return await self._run_agent_locked(
-                                clean_sid, session, mode=mode, tool_choice=tool_choice,
-                                raise_on_error=raise_on_error, msg_id=msg_id,
-                                progress=progress, operator=operator, origin=origin,
-                                override_context=bot_ctx,
-                                usage_accumulator=usage_acc,
+                            from contextlib import nullcontext
+
+                            local_gate = getattr(self, "local_inference_gate", None)
+                            gate_cm = (
+                                local_gate.interactive()
+                                if local_gate is not None and hasattr(local_gate, "interactive")
+                                else nullcontext()
                             )
+                            async with gate_cm:
+                                return await self._run_agent_locked(
+                                    clean_sid, session, mode=mode, tool_choice=tool_choice,
+                                    raise_on_error=raise_on_error, msg_id=msg_id,
+                                    progress=progress, operator=operator, origin=origin,
+                                    override_context=bot_ctx,
+                                    usage_accumulator=usage_acc,
+                                )
 
                         try:
                             return await self.bot_session_runner(
@@ -2394,11 +2403,20 @@ class WebSocketBridge:
                                 raise
                             return "", None
 
-                    return await self._run_agent_locked(
-                        session_id, session, mode=mode, tool_choice=tool_choice,
-                        raise_on_error=raise_on_error, msg_id=msg_id,
-                        progress=progress, operator=operator, origin=origin,
+                    from contextlib import nullcontext
+
+                    local_gate = getattr(self, "local_inference_gate", None)
+                    gate_cm = (
+                        local_gate.interactive()
+                        if local_gate is not None and hasattr(local_gate, "interactive")
+                        else nullcontext()
                     )
+                    async with gate_cm:
+                        return await self._run_agent_locked(
+                            session_id, session, mode=mode, tool_choice=tool_choice,
+                            raise_on_error=raise_on_error, msg_id=msg_id,
+                            progress=progress, operator=operator, origin=origin,
+                        )
                 finally:
                     COMPACTION_REPORTER.reset(reporter)
         finally:

@@ -115,6 +115,8 @@ def _serialize_bot(
             "id": r.id,
             "schedule": r.schedule,
             "enabled": r.enabled,
+            "missed_policy": getattr(r, "missed_policy", "skip"),
+            "missed_window_hours": int(getattr(r, "missed_window_hours", 6) or 6),
         }
         if include_detail:
             item["prompt"] = r.prompt
@@ -265,12 +267,18 @@ def register_bots_routes(
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        from prometheus.bots import BotRoutineScheduler
+        from prometheus.bots import BotRoutineScheduler, get_local_inference_gate
 
         runner = _get_runner(reload_manifests=True)
+        bridge = getattr(app.state, "ws_bridge", None)
+        if bridge is not None and getattr(bridge, "local_inference_gate", None) is None:
+            bridge.local_inference_gate = get_local_inference_gate()
         scheduler = getattr(app.state, "bot_routine_scheduler", None)
         if not isinstance(scheduler, BotRoutineScheduler):
-            scheduler = BotRoutineScheduler(runner)
+            scheduler = BotRoutineScheduler(
+                runner,
+                watermark_ledger=runner.spend_ledger,
+            )
             app.state.bot_routine_scheduler = scheduler
         app.state.bot_routine_task = loop.create_task(
             scheduler.run_loop(),
@@ -466,11 +474,42 @@ def register_bots_routes(
             )
             for m in manifests
         ]
+        from prometheus.bots.local_queue import DEFAULT_MAX_CONCURRENT_LOCAL_BG, get_local_inference_gate
+
+        gate_obj = get_local_inference_gate()
+        cfg = config_provider() or {}
+        if isinstance(cfg, Mapping):
+            bots_cfg = cfg.get("bots")
+            if isinstance(bots_cfg, Mapping) and "max_concurrent_local_background" in bots_cfg:
+                raw_lim = bots_cfg.get("max_concurrent_local_background")
+                if isinstance(raw_lim, int) and not isinstance(raw_lim, bool):
+                    gate_obj.set_max_concurrent_bg(raw_lim)
+                else:
+                    gate_obj.set_max_concurrent_bg(DEFAULT_MAX_CONCURRENT_LOCAL_BG)
+        runner = getattr(app.state, "bot_runner", None)
+        runs_summary = (
+            runner.run_summary()
+            if runner is not None and hasattr(runner, "run_summary")
+            else {
+                "window_hours": 24.0,
+                "total": 0,
+                "completed": 0,
+                "failed": 0,
+                "timed_out": 0,
+                "budget_exceeded": 0,
+                "cancelled": 0,
+                "paused": 0,
+                "catch_up": 0,
+                "cost_usd": 0.0,
+            }
+        )
         return {
             "bots": bots,
             "errors": errors,
             "paused": paused,
             "bots_dir": str(reg.bots_dir),
+            "local_queue": gate_obj.snapshot(),
+            "runs_summary": runs_summary,
         }
 
     @app.get("/api/bots")
@@ -546,6 +585,12 @@ def register_bots_routes(
         gate = _get_gate(app)
         paused = _pause.current() is not None
         grants = _bot_grants(gate, manifest.id)
+        runner = getattr(app.state, "bot_runner", None)
+        recent_runs = (
+            runner.recent_runs(bot_id=manifest.id, limit=20)
+            if runner is not None and hasattr(runner, "recent_runs")
+            else []
+        )
         return {
             "bot": _serialize_bot(
                 manifest,
@@ -559,6 +604,7 @@ def register_bots_routes(
             ),
             "grants": grants,
             "recent_spend": ledger.recent_entries(manifest.id, limit=20),
+            "recent_runs": recent_runs,
             "paused": paused,
         }
 
@@ -1083,6 +1129,9 @@ def attach_bridge(app: FastAPI, bridge: Any) -> None:
         resolver = getattr(app.state, "_bots_dir_resolver", None)
         resolved_dir = resolver() if callable(resolver) else (config_dir_path() / "bots")
         if _has_bot_manifest_files(resolved_dir):
+            from prometheus.bots.local_queue import get_local_inference_gate
+
+            bridge.local_inference_gate = get_local_inference_gate()
             starter = getattr(app.state, "start_bot_routine_scheduler", None)
             if callable(starter):
                 starter()
