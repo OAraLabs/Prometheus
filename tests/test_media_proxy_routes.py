@@ -16,8 +16,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from prometheus.web.media_proxy_routes import (
+    DEFAULT_XAI_IMAGE_MODEL,
     _is_safe_public_https_url,
     _scrub_secret,
+    _sniff_image_mime,
     register_media_proxy_routes,
 )
 from prometheus.web.route_access import OPERATOR_ONLY, SCOPED_ALLOWED
@@ -71,7 +73,7 @@ def test_generate_xai_image_uses_oauth_token() -> None:
         seen_auth.append(req.headers.get("authorization", ""))
         assert str(req.url) == "https://api.x.ai/v1/images/generations"
         payload = json.loads(req.content)
-        assert payload["model"] == "grok-2-image"
+        assert payload["model"] == "grok-imagine-image"
         return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(png_bytes).decode()}]})
 
     client = TestClient(_make_app(handler))
@@ -203,3 +205,7 @@ def test_url_and_secret_guards() -> None:
     assert not _is_safe_public_https_url("https://user:pass@cdn.x.ai/v.mp4", resolve_dns=False)
 
     assert "secret-token-123" not in _scrub_secret("bad secret-token-123 here", "secret-token-123")
+    assert DEFAULT_XAI_IMAGE_MODEL == "grok-imagine-image"
+    assert _sniff_image_mime(b"\xff\xd8\xff\xe0\x00\x10JFIF") == "image/jpeg"
+    assert _sniff_image_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
+    assert _sniff_image_mime(b"\x89PNG\r\n\x1a\n") == "image/png"

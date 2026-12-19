@@ -48,7 +48,7 @@ MAX_PROMPT_CHARS = 4_000
 XAI_BASE_URL = "https://api.x.ai"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 
-DEFAULT_XAI_IMAGE_MODEL = "grok-2-image"
+DEFAULT_XAI_IMAGE_MODEL = "grok-imagine-image"
 DEFAULT_XAI_VIDEO_MODEL = "grok-imagine-video"
 DEFAULT_GEMINI_IMAGE_MODEL = "imagen-3.0-generate-002"
 DEFAULT_GEMINI_VIDEO_MODEL = "veo-3.0-generate-preview"
@@ -58,6 +58,15 @@ ALLOWED_SLOTS = frozenset({"image", "video"})
 ALLOWED_PROVIDERS = frozenset({"xai", "gemini", "auto"})
 
 MediaSlot = Literal["image", "video"]
+
+
+def _sniff_image_mime(raw: bytes) -> str:
+    """Detect actual image MIME type from magic bytes (xAI often returns JPEG in b64_json)."""
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
 
 
 def _scrub_secret(text: str, secret: str | None) -> str:
@@ -277,12 +286,12 @@ async def _generate_xai(
             raw = base64.b64decode(first["b64_json"])
             if len(raw) > MAX_IMAGE_BYTES:
                 raise ValueError("media_too_large")
-            return raw, "image/png", used_model, ""
+            return raw, _sniff_image_mime(raw), used_model, ""
         if first.get("url"):
             raw = await _download_verified_bytes(
                 client, str(first["url"]), max_bytes=MAX_IMAGE_BYTES, validate_dns=validate_dns
             )
-            return raw, "image/png", used_model, ""
+            return raw, _sniff_image_mime(raw), used_model, ""
         raise RuntimeError("xai_no_image_payload")
 
     # Video generation via /v1/videos/generations (async request_id poll)
@@ -356,7 +365,7 @@ async def _generate_gemini(
         raw = base64.b64decode(preds[0]["bytesBase64Encoded"])
         if len(raw) > MAX_IMAGE_BYTES:
             raise ValueError("media_too_large")
-        return raw, "image/png", used_model, ""
+        return raw, _sniff_image_mime(raw), used_model, ""
 
     used_model = model or DEFAULT_GEMINI_VIDEO_MODEL
     sub = await client.post(
