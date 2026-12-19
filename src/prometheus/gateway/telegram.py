@@ -2386,6 +2386,23 @@ class TelegramAdapter(BasePlatformAdapter):
 
     async def _dispatch_to_agent(self, event: MessageEvent) -> None:
         """Route a message through AgentLoop and send the response."""
+        bot_uname = (
+            getattr(getattr(self._app, "bot", None), "username", None)
+            or getattr(self, "_bot_username", None)
+        )
+        await self._maybe_dispatch_bot_channel_triggers(
+            channel_id=event.chat_id,
+            sender_id=event.user_id,
+            text=event.text,
+            mentioned=bool(
+                bot_uname
+                and re.search(
+                    rf"(?<![A-Za-z0-9_])@{re.escape(bot_uname)}(?![A-Za-z0-9_])",
+                    event.text or "",
+                    re.IGNORECASE,
+                )
+            ),
+        )
         # feat/session-rehydrate — cold-start restore before the turn, same
         # gate as the web path (no-op when disabled/warm/ephemeral/tombstoned).
         if hasattr(self.session_manager, "rehydrate_if_cold"):

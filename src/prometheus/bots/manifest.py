@@ -94,6 +94,72 @@ KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
     "limits",
     "extra_critical",
     "routines",
+    "triggers",
+    "delegates_to",
+})
+
+#: Validation constants for Phase 5 inbound triggers & scoped bot delegation.
+MAX_BOT_TRIGGERS = 16
+MAX_BOT_DELEGATES = 8
+MAX_TRIGGER_PROMPT_CHARS = 4000
+MAX_TRIGGER_EVENTS = 32
+MAX_TRIGGER_SENDERS = 64
+MIN_TRIGGER_REPLAY_WINDOW = 30
+MAX_TRIGGER_REPLAY_WINDOW = 3600
+MIN_TRIGGER_RATE_LIMIT = 1
+MAX_TRIGGER_RATE_LIMIT = 60
+_TRIGGER_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
+_SECRET_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_SIGNATURE_HEADER_RE = re.compile(r"^[A-Za-z0-9-]{3,64}$")
+_EVENT_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_TRIGGER_PLATFORMS = frozenset({"slack", "telegram", "discord"})
+_FORBIDDEN_SIGNATURE_HEADERS = frozenset({"authorization", "cookie", "host", "content-type", "content-length"})
+_FORBIDDEN_WEBHOOK_SECRET_ENVS = frozenset({
+    "PROMETHEUS_API_TOKEN",
+    "PROMETHEUS_TELEGRAM_TOKEN",
+    "PROMETHEUS_SLACK_BOT_TOKEN",
+    "PROMETHEUS_SLACK_APP_TOKEN",
+    "PROMETHEUS_DISCORD_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "MOONSHOT_API_KEY",
+    "ZAI_API_KEY",
+    "MIMO_API_KEY",
+    "QWEN_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "SLACK_APP_TOKEN",
+    "DISCORD_BOT_TOKEN",
+})
+_WEBHOOK_TRIGGER_KEYS = frozenset({
+    "id",
+    "kind",
+    "enabled",
+    "prompt_template",
+    "secret_env",
+    "signature_header",
+    "replay_window_seconds",
+    "require_timestamp",
+    "allowed_events",
+    "rate_limit_per_minute",
+})
+_CHANNEL_TRIGGER_KEYS = frozenset({
+    "id",
+    "kind",
+    "enabled",
+    "prompt_template",
+    "platform",
+    "channel_id",
+    "sender_allowlist",
+    "mention_only",
+    "prefix",
+    "rate_limit_per_minute",
 })
 
 #: Forbidden manifest keys that would attempt to weaken or replace the security gate's critical list.
@@ -149,6 +215,65 @@ class BotRoutineSpec:
     schedule: str
     prompt: str
     enabled: bool = True
+
+
+TriggerKind = Literal["webhook", "channel"]
+TriggerPlatform = Literal["slack", "telegram", "discord"]
+
+
+@dataclass(frozen=True)
+class BotTriggerSpec:
+    """One inbound event trigger belonging to a bot (Phase 5).
+
+    Supports signed HMAC-SHA256 webhooks (``kind="webhook"``) and routed gateway
+    channel messages (``kind="channel"``). Never embeds raw secrets — webhook
+    triggers reference an environment variable name via ``secret_env``.
+    """
+
+    id: str
+    kind: TriggerKind
+    prompt_template: str
+    enabled: bool = True
+    # Webhook-only fields
+    secret_env: str | None = None
+    signature_header: str = "X-Prometheus-Signature-256"
+    replay_window_seconds: int = 300
+    require_timestamp: bool = False
+    allowed_events: tuple[str, ...] = ()
+    # Channel-only fields
+    platform: TriggerPlatform | None = None
+    channel_id: str | None = None
+    sender_allowlist: tuple[str, ...] = ()
+    mention_only: bool = True
+    prefix: str | None = None
+    # Common
+    rate_limit_per_minute: int = 10
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a clean JSON/YAML-safe dict (never exposes secret values)."""
+        base: dict[str, Any] = {
+            "id": self.id,
+            "kind": self.kind,
+            "enabled": self.enabled,
+            "prompt_template": self.prompt_template,
+            "rate_limit_per_minute": self.rate_limit_per_minute,
+        }
+        if self.kind == "webhook":
+            base["secret_env"] = self.secret_env
+            base["signature_header"] = self.signature_header
+            base["replay_window_seconds"] = self.replay_window_seconds
+            base["require_timestamp"] = self.require_timestamp
+            if self.allowed_events:
+                base["allowed_events"] = list(self.allowed_events)
+        else:
+            base["platform"] = self.platform
+            base["channel_id"] = self.channel_id
+            base["mention_only"] = self.mention_only
+            if self.sender_allowlist:
+                base["sender_allowlist"] = list(self.sender_allowlist)
+            if self.prefix:
+                base["prefix"] = self.prefix
+        return base
 
 
 @dataclass(frozen=True)
@@ -241,6 +366,8 @@ class BotManifest:
     skills: tuple[str, ...] = ()
     browser: BotBrowserSpec = field(default_factory=BotBrowserSpec)
     routines: tuple[BotRoutineSpec, ...] = ()
+    triggers: tuple[BotTriggerSpec, ...] = ()
+    delegates_to: tuple[str, ...] = ()
     limits: BotLimits = field(default_factory=BotLimits)
     extra_critical: BotExtraCritical = field(default_factory=BotExtraCritical)
     enabled: bool = True
@@ -251,6 +378,16 @@ class BotManifest:
     def session_id(self, suffix: str = "main") -> str:
         """Canonical session id ``bot:<id>:<suffix>``."""
         return bot_session_id(self.id, suffix)
+
+    def delegation_scope(self) -> Any:
+        """Return this bot's runtime :class:`prometheus.engine.tool_context.BotDelegationScope`."""
+        from prometheus.engine.tool_context import BotDelegationScope
+
+        allowed = self.delegates_to if self.exposure == "internal" else ()
+        return BotDelegationScope(
+            bot_id=self.id,
+            allowed_targets=allowed,
+        )
 
     def memory_namespace(self) -> BotMemoryNamespace:
         """Return this bot's isolated memory/wiki/LCM paths and main-memory read policy."""
@@ -333,6 +470,7 @@ class BotManifest:
                 "max_turns_per_run": self.limits.max_turns_per_run,
             },
             "routines_count": len(self.routines),
+            "triggers_count": len(self.triggers),
             "mcp_tools": list(self.mcp_tools),
             "skills": list(self.skills),
             "browser": {
@@ -340,6 +478,7 @@ class BotManifest:
                 "persistent": self.browser.persistent,
                 "allowed_domains": list(self.browser.allowed_domains),
             },
+            "delegates_to": list(self.delegates_to),
             "enabled": self.enabled,
             "group": self.group,
             "tags": list(self.tags),
@@ -984,6 +1123,235 @@ def _parse_routines(raw: Any) -> tuple[BotRoutineSpec, ...]:
     return tuple(out)
 
 
+def _parse_triggers(raw: Any) -> tuple[BotTriggerSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise BotManifestError("triggers must be a list")
+    if len(raw) > MAX_BOT_TRIGGERS:
+        raise BotManifestError(f"triggers may contain at most {MAX_BOT_TRIGGERS} entries")
+    out: list[BotTriggerSpec] = []
+    seen_ids: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise BotManifestError(f"triggers[{i}] must be a mapping")
+        kind_raw = item.get("kind")
+        if kind_raw not in ("webhook", "channel"):
+            raise BotManifestError(f"triggers[{i}].kind must be 'webhook' or 'channel'")
+        allowed_keys = _WEBHOOK_TRIGGER_KEYS if kind_raw == "webhook" else _CHANNEL_TRIGGER_KEYS
+        unknown = set(item.keys()) - allowed_keys
+        if unknown:
+            raise BotManifestError(
+                f"triggers[{i}] has unknown/disallowed key(s) for kind={kind_raw!r}: "
+                f"{', '.join(sorted(str(k) for k in unknown))}"
+            )
+        tid = item.get("id")
+        if not isinstance(tid, str) or not _TRIGGER_ID_RE.fullmatch(tid.strip()):
+            raise BotManifestError(
+                f"triggers[{i}].id must be a lowercase slug of letters, digits, hyphens, or underscores"
+            )
+        tid = tid.strip()
+        if tid in seen_ids:
+            raise BotManifestError(f"duplicate trigger id {tid!r}")
+        seen_ids.add(tid)
+
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise BotManifestError(f"triggers[{i}].enabled must be a boolean")
+
+        prompt_template = item.get("prompt_template")
+        if not isinstance(prompt_template, str) or not prompt_template.strip():
+            raise BotManifestError(f"triggers[{i}].prompt_template must be a non-empty string")
+        prompt_clean = prompt_template.strip()
+        if len(prompt_clean) > MAX_TRIGGER_PROMPT_CHARS:
+            raise BotManifestError(
+                f"triggers[{i}].prompt_template must be at most {MAX_TRIGGER_PROMPT_CHARS} characters"
+            )
+
+        rpm = item.get("rate_limit_per_minute", 10)
+        if isinstance(rpm, bool) or not isinstance(rpm, int) or rpm < MIN_TRIGGER_RATE_LIMIT or rpm > MAX_TRIGGER_RATE_LIMIT:
+            raise BotManifestError(
+                f"triggers[{i}].rate_limit_per_minute must be an integer between "
+                f"{MIN_TRIGGER_RATE_LIMIT} and {MAX_TRIGGER_RATE_LIMIT}"
+            )
+
+        if kind_raw == "webhook":
+            secret_env = item.get("secret_env")
+            if not isinstance(secret_env, str) or not _SECRET_ENV_RE.fullmatch(secret_env.strip()):
+                raise BotManifestError(
+                    f"triggers[{i}].secret_env must be an uppercase environment variable name "
+                    "(e.g. GITHUB_WEBHOOK_SECRET) — inline raw secrets are refused"
+                )
+            secret_env_clean = secret_env.strip()
+            if secret_env_clean in _FORBIDDEN_WEBHOOK_SECRET_ENVS:
+                raise BotManifestError(
+                    f"triggers[{i}].secret_env may not reuse core/provider credential {secret_env_clean!r}; "
+                    "use a dedicated webhook signing secret env var"
+                )
+            sig_header = item.get("signature_header", "X-Prometheus-Signature-256")
+            if not isinstance(sig_header, str) or not _SIGNATURE_HEADER_RE.fullmatch(sig_header.strip()):
+                raise BotManifestError(
+                    f"triggers[{i}].signature_header must be a valid HTTP header name"
+                )
+            sig_header_clean = sig_header.strip()
+            if sig_header_clean.lower() in _FORBIDDEN_SIGNATURE_HEADERS:
+                raise BotManifestError(
+                    f"triggers[{i}].signature_header may not use reserved header {sig_header_clean!r}"
+                )
+            replay_window = item.get("replay_window_seconds", 300)
+            if (
+                isinstance(replay_window, bool)
+                or not isinstance(replay_window, int)
+                or replay_window < MIN_TRIGGER_REPLAY_WINDOW
+                or replay_window > MAX_TRIGGER_REPLAY_WINDOW
+            ):
+                raise BotManifestError(
+                    f"triggers[{i}].replay_window_seconds must be an integer between "
+                    f"{MIN_TRIGGER_REPLAY_WINDOW} and {MAX_TRIGGER_REPLAY_WINDOW}"
+                )
+            require_ts = item.get("require_timestamp", False)
+            if not isinstance(require_ts, bool):
+                raise BotManifestError(f"triggers[{i}].require_timestamp must be a boolean")
+            raw_events = item.get("allowed_events")
+            events_out: list[str] = []
+            if raw_events is not None:
+                if not isinstance(raw_events, list):
+                    raise BotManifestError(f"triggers[{i}].allowed_events must be a list of strings")
+                if len(raw_events) > MAX_TRIGGER_EVENTS:
+                    raise BotManifestError(
+                        f"triggers[{i}].allowed_events may contain at most {MAX_TRIGGER_EVENTS} entries"
+                    )
+                seen_ev: set[str] = set()
+                for j, ev in enumerate(raw_events):
+                    if not isinstance(ev, str) or not _EVENT_NAME_RE.fullmatch(ev.strip()):
+                        raise BotManifestError(
+                            f"triggers[{i}].allowed_events[{j}] must be a valid event name"
+                        )
+                    ev_clean = ev.strip()
+                    if ev_clean not in seen_ev:
+                        seen_ev.add(ev_clean)
+                        events_out.append(ev_clean)
+            out.append(
+                BotTriggerSpec(
+                    id=tid,
+                    kind="webhook",
+                    prompt_template=prompt_clean,
+                    enabled=enabled,
+                    secret_env=secret_env_clean,
+                    signature_header=sig_header_clean,
+                    replay_window_seconds=replay_window,
+                    require_timestamp=require_ts,
+                    allowed_events=tuple(events_out),
+                    rate_limit_per_minute=rpm,
+                )
+            )
+        else:
+            platform = item.get("platform")
+            if not isinstance(platform, str) or platform.strip().lower() not in _TRIGGER_PLATFORMS:
+                raise BotManifestError(
+                    f"triggers[{i}].platform must be one of {sorted(_TRIGGER_PLATFORMS)}"
+                )
+            platform_clean: TriggerPlatform = platform.strip().lower()  # type: ignore[assignment]
+            channel_id = item.get("channel_id")
+            if (
+                not isinstance(channel_id, str)
+                or not channel_id.strip()
+                or len(channel_id.strip()) > 128
+                or any(ord(ch) <= 32 for ch in channel_id.strip())
+            ):
+                raise BotManifestError(
+                    f"triggers[{i}].channel_id must be a non-empty identifier without whitespace"
+                )
+            channel_clean = channel_id.strip()
+            mention_only = item.get("mention_only", True)
+            if not isinstance(mention_only, bool):
+                raise BotManifestError(f"triggers[{i}].mention_only must be a boolean")
+            raw_prefix = item.get("prefix")
+            prefix_clean: str | None = None
+            if raw_prefix is not None:
+                if not isinstance(raw_prefix, str):
+                    raise BotManifestError(f"triggers[{i}].prefix must be a string")
+                p = raw_prefix.strip()
+                if p:
+                    if len(p) > 32 or any(ord(ch) < 32 for ch in p):
+                        raise BotManifestError(
+                            f"triggers[{i}].prefix must be at most 32 printable characters"
+                        )
+                    prefix_clean = p
+            raw_senders = item.get("sender_allowlist")
+            senders_out: list[str] = []
+            if raw_senders is not None:
+                if not isinstance(raw_senders, list):
+                    raise BotManifestError(f"triggers[{i}].sender_allowlist must be a list of strings")
+                if len(raw_senders) > MAX_TRIGGER_SENDERS:
+                    raise BotManifestError(
+                        f"triggers[{i}].sender_allowlist may contain at most {MAX_TRIGGER_SENDERS} entries"
+                    )
+                seen_s: set[str] = set()
+                for j, s_item in enumerate(raw_senders):
+                    if (
+                        not isinstance(s_item, str)
+                        or not s_item.strip()
+                        or len(s_item.strip()) > 64
+                        or any(ord(ch) < 32 for ch in s_item.strip())
+                    ):
+                        raise BotManifestError(
+                            f"triggers[{i}].sender_allowlist[{j}] must be a non-empty sender identifier"
+                        )
+                    s_clean = s_item.strip()
+                    if s_clean not in seen_s:
+                        seen_s.add(s_clean)
+                        senders_out.append(s_clean)
+            out.append(
+                BotTriggerSpec(
+                    id=tid,
+                    kind="channel",
+                    prompt_template=prompt_clean,
+                    enabled=enabled,
+                    platform=platform_clean,
+                    channel_id=channel_clean,
+                    sender_allowlist=tuple(senders_out),
+                    mention_only=mention_only,
+                    prefix=prefix_clean,
+                    rate_limit_per_minute=rpm,
+                )
+            )
+    return tuple(out)
+
+
+def _parse_delegates_to(
+    raw: Any,
+    *,
+    self_bot_id: str,
+    exposure: ExposureMode,
+) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise BotManifestError("delegates_to must be a list of bot IDs")
+    out: list[str] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, str) or not BOT_ID_PATTERN.fullmatch(item.strip()):
+            raise BotManifestError(
+                f"delegates_to[{i}] must be a valid lowercase bot id slug"
+            )
+        clean = item.strip()
+        if clean == self_bot_id:
+            raise BotManifestError(f"delegates_to may not include this bot itself ({self_bot_id!r})")
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    if len(out) > MAX_BOT_DELEGATES:
+        raise BotManifestError(f"delegates_to may contain at most {MAX_BOT_DELEGATES} target bots")
+    if out and exposure == "internet-facing":
+        raise BotManifestError(
+            "internet-facing bots may not declare delegates_to "
+            "(bot-to-bot handoffs are restricted to internal bots)"
+        )
+    return tuple(out)
+
+
 def _parse_group(raw: Any) -> str | None:
     if raw is None:
         return None
@@ -1267,6 +1635,10 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
             }
             for r in manifest.routines
         ]
+    if manifest.triggers:
+        doc["triggers"] = [t.to_dict() for t in manifest.triggers]
+    if manifest.delegates_to:
+        doc["delegates_to"] = list(manifest.delegates_to)
     return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
 
 
@@ -1451,6 +1823,12 @@ def parse_bot_manifest(
     limits = _parse_limits(data.get("limits"))
     extra_critical = _parse_extra_critical(data.get("extra_critical"))
     routines = _parse_routines(data.get("routines"))
+    triggers = _parse_triggers(data.get("triggers"))
+    delegates_to = _parse_delegates_to(
+        data.get("delegates_to"),
+        self_bot_id=bot_id,
+        exposure=exposure,
+    )
 
     enabled = data.get("enabled", True)
     if not isinstance(enabled, bool):
@@ -1475,6 +1853,8 @@ def parse_bot_manifest(
         skills=skills,
         browser=browser,
         routines=routines,
+        triggers=triggers,
+        delegates_to=delegates_to,
         limits=limits,
         extra_critical=extra_critical,
         enabled=enabled,
