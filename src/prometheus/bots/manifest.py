@@ -43,10 +43,12 @@ from prometheus.providers.plans import (
 MemoryMode = Literal["isolated", "read_main"]
 ExposureMode = Literal["internal", "internet-facing"]
 DeploymentMode = Literal["light", "heavy"]
+ApprovalMode = Literal["fail", "ask"]
 
 _VALID_MEMORY_MODES = frozenset({"isolated", "read_main"})
 _VALID_EXPOSURE_MODES = frozenset({"internal", "internet-facing"})
 _VALID_DEPLOYMENT_MODES = frozenset({"light", "heavy"})
+_VALID_APPROVAL_MODES = frozenset({"fail", "ask"})
 
 #: Allowed restricted profiles for ``exposure: internet-facing`` bots (never ``full`` or owner profiles).
 INTERNET_FACING_ALLOWED_PROFILES: frozenset[str] = frozenset({"minimal", "research", "coder"})
@@ -76,6 +78,7 @@ KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
     "deployment",
     "exposure",
     "memory",
+    "approval_mode",
     "enabled",
     "group",
     "tags",
@@ -217,6 +220,7 @@ class BotManifest:
     memory: MemoryMode = "isolated"
     exposure: ExposureMode = "internal"
     deployment: DeploymentMode = "light"
+    approval_mode: ApprovalMode = "fail"
     allowed_tools: tuple[str, ...] = ()
     mcp_tools: tuple[str, ...] = ()
     routines: tuple[BotRoutineSpec, ...] = ()
@@ -268,6 +272,7 @@ class BotManifest:
             "deployment": self.deployment,
             "exposure": self.exposure,
             "memory": self.memory,
+            "approval_mode": self.approval_mode,
             "can_read_main_memory": ns.can_read_main_memory,
             "can_write_main_memory": ns.can_write_main_memory,
             "workspace": str(self.workspace),
@@ -1063,6 +1068,7 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
         "deployment": manifest.deployment,
         "exposure": manifest.exposure,
         "memory": manifest.memory,
+        **({"approval_mode": manifest.approval_mode} if manifest.approval_mode != "fail" else {}),
         "enabled": manifest.enabled,
         "model": model_dict,
         "limits": {
@@ -1222,6 +1228,18 @@ def parse_bot_manifest(
         )
     deployment: DeploymentMode = "light" if deployment_raw == "light" else "heavy"
 
+    approval_mode_raw = str(data.get("approval_mode", "fail")).strip()
+    if approval_mode_raw not in _VALID_APPROVAL_MODES:
+        raise BotManifestError(
+            f"approval_mode must be one of {sorted(_VALID_APPROVAL_MODES)}, got {approval_mode_raw!r}"
+        )
+    approval_mode: ApprovalMode = "ask" if approval_mode_raw == "ask" else "fail"
+    if exposure == "internet-facing" and approval_mode != "fail":
+        raise BotManifestError(
+            "internet-facing bots must use approval_mode: fail "
+            "(unattended approval prompts are restricted to internal bots)"
+        )
+
     model = _parse_model(data.get("model"))
     if enforce_unattended_plan:
         check_unattended_plan_eligibility(model, config=config, env=env)
@@ -1289,6 +1307,7 @@ def parse_bot_manifest(
         memory=memory,
         exposure=exposure,
         deployment=deployment,
+        approval_mode=approval_mode,
         allowed_tools=allowed_tools,
         mcp_tools=mcp_tools,
         routines=routines,
