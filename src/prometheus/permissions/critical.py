@@ -512,6 +512,8 @@ def critical_reasons(action: Any) -> tuple[str, ...]:
         reasons.append("desktop")
     if getattr(action, "hold_device_id", None) is not None:
         reasons.append("hold_lift")
+    if getattr(action, "always_ask", False):
+        reasons.append("always_ask")
     if getattr(action, "arguments_cut", False):
         reasons.append("arguments_cut")
     description = str(getattr(action, "description", "") or "")
