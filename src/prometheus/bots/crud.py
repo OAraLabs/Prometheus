@@ -397,6 +397,97 @@ def detect_power_widening(
     return reasons
 
 
+def detect_access_reduction(old: BotManifest, new: BotManifest) -> list[str]:
+    """Return human-readable reasons if *new* disables *old* or reduces its access/caps.
+
+    Metadata-only and widening edits (``name``, ``group``, ``tags``, raising caps,
+    adding tools/skills/routines) return ``[]`` so in-flight runs are not unnecessarily
+    cancelled on routine edits.
+    """
+    reasons: list[str] = []
+
+    if old.enabled and not new.enabled:
+        reasons.append("bot disabled")
+
+    if old.exposure == "internal" and new.exposure != "internal":
+        reasons.append(f"exposure tightened from internal to {new.exposure}")
+
+    if old.memory == "read_main" and new.memory != "read_main":
+        reasons.append("memory tightened from read_main to isolated")
+
+    if old.approval_mode == "ask" and new.approval_mode != "ask":
+        reasons.append(f"approval_mode tightened from ask to {new.approval_mode}")
+
+    if new.profile != old.profile:
+        reasons.append(f"profile changed from {old.profile!r} to {new.profile!r}")
+
+    old_tools = set(old.allowed_tools)
+    new_tools = set(new.allowed_tools)
+    if not old_tools and new_tools:
+        reasons.append("allowed_tools restricted from profile default to explicit allowlist")
+    elif old_tools and new_tools and (old_tools - new_tools):
+        removed = ", ".join(sorted(old_tools - new_tools))
+        reasons.append(f"allowed_tools removed: {removed}")
+
+    old_mcp = set(old.mcp_tools)
+    new_mcp = set(new.mcp_tools)
+    if old_mcp - new_mcp:
+        removed_mcp = ", ".join(sorted(old_mcp - new_mcp))
+        reasons.append(f"mcp_tools removed: {removed_mcp}")
+    elif not old_mcp and new_mcp and old.exposure == "internal":
+        # On an unrestricted profile (or a profile/allowlist naming mcp__* tools),
+        # setting an explicit mcp_tools allowlist restricts previously accessible MCP tools.
+        from prometheus.config.profiles import _BUILTINS, ProfileStore
+
+        try:
+            resolved_prof = ProfileStore().get(old.profile)
+        except Exception:  # noqa: BLE001
+            resolved_prof = _BUILTINS.get(old.profile)
+        old_explicit_mcp = {t for t in old_tools if t.startswith("mcp__")}
+        prof_mcp = (
+            {t for t in resolved_prof.tools if t.startswith("mcp__")}
+            if resolved_prof is not None and resolved_prof.tools is not None
+            else set()
+        )
+        if (
+            (not old_tools and (resolved_prof is None or resolved_prof.tools is None))
+            or bool(old_explicit_mcp - new_mcp)
+            or bool(prof_mcp - new_mcp)
+        ):
+            reasons.append("mcp_tools restricted from unrestricted/profile default to explicit allowlist")
+
+    new_skills_lower = {s.lower() for s in new.skills}
+    removed_skills = sorted(s for s in old.skills if s.lower() not in new_skills_lower)
+    if removed_skills:
+        reasons.append(f"skills removed: {', '.join(removed_skills)}")
+
+    added_ec_tools = set(new.extra_critical.tools) - set(old.extra_critical.tools)
+    if added_ec_tools:
+        reasons.append(f"extra_critical.tools added: {', '.join(sorted(added_ec_tools))}")
+    added_ec_cmds = set(new.extra_critical.commands) - set(old.extra_critical.commands)
+    if added_ec_cmds:
+        reasons.append(f"extra_critical.commands added: {', '.join(sorted(added_ec_cmds))}")
+    added_ec_paths = set(new.extra_critical.paths) - set(old.extra_critical.paths)
+    if added_ec_paths:
+        reasons.append(f"extra_critical.paths added: {', '.join(sorted(added_ec_paths))}")
+
+    if new.limits.spend_daily_usd < old.limits.spend_daily_usd:
+        reasons.append(
+            f"limits.spend_daily_usd lowered from ${old.limits.spend_daily_usd:.2f} "
+            f"to ${new.limits.spend_daily_usd:.2f}"
+        )
+    if new.limits.max_turns_per_run < old.limits.max_turns_per_run:
+        reasons.append(
+            f"limits.max_turns_per_run lowered from {old.limits.max_turns_per_run} "
+            f"to {new.limits.max_turns_per_run}"
+        )
+
+    if new.workspace.resolve() != old.workspace.resolve():
+        reasons.append("workspace path changed")
+
+    return reasons
+
+
 def _find_all_existing_manifest_paths(bots_dir: Path, bot_id: str) -> list[Path]:
     """Locate ALL existing manifest files for *bot_id* inside *bots_dir*."""
     bots_root = bots_dir.expanduser().resolve()
@@ -618,6 +709,7 @@ def update_bot(
     confirm_store: BotConfirmTokenStore | None = None,
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
+    reductions_out: list[str] | None = None,
 ) -> tuple[BotManifest, list[str]]:
     """Validate and atomically update an existing bot manifest (requiring confirm on widening).
 
@@ -724,6 +816,9 @@ def update_bot(
         atomic_write_0600(target_manifest_path, serialize_manifest_yaml(updated))
         if target_manifest_path.resolve() != existing_path.resolve():
             existing_path.unlink(missing_ok=True)
+        if reductions_out is not None:
+            reductions_out.clear()
+            reductions_out.extend(detect_access_reduction(existing, updated))
         return updated, reasons
 
 
