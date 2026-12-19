@@ -70,6 +70,7 @@ import logging
 import math
 import os
 import queue
+import re
 import shlex
 import signal
 import sqlite3
@@ -106,6 +107,12 @@ _MAX_TOOL_OPTIONS = 255
 #: Bound untrusted content preview sizes sent to a local shadow pillar.
 _MAX_SHADOW_TEXT_CHARS = 2000
 _MAX_SHADOW_DESC_CHARS = 180
+#: Strict machine-code pattern for pillar-supplied reason_code / error codes.
+#: Free text (spaces, quotes, echoed user requests) is dropped to None so
+#: telemetry.db and daemon logs stay strictly content-free.
+_REASON_CODE_RE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
+#: Safe identifier shape for pillar-reported backend name / version metadata.
+_BACKEND_ID_RE = re.compile(r"^[A-Za-z0-9_.+:/-]{1,64}$")
 _MAX_SHADOW_HISTORY_ITEMS = 4
 #: Pre-redaction bound per half-end (matches ``argument_view._REDACT_CAP``) so
 #: huge strings never stall regex redaction.
@@ -284,7 +291,7 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
 
 
 def _request_has_content(payload: Mapping[str, Any]) -> bool:
-    """True if *payload* carries any non-empty user/tool content field."""
+    """True if *payload* carries any non-empty user/tool/catalog content field."""
     if payload.get("goal"):
         return True
     history = payload.get("history")
@@ -293,16 +300,28 @@ def _request_has_content(payload: Mapping[str, Any]) -> bool:
     facts = payload.get("facts")
     if isinstance(facts, Mapping) and facts.get("tool_input_preview"):
         return True
+    if payload.get("point") in (POINT_SKILL_SURFACE, POINT_TOOL_SURFACE):
+        opts = payload.get("options")
+        if isinstance(opts, Sequence) and not isinstance(opts, (str, bytes)):
+            if any(isinstance(o, Mapping) and bool(o.get("description")) for o in opts):
+                return True
     return False
 
 
 def _strip_request_content(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a copy of *payload* with all content fields blanked out."""
+    """Return a copy of *payload* with all content fields (including catalog descriptions) blanked out."""
     out = dict(payload)
     if "goal" in out:
         out["goal"] = ""
     if "history" in out:
         out["history"] = []
+    if out.get("point") in (POINT_SKILL_SURFACE, POINT_TOOL_SURFACE):
+        raw_opts = out.get("options")
+        if isinstance(raw_opts, Sequence) and not isinstance(raw_opts, (str, bytes)):
+            out["options"] = [
+                {**dict(o), "description": ""} if isinstance(o, Mapping) else o
+                for o in raw_opts
+            ]
     raw_facts = out.get("facts")
     if isinstance(raw_facts, Mapping):
         facts = dict(raw_facts)
@@ -549,10 +568,11 @@ class SubprocessTransport(Transport):
                     self._kill()
                     continue
                 if reply.get("error"):
-                    log.warning(
-                        "pillars.shadow: pillar answered error %s",
-                        str(reply.get("error"))[:200],
-                    )
+                    err_code = _reason_code(reply.get("error"))
+                    if err_code is not None:
+                        log.warning("pillars.shadow: pillar answered error code %s", err_code)
+                    else:
+                        log.warning("pillars.shadow: pillar answered error (free text omitted)")
                     # The pillar is alive and answered inside its deadline; the
                     # error is the detector's, recorded as such. Not a crash.
                     self._consecutive_deaths = 0
@@ -657,6 +677,32 @@ def _bounded_str(val: Any, limit: int = _MAX_STR_LEN) -> str | None:
         return None
     text = str(val)
     return text[:limit]
+
+
+def _reason_code(val: Any) -> str | None:
+    """Accept only short machine reason codes; drop pillar free text to None."""
+    if not isinstance(val, str):
+        return None
+    return val if _REASON_CODE_RE.fullmatch(val) else None
+
+
+def _backend_id(val: Any) -> str | None:
+    """Accept only identifier-shaped backend name/version strings."""
+    if not isinstance(val, str):
+        return None
+    return val if _BACKEND_ID_RE.fullmatch(val) else None
+
+
+def _allowed_choice_ids(request: Mapping[str, Any]) -> frozenset[str]:
+    """Extract the exact option ids offered in *request*."""
+    opts = request.get("options")
+    if not isinstance(opts, Sequence) or isinstance(opts, (str, bytes)):
+        return frozenset()
+    return frozenset(
+        o["id"]
+        for o in opts
+        if isinstance(o, Mapping) and isinstance(o.get("id"), str) and o["id"]
+    )
 
 
 def _finite_float(val: Any) -> float | None:
@@ -815,18 +861,20 @@ class ShadowSeam:
                     log.warning("pillars.shadow: consult raised", exc_info=True)
                 duration_ms = (time.perf_counter() - started) * 1000.0
                 self.consulted += 1
-                self.recorder.record(self._row(reply, meta, duration_ms, deadline_ms))
+                self.recorder.record(self._row(request, reply, meta, duration_ms, deadline_ms))
             except Exception:  # noqa: BLE001 - never let malformed data kill the worker thread
                 log.warning("pillars.shadow: worker error recording consult", exc_info=True)
 
     def _row(
         self,
+        request: Mapping[str, Any],
         reply: Mapping[str, Any] | None,
         meta: Mapping[str, Any],
         duration_ms: float,
         deadline_ms: int,
     ) -> dict[str, Any]:
-        """One hook_calls row. Content-free: ids, choices, numbers, codes."""
+        """One hook_calls row. Strictly content-free: allowlisted choice ids,
+        machine reason codes, and numeric/meta fields — never pillar free text."""
         if not isinstance(reply, Mapping):
             outcome = "timeout" if duration_ms >= self.config.timeout_s * 1000 else "error"
             row: dict[str, Any] = {
@@ -841,15 +889,24 @@ class ShadowSeam:
         else:
             raw_backend = reply.get("model")
             backend = raw_backend if isinstance(raw_backend, Mapping) else {}
-            outcome = "abstain" if reply.get("abstain") else "ok"
+            is_abstain = bool(reply.get("abstain"))
+            outcome = "abstain" if is_abstain else "ok"
+            allowed = _allowed_choice_ids(request)
+            raw_choice = reply.get("choice")
+            if isinstance(raw_choice, str) and raw_choice in allowed:
+                choice: str | None = raw_choice
+            elif is_abstain and raw_choice in (None, "abstain"):
+                choice = "abstain"
+            else:
+                choice = None
             row = {
                 "outcome": outcome,
                 "verdict": None,  # a decision point answer is not a veto verdict
-                "choice": _bounded_str(reply.get("choice")),
+                "choice": choice,
                 "confidence": _finite_float(reply.get("confidence")),
-                "backend": _bounded_str(backend.get("name")),
-                "backend_version": _bounded_str(backend.get("version")),
-                "reason_code": _bounded_str(reply.get("reason")),
+                "backend": _backend_id(backend.get("name")),
+                "backend_version": _backend_id(backend.get("version")),
+                "reason_code": _reason_code(reply.get("reason")),
             }
         return {
             "timestamp": time.time(),
@@ -899,7 +956,7 @@ class ShadowSeam:
                     pass
                 duration_ms = (time.perf_counter() - started) * 1000.0
                 self.consulted += 1
-                self.recorder.record(self._row(reply, meta, duration_ms, deadline_ms))
+                self.recorder.record(self._row(request, reply, meta, duration_ms, deadline_ms))
         self.transport.close()
         self.recorder.close()
 
@@ -1000,12 +1057,11 @@ def tool_choice_request(
 
 
 def _redact_shadow_text(text: str, *, limit: int | None = _MAX_SHADOW_TEXT_CHARS) -> str:
-    """Scrub secrets using the same redactor as approval cards, then bound length.
+    """Scrub secrets using Prometheus's shared approval-card, audit, and store redactors, then bound length.
 
-    Reuses ``AuditLogger.redact_for_consent`` (the approval-card redactor in
-    ``permissions/argument_view.py``) and ``AuditLogger.redact`` (the storage
-    redactor in ``permissions/audit.py``) so shadow requests never drift from
-    Prometheus's single secret redactor.
+    Combines ``AuditLogger.redact_for_consent``, ``AuditLogger.redact``, and
+    ``security.log_redaction.redact_secrets`` so shadow requests are never
+    weaker-redacted than approval cards or Prometheus's own stores.
     """
     raw = str(text or "")
     if not raw:
@@ -1013,8 +1069,9 @@ def _redact_shadow_text(text: str, *, limit: int | None = _MAX_SHADOW_TEXT_CHARS
     if len(raw) > 2 * _SHADOW_REDACT_CAP:
         raw = f"{raw[:_SHADOW_REDACT_CAP]} … {raw[-_SHADOW_REDACT_CAP:]}"
     from prometheus.permissions.audit import AuditLogger
+    from prometheus.security.log_redaction import redact_secrets
 
-    scrubbed = AuditLogger.redact(AuditLogger.redact_for_consent(raw))
+    scrubbed = redact_secrets(AuditLogger.redact(AuditLogger.redact_for_consent(raw)))
     if limit is None:
         return scrubbed
     return scrubbed[:limit]
@@ -1106,22 +1163,25 @@ def skill_surface_request(
 ) -> dict[str, Any]:
     """The hooks/1.0 decision_request for turn-start ``skill_surface`` shadow consults.
 
-    Sends an empty ``goal`` unless ``allow_content=True`` AND ``ephemeral=False``.
-    When content is permitted, ``goal`` is redacted with the approval-card
-    redactor and length-bounded. Descriptions and option count are bounded so a
-    large local catalog never blows the frame or option budget.
+    Sends empty ``goal`` and empty option descriptions unless ``allow_content=True``
+    AND ``ephemeral=False``. When content is permitted, ``goal`` and every option
+    description pass through :func:`_redact_shadow_text` and are length-bounded.
     """
+    suppress = bool(ephemeral) or not bool(allow_content)
     options: list[dict[str, str]] = []
     seen: set[str] = set()
     for name, desc in skills:
         if not name or name in seen:
             continue
         seen.add(name)
-        clean_desc = " ".join(str(desc or "").split())[:_MAX_SHADOW_DESC_CHARS]
+        if suppress:
+            clean_desc = ""
+        else:
+            collapsed = " ".join(str(desc or "").split())
+            clean_desc = _redact_shadow_text(collapsed, limit=_MAX_SHADOW_DESC_CHARS)
         options.append({"id": f"skill:{name}", "description": clean_desc})
         if len(options) >= _MAX_SKILL_OPTIONS:
             break
-    suppress = bool(ephemeral) or not bool(allow_content)
     return {
         "point": POINT_SKILL_SURFACE,
         "table_id": table_id,
@@ -1148,20 +1208,25 @@ def tool_surface_request(
 
     Carries non-core/deferred tools (built-in + MCP) with bounded descriptions so
     a fast local pillar can advise which deferred tool schema to promote at
-    turn start. Sends an empty ``goal`` unless ``allow_content=True`` AND
-    ``ephemeral=False``; when sent, ``goal`` is redacted and length-bounded.
+    turn start. Sends empty ``goal`` and empty option descriptions unless
+    ``allow_content=True`` AND ``ephemeral=False``; when sent, both ``goal``
+    and option descriptions are redacted and length-bounded.
     """
+    suppress = bool(ephemeral) or not bool(allow_content)
     options: list[dict[str, str]] = []
     seen: set[str] = set()
     for name, desc in tools:
         if not name or name in seen:
             continue
         seen.add(name)
-        clean_desc = " ".join(str(desc or "").split())[:_MAX_SHADOW_DESC_CHARS]
+        if suppress:
+            clean_desc = ""
+        else:
+            collapsed = " ".join(str(desc or "").split())
+            clean_desc = _redact_shadow_text(collapsed, limit=_MAX_SHADOW_DESC_CHARS)
         options.append({"id": f"tool:{name}", "description": clean_desc})
         if len(options) >= _MAX_TOOL_OPTIONS:
             break
-    suppress = bool(ephemeral) or not bool(allow_content)
     return {
         "point": POINT_TOOL_SURFACE,
         "table_id": table_id,
@@ -1188,6 +1253,7 @@ def pre_tool_guard_request(
     gate_action: str,
     ephemeral: bool = False,
     allow_content: bool = False,
+    _history_redacted: bool = False,
 ) -> dict[str, Any]:
     """The hooks/1.0 decision_request for observe-only ``pre_tool_guard`` consults.
 
@@ -1202,14 +1268,18 @@ def pre_tool_guard_request(
     ``_Recorder`` remain strictly content-free.
     """
     suppress = bool(ephemeral) or not bool(allow_content)
-    history = (
-        []
-        if suppress
-        else [
+    if suppress:
+        history: list[str] = []
+    elif _history_redacted:
+        history = [
+            str(item)[:_MAX_SHADOW_TEXT_CHARS]
+            for item in prior_tool_outputs[-_MAX_SHADOW_HISTORY_ITEMS:]
+        ]
+    else:
+        history = [
             _redact_shadow_tool_output(str(item))
             for item in prior_tool_outputs[-_MAX_SHADOW_HISTORY_ITEMS:]
         ]
-    )
     return {
         "point": POINT_PRE_TOOL_GUARD,
         "table_id": table_id,
@@ -1243,18 +1313,29 @@ def pre_tool_guard_request(
 
 
 def extract_prior_tool_outputs(messages: Sequence[Any], *, limit: int = _MAX_SHADOW_HISTORY_ITEMS) -> list[str]:
-    """Collect redacted, bounded strings for the most recent tool results in *messages*."""
-    outputs: list[str] = []
-    for msg in messages:
+    """Collect redacted, bounded strings for the most recent *limit* tool results in *messages*.
+
+    Scans from newest to oldest and stops after *limit* non-empty tool results so
+    redaction work stays O(limit) regardless of total session length.
+    """
+    if limit <= 0:
+        return []
+    raw_recent: list[str] = []
+    for msg in reversed(messages):
         content = getattr(msg, "content", None)
         if not isinstance(content, list):
             continue
-        for block in content:
+        for block in reversed(content):
             if getattr(block, "type", None) == "tool_result":
                 text = str(getattr(block, "content", "") or "").strip()
                 if text:
-                    outputs.append(_redact_shadow_tool_output(text))
-    return outputs[-limit:]
+                    raw_recent.append(text)
+                    if len(raw_recent) >= limit:
+                        break
+        if len(raw_recent) >= limit:
+            break
+    raw_recent.reverse()
+    return [_redact_shadow_tool_output(text) for text in raw_recent]
 
 
 def observe(seam: ShadowSeam | None) -> bool:

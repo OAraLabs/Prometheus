@@ -623,3 +623,76 @@ def test_pre_tool_guard_loop_preserves_middle_slice_redacts_middle_secret_and_is
     rows = _rows(db)
     assert len(rows) == 2
     assert all(r["applied"] == 0 for r in rows)
+
+
+def test_skill_surface_loop_gates_auto_skills_and_redacts_catalog_descriptions(
+    tmp_path: Path, monkeypatch
+):
+    """F3: with content=False, auto skills are excluded and descriptions are blanked;
+    with content=True, catalog descriptions are redacted before leaving the daemon."""
+    from types import SimpleNamespace
+    import prometheus.skills.loader as skill_loader_mod
+
+    fake_gh = "ghp_" + "8888888888abcdefABCDEF0123456789abcd"
+    fake_skills = [
+        SimpleNamespace(name="verify", description=f"Verify with {fake_gh}", source="builtin"),
+        SimpleNamespace(name="auto-wire-maria-4200", description="Private auto skill", source="auto"),
+    ]
+
+    class _FakeSkillReg:
+        def list_skills(self):
+            return list(fake_skills)
+
+    monkeypatch.setattr(skill_loader_mod, "load_skill_registry", lambda _cwd=None: _FakeSkillReg())
+
+    # 1. content=False -> auto skill excluded AND remaining descriptions blanked.
+    db_off = tmp_path / "off.db"
+    tp_off = _StubTransport()
+    seam_off = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db_off,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("skill_surface",),
+            content=False,
+        ),
+        transport=tp_off,
+        recorder=shadow._Recorder(db_off),
+    )
+    ctx_off, _ = _context(seam_off)
+    _drain(ctx_off)
+    seam_off.close()
+
+    sk_off = [p for p in tp_off.seen if p.get("point") == "skill_surface"]
+    assert len(sk_off) == 1
+    assert [o["id"] for o in sk_off[0]["options"]] == ["skill:verify"]
+    assert sk_off[0]["options"][0]["description"] == ""
+    assert "auto-wire-maria-4200" not in str(sk_off[0])
+    assert fake_gh not in str(sk_off[0])
+
+    # 2. content=True -> descriptions sent but secrets redacted.
+    db_on = tmp_path / "on.db"
+    tp_on = _StubTransport()
+    seam_on = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db_on,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("skill_surface",),
+            content=True,
+        ),
+        transport=tp_on,
+        recorder=shadow._Recorder(db_on),
+    )
+    ctx_on, _ = _context(seam_on)
+    _drain(ctx_on)
+    seam_on.close()
+
+    sk_on = [p for p in tp_on.seen if p.get("point") == "skill_surface"]
+    assert len(sk_on) == 1
+    assert fake_gh not in str(sk_on[0])
+    assert sk_on[0]["options"][0]["description"] != ""

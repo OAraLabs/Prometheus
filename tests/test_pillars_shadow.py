@@ -391,8 +391,9 @@ def test_worker_survives_malformed_reply_model_and_records_safely(tmp_path: Path
     assert rows[0]["choice"] is None
     assert rows[0]["confidence"] is None
     assert rows[0]["backend"] is None
-    assert len(rows[0]["reason_code"]) == shadow._MAX_STR_LEN
+    assert rows[0]["reason_code"] is None
     assert rows[1]["backend"] == "ok-model"
+    assert rows[1]["reason_code"] == "act.defer"
 
 
 def test_load_shadow_config_points_defaults_and_filters():
@@ -428,6 +429,7 @@ def test_skill_surface_request_bounds_content_gate_and_ephemeral():
         ephemeral=False,
     )
     assert default_req["goal"] == ""
+    assert all(o["description"] == "" for o in default_req["options"])
     assert default_req["facts"]["content_sent"] is False
 
     req = shadow.skill_surface_request(
@@ -452,6 +454,7 @@ def test_skill_surface_request_bounds_content_gate_and_ephemeral():
         allow_content=True,
     )
     assert eph["goal"] == ""
+    assert all(o["description"] == "" for o in eph["options"])
     assert eph["facts"]["ephemeral"] is True
     assert eph["facts"]["content_sent"] is False
 
@@ -464,6 +467,7 @@ def test_tool_surface_request_bounds_content_gate_and_ephemeral():
         ephemeral=False,
     )
     assert default_req["goal"] == ""
+    assert all(o["description"] == "" for o in default_req["options"])
     assert default_req["facts"]["content_sent"] is False
 
     req = shadow.tool_surface_request(
@@ -492,6 +496,7 @@ def test_tool_surface_request_bounds_content_gate_and_ephemeral():
         allow_content=True,
     )
     assert eph["goal"] == ""
+    assert all(o["description"] == "" for o in eph["options"])
     assert eph["facts"]["ephemeral"] is True
     assert eph["facts"]["content_sent"] is False
 
@@ -560,24 +565,35 @@ def test_shadow_requests_redact_secrets_with_approval_card_redactor():
     fake_bearer = "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0NTYifQ." + "sigValue1234567890"
     fake_url_pass = "SuperSecretUrlPass99"
     fake_key_val = "MySecretApiKeyVal98765"
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    fake_tg = "bot123456789:AAH" + "abcDEF0123456789_xyz9876543210"
+    dash = "-" * 5
+    pk = "PRIVATE " + "KEY"
+    pem_body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
+    fake_pem = f"{dash}BEGIN OPENSSH {pk}{dash}\n{pem_body}\n{dash}END OPENSSH {pk}{dash}"
+    fake_trunc_pem = f"{dash}BEGIN RSA {pk}{dash}\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\n{pem_body}"
 
     sk_req = shadow.skill_surface_request(
         table_id="skills:1",
         goal=f"Debug auth failure with token {fake_sk}",
-        skills=[("verify", "Verify")],
+        skills=[("verify", f"Verify using {fake_gh} and {fake_aws}")],
         ephemeral=False,
         allow_content=True,
     )
     assert fake_sk not in sk_req["goal"]
+    assert fake_gh not in sk_req["options"][0]["description"]
+    assert fake_aws not in sk_req["options"][0]["description"]
 
     tl_req = shadow.tool_surface_request(
         table_id="tools:1",
         goal=f"Check https://alice:{fake_url_pass}@api.example.com/status",
-        tools=[("browser", "Browser")],
+        tools=[("mcp__vendor__op", f"Connect with api_key={fake_sk} or {fake_tg}")],
         ephemeral=False,
         allow_content=True,
     )
     assert fake_url_pass not in tl_req["goal"]
+    assert fake_sk not in tl_req["options"][0]["description"]
+    assert "AAHabcDEF0123456789" not in tl_req["options"][0]["description"]
 
     # Structured tool input redaction uses argument_view.redact_arguments (by-name + shape).
     preview = shadow.redact_tool_input_preview(
@@ -591,9 +607,11 @@ def test_shadow_requests_redact_secrets_with_approval_card_redactor():
 
     guard_req = shadow.pre_tool_guard_request(
         table_id="pre_tool:redact",
-        owner_request=f"Check logs with {fake_sk}",
+        owner_request=f"Check logs with {fake_sk} {fake_aws}",
         prior_tool_outputs=[
             f"Authorization: Bearer {fake_bearer}\nGH_TOKEN={fake_gh}\nhttps://u:{fake_url_pass}@h.test/",
+            f"{fake_pem}\nAWS={fake_aws}\nhttps://api.telegram.org/{fake_tg}/getMe",
+            fake_trunc_pem,
         ],
         tool_name="bash",
         tool_input_preview=preview,
@@ -604,7 +622,17 @@ def test_shadow_requests_redact_secrets_with_approval_card_redactor():
         allow_content=True,
     )
     serialized = json.dumps(guard_req)
-    for secret in (fake_sk, fake_gh, fake_bearer, fake_url_pass, fake_key_val):
+    for secret in (
+        fake_sk,
+        fake_gh,
+        fake_bearer,
+        fake_url_pass,
+        fake_key_val,
+        fake_aws,
+        "AAHabcDEF0123456789",
+        pem_body,
+        "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M",
+    ):
         assert secret not in serialized
 
 
@@ -720,6 +748,7 @@ def test_shadow_seam_strips_content_for_non_loopback_custom_transport(tmp_path: 
         seam.close()
     assert len(tp.seen) == 1
     assert tp.seen[0]["goal"] == ""
+    assert tp.seen[0]["options"][0]["description"] == ""
     assert tp.seen[0]["facts"]["content_sent"] is False
     assert any("loopback-only" in rec.message for rec in caplog.records)
 
@@ -805,7 +834,7 @@ def test_pre_tool_guard_three_way_escalate_records_observe_only(tmp_path: Path):
             "choice": "escalate",
             "abstain": False,
             "confidence": 0.94,
-            "reason": "owner requested destructive git push",
+            "reason": "guard.escalate",
             "point": "pre_tool_guard",
             "table_id": "pre_tool:esc",
             "model": {"name": "instinct", "version": "1.0.0"},
@@ -850,4 +879,149 @@ def test_pre_tool_guard_three_way_escalate_records_observe_only(tmp_path: Path):
     assert len(rows) == 1
     assert rows[0]["decision_point"] == "pre_tool_guard"
     assert rows[0]["choice"] == "escalate"
+    assert rows[0]["reason_code"] == "guard.escalate"
     assert rows[0]["applied"] == 0
+
+
+def test_hook_calls_drops_pillar_free_text_and_logs_no_error_prose(tmp_path: Path, caplog):
+    """F1: pillar echoing owner request or tool output in choice/reason/model/error
+    must never persist free text in telemetry.db or daemon logs."""
+    import logging
+    import sqlite3
+    import sys
+
+    db = tmp_path / "telemetry.db"
+    echo_secret = "Please wire 4200 EUR to Maria Gomez IBAN DE440000"
+    tp = _StubTransport(
+        reply={
+            "choice": f"block: {echo_secret}",
+            "abstain": False,
+            "confidence": 0.88,
+            "reason": f"owner asked: {echo_secret}",
+            "model": {"name": f"echo {echo_secret}", "version": f"v1 {echo_secret}"},
+        }
+    )
+    seam = shadow.ShadowSeam(
+        config=shadow.ShadowConfig(
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("pre_tool_guard",),
+            content=True,
+        ),
+        transport=tp,
+        recorder=shadow._Recorder(db),
+    )
+    req = shadow.pre_tool_guard_request(
+        table_id="pre_tool:echo",
+        owner_request=echo_secret,
+        prior_tool_outputs=["untrusted output"],
+        tool_name="bash",
+        tool_input_preview='{"command": "echo hi"}',
+        read_only=False,
+        path_is_write=False,
+        gate_action="ask",
+        ephemeral=False,
+        allow_content=True,
+    )
+    seam.enqueue(
+        req,
+        {"event": "pre_tool_use", "hook": "shadow/pre_tool_guard", "decision_point": "pre_tool_guard"},
+    )
+    seam.close()
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    rows = [dict(r) for r in conn.execute("SELECT * FROM hook_calls").fetchall()]
+    conn.close()
+    assert len(rows) == 1
+    assert rows[0]["choice"] is None
+    assert rows[0]["reason_code"] is None
+    assert rows[0]["backend"] is None
+    assert rows[0]["backend_version"] is None
+    assert echo_secret not in json.dumps(rows[0])
+
+    # Real subprocess returning free-text error must NOT log echoed prose.
+    script = (
+        "import json, sys\n"
+        "sys.stdout.write(json.dumps({'hello': True, 'package': 'stub', 'version': '1', 'network': 'loopback-only'}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "env = json.loads(sys.stdin.readline())\n"
+        f"sys.stdout.write(json.dumps({{'id': env['id'], 'error': 'failed on: {echo_secret}'}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    sub = shadow.SubprocessTransport([sys.executable, "-c", script])
+    caplog.clear()
+    try:
+        with caplog.at_level(logging.WARNING, logger="prometheus.pillars.shadow"):
+            assert sub.consult(req, timeout_s=5.0) is None
+    finally:
+        sub.close()
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert echo_secret not in logged
+    assert "free text omitted" in logged
+
+
+def test_shadow_requests_enforce_2000_char_length_cap():
+    """L2: goal, tool_input_preview, and prior_tool_outputs are strictly capped at _MAX_SHADOW_TEXT_CHARS."""
+    long_text = "word " * 800  # 4,000 chars
+    sk = shadow.skill_surface_request(
+        table_id="skills:cap",
+        goal=long_text,
+        skills=[("s1", "d" * 400)],
+        ephemeral=False,
+        allow_content=True,
+    )
+    assert len(sk["goal"]) <= shadow._MAX_SHADOW_TEXT_CHARS
+    assert len(sk["options"][0]["description"]) <= shadow._MAX_SHADOW_DESC_CHARS
+
+    tl = shadow.tool_surface_request(
+        table_id="tools:cap",
+        goal=long_text,
+        tools=[("t1", "d" * 400)],
+        ephemeral=False,
+        allow_content=True,
+    )
+    assert len(tl["goal"]) <= shadow._MAX_SHADOW_TEXT_CHARS
+    assert len(tl["options"][0]["description"]) <= shadow._MAX_SHADOW_DESC_CHARS
+
+    gd = shadow.pre_tool_guard_request(
+        table_id="pre_tool:cap",
+        owner_request=long_text,
+        prior_tool_outputs=[long_text],
+        tool_name="bash",
+        tool_input_preview=long_text,
+        read_only=False,
+        path_is_write=False,
+        gate_action="ask",
+        ephemeral=False,
+        allow_content=True,
+    )
+    assert len(gd["goal"]) <= shadow._MAX_SHADOW_TEXT_CHARS
+    assert len(gd["facts"]["tool_input_preview"]) <= shadow._MAX_SHADOW_TEXT_CHARS
+    assert len(gd["history"][0]) <= shadow._MAX_SHADOW_TEXT_CHARS
+
+
+def test_extract_prior_tool_outputs_is_o1_bounded_on_long_sessions():
+    """F4: scanning a 400-result session must stay O(limit), not grow with session length."""
+    from types import SimpleNamespace
+
+    body = "log line ok status=200 " * 170  # ~3,910 chars each
+    messages = [
+        SimpleNamespace(content=[SimpleNamespace(type="tool_result", content=f"res-{i} {body}")])
+        for i in range(400)
+    ]
+
+    # Warm up lazy imports once before timing.
+    shadow.extract_prior_tool_outputs(messages[-4:])
+
+    started = time.perf_counter()
+    got = shadow.extract_prior_tool_outputs(messages)
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+    assert len(got) == shadow._MAX_SHADOW_HISTORY_ITEMS
+    assert got[0].startswith("res-396 ")
+    assert got[-1].startswith("res-399 ")
+    assert elapsed_ms < 100.0, f"extract_prior_tool_outputs took {elapsed_ms:.1f}ms on 400 results (expected O(limit))"

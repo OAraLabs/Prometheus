@@ -2654,14 +2654,17 @@ async def _run_loop(
             from prometheus.pillars import shadow as _shadow
             from prometheus.skills.loader import load_skill_registry as _load_skill_reg
 
+            _sh_allow_content = bool(getattr(_shadow_seam, "sends_content", lambda: False)())
+            _sh_suppress = bool(ephemeral) or not _sh_allow_content
             _sh_skills = [
-                (s.name, s.description) for s in _load_skill_reg(context.cwd).list_skills()
+                (s.name, s.description)
+                for s in _load_skill_reg(context.cwd).list_skills()
+                if not (_sh_suppress and getattr(s, "source", "") == "auto")
             ]
             if _sh_skills:
-                _sh_allow_content = bool(getattr(_shadow_seam, "sends_content", lambda: False)())
                 _sh_skill_req = _shadow.skill_surface_request(
                     table_id=f"skills:{len(_sh_skills)}",
-                    goal=_human_message_from(messages) if (_sh_allow_content and not ephemeral) else "",
+                    goal=_human_message_from(messages) if not _sh_suppress else "",
                     skills=_sh_skills,
                     ephemeral=ephemeral,
                     allow_content=_sh_allow_content,
@@ -5911,6 +5914,7 @@ def _enqueue_pre_tool_guard_shadow(
             gate_action=gate_action,
             ephemeral=ephemeral,
             allow_content=_sh_allow_content,
+            _history_redacted=True,
         )
         _sh_turn_rec = _RUN_TURN.get()
         seam.enqueue(
