@@ -169,6 +169,14 @@ def _outside_agent_hidden_targets(
     for root in (*_forbidden_state_roots(), *private_paths):
         if root not in hidden_dirs:
             hidden_dirs.append(root)
+    for bp_pattern in (
+        str(home / ".prometheus" / "bots" / "*" / "browser-profile"),
+        str(cfg_dir / "bots" / "*" / "browser-profile"),
+    ):
+        for match in sorted(_glob.glob(bp_pattern, include_hidden=True)):
+            p = Path(match)
+            if p.is_dir() and p not in hidden_dirs:
+                hidden_dirs.append(p)
 
     file_patterns = (
         str(home / ".config" / "*" / "*env"),

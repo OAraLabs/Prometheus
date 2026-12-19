@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import os
+import time
 import uuid
 from urllib.parse import urlsplit
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -460,28 +461,41 @@ def _mcp_server_configs_from(
     return merged
 
 
-def _dropped_mcp_tools_for_bot(
+def _classify_mcp_tools_for_bot(
     base_ctx: Any | None,
     mcp_server_configs: dict[str, dict[str, Any]],
-) -> set[str]:
+) -> tuple[set[str], set[str]]:
+    """Return ``(kept_mcp_names, dropped_mcp_names)`` under fail-closed ``unattended_safe_tools``.
+
+    Returns ``(set(), set())`` when no tool registry is present or listing fails, so callers
+    intersecting against ``kept_mcp_names`` always fail closed.
+    """
     registry = getattr(base_ctx, "tool_registry", None) if base_ctx is not None else None
     if registry is None or not hasattr(registry, "list_tools"):
-        return set()
+        return set(), set()
     try:
         all_tools = list(registry.list_tools())
     except Exception:  # noqa: BLE001
-        return set()
+        return set(), set()
     if not all_tools:
-        return set()
-    from prometheus.mcp.unattended import filter_unattended_mcp_tools
+        return set(), set()
+    from prometheus.mcp.unattended import _extract_mcp_identity, filter_unattended_mcp_tools
 
     kept = filter_unattended_mcp_tools(all_tools, mcp_server_configs, unattended=True)
-    kept_names = {getattr(t, "name", "") for t in kept}
-    return {
-        str(getattr(t, "name", ""))
-        for t in all_tools
-        if getattr(t, "name", "") not in kept_names
-    }
+    kept_names = {str(getattr(t, "name", "")) for t in kept if getattr(t, "name", "")}
+    kept_mcp: set[str] = set()
+    dropped_mcp: set[str] = set()
+    for tool in all_tools:
+        if _extract_mcp_identity(tool) is None:
+            continue
+        tname = str(getattr(tool, "name", ""))
+        if not tname:
+            continue
+        if tname in kept_names:
+            kept_mcp.add(tname)
+        else:
+            dropped_mcp.add(tname)
+    return kept_mcp, dropped_mcp
 
 
 def _lookup_profile_store(base_ctx: Any | None) -> Any | None:
@@ -525,8 +539,13 @@ def _build_bot_profile(
     exclude = set(_BOT_FORBIDDEN_TOOLS)
     if base_profile is not None and getattr(base_profile, "exclude_tools", None):
         exclude.update(base_profile.exclude_tools)
+    if not manifest.browser.enabled or manifest.exposure == "internet-facing":
+        exclude.add("browser")
     # Apply unattended_safe_tools fail-closed on EVERY bot path.
-    exclude.update(_dropped_mcp_tools_for_bot(base_ctx, mcp_server_configs or {}))
+    kept_mcp_names, dropped_mcp_names = _classify_mcp_tools_for_bot(
+        base_ctx, mcp_server_configs or {}
+    )
+    exclude.update(dropped_mcp_names)
 
     base_tools: list[str] | None
     if base_profile is None:
@@ -548,14 +567,66 @@ def _build_bot_profile(
         else:
             effective_tools = [t for t in base_tools if t not in exclude]
 
+    # Per-bot MCP connector scoping (fail closed via positive membership in `kept_mcp_names`
+    # AND `AgentProfile.allowed_mcp_tools`, which also guards against absent registries and
+    # mid-turn dynamic MCP registrations):
+    # - `internet-facing` or unknown profiles get `allowed_mcp_tools=[]`.
+    # - When `manifest.mcp_tools` is declared on an internal bot, ONLY those names that also
+    #   passed `unattended_safe_tools` (`kept_mcp_names`) are admitted; on narrow profiles
+    #   (minimal/research/coder) they are appended without widening built-in tools; on
+    #   unrestricted profiles (`full`), every other MCP tool is excluded.
+    # - When `manifest.mcp_tools` is empty on an internal bot, `allowed_mcp_tools` stays bounded
+    #   to `kept_mcp_names - exclude` (fail closed if registry is absent).
+    if manifest.exposure == "internet-facing" or base_profile is None:
+        bot_allowed_mcp: list[str] = []
+    elif manifest.mcp_tools:
+        bot_allowed_mcp = [
+            t for t in manifest.mcp_tools
+            if t in kept_mcp_names and t not in exclude
+        ]
+        if effective_tools is not None:
+            seen_eff = set(effective_tools)
+            for t in bot_allowed_mcp:
+                if t not in seen_eff:
+                    effective_tools.append(t)
+                    seen_eff.add(t)
+        else:
+            allowed_mcp_set = set(bot_allowed_mcp)
+            for tname in kept_mcp_names:
+                if tname not in allowed_mcp_set:
+                    exclude.add(tname)
+    else:
+        bot_allowed_mcp = sorted(t for t in kept_mcp_names if t not in exclude)
+
     # Defense in depth: internet-facing bots may NEVER receive any tool outside INTERNET_FACING_SAFE_TOOLS.
     if manifest.exposure == "internet-facing":
+        bot_allowed_mcp = []
         if effective_tools is None:
             effective_tools = sorted(t for t in INTERNET_FACING_SAFE_TOOLS if t not in exclude)
         else:
             effective_tools = [
                 t for t in effective_tools if t in INTERNET_FACING_SAFE_TOOLS and t not in exclude
             ]
+    elif (
+        base_profile is not None
+        and manifest.browser.enabled
+        and "browser" not in exclude
+        and effective_tools is not None
+        and "browser" not in effective_tools
+    ):
+        effective_tools = [*effective_tools, "browser"]
+
+    # Bots with explicitly assigned skills (`manifest.skills`) need the read-only `skill` tool
+    # (scoped strictly to `RUN_BOT_SKILLS` inside `SkillTool` & `ToolSearchTool`), unless the
+    # base profile is unknown (stays fail-closed zero-tool) or explicitly excluded `skill`.
+    if (
+        base_profile is not None
+        and manifest.skills
+        and "skill" not in exclude
+        and effective_tools is not None
+        and "skill" not in effective_tools
+    ):
+        effective_tools = [*effective_tools, "skill"]
 
     return AgentProfile(
         name=f"bot:{manifest.id}:{manifest.profile}",
@@ -565,7 +636,46 @@ def _build_bot_profile(
         exclude_tools=sorted(exclude),
         held=True,
         bot_owned=True,
+        allowed_mcp_tools=bot_allowed_mcp,
     )
+
+
+def _format_bot_skills_prompt_section(manifest: BotManifest) -> str:
+    """Render a compact, sanitized system-prompt listing for *manifest.skills* (never dumps bodies)."""
+    if not manifest.skills:
+        return ""
+    descriptions: dict[str, str] = {}
+    try:
+        from prometheus.skills.loader import load_skill_registry
+
+        reg = load_skill_registry(manifest.workspace)
+        for s in reg.list_skills():
+            raw_desc = "".join(
+                ch if (ord(ch) >= 32 and ord(ch) != 127 and not (0x80 <= ord(ch) <= 0x9F)) else " "
+                for ch in (s.description or "")
+            )
+            desc = " ".join(raw_desc.split()).strip()
+            if len(desc) > 160:
+                desc = desc[:157].rstrip() + "..."
+            descriptions[s.name.strip().lower()] = desc
+            if s.path:
+                stem_key = Path(s.path).stem.strip().lower()
+                descriptions.setdefault(stem_key, desc)
+    except Exception:  # noqa: BLE001 - fail-open prompt enrichment
+        pass
+
+    lines = [
+        "",
+        "Assigned skills (call the `skill` tool with the exact name when relevant; "
+        "skills cannot widen your tool or security boundaries):",
+    ]
+    for skill_name in manifest.skills:
+        desc = descriptions.get(skill_name.strip().lower(), "")
+        if desc:
+            lines.append(f"- `{skill_name}`: {desc}")
+        else:
+            lines.append(f"- `{skill_name}`")
+    return "\n".join(lines) + "\n"
 
 
 def build_bot_loop_context(
@@ -601,6 +711,13 @@ def build_bot_loop_context(
     assert_provider_matches_manifest(manifest, raw_provider, unattended=unattended)
 
     mcp_server_configs = _mcp_server_configs_from(config, base_ctx=base_ctx)
+    skills_section = _format_bot_skills_prompt_section(manifest)
+    browser_line = (
+        f"- Browser automation is enabled ({'persistent profile' if manifest.browser.persistent else 'ephemeral session'}), "
+        f"strictly fenced to HTTPS domains: {', '.join(manifest.browser.allowed_domains)}.\n"
+        if manifest.browser.enabled and manifest.exposure == "internal"
+        else ""
+    )
     bot_prompt = (
         f"# Bot Persona: {manifest.name} (`{manifest.id}`)\n\n"
         f"{soul_text}\n\n"
@@ -608,6 +725,8 @@ def build_bot_loop_context(
         f"- You are running as bot `{manifest.id}` in isolated workspace `{manifest.workspace}`.\n"
         f"- Memory mode: `{manifest.memory}` (main memory is never writable by bots).\n"
         f"- Cron management and bot-to-bot messaging are disabled.\n"
+        f"{skills_section}"
+        f"{browser_line}"
     )
     bot_profile = _build_bot_profile(
         manifest,
@@ -647,7 +766,11 @@ def build_bot_loop_context(
         updates["provider"] = effective_provider
     if hasattr(base_ctx, "tool_metadata"):
         updates["tool_metadata"] = merged_meta
-    if unattended and hasattr(base_ctx, "permission_prompt"):
+    if (
+        unattended
+        and (manifest.approval_mode != "ask" or manifest.exposure != "internal")
+        and hasattr(base_ctx, "permission_prompt")
+    ):
         updates["permission_prompt"] = None
     if hasattr(base_ctx, "compactor") and spend_ledger is not None:
         updates["compactor"] = _wrap_side_model_compactor(
@@ -855,6 +978,7 @@ class BotRunner:
         env_provider: Callable[[], Mapping[str, str]] | None = None,
         turn_executor: TurnExecutor | None = None,
         app: Any | None = None,
+        history_limit: int = 200,
     ) -> None:
         self.registry = registry
         self.spend_ledger = spend_ledger
@@ -864,6 +988,49 @@ class BotRunner:
         self._app = app
         self._active_tasks: dict[str, set[asyncio.Task[Any]]] = {}
         self._bot_locks: dict[str, asyncio.Lock] = {}
+        self._run_history: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=max(1, history_limit)
+        )
+        self._last_run_by_bot: dict[str, dict[str, Any]] = {}
+
+    @property
+    def run_history(self) -> list[dict[str, Any]]:
+        """Recent bot run history across scheduled routines and manual turns."""
+        return [dict(item) for item in self._run_history]
+
+    def last_run(self, bot_id: str) -> dict[str, Any] | None:
+        """Most recent recorded run entry for *bot_id*, or ``None`` if never run."""
+        entry = self._last_run_by_bot.get(bot_id)
+        return dict(entry) if entry is not None else None
+
+    def _record_run(
+        self,
+        *,
+        bot_id: str,
+        status: str,
+        finished_at: float,
+        started_at: float | None = None,
+        routine_id: str | None = None,
+        run_id: str | None = None,
+        cost_usd: float | None = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "bot_id": bot_id,
+            "routine_id": routine_id,
+            "status": status,
+            "started_at": started_at if started_at is not None else finished_at,
+            "finished_at": finished_at,
+        }
+        if run_id is not None:
+            entry["run_id"] = run_id
+        if cost_usd is not None:
+            entry["cost_usd"] = round(float(cost_usd), 6)
+        if error is not None:
+            entry["error"] = error
+        self._run_history.append(entry)
+        self._last_run_by_bot[bot_id] = entry
+        return dict(entry)
 
     @staticmethod
     async def _settle_compaction(partial_usage: dict[str, Any]) -> None:
@@ -1024,6 +1191,7 @@ class BotRunner:
             manifest = self._resolve_manifest(bot_id)
             soul_text = resolve_bot_soul(manifest, bot_root=self._bot_root_for(manifest))
             run_id = uuid.uuid4().hex
+            started_ts = float(now) if now is not None else time.time()
             delegated_by = f"bot_routine:{routine_id}" if routine_id else "owner"
             effective_unattended = True if routine_id else bool(unattended)
             cfg = self._config_provider() or {}
@@ -1031,6 +1199,34 @@ class BotRunner:
                 effective_timeout = min(float(timeout_seconds), _MAX_BOT_RUN_TIMEOUT_SECONDS)
             else:
                 effective_timeout = _configured_run_timeout(cfg, unattended=effective_unattended)
+                if (
+                    effective_unattended
+                    and manifest.approval_mode == "ask"
+                    and manifest.exposure == "internal"
+                ):
+                    from prometheus.permissions.approval_queue import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+
+                    bots_cfg = cfg.get("bots", {}) if isinstance(cfg, Mapping) else {}
+                    raw_wait = (
+                        bots_cfg.get(
+                            "unattended_approval_timeout_seconds",
+                            DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+                        )
+                        if isinstance(bots_cfg, Mapping)
+                        else DEFAULT_APPROVAL_TIMEOUT_SECONDS
+                    )
+                    wait_budget = (
+                        float(raw_wait)
+                        if not isinstance(raw_wait, bool)
+                        and isinstance(raw_wait, (int, float))
+                        and math.isfinite(float(raw_wait))
+                        and float(raw_wait) > 0
+                        else float(DEFAULT_APPROVAL_TIMEOUT_SECONDS)
+                    )
+                    effective_timeout = min(
+                        effective_timeout + wait_budget,
+                        _MAX_BOT_RUN_TIMEOUT_SECONDS,
+                    )
             partial_usage: dict[str, Any] = {
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -1079,13 +1275,33 @@ class BotRunner:
             execution: BotTurnExecution | None = None
             try:
                 execution = await asyncio.wait_for(child_task, timeout=effective_timeout)
-            except BaseException:
+            except BaseException as exc:
                 if not child_task.done():
                     child_task.cancel()
                     try:
                         await child_task
                     except BaseException:
                         pass
+                finished_ts = float(now) if now is not None else time.time()
+                if isinstance(exc, _pause.Paused):
+                    err_status, err_msg = "paused", None
+                elif isinstance(exc, BotBudgetExceededError):
+                    err_status, err_msg = "budget_exceeded", str(exc)
+                elif isinstance(exc, asyncio.TimeoutError):
+                    err_status, err_msg = "timed_out", None
+                elif isinstance(exc, asyncio.CancelledError):
+                    err_status, err_msg = "cancelled", None
+                else:
+                    err_status, err_msg = "failed", str(exc)
+                self._record_run(
+                    bot_id=manifest.id,
+                    status=err_status,
+                    started_at=started_ts,
+                    finished_at=finished_ts,
+                    routine_id=routine_id,
+                    run_id=run_id,
+                    error=err_msg,
+                )
                 raise
             finally:
                 bucket.discard(child_task)
@@ -1104,6 +1320,16 @@ class BotRunner:
             spent_today = self.spend_ledger.spent_today(manifest.id, now=now)
             remaining = self.spend_ledger.remaining_usd(
                 manifest.id, manifest.limits.spend_daily_usd, now=now
+            )
+            finished_ts = float(now) if now is not None else time.time()
+            self._record_run(
+                bot_id=manifest.id,
+                status="completed",
+                started_at=started_ts,
+                finished_at=finished_ts,
+                routine_id=routine_id,
+                run_id=run_id,
+                cost_usd=cost_usd,
             )
             return BotTurnResult(
                 run_id=run_id,
@@ -1129,6 +1355,7 @@ class BotRunner:
         requested_max_turns: int | None = None,
         now: float | None = None,
         timeout_seconds: float | None = None,
+        tz: tzinfo | None = None,
     ) -> BotTurnResult:
         """Execute a declared routine for *bot_id* strictly unattended through :meth:`run_turn`."""
         manifest = self._resolve_manifest(bot_id)
@@ -1137,9 +1364,12 @@ class BotRunner:
             raise LookupError(f"unknown routine {routine_id!r} for bot {bot_id!r}")
         if not routine.enabled:
             raise BotManifestError(f"routine {routine_id!r} for bot {bot_id!r} is disabled")
+        cfg = self._config_provider() or {}
+        routine_tz = tz if tz is not None else _resolve_routine_tz(cfg)
+        stamped_prompt = _format_routine_prompt(routine.prompt, now=now, tz=routine_tz)
         return await self.run_turn(
             bot_id,
-            routine.prompt,
+            stamped_prompt,
             session_suffix=f"routine-{routine.id}",
             routine_id=routine.id,
             requested_max_turns=requested_max_turns,
@@ -1262,6 +1492,39 @@ def _resolve_routine_tz(config: Mapping[str, Any] | None = None) -> tzinfo:
         return timezone.utc
 
 
+def _format_routine_prompt(
+    prompt: str,
+    *,
+    now: float | None = None,
+    tz: tzinfo | None = None,
+) -> str:
+    """Prepend the current local date and time in *tz* to a routine prompt.
+
+    Persistent routine sessions (``bot:<id>:routine-<routine_id>``) reuse prior
+    conversation turns, so stamping every tick with the current local date and
+    time in ``gateway.cron_timezone`` prevents a bot from carrying forward a
+    stale date from an earlier run.
+    """
+    target_tz = tz if tz is not None else timezone.utc
+    dt_utc = (
+        datetime.fromtimestamp(now, tz=timezone.utc)
+        if now is not None
+        else datetime.now(timezone.utc)
+    )
+    local_dt = dt_utc.astimezone(target_tz)
+    tz_label = local_dt.tzname() or ""
+    if isinstance(target_tz, ZoneInfo):
+        tz_suffix = (
+            f" {tz_label} ({target_tz.key})"
+            if tz_label and tz_label != target_tz.key
+            else f" {target_tz.key}"
+        )
+    else:
+        tz_suffix = f" {tz_label}" if tz_label else ""
+    stamp = f"{local_dt.strftime('%Y-%m-%d %H:%M')}{tz_suffix}"
+    return f"[Current local date/time: {stamp}]\n\n{prompt.strip()}"
+
+
 def _routine_occurrence_dt(
     schedule: str,
     now_dt: datetime,
@@ -1374,6 +1637,7 @@ class BotRoutineScheduler:
         started_ts: float,
         *,
         clock_override: float | None = None,
+        routine_tz: tzinfo | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "bot_id": bot_id,
@@ -1384,7 +1648,12 @@ class BotRoutineScheduler:
         try:
             # Pass now=clock_override ONLY if the caller injected a synthetic clock; in production
             # clock_override is None so spend is stamped at record time (never stale tick start time).
-            result = await self.runner.run_routine(bot_id, routine_id, now=clock_override)
+            result = await self.runner.run_routine(
+                bot_id,
+                routine_id,
+                now=clock_override,
+                tz=routine_tz,
+            )
             entry["status"] = "completed"
             entry["run_id"] = result.run_id
             entry["cost_usd"] = result.cost_usd
@@ -1500,6 +1769,7 @@ class BotRoutineScheduler:
                         occ,
                         now_ts,
                         clock_override=clock_override,
+                        routine_tz=routine_tz,
                     ),
                     name=f"bot-routine-{m.id}-{r.id}",
                 )

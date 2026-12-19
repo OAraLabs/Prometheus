@@ -897,7 +897,8 @@
       "reason",
       "tool_input_summary",
       "user_id",
-      "session_id"
+      "session_id",
+      "safety"
      ],
      "rows": []
     }
@@ -1312,12 +1313,12 @@
        {
         "$json": {
          "calibration": 1.0,
-         "over_by": 6062,
+         "over_by": 6100,
          "session_id": "desktop:parity-compact",
          "span_messages": 0,
          "threshold": 655,
-         "tokens_before": 6717,
-         "tokens_before_estimated": 6717,
+         "tokens_before": 6755,
+         "tokens_before_estimated": 6755,
          "trigger": "threshold"
         }
        },
@@ -1331,9 +1332,9 @@
        {
         "$json": {
          "ceiling": 655,
-         "over_by": 6062,
+         "over_by": 6100,
          "session_id": "desktop:parity-compact",
-         "tokens": 6717
+         "tokens": 6755
         }
        },
        "context_compactor",
@@ -1345,13 +1346,13 @@
        "context_compaction_noop",
        {
         "$json": {
-         "calibration": 1.11,
+         "calibration": 1.103,
          "over_by": 6828,
          "session_id": "desktop:parity-compact",
          "span_messages": 2,
          "threshold": 655,
          "tokens_before": 7483,
-         "tokens_before_estimated": 6744,
+         "tokens_before_estimated": 6782,
          "trigger": "threshold"
         }
        },
@@ -1395,7 +1396,7 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.11,
+         "calibration": 1.104,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
@@ -1410,7 +1411,7 @@
          "threshold_source": "global pct",
          "tokens_after": 7488,
          "tokens_before": 7513,
-         "tokens_before_estimated": 6771,
+         "tokens_before_estimated": 6809,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
         }
@@ -1440,7 +1441,7 @@
        {
         "$json": {
          "cache_hit": false,
-         "calibration": 1.11,
+         "calibration": 1.104,
          "ceiling": 655,
          "chunks": 1,
          "converged": false,
@@ -1455,7 +1456,7 @@
          "threshold_source": "global pct",
          "tokens_after": 7488,
          "tokens_before": 7547,
-         "tokens_before_estimated": 6800,
+         "tokens_before_estimated": 6838,
          "tool_results_trimmed": 0,
          "trigger": "threshold"
         }

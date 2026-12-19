@@ -20,7 +20,9 @@ class FileWriteToolInput(BaseModel):
     """Arguments for the file write tool."""
 
     path: str = Field(
-        json_schema_extra=PATH_FIELD_WRITE,description="Path of the file to write")
+        json_schema_extra=PATH_FIELD_WRITE,
+        description="Absolute path of the file to write (inside the workspace)",
+    )
     content: str = Field(description="Full file contents")
     create_directories: bool = Field(
         default=True,
@@ -37,6 +39,7 @@ class FileWriteTool(BaseTool):
     name = "write_file"
     description = (
         "Create or overwrite a file with UTF-8 text content, written verbatim. "
+        "Pass an absolute path inside the workspace. "
         "Handles any text-based format (.md, .py, .json, .csv, .svg, .html). "
         "For binary or converted formats (.pdf, .docx, .xlsx, images), write "
         "the source as text with this tool, then convert it via bash "

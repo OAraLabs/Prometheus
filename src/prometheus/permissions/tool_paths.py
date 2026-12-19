@@ -175,6 +175,19 @@ PATH_PARAM_EXEMPT: dict[str, str] = {
 # answered rather than guessed.
 
 
+#: Words every relative-path reason carries, and no other reason does: the loop recognises the reason by them.
+RELATIVE_PATH_MARK = "is a relative path; the gate resolves no path against the working directory"
+#: Told to the model ONLY when nobody can approve at all (the CLI, ``--once``). Never after the owner said no or an
+#: approval timed out (in the default mode an absolute path inside the workspace goes through without asking, so the
+#: hint would invite the very write the owner refused), and never on an approval card.
+RELATIVE_PATH_RETRY_HINT = "retry with an absolute path inside the workspace"
+
+
+def is_relative_path_reason(reason: str | None) -> bool:
+    """True when ``reason`` is :func:`gate_path_for`'s relative-path reason."""
+    return reason is not None and RELATIVE_PATH_MARK in reason
+
+
 def gate_path_for(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -298,11 +311,7 @@ def gate_path_for(
         elif tool_name in WORKSPACE_RELATIVE_WRITE_TARGETS and write_base is not None:
             candidate = (Path(write_base).expanduser() / candidate)
         else:
-            return None, (
-                f"{tool_name} target {raw!r} is a relative path; the gate "
-                f"resolves no path against the working directory, so the "
-                f"target is unknown"
-            )
+            return None, f"{tool_name} target {raw!r} {RELATIVE_PATH_MARK}, so the target is unknown"
     return str(candidate.resolve()), None
 
 

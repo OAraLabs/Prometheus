@@ -6,6 +6,49 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.4 (2026-12-17)
+
+### Before you upgrade
+
+- The agent's shells no longer get `SSH_AUTH_SOCK`: ssh from the agent's shell now needs a key file the shell may
+  read (its own key, or `~/.ssh` with `security.bash_allow_ssh`), and ssh to this Mac itself is refused.
+- Installers that add a line to your shell startup files or git's configuration (`brew shellenv`, `rustup`, `nvm`,
+  `conda init`, `git config --global`) now stop with a permission error when the agent runs them on macOS, and the
+  file tools refuse those files on every platform. Add the line yourself.
+- On macOS the agent's shell can no longer change app preferences (`defaults write`); reading them still works.
+- A daemon or CLI that cannot open its security audit store (`<data dir>/security`) now stops at startup with an
+  error naming the folder, instead of running unaudited.
+
+### Changes
+
+- Security: defensive hardening of the shell and file-tool floors. On macOS, the Seatbelt profiles around the agent's
+  shell and outside agents state more of what they refuse, the boot check measures more of it, and `oara doctor` has
+  a new "Mounts over denied folders" row (a warning: expected only if you keep such a folder on its own volume). The
+  boot check takes about three seconds longer on a Mac. On every platform, file tools refuse writing your shell
+  startup files, git's own configuration and the folders whose contents start at login; on macOS the agent's shell
+  refuses them too. Edit those yourself: an installer the agent runs that adds a line to them (`brew shellenv`,
+  `rustup`, `nvm`, `conda init`, `git config --global`) now stops with a permission error, so add its line by hand.
+  The agent's shell on macOS can no longer change app preferences (`defaults write`); reading them still works.
+  With `security.bash_allow_ssh` on, the agent's shell still cannot change `~/.ssh/config`, `rc` or the authorized
+  keys (the setting is for using your keys), and cannot read a key that logs in to this Mac's own account (its
+  public half is in your `authorized_keys`); give the agent a separate key for remote hosts. Shells the agent runs
+  no longer get `SSH_AUTH_SOCK` and cannot reach an ssh or gpg agent (launchd's, 1Password's, Secretive's, gpg's, or
+  an `IdentityAgent` your ssh config names), nor ssh on `localhost`; ssh to other hosts still works with a key the shell may read
+  (`security.bash_allow_ssh`), not through your ssh agent. The agent's
+  shell also cannot move or rename those sockets or the folders above them, so keep an `IdentityAgent` socket
+  outside your project folders (an `IdentityAgent` written with `${VAR}` or `%` tokens other than `%d` is not
+  recognised). On macOS a
+  protected folder that is a link (for example a `~/.ssh` kept in a dotfiles folder) is now protected at its target
+  too. A checkpoint restore no longer writes your startup files back.
+- Security: the security gate's audit store (`<data dir>/security`: `audit.db` with its -wal/-shm/-journal files, and `permission_audit.jsonl`) is refused to the file tools and to a confined shell on macOS (Seatbelt), for reads as well as writes, like the other floored state, including a store the owner linked elsewhere. Defensive hardening: nothing a model's tool does needs the store. The shipped `security.denied_paths` default gains the folder; an install still on the previous default list moves to the new one. A safety check's refusal is now written to the logs and to telemetry as "Blocked by a safety check." (with the audit row's timestamp in the log); its full reason is kept in the audit store only. Only a Prometheus started from inside the confined shell, which the floor refuses the store, runs without an audit trail (with a warning); that is read from the floor's own marker (its AppArmor label on Linux; on macOS the Seatbelt profile now also refuses listing the empty `/private/var/empty`). Anywhere else, a daemon or CLI that cannot open its audit store stops at startup with an error naming the folder, instead of running unaudited.
+- Permissions & tools: when nobody can approve a call (the CLI, `--once`), the refusal now says so ("no approver available") with the gate's reason, and a relative-path refusal adds "retry with an absolute path inside the workspace". When the owner says no, or an approval times out, the model is told only "The owner did not approve this action. Do not retry it another way; ask the owner.", with no reason or path hint. Reasons from a safety check (exfiltration, always-blocked commands, the network/install patterns), refused or held for approval, reach the model only as "Blocked by a safety check.", in a tool call's result, in a refused background task or cron job (`task_create`, `task_get`, `cron_create`, and the cron API), and when read back through `audit_query` (the audit log marks those rows, and flags older ones once when it upgrades); other reasons the model sees, including a hit on the owner's own `denied_commands` list, are capped at 300 characters. The full reason stays in the audit log, telemetry and the approval card. `write_file` and `edit_file` ask for absolute paths inside the workspace. No approval or security decision is relaxed.
+- Bots: stamp every bot routine tick with the current local date and time in
+  `gateway.cron_timezone` so persistent routine sessions write today's dated files instead of
+  reusing a stale date from prior runs, and populate `last_run_at`, `last_status`, and
+  `last_routine` on `/api/bots` and `/api/bots/{bot_id}` from `BotRunner`'s run history.
+- Tests: the read-only audit database test is skipped when the suite runs as root, which ignores the file mode it relies on.
+- Tests: the phrase cutter's hostile-input test compares CPU time with ordinary prose of the same size and with a quarter of the same input, instead of a one-second wall-clock limit that a slow CI runner exceeded.
+
 ## 0.10.3 (2026-12-16)
 
 ### Before you upgrade

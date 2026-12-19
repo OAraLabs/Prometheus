@@ -54,6 +54,9 @@ class AuditEntry:
     tool_input_summary: str = ""
     user_id: str | None = None
     session_id: str | None = None
+    #: The gate made this decision as a SAFETY check (``PermissionDecision.safety``). ``audit_query`` shows the
+    #: model only that a safety check fired, never this row's reason; the owner's own views keep the full text.
+    safety: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -63,6 +66,17 @@ class AuditEntry:
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict())
+
+
+class AuditStoreUnavailable(RuntimeError):
+    """The audit store cannot be opened by a process the floor does not confine: startup must stop and say why."""
+
+    def __init__(self, data_dir: Path, cause: BaseException) -> None:
+        self.data_dir = data_dir
+        super().__init__(
+            f"the audit store at {data_dir} cannot be opened ({cause}). Prometheus does not run without its audit "
+            f"trail: check that the folder exists, is a folder, and is owned and writable by this user, then start "
+            f"it again.")
 
 
 class AuditLogger:
@@ -400,6 +414,27 @@ class AuditLogger:
 
         self._init_db()
 
+    @classmethod
+    def open_for_this_process(cls, data_dir: Path) -> AuditLogger | None:
+        """The store; None ONLY when this process runs under the shell's floor; otherwise a failure is raised.
+
+        A Prometheus started from inside the confined shell (a model running ``oara`` itself) is refused the store
+        by that floor, which is the point of it: that process runs without an audit trail, says so, and the gate
+        still decides every call. Whether it is that process is read from the floor's own marker
+        (``confinement.this_process_is_floored``), never from the kind of error. Anywhere else (the daemon, the CLI
+        on the owner's terminal) a store that cannot be opened raises :class:`AuditStoreUnavailable`: the process
+        must not run unaudited without anyone being told.
+        """
+        try:
+            return cls(data_dir)
+        except (OSError, sqlite3.Error) as exc:
+            from prometheus.permissions.confinement import this_process_is_floored
+            if this_process_is_floored():
+                logger.warning("audit: this process runs inside the confined shell, whose floor refuses the audit "
+                               "store at %s (%s); it keeps no audit trail", data_dir, exc)
+                return None
+            raise AuditStoreUnavailable(data_dir, exc) from exc
+
     def _init_db(self) -> None:
         """Create audit table if it doesn't exist."""
         with sqlite3.connect(self.db_path) as conn:
@@ -416,6 +451,7 @@ class AuditLogger:
                     session_id TEXT
                 )
             """)
+            self._has_safety = self._ensure_safety_column(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_ts ON permission_audit(timestamp DESC)"
             )
@@ -425,6 +461,42 @@ class AuditLogger:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_tool ON permission_audit(tool_name)"
             )
+
+    #: Reason prefixes the gate's safety checks have always written, used ONCE to flag rows recorded before the
+    #: ``safety`` column existed. Matching wording is acceptable for that one-off backfill only; new rows are
+    #: flagged by the gate itself.
+    _SAFETY_REASON_BACKFILL = (
+        "Exfiltration blocked:%",
+        "Sends a sensitive file over the network%",
+        "Command requires approval:%",
+        "Blocked command pattern%",
+        "Blocked: recursive rm%",
+    )
+
+    @classmethod
+    def _ensure_safety_column(cls, conn: sqlite3.Connection) -> bool:
+        """Add the ``safety`` column to a database from before it existed; True when the column is there.
+
+        Never raises: a read-only database, or another process adding the column at the same moment (both start
+        after an upgrade), must not stop the logger from being built. Without the column, rows are still written,
+        only unflagged.
+        """
+        def has_column() -> bool:
+            return "safety" in {row[1] for row in conn.execute("PRAGMA table_info(permission_audit)")}
+
+        if has_column():
+            return True
+        try:
+            conn.execute("ALTER TABLE permission_audit ADD COLUMN safety INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError as exc:  # read-only, or the other opener won the race
+            logger.debug("audit: could not add the safety column (%s)", exc)
+            return has_column()
+        try:
+            where = " OR ".join("reason LIKE ?" for _ in cls._SAFETY_REASON_BACKFILL)
+            conn.execute(f"UPDATE permission_audit SET safety = 1 WHERE {where}", cls._SAFETY_REASON_BACKFILL)
+        except sqlite3.Error as exc:
+            logger.warning("audit: could not flag older safety rows (%s)", exc)
+        return True
 
     @classmethod
     def redact(cls, text: str) -> str:
@@ -479,6 +551,7 @@ class AuditLogger:
         tool_input: dict | str | None = None,
         user_id: str | None = None,
         session_id: str | None = None,
+        safety: bool = False,
     ) -> AuditEntry:
         """Log a security decision to JSONL + SQLite + standard logger."""
         entry = AuditEntry(
@@ -505,6 +578,7 @@ class AuditLogger:
             tool_input_summary=self._summarize_input(tool_input),
             user_id=user_id,
             session_id=session_id,
+            safety=safety,
         )
 
         # Append to JSONL (append-only, crash-safe)
@@ -517,23 +591,45 @@ class AuditLogger:
         # Insert into SQLite
         try:
             with sqlite3.connect(self.db_path) as conn:
-                conn.execute(
-                    """INSERT INTO permission_audit
-                       (timestamp, tool_name, decision, trust_level, reason,
-                        tool_input_summary, user_id, session_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        entry.timestamp, entry.tool_name, entry.decision.value,
-                        entry.trust_level, entry.reason, entry.tool_input_summary,
-                        entry.user_id, entry.session_id,
-                    ),
+                values: tuple[Any, ...] = (
+                    entry.timestamp, entry.tool_name, entry.decision.value,
+                    entry.trust_level, entry.reason, entry.tool_input_summary,
+                    entry.user_id, entry.session_id,
                 )
+                if not getattr(self, "_has_safety", True):
+                    # Retried on each write: a lost race (the database was locked) must not leave this process
+                    # writing unflagged safety rows for the rest of its life.
+                    self._has_safety = self._ensure_safety_column(conn)
+                if getattr(self, "_has_safety", True):
+                    conn.execute(
+                        """INSERT INTO permission_audit
+                           (timestamp, tool_name, decision, trust_level, reason,
+                            tool_input_summary, user_id, session_id, safety)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (*values, int(entry.safety)),
+                    )
+                else:  # a database the column could not be added to: the row, unflagged, rather than no row
+                    conn.execute(
+                        """INSERT INTO permission_audit
+                           (timestamp, tool_name, decision, trust_level, reason,
+                            tool_input_summary, user_id, session_id)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        values,
+                    )
         except sqlite3.Error as exc:
             logger.warning("Failed to write audit SQLite: %s", exc)
 
-        # Standard logger
+        # Standard logger. A SAFETY decision's reason stays in this store only: the logs (daemon.log, cli.log, the
+        # journal) are not floored, and a model's file tool or shell can read them, so they get the same generic line
+        # the model is shown, plus the row's timestamp for the owner to find it here.
         level = logging.WARNING if decision == AuditDecision.DENY else logging.INFO
-        logger.log(level, "[AUDIT] %s: %s - %s", decision.value.upper(), tool_name, reason)
+        if entry.safety:
+            from prometheus.permissions.checker import SAFETY_CHECK_TEXT
+
+            logger.log(level, "[AUDIT] %s: %s - %s (full reason in the audit store, timestamp %.6f)",
+                       decision.value.upper(), tool_name, SAFETY_CHECK_TEXT, entry.timestamp)
+        else:
+            logger.log(level, "[AUDIT] %s: %s - %s", decision.value.upper(), tool_name, reason)
 
         return entry
 
@@ -573,6 +669,7 @@ class AuditLogger:
                 tool_input_summary=row["tool_input_summary"] or "",
                 user_id=row["user_id"],
                 session_id=row["session_id"],
+                safety=bool(row["safety"]) if "safety" in row.keys() else False,
             )
             for row in rows
         ]

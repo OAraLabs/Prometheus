@@ -207,6 +207,13 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
     "/*/.prometheus/data/mcp_oauth.json*",
     # The xAI OAuth tokens (providers/xai_oauth.py), and their .tmp side file.
     "/*/.prometheus/xai_oauth.json*",
+    # The security gate's own audit store (audit.db with its -wal/-shm/-journal, permission_audit.jsonl), whole: it
+    # holds the full reason of every safety-check refusal, which the model is shown only as "Blocked by a safety
+    # check." (agent_loop, task/cron records, audit_query). The daemon writes and reads it itself, unconfined.
+    "/*/.prometheus/data/security",
+    # Per-bot persistent Chromium browser profiles (cookies, session storage, saved logins).
+    # Floored for reads and writes across file tools, Seatbelt, AppArmor, and ACP outside agents.
+    "/*/.prometheus/bots/*/browser-profile",
 )
 
 # ⚠ LAUNCH CONFIGURATION: refused for WRITES, whatever the mode, the workspace or a grant says. Reading stays
@@ -254,6 +261,8 @@ def _this_process_state(*, writes: bool) -> list[str]:
     from prometheus.config.paths import lcm_db_path, node_dir_path
     from prometheus.permissions.confinement import (
         ACP_CLIENT_DIR_NAME,
+        AUDIT_DIR_NAME,
+        BOT_BROWSER_PROFILE_DIRNAME,
         CONFIG_LAUNCH_DIRS,
         CONFIG_LAUNCH_FILES,
         JOB_SHIM_DIR_NAME,
@@ -270,7 +279,8 @@ def _this_process_state(*, writes: bool) -> list[str]:
                 str((Path.home() / ".prometheus" / ACP_CLIENT_DIR_NAME).resolve()),
                 str(cfg / ACP_CLIENT_DIR_NAME),
                 str(data / MCP_STORE_NAME) + "*", str(data / MCP_OAUTH_NAME) + "*",
-                str(cfg / XAI_OAUTH_NAME) + "*"]
+                str(cfg / XAI_OAUTH_NAME) + "*", str(data / AUDIT_DIR_NAME),
+                str(cfg / "bots" / "*" / BOT_BROWSER_PROFILE_DIRNAME)]
     return [str(data / JOB_SHIM_DIR_NAME), str(lcm_db_path().expanduser().resolve()) + "*",
             str(data / "bot_spend_ledger.db") + "*",
             *(str(cfg / n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS))]
@@ -289,6 +299,17 @@ def own_state_entries() -> list[str]:
     out += [str(p.expanduser().resolve()) for p in (config_dir_path(), data_dir_path(), node_dir_path(), pairing_dir())]
     out += list(loaded_configs())
     return list(dict.fromkeys(out))
+
+
+def restore_refused_entries() -> list[str]:
+    """What a checkpoint restore never writes: :func:`own_state_entries`, and what runs when the owner logs in,
+    opens a shell or runs git (``confinement.session_start_paths``), so a restore cannot bring back a LaunchAgent or
+    a startup-file line the owner deleted since the checkpoint. Kept apart from :func:`own_state_entries`, which
+    also bounds what bots may read."""
+    from prometheus.permissions.confinement import session_start_globs, session_start_paths
+
+    files, dirs = session_start_paths(linux_dirs=True)
+    return list(dict.fromkeys([*own_state_entries(), *files, *dirs, *session_start_globs()]))
 
 
 def bot_owner_state_entries() -> list[str]:
@@ -569,6 +590,19 @@ def names_a_present_person(session_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+#: The only words of a SAFETY decision (``PermissionDecision.safety``) any model-visible text may carry: the agent
+#: loop's tool result, a refused background task, a refused cron job. The full reason is in the audit log.
+SAFETY_CHECK_TEXT = "Blocked by a safety check."
+#: Start of the reason for a hit on the operator's own ``denied_commands`` list. The operator chose those words, so
+#: the model is shown the (capped) reason; every other floor refusal is a safety check and is not.
+DENY_LIST_PREFIX = "Command matches deny list entry:"
+
+
+def _is_safety_floor(reason: str) -> bool:
+    """True for an always-blocked floor refusal (a blocked pattern, an rm of a protected root), not a deny-list hit."""
+    return not reason.startswith(DENY_LIST_PREFIX)
+
+
 @dataclass(frozen=True)
 class PermissionDecision:
     """Result of a permission evaluation.
@@ -583,6 +617,10 @@ class PermissionDecision:
     reason: str
     action: str  # "ALLOW" | "DENY" | "APPROVE"
     trust_level: TrustLevel = TrustLevel.AUTO
+    #: Set by a SAFETY check (exfiltration, the always-blocked floor, the network/install approval patterns). The
+    #: model is then told only that a safety check stopped the call: the detail would teach an injected instruction
+    #: which spelling to avoid. The full reason still goes to the audit log, telemetry and the approval card.
+    safety: bool = False
 
     @classmethod
     def allow(cls, reason: str = "", level: TrustLevel = TrustLevel.AUTO) -> PermissionDecision:
@@ -590,14 +628,14 @@ class PermissionDecision:
                    action="ALLOW", trust_level=level)
 
     @classmethod
-    def approve(cls, reason: str = "") -> PermissionDecision:
+    def approve(cls, reason: str = "", *, safety: bool = False) -> PermissionDecision:
         return cls(allowed=False, requires_confirmation=True, reason=reason,
-                   action="APPROVE", trust_level=TrustLevel.APPROVE)
+                   action="APPROVE", trust_level=TrustLevel.APPROVE, safety=safety)
 
     @classmethod
-    def deny(cls, reason: str) -> PermissionDecision:
+    def deny(cls, reason: str, *, safety: bool = False) -> PermissionDecision:
         return cls(allowed=False, requires_confirmation=False, reason=reason,
-                   action="DENY", trust_level=TrustLevel.BLOCKED)
+                   action="DENY", trust_level=TrustLevel.BLOCKED, safety=safety)
 
 
 # ---------------------------------------------------------------------------
@@ -1355,8 +1393,12 @@ class SecurityGate:
         allowed_commands: list[str] | None = None,
         config_path: str | Path | None = None,
         grants: list[Grant] | None = None,
+        always_ask_tools: list[str] | None = None,
     ) -> None:
         self._denied_commands: list[str] = denied_commands or []
+        self._always_ask_tools: tuple[str, ...] = tuple(
+            str(p).strip() for p in (always_ask_tools or ()) if str(p).strip()
+        )
         # The floor first, then the configured policy. Order is cosmetic —
         # both are checked — but it reads the way the guarantee works: the
         # floor is present before any config is consulted.
@@ -1419,6 +1461,10 @@ class SecurityGate:
         for _p in _this_process_startup():
             if _p not in self._startup_paths:
                 self._startup_paths.append(_p)
+        from prometheus.permissions.confinement import session_start_globs, session_start_paths
+
+        _sf, _sd = session_start_paths(linux_dirs=True)
+        self._session_start_paths: list[str] = list(dict.fromkeys([*_sf, *_sd, *session_start_globs()]))
         self._config_path = config_path
         # MULTI-ROOT. A single root did not survive contact: of 871 recorded
         # file-tool calls on the live box only 16 were under ~/projects, so a
@@ -1503,7 +1549,7 @@ class SecurityGate:
         audit_cfg = sec.get("audit", {})
         if audit_cfg.get("enabled", True):
             from prometheus.config.paths import get_data_dir
-            audit_logger = AuditLogger(get_data_dir() / "security")
+            audit_logger = AuditLogger.open_for_this_process(get_data_dir() / "security")
 
         exfil_cfg = sec.get("exfiltration", {})
         if exfil_cfg.get("enabled", True):
@@ -1519,6 +1565,7 @@ class SecurityGate:
             audit_logger=audit_logger,
             exfiltration_detector=exfil_detector,
             grants=load_configured_grants(sec),
+            always_ask_tools=sec.get("always_ask_tools") or [],
         )
 
     # ------------------------------------------------------------------
@@ -1531,17 +1578,21 @@ class SecurityGate:
         decision: AuditDecision,
         reason: str,
         tool_input: dict | str | None = None,
+        *,
+        safety: bool = False,
     ) -> None:
-        """Write to audit log if an AuditLogger is attached."""
+        """Write to audit log if an AuditLogger is attached. ``safety`` marks the row as a safety check's."""
         if self._audit is None:
             return
         trust_val = self._mode_trust_level()
+        kw: dict[str, Any] = {"safety": True} if safety else {}
         self._audit.log(
             tool_name=tool_name,
             decision=decision,
             trust_level=trust_val,
             reason=reason,
             tool_input=tool_input,
+            **kw,
         )
 
     # ------------------------------------------------------------------
@@ -1660,15 +1711,15 @@ class SecurityGate:
             exfil_match = self._exfil.check_command(command)
             if exfil_match and (not is_user or self._mode == PermissionMode.AUTONOMOUS):
                 reason = f"Exfiltration blocked: {exfil_match.reason}"
-                self._audit_log(tool_name, AuditDecision.DENY, reason, command)
-                return PermissionDecision.deny(reason)
+                self._audit_log(tool_name, AuditDecision.DENY, reason, command, safety=True)
+                return PermissionDecision.deny(reason, safety=True)
             if exfil_match:
                 # The floor first: an always-blocked pattern or a denied_commands entry in the same line is refused,
                 # as it would be without the upload (appending an upload must never make a refused command askable).
                 floor = self._check_blocked_command(command)
                 if floor:
-                    self._audit_log(tool_name, AuditDecision.DENY, floor, command)
-                    return PermissionDecision.deny(floor)
+                    self._audit_log(tool_name, AuditDecision.DENY, floor, command, safety=_is_safety_floor(floor))
+                    return PermissionDecision.deny(floor, safety=_is_safety_floor(floor))
                 from prometheus.permissions.audit import AuditLogger
                 from prometheus.permissions.exfiltration import (
                     SENSITIVE_UPLOAD_PREFIX,
@@ -1701,12 +1752,12 @@ class SecurityGate:
                     reason += ("\nWARNING: this request matches content the agent read (a tool result or a message "
                                "that is not yours), not something you asked for. Approve only if you meant to send "
                                "this file there.")
-                self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command)
+                self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command, safety=True)
                 # No command in the target: derive_grant then has no extent and mints nothing, so the prompt offers
                 # no lasting scope. A grant could never cover this check (it runs before grants), and offering
                 # /remember for it would be consent under a false description.
                 self._remember_approve_target(reason, file_path=None, command=None)
-                return PermissionDecision.approve(reason)
+                return PermissionDecision.approve(reason, safety=True)
 
         # AUTONOMOUS mode: suppress the APPROVAL tiers — never the FLOOR.
         #
@@ -1769,6 +1820,12 @@ class SecurityGate:
                           f"install are written by its installers, never by an agent tool")
                 self._audit_log(tool_name, AuditDecision.DENY, reason, file_path)
                 return PermissionDecision.deny(reason)
+            session = denying_entry(str(Path(file_path).expanduser().resolve()), self._session_start_paths)
+            if session is not None:
+                reason = (f"{file_path} runs, or is read, as you when you log in, open a shell or run git "
+                          f"({session!r}), outside every Prometheus floor: you edit it yourself, never an agent tool")
+                self._audit_log(tool_name, AuditDecision.DENY, reason, file_path)
+                return PermissionDecision.deny(reason)
             trusted = denying_entry(str(Path(file_path).expanduser().resolve()), self._trusted_paths)
             if trusted is not None:
                 reason = (f"{file_path} is Prometheus's trusted state (its config, identity files, memory, skills "
@@ -1784,13 +1841,28 @@ class SecurityGate:
         if self._mode == PermissionMode.AUTONOMOUS and not is_computer:
             if command and self._is_always_blocked(command):
                 reason = f"Blocked command pattern: {command!r}"
-                self._audit_log(tool_name, AuditDecision.DENY, reason, command)
-                return PermissionDecision.deny(reason)
+                self._audit_log(tool_name, AuditDecision.DENY, reason, command, safety=True)
+                return PermissionDecision.deny(reason, safety=True)
             if file_path:
                 reason = self._check_denied_path(file_path)
                 if reason:
                     self._audit_log(tool_name, AuditDecision.DENY, reason, file_path)
                     return PermissionDecision.deny(reason)
+            from prometheus.permissions.always_ask import always_ask_match as _always_ask_match
+
+            aa_reason = _always_ask_match(
+                tool_name,
+                is_read_only=is_read_only,
+                extra_patterns=self._always_ask_tools,
+                trust_read_only=False,
+            )
+            if aa_reason is not None:
+                reason = f"Always-ask action requires per-call owner approval ({aa_reason}): {tool_name}"
+                self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command or file_path)
+                self._remember_approve_target(
+                    reason, file_path=file_path, command=command, always_ask=True,
+                )
+                return PermissionDecision.approve(reason)
             self._audit_log(tool_name, AuditDecision.ALLOW, "Auto-allowed (autonomous)")
             return PermissionDecision.allow(level=TrustLevel.AUTONOMOUS)
 
@@ -1798,8 +1870,8 @@ class SecurityGate:
         if command:
             reason = self._check_blocked_command(command)
             if reason:
-                self._audit_log(tool_name, AuditDecision.DENY, reason, command)
-                return PermissionDecision.deny(reason)
+                self._audit_log(tool_name, AuditDecision.DENY, reason, command, safety=_is_safety_floor(reason))
+                return PermissionDecision.deny(reason, safety=_is_safety_floor(reason))
 
         # --- Check denied_paths (both origins) ---
         if file_path:
@@ -1807,6 +1879,25 @@ class SecurityGate:
             if reason:
                 self._audit_log(tool_name, AuditDecision.DENY, reason, file_path)
                 return PermissionDecision.deny(reason)
+
+        # --- Non-grantable always-ask floor (Phase 2) → APPROVE, never silenced by grants ---
+        # Financial/payment/checkout/outbound-telephony actions and owner-listed
+        # `security.always_ask_tools` always require fresh per-call human consent.
+        from prometheus.permissions.always_ask import always_ask_match as _always_ask_match
+
+        always_ask_reason = _always_ask_match(
+            tool_name,
+            is_read_only=is_read_only,
+            extra_patterns=self._always_ask_tools,
+            trust_read_only=True,
+        )
+        if always_ask_reason is not None:
+            reason = f"Always-ask action requires per-call owner approval ({always_ask_reason}): {tool_name}"
+            self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command or file_path)
+            self._remember_approve_target(
+                reason, file_path=file_path, command=command, always_ask=True,
+            )
+            return PermissionDecision.approve(reason)
 
         # --- Approval grants (both origins) → ALLOW ---
         # Remembered approvals. Same position as the trusted allowlist: after
@@ -1965,7 +2056,9 @@ class SecurityGate:
                 f"({claim})"
             )
             self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason)
-            self._remember_approve_target(reason, file_path=file_path, command=command)
+            self._remember_approve_target(
+                reason, file_path=file_path, command=command, is_read_only=is_read_only,
+            )
             return PermissionDecision.approve(reason)
 
         # --- LEVEL 1: a WRITE outside the workspace → APPROVE
@@ -2019,9 +2112,9 @@ class SecurityGate:
             if self._is_approve_pattern(command):
                 if self._mode != PermissionMode.AUTONOMOUS:
                     reason = f"Command requires approval: {command!r}"
-                    self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command)
+                    self._audit_log(tool_name, AuditDecision.CONFIRM_PENDING, reason, command, safety=True)
                     self._remember_approve_target(reason, file_path=None, command=command)
-                    return PermissionDecision.approve(reason)
+                    return PermissionDecision.approve(reason, safety=True)
 
         # --- LEVEL 2 / 3: allow ---
         level = TrustLevel.AUTO if not is_read_only else TrustLevel.AUTO
@@ -2138,6 +2231,9 @@ class SecurityGate:
     def _remember_approve_target(
         self, reason: str, file_path: str | None, command: str | None,
         computer_action: ComputerExtent | None = None,
+        *,
+        is_read_only: bool = False,
+        always_ask: bool = False,
     ) -> None:
         """Keep the structured target behind an APPROVE reason so the
         approval queue can derive a Grant without parsing free text."""
@@ -2145,6 +2241,8 @@ class SecurityGate:
             "file_path": file_path,
             "command": command,
             "computer_action": computer_action,
+            "is_read_only": is_read_only,
+            "always_ask": always_ask,
         }
         if len(self._approve_targets) > 128:  # bounded; oldest entries drop
             for key in list(self._approve_targets)[:32]:
@@ -2225,6 +2323,17 @@ class SecurityGate:
             return None
         if match.run_mode == run_mode:
             return match
+        if run_mode == GRANT_RUN_MODE_UNATTENDED:
+            from prometheus.permissions.always_ask import is_always_ask as _is_always_ask
+
+            if _is_always_ask(
+                match.tool_name,
+                is_read_only=False,
+                extra_patterns=self._always_ask_tools,
+            ):
+                raise ValueError(
+                    f"tool {match.tool_name!r} is always-ask and cannot be promoted to unattended"
+                )
         previous_mode = match.run_mode
         match.run_mode = run_mode
         if match.scope == "persistent":
@@ -2478,7 +2587,7 @@ class SecurityGate:
             return reason
         for denied in self._denied_commands:
             if denied.lower() in command.lower():
-                return f"Command matches deny list entry: {denied!r}"
+                return f"{DENY_LIST_PREFIX} {denied!r}"
         return ""
 
     def _owner_critical_tools(self) -> tuple[str, ...]:
@@ -2568,12 +2677,28 @@ class SecurityGate:
         try:
             from prometheus.permissions.approval_queue import ApprovalResult
             try:
+                from prometheus.permissions.always_ask import is_always_ask as _is_always_ask
+
                 extra_kw: dict[str, Any] = {}
                 if grant_tool_target is not None:
                     extra_kw["grant_tool_target"] = grant_tool_target
                     extra_kw["grant_tool_args_digest"] = tool_target_args_digest(arguments) or ""
                 if card is not None:
                     extra_kw["card"] = card
+                target_is_ro = bool(target.get("is_read_only", False))
+                target_always_ask = bool(target.get("always_ask", False))
+                trust_ro = self._mode != PermissionMode.AUTONOMOUS
+                is_aa = target_always_ask or _is_always_ask(
+                    tool_name,
+                    is_read_only=target_is_ro,
+                    extra_patterns=self._always_ask_tools,
+                    trust_read_only=trust_ro,
+                )
+                if is_aa:
+                    extra_kw["once_only"] = True
+                    extra_kw["always_ask"] = True
+                elif target_is_ro and trust_ro:
+                    extra_kw["is_read_only"] = True
                 result = await queue.request_approval(
                     tool_name, reason,
                     grant_file_path=target.get("file_path"),

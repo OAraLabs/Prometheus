@@ -248,6 +248,16 @@ class TestDiscard:
         assert _texts(cutter.finish()) == ["Hello"]
 
 
+# Ordinary prose of the size ``speak`` takes: what a hostile input of the same size is measured against.
+_PROSE = ("The model wrote this reply in plain sentences, with a clause or two; then it stopped. " * 300)[:20_000]
+
+
+@pytest.fixture(scope="module")
+def prose_cpu() -> float:
+    """CPU seconds for ``_PROSE``, best of three."""
+    return TestHostileAndLargeInput._cpu(lambda: _all(_PROSE, spoken_cap=100_000))
+
+
 class TestHostileAndLargeInput:
     """Review of #923: a single large feed (``speak`` takes 20,000 characters) must keep every rule and stay fast."""
 
@@ -259,6 +269,18 @@ class TestHostileAndLargeInput:
         assert time.perf_counter() - t0 < limit
         return out
 
+    @staticmethod
+    def _cpu(fn, repeats: int = 3) -> float:
+        """The best of *repeats* runs of ``fn()``, in CPU seconds: a busy test runner that parks the process does not count."""
+        import time
+
+        best = float("inf")
+        for _ in range(repeats):
+            t0 = time.process_time()
+            fn()
+            best = min(best, time.process_time() - t0)
+        return best
+
     @pytest.mark.parametrize("text", [
         "word " * 300 + "end. Next.",
         "word " * 300 + "end, next",
@@ -267,11 +289,29 @@ class TestHostileAndLargeInput:
     def test_one_large_feed_never_makes_a_long_phrase(self, text):
         assert all(len(p.text) <= 200 for p in _all(text, spoken_cap=100_000))
 
-    @pytest.mark.parametrize("text", ["." * 20_000, "e.g. " * 4_000, "a, " * 6_000, "x" * 20_000,
-                                      "`" * 20_000, "\n" * 20_000])
-    def test_hostile_input_is_fast(self, text):
-        phrases = self._fast(lambda: _all(text, spoken_cap=100_000))
-        assert all(len(p.text) <= 200 for p in phrases)
+    @pytest.mark.parametrize(("unit", "count"), [(".", 20_000), ("e.g. ", 4_000), ("a, ", 6_000), ("x", 20_000),
+                                                 ("`", 20_000), ("\n", 20_000)],
+                             ids=["dots", "abbreviations", "clauses", "one-word", "backticks", "newlines"])
+    def test_hostile_input_is_fast(self, unit, count, prose_cpu):
+        """About 20,000 characters (what ``speak`` takes) keep every rule and cost about what ordinary text does.
+
+        Not a wall-clock limit, which failed on a slow CI runner (1.06 s against 1.0 s for code that takes 0.09 s on a
+        laptop). Everything is timed in the same process, in CPU time, best of three, so the runner's speed cancels:
+
+        * against ordinary prose of the same size: at most 10 times its cost (today at most about 4, for ``a, ``);
+        * against a quarter of the same input: at most 24 times (today 5-12; quadratic growth is 16, cubic 64);
+        * a 5-second ceiling as a backstop for a runaway.
+
+        A backtracking pattern, or per-phrase work that rescans the rest of the buffer, fails one of the first two on
+        any machine. The 10 ms covers timer resolution on the inputs that take almost nothing.
+        """
+        text = unit * count
+        assert all(len(p.text) <= 200 for p in _all(text, spoken_cap=100_000))
+        quarter = self._cpu(lambda: _all(unit * (count // 4), spoken_cap=100_000))
+        whole = self._cpu(lambda: _all(text, spoken_cap=100_000))
+        assert whole <= 10 * prose_cpu + 0.01, f"{whole:.3f}s, {whole / max(prose_cpu, 1e-9):.1f}x prose ({prose_cpu:.3f}s)"
+        assert whole <= 24 * quarter + 0.01, f"4x the input cost {whole / max(quarter, 1e-9):.1f}x ({quarter:.3f}s -> {whole:.3f}s)"
+        assert whole < 5.0, f"{whole:.2f} CPU seconds for {len(text):,} characters"
 
     def test_a_huge_open_fence_streamed_is_fast_and_skipped(self):
         def run():

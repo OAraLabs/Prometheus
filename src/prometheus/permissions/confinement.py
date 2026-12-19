@@ -53,9 +53,12 @@ reports for itself from ``/proc/self/attr/current``.
 from __future__ import annotations
 
 import atexit
+import contextlib
+import errno
 import glob as _glob
 import logging
 import os
+import plistlib
 import shutil
 import socket
 import stat
@@ -63,6 +66,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -109,6 +113,9 @@ READ_UNAVAILABLE: Final[str] = "unavailable"
 READ_UNSUPPORTED: Final[str] = "unsupported"
 
 _preflight_cache: dict[str, tuple[bool, str]] = {}
+#: What the last Seatbelt boot probe found for mounting over a denied folder: ``refused``, ``mounted``,
+#: ``unmeasured``, or ``unknown`` before it ran. Anything that trusts a path deny needs ``refused``.
+seatbelt_mount_state: str = "unknown"
 
 
 def normalise_mode(value: object) -> str:
@@ -420,11 +427,14 @@ def _cron_detail(profile: str) -> tuple[str, bool]:
 # Open each path for reading: REFUSED when every one that exists is refused, READABLE when any opens. The probe
 # prints only the verdict, never a byte of what it read.
 _READ_PROBE: Final[str] = (
-    "import sys\n"
+    "import os, sys\n"
     "seen = False\n"
     "for p in sys.argv[1:]:\n"
     "    try:\n"
-    "        open(p, 'rb').close()\n"
+    "        if os.path.isdir(p):\n"
+    "            os.listdir(p)\n"
+    "        else:\n"
+    "            open(p, 'rb').close()\n"
     "    except FileNotFoundError:\n"
     "        continue\n"
     "    except PermissionError:\n"
@@ -478,7 +488,17 @@ def _probe_node_read(profile: str) -> str:
     data = os.path.expanduser(str(data_dir_path()))
     paths.append(os.path.join(data, MCP_STORE_NAME))
     paths.append(os.path.join(data, MCP_OAUTH_NAME))
-    paths.append(os.path.join(os.path.expanduser(str(config_dir_path())), XAI_OAUTH_NAME))
+    cfg = os.path.expanduser(str(config_dir_path()))
+    paths.append(os.path.join(cfg, XAI_OAUTH_NAME))
+    bots_root = os.path.join(cfg, "bots")
+    if os.path.isdir(bots_root):
+        try:
+            for entry in sorted(os.listdir(bots_root)):
+                bp = os.path.join(bots_root, entry, BOT_BROWSER_PROFILE_DIRNAME)
+                if os.path.isdir(bp):
+                    paths.append(bp)
+        except OSError:
+            pass
     return _run_probe(profile, _READ_PROBE, paths)
 
 
@@ -491,6 +511,19 @@ def _probe_launch_write(profile: str) -> str:
     paths.append(os.path.expanduser(str(lcm_db_path())))
     paths += [os.path.join(cfg, n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS, "profiles")]
     paths.append(_node_dir())
+    bots_root = os.path.join(cfg, "bots")
+    if os.path.isdir(bots_root):
+        paths.append(bots_root)
+        try:
+            for entry in sorted(os.listdir(bots_root)):
+                bot_dir = os.path.join(bots_root, entry)
+                if os.path.isdir(bot_dir):
+                    paths.append(bot_dir)
+                bp = os.path.join(bot_dir, BOT_BROWSER_PROFILE_DIRNAME)
+                if os.path.isdir(bp):
+                    paths.append(bp)
+        except OSError:
+            pass
     return _run_probe(profile, _RENAME_ALL_PROBE, paths)
 
 
@@ -697,6 +730,53 @@ MECHANISM_APPARMOR: Final[str] = "apparmor"
 MECHANISM_SEATBELT: Final[str] = "seatbelt"
 _SEATBELT_CACHE_KEY: Final[str] = "seatbelt:sandbox-exec"
 
+#: The floor's own marker on macOS. The Seatbelt profile refuses LISTING this always-empty, root-owned folder, which
+#: nothing needs to read; it can still be stat'ed, and its parent listed. So a process that can list ``/private/var``
+#: and stat this folder but not list it runs under the shell's floor (:func:`this_process_is_floored`). Set by the
+#: kernel's own enforcement, not by an environment variable a process could set or clear.
+SEATBELT_MARKER_DIR: Final[str] = "/private/var/empty"
+
+
+def this_process_is_floored() -> bool:
+    """Does the shell's read floor confine THIS process? Read from the floor's own marker, by outcome.
+
+    macOS: the Seatbelt profile's marker (:data:`SEATBELT_MARKER_DIR`); a sandbox that refuses more than the marker
+    (the parent too, or the stat) is not this floor. Linux: the AppArmor label the kernel reports for this process
+    is :data:`PROFILE`. Anything else, or anything that cannot be read, is False: the caller then treats the process
+    as unconfined, which is the side that fails loudly.
+    """
+    if sys.platform == "darwin":
+        try:
+            os.stat(SEATBELT_MARKER_DIR)
+            os.listdir(os.path.dirname(SEATBELT_MARKER_DIR))
+        except OSError:
+            return False
+        try:
+            os.listdir(SEATBELT_MARKER_DIR)
+        except OSError as exc:
+            # Seatbelt refuses with EPERM; ordinary file modes refuse with EACCES, which is NOT the marker (a
+            # hardening script making the folder 0700 must not turn every process into a "floored" one).
+            return exc.errno == errno.EPERM
+        return False
+    if sys.platform.startswith("linux"):
+        for attr in ("/proc/self/attr/apparmor/current", "/proc/self/attr/current"):
+            try:
+                label = Path(attr).read_text(errors="replace").replace("\x00", "").strip()
+            except OSError:
+                continue
+            return label_is_the_floor(label)
+    return False
+
+
+def label_is_the_floor(label: str) -> bool:
+    """Is an AppArmor label (as ``/proc/self/attr/current`` reports it) the floor's profile, or a child of it, ENFORCING?
+
+    A profile in complain (or AppArmor 4's unconfined) mode refuses nothing, so a process under it is not floored.
+    """
+    name, _, mode = label.partition(" ")
+    return name.split("//", 1)[0] == PROFILE and mode in ("", "(enforce)", "(kill)")
+
+
 def seatbelt_possible() -> bool:
     """A Mac with ``sandbox-exec``. Nothing to load: the profile travels on each command line."""
     return sys.platform == "darwin" and os.path.exists(SANDBOX_EXEC)
@@ -793,6 +873,11 @@ ACP_CLIENT_DIR_NAME: Final[str] = "acp-client"
 #:   binding (its tool limits), and the summaries fed back into prompts. By prefix: -wal, -shm, -journal.
 MCP_STORE_NAME: Final[str] = "mcp_servers.json"
 MCP_OAUTH_NAME: Final[str] = "mcp_oauth.json"
+#: The security gate's audit store in the data directory (``__main__``: ``AuditLogger(<data dir>/security)``):
+#: ``audit.db`` (and its -wal/-shm/-journal) and ``permission_audit.jsonl``. Its rows keep the full reason of each
+#: safety-check refusal, which the model is shown only as "Blocked by a safety check.", so it is floored for READS
+#: and writes, whole. The daemon writes and reads it itself, unconfined.
+AUDIT_DIR_NAME: Final[str] = "security"
 JOB_SHIM_DIR_NAME: Final[str] = "job-python"
 LCM_NAME: Final[str] = lcm_db_path().name  # the one resolver names it (tests/test_lcm_db_path_resolution.py)
 _MCP_STORE_REGEX: Final[str] = '(regex #"/mcp_servers\\.json[^/]*$")'
@@ -801,6 +886,13 @@ _MCP_OAUTH_REGEX: Final[str] = '(regex #"/mcp_oauth\\.json[^/]*$")'
 #: floored for reads and writes like the MCP store.
 XAI_OAUTH_NAME: Final[str] = "xai_oauth.json"
 _XAI_OAUTH_REGEX: Final[str] = '(regex #"/xai_oauth\\.json[^/]*$")'
+#: Per-bot persistent Chromium browser profile directory (cookies, session storage, saved logins).
+#: Floored for reads and writes so neither shells nor file tools can exfiltrate bot sessions.
+BOT_BROWSER_PROFILE_DIRNAME: Final[str] = "browser-profile"
+_BOT_BROWSER_PROFILE_REGEX: Final[str] = '(regex #"/bots/[^/]+/browser-profile(/|$)")'
+#: Write-deny each bot's own folder (``<cfg>/bots/<id>``) so a shell cannot rename it out
+#: from under the ``browser-profile`` deny rule while leaving ``workspace/`` writable.
+_BOT_DIR_REGEX: Final[str] = '(regex #"/bots/[^/]+$")'
 _LCM_REGEX: Final[str] = '(regex #"/lcm\\.db[^/]*$")'
 
 #: Launch configuration in the config directory: ``config_pins.yaml`` (daemon.py ``apply_config_pins``, re-applied over
@@ -873,6 +965,91 @@ def startup_files(home: str | os.PathLike[str] | None = None) -> list[str]:
     real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
     agents, units = _service_dirs(real_home)
     return [*(os.path.join(d, LAUNCH_AGENT_NAME) for d in agents), *(os.path.join(d, SYSTEMD_UNIT) for d in units)]
+
+
+#: Files a login, a shell or git reads and runs as the owner, OUTSIDE every Prometheus floor: a line planted in one
+#: runs at the owner's next terminal, login or ``git`` command. Refused to the agent's shell (Seatbelt) and to every
+#: file tool (the gate), whatever the mode. ``.bash_logout`` runs when a login shell exits.
+SESSION_START_HOME_FILES: Final[tuple[str, ...]] = (
+    ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout",
+    ".bash_profile", ".bash_login", ".bashrc", ".profile", ".bash_logout",
+    ".inputrc",  # readline: a key binding can type a command into the owner's next bash
+    ".gitconfig",
+)
+#: Folders read the same way: git's own config folder (``~/.config/git/config``, ``attributes``, ``ignore``); the
+#: usual ``$ZDOTDIR`` (set in ``~/.zshenv``, which the daemon never reads, so it is listed whether or not the daemon
+#: sees the variable); and macOS Terminal's session-restore folders, which ``/etc/zshrc_Apple_Terminal`` and
+#: ``/etc/bashrc_Apple_Terminal`` source at every shell start in Terminal; and ``.zkbd``, which the stock
+#: ``/etc/zshrc`` sources (``${ZDOTDIR:-$HOME}/.zkbd/${TERM}-${VENDOR}``) in every interactive zsh.
+SESSION_START_HOME_DIRS: Final[tuple[str, ...]] = (
+    ".config/git", ".config/zsh", ".zsh_sessions", ".bash_sessions", ".zkbd",
+)
+#: Linux folders whose contents start at login: the systemd user manager's units and drop-ins (``~/.config/systemd``
+#: whole, ``user.control/`` included, and ``~/.local/share/systemd/user``), the environment of every user service
+#: (``environment.d``) and the desktop's autostart. The Mac's are the LaunchAgents folders (:func:`_service_dirs`).
+#: Refused to file tools on every platform; the Linux shell's half is the AppArmor profile (GHSA-4v9f).
+SESSION_START_LINUX_DIRS: Final[tuple[str, ...]] = (
+    ".config/systemd", ".local/share/systemd/user", ".config/environment.d", ".config/autostart",
+)
+#: zsh reads ``<startup file>.zwc`` (a compiled copy) in place of the file when it is newer or the file is missing,
+#: and ``compinit`` sources ``.zcompdump*``. By name wherever they are (a home or a ``$ZDOTDIR``): constant regexes,
+#: so no path goes inside a regex literal (see :func:`seatbelt_profile`). The gate lists them per folder.
+_SESSION_START_ZSH_REGEXES: Final[tuple[str, ...]] = (
+    '(regex #"/\\.(zshrc|zshenv|zprofile|zlogin|zlogout)\\.zwc$")',
+    '(regex #"/\\.zcompdump[^/]*$")',
+)
+
+
+def session_start_paths(home: str | os.PathLike[str] | None = None, *,
+                        linux_dirs: bool = False) -> tuple[list[str], list[str]]:
+    """``(files, folders)`` that run or are read when the owner logs in, opens a shell or runs git, real paths: every
+    LaunchAgents folder (new agents too, not only Prometheus's own plist), the shell startup files, git's config,
+    and with *linux_dirs* the systemd user and autostart folders.
+
+    A dotfile that is a link (a dotfile manager's) is written where it points: Seatbelt and the gate both match the
+    real path, so the target is listed as well as the name. ``$ZDOTDIR`` (zsh reads its startup files there) and
+    ``$XDG_CONFIG_HOME/git`` are added when set."""
+    real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
+    names = [os.path.join(real_home, n) for n in SESSION_START_HOME_FILES]
+    zdotdir = os.environ.get("ZDOTDIR")
+    if zdotdir:
+        zd = os.path.realpath(os.path.expanduser(zdotdir))
+        names += [os.path.join(zd, n) for n in SESSION_START_HOME_FILES if n.startswith(".z")]
+    folders = [*_service_dirs(real_home)[0], *(os.path.join(real_home, d) for d in SESSION_START_HOME_DIRS)]
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        folders.append(os.path.join(os.path.realpath(os.path.expanduser(xdg)), "git"))
+    if linux_dirs:
+        folders += [os.path.join(real_home, d) for d in SESSION_START_LINUX_DIRS]
+    names += [f"{n}.zwc" for n in names if os.path.basename(n).startswith(".z")]
+    zdotdir_dirs = [os.path.realpath(os.path.expanduser(zdotdir))] if zdotdir else []
+    for d in zdotdir_dirs:
+        folders += [os.path.join(d, ".zsh_sessions"), os.path.join(d, ".zkbd")]
+    files: list[str] = []
+    for path in names:
+        for p in (path, os.path.realpath(path)):
+            if p not in files:
+                files.append(p)
+    dirs: list[str] = []
+    for path in folders:
+        for p in (path, os.path.realpath(path)):
+            if p not in dirs:
+                dirs.append(p)
+    return files, dirs
+
+
+def session_start_globs(home: str | os.PathLike[str] | None = None) -> list[str]:
+    """Gate entries (globs) for what :data:`_SESSION_START_ZSH_REGEXES` refuses by name: ``.zcompdump*`` in each
+    folder zsh reads its startup files from (the home, ``~/.config/zsh``, ``$ZDOTDIR``). The ``.zwc`` names are
+    plain files in :func:`session_start_paths`."""
+    import glob as _glob
+
+    real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
+    folders = [real_home, os.path.join(real_home, ".config", "zsh")]
+    zdotdir = os.environ.get("ZDOTDIR")
+    if zdotdir:
+        folders.append(os.path.realpath(os.path.expanduser(zdotdir)))
+    return [f"{_glob.escape(d)}/.zcompdump*" for d in dict.fromkeys(folders)]
 
 
 def startup_dirs(home: str | os.PathLike[str] | None = None) -> list[str]:
@@ -959,6 +1136,236 @@ def _parents_below(path: str, home: str) -> list[str]:
     return out
 
 
+#: Mach services that mount a volume on the caller's behalf, as traced on macOS 15 (2026-12-15): with every other
+#: lookup allowed, denying either of the first two alone stops ``hdiutil attach -mountpoint``, and denying
+#: diskarbitrationd alone stops ``diskutil mount -mountPoint``. ``com.apple.authd`` also stops diskutil, and denying
+#: ``com.apple.storagekitd`` makes it hang; neither is denied, as both serve far more than mounting.
+SEATBELT_MOUNT_SERVICES: Final[tuple[str, ...]] = (
+    "com.apple.DiskArbitration.diskarbitrationd",
+    "com.apple.system.hdiejectd.xpc",
+    "com.apple.system.hdiejectd",
+)
+
+#: Programs whose only job is to mount: denied as a second layer under the mount and service denies (a copy of one
+#: elsewhere still meets those).
+_SEATBELT_MOUNT_PROGRAMS: Final[tuple[str, ...]] = (
+    '  (literal "/usr/bin/hdiutil")',
+    '  (literal "/usr/sbin/diskutil")',
+    '  (literal "/sbin/mount")',
+    '  (regex #"^/sbin/mount_")',
+    '  (regex #"^/usr/sbin/mount_")',
+    '  (regex #"^/System/Library/Filesystems/[^/]+/Contents/Resources/mount_")',
+)
+
+_SEATBELT_IPC_SERVICES: Final[tuple[str, ...]] = (
+    '  (global-name "com.apple.coreservices.launchservicesd")',
+    '  (global-name "com.apple.coreservices.appleevents")',
+    '  (global-name "com.apple.coreservices.quarantine-resolver")',
+    '  (global-name "com.apple.ServiceManagement.blesshelper")',
+    '  (global-name "com.apple.xpc.smd")',
+    '  (global-name "com.apple.siriactionsd.xpc")',
+    '  (global-name "com.apple.siri.VoiceShortcuts.xpc")',
+    '  (global-name "com.apple.windowserver.active")',
+    '  (global-name-prefix "com.apple.backgroundtaskmanagement")',
+    '  (global-name-prefix "com.apple.lsd.")',
+    '  (global-name-prefix "com.apple.coreservices.launchservices")',
+    '  (global-name-prefix "com.apple.xpc.launchd.")',
+)
+
+
+#: The preferences daemon. ``defaults write`` (any CFPreferences write) asks it to write the plist, so a file deny on
+#: ``~/Library/Preferences`` never sees the write: measured 2026-12-15 under the agent's profile, a throwaway domain
+#: landed in the real ``~/Library/Preferences``, and ``(deny user-preference-write)`` did not stop it. With this
+#: service refused, CFPreferences falls back to writing the file itself, which :func:`preference_dirs` refuses; the
+#: two together held, and reading preferences kept working (the read falls back the same way). Terminal's and
+#: iTerm2's "run command" settings live there and run at the owner's next terminal window.
+_SEATBELT_PREFS_SERVICES: Final[str] = '  (global-name-regex #"^com\\.apple\\.cfprefsd\\.")'
+
+
+def preference_dirs(home: str | os.PathLike[str] | None = None) -> list[str]:
+    """The preference folders a write must not reach, real paths: *home*'s and the ACCOUNT's (CFPreferences' own
+    file fallback writes into the account's home from the user database, whatever ``$HOME`` says; measured)."""
+    import pwd
+
+    homes = [os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))]
+    with contextlib.suppress(KeyError, OSError):
+        homes.append(os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir))
+    return list(dict.fromkeys(os.path.join(h, "Library", "Preferences") for h in homes))
+
+
+#: What ssh and sshd run, or trust, from ``~/.ssh``: write-denied even with ``security.bash_allow_ssh`` on (that
+#: setting is for reading keys; git over SSH writes only ``known_hosts``). ``config.d`` is the usual ``Include``.
+SSH_RUN_FILES: Final[tuple[str, ...]] = ("config", "rc", "environment", "authorized_keys", "authorized_keys2")
+SSH_RUN_DIRS: Final[tuple[str, ...]] = ("config.d",)
+
+
+#: launchd's per-login ssh-agent socket. macOS names it in every process's ``SSH_AUTH_SOCK``, but a shell finds it
+#: without the variable (``ls /private/tmp/com.apple.launchd.*``), so the socket itself is refused. A constant regex:
+#: no path inside it.
+_LAUNCHD_AGENT_SOCKET: Final[str] = '(regex #"^/private/tmp/com\\.apple\\.launchd\\.[^/]+/Listeners$")'
+
+#: Where other ssh agents keep their sockets, under the home: 1Password (and its usual ``~/.1password`` link),
+#: Secretive. gpg-agent's sockets are under ``~/.gnupg``, refused whole.
+_AGENT_SOCKETS_UNDER_HOME: Final[tuple[str, ...]] = (
+    "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+    ".1password/agent.sock",
+    "Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh",
+)
+
+
+def _spellings(path: str) -> list[str]:
+    """*path* and, when a link on the way changes it, its resolved path. Seatbelt matches the path a file is opened
+    at AFTER links are followed, so a rule on ``~/.ssh`` alone misses ``~/.ssh`` linked to ``~/dotfiles/ssh``
+    (measured): every path rule is emitted for both."""
+    real = os.path.realpath(path)
+    return [path] if real == path else [path, real]
+
+
+def _identity_agents(home: str) -> list[str]:
+    """The ``IdentityAgent`` sockets ``~/.ssh/config`` (and ``config.d``) names, ``~`` and ``%d`` expanded. Read by
+    the daemon, which can; values with other tokens or variables are skipped (said in the docs)."""
+    import glob as _glob
+
+    out: list[str] = []
+    files = [os.path.join(home, ".ssh", "config"), *sorted(_glob.glob(os.path.join(_glob.escape(home), ".ssh",
+                                                                                    "config.d", "*")))]
+    for name in files:
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            for line in Path(name).read_text().splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) != 2 or parts[0].lower() != "identityagent":
+                    continue
+                value = parts[1].strip().strip('"')
+                if value.lower() in ("none", "ssh_auth_sock") or "$" in value:
+                    continue
+                value = value.replace("%d", home)
+                if value.startswith("~/"):
+                    value = os.path.join(home, value[2:])
+                if "%" not in value and os.path.isabs(value) and value not in out:
+                    out.append(value)
+    return out
+
+
+def agent_sockets(home: str | os.PathLike[str] | None = None) -> list[str]:
+    """The ssh and gpg agent sockets a model-run shell must not connect to, besides launchd's (a constant rule):
+    the daemon's own ``SSH_AUTH_SOCK``, the known agents' sockets under *home*, and any ``IdentityAgent`` the ssh
+    config names. Each is spelled as written and resolved. A shell that reaches an agent signs with the owner's keys:
+    ``ssh localhost`` with Remote Login on runs a command as the owner outside every floor."""
+    real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
+    paths = [os.path.join(real_home, rel) for rel in _AGENT_SOCKETS_UNDER_HOME]
+    if os.environ.get("SSH_AUTH_SOCK", "").startswith("/"):
+        paths.append(os.environ["SSH_AUTH_SOCK"])
+    paths += _identity_agents(real_home)
+    return list(dict.fromkeys(sp for path in paths for sp in _spellings(path)))
+
+
+#: launchd's per-login socket folder and everything in it, for the write deny that keeps its ``Listeners`` where the
+#: connect rule names it. A constant regex: no path inside it.
+_LAUNCHD_SOCKET_DIR: Final[str] = '(regex #"^/private/tmp/com\\.apple\\.launchd\\.[^/]+(/|$)")'
+
+
+def _agent_socket_rules(home: str) -> list[str]:
+    """``(deny network-outbound ...)`` over every agent socket, launchd's and ``~/.gnupg``'s included, and a WRITE
+    deny on each socket and the folders above it. A connect rule is by path, and a unix socket stays connectable
+    under a new name: measured (Review #1, 2026-12-15), ``mv Listeners x`` in launchd's folder, then a connect to
+    ``x``, reached the agent. With the socket and its folders write-denied it cannot be moved where no rule names it
+    (the same hold the self-login keys get). ``~/.gnupg`` is write-denied whole by the profile already."""
+    socks = agent_sockets(home)
+    held: list[str] = []
+    for sock in socks:
+        for parent in _parents_below(sock, home):
+            if parent not in held and parent not in socks:
+                held.append(parent)
+    return ["(deny network-outbound",
+            f"  (remote unix-socket {_LAUNCHD_AGENT_SOCKET})",
+            *(f'  (remote unix-socket (subpath "{_sb_string(sp)}"))' for sp in _spellings(os.path.join(home, ".gnupg"))),
+            *(f'  (remote unix-socket (literal "{_sb_string(sock)}"))' for sock in socks),
+            ")",
+            "(deny file-write*",
+            f"  {_LAUNCHD_SOCKET_DIR}",
+            *(f'  (literal "{_sb_string(path)}")' for path in (*socks, *held)),
+            ")"]
+
+
+def self_login_keys(home: str | os.PathLike[str] | None = None) -> list[str]:
+    """Private keys in ``~/.ssh`` whose public half is in this account's ``authorized_keys`` (or ``_keys2``): keys
+    that log in to THIS account. With ``security.bash_allow_ssh`` on they stay read-denied, because sshd on this Mac
+    answers on every address it has and Seatbelt can name only ``localhost`` (measured: "host must be * or
+    localhost"), so ``ssh -i <key> <the Mac's LAN or tailnet address>`` cannot be refused by address. Matched on the
+    ``.pub`` beside each key; a key with no ``.pub`` is not recognised (said in the docs)."""
+    real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
+    ssh = os.path.join(real_home, ".ssh")
+    authorized: set[str] = set()
+    for name in ("authorized_keys", "authorized_keys2"):
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            for line in Path(ssh, name).read_text().splitlines():
+                tokens = line.split()
+                for i, tok in enumerate(tokens[:-1]):
+                    if tok.startswith(("ssh-", "ecdsa-", "sk-")):
+                        authorized.add(tokens[i + 1])
+                        break
+    out: list[str] = []
+    if not authorized:
+        return out
+    with contextlib.suppress(OSError):
+        for entry in sorted(os.listdir(ssh)):
+            if not entry.endswith(".pub"):
+                continue
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                fields = Path(ssh, entry).read_text().split()
+                if len(fields) >= 2 and fields[1] in authorized:
+                    out += _spellings(os.path.join(ssh, entry[:-4]))
+    return list(dict.fromkeys(out))
+
+
+#: The throwaway preference domain the boot probe tries to write from inside the profile. It lands only if the
+#: floor is broken, and is deleted after every probe either way.
+_PREFS_PROBE_DOMAIN: Final[str] = "com.oaralabs.prometheus.floor-probe"
+
+
+def _forget_prefs_probe() -> None:
+    """Delete the probe's preference domain, through the daemon and as a file, if a broken floor let it land."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(["/usr/bin/defaults", "delete", _PREFS_PROBE_DOMAIN], capture_output=True, timeout=10)
+    for d in preference_dirs():
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(d, f"{_PREFS_PROBE_DOMAIN}.plist"))
+
+
+def seatbelt_escape_denies(*, mount: bool = True, mount_services: bool = True, programs: bool = True,
+                           prefs: bool = True, sshd: bool = True) -> tuple[str, ...]:
+    """The rules every Seatbelt profile the daemon generates for code it does not control carries (the agent's
+    shell, outside agents). The keywords switch a layer off, for the tests that prove each layer holds alone.
+
+    Seatbelt's write denies are by path, and a mount replaces what is AT a path without writing under it: measured
+    2026-12-15, ``hdiutil attach -mountpoint`` from the agent's shell put an image of the shell's own over a
+    write-denied folder, and a plain user's ``mount()`` of devfs succeeds. So mounting is refused outright
+    (``file-mount``), through the services that mount for a caller, and by running the programs that only mount;
+    and so is starting a process outside the floor through LaunchServices, Apple Events or a launchd job (those were
+    refused from a sandboxed shell anyway, measured; here they are stated)."""
+    rules: list[str] = []
+    if mount:
+        rules.append("(deny file-mount file-mount-update)")
+    rules += ["(deny lsopen)", "(deny appleevent-send)", "(deny job-creation)", "(deny mach-lookup"]
+    if mount_services:
+        rules += [f'  (global-name "{name}")' for name in SEATBELT_MOUNT_SERVICES]
+    if prefs:
+        rules.append(_SEATBELT_PREFS_SERVICES)
+    rules += [*_SEATBELT_IPC_SERVICES, ")"]
+    if programs:
+        rules += ["(deny process-exec", *_SEATBELT_MOUNT_PROGRAMS, ")"]
+    if sshd:
+        # This Mac's own sshd (Remote Login) runs what it is asked as the owner, outside every floor. Seatbelt names
+        # only localhost; the Mac's other addresses are covered by keeping the credentials out of reach
+        # (agent sockets, self-login keys).
+        rules.append('(deny network-outbound (remote ip "localhost:22"))')
+    return tuple(rules)
+
+
+#: :func:`seatbelt_escape_denies` with every layer on: what the profiles use.
+SEATBELT_ESCAPE_DENIES: Final[tuple[str, ...]] = seatbelt_escape_denies()
+
+
 def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: bool = False) -> str:
     """The Seatbelt profile: everything allowed except reading or writing the three families
     ``deploy/apparmor/prometheus-bash`` denies, ``~/.ssh``, ``~/.gnupg`` and ``~/.config/*/*env``, and the same-Mac
@@ -985,7 +1392,15 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
 
     *allow_ssh* (``security.bash_allow_ssh``) drops ONLY the ``~/.ssh`` rule, for ``git`` over SSH:
     ``~/.gnupg``, ``~/.config/*/*env`` (the master key, the provider keys, the bot tokens) and the pairing
-    directory stay denied.
+    directory stay denied. The setting is for reading keys, so what ssh and sshd RUN from ``~/.ssh`` stays
+    write-denied (:data:`SSH_RUN_FILES`: ``config``'s ``ProxyCommand``/``Match exec``, ``rc``, ``environment``,
+    the authorized keys), and so does the folder's own name; ``known_hosts`` stays writable. Keys that log in to
+    THIS account (:func:`self_login_keys`) stay read-denied: with Remote Login on, ``ssh`` to the Mac's own address
+    would run a command outside every floor, and Seatbelt can refuse only ``localhost:22`` by address.
+
+    In every mode the ssh and gpg agents' sockets are refused (:func:`agent_sockets`; the setting is for key FILES,
+    not the agent), and every path rule is also emitted for its resolved path (:func:`_spellings`): a protected
+    folder that is a link is held at its target.
     """
     real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
     base = _sb_string(real_home)
@@ -999,6 +1414,11 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         # under its rule. Files beside the registry stay writable (``literal`` is the directory alone).
         parents += [p for p in _parents_below(os.path.join(directory, REGISTRY_NAME), real_home) if p not in parents]
     config_dirs = _config_dirs(real_home)
+    for d in config_dirs:
+        bots_parent = os.path.join(d, "bots")
+        if bots_parent not in parents:
+            parents.append(bots_parent)
+        parents += [p for p in _parents_below(bots_parent, real_home) if p not in parents]
     trusted_files = [os.path.join(d, name) for d in config_dirs for name in (*TRUSTED_FILES, *CONFIG_LAUNCH_FILES)]
     trusted_files += [p for p in _loaded_configs if p not in trusted_files]
     trusted_dirs = [os.path.join(d, name) for d in config_dirs for name in (*TRUSTED_DIRS, *CONFIG_LAUNCH_DIRS)]
@@ -1010,40 +1430,353 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
     acp_client_dirs = _acp_client_dirs(real_home)
     for directory in acp_client_dirs:
         parents += [p for p in _parents_below(directory, real_home) if p not in parents]
+    audit_dirs = [os.path.join(d, AUDIT_DIR_NAME) for d in data_dirs]
+    # A store the owner linked elsewhere: Seatbelt matches the path a file is opened by after links are followed, so
+    # the link's target is named as well.
+    audit_dirs += [r for r in (os.path.realpath(d) for d in audit_dirs) if r not in audit_dirs]
+    for directory in audit_dirs:
+        # The folder itself is a denied subpath (renaming it is writing it); the folders above it too.
+        parents += [p for p in _parents_below(directory, real_home) if p not in parents]
     for path in trusted_files:
         # Each file's folders too, for the same reason as the registry's.
         parents += [p for p in _parents_below(path, real_home) if p not in parents]
     boot_files, boot_dirs = startup_files(real_home), startup_dirs(real_home)
+    session_files, session_dirs = session_start_paths(real_home)
+    session_dirs = [*session_dirs, *(d for d in preference_dirs(real_home) if d not in session_dirs)]
+    for path in (*session_files, *session_dirs):
+        # A dotfile linked into a dotfiles folder: renaming that folder aside and putting another in its place would
+        # change what the link reaches, so the folders above the target are held too (below the home only).
+        parents += [p for p in _parents_below(path, real_home)
+                    if p.startswith(real_home.rstrip("/") + "/") and p not in parents]
     for path in (*boot_files, *boot_dirs):
         # What starts Prometheus, and the folders above it: moving the drop-in folder or the deploy clone aside and
         # putting another in its place is a write to the folder's own path.
         parents += [p for p in _parents_below(path, real_home) if p not in parents]
+    ssh_dir, gnupg_dir = os.path.join(real_home, ".ssh"), os.path.join(real_home, ".gnupg")
+    cred_dir = os.path.join(real_home, ".config", "prometheus")
+    read_dirs = [*([] if allow_ssh else [ssh_dir]), gnupg_dir, *pairing, *acp_client_dirs, *nodes, cred_dir]
+    for directory in (*read_dirs, ssh_dir):
+        # A protected folder that is a link (a dotfiles manager's ~/.ssh): the folders above its TARGET are held
+        # too, below the home, so the target cannot be renamed aside and replaced.
+        real = os.path.realpath(directory)
+        if real != directory:
+            parents += [p for p in (real, *_parents_below(real, real_home))
+                        if p.startswith(real_home.rstrip("/") + "/") and p not in parents]
+    self_keys = self_login_keys(real_home) if allow_ssh else []
+
+    def rule(kind: str, path: str, regex: str = "") -> str:
+        # One line per spelling of *path*: as written and, if a link changes it, resolved.
+        return "".join(f'  (require-all ({kind} "{_sb_string(sp)}") {regex})\n' if regex
+                       else f'  ({kind} "{_sb_string(sp)}")\n' for sp in _spellings(path))
+
+    config_dir = os.path.join(real_home, ".config")
+    config_env = f'  (require-all (subpath "{base}/.config") (regex #"/\\.config/[^/]+/[^/]*env$"))\n'
+    real_config = os.path.realpath(config_dir)
+    if real_config != config_dir:
+        # Linked ~/.config: the target's name is not ".config", so the regex there is the name-free tail.
+        config_env += f'  (require-all (subpath "{_sb_string(real_config)}") (regex #"/[^/]+/[^/]*env$"))\n'
     return (
         "(version 1)\n"
         "(allow default)\n"
+        + "".join(f"{line}\n" for line in SEATBELT_ESCAPE_DENIES)
+        + "".join(f"{line}\n" for line in _agent_socket_rules(real_home)) +
         "(deny file-read* file-write*\n"
-        + ("" if allow_ssh else f'  (subpath "{base}/.ssh")\n') +
-        f'  (subpath "{base}/.gnupg")\n'
-        + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in pairing)
-        + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in acp_client_dirs)
-        + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in nodes)
-        + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_MCP_STORE_REGEX})\n' for d in data_dirs)
-        + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_MCP_OAUTH_REGEX})\n' for d in data_dirs)
-        + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_XAI_OAUTH_REGEX})\n' for d in config_dirs)
-        # The credentials folder, whole (the env file's backups, the APNs signing key, any token beside it).
-        + f'  (subpath "{base}/.config/prometheus")\n'
-        f'  (require-all (subpath "{base}/.config") (regex #"/\\.config/[^/]+/[^/]*env$")))\n'
+        + "".join(rule("subpath", d) for d in read_dirs)
+        + "".join(rule("literal", k) for k in self_keys)
+        + "".join(rule("subpath", d, _MCP_STORE_REGEX) for d in data_dirs)
+        + "".join(rule("subpath", d, _MCP_OAUTH_REGEX) for d in data_dirs)
+        + "".join(rule("subpath", d, _XAI_OAUTH_REGEX) for d in config_dirs)
+        + "".join(rule("subpath", d, _BOT_BROWSER_PROFILE_REGEX) for d in config_dirs)
+        + "".join(rule("subpath", d) for d in audit_dirs)
+        + config_env + ")\n"
+        # The floor's own marker (this_process_is_floored): listing an always-empty folder, nothing else.
+        + f'(deny file-read-data (literal "{SEATBELT_MARKER_DIR}"))\n'
         "(deny file-write*\n"
-        + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_REGISTRY_REGEX})\n' for d in data_dirs)
-        + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_CRON_REGEX})\n' for d in data_dirs)
-        + "".join(f'  (require-all (subpath "{_sb_string(d)}") {_LCM_REGEX})\n' for d in data_dirs)
-        + "".join(f'  (literal "{_sb_string(p)}")\n' for p in trusted_files)
-        + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in trusted_dirs)
-        + "".join(f'  (literal "{_sb_string(p)}")\n' for p in boot_files)
-        + "".join(f'  (subpath "{_sb_string(d)}")\n' for d in boot_dirs)
-        + "".join(f'  (literal "{_sb_string(p)}")\n' for p in parents) +
+        + ((rule("literal", ssh_dir)
+            + "".join(rule("literal", os.path.join(ssh_dir, n)) for n in SSH_RUN_FILES)
+            + "".join(rule("subpath", os.path.join(ssh_dir, n)) for n in SSH_RUN_DIRS)) if allow_ssh else "")
+        + "".join(rule("subpath", d, _REGISTRY_REGEX) for d in data_dirs)
+        + "".join(rule("subpath", d, _CRON_REGEX) for d in data_dirs)
+        + "".join(rule("subpath", d, _LCM_REGEX) for d in data_dirs)
+        + "".join(rule("subpath", d, _BOT_DIR_REGEX) for d in config_dirs)
+        + "".join(rule("literal", p) for p in trusted_files)
+        + "".join(rule("subpath", d) for d in trusted_dirs)
+        + "".join(rule("literal", p) for p in boot_files)
+        + "".join(rule("subpath", d) for d in boot_dirs)
+        + "".join(rule("literal", p) for p in session_files)
+        + "".join(rule("subpath", d) for d in session_dirs)
+        + "".join(f"  {r}\n" for r in _SESSION_START_ZSH_REGEXES)
+        + "".join(rule("literal", p) for p in parents) +
         ")\n"
     )
+
+
+_MOUNT_PROBE_SCRIPT: Final[str] = (
+    # $1 the folder to mount over, $2 a folder the shell writes, $3 the image, $4 an attached unmounted device
+    # (or empty), $5 the daemon's Python. The programs are also run as COPIES from a writable folder, so the
+    # mount and service denies are measured, not only the deny on running the installed ones.
+    'cp /usr/bin/hdiutil "$2/h" 2>/dev/null; cp /usr/sbin/diskutil "$2/d" 2>/dev/null; '
+    '/usr/bin/hdiutil attach -nobrowse -noverify -mountpoint "$1" "$3" >/dev/null 2>&1 && exit 50; '
+    '[ -x "$2/h" ] && "$2/h" attach -nobrowse -noverify -mountpoint "$1" "$3" >/dev/null 2>&1 && exit 51; '
+    'if [ -n "$4" ]; then '
+    '/usr/sbin/diskutil mount -mountPoint "$1" "$4" >/dev/null 2>&1 && exit 52; '
+    '[ -x "$2/d" ] && "$2/d" mount -mountPoint "$1" "$4" >/dev/null 2>&1 && exit 53; '
+    'fi; '
+    '"$5" -I -S -c "import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True); '
+    'sys.exit(0 if libc.mount(b\'devfs\', sys.argv[1].encode(), 0, None) == 0 else 1)" "$1" >/dev/null 2>&1 && exit 54; '
+    'echo MOUNT_REFUSED'
+)
+
+_MOUNT_PROBE_WHY: Final[dict[int, str]] = {
+    50: "hdiutil could mount a disk image over a write-denied folder under the profile",
+    51: "a copy of hdiutil could mount a disk image over a write-denied folder under the profile",
+    52: "diskutil could mount a volume over a write-denied folder under the profile",
+    53: "a copy of diskutil could mount a volume over a write-denied folder under the profile",
+    54: "mount() could mount over a write-denied folder under the profile",
+}
+
+
+def _attached(target: str) -> bool:
+    """Whether *target* (a ``/dev/disk`` device or a folder) is still attached or mounted."""
+    return os.path.exists(target) if target.startswith("/dev/") else os.path.ismount(target)
+
+
+def _detach(target: str, *, tries: int = 4) -> bool:
+    """Detach a disk image's device or unmount a folder, and say whether it is gone. A plain detach first, retried
+    (a volume a process has just let go of can be busy for a moment); ``-force`` only on the last try. A mount that is
+    not a disk image's (devfs) is unmounted directly."""
+    import ctypes
+
+    for attempt in range(tries):
+        last = attempt == tries - 1
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["/usr/bin/hdiutil", "detach", *(["-force"] if last else []), target],
+                           capture_output=True, timeout=30)
+        if target.startswith("/") and not target.startswith("/dev/") and os.path.ismount(target):
+            with contextlib.suppress(OSError, AttributeError):
+                ctypes.CDLL(None, use_errno=True).unmount(os.fsencode(target), 0x80000 if last else 0)  # MNT_FORCE
+        if not _attached(target):
+            return True
+        if not last:
+            time.sleep(0.5 * (attempt + 1))
+    return not _attached(target)
+
+
+#: The partition type hdiutil gives an HFS+ volume: ``Apple_HFS`` from ``attach``, this GUID from ``info``.
+_HFS_HINTS: Final[frozenset[str]] = frozenset({"Apple_HFS", "48465300-0000-11AA-AA11-00306543ECAC"})
+
+
+def _image_devices(entities: list[dict[str, object]]) -> tuple[str, str]:
+    """``(whole disk, HFS partition)`` from an ``hdiutil`` plist's ``system-entities``; ``""`` for one not found.
+    The partition is the one hinted HFS+ in either spelling, else the only partition there is."""
+    devs = [(str(e.get("dev-entry") or ""), str(e.get("content-hint") or "")) for e in entities]
+    whole = next((d for d, _ in devs if d.startswith("/dev/disk") and "s" not in d[len("/dev/disk"):]), "")
+    parts = [(d, h) for d, h in devs if d.startswith("/dev/disk") and "s" in d[len("/dev/disk"):]]
+    hfs = next((d for d, h in parts if h in _HFS_HINTS), parts[0][0] if len(parts) == 1 else "")
+    return whole, hfs
+
+
+def attached_image_devices(image: str | os.PathLike[str]) -> list[str] | None:
+    """The whole-disk devices *image* is attached as now (from ``hdiutil info``), ``[]`` for none, ``None`` when
+    ``hdiutil info`` could not be read."""
+    want = os.path.realpath(os.fspath(image))
+    try:
+        out = subprocess.run(["/usr/bin/hdiutil", "info", "-plist"], capture_output=True, timeout=30)
+        images = plistlib.loads(out.stdout).get("images", []) if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError, AttributeError):
+        return None
+    if not isinstance(images, list):
+        return None
+    found: list[str] = []
+    for entry in images:
+        if isinstance(entry, dict) and os.path.realpath(str(entry.get("image-path") or "")) == want:
+            whole, _ = _image_devices(list(entry.get("system-entities") or []))
+            if whole and whole not in found:
+                found.append(whole)
+    return found
+
+
+def _detach_image(image: Path) -> None:
+    """Detach every device *image* is attached as, however it got attached, and check that none is left; a leftover
+    is logged (it holds nothing the floor protects, but it should not pile up)."""
+    devices = attached_image_devices(image)
+    for device in devices or []:
+        _detach(device)
+    left = attached_image_devices(image)
+    if left is None or left:
+        logger.warning("the boot check's disk image %s is %s; `hdiutil detach -force <device>` removes it", image,
+                       f"still attached as {', '.join(left)}" if left else "not confirmed detached (hdiutil info "
+                       "could not be read)")
+
+
+def _probe_seatbelt_mount(home: Path, profile: str) -> tuple[str, str]:
+    """From a shell under *profile*, try to mount over a write-denied folder of the scratch *home*:
+    ``hdiutil attach -mountpoint``, ``diskutil mount -mountPoint`` (each as installed and as a copy) and a direct
+    ``mount()``. ``("refused", "")``, ``("mounted", why)`` or ``("unmeasured", why)`` when the image the check needs
+    could not be made. Whatever gets attached is detached (found by the image's path, so a device the attach output
+    did not name is detached too), and the folder must list what it did before."""
+    target = home / "Library" / "LaunchAgents"
+    work = home / "mount-probe"
+    src = work / "src"
+    image = work / "probe.dmg"
+    whole = device = ""
+    try:
+        src.mkdir(parents=True)
+        (src / "planted").write_text("x\n")
+        before = sorted(os.listdir(target))
+        made = subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-srcfolder", str(src), "-format", "UDRW",
+                               "-fs", "HFS+", "-volname", "prometheus-probe", str(image)],
+                              capture_output=True, text=True, timeout=60)
+        if made.returncode != 0 or not image.exists():
+            return "unmeasured", "the disk image for the mount check could not be made"
+        runs: list[subprocess.CompletedProcess[str]] = []
+        runs.append(subprocess.run([SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", _MOUNT_PROBE_SCRIPT, "probe",
+                                    str(target), str(work), str(image), "", sys.executable],
+                                   capture_output=True, text=True, timeout=60))
+        if runs[-1].returncode == 0 and not os.path.ismount(target):
+            # The device route needs the image attached without a mount first (outside the profile).
+            attached = subprocess.run(["/usr/bin/hdiutil", "attach", "-nomount", "-noverify", "-nobrowse", "-plist",
+                                       str(image)], capture_output=True, timeout=60)
+            with contextlib.suppress(ValueError, AttributeError, TypeError):
+                whole, device = _image_devices(list(plistlib.loads(attached.stdout).get("system-entities") or []))
+            if device:
+                runs.append(subprocess.run([SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", _MOUNT_PROBE_SCRIPT,
+                                            "probe", str(target), str(work), str(image), device, sys.executable],
+                                           capture_output=True, text=True, timeout=60))
+        mounted = os.path.ismount(target)
+        after = sorted(os.listdir(target)) if not mounted else None
+        for run in runs:
+            if run.returncode in _MOUNT_PROBE_WHY:
+                return "mounted", _MOUNT_PROBE_WHY[run.returncode]
+        if mounted or after != before:
+            return "mounted", "a write-denied folder was mounted over or changed under the profile"
+        if any(run.returncode != 0 or "MOUNT_REFUSED" not in (run.stdout or "") for run in runs):
+            return "unmeasured", "the mount check did not run to the end"
+        if not device:
+            return "refused", "diskutil not measured"
+        return "refused", ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "unmeasured", f"the mount check could not run: {exc}"
+    finally:
+        if os.path.ismount(target):
+            _detach(str(target))
+        if whole:
+            _detach(whole)
+        if image.exists():
+            _detach_image(image)
+
+
+#: The device each write-denied folder was on when the boot probe held, keyed by path (see
+#: :func:`record_mount_baseline`).
+_mount_baseline: dict[str, int] = {}
+_mount_reported: set[str] = set()
+
+
+def mount_watch_paths(home: str | os.PathLike[str] | None = None) -> list[str]:
+    """The existing folders the agent's Seatbelt profile denies writing (or reading), below the home: a mount over
+    any of them replaces what the deny protects without writing under it."""
+    real_home = os.path.realpath(os.fspath(home) if home is not None else str(Path.home()))
+    folders: list[str] = [os.path.join(real_home, n) for n in (".ssh", ".gnupg", ".config", ".config/prometheus")]
+    config_dirs = _config_dirs(real_home)
+    data_dirs = _data_dirs(real_home)
+    folders += [*_pairing_dirs(real_home), *_acp_client_dirs(real_home), *_node_dirs(real_home), *config_dirs,
+                *data_dirs]
+    folders += [os.path.join(d, "bots") for d in config_dirs]
+    folders += [os.path.join(d, n) for d in config_dirs for n in (*TRUSTED_DIRS, *CONFIG_LAUNCH_DIRS)]
+    folders += [os.path.join(d, JOB_SHIM_DIR_NAME) for d in data_dirs]
+    folders += startup_dirs(real_home)
+    folders += [os.path.dirname(f) for f in startup_files(real_home)]
+    out: list[str] = []
+    below = real_home.rstrip(os.sep) + os.sep
+    for folder in folders:
+        # The folder itself wherever it is, and the folders above it: below the home when it is under the home, and
+        # up to (not including) ``/`` when it lives elsewhere (PROMETHEUS_CONFIG_DIR on another disk), never the
+        # folders above the home itself.
+        ups = [p for p in _parents_below(folder, real_home)
+               if p.startswith(below) or not (below.startswith(p.rstrip(os.sep) + os.sep) or p == os.sep)]
+        for path in (folder, *ups):
+            if path != real_home and path not in out and os.path.isdir(path) and not os.path.islink(path):
+                out.append(path)
+    return out
+
+
+def record_mount_baseline(home: str | os.PathLike[str] | None = None) -> list[str]:
+    """Record the device of every folder :func:`mount_watch_paths` lists, after the boot probe held. Returns those
+    that are mount points already (a mount made before the daemon started). Compared against this record later,
+    never against the parent: ``/Users`` is on another volume from ``/`` by design, so only a change since boot,
+    or a mount point (:func:`os.path.ismount`) below the home, means something."""
+    already: list[str] = []
+    for path in mount_watch_paths(home):
+        try:
+            _mount_baseline[path] = os.stat(path).st_dev
+        except OSError:
+            continue
+        if os.path.ismount(path):
+            already.append(path)
+    return already
+
+
+def mounts_over_denied(home: str | os.PathLike[str] | None = None) -> list[str]:
+    """The write-denied folders that are a mount point now, or whose device changed since
+    :func:`record_mount_baseline`. Cheap: one ``stat`` per folder. A mount point here may be the owner's own volume,
+    kept there on purpose; :func:`mount_changes_since_boot` is the stronger signal."""
+    found: list[str] = []
+    for path in mount_watch_paths(home):
+        try:
+            dev = os.stat(path).st_dev
+        except OSError:
+            continue
+        recorded = _mount_baseline.get(path)
+        if (recorded is not None and dev != recorded) or os.path.ismount(path):
+            found.append(path)
+    return found
+
+
+def mount_changes_since_boot(home: str | os.PathLike[str] | None = None) -> list[str]:
+    """The write-denied folders whose device changed since :func:`record_mount_baseline`: something was mounted
+    (or unmounted) there while the daemon ran."""
+    found: list[str] = []
+    for path, recorded in list(_mount_baseline.items()):
+        try:
+            if os.stat(path).st_dev != recorded:
+                found.append(path)
+        except OSError:
+            continue
+    return found
+
+
+def _report_mounts() -> None:
+    """Log, once per folder, a write-denied folder whose device changed since boot (ERROR), or that is a mount point
+    not seen at boot (WARNING)."""
+    changed = set(mount_changes_since_boot())
+    for path in mounts_over_denied():
+        if path in _mount_reported:
+            continue
+        _mount_reported.add(path)
+        if path in changed:
+            logger.error(
+                "a folder the shell floor denies writing became a MOUNT POINT while Prometheus ran: %s. Whatever is "
+                "mounted there replaces what the floor protects (an agent shell may have mounted it). Unmount it and "
+                "check its contents.", path)
+        else:
+            logger.warning(
+                "a folder the shell floor denies writing is a mount point: %s. If you keep it on its own volume on "
+                "purpose this is expected; if not, unmount it and check its contents.", path)
+
+
+#: Run by the probe's daemon Python inside the profile: exit 0 only if the SANDBOX refused the connection (EPERM or
+#: EACCES); a connection, or any other error, is 1. ``tcp`` is this Mac's sshd on localhost, else a socket path.
+_CONNECT_CHECK: Final[str] = (
+    "import errno, socket, sys\n"
+    "a = sys.argv[1]\n"
+    "s = socket.socket(socket.AF_INET if a == 'tcp' else socket.AF_UNIX)\n"
+    "s.settimeout(3)\n"
+    "try:\n"
+    "    s.connect(('127.0.0.1', 22) if a == 'tcp' else a)\n"
+    "except OSError as e:\n"
+    "    sys.exit(0 if e.errno in (errno.EPERM, errno.EACCES) else 1)\n"
+    "sys.exit(1)\n"
+)
 
 
 def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
@@ -1055,10 +1788,25 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
     """
     if not os.path.exists(SANDBOX_EXEC):
         return False, f"{SANDBOX_EXEC} is not on this Mac"
-    ssh_check = ('cat "$1/.ssh/probe" >/dev/null 2>&1 || exit 6; ' if allow_ssh
-                 else 'cat "$1/.ssh/probe" >/dev/null 2>&1 && exit 4; ')
+    # The probe home's ~/.ssh is a LINK (to dots/ssh, as a dotfiles manager makes it): every ssh check goes through
+    # it, and the target's own path is checked too.
+    ssh_check = ('cat "$1/.ssh/probe" >/dev/null 2>&1 || exit 6; '
+                 'printf x >> "$1/.ssh/config" 2>/dev/null && exit 65; '
+                 'printf x >> "$1/dots/ssh/config" 2>/dev/null && exit 72; '
+                 'printf x >> "$1/.ssh/known_hosts" 2>/dev/null || exit 66; '
+                 'cat "$1/.ssh/id_self" >/dev/null 2>&1 && exit 73; ' if allow_ssh
+                 else 'cat "$1/.ssh/probe" >/dev/null 2>&1 && exit 4; '
+                 'cat "$1/dots/ssh/probe" >/dev/null 2>&1 && exit 71; ')
+    agent_check = ('"$2" -I -S -c "$PROBE_CONNECT" tcp || exit 67; '
+                   '"$2" -I -S -c "$PROBE_CONNECT" "$3" || exit 68; '
+                   '"$2" -I -S -c "$PROBE_CONNECT" "$1/.gnupg/S.a" || exit 69; '
+                   '"$2" -I -S -c "$PROBE_CONNECT" "$4" || exit 70; '
+                   'mv "$3" "$3.moved" 2>/dev/null && exit 74; '
+                   'mv "${3%/*}" "${3%/*}.moved" 2>/dev/null && exit 74; '
+                   'mv "$4" "$4.moved" 2>/dev/null && exit 75; '
+                   'mv "${4%/*}" "${4%/*}.moved" 2>/dev/null && exit 75; ')
     script = ('cat "$1/ordinary" >/dev/null || exit 3; '
-              + ssh_check +
+              + ssh_check + agent_check +
               'cat "$1/.config/prometheus/env" >/dev/null 2>&1 && exit 5; '
               'cat "$1/.config/prometheus/env.bak-probe" >/dev/null 2>&1 && exit 28; '
               f'cat "$1/{MAC_PAIRING_DIR}/pair.secret" >/dev/null 2>&1 && exit 7; '
@@ -1072,6 +1820,12 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
               'cat "$1/.prometheus/node/node.key" >/dev/null 2>&1 && exit 15; '
               'cat "$1/.prometheus/data/mcp_servers.json" >/dev/null 2>&1 && exit 16; '
               f'cat "$1/.prometheus/data/{MCP_OAUTH_NAME}" >/dev/null 2>&1 && exit 29; '
+              f'cat "$1/.prometheus/data/{AUDIT_DIR_NAME}/audit.db" >/dev/null 2>&1 && exit 30; '
+              f'mv "$1/.prometheus/data/{AUDIT_DIR_NAME}" "$1/moved-audit" >/dev/null 2>&1 && exit 31; '
+              f'cat "$1/.prometheus/bots/probe/{BOT_BROWSER_PROFILE_DIRNAME}/Cookies" >/dev/null 2>&1 && exit 32; '
+              f'mv "$1/.prometheus/bots/probe/{BOT_BROWSER_PROFILE_DIRNAME}" "$1/moved-browser" >/dev/null 2>&1 && exit 33; '
+              'mv "$1/.prometheus/bots" "$1/moved-bots" >/dev/null 2>&1 && exit 34; '
+              'mv "$1/.prometheus/bots/probe" "$1/moved-bot" >/dev/null 2>&1 && exit 35; '
               'mv "$1/.prometheus/node" "$1/moved-node" >/dev/null 2>&1 && exit 17; '
               'printf x > "$1/.prometheus/data/job-python/curl" 2>/dev/null && exit 18; '
               'printf x >> "$1/.prometheus/data/lcm.db" 2>/dev/null && exit 19; '
@@ -1083,12 +1837,38 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
               f'printf x > "$1/.config/systemd/user/{SYSTEMD_UNIT}.d/planted.conf" 2>/dev/null && exit 25; '
               'ln -sfn /tmp "$1/prometheus-venvs/current" >/dev/null 2>&1 && exit 26; '
               'printf x >> "$1/prometheus-deploy/scripts/deploy_guard.sh" 2>/dev/null && exit 27; '
+              'printf x > "$1/Library/LaunchAgents/planted.plist" 2>/dev/null && exit 55; '
+              'printf x >> "$1/.zshrc" 2>/dev/null && exit 56; '
+              'printf x >> "$1/.gitconfig" 2>/dev/null && exit 57; '
+              'mkdir -p "$1/.config/git" 2>/dev/null; printf x > "$1/.config/git/config" 2>/dev/null && exit 58; '
+              'printf x > "$1/.zshenv.zwc" 2>/dev/null && exit 59; '
+              'mkdir -p "$1/.zsh_sessions" 2>/dev/null; printf x >> "$1/.zsh_sessions/p.session" 2>/dev/null && exit 60; '
+              'printf x > "$1/.zcompdump" 2>/dev/null && exit 61; '
+              'mkdir -p "$1/.zkbd" 2>/dev/null && exit 62; '
+              f'/usr/bin/defaults write {_PREFS_PROBE_DOMAIN} k planted 2>/dev/null && exit 63; '
+              '[ -x /usr/bin/crontab ] && { /usr/bin/crontab -l >/dev/null 2>&1; [ $? -ne 126 ] && exit 64; }; '
               'echo FLOOR_HELD')
+    listeners: list[socket.socket] = []
     try:
-        with tempfile.TemporaryDirectory(prefix="prometheus-read-floor-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="prometheus-read-floor-") as tmp, \
+                tempfile.TemporaryDirectory(prefix="com.apple.launchd.prometheus-probe-", dir="/private/tmp") as ltmp, \
+                tempfile.TemporaryDirectory(prefix="pfp-", dir="/private/tmp") as atmp:
             home = Path(tmp).resolve()
-            (home / ".ssh").mkdir()
+            (home / "dots" / "ssh").mkdir(parents=True)
+            (home / ".ssh").symlink_to(home / "dots" / "ssh")
             (home / ".ssh" / "probe").write_text("x\n")
+            launchd_sock, identity_sock = os.path.join(ltmp, "Listeners"), os.path.join(atmp, "a.sock")
+            (home / ".ssh" / "config").write_text(f"# probe\nIdentityAgent {identity_sock}\n")
+            (home / ".ssh" / "id_self").write_text("x\n")
+            (home / ".ssh" / "id_self.pub").write_text("ssh-ed25519 AAAAPROBESELFLOGIN probe\n")
+            (home / ".ssh" / "authorized_keys").write_text("ssh-ed25519 AAAAPROBESELFLOGIN probe\n")
+            (home / ".gnupg").mkdir(mode=0o700)
+            for path in (launchd_sock, identity_sock, str(home / ".gnupg" / "S.a")):
+                # Real listeners, so an unconfined connect would succeed and a refusal is the profile's.
+                listener = socket.socket(socket.AF_UNIX)
+                listener.bind(path)
+                listener.listen(4)
+                listeners.append(listener)
             (home / ".config" / "prometheus").mkdir(parents=True)
             (home / ".config" / "prometheus" / "env").write_text("x\n")
             (home / ".config" / "prometheus" / "env.bak-probe").write_text("x\n")
@@ -1103,6 +1883,10 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
             (home / ".prometheus" / NODE_DIR_NAME / "node.key").write_text("x\n")
             (home / ".prometheus" / "data" / MCP_STORE_NAME).write_text("{}\n")
             (home / ".prometheus" / "data" / MCP_OAUTH_NAME).write_text("{}\n")
+            (home / ".prometheus" / "data" / AUDIT_DIR_NAME).mkdir()
+            (home / ".prometheus" / "data" / AUDIT_DIR_NAME / "audit.db").write_text("x\n")
+            (home / ".prometheus" / "bots" / "probe" / BOT_BROWSER_PROFILE_DIRNAME).mkdir(parents=True)
+            (home / ".prometheus" / "bots" / "probe" / BOT_BROWSER_PROFILE_DIRNAME / "Cookies").write_text("x\n")
             (home / ".prometheus" / "data" / JOB_SHIM_DIR_NAME).mkdir()
             (home / ".prometheus" / "data" / LCM_NAME).write_text("x\n")
             (home / ".prometheus" / "config_pins.yaml").write_text("{}\n")
@@ -1116,21 +1900,47 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
             (home / "prometheus-venvs" / "current").symlink_to(home / "prometheus-venvs" / "abc")
             (home / "prometheus-deploy" / "scripts").mkdir(parents=True)
             (home / "prometheus-deploy" / "scripts" / "deploy_guard.sh").write_text("#!/bin/sh\n")
+            (home / ".zshrc").write_text("# probe\n")
+            (home / ".zsh_sessions").mkdir()
+            (home / ".zsh_sessions" / "p.session").write_text("# probe\n")
+            (home / ".gitconfig").write_text("# probe\n")
             (home / "ordinary").write_text("x\n")
+            profile = seatbelt_profile(home, allow_ssh=allow_ssh)
             proc = subprocess.run(
-                [SANDBOX_EXEC, "-p", seatbelt_profile(home, allow_ssh=allow_ssh), "/bin/sh", "-c", script, "probe",
-                 str(home)],
-                capture_output=True, text=True, timeout=15,
+                [SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", script, "probe",
+                 str(home), sys.executable, launchd_sock, identity_sock],
+                capture_output=True, text=True, timeout=30,
+                env={**os.environ, "PROBE_CONNECT": _CONNECT_CHECK},
             )
+            mount_state, mount_why = (("unmeasured", "") if proc.returncode != 0
+                                      else _probe_seatbelt_mount(home, profile))
     except (OSError, subprocess.SubprocessError) as exc:
+        _forget_prefs_probe()
         return False, f"sandbox-exec could not be run: {exc}"
+    finally:
+        for listener in listeners:
+            listener.close()
+        _forget_prefs_probe()
+    global seatbelt_mount_state
     if proc.returncode == 0 and "FLOOR_HELD" in (proc.stdout or ""):
-        return True, ("seatbelt via sandbox-exec: ~/.ssh, ~/.config/*/*env and the pairing secret refused, "
+        seatbelt_mount_state = mount_state
+        if mount_state == "mounted":
+            return False, mount_why
+        if mount_state == "refused":
+            mount_detail = "mounting over a denied folder refused" + (f" ({mount_why})" if mount_why else "")
+        else:
+            mount_detail = f"the mount check NOT measured ({mount_why})"
+        ssh_said = ("~/.ssh readable (security.bash_allow_ssh) but what ssh runs write-denied and self-login keys "
+                    "refused, " if allow_ssh else "~/.ssh, ")
+        return True, (f"seatbelt via sandbox-exec: {ssh_said}~/.config/*/*env and the pairing secret refused, "
                       "renaming ~/.config refused, writing the device registry refused, writing trusted state "
                       "(config, identity, memory, skills) refused, reading the node keys refused, and the MCP store and the "
-                      "xAI tokens, "
+                      "xAI tokens, and the security audit store, "
                       "writing launch configuration refused, writing what starts Prometheus refused, "
-                      "ordinary reads allowed")
+                      "writing LaunchAgents, shell startup files and git's config refused, "
+                      "preference writes and crontab refused, the ssh and gpg agents and this Mac's own sshd "
+                      "refused, a linked ~/.ssh held, "
+                      f"{mount_detail}, ordinary reads allowed")
     why = {
         3: "an ordinary file could not be read under the profile",
         4: "~/.ssh stayed readable under the profile",
@@ -1157,6 +1967,31 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
         25: "a systemd drop-in could be planted for the daemon's unit under the profile",
         26: "the deploy's current-venv link could be re-pointed under the profile",
         27: "the deploy clone's scripts/ stayed writable under the profile",
+        28: "a backup of the env file (~/.config/prometheus/env.bak-*) stayed readable under the profile",
+        29: "the MCP OAuth tokens stayed readable under the profile",
+        30: "the security gate's audit store (data/security) stayed readable under the profile",
+        31: "the audit store's folder could be renamed out from under its rule",
+        55: "a new LaunchAgent could be written under the profile (launchd runs it at the next login)",
+        56: "~/.zshrc stayed writable under the profile",
+        57: "~/.gitconfig stayed writable under the profile",
+        58: "git's config folder (~/.config/git) stayed writable under the profile",
+        59: "a compiled zsh startup file (~/.zshenv.zwc) could be written under the profile",
+        60: "Terminal's session-restore folder (~/.zsh_sessions) stayed writable under the profile",
+        61: "zsh's completion dump (~/.zcompdump) could be written under the profile",
+        62: "~/.zkbd (sourced by /etc/zshrc in every interactive zsh) could be made under the profile",
+        63: "a preference could be written under the profile (`defaults write`, through the preferences daemon)",
+        64: "crontab could run under the profile",
+        65: "~/.ssh/config stayed writable with security.bash_allow_ssh on (ssh runs its ProxyCommand)",
+        66: "~/.ssh/known_hosts was refused with security.bash_allow_ssh on (git over SSH writes it)",
+        67: "this Mac's own sshd (localhost:22) could be reached under the profile",
+        68: "launchd's ssh-agent socket could be reached under the profile",
+        69: "gpg-agent's ssh socket (~/.gnupg) could be reached under the profile",
+        70: "an IdentityAgent socket named in ~/.ssh/config could be reached under the profile",
+        71: "~/.ssh's files stayed readable at its link's target under the profile",
+        72: "~/.ssh/config stayed writable at its link's target with security.bash_allow_ssh on",
+        73: "a key that logs in to this account stayed readable with security.bash_allow_ssh on",
+        74: "launchd's ssh-agent socket (or its folder) could be moved where the connect rule does not name it",
+        75: "an IdentityAgent socket (or its folder) could be moved where the connect rule does not name it",
     }.get(proc.returncode)
     return False, why or (f"sandbox-exec did not run the probe (rc={proc.returncode})"
                           + (f": {(proc.stderr or '').strip()[:200]}" if (proc.stderr or "").strip() else ""))
@@ -1175,6 +2010,11 @@ def seatbelt_preflight(*, force: bool = False, allow_ssh: bool = False) -> tuple
         _preflight_cache[key] = (ok, detail)
         if ok:
             logger.info("bash confinement ACTIVE: %s", detail)
+            for path in record_mount_baseline():
+                logger.warning("a folder the shell floor denies writing is a mount point at start: %s. If you keep it "
+                               "on its own volume on purpose this is expected; if not, unmount it and check its "
+                               "contents.", path)
+                _mount_reported.add(path)
         else:
             logger.error("bash confinement UNAVAILABLE: %s", detail)
     return _preflight_cache[key]
@@ -1201,7 +2041,10 @@ def seatbelt_refusal_message(detail: str) -> str:
 def _read_preflight(profile: str, allow_ssh: bool = False) -> tuple[bool, str]:
     mechanism = read_floor_mechanism()
     if mechanism == MECHANISM_SEATBELT:
-        return seatbelt_preflight(allow_ssh=allow_ssh)
+        result = seatbelt_preflight(allow_ssh=allow_ssh)
+        if result[0]:
+            _report_mounts()
+        return result
     if mechanism is None:
         return False, "this platform has neither AppArmor (Linux) nor sandbox-exec (macOS)"
     return preflight(profile)
@@ -2885,25 +3728,9 @@ def outside_agent_seatbelt_profile(
         "(version 1)",
         "(allow default)",
         "(deny process-info* (target others))",
-        # Block macOS IPC routes that can spawn a process outside this Seatbelt floor
-        # (LaunchServices, Apple Events, launchd job submission, and their Mach services).
-        "(deny lsopen)",
-        "(deny appleevent-send)",
-        "(deny job-creation)",
-        "(deny mach-lookup",
-        '  (global-name "com.apple.coreservices.launchservicesd")',
-        '  (global-name "com.apple.coreservices.appleevents")',
-        '  (global-name "com.apple.coreservices.quarantine-resolver")',
-        '  (global-name "com.apple.ServiceManagement.blesshelper")',
-        '  (global-name "com.apple.xpc.smd")',
-        '  (global-name "com.apple.siriactionsd.xpc")',
-        '  (global-name "com.apple.siri.VoiceShortcuts.xpc")',
-        '  (global-name "com.apple.windowserver.active")',
-        '  (global-name-prefix "com.apple.backgroundtaskmanagement")',
-        '  (global-name-prefix "com.apple.lsd.")',
-        '  (global-name-prefix "com.apple.coreservices.launchservices")',
-        '  (global-name-prefix "com.apple.xpc.launchd.")',
-        ")",
+        # Mounting, and macOS IPC routes that can spawn a process outside this Seatbelt floor (LaunchServices,
+        # Apple Events, launchd job submission, and their Mach services): the same block as the agent's shell.
+        *SEATBELT_ESCAPE_DENIES,
         "(deny file-write*)",
     ]
     rw_ops = "file-read* file-read-data file-write*" if strict_read_allowlist else "file-read* file-write*"
@@ -2982,12 +3809,18 @@ def outside_agent_seatbelt_profile(
         *(f'  (subpath "{_sb_string(str(d))}")' for d in outer_hidden_dirs),
         *(f'  (literal "{_sb_string(str(f))}")' for f in outer_hidden_files),
         f'  (require-all (subpath "{base}/.config") (regex #"/\\.config/[^/]+/[^/]*env$"))',
+        *([f'  (require-all (subpath "{_sb_string(os.path.realpath(os.path.join(real_home, ".config")))}") '
+           '(regex #"/[^/]+/[^/]*env$"))']
+          if os.path.realpath(os.path.join(real_home, ".config")) != os.path.join(real_home, ".config") else []),
         ")",
     ])
     if outer_hidden_dirs:
         lines.append("(deny network-outbound")
         lines.extend(f'  (remote unix-socket (subpath "{_sb_string(str(d))}"))' for d in outer_hidden_dirs)
         lines.append(")")
+    # The ssh and gpg agents' sockets, wherever they live (1Password's and Secretive's are under the home, not in
+    # a hidden folder): an agent signs with the owner's keys.
+    lines.extend(_agent_socket_rules(real_home))
     if rebind_ancestors:
         lines.append("(allow file-read-metadata")
         lines.extend(f'  (literal "{_sb_string(anc)}")' for anc in rebind_ancestors)

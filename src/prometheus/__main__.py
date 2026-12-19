@@ -902,7 +902,7 @@ def create_divergence_detector(config: dict[str, Any]):
 
 def create_security_gate(security_cfg: dict[str, Any], config_path: str | None = None):
     """Create the permission checker (Sprint 4 + Sprint 11 audit/exfil)."""
-    from prometheus.permissions.audit import AuditLogger
+    from prometheus.permissions.audit import AuditLogger, AuditStoreUnavailable
     from prometheus.permissions.checker import SecurityGate, load_configured_grants
     from prometheus.permissions.exfiltration import ExfiltrationDetector
 
@@ -910,7 +910,13 @@ def create_security_gate(security_cfg: dict[str, Any], config_path: str | None =
     audit_logger = None
     audit_cfg = security_cfg.get("audit", {})
     if audit_cfg.get("enabled", True):
-        audit_logger = AuditLogger(get_data_dir() / "security")
+        try:
+            audit_logger = AuditLogger.open_for_this_process(get_data_dir() / "security")
+        except AuditStoreUnavailable as exc:
+            # Fail loudly: a daemon or CLI that would run with no record of what the gate decided stops here.
+            log.critical("audit: %s", exc)
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
 
     # Sprint 11: exfiltration detector
     from prometheus.config.shipped_defaults import (

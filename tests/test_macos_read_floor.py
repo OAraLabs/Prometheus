@@ -76,7 +76,21 @@ def test_a_home_path_cannot_break_out_of_the_profile():
         r'#"/mcp_servers\.json[^/]*$"',
         r'#"/mcp_oauth\.json[^/]*$"',
         r'#"/xai_oauth\.json[^/]*$"',
+        r'#"/bots/[^/]+/browser-profile(/|$)"',
+        r'#"/bots/[^/]+$"',
         r'#"/lcm\.db[^/]*$"',
+        # The programs that only mount (fixed paths, no home in them).
+        r'#"^/sbin/mount_"',
+        r'#"^/usr/sbin/mount_"',
+        r'#"^/System/Library/Filesystems/[^/]+/Contents/Resources/mount_"',
+        # zsh's compiled startup files and completion dump, by name (no home in them).
+        r'#"/\.(zshrc|zshenv|zprofile|zlogin|zlogout)\.zwc$"',
+        r'#"/\.zcompdump[^/]*$"',
+        # The preferences daemon's services, by name prefix.
+        r'#"^com\.apple\.cfprefsd\."',
+        r'#"^/private/tmp/com\.apple\.launchd\.[^/]+/Listeners$"',
+        r'#"^/private/tmp/com\.apple\.launchd\.[^/]+(/|$)"',
+        r'#"/[^/]+/[^/]*env$"',
     }, regexes
 
 
