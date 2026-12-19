@@ -461,28 +461,41 @@ def _mcp_server_configs_from(
     return merged
 
 
-def _dropped_mcp_tools_for_bot(
+def _classify_mcp_tools_for_bot(
     base_ctx: Any | None,
     mcp_server_configs: dict[str, dict[str, Any]],
-) -> set[str]:
+) -> tuple[set[str], set[str]]:
+    """Return ``(kept_mcp_names, dropped_mcp_names)`` under fail-closed ``unattended_safe_tools``.
+
+    Returns ``(set(), set())`` when no tool registry is present or listing fails, so callers
+    intersecting against ``kept_mcp_names`` always fail closed.
+    """
     registry = getattr(base_ctx, "tool_registry", None) if base_ctx is not None else None
     if registry is None or not hasattr(registry, "list_tools"):
-        return set()
+        return set(), set()
     try:
         all_tools = list(registry.list_tools())
     except Exception:  # noqa: BLE001
-        return set()
+        return set(), set()
     if not all_tools:
-        return set()
-    from prometheus.mcp.unattended import filter_unattended_mcp_tools
+        return set(), set()
+    from prometheus.mcp.unattended import _extract_mcp_identity, filter_unattended_mcp_tools
 
     kept = filter_unattended_mcp_tools(all_tools, mcp_server_configs, unattended=True)
-    kept_names = {getattr(t, "name", "") for t in kept}
-    return {
-        str(getattr(t, "name", ""))
-        for t in all_tools
-        if getattr(t, "name", "") not in kept_names
-    }
+    kept_names = {str(getattr(t, "name", "")) for t in kept if getattr(t, "name", "")}
+    kept_mcp: set[str] = set()
+    dropped_mcp: set[str] = set()
+    for tool in all_tools:
+        if _extract_mcp_identity(tool) is None:
+            continue
+        tname = str(getattr(tool, "name", ""))
+        if not tname:
+            continue
+        if tname in kept_names:
+            kept_mcp.add(tname)
+        else:
+            dropped_mcp.add(tname)
+    return kept_mcp, dropped_mcp
 
 
 def _lookup_profile_store(base_ctx: Any | None) -> Any | None:
@@ -527,7 +540,10 @@ def _build_bot_profile(
     if base_profile is not None and getattr(base_profile, "exclude_tools", None):
         exclude.update(base_profile.exclude_tools)
     # Apply unattended_safe_tools fail-closed on EVERY bot path.
-    exclude.update(_dropped_mcp_tools_for_bot(base_ctx, mcp_server_configs or {}))
+    kept_mcp_names, dropped_mcp_names = _classify_mcp_tools_for_bot(
+        base_ctx, mcp_server_configs or {}
+    )
+    exclude.update(dropped_mcp_names)
 
     base_tools: list[str] | None
     if base_profile is None:
@@ -549,8 +565,40 @@ def _build_bot_profile(
         else:
             effective_tools = [t for t in base_tools if t not in exclude]
 
+    # Per-bot MCP connector scoping (fail closed via positive membership in `kept_mcp_names`
+    # AND `AgentProfile.allowed_mcp_tools`, which also guards against absent registries and
+    # mid-turn dynamic MCP registrations):
+    # - `internet-facing` or unknown profiles get `allowed_mcp_tools=[]`.
+    # - When `manifest.mcp_tools` is declared on an internal bot, ONLY those names that also
+    #   passed `unattended_safe_tools` (`kept_mcp_names`) are admitted; on narrow profiles
+    #   (minimal/research/coder) they are appended without widening built-in tools; on
+    #   unrestricted profiles (`full`), every other MCP tool is excluded.
+    # - When `manifest.mcp_tools` is empty on an internal bot, `allowed_mcp_tools` stays bounded
+    #   to `kept_mcp_names - exclude` (fail closed if registry is absent).
+    if manifest.exposure == "internet-facing" or base_profile is None:
+        bot_allowed_mcp: list[str] = []
+    elif manifest.mcp_tools:
+        bot_allowed_mcp = [
+            t for t in manifest.mcp_tools
+            if t in kept_mcp_names and t not in exclude
+        ]
+        if effective_tools is not None:
+            seen_eff = set(effective_tools)
+            for t in bot_allowed_mcp:
+                if t not in seen_eff:
+                    effective_tools.append(t)
+                    seen_eff.add(t)
+        else:
+            allowed_mcp_set = set(bot_allowed_mcp)
+            for tname in kept_mcp_names:
+                if tname not in allowed_mcp_set:
+                    exclude.add(tname)
+    else:
+        bot_allowed_mcp = sorted(t for t in kept_mcp_names if t not in exclude)
+
     # Defense in depth: internet-facing bots may NEVER receive any tool outside INTERNET_FACING_SAFE_TOOLS.
     if manifest.exposure == "internet-facing":
+        bot_allowed_mcp = []
         if effective_tools is None:
             effective_tools = sorted(t for t in INTERNET_FACING_SAFE_TOOLS if t not in exclude)
         else:
@@ -578,6 +626,7 @@ def _build_bot_profile(
         exclude_tools=sorted(exclude),
         held=True,
         bot_owned=True,
+        allowed_mcp_tools=bot_allowed_mcp,
     )
 
 
@@ -700,7 +749,11 @@ def build_bot_loop_context(
         updates["provider"] = effective_provider
     if hasattr(base_ctx, "tool_metadata"):
         updates["tool_metadata"] = merged_meta
-    if unattended and hasattr(base_ctx, "permission_prompt"):
+    if (
+        unattended
+        and (manifest.approval_mode != "ask" or manifest.exposure != "internal")
+        and hasattr(base_ctx, "permission_prompt")
+    ):
         updates["permission_prompt"] = None
     if hasattr(base_ctx, "compactor") and spend_ledger is not None:
         updates["compactor"] = _wrap_side_model_compactor(
@@ -1129,6 +1182,34 @@ class BotRunner:
                 effective_timeout = min(float(timeout_seconds), _MAX_BOT_RUN_TIMEOUT_SECONDS)
             else:
                 effective_timeout = _configured_run_timeout(cfg, unattended=effective_unattended)
+                if (
+                    effective_unattended
+                    and manifest.approval_mode == "ask"
+                    and manifest.exposure == "internal"
+                ):
+                    from prometheus.permissions.approval_queue import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+
+                    bots_cfg = cfg.get("bots", {}) if isinstance(cfg, Mapping) else {}
+                    raw_wait = (
+                        bots_cfg.get(
+                            "unattended_approval_timeout_seconds",
+                            DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+                        )
+                        if isinstance(bots_cfg, Mapping)
+                        else DEFAULT_APPROVAL_TIMEOUT_SECONDS
+                    )
+                    wait_budget = (
+                        float(raw_wait)
+                        if not isinstance(raw_wait, bool)
+                        and isinstance(raw_wait, (int, float))
+                        and math.isfinite(float(raw_wait))
+                        and float(raw_wait) > 0
+                        else float(DEFAULT_APPROVAL_TIMEOUT_SECONDS)
+                    )
+                    effective_timeout = min(
+                        effective_timeout + wait_budget,
+                        _MAX_BOT_RUN_TIMEOUT_SECONDS,
+                    )
             partial_usage: dict[str, Any] = {
                 "input_tokens": 0,
                 "output_tokens": 0,

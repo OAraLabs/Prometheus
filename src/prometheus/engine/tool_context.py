@@ -295,9 +295,22 @@ RUN_BOT_BUDGET_METER: contextvars.ContextVar[Any] = contextvars.ContextVar(
 )
 
 
+#: True iff an unattended bot run has opted into suspending for owner approvals (`approval_mode: ask`).
+#: Only ever set by ``bot_run_context`` when ``unattended=True`` and ``unattended_ask=True``.
+RUN_UNATTENDED_ASK: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "prometheus_run_unattended_ask",
+    default=False,
+)
+
+
 def is_unattended_run() -> bool:
-    """True iff the current task is executing an unattended run (approvals fail closed)."""
+    """True iff the current task is executing an unattended run."""
     return bool(RUN_UNATTENDED.get())
+
+
+def is_unattended_approval_allowed() -> bool:
+    """True iff the current unattended bot run explicitly opted into ``approval_mode: ask``."""
+    return bool(RUN_UNATTENDED.get() and RUN_UNATTENDED_ASK.get() and active_bot_id() is not None)
 
 
 class BotGuardRefusalError(RuntimeError):
@@ -455,6 +468,7 @@ def bot_run_context(
     *,
     memory_scope: BotMemoryScope | None = None,
     unattended: bool = False,
+    unattended_ask: bool = False,
     allowed_skills: Iterable[str] | None = None,
 ) -> Iterator[None]:
     """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, *unattended*, and *allowed_skills*."""
@@ -474,6 +488,7 @@ def bot_run_context(
     crit_tok = RUN_EXTRA_CRITICAL.set(extra_critical)
     scope_tok = RUN_BOT_MEMORY_SCOPE.set(memory_scope)
     unatt_tok = RUN_UNATTENDED.set(bool(unattended))
+    unatt_ask_tok = RUN_UNATTENDED_ASK.set(bool(unattended and unattended_ask))
     skills_tok = RUN_BOT_SKILLS.set(norm_skills)
     try:
         yield
@@ -482,6 +497,10 @@ def bot_run_context(
             RUN_BOT_SKILLS.reset(skills_tok)
         except ValueError:
             RUN_BOT_SKILLS.set(None)
+        try:
+            RUN_UNATTENDED_ASK.reset(unatt_ask_tok)
+        except ValueError:
+            RUN_UNATTENDED_ASK.set(False)
         try:
             RUN_UNATTENDED.reset(unatt_tok)
         except ValueError:

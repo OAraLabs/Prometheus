@@ -43,10 +43,12 @@ from prometheus.providers.plans import (
 MemoryMode = Literal["isolated", "read_main"]
 ExposureMode = Literal["internal", "internet-facing"]
 DeploymentMode = Literal["light", "heavy"]
+ApprovalMode = Literal["fail", "ask"]
 
 _VALID_MEMORY_MODES = frozenset({"isolated", "read_main"})
 _VALID_EXPOSURE_MODES = frozenset({"internal", "internet-facing"})
 _VALID_DEPLOYMENT_MODES = frozenset({"light", "heavy"})
+_VALID_APPROVAL_MODES = frozenset({"fail", "ask"})
 
 #: Allowed restricted profiles for ``exposure: internet-facing`` bots (never ``full`` or owner profiles).
 INTERNET_FACING_ALLOWED_PROFILES: frozenset[str] = frozenset({"minimal", "research", "coder"})
@@ -80,10 +82,12 @@ KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
     "deployment",
     "exposure",
     "memory",
+    "approval_mode",
     "enabled",
     "group",
     "tags",
     "allowed_tools",
+    "mcp_tools",
     "skills",
     "model",
     "limits",
@@ -104,6 +108,10 @@ _FORBIDDEN_CRITICAL_RELAXATION_KEYS = frozenset({
     "allow_critical",
     "exclude_critical",
 })
+
+#: Canonical MCP registry tool name (``mcp__<server>__<tool>``). Enforced on ``mcp_tools``
+#: so a manifest can never smuggle built-in tools (e.g. ``bash`` or ``cron_create``) via ``mcp_tools``.
+_MCP_TOOL_NAME_RE = re.compile(r"^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$")
 
 #: Sensitive directories a bot workspace may never equal or reside under.
 _FORBIDDEN_WORKSPACE_SUBTREES = (
@@ -217,7 +225,9 @@ class BotManifest:
     memory: MemoryMode = "isolated"
     exposure: ExposureMode = "internal"
     deployment: DeploymentMode = "light"
+    approval_mode: ApprovalMode = "fail"
     allowed_tools: tuple[str, ...] = ()
+    mcp_tools: tuple[str, ...] = ()
     skills: tuple[str, ...] = ()
     routines: tuple[BotRoutineSpec, ...] = ()
     limits: BotLimits = field(default_factory=BotLimits)
@@ -268,6 +278,7 @@ class BotManifest:
             "deployment": self.deployment,
             "exposure": self.exposure,
             "memory": self.memory,
+            "approval_mode": self.approval_mode,
             "can_read_main_memory": ns.can_read_main_memory,
             "can_write_main_memory": ns.can_write_main_memory,
             "workspace": str(self.workspace),
@@ -281,6 +292,7 @@ class BotManifest:
                 "max_turns_per_run": self.limits.max_turns_per_run,
             },
             "routines_count": len(self.routines),
+            "mcp_tools": list(self.mcp_tools),
             "skills": list(self.skills),
             "enabled": self.enabled,
             "group": self.group,
@@ -786,6 +798,22 @@ def _string_tuple(value: Any, field_name: str) -> tuple[str, ...]:
     return tuple(v.strip() for v in value if v.strip())
 
 
+def _parse_mcp_tools(value: Any) -> tuple[str, ...]:
+    """Validate and deduplicate ``mcp_tools`` (canonical ``mcp__<server>__<tool>`` names only)."""
+    items = _string_tuple(value, "mcp_tools")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not _MCP_TOOL_NAME_RE.fullmatch(item):
+            raise BotManifestError(
+                f"mcp_tools entries must be canonical MCP tool names (mcp__<server>__<tool>), got {item!r}"
+            )
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
 def _parse_model(raw: Any) -> BotModelSpec:
     if isinstance(raw, str) and raw.strip():
         return BotModelSpec(backend=raw.strip())
@@ -1079,6 +1107,7 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
         "deployment": manifest.deployment,
         "exposure": manifest.exposure,
         "memory": manifest.memory,
+        **({"approval_mode": manifest.approval_mode} if manifest.approval_mode != "fail" else {}),
         "enabled": manifest.enabled,
         "model": model_dict,
         "limits": {
@@ -1092,6 +1121,8 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
         doc["tags"] = list(manifest.tags)
     if manifest.allowed_tools:
         doc["allowed_tools"] = list(manifest.allowed_tools)
+    if manifest.mcp_tools:
+        doc["mcp_tools"] = list(manifest.mcp_tools)
     if manifest.skills:
         doc["skills"] = list(manifest.skills)
     if (
@@ -1199,12 +1230,18 @@ def parse_bot_manifest(
     exposure: ExposureMode = "internal" if exposure_raw == "internal" else "internet-facing"
 
     allowed_tools = _string_tuple(data.get("allowed_tools"), "allowed_tools")
+    mcp_tools = _parse_mcp_tools(data.get("mcp_tools"))
     skills = _parse_skills(data.get("skills"))
 
     # B-3 + Review #2 #5: internet-facing bots MUST use isolated memory, a restricted profile
     # (never full or owner profiles), and a non-empty explicit allowed_tools allowlist drawn
-    # strictly from INTERNET_FACING_SAFE_TOOLS.
+    # strictly from INTERNET_FACING_SAFE_TOOLS (and never MCP connector tools).
     if exposure == "internet-facing":
+        if mcp_tools:
+            raise BotManifestError(
+                "internet-facing bots may not declare mcp_tools "
+                "(MCP connector tools are restricted to internal bots)"
+            )
         if memory != "isolated":
             raise BotManifestError(
                 "internet-facing bots must use memory: isolated "
@@ -1232,6 +1269,18 @@ def parse_bot_manifest(
             f"deployment must be one of {sorted(_VALID_DEPLOYMENT_MODES)}, got {deployment_raw!r}"
         )
     deployment: DeploymentMode = "light" if deployment_raw == "light" else "heavy"
+
+    approval_mode_raw = str(data.get("approval_mode", "fail")).strip()
+    if approval_mode_raw not in _VALID_APPROVAL_MODES:
+        raise BotManifestError(
+            f"approval_mode must be one of {sorted(_VALID_APPROVAL_MODES)}, got {approval_mode_raw!r}"
+        )
+    approval_mode: ApprovalMode = "ask" if approval_mode_raw == "ask" else "fail"
+    if exposure == "internet-facing" and approval_mode != "fail":
+        raise BotManifestError(
+            "internet-facing bots must use approval_mode: fail "
+            "(unattended approval prompts are restricted to internal bots)"
+        )
 
     model = _parse_model(data.get("model"))
     if enforce_unattended_plan:
@@ -1300,7 +1349,9 @@ def parse_bot_manifest(
         memory=memory,
         exposure=exposure,
         deployment=deployment,
+        approval_mode=approval_mode,
         allowed_tools=allowed_tools,
+        mcp_tools=mcp_tools,
         skills=skills,
         routines=routines,
         limits=limits,
