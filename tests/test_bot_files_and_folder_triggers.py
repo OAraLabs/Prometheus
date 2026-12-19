@@ -218,19 +218,23 @@ def test_watch_folders_manifest_validation_and_widening(tmp_path: Path) -> None:
         )
 
     # Sensitive directories, symlinks, bad globs, and bad cooldowns refused fail-closed
+    from prometheus.security.path_guard import volume_folds_case
+
     symlink_dir = tmp_path / "sym_drop"
     os.symlink(drop_dir, symlink_dir)
-    for bad_entry in (
+    bad_entries: list[dict[str, Any]] = [
         {"id": "w1", "path": str(Path.home() / ".ssh"), "prompt": "hi"},
         {"id": "w1", "path": str(Path.home()), "prompt": "hi"},
-        {"id": "w1", "path": str(Path.home()).upper(), "prompt": "hi"},
         {"id": "w1", "path": "/System/Volumes/Data" + str(Path.home()), "prompt": "hi"},
         {"id": "w1", "path": str(symlink_dir), "prompt": "hi"},
         {"id": "w1", "path": str(drop_dir), "glob": "../secret*", "prompt": "hi"},
         {"id": "w1", "path": str(drop_dir), "glob": "sub/*.pdf", "prompt": "hi"},
         {"id": "w1", "path": str(drop_dir), "cooldown_seconds": 5, "prompt": "hi"},
         {"id": "w1", "path": str(drop_dir), "cooldown_seconds": True, "prompt": "hi"},
-    ):
+    ]
+    if volume_folds_case(Path.home()):
+        bad_entries.append({"id": "w1", "path": str(Path.home()).upper(), "prompt": "hi"})
+    for bad_entry in bad_entries:
         with pytest.raises(BotManifestError):
             parse_bot_manifest(
                 {
