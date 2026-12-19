@@ -308,6 +308,9 @@ def detect_power_widening(
     if old.memory == "isolated" and new.memory == "read_main":
         reasons.append("memory widened from isolated to read_main (grants read-only main memory access)")
 
+    if old.approval_mode != "ask" and new.approval_mode == "ask":
+        reasons.append("approval_mode widened from fail to ask (unattended runs will pause and push approval prompts)")
+
     old_tools = set(old.allowed_tools)
     new_tools = set(new.allowed_tools)
     if old_tools and not new_tools:
@@ -315,6 +318,26 @@ def detect_power_widening(
     elif old_tools and (new_tools - old_tools):
         added = ", ".join(sorted(new_tools - old_tools))
         reasons.append(f"allowed_tools widened with: {added}")
+
+    old_mcp = set(old.mcp_tools)
+    new_mcp = set(new.mcp_tools)
+    if old_mcp and not new_mcp:
+        from prometheus.config.profiles import _BUILTINS, ProfileStore
+
+        try:
+            resolved_prof = ProfileStore().get(new.profile)
+        except Exception:  # noqa: BLE001
+            resolved_prof = _BUILTINS.get(new.profile)
+        if resolved_prof is None or resolved_prof.tools is None:
+            reasons.append("mcp_tools widened from explicit allowlist to unrestricted")
+    elif new_mcp - old_mcp:
+        added_mcp = ", ".join(sorted(new_mcp - old_mcp))
+        reasons.append(f"mcp_tools widened with: {added_mcp}")
+
+    old_skills = {s.lower() for s in old.skills}
+    added_skills = sorted(s for s in new.skills if s.lower() not in old_skills)
+    if added_skills:
+        reasons.append(f"skills added: {', '.join(added_skills)}")
 
     removed_ec_tools = set(old.extra_critical.tools) - set(new.extra_critical.tools)
     if removed_ec_tools:
@@ -484,10 +507,13 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
         "deployment": existing.deployment,
         "exposure": existing.exposure,
         "memory": existing.memory,
+        "approval_mode": existing.approval_mode,
         "enabled": existing.enabled,
         "group": existing.group,
         "tags": list(existing.tags),
         "allowed_tools": list(existing.allowed_tools),
+        "mcp_tools": list(existing.mcp_tools),
+        "skills": list(existing.skills),
         "model": {
             "backend": existing.model.backend,
             "plan": existing.model.plan,
