@@ -979,3 +979,108 @@ async def test_webhook_replay_blocks_non_ascii_and_padded_timestamp_headers(tmp_
                 wait_for_completion=True,
             )
             assert st2 == 409
+
+
+@pytest.mark.asyncio
+async def test_delegation_refuses_internet_facing_target_and_target_never_runs(tmp_path: Path) -> None:
+    """Review #2 required test: an internal bot whose delegates_to lists an internet-facing bot
+    receives an error, the internet-facing target never runs, direct BotRunner.run_turn with
+    delegation_chain refuses it, and create_bot/update_bot reject saving it."""
+    bots_root = tmp_path / "bots"
+    # Create an internet-facing target bot on disk.
+    inet_dir = bots_root / "public-bot"
+    inet_ws = inet_dir / "workspace"
+    inet_ws.mkdir(parents=True, exist_ok=True)
+    inet_doc = _manifest_dict(
+        tmp_path,
+        bot_id="public-bot",
+        workspace=str(inet_ws),
+        exposure="internet-facing",
+        profile="minimal",
+        memory="isolated",
+        allowed_tools=["read_file"],
+    )
+    inet_manifest = parse_bot_manifest(inet_doc)
+    (inet_dir / "bot.yaml").write_text(serialize_manifest_yaml(inet_manifest), encoding="utf-8")
+
+    # Create an internal caller bot whose manifest on disk lists the internet-facing bot in delegates_to.
+    caller_dir = bots_root / "caller-bot"
+    caller_ws = caller_dir / "workspace"
+    caller_ws.mkdir(parents=True, exist_ok=True)
+    caller_doc = _manifest_dict(
+        tmp_path,
+        bot_id="caller-bot",
+        workspace=str(caller_ws),
+        exposure="internal",
+        delegates_to=["public-bot"],
+    )
+    caller_manifest = parse_bot_manifest(caller_doc)
+    (caller_dir / "bot.yaml").write_text(serialize_manifest_yaml(caller_manifest), encoding="utf-8")
+
+    reg = BotRegistry(bots_root)
+    reg.reload()
+
+    executed_bots: list[str] = []
+    tool_results: list[tuple[bool, str]] = []
+    runner_ref: list[BotRunner] = []
+
+    async def _exec(manifest, session_id, prompt, max_turns, soul_text):
+        executed_bots.append(manifest.id)
+        if manifest.id == "caller-bot":
+            tool = DelegateToBotTool(runner=runner_ref[0])
+            ctx = ToolExecutionContext(cwd=tmp_path, metadata={"session_id": session_id})
+            res = await tool.execute(DelegateToBotInput(target_bot_id="public-bot", task="hello"), ctx)
+            tool_results.append((res.is_error, res.output))
+        return BotTurnExecution(reply="done", model="local")
+
+    runner = BotRunner(registry=reg, spend_ledger=BotSpendLedger(), turn_executor=_exec)
+    runner_ref.append(runner)
+
+    # 1. Calling delegate_to_bot from caller-bot returns an error and public-bot NEVER runs.
+    await runner.run_turn("caller-bot", "run handoff", unattended=True)
+    assert executed_bots == ["caller-bot"]
+    assert len(tool_results) == 1
+    assert tool_results[0][0] is True
+    assert "internet-facing" in tool_results[0][1]
+
+    # 2. Direct BotRunner.run_turn with a delegation_chain ALSO refuses public-bot and never runs it.
+    with pytest.raises(BotManifestError, match="only 'internal' bots may be delegation targets"):
+        await runner.run_turn(
+            "public-bot",
+            "direct delegated call",
+            unattended=True,
+            delegation_chain=("caller-bot",),
+        )
+    assert executed_bots == ["caller-bot"]
+
+    # 3. Saving a bot via create_bot or update_bot targeting an internet-facing bot is refused.
+    with pytest.raises(BotManifestError, match="only 'internal' bots may be delegation targets"):
+        create_bot(
+            bots_root,
+            {
+                "id": "new-caller",
+                "name": "New Caller",
+                "soul": "Try delegating to public-bot.",
+                "profile": "coder",
+                "exposure": "internal",
+                "memory": "isolated",
+                "model": {"backend": "local"},
+                "delegates_to": ["public-bot"],
+            },
+        )
+
+    safe_bot = create_bot(
+        bots_root,
+        {
+            "id": "safe-caller",
+            "name": "Safe Caller",
+            "soul": "Starts clean.",
+            "profile": "coder",
+            "exposure": "internal",
+            "memory": "isolated",
+            "model": {"backend": "local"},
+        },
+    )
+    assert safe_bot.id == "safe-caller"
+    with pytest.raises(BotManifestError, match="only 'internal' bots may be delegation targets"):
+        update_bot(bots_root, "safe-caller", {"delegates_to": ["public-bot"]}, confirm=True)

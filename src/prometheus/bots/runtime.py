@@ -630,6 +630,11 @@ class BotRunGuard:
         """
         if not manifest.enabled:
             raise BotManifestError(f"bot {manifest.id!r} is disabled")
+        if delegation_chain and manifest.exposure != "internal":
+            raise BotManifestError(
+                f"bot {manifest.id!r} cannot receive delegated handoffs because its exposure is "
+                f"{manifest.exposure!r} (only 'internal' bots may be delegation targets)"
+            )
 
         # 1. Pause Everything stops every bot before start.
         _pause.check()

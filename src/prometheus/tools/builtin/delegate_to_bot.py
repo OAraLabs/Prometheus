@@ -156,13 +156,29 @@ class DelegateToBotTool(BaseTool):
                 ),
                 is_error=True,
             )
-        counter[0] += 1
-
         if self._runner is None:
             return ToolResult(
                 output="delegate_to_bot unavailable: bot runner is not wired.",
                 is_error=True,
             )
+
+        # Fail closed before consuming a run slot if target exists in the runner's registry
+        # with non-internal exposure (BotRunner.run_turn and BotRunGuard also re-check inside lock).
+        registry = getattr(self._runner, "registry", None)
+        getter = getattr(registry, "get", None)
+        if callable(getter):
+            target_manifest = getter(target_id)
+            if target_manifest is not None and getattr(target_manifest, "exposure", None) != "internal":
+                return ToolResult(
+                    output=(
+                        f"delegate_to_bot refused: target bot {target_id!r} has exposure "
+                        f"{getattr(target_manifest, 'exposure', None)!r} "
+                        "(only 'internal' bots may receive delegated handoffs)."
+                    ),
+                    is_error=True,
+                )
+
+        counter[0] += 1
 
         framed_prompt = _format_handoff_prompt(scope.bot_id, len(chain), task_text)
         try:

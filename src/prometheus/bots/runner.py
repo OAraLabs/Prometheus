@@ -1198,6 +1198,11 @@ class BotRunner:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
         manifest = self._resolve_manifest(bot_id)
+        if delegation_chain and manifest.exposure != "internal":
+            raise BotManifestError(
+                f"bot {manifest.id!r} cannot receive delegated handoffs because its exposure is "
+                f"{manifest.exposure!r} (only 'internal' bots may be delegation targets)"
+            )
         cfg = self._config_provider() or {}
         effective_unattended_pre = True if (routine_id or delegation_chain) else bool(unattended)
         if timeout_seconds is not None and timeout_seconds > 0:
@@ -1217,6 +1222,11 @@ class BotRunner:
         ):
             # Re-validate after acquiring per-bot lock in case bot was disabled/edited while waiting.
             manifest = self._resolve_manifest(bot_id)
+            if delegation_chain and manifest.exposure != "internal":
+                raise BotManifestError(
+                    f"bot {manifest.id!r} cannot receive delegated handoffs because its exposure is "
+                    f"{manifest.exposure!r} (only 'internal' bots may be delegation targets)"
+                )
             soul_text = resolve_bot_soul(manifest, bot_root=self._bot_root_for(manifest))
             run_id = uuid.uuid4().hex
             started_ts = float(now) if now is not None else time.time()

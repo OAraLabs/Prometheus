@@ -594,6 +594,36 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
     return base
 
 
+def _validate_delegation_targets_internal(
+    bots_dir: Path,
+    bots_root: Path,
+    delegates_to: tuple[str, ...],
+    *,
+    config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Refuse saving a bot whose ``delegates_to`` targets an existing non-internal bot."""
+    for target_id in delegates_to:
+        target_path = _find_existing_manifest_path(bots_dir, target_id)
+        if target_path is None:
+            continue
+        try:
+            target_manifest = load_bot_manifest(
+                target_path,
+                bots_dir=bots_root,
+                config=config,
+                env=env,
+                enforce_unattended_plan=False,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if target_manifest.exposure != "internal":
+            raise BotManifestError(
+                f"delegates_to target {target_id!r} has exposure {target_manifest.exposure!r}; "
+                "only 'internal' bots may be delegation targets"
+            )
+
+
 def create_bot(
     bots_dir: Path,
     payload: Mapping[str, Any],
@@ -637,6 +667,9 @@ def create_bot(
             config=config,
             env=env,
             enforce_unattended_plan=True,
+        )
+        _validate_delegation_targets_internal(
+            bots_dir, bots_root, manifest.delegates_to, config=config, env=env
         )
 
         if soul_file_text is None:
@@ -711,6 +744,9 @@ def update_bot(
             config=config,
             env=env,
             enforce_unattended_plan=True,
+        )
+        _validate_delegation_targets_internal(
+            bots_dir, bots_root, updated.delegates_to, config=config, env=env
         )
 
         new_soul_text: str | None
