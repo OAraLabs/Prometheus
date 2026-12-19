@@ -842,3 +842,257 @@ def test_oauth_start_route_rejects_non_string_client_credentials(tmp_path: Path,
     assert r3.status_code == 400 and "client_id" in r3.json()["error"]
 
 
+@pytest.mark.asyncio
+async def test_dynamic_client_reused_across_ports_and_signout_cleared_on_delete_or_invalid_client(tmp_path: Path):
+    """#1056 (RFC 8252 §7.3): reuse dynamically registered client across ephemeral loopback ports
+    and sign-out; clear on server delete / URL change / expired secret / invalid_client."""
+    reg_calls = 0
+    fail_token_with_invalid_client = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal reg_calls
+        url = str(request.url)
+        if url.endswith("/.well-known/oauth-protected-resource/mcp"):
+            return httpx.Response(
+                200,
+                json={"resource": "https://mcp.example.com/mcp", "authorization_servers": ["https://auth.example.com"]},
+            )
+        if url.endswith("/.well-known/oauth-authorization-server"):
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://auth.example.com",
+                    "authorization_endpoint": "https://auth.example.com/authorize",
+                    "token_endpoint": "https://auth.example.com/token",
+                    "registration_endpoint": "https://auth.example.com/register",
+                    "code_challenge_methods_supported": ["S256"],
+                },
+            )
+        if url == "https://auth.example.com/register":
+            reg_calls += 1
+            return httpx.Response(201, json={"client_id": f"dyn-client-{reg_calls}"})
+        if url == "https://auth.example.com/token":
+            if fail_token_with_invalid_client:
+                return httpx.Response(400, json={"error": "invalid_client"})
+            return httpx.Response(200, json={"access_token": f"tok-{reg_calls}", "expires_in": 3600})
+        return httpx.Response(404)
+
+    store = McpOAuthStore(tmp_path / "mcp_oauth.json")
+    mgr = McpOAuthManager(
+        store,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False),
+    )
+
+    # 1. First sign-in registers dyn-client-1 on port 41001.
+    s1 = await mgr.start("notion", "https://mcp.example.com/mcp", "http://127.0.0.1:41001/oauth/callback")
+    assert reg_calls == 1
+    assert parse_qs(urlparse(s1["authorize_url"]).query)["client_id"] == ["dyn-client-1"]
+    await mgr.complete("notion", "code-1", s1["state"])
+    assert store.public_status("notion")["status"] == "connected"
+
+    # 2. Sign-out with keep_client=True clears tokens (status=none, build_httpx_auth=None) but keeps dyn-client-1.
+    await mgr.revoke_with_provider("notion", keep_client=True)
+    assert store.public_status("notion")["status"] == "none"
+    assert mgr.build_httpx_auth("notion") is None
+
+    # 3. Second sign-in on a DIFFERENT ephemeral loopback port (41002) reuses dyn-client-1 (no new DCR call!).
+    s2 = await mgr.start("notion", "https://mcp.example.com/mcp", "http://127.0.0.1:41002/oauth/callback")
+    assert reg_calls == 1
+    assert parse_qs(urlparse(s2["authorize_url"]).query)["client_id"] == ["dyn-client-1"]
+
+    # 4. If provider rejects reused client with invalid_client, cache is evicted and next start registers fresh!
+    fail_token_with_invalid_client = True
+    with pytest.raises(McpOAuthError, match="invalid_client"):
+        await mgr.complete("notion", "code-2", s2["state"])
+    fail_token_with_invalid_client = False
+    s3 = await mgr.start("notion", "https://mcp.example.com/mcp", "http://127.0.0.1:41003/oauth/callback")
+    assert reg_calls == 2
+    assert parse_qs(urlparse(s3["authorize_url"]).query)["client_id"] == ["dyn-client-2"]
+    await mgr.complete("notion", "code-3", s3["state"])
+
+    # 5. Full revoke (server delete or URL change) clears cached registered_client too.
+    await mgr.revoke_with_provider("notion", keep_client=False)
+    assert store.get("notion") is None
+    s4 = await mgr.start("notion", "https://mcp.example.com/mcp", "http://127.0.0.1:41004/oauth/callback")
+    assert reg_calls == 3
+    assert parse_qs(urlparse(s4["authorize_url"]).query)["client_id"] == ["dyn-client-3"]
+
+
+@pytest.mark.asyncio
+async def test_rfc9207_iss_verification_in_oauth_complete(tmp_path: Path):
+    """#1057 (RFC 9207): verify callback `iss` when present and require it when AS advertises support."""
+    iss_supported = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/.well-known/oauth-protected-resource/mcp"):
+            return httpx.Response(
+                200,
+                json={"resource": "https://mcp.example.com/mcp", "authorization_servers": ["https://auth.example.com"]},
+            )
+        if url.endswith("/.well-known/oauth-authorization-server"):
+            meta: dict[str, Any] = {
+                "issuer": "https://auth.example.com",
+                "authorization_endpoint": "https://auth.example.com/authorize",
+                "token_endpoint": "https://auth.example.com/token",
+                "registration_endpoint": "https://auth.example.com/register",
+                "code_challenge_methods_supported": ["S256"],
+            }
+            if iss_supported:
+                meta["authorization_response_iss_parameter_supported"] = True
+            return httpx.Response(200, json=meta)
+        if url == "https://auth.example.com/register":
+            return httpx.Response(201, json={"client_id": "cid-iss"})
+        if url == "https://auth.example.com/token":
+            return httpx.Response(200, json={"access_token": "tok-ok", "expires_in": 3600})
+        return httpx.Response(404)
+
+    store = McpOAuthStore(tmp_path / "mcp_oauth.json")
+    mgr = McpOAuthManager(
+        store,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False),
+    )
+
+    # 1. When AS does NOT advertise iss support, omitting iss works; wrong iss is STILL refused (and burns state).
+    s1 = await mgr.start("svc", "https://mcp.example.com/mcp", "http://127.0.0.1:42001/oauth/callback")
+    with pytest.raises(McpOAuthError, match="issuer mismatch"):
+        await mgr.complete("svc", "code-1", s1["state"], iss="https://evil.example.com")
+    # State was consumed on mismatch so replaying with the real iss fails too.
+    with pytest.raises(McpOAuthError, match="unknown or expired OAuth state"):
+        await mgr.complete("svc", "code-1", s1["state"], iss="https://auth.example.com")
+
+    s2 = await mgr.start("svc", "https://mcp.example.com/mcp", "http://127.0.0.1:42002/oauth/callback")
+    status = await mgr.complete("svc", "code-2", s2["state"], iss="https://auth.example.com")
+    assert status["status"] == "connected"
+
+    # 2. When AS advertises authorization_response_iss_parameter_supported: true, missing iss is refused.
+    iss_supported = True
+    s3 = await mgr.start("svc", "https://mcp.example.com/mcp", "http://127.0.0.1:42003/oauth/callback")
+    with pytest.raises(McpOAuthError, match="missing required iss"):
+        await mgr.complete("svc", "code-3", s3["state"], iss=None)
+
+    s4 = await mgr.start("svc", "https://mcp.example.com/mcp", "http://127.0.0.1:42004/oauth/callback")
+    status4 = await mgr.complete("svc", "code-4", s4["state"], iss="https://auth.example.com")
+    assert status4["status"] == "connected"
+
+    # 3. Empty iss="" and lone UTF-16 surrogates must raise McpOAuthError (never UnicodeEncodeError / 500).
+    s5 = await mgr.start("svc", "https://mcp.example.com/mcp", "http://127.0.0.1:42005/oauth/callback")
+    with pytest.raises(McpOAuthError, match="issuer mismatch"):
+        await mgr.complete("svc", "code-5", s5["state"], iss="")
+
+    s6 = await mgr.start("svc", "https://mcp.example.com/mcp", "http://127.0.0.1:42006/oauth/callback")
+    with pytest.raises(McpOAuthError, match="issuer mismatch"):
+        await mgr.complete("svc", "code-6", s6["state"], iss="\ud800")
+
+
+@pytest.mark.asyncio
+async def test_dynamic_client_cache_invalidation_edge_cases(tmp_path: Path):
+    """Verify explicit client_id clears stale registered_client, expired client_secret_expires_at
+    forces fresh registration, redirect host/path mismatch misses cache, and second sign-out resets cache."""
+    reg_calls = 0
+    secret_exp_val: float | None = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal reg_calls
+        url = str(request.url)
+        if url.endswith("/.well-known/oauth-protected-resource/mcp"):
+            return httpx.Response(
+                200,
+                json={"resource": "https://mcp.example.com/mcp", "authorization_servers": ["https://auth.example.com"]},
+            )
+        if url.endswith("/.well-known/oauth-authorization-server"):
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://auth.example.com",
+                    "authorization_endpoint": "https://auth.example.com/authorize",
+                    "token_endpoint": "https://auth.example.com/token",
+                    "registration_endpoint": "https://auth.example.com/register",
+                    "code_challenge_methods_supported": ["S256"],
+                },
+            )
+        if url == "https://auth.example.com/register":
+            reg_calls += 1
+            body: dict[str, Any] = {"client_id": f"dyn-{reg_calls}", "client_secret": f"sec-{reg_calls}"}
+            if secret_exp_val is not None:
+                body["client_secret_expires_at"] = secret_exp_val
+            return httpx.Response(201, json=body)
+        if url == "https://auth.example.com/token":
+            return httpx.Response(200, json={"access_token": "acc-ok", "expires_in": 3600})
+        return httpx.Response(404)
+
+    store = McpOAuthStore(tmp_path / "mcp_oauth.json")
+    mgr = McpOAuthManager(
+        store,
+        http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False),
+    )
+
+    # 1. Expiring secret (within _FLOW_TTL_S) must not be reused.
+    secret_exp_val = time.time() + 120
+    await mgr.start("srv", "https://mcp.example.com/mcp", "http://127.0.0.1:43001/oauth/callback")
+    assert reg_calls == 1
+    secret_exp_val = None
+    s2 = await mgr.start("srv", "https://mcp.example.com/mcp", "http://127.0.0.1:43002/oauth/callback")
+    assert reg_calls == 2
+    assert parse_qs(urlparse(s2["authorize_url"]).query)["client_id"] == ["dyn-2"]
+
+    # 2. Different redirect_path misses cache and re-registers.
+    await mgr.start("srv", "https://mcp.example.com/mcp", "http://127.0.0.1:43003/other/cb")
+    assert reg_calls == 3
+
+    # 3. Switching to explicit client_id clears stale registered_client upon complete().
+    s_exp = await mgr.start(
+        "srv",
+        "https://mcp.example.com/mcp",
+        "http://127.0.0.1:43004/other/cb",
+        client_id="user-explicit-cid",
+    )
+    await mgr.complete("srv", "code-exp", s_exp["state"])
+    stored = store.get("srv")
+    assert stored is not None and "registered_client" not in stored
+
+    # 4. Calling sign-out twice when only a cached dynamic client remains resets the cached client.
+    s_dyn = await mgr.start("srv", "https://mcp.example.com/mcp", "http://127.0.0.1:43005/oauth/callback")
+    assert reg_calls == 4
+    await mgr.complete("srv", "code-dyn", s_dyn["state"])
+    await mgr.revoke_with_provider("srv", keep_client=True)
+    assert store.get("srv") is not None and "registered_client" in (store.get("srv") or {})
+    await mgr.revoke_with_provider("srv", keep_client=True)
+    assert store.get("srv") is None
+
+
+def test_oauth_complete_route_rejects_non_string_iss_and_delete_wipes_client(tmp_path: Path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from prometheus.web.server import create_app
+
+    monkeypatch.setattr("prometheus.config.paths.get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("prometheus.mcp.store.get_data_dir", lambda: tmp_path)
+    monkeypatch.setattr("prometheus.mcp.oauth.get_data_dir", lambda: tmp_path)
+
+    app = create_app({"web": {"api_token": "global-main-token"}})
+    store = McpOAuthStore(tmp_path / "mcp_oauth.json")
+    store.save_registered_client("gmail", {"client_id": "dyn-cached", "issuer": "https://accounts.google.com"})
+    client = TestClient(app)
+    hdrs = {"Authorization": "Bearer global-main-token"}
+    assert client.post(
+        "/api/mcp/servers",
+        json={"name": "gmail", "url": "https://gmailmcp.googleapis.com/mcp/v1", "transport": "streamable-http", "enabled": False},
+        headers=hdrs,
+    ).status_code == 200
+
+    # Non-string iss returns 400.
+    r_bad_iss = client.post(
+        "/api/mcp/servers/gmail/oauth/complete",
+        json={"code": "abc", "state": "xyz", "iss": ["https://accounts.google.com"]},
+        headers=hdrs,
+    )
+    assert r_bad_iss.status_code == 400 and "iss" in r_bad_iss.json()["error"]
+
+    # Deleting the server wipes the cached registered_client completely.
+    assert client.delete("/api/mcp/servers/gmail", headers=hdrs).status_code == 200
+    assert store.get("gmail") is None
+
+
+
+

@@ -43,6 +43,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -83,6 +84,14 @@ class McpOAuthError(RuntimeError):
 
 def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _compare_digest_utf8(a: str, b: str) -> bool:
+    """Constant-time UTF-8 string comparison; returns False on lone UTF-16 surrogates."""
+    try:
+        return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
 
 
 def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -488,6 +497,26 @@ class McpOAuthStore:
             all_records[server_name] = dict(record)
             self._save_unlocked(all_records)
 
+    def upsert_tokens(
+        self,
+        server_name: str,
+        record: dict[str, Any],
+        *,
+        keep_registered_client: bool,
+    ) -> None:
+        """Atomically persist token fields while optionally preserving ``registered_client``."""
+        with self._lock:
+            all_records = self._load_unlocked()
+            updated = dict(record)
+            if keep_registered_client:
+                existing = all_records.get(server_name)
+                if isinstance(existing, dict) and isinstance(existing.get("registered_client"), dict):
+                    updated["registered_client"] = dict(existing["registered_client"])
+            else:
+                updated.pop("registered_client", None)
+            all_records[server_name] = updated
+            self._save_unlocked(all_records)
+
     def delete(self, server_name: str) -> bool:
         with self._lock:
             all_records = self._load_unlocked()
@@ -496,6 +525,59 @@ class McpOAuthStore:
             del all_records[server_name]
             self._save_unlocked(all_records)
             return True
+
+    def clear_tokens_keep_client(self, server_name: str) -> bool:
+        """Clear stored tokens for ``server_name`` while preserving a cached dynamic client.
+
+        If no tokens are stored (only a cached ``registered_client`` remains), calling sign-out
+        again clears that cached client so users can reset a stale/wedged registration without
+        deleting the server.
+        """
+        with self._lock:
+            all_records = self._load_unlocked()
+            rec = all_records.get(server_name)
+            if not isinstance(rec, dict):
+                return False
+            had_tokens = bool(rec.get("access_token") or rec.get("refresh_token"))
+            cached_client = rec.get("registered_client")
+            if had_tokens and isinstance(cached_client, dict) and cached_client.get("client_id"):
+                all_records[server_name] = {"registered_client": dict(cached_client)}
+            else:
+                del all_records[server_name]
+            self._save_unlocked(all_records)
+            return had_tokens
+
+    def save_registered_client(self, server_name: str, client_record: dict[str, Any]) -> None:
+        """Persist a dynamically registered OAuth client without clobbering existing tokens."""
+        with self._lock:
+            all_records = self._load_unlocked()
+            existing = all_records.get(server_name)
+            updated = dict(existing) if isinstance(existing, dict) else {}
+            updated["registered_client"] = dict(client_record)
+            all_records[server_name] = updated
+            self._save_unlocked(all_records)
+
+    def clear_registered_client(self, server_name: str, *, expected_client_id: str | None = None) -> None:
+        """Remove the cached dynamic client registration (optionally only when client_id matches)."""
+        with self._lock:
+            all_records = self._load_unlocked()
+            rec = all_records.get(server_name)
+            if not isinstance(rec, dict) or "registered_client" not in rec:
+                return
+            cached = rec.get("registered_client")
+            if (
+                expected_client_id is not None
+                and isinstance(cached, dict)
+                and cached.get("client_id") != expected_client_id
+            ):
+                return
+            updated = dict(rec)
+            updated.pop("registered_client", None)
+            if updated.get("access_token") or updated.get("refresh_token"):
+                all_records[server_name] = updated
+            else:
+                all_records.pop(server_name, None)
+            self._save_unlocked(all_records)
 
     def public_status(self, server_name: str, *, now: float | None = None) -> dict[str, Any]:
         """Non-secret OAuth status safe to include in GET /api/mcp/servers."""
@@ -540,6 +622,9 @@ class _PendingFlow:
     scope: str | None
     created_at: float
     expires_at: float
+    require_iss: bool = False
+    reused_registered_client: bool = False
+    explicit_client_id: bool = False
 
 
 class McpOAuthManager:
@@ -725,7 +810,7 @@ class McpOAuthManager:
         registration_endpoint: str,
         redirect_uri: str,
         client_name: str,
-    ) -> tuple[str, str | None]:
+    ) -> tuple[str, str | None, float | None]:
         reg_url = validate_oauth_url(registration_endpoint, label="registration_endpoint")
         payload = {
             "client_name": client_name,
@@ -750,7 +835,70 @@ class McpOAuthManager:
         if client_secret is not None:
             if not isinstance(client_secret, str) or len(client_secret) > 1024 or _has_control_chars(client_secret):
                 client_secret = None
-        return client_id, client_secret
+        secret_expires_at: float | None = None
+        raw_secret_exp = body.get("client_secret_expires_at")
+        if (
+            isinstance(raw_secret_exp, (int, float))
+            and not isinstance(raw_secret_exp, bool)
+            and math.isfinite(raw_secret_exp)
+            and raw_secret_exp > 0
+        ):
+            secret_expires_at = float(raw_secret_exp)
+        return client_id, client_secret, secret_expires_at
+
+    def _find_reusable_client(
+        self,
+        server_name: str,
+        *,
+        server_url: str,
+        issuer: str,
+        registration_endpoint: str,
+        redirect_uri: str,
+        now: float,
+    ) -> tuple[str, str | None] | None:
+        """Return a cached dynamically registered ``(client_id, client_secret)`` if RFC 8252 §7.3 matches."""
+        rec = self._store.get(server_name)
+        if not isinstance(rec, dict):
+            return None
+        cached = rec.get("registered_client")
+        if not isinstance(cached, dict):
+            return None
+        if cached.get("server_url") != server_url:
+            return None
+        cached_issuer = cached.get("issuer")
+        if not isinstance(cached_issuer, str) or cached_issuer != issuer:
+            return None
+        if cached.get("registration_endpoint") != registration_endpoint:
+            return None
+        parsed_redir = urlparse(redirect_uri)
+        redir_host = (parsed_redir.hostname or "").strip().lower()
+        if (
+            cached.get("redirect_host") != redir_host
+            or cached.get("redirect_path") != parsed_redir.path
+            or cached.get("redirect_query", "") != parsed_redir.query
+        ):
+            return None
+        sec_exp = cached.get("client_secret_expires_at")
+        if (
+            isinstance(sec_exp, (int, float))
+            and not isinstance(sec_exp, bool)
+            and math.isfinite(sec_exp)
+            and sec_exp > 0
+        ):
+            if sec_exp <= now + _FLOW_TTL_S:
+                return None
+        raw_cid = cached.get("client_id")
+        if not isinstance(raw_cid, str):
+            return None
+        try:
+            cid = _validate_client_id(raw_cid, "cached client_id")
+        except McpOAuthError:
+            return None
+        raw_csec = cached.get("client_secret")
+        csec: str | None = None
+        if isinstance(raw_csec, str) and raw_csec and len(raw_csec) <= 1024 and not _has_control_chars(raw_csec):
+            csec = raw_csec
+        return cid, csec
 
     async def start(
         self,
@@ -791,6 +939,9 @@ class McpOAuthManager:
                 if scope_str is None:
                     raise McpOAuthError("scope contains invalid characters or exceeds length limit")
 
+        explicit_client_id = resolved_client_id is not None
+        reused_registered_client = False
+        now = time.time()
         async with self._client() as client:
             as_meta, resource, issuer, revocation_endpoint = await self._discover_metadata(client, clean_server_url)
             if not resolved_client_id:
@@ -799,12 +950,42 @@ class McpOAuthManager:
                     raise McpOAuthError(
                         "authorization server requires a pre-registered client_id (no dynamic client registration endpoint)"
                     )
-                resolved_client_id, resolved_client_secret = await self._register_client(
-                    client, reg_ep, clean_redirect, client_name
+                reg_url = validate_oauth_url(reg_ep, label="registration_endpoint")
+                reused = self._find_reusable_client(
+                    server_name,
+                    server_url=clean_server_url,
+                    issuer=issuer,
+                    registration_endpoint=reg_url,
+                    redirect_uri=clean_redirect,
+                    now=now,
                 )
+                if reused is not None:
+                    resolved_client_id, resolved_client_secret = reused
+                    reused_registered_client = True
+                else:
+                    resolved_client_id, resolved_client_secret, secret_exp = await self._register_client(
+                        client, reg_url, clean_redirect, client_name
+                    )
+                    parsed_redir = urlparse(clean_redirect)
+                    self._store.save_registered_client(
+                        server_name,
+                        {
+                            "client_id": resolved_client_id,
+                            "client_secret": resolved_client_secret,
+                            "issuer": issuer,
+                            "server_url": clean_server_url,
+                            "registration_endpoint": reg_url,
+                            "redirect_host": (parsed_redir.hostname or "").strip().lower(),
+                            "redirect_path": parsed_redir.path,
+                            "redirect_query": parsed_redir.query,
+                            "client_secret_expires_at": secret_exp,
+                            "registered_at": now,
+                        },
+                    )
 
         verifier, challenge = _pkce_pair()
         state = secrets.token_urlsafe(32)
+        require_iss = as_meta.get("authorization_response_iss_parameter_supported") is True
 
         auth_params: dict[str, str] = {
             "response_type": "code",
@@ -843,6 +1024,9 @@ class McpOAuthManager:
             scope=scope_str,
             created_at=now,
             expires_at=now + _FLOW_TTL_S,
+            require_iss=require_iss,
+            reused_registered_client=reused_registered_client,
+            explicit_client_id=explicit_client_id,
         )
 
         return {
@@ -859,7 +1043,7 @@ class McpOAuthManager:
         now = time.time()
         matched_key: str | None = None
         for key in list(self._pending):
-            if hmac.compare_digest(key, state):
+            if _compare_digest_utf8(key, state):
                 matched_key = key
                 break
         if matched_key is None:
@@ -885,6 +1069,7 @@ class McpOAuthManager:
         server_url: str,
         fallback_refresh: str | None = None,
         fallback_scope: str | None = None,
+        keep_registered_client: bool = True,
     ) -> dict[str, Any]:
         access_token = body.get("access_token")
         if not isinstance(access_token, str) or not access_token.strip() or _has_control_chars(access_token):
@@ -916,14 +1101,40 @@ class McpOAuthManager:
             "server_url": server_url,
             "updated_at": time.time(),
         }
-        self._store.upsert(server_name, record)
+        self._store.upsert_tokens(
+            server_name,
+            record,
+            keep_registered_client=keep_registered_client,
+        )
         return record
 
-    async def complete(self, server_name: str, code: str, state: str) -> dict[str, Any]:
-        """Verify state, exchange authorization code + PKCE verifier, and persist tokens."""
+    async def complete(
+        self,
+        server_name: str,
+        code: str,
+        state: str,
+        *,
+        iss: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify state & RFC 9207 iss, exchange authorization code + PKCE verifier, and persist tokens."""
         if not isinstance(code, str) or not code.strip() or len(code) > 2048 or _has_control_chars(code):
             raise McpOAuthError("missing or invalid OAuth authorization code")
         flow = self._pop_pending_flow(server_name, state)
+
+        # RFC 9207 §2.4: when `iss` is present in the callback (or advertised as supported by AS metadata),
+        # compare exact string equality against the stored issuer identifier to defeat AS mix-up attacks.
+        if iss is not None:
+            if (
+                not isinstance(iss, str)
+                or not iss
+                or len(iss) > 2048
+                or _has_control_chars(iss)
+                or not _compare_digest_utf8(iss, flow.issuer)
+            ):
+                raise McpOAuthError("OAuth callback issuer mismatch (RFC 9207)")
+        elif flow.require_iss:
+            raise McpOAuthError("OAuth callback missing required iss parameter (RFC 9207)")
+
         token_url = validate_oauth_url(flow.token_endpoint, label="token_endpoint")
 
         form: dict[str, str] = {
@@ -948,13 +1159,23 @@ class McpOAuthManager:
                     status_code = resp.status_code
                     if status_code != 200:
                         err_code = ""
+                        raw_err_val = ""
                         try:
                             err_body = await _read_json_bounded(resp, "token error")
                             raw_err = err_body.get("error")
                             if isinstance(raw_err, str) and raw_err and not _has_control_chars(raw_err):
+                                raw_err_val = raw_err.strip().lower()
                                 err_code = f" ({raw_err[:64]})"
                         except McpOAuthError:
                             pass
+                        # If a dynamic client was rejected (e.g. rotated or provider rejects
+                        # RFC 8252 §7.3 dynamic loopback port), drop the cache so next sign-in registers fresh.
+                        if not flow.explicit_client_id and raw_err_val in (
+                            "invalid_client",
+                            "unauthorized_client",
+                            "invalid_redirect_uri",
+                        ):
+                            self._store.clear_registered_client(server_name, expected_client_id=flow.client_id)
                         raise McpOAuthError(f"OAuth token exchange refused (HTTP {status_code}{err_code})")
                     body = await _read_json_bounded(resp, "token response")
             except httpx.HTTPError as exc:
@@ -971,13 +1192,23 @@ class McpOAuthManager:
             resource=flow.resource,
             server_url=flow.server_url,
             fallback_scope=flow.scope,
+            keep_registered_client=not flow.explicit_client_id,
         )
         return self._store.public_status(server_name)
 
-    async def revoke_with_provider(self, server_name: str) -> dict[str, Any]:
+    async def revoke_with_provider(
+        self,
+        server_name: str,
+        *,
+        keep_client: bool = False,
+    ) -> dict[str, Any]:
         """Remove local OAuth tokens and attempt RFC 7009 revocation at the provider when advertised."""
         rec = self._store.get(server_name)
-        removed = self.revoke(server_name)
+        if keep_client:
+            self.cancel_pending(server_name)
+            removed = self._store.clear_tokens_keep_client(server_name)
+        else:
+            removed = self.revoke(server_name)
         remote_revoked = False
 
         rev_ep = rec.get("revocation_endpoint") if isinstance(rec, dict) else None
@@ -1111,7 +1342,8 @@ class McpOAuthManager:
 
     def build_httpx_auth(self, server_name: str) -> httpx.Auth | None:
         """Build an httpx.Auth injecting stored OAuth Bearer tokens + single-retry refresh."""
-        if self._store.get(server_name) is None:
+        rec = self._store.get(server_name)
+        if not isinstance(rec, dict) or not rec.get("access_token"):
             return None
         return _McpOAuthHttpxAuth(self, server_name)
 
