@@ -112,26 +112,7 @@ class AuditLogger:
     _ANSI_KEY = (r'(?:(?:\x1b|\\[xX]1[bB]|\\033|\\e|\\u001[bB])\[[\d;?]*[A-Za-z]'   # with its ESC, any final letter
                  r'|\[[\d;]*m)') + _KEY                                              # ESC already stripped: SGR only
 
-    _PEM_HEAD = r'-----BEGIN[A-Z0-9 ]* PRIVATE KEY(?: BLOCK)?-----'
-    _PEM_TAIL = r'-----END[A-Z0-9 ]* PRIVATE KEY(?: BLOCK)?-----'
-    # Consent-safe PEM matcher: matches only genuine PEM headers, base64 body lines,
-    # and PEM metadata headers (e.g. Proc-Type/DEK-Info), plus optional END line —
-    # never arbitrary shell syntax such as `; rm -rf ~` placed between fake markers.
-    _PEM_SAFE = (
-        _PEM_HEAD
-        + r'(?:[\r\n \t\u23ce]+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z-]+:[ \t]*[A-Za-z0-9,._-]+))*'
-        + r'(?:[\r\n \t\u23ce]*' + _PEM_TAIL + r')?'
-    )
-    _AWS_KEY_ID = r'(?<![A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}(?![A-Za-z0-9])'
-    _TELEGRAM_BOT_PREFIXED = r'\b(bot)(\d{5,}:[A-Za-z0-9_-]{20,})\b'
-    _TELEGRAM_BOT_BARE = r'\b\d{5,}:(?![0-9a-f]{30,}\b)[A-Za-z0-9_-]{30,}\b'
-
     _NAME_REDACT_PATTERNS: list[tuple[re.Pattern, str]] = [
-        (re.compile(_PEM_HEAD + r'[\s\S]*?' + _PEM_TAIL), '***'),
-        (re.compile(_PEM_SAFE), '***'),
-        (re.compile(_TELEGRAM_BOT_PREFIXED), r'\1***'),
-        (re.compile(_TELEGRAM_BOT_BARE), '***'),
-        (re.compile(_AWS_KEY_ID), '***'),
         (re.compile(r'(api[_-]?key|token|secret|password|auth)["\']?\s*[:=]\s*["\']?[\w\-]+', re.I), r'\1=***'),
         (re.compile(r'Bearer\s+[\w\-\.]+', re.I), 'Bearer ***'),
         # A key starts a word. Without the left boundary `ask-test.txt` matched as `a` + `sk-test` and was stored
@@ -355,10 +336,6 @@ class AuditLogger:
     _CONSENT_KEY = re.compile(
         r'(?:(?:\x1b|\\[xX]1[bB]|\\033|\\e|\\u001[bB])\[[\d;?]*[A-Za-z]|\[[\d;]*m|' + _KEY_LEFT + r')'
         r'(?:sk-|pk-|xox[bpas]-|ghp_|gho_)[\w\-]{20,}')
-    _CONSENT_PEM = re.compile(_PEM_SAFE)
-    _CONSENT_AWS_KEY_ID = re.compile(_AWS_KEY_ID)
-    _CONSENT_TELEGRAM_PREFIXED = re.compile(_TELEGRAM_BOT_PREFIXED)
-    _CONSENT_TELEGRAM_BARE = re.compile(_TELEGRAM_BOT_BARE)
     _CONSENT_NAME_ONLY = re.compile(r'[\w.\-]*?(?:' + _CN_KEYWORD + r')', re.I)
     _CONSENT_VALUE_RUN = re.compile(_CN_VALUE)
 
@@ -394,10 +371,6 @@ class AuditLogger:
             value = m.group(0)[len(m.group(1)) + 1:]
             return m.group(0) if m.group(1) in refs or not cls._consent_secret_like(value) else f"{m.group(1)}=***"
 
-        text = cls._CONSENT_PEM.sub('***', text)
-        text = cls._CONSENT_TELEGRAM_PREFIXED.sub(r'\1***', text)
-        text = cls._CONSENT_TELEGRAM_BARE.sub('***', text)
-        text = cls._CONSENT_AWS_KEY_ID.sub('***', text)
         text = cls._CONSENT_NAME.sub(name_sub, text)
         def quoted_sub(m: re.Match) -> str:
             if m.group(2) in refs or not cls._consent_secret_like(m.group("val")):

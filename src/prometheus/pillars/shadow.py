@@ -1078,6 +1078,37 @@ def _redact_shadow_text(text: str, *, limit: int | None = _MAX_SHADOW_TEXT_CHARS
 
 
 _SHADOW_SLICE_SEP = "\n…\n"
+_SHADOW_TOOL_WINDOW_CAP = 2048
+_PEM_BEGIN_MARKER = "-----BEGIN"
+_PEM_END_MARKER = "-----END"
+_PEM_KEY_LABEL = "PRIVATE " + "KEY"
+_PEM_SYNTH_HEADER = f"{_PEM_BEGIN_MARKER} {_PEM_KEY_LABEL}-----\n"
+
+
+def _starts_inside_pem_private_key(raw: str, pos: int) -> bool:
+    """True when offset *pos* in *raw* falls inside an unclosed PEM private-key block."""
+    if pos <= 0:
+        return False
+    begin = raw.rfind(_PEM_BEGIN_MARKER, 0, pos)
+    if begin == -1:
+        return False
+    line_end = raw.find("\n", begin, min(len(raw), begin + 120))
+    header = raw[begin : line_end if line_end != -1 else min(len(raw), begin + 120)]
+    if "PRIVATE KEY" not in header:
+        return False
+    return raw.find(_PEM_END_MARKER, begin, pos) == -1
+
+
+def _redact_shadow_window(raw: str, start: int, end: int) -> str:
+    """Redact ``raw[start:end]`` via :func:`_redact_shadow_text`, closing any orphaned PEM body."""
+    if _starts_inside_pem_private_key(raw, start):
+        # Snap back to the start of the current base64 line (at most 128 chars) and prepend
+        # a synthetic PEM header so redact_secrets scrubs every orphaned PEM body line.
+        nl = raw.rfind("\n", max(0, start - 128), start)
+        if nl != -1:
+            start = nl + 1
+        return _redact_shadow_text(_PEM_SYNTH_HEADER + raw[start:end], limit=None)
+    return _redact_shadow_text(raw[start:end], limit=None)
 
 
 def _redact_shadow_tool_output(text: str, *, limit: int = _MAX_SHADOW_TEXT_CHARS) -> str:
@@ -1086,9 +1117,10 @@ def _redact_shadow_tool_output(text: str, *, limit: int = _MAX_SHADOW_TEXT_CHARS
     Prompt injections buried in the middle of long tool outputs (e.g. fetched
     pages, file dumps, or CLI logs) are invisible to head-only slicing. Every
     retained region — head, middle, and tail — passes through
-    :func:`_redact_shadow_text` (the approval-card secret redactor) before final
+    :func:`_redact_shadow_text` (including ``redact_secrets``) before final
     slicing so secrets anywhere in the kept regions, including near slice
-    boundaries, are scrubbed while the returned string never exceeds *limit*.
+    boundaries or inside multi-KB PEM private keys, are scrubbed while the
+    returned string never exceeds *limit* and regex work stays O(1) bounded.
     """
     raw = str(text or "")
     if not raw or limit <= 0:
@@ -1101,7 +1133,7 @@ def _redact_shadow_tool_output(text: str, *, limit: int = _MAX_SHADOW_TEXT_CHARS
     mid_n = usable // 3
     tail_n = usable - head_n - mid_n
 
-    if len(raw) <= 2 * _SHADOW_REDACT_CAP:
+    if len(raw) <= 3 * _SHADOW_TOOL_WINDOW_CAP:
         scrubbed = _redact_shadow_text(raw, limit=None)
         if len(scrubbed) <= limit:
             return scrubbed
@@ -1111,17 +1143,16 @@ def _redact_shadow_tool_output(text: str, *, limit: int = _MAX_SHADOW_TEXT_CHARS
         tail = scrubbed[-tail_n:]
         return f"{head}{_SHADOW_SLICE_SEP}{mid}{_SHADOW_SLICE_SEP}{tail}"
 
-    # Very long output (> 2 * _SHADOW_REDACT_CAP): bound each window to
-    # _SHADOW_REDACT_CAP (keeping wide padding around the kept slice so
-    # multi-line secrets such as PEM blocks are redacted intact) and run every
-    # window — head, middle, and tail — through _redact_shadow_text.
-    head_red = _redact_shadow_text(raw[:_SHADOW_REDACT_CAP], limit=None)
-    mid_raw_start = max(0, (len(raw) - _SHADOW_REDACT_CAP) // 2)
-    mid_red = _redact_shadow_text(
-        raw[mid_raw_start : mid_raw_start + _SHADOW_REDACT_CAP],
-        limit=None,
-    )
-    tail_red = _redact_shadow_text(raw[-_SHADOW_REDACT_CAP:], limit=None)
+    # Long output (> 3 * _SHADOW_TOOL_WINDOW_CAP): bound each of the three windows
+    # to _SHADOW_TOOL_WINDOW_CAP (leaving ~700 chars of padding on each side of the
+    # ~664-char kept slice and closing any orphaned multi-KB PEM private-key body)
+    # so redaction stays strictly O(1) bounded even on 100 KB+ tool outputs.
+    win_cap = max(_SHADOW_TOOL_WINDOW_CAP, max(head_n, mid_n, tail_n) + 512)
+    head_red = _redact_shadow_window(raw, 0, min(len(raw), win_cap))
+    mid_raw_start = max(0, (len(raw) - win_cap) // 2)
+    mid_red = _redact_shadow_window(raw, mid_raw_start, min(len(raw), mid_raw_start + win_cap))
+    tail_raw_start = max(0, len(raw) - win_cap)
+    tail_red = _redact_shadow_window(raw, tail_raw_start, len(raw))
 
     head = head_red[:head_n]
     mid_start = max(0, (len(mid_red) - mid_n) // 2)
@@ -1265,7 +1296,9 @@ def pre_tool_guard_request(
     ``_MAX_SHADOW_TEXT_CHARS`` (with head+middle+tail trimming for
     ``prior_tool_outputs`` so buried middle slices are both retained and
     redacted) before leaving the daemon. Telemetry rows written by
-    ``_Recorder`` remain strictly content-free.
+    ``_Recorder`` remain strictly content-free. ``_history_redacted=True`` is
+    reserved for callers passing output already redacted by
+    :func:`extract_prior_tool_outputs`.
     """
     suppress = bool(ephemeral) or not bool(allow_content)
     if suppress:
