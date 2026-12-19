@@ -19,10 +19,14 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import ipaddress
+import re
+import socket
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
+from urllib.parse import urlsplit
 
 #: The name of the tool whose ``execute`` is running, or None.
 TOOL_EXECUTION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -279,6 +283,226 @@ RUN_BOT_SKILLS: contextvars.ContextVar[frozenset[str] | None] = contextvars.Cont
     default=None,
 )
 
+MAX_BOT_BROWSER_DOMAINS = 32
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_NUMERIC_OR_HEX_LABEL_RE = re.compile(r"^(?:\d+|0x[0-9a-f]+)$", re.IGNORECASE)
+_CGNAT_NET_V4 = ipaddress.ip_network("100.64.0.0/10")
+_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".localdomain")
+
+
+def is_private_or_local_ip(ip_str: str) -> bool:
+    """True iff *ip_str* is loopback, private, link-local, site-local, CGNAT/Tailscale, transition, or non-global."""
+    try:
+        ip = ipaddress.ip_address(ip_str.strip().strip("[]"))
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        else:
+            if getattr(ip, "is_site_local", False):
+                return True
+            if ip.sixtofour is not None and is_private_or_local_ip(str(ip.sixtofour)):
+                return True
+            if ip.teredo is not None:
+                server_v4, client_v4 = ip.teredo
+                if is_private_or_local_ip(str(server_v4)) or is_private_or_local_ip(str(client_v4)):
+                    return True
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    ):
+        return True
+    if ip.version == 4 and ip in _CGNAT_NET_V4:
+        return True
+    return False
+
+
+def is_private_or_local_host(host: str) -> bool:
+    """True iff *host* names localhost, an internal suffix, or a private/local/numeric IP address."""
+    clean = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not clean:
+        return True
+    if clean in ("localhost", "localhost.localdomain") or clean.endswith(_LOCAL_SUFFIXES):
+        return True
+    try:
+        ipaddress.ip_address(clean)
+        return is_private_or_local_ip(clean)
+    except ValueError:
+        pass
+    # Catch legacy / mixed decimal+octal+hex IPv4 forms (e.g. 127.0.0.0x1, 127.1, 0x7f000001, 2130706433).
+    try:
+        packed = socket.inet_aton(clean)
+        return is_private_or_local_ip(socket.inet_ntoa(packed))
+    except OSError:
+        pass
+    labels = clean.split(".")
+    if (
+        clean.isdigit()
+        or clean.startswith("0x")
+        or (labels and _NUMERIC_OR_HEX_LABEL_RE.fullmatch(labels[-1]) is not None)
+        or all(_NUMERIC_OR_HEX_LABEL_RE.fullmatch(lbl) is not None for lbl in labels)
+    ):
+        return True
+    return False
+
+
+def normalize_browser_domain(raw: str) -> str | None:
+    """Validate and normalize one bot browser ``allowed_domains`` entry, or return ``None`` if unsafe.
+
+    Accepts bare public DNS hostnames (``github.com``) or single leading wildcards
+    (``*.linear.app``). Refuses schemes, ports, paths, IPs (including mixed/hex/octal
+    IPv4 encodings), localhost/internal suffixes, bare TLDs, and control/whitespace characters.
+    """
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    if not s or len(s) > 253:
+        return None
+    if any(ord(ch) <= 32 or ch in "/\\:@?#%[]" for ch in s):
+        return None
+    wildcard = s.startswith("*.")
+    base = s[2:] if wildcard else s
+    if "*" in base or not base or base.startswith(".") or base.endswith(".") or ".." in base:
+        return None
+    labels = base.split(".")
+    if len(labels) < 2:
+        return None
+    if any(not _DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return None
+    if _NUMERIC_OR_HEX_LABEL_RE.fullmatch(labels[-1]) is not None:
+        return None
+    if all(_NUMERIC_OR_HEX_LABEL_RE.fullmatch(lbl) is not None for lbl in labels):
+        return None
+    try:
+        socket.inet_aton(base)
+        return None
+    except OSError:
+        pass
+    if is_private_or_local_host(base):
+        return None
+    return f"*.{base}" if wildcard else base
+
+
+def bot_browser_url_allowed(
+    url: str,
+    allowed_domains: tuple[str, ...],
+) -> tuple[bool, str | None]:
+    """Check whether *url* may be navigated inside a domain-fenced bot browser.
+
+    Requires ``https://`` only, refuses userinfo/control chars/localhost/private IPs,
+    and requires the hostname to match an entry in *allowed_domains* (exact host or
+    dot-boundary ``*.domain.tld``).
+    """
+    if not isinstance(url, str):
+        return False, "Blocked: browser URL must be a string."
+    clean = url.strip()
+    if not clean or any(ord(ch) < 32 for ch in clean):
+        return False, "Blocked: browser URL is empty or contains control characters."
+    if "\\" in clean:
+        return False, "Blocked: browser URL may not contain backslashes."
+    try:
+        parsed = urlsplit(clean)
+    except ValueError:
+        return False, "Blocked: browser URL is malformed."
+    if parsed.scheme.lower() != "https":
+        return False, f"Blocked: bot browser requires https:// URLs (got {parsed.scheme or 'no scheme'})."
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False, "Blocked: bot browser URLs may not contain userinfo credentials."
+    if "\\" in parsed.netloc:
+        return False, "Blocked: browser URL authority may not contain backslashes."
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False, "Blocked: browser URL has an invalid port."
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or ".." in host or host.startswith("."):
+        return False, "Blocked: browser URL is missing a valid hostname."
+    labels = host.split(".")
+    if len(labels) < 2 or any(not _DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False, "Blocked: browser URL hostname must be a valid public DNS name."
+    if is_private_or_local_host(host):
+        return False, "Blocked: bot browser cannot access localhost, private, or internal addresses."
+    if not allowed_domains:
+        return False, "Blocked: bot browser has no allowed_domains configured."
+    for pat in allowed_domains:
+        p = pat.strip().lower()
+        if not p:
+            continue
+        if p.startswith("*."):
+            base = p[2:]
+            if host == base or host.endswith("." + base):
+                return True, None
+        elif host == p:
+            return True, None
+    return False, f"Blocked: {host!r} is outside this bot's allowed_domains fence."
+
+
+@dataclass(frozen=True)
+class BotBrowserScope:
+    """Runtime browser domain-fence and isolated persistent-profile descriptor for an active bot run."""
+
+    bot_id: str
+    enabled: bool = False
+    persistent: bool = False
+    profile_dir: Path | None = None
+    allowed_domains: tuple[str, ...] = ()
+    workspace: Path | None = None
+
+    def safe_profile_dir(self) -> Path | None:
+        """Return the validated, symlink-free ``browser-profile`` path outside workspace, or ``None``."""
+        if not self.enabled or not self.persistent or self.profile_dir is None:
+            return None
+        from prometheus.config.paths import config_dir_path, data_dir_path
+
+        _os_symlinks = frozenset({"/var", "/tmp", "/etc"})
+        try:
+            raw = Path(self.profile_dir).expanduser()
+            if raw.name != "browser-profile":
+                return None
+            cur = raw
+            while cur != cur.parent:
+                if cur.is_symlink() and str(cur) not in _os_symlinks:
+                    return None
+                cur = cur.parent
+            resolved = raw.resolve()
+            home = Path.home().resolve()
+            prom = (home / ".prometheus").resolve()
+            cfg = config_dir_path().expanduser().resolve()
+            data = data_dir_path().expanduser().resolve()
+            if resolved in (Path("/"), home, prom, cfg, data):
+                return None
+            if self.workspace is not None:
+                ws_res = Path(self.workspace).expanduser().resolve()
+                res_lc = str(resolved).lower()
+                ws_lc = str(ws_res).lower()
+                if (
+                    resolved == ws_res
+                    or resolved.is_relative_to(ws_res)
+                    or ws_res.is_relative_to(resolved)
+                    or res_lc == ws_lc
+                    or res_lc.startswith(ws_lc + "/")
+                    or ws_lc.startswith(res_lc + "/")
+                ):
+                    return None
+            if resolved.parent.name != self.bot_id or resolved.parent.parent.name != "bots":
+                return None
+            return resolved
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+
+#: Active bot browser scope for the current run, or ``None`` outside a guarded bot run.
+RUN_BOT_BROWSER_SCOPE: contextvars.ContextVar[BotBrowserScope | None] = contextvars.ContextVar(
+    "prometheus_run_bot_browser_scope",
+    default=None,
+)
+
 #: True when the current run is unattended (scheduled bot routine, manual unattended bot run).
 #: Unattended runs fail closed on any APPROVE decision (no approval queue entry, no wait, no lock
 #: held, never minting standing grants) and restrict MCP tools strictly to ``unattended_safe_tools``.
@@ -461,6 +685,19 @@ def bot_skill_permitted(skill_name: str, *, file_stem: str | None = None) -> boo
     return False
 
 
+def active_bot_browser_scope() -> BotBrowserScope | None:
+    """Return the active bot's validated :class:`BotBrowserScope`, or ``None`` (fail-closed)."""
+    if not is_bot_run_context():
+        return None
+    bid = active_bot_id()
+    if bid is None:
+        return None
+    scope = RUN_BOT_BROWSER_SCOPE.get()
+    if scope is not None and scope.bot_id == bid:
+        return scope
+    return None
+
+
 @contextlib.contextmanager
 def bot_run_context(
     bot_id: str,
@@ -470,8 +707,9 @@ def bot_run_context(
     unattended: bool = False,
     unattended_ask: bool = False,
     allowed_skills: Iterable[str] | None = None,
+    browser_scope: BotBrowserScope | None = None,
 ) -> Iterator[None]:
-    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, *unattended*, and *allowed_skills*."""
+    """Scope the enclosed block to *bot_id*, additive *extra_critical*, *memory_scope*, *unattended*, *allowed_skills*, and *browser_scope*."""
     from prometheus.memory.session_kind import BOT_ID_PATTERN
 
     if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id.strip()):
@@ -480,6 +718,10 @@ def bot_run_context(
     if memory_scope is not None and memory_scope.bot_id != clean_bot_id:
         raise ValueError(
             f"memory_scope.bot_id ({memory_scope.bot_id!r}) does not match bot_id ({clean_bot_id!r})"
+        )
+    if browser_scope is not None and browser_scope.bot_id != clean_bot_id:
+        raise ValueError(
+            f"browser_scope.bot_id ({browser_scope.bot_id!r}) does not match bot_id ({clean_bot_id!r})"
         )
     norm_skills = frozenset(
         s.strip().lower() for s in (allowed_skills or ()) if isinstance(s, str) and s.strip()
@@ -490,9 +732,14 @@ def bot_run_context(
     unatt_tok = RUN_UNATTENDED.set(bool(unattended))
     unatt_ask_tok = RUN_UNATTENDED_ASK.set(bool(unattended and unattended_ask))
     skills_tok = RUN_BOT_SKILLS.set(norm_skills)
+    browser_tok = RUN_BOT_BROWSER_SCOPE.set(browser_scope)
     try:
         yield
     finally:
+        try:
+            RUN_BOT_BROWSER_SCOPE.reset(browser_tok)
+        except ValueError:
+            RUN_BOT_BROWSER_SCOPE.set(None)
         try:
             RUN_BOT_SKILLS.reset(skills_tok)
         except ValueError:

@@ -646,6 +646,7 @@ class BotRunGuard:
         effective_unattended_ask = bool(
             unattended and manifest.approval_mode == "ask" and manifest.exposure == "internal"
         )
+        browser_scope = manifest.browser_scope()
 
         async def _scoped() -> T:
             session_tok = RUN_SESSION.set(sid)
@@ -657,6 +658,7 @@ class BotRunGuard:
                     unattended=unattended,
                     unattended_ask=effective_unattended_ask,
                     allowed_skills=manifest.skills,
+                    browser_scope=browser_scope,
                 ):
                     return await coro_factory(sid, effective_max_turns)
             finally:

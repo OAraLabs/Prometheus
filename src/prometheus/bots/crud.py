@@ -339,6 +339,14 @@ def detect_power_widening(
     if added_skills:
         reasons.append(f"skills added: {', '.join(added_skills)}")
 
+    if not old.browser.enabled and new.browser.enabled:
+        reasons.append("browser automation enabled for this bot")
+    if not old.browser.persistent and new.browser.persistent:
+        reasons.append("persistent browser profile enabled for this bot")
+    added_domains = sorted(set(new.browser.allowed_domains) - set(old.browser.allowed_domains))
+    if added_domains:
+        reasons.append(f"browser allowed_domains widened with: {', '.join(added_domains)}")
+
     removed_ec_tools = set(old.extra_critical.tools) - set(new.extra_critical.tools)
     if removed_ec_tools:
         reasons.append(f"extra_critical.tools removed: {', '.join(sorted(removed_ec_tools))}")
@@ -514,6 +522,11 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
         "allowed_tools": list(existing.allowed_tools),
         "mcp_tools": list(existing.mcp_tools),
         "skills": list(existing.skills),
+        "browser": {
+            "enabled": existing.browser.enabled,
+            "persistent": existing.browser.persistent,
+            "allowed_domains": list(existing.browser.allowed_domains),
+        },
         "model": {
             "backend": existing.model.backend,
             "plan": existing.model.plan,

@@ -539,6 +539,8 @@ def _build_bot_profile(
     exclude = set(_BOT_FORBIDDEN_TOOLS)
     if base_profile is not None and getattr(base_profile, "exclude_tools", None):
         exclude.update(base_profile.exclude_tools)
+    if not manifest.browser.enabled or manifest.exposure == "internet-facing":
+        exclude.add("browser")
     # Apply unattended_safe_tools fail-closed on EVERY bot path.
     kept_mcp_names, dropped_mcp_names = _classify_mcp_tools_for_bot(
         base_ctx, mcp_server_configs or {}
@@ -605,6 +607,14 @@ def _build_bot_profile(
             effective_tools = [
                 t for t in effective_tools if t in INTERNET_FACING_SAFE_TOOLS and t not in exclude
             ]
+    elif (
+        base_profile is not None
+        and manifest.browser.enabled
+        and "browser" not in exclude
+        and effective_tools is not None
+        and "browser" not in effective_tools
+    ):
+        effective_tools = [*effective_tools, "browser"]
 
     # Bots with explicitly assigned skills (`manifest.skills`) need the read-only `skill` tool
     # (scoped strictly to `RUN_BOT_SKILLS` inside `SkillTool` & `ToolSearchTool`), unless the
@@ -702,6 +712,12 @@ def build_bot_loop_context(
 
     mcp_server_configs = _mcp_server_configs_from(config, base_ctx=base_ctx)
     skills_section = _format_bot_skills_prompt_section(manifest)
+    browser_line = (
+        f"- Browser automation is enabled ({'persistent profile' if manifest.browser.persistent else 'ephemeral session'}), "
+        f"strictly fenced to HTTPS domains: {', '.join(manifest.browser.allowed_domains)}.\n"
+        if manifest.browser.enabled and manifest.exposure == "internal"
+        else ""
+    )
     bot_prompt = (
         f"# Bot Persona: {manifest.name} (`{manifest.id}`)\n\n"
         f"{soul_text}\n\n"
@@ -710,6 +726,7 @@ def build_bot_loop_context(
         f"- Memory mode: `{manifest.memory}` (main memory is never writable by bots).\n"
         f"- Cron management and bot-to-bot messaging are disabled.\n"
         f"{skills_section}"
+        f"{browser_line}"
     )
     bot_profile = _build_bot_profile(
         manifest,

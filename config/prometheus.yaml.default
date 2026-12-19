@@ -457,6 +457,8 @@ security:
     - "/*/.prometheus/data/mcp_oauth.json*"
     # The security gate's audit store (audit.db, permission_audit.jsonl): the full reasons of safety refusals.
     - "/*/.prometheus/data/security"
+    # Per-bot persistent Chromium browser profiles (cookies, session storage, saved logins).
+    - "/*/.prometheus/bots/*/browser-profile"
   # THE ABOVE DOES NOT COVER bash. denied_paths is only consulted when a call
   # passes a file_path, and bash is handed a command string — so at BOTH
   # origins `cat ~/.ssh/id_*` is ALLOW. Measured, not inferred. Any check on

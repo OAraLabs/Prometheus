@@ -162,6 +162,11 @@ def _serialize_bot(
         "allowed_tools": list(manifest.allowed_tools),
         "mcp_tools": list(getattr(manifest, "mcp_tools", ()) or ()),
         "skills": list(getattr(manifest, "skills", ()) or ()),
+        "browser": {
+            "enabled": bool(getattr(getattr(manifest, "browser", None), "enabled", False)),
+            "persistent": bool(getattr(getattr(manifest, "browser", None), "persistent", False)),
+            "allowed_domains": list(getattr(getattr(manifest, "browser", None), "allowed_domains", ()) or ()),
+        },
         "extra_critical": {
             "tools": list(manifest.extra_critical.tools),
             "commands": list(manifest.extra_critical.commands),
@@ -585,6 +590,7 @@ def register_bots_routes(
         )
 
         reg, ledger = _registry_and_ledger(reload_manifests=True)
+        old_manifest = reg.get(bot_id)
         cfg = config_provider() or {}
         try:
             manifest, widening = update_bot(
@@ -616,6 +622,16 @@ def register_bots_routes(
                 bot_id,
                 why=f"bot {bot_id!r} was updated (disabled or tightened)",
             )
+        if (
+            old_manifest is None
+            or manifest.browser != old_manifest.browser
+            or manifest.exposure != old_manifest.exposure
+            or not manifest.enabled
+        ):
+            await _cancel_browser_sign_in(bot_id)
+            from prometheus.tools.builtin.browser import close_bot_browser_contexts
+
+            await close_bot_browser_contexts(bot_id)
         if manifest.routines and manifest.enabled:
             _ensure_scheduler_running()
         gate = _get_gate(app)
@@ -700,6 +716,10 @@ def register_bots_routes(
             bot_id,
             why=f"bot {bot_id!r} was deleted",
         )
+        await _cancel_browser_sign_in(bot_id)
+        from prometheus.tools.builtin.browser import close_bot_browser_contexts
+
+        await close_bot_browser_contexts(bot_id)
         reg.reload(config=cfg, env=os.environ)
         result["cancelled_runs"] = cancelled
         return result
@@ -806,6 +826,10 @@ def register_bots_routes(
             bot_id,
             why=f"bot {bot_id!r} was disabled",
         )
+        await _cancel_browser_sign_in(bot_id)
+        from prometheus.tools.builtin.browser import close_bot_browser_contexts
+
+        await close_bot_browser_contexts(bot_id)
         reg.reload(config=cfg, env=os.environ)
         gate = _get_gate(app)
         paused = _pause.current() is not None
@@ -1059,6 +1083,264 @@ def register_bots_routes(
             "grant": _serialize_grant(updated),
         }
 
+    # ── Phase 4: Per-bot persistent browser session (owner-only) ──────────────
+
+    def _sign_in_tasks() -> dict[str, asyncio.Task[Any]]:
+        tasks = getattr(app.state, "bot_browser_sign_in_tasks", None)
+        if not isinstance(tasks, dict):
+            tasks = {}
+            app.state.bot_browser_sign_in_tasks = tasks
+        return tasks
+
+    def _sign_in_lock(bot_id: str) -> asyncio.Lock:
+        locks = getattr(app.state, "bot_browser_sign_in_locks", None)
+        if not isinstance(locks, dict):
+            locks = {}
+            app.state.bot_browser_sign_in_locks = locks
+        lock = locks.get(bot_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[bot_id] = lock
+        return lock
+
+    async def _cancel_browser_sign_in(bot_id: str) -> bool:
+        tasks = _sign_in_tasks()
+        task = tasks.pop(bot_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            return True
+        return False
+
+    def _safe_bot_browser_profile_dir(bots_dir_path: Path, manifest: Any) -> Path | None:
+        """Resolve ``<bots_dir>/<bot_id>/browser-profile`` with symlink refusal and workspace separation."""
+        from prometheus.engine.tool_context import BotBrowserScope
+
+        scope = BotBrowserScope(
+            bot_id=manifest.id,
+            enabled=True,
+            persistent=True,
+            profile_dir=manifest.browser_profile_dir(bots_dir=bots_dir_path),
+            allowed_domains=manifest.browser.allowed_domains,
+            workspace=manifest.workspace,
+        )
+        return scope.safe_profile_dir()
+
+    @app.get("/api/bots/{bot_id}/browser-session")
+    async def get_bot_browser_session_route(bot_id: str) -> Any:
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        reg, _ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        if manifest is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown bot: {bot_id!r}"})
+
+        from prometheus.tools.builtin import browser as _browser_mod
+
+        profile_dir = _safe_bot_browser_profile_dir(reg.bots_dir, manifest)
+        profile_exists = bool(profile_dir is not None and profile_dir.is_dir())
+        has_session_data = False
+        if profile_exists and profile_dir is not None:
+            try:
+                has_session_data = any(profile_dir.iterdir())
+            except OSError:
+                has_session_data = False
+        task = _sign_in_tasks().get(bot_id)
+        sign_in_active = bool(task is not None and not task.done())
+        return {
+            "bot_id": bot_id,
+            "enabled": bool(manifest.browser.enabled),
+            "persistent": bool(manifest.browser.persistent),
+            "allowed_domains": list(manifest.browser.allowed_domains),
+            "profile_exists": profile_exists,
+            "has_session_data": has_session_data,
+            "playwright_available": _browser_mod.async_playwright is not None,
+            "sign_in_active": sign_in_active,
+        }
+
+    @app.post("/api/bots/{bot_id}/browser-session/sign-in")
+    async def start_bot_browser_sign_in_route(bot_id: str, request: Request) -> Any:
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        body: dict[str, Any] = {}
+        raw_body = await request.body()
+        if raw_body.strip():
+            try:
+                parsed_body = await request.json()
+            except Exception:
+                return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+            if not isinstance(parsed_body, dict):
+                return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
+            body = parsed_body
+
+        reg, _ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        if manifest is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown bot: {bot_id!r}"})
+        if manifest.exposure != "internal":
+            return JSONResponse(
+                status_code=400,
+                content={"error": "internet-facing bots cannot use persistent browser profiles"},
+            )
+        if not manifest.browser.enabled or not manifest.browser.persistent:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "enable persistent browser mode on this bot before signing in"},
+            )
+        if not manifest.browser.allowed_domains:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "bot has no allowed_domains configured for browser sign-in"},
+            )
+
+        from prometheus.tools.builtin import browser as _browser_mod
+
+        raw_url = body.get("url")
+        if raw_url is not None:
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                return JSONResponse(status_code=400, content={"error": "url must be a non-empty string"})
+            target_url = raw_url.strip()
+        else:
+            first_domain = manifest.browser.allowed_domains[0]
+            bare = first_domain[2:] if first_domain.startswith("*.") else first_domain
+            target_url = f"https://{bare}"
+
+        url_err = await _browser_mod._validate_bot_navigation_url(
+            target_url, manifest.browser.allowed_domains
+        )
+        if url_err is not None:
+            return JSONResponse(status_code=400, content={"error": url_err})
+
+        if _browser_mod.async_playwright is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "Playwright is not installed on this Prometheus host. "
+                    "Install it with: pip install playwright && playwright install chromium"
+                },
+            )
+
+        async with _sign_in_lock(bot_id):
+            tasks = _sign_in_tasks()
+            existing_task = tasks.get(bot_id)
+            if existing_task is not None and not existing_task.done():
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": f"a sign-in browser window is already open for bot {bot_id!r}"},
+                )
+
+            profile_dir = _safe_bot_browser_profile_dir(reg.bots_dir, manifest)
+            if profile_dir is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "bot browser profile path failed confinement validation"},
+                )
+
+            # Release any headless persistent Chromium context holding the profile lock first.
+            await _browser_mod.close_bot_browser_contexts(bot_id)
+            profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.chmod(profile_dir, 0o700)
+            except OSError:
+                pass
+
+            async def _headed_sign_in() -> None:
+                pw = None
+                ctx = None
+                try:
+                    pw = await _browser_mod.async_playwright().start()
+                    ctx = await pw.chromium.launch_persistent_context(
+                        str(profile_dir),
+                        headless=False,
+                    )
+                    closed_evt = asyncio.Event()
+                    if hasattr(ctx, "on"):
+                        try:
+                            ctx.on("close", lambda *_a: closed_evt.set())
+                        except Exception:  # noqa: BLE001
+                            pass
+                    pages = getattr(ctx, "pages", None) or []
+                    page = pages[0] if pages else await ctx.new_page()
+                    try:
+                        await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                    except Exception:  # noqa: BLE001 - owner can still navigate inside headed window
+                        pass
+                    # Keep headed window open until the owner closes it (15-min safety ceiling).
+                    try:
+                        await asyncio.wait_for(closed_evt.wait(), timeout=900.0)
+                    except asyncio.TimeoutError:
+                        pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    logger.warning("bot %s headed browser sign-in failed", bot_id, exc_info=True)
+                finally:
+                    if ctx is not None:
+                        try:
+                            await ctx.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if pw is not None:
+                        try:
+                            await pw.stop()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if tasks.get(bot_id) is asyncio.current_task():
+                        tasks.pop(bot_id, None)
+
+            loop = asyncio.get_running_loop()
+            tasks[bot_id] = loop.create_task(
+                _headed_sign_in(),
+                name=f"prometheus-bot-browser-signin-{bot_id}",
+            )
+        return {
+            "ok": True,
+            "bot_id": bot_id,
+            "url": target_url,
+            "sign_in_active": True,
+            "note": "Sign-in browser opened on the Prometheus host. Complete login and close the window when finished.",
+        }
+
+    @app.delete("/api/bots/{bot_id}/browser-session")
+    async def clear_bot_browser_session_route(bot_id: str) -> Any:
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        reg, _ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        if manifest is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown bot: {bot_id!r}"})
+
+        async with _sign_in_lock(bot_id):
+            await _cancel_browser_sign_in(bot_id)
+            from prometheus.tools.builtin.browser import close_bot_browser_contexts
+
+            await close_bot_browser_contexts(bot_id)
+            profile_dir = _safe_bot_browser_profile_dir(reg.bots_dir, manifest)
+            if profile_dir is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "bot browser profile path failed confinement validation"},
+                )
+            cleared = False
+            if profile_dir.is_symlink():
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "refusing to remove symlink browser profile"},
+                )
+            if profile_dir.exists():
+                import shutil
+
+                shutil.rmtree(profile_dir)
+                cleared = True
+        return {
+            "ok": True,
+            "bot_id": bot_id,
+            "cleared": cleared,
+        }
+
 
 def attach_bridge(app: FastAPI, bridge: Any) -> None:
     """Attach the lazy bot-session runner hook to *bridge* and wire lazy scheduler lifecycle.
@@ -1095,6 +1377,16 @@ def attach_bridge(app: FastAPI, bridge: Any) -> None:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
+        sign_ins = getattr(app.state, "bot_browser_sign_in_tasks", None)
+        if isinstance(sign_ins, dict):
+            for _bid, st in list(sign_ins.items()):
+                if st is not None and not st.done():
+                    st.cancel()
+                    try:
+                        await st
+                    except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                        pass
+            sign_ins.clear()
         ledger = getattr(app.state, "bot_spend_ledger", None)
         if ledger is not None and hasattr(ledger, "close"):
             try:

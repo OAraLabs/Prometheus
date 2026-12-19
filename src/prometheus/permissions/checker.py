@@ -211,6 +211,9 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
     # holds the full reason of every safety-check refusal, which the model is shown only as "Blocked by a safety
     # check." (agent_loop, task/cron records, audit_query). The daemon writes and reads it itself, unconfined.
     "/*/.prometheus/data/security",
+    # Per-bot persistent Chromium browser profiles (cookies, session storage, saved logins).
+    # Floored for reads and writes across file tools, Seatbelt, AppArmor, and ACP outside agents.
+    "/*/.prometheus/bots/*/browser-profile",
 )
 
 # ⚠ LAUNCH CONFIGURATION: refused for WRITES, whatever the mode, the workspace or a grant says. Reading stays
@@ -259,6 +262,7 @@ def _this_process_state(*, writes: bool) -> list[str]:
     from prometheus.permissions.confinement import (
         ACP_CLIENT_DIR_NAME,
         AUDIT_DIR_NAME,
+        BOT_BROWSER_PROFILE_DIRNAME,
         CONFIG_LAUNCH_DIRS,
         CONFIG_LAUNCH_FILES,
         JOB_SHIM_DIR_NAME,
@@ -275,7 +279,8 @@ def _this_process_state(*, writes: bool) -> list[str]:
                 str((Path.home() / ".prometheus" / ACP_CLIENT_DIR_NAME).resolve()),
                 str(cfg / ACP_CLIENT_DIR_NAME),
                 str(data / MCP_STORE_NAME) + "*", str(data / MCP_OAUTH_NAME) + "*",
-                str(cfg / XAI_OAUTH_NAME) + "*", str(data / AUDIT_DIR_NAME)]
+                str(cfg / XAI_OAUTH_NAME) + "*", str(data / AUDIT_DIR_NAME),
+                str(cfg / "bots" / "*" / BOT_BROWSER_PROFILE_DIRNAME)]
     return [str(data / JOB_SHIM_DIR_NAME), str(lcm_db_path().expanduser().resolve()) + "*",
             str(data / "bot_spend_ledger.db") + "*",
             *(str(cfg / n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS))]
