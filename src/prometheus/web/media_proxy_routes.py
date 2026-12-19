@@ -13,7 +13,8 @@ Contract v1:
   upstream provider and streams/returns the verified media bytes directly
   (``image/png`` or ``video/mp4``) with ``X-Prometheus-Media-*`` provenance headers.
 
-**Who may call:** owner only (global token or owner device). Both routes are
+**Who may call:** the owner (global token or owner device), and OAra Studio's studio-only device, whose media
+spend is metered per day (``web.studio_device``). Both routes are
 declared in ``route_access.OPERATOR_ONLY`` so scoped chat-only devices receive
 ``403 operator_only`` from the bearer middleware before reaching these handlers.
 """
@@ -25,9 +26,12 @@ import base64
 import ipaddress
 import json
 import logging
+import math
 import os
 import socket
 import urllib.parse
+from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 import httpx
@@ -190,6 +194,66 @@ def _audit(request: Request, *, allowed: bool, reason: str, tool_input: dict[str
         )
     except Exception:  # noqa: BLE001 - audit sink must not break the route
         logger.warning("media proxy: failed to write security audit row", exc_info=True)
+
+
+# ── OAra Studio's credential: a daily spend estimate ─────────────────────────────────────────────────────────
+#
+# A studio-only device (``DeviceStore.mint_studio``) may generate media, and media costs the owner money per
+# call. Each of its requests is charged an ESTIMATE before the provider is called, and a request that would take
+# the device's UTC-day total over ``web.studio_device.daily_cap_usd`` is refused with 429. The estimates are the
+# owner's to set from their providers' prices (``image_usd`` per image, ``video_second_usd`` per second of video,
+# the length clamped the way each provider clamps it); the shipped ones are on the high side. Nothing is
+# refunded: a provider that failed may still have billed. The owner's own credentials are never metered.
+
+STUDIO_DAILY_CAP_USD = 5.0
+STUDIO_IMAGE_USD = 0.10
+STUDIO_VIDEO_SECOND_USD = 0.75
+
+
+def _usd(value: Any, fallback: float) -> float | None:
+    """A configured dollar amount: a finite number >= 0, *fallback* when unset, None when set to nonsense."""
+    if value is None:
+        return fallback
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) and out >= 0 else None
+
+
+def studio_spend_settings(config: Any) -> tuple[float, float, float]:
+    """``(daily_cap_usd, image_usd, video_second_usd)`` from ``web.studio_device``.
+
+    A cap set to anything but a number >= 0 is 0 (every metered request refused, never unlimited); a bad estimate
+    falls back to the shipped one.
+    """
+    web = config.get("web") if isinstance(config, dict) else None
+    section = web.get("studio_device") if isinstance(web, dict) else None
+    section = section if isinstance(section, dict) else {}
+    cap = _usd(section.get("daily_cap_usd", 5.0), STUDIO_DAILY_CAP_USD)
+    if cap is None:
+        logger.warning("web.studio_device.daily_cap_usd is not a number >= 0: refusing every metered request")
+        cap = 0.0
+    image = _usd(section.get("image_usd", 0.10), STUDIO_IMAGE_USD)
+    video = _usd(section.get("video_second_usd", 0.75), STUDIO_VIDEO_SECOND_USD)
+    return cap, (STUDIO_IMAGE_USD if image is None else image), (STUDIO_VIDEO_SECOND_USD if video is None else video)
+
+
+def studio_estimate_usd(provider: str, slot: str, duration_s: int, *, image_usd: float,
+                        video_second_usd: float) -> float:
+    """What one request is charged: one image, or the video's seconds as the provider will clamp them."""
+    if slot == "image":
+        return image_usd
+    seconds = max(4, min(8, int(duration_s))) if provider == "gemini" else max(1, min(15, int(duration_s)))
+    return video_second_usd * seconds
+
+
+def _studio_identity(request: Request) -> Any:
+    identity = getattr(request.state, "device_identity", None)
+    return identity if getattr(identity, "studio_only", False) else None
+
+
+def _utc_day() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 async def _read_capped(request: Request, cap: int) -> bytes | None:
@@ -517,8 +581,14 @@ def register_media_proxy_routes(
     validate_dns: bool = True,
     poll_interval_s: float = 3.0,
     max_poll_s: float = 240.0,
+    config: Callable[[], Any] | None = None,
+    devices: Callable[[], Any] | None = None,
 ) -> None:
-    """Register owner-only ``GET /api/media/providers`` and ``POST /api/media/generate`` on *app*."""
+    """Register owner-only ``GET /api/media/providers`` and ``POST /api/media/generate`` on *app*.
+
+    *config* returns the live config (for ``web.studio_device``) and *devices* the device registry; both are
+    needed only to meter a studio-only device, which is refused when either is missing.
+    """
 
     @app.get("/api/media/providers")
     async def api_media_providers() -> JSONResponse:
@@ -634,6 +704,45 @@ def register_media_proxy_routes(
                 headers=_NO_STORE,
             )
 
+        studio = _studio_identity(request)
+        estimate: float | None = None
+        if studio is not None:
+            cap, image_usd, video_second_usd = studio_spend_settings(config() if config is not None else None)
+            estimate = round(studio_estimate_usd(chosen_provider, slot, duration_s, image_usd=image_usd,
+                                                 video_second_usd=video_second_usd), 6)
+            metered = {"provider": chosen_provider, "slot": slot, "estimate_usd": estimate, "cap_usd": cap}
+            try:
+                store = devices() if devices is not None else None
+                if store is None:
+                    raise ValueError("no device registry")
+                charged, spent = store.reserve_studio_spend(studio.id, estimate, cap=cap, day=_utc_day())
+            except Exception:  # noqa: BLE001 - a meter that cannot answer refuses
+                logger.warning("media proxy: studio spend meter failed", exc_info=True)
+                _audit(request, allowed=False, reason="media generate refused: spend_meter_unavailable",
+                       tool_input=metered)
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "spend_meter_unavailable",
+                             "detail": "The daily spend meter could not be read; nothing was generated."},
+                    headers=_NO_STORE,
+                )
+            if not charged:
+                _audit(request, allowed=False, reason="media generate refused: daily_spend_cap",
+                       tool_input={**metered, "spent_usd": round(spent, 6)})
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": "daily_spend_cap",
+                        "detail": "This request would take today's estimated media spend over the cap the owner "
+                                  "set (web.studio_device.daily_cap_usd). The day resets at 00:00 UTC.",
+                        "cap_usd": cap,
+                        "spent_usd": round(spent, 2),
+                        "estimate_usd": estimate,
+                    },
+                    headers=_NO_STORE,
+                )
+        charged_note: dict[str, Any] = {} if estimate is None else {"estimate_usd": estimate}
+
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0), transport=transport) as client:
                 if chosen_provider == "xai":
@@ -673,7 +782,8 @@ def register_media_proxy_routes(
                 request,
                 allowed=False,
                 reason=f"media generate upstream HTTP {status}",
-                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source, "upstream_status": status},
+                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source,
+                            "upstream_status": status, **charged_note},
             )
             return JSONResponse(
                 # Always 502: an upstream 401/403 passed through would read as OUR bearer
@@ -684,13 +794,15 @@ def register_media_proxy_routes(
                     "provider": chosen_provider,
                     "auth_source": auth_source,
                     "upstream_status": status,
-                    "detail": body_snip or f"Upstream returned HTTP {status}",
+                    # OAra Studio's credential gets the status, not the provider's text.
+                    "detail": (body_snip if studio is None else "") or f"Upstream returned HTTP {status}",
                 },
                 headers=_NO_STORE,
             )
         except ValueError as exc:
             code = str(exc)
-            refused: dict[str, Any] = {"provider": chosen_provider, "slot": slot, "auth_source": auth_source}
+            refused: dict[str, Any] = {"provider": chosen_provider, "slot": slot, "auth_source": auth_source,
+                                       **charged_note}
             content: dict[str, Any] = {
                 "error": code,
                 "provider": chosen_provider,
@@ -701,12 +813,15 @@ def register_media_proxy_routes(
             _audit(request, allowed=False, reason=f"media generate refused: {code}", tool_input=refused)
             return JSONResponse(status_code=502, content=content, headers=_NO_STORE)
         except Exception as exc:  # noqa: BLE001
-            detail = _scrub_secret(str(exc), secret)[:300]
+            # OAra Studio's credential learns nothing of the daemon's internals; the log has the cause.
+            detail = _scrub_secret(str(exc), secret)[:300] if studio is None else "media generation failed"
+            if studio is not None:
+                logger.warning("media proxy: generation failed for a studio-only device", exc_info=True)
             _audit(
                 request,
                 allowed=False,
                 reason="media generate failed",
-                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source},
+                tool_input={"provider": chosen_provider, "slot": slot, "auth_source": auth_source, **charged_note},
             )
             return JSONResponse(
                 status_code=502,
@@ -724,6 +839,7 @@ def register_media_proxy_routes(
                 "auth_source": auth_source,
                 "model": used_model,
                 "bytes": len(raw),
+                **charged_note,
             },
         )
         headers = {

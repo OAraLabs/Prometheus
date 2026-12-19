@@ -781,6 +781,108 @@ class DeviceStore:
         return set(self.uploader_devices().values())
 
     # ------------------------------------------------------------------
+    # A STUDIO-ONLY device: OAra Studio's credential
+    # ------------------------------------------------------------------
+    #
+    # OAra Studio generates media and speech through the daemon and must never hold the owner's token. Its device
+    # is minted by the master token alone (POST /api/devices with ``studio_only``) and may call exactly the routes
+    # in ``web/route_access.STUDIO_ONLY_ALLOWED``: never chat, never a session, never the WebSocket. What it spends
+    # on media generation is metered per UTC day (``reserve_studio_spend``) against the owner's cap. Its tables
+    # are created on the FIRST mint, like upload_only_devices: a daemon that never mints one never grows them.
+
+    def _has_studio_table(self) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='studio_only_devices'").fetchone() is not None
+
+    def mint_studio(self, name: str, *, by: str = "global-token") -> dict:
+        """Enrol a studio-only device; the row and its mark commit together. The returned token is the only
+        copy that will ever exist."""
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS studio_only_devices (
+              device_id     TEXT PRIMARY KEY,
+              marked_at     REAL NOT NULL,
+              marked_by     TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS studio_spend (
+              device_id     TEXT NOT NULL,
+              day           TEXT NOT NULL,
+              usd           REAL NOT NULL,
+              PRIMARY KEY (device_id, day)
+            );
+        """)
+        try:
+            minted = self._new_device(name, "other")
+            self._conn.execute(
+                "INSERT INTO studio_only_devices (device_id, marked_at, marked_by) VALUES (?, ?, ?)",
+                (minted["id"], time.time(), by))
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        minted["studio_only"] = True
+        return minted
+
+    def is_studio(self, device_id: str) -> bool:
+        """Is this LIVE device a studio-only one? A revoked device never is, whatever its row says."""
+        if not self._has_studio_table():
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM studio_only_devices s JOIN api_devices d ON d.id = s.device_id "
+            "WHERE s.device_id = ? AND d.revoked_at IS NULL", (device_id,)).fetchone()
+        return row is not None
+
+    def studio_device_ids(self) -> set[str]:
+        """The ids of the LIVE studio-only devices."""
+        if not self._has_studio_table():
+            return set()
+        rows = self._conn.execute(
+            "SELECT s.device_id FROM studio_only_devices s JOIN api_devices d "
+            "ON d.id = s.device_id WHERE d.revoked_at IS NULL").fetchall()
+        return {r["device_id"] for r in rows}
+
+    def studio_spent(self, device_id: str, day: str) -> float:
+        """What *device_id* has been charged on the UTC *day* (``YYYY-MM-DD``)."""
+        if not self._has_studio_table():
+            return 0.0
+        row = self._conn.execute(
+            "SELECT usd FROM studio_spend WHERE device_id = ? AND day = ?", (device_id, day)).fetchone()
+        return float(row["usd"]) if row is not None else 0.0
+
+    def reserve_studio_spend(self, device_id: str, usd: float, *, cap: float, day: str) -> tuple[bool, float]:
+        """Charge *usd* to *device_id* for *day* if that keeps the day's total within *cap*.
+
+        Returns ``(charged, spent)``: ``spent`` is the day's total after the call (unchanged when refused). The
+        check and the charge are one transaction, so two requests cannot both fit under the cap on the same
+        remaining amount. A charge is never refunded: it is made before the provider is called, and a provider
+        that failed may still have billed.
+        """
+        if usd < 0 or cap < 0:
+            raise ValueError("spend and cap are never negative")
+        if not self._has_studio_table():
+            raise ValueError("no studio-only device has been minted")
+        try:
+            if not self._conn.in_transaction:
+                # Take the write lock before reading, so another connection to this file cannot charge between
+                # this read and this write.
+                self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT usd FROM studio_spend WHERE device_id = ? AND day = ?", (device_id, day)).fetchone()
+            spent = float(row["usd"]) if row is not None else 0.0
+            # A small tolerance so float sums such as 0.1 + 0.2 never refuse a request that fits exactly.
+            if spent + usd > cap + 1e-9:
+                self._conn.rollback()
+                return False, spent
+            self._conn.execute(
+                "INSERT INTO studio_spend (device_id, day, usd) VALUES (?, ?, ?) "
+                "ON CONFLICT(device_id, day) DO UPDATE SET usd = usd + excluded.usd", (device_id, day, usd))
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return True, spent + usd
+
+    # ------------------------------------------------------------------
     # A profile the operator HOLDS a device to
     # ------------------------------------------------------------------
     #

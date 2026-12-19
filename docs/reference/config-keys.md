@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **547** of
+Every key in `config/prometheus.yaml.default` — **551** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -369,6 +369,10 @@ none either — the key is documented so its absence is visible.
 | `web.cors.allowed_origins` | `[]` |
 | `web.cors.extension_ids` | `[]` |
 | `web.cors.allow_loopback_ports` | `False` |
+| `web.studio_device` | *(section)* |
+| `web.studio_device.daily_cap_usd` | `5.0` |
+| `web.studio_device.image_usd` | `0.1` |
+| `web.studio_device.video_second_usd` | `0.75` |
 | `web.tls_api_port` | `8006` |
 | `web.tls_ws_port` | `8011` |
 | `web.bind` | *(empty — no code default)* |
