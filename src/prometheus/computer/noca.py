@@ -58,7 +58,7 @@ import ssl
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import urlparse
 
 import httpx
@@ -192,8 +192,16 @@ _IMPLEMENTED_VERBS: frozenset[str] = frozenset({
 })
 
 
-def _is_strict_int(val: Any) -> bool:
+def _is_strict_int(val: Any) -> TypeGuard[int]:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_list(val: Any) -> list[Any]:
+    return val if isinstance(val, list) else []
 
 
 def _strict_int(val: Any, name: str) -> int:
@@ -733,7 +741,7 @@ class NocaDriverAdapter:
                 snapshot_id="", elements=(),
                 unusable_reason="NOCA controller returned no retained semantic state",
             )
-        header = state.get("header") if isinstance(state.get("header"), dict) else {}
+        header = _as_dict(state.get("header"))
         state_id = str(header.get("state_id") or "").strip()
         if not state_id:
             self._forget(key)
@@ -757,9 +765,7 @@ class NocaDriverAdapter:
                 ),
             )
 
-        outline = state.get("outline")
-        if not isinstance(outline, list):
-            outline = []
+        outline = _as_list(state.get("outline"))
 
         # Assign dense indices and map parent_ref -> parent_index.
         ref_to_index: dict[str, int] = {}
@@ -780,7 +786,7 @@ class NocaDriverAdapter:
                 continue
             protected = _is_protected_node(node)
             role = _normalise_role(node.get("role"), protected=protected)
-            states_list = node.get("states") if isinstance(node.get("states"), list) else []
+            states_list = _as_list(node.get("states"))
             in_web = _is_web_node(role, states_list)
             if in_web:
                 web_seen = True
@@ -799,7 +805,7 @@ class NocaDriverAdapter:
             ref = str(node.get("ref") or "").strip()
             if not ref:
                 continue
-            raw_actions = node.get("actions") if isinstance(node.get("actions"), list) else []
+            raw_actions = _as_list(node.get("actions"))
             actions_tuple = tuple(str(a) for a in raw_actions if isinstance(a, str) and a)
             actions_map[(state_id, ref)] = actions_tuple
             elements.append(Element(
@@ -816,10 +822,10 @@ class NocaDriverAdapter:
                 bounds=_extract_bounds(node.get("bounds")),
             ))
 
-        trunc = state.get("truncation") if isinstance(state.get("truncation"), dict) else {}
+        trunc = _as_dict(state.get("truncation"))
         truncated = bool(trunc.get("truncated", False))
         truncation_reason = str(trunc.get("reason") or "").strip() or None
-        counts = state.get("counts") if isinstance(state.get("counts"), dict) else {}
+        counts = _as_dict(state.get("counts"))
         total_count = counts.get("retained_nodes")
         returned_count = counts.get("returned_nodes")
 
@@ -967,9 +973,10 @@ class NocaDriverAdapter:
             )
 
         # Verify response root_id matches requested window root.
+        exp_header = _as_dict(export.get("header"))
         exp_root = str(
             export.get("root_id")
-            or (export.get("header") or {}).get("root_id")
+            or exp_header.get("root_id")
             or ""
         ).strip()
         if exp_root != info.root_id:
@@ -979,9 +986,9 @@ class NocaDriverAdapter:
                 degraded=True,
             )
 
-        outline = export.get("outline")
+        raw_outline = export.get("outline")
         trunc = export.get("truncation")
-        counts = export.get("counts") if isinstance(export.get("counts"), dict) else {}
+        counts = _as_dict(export.get("counts"))
 
         # Positive-evidence floor: empty/missing outline, missing truncation
         # report, or truncated/dropped counts fail closed as incomplete_walk.
@@ -989,8 +996,8 @@ class NocaDriverAdapter:
         retained_nodes = counts.get("retained_nodes")
         returned_nodes = counts.get("returned_nodes")
         missing_evidence = (
-            not isinstance(outline, list)
-            or len(outline) == 0
+            not isinstance(raw_outline, list)
+            or len(raw_outline) == 0
             or not isinstance(trunc, dict)
             or not isinstance(trunc.get("truncated"), bool)
         )
@@ -1013,6 +1020,8 @@ class NocaDriverAdapter:
                 degraded=missing_evidence,
                 truncated=True if (truncated or counts_truncated) else False,
             )
+
+        outline = _as_list(raw_outline)
 
         roles: list[str] = []
         unnamed_text_fields = 0
@@ -1275,7 +1284,7 @@ class NocaDriverAdapter:
         if not isinstance(results, list) or not results or not isinstance(results[0], dict):
             raise DriverUnavailable(f"{verb}: NOCA controller returned no action results")
         item = results[0]
-        execution = item.get("execution") if isinstance(item.get("execution"), dict) else {}
+        execution = _as_dict(item.get("execution"))
         status = str(execution.get("status") or "unknown").lower()
         if status == "unknown":
             raise ActionOutcomeUnknown(
@@ -1283,7 +1292,7 @@ class NocaDriverAdapter:
                 f"re-observe before acting again"
             )
         if status != "dispatched":
-            err = item.get("error") if isinstance(item.get("error"), dict) else {}
+            err = _as_dict(item.get("error"))
             code = str(err.get("code") or status).lower()
             msg = self._scrub(str(err.get("message") or ""))
             if code in _STALE_ERROR_CODES:
@@ -1295,7 +1304,7 @@ class NocaDriverAdapter:
                 + (f" ({msg})" if msg else "")
             )
 
-        verif = item.get("verification") if isinstance(item.get("verification"), dict) else {}
+        verif = _as_dict(item.get("verification"))
         vstatus = str(verif.get("status") or "not_requested").lower()
         if vstatus == "failed":
             raise DriverUnavailable(
@@ -1401,7 +1410,7 @@ class NocaDriverAdapter:
                 ) from exc
 
             if status_code >= 400 or (isinstance(body, dict) and body.get("ok") is False):
-                err = body.get("error") if isinstance(body, dict) and isinstance(body.get("error"), dict) else {}
+                err = _as_dict(body.get("error")) if isinstance(body, dict) else {}
                 code = str(err.get("code") or f"http_{status_code}").lower()
                 msg = self._scrub(
                     str(err.get("message") or "").strip(),
