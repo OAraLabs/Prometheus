@@ -15,6 +15,8 @@ Security invariants:
 from __future__ import annotations
 
 import ipaddress
+import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -33,6 +35,36 @@ _READ_PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 #: a segment that still holds one was encoded twice, and the extension would decode it again (``%2e%2e`` to
 #: ``..``, ``%2f`` to ``/``) into a path the allowlist never saw.
 _READ_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+#: Hard cap on bytes buffered from ``POST /v1/approval-preview`` before JSON parsing.
+_PREVIEW_MAX_RESPONSE_BYTES = 32 * 1024
+#: Hard cap on JSON container nesting depth accepted by ``post_read_preview`` before ``json.loads``.
+_PREVIEW_MAX_PARSE_DEPTH = 64
+
+
+def _exceeds_json_depth(raw: bytes, max_depth: int) -> bool:
+    """Return True when raw JSON bytes nest ``{``/``[`` deeper than *max_depth*."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for b in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif b == 0x5C:  # \
+                escaped = True
+            elif b == 0x22:  # "
+                in_string = False
+            continue
+        if b == 0x22:  # "
+            in_string = True
+        elif b in (0x7B, 0x5B):  # { or [
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif b in (0x7D, 0x5D):  # } or ]
+            if depth > 0:
+                depth -= 1
+    return False
 
 
 def sanitize_read_paths(raw: Any) -> list[str]:
@@ -396,14 +428,41 @@ class ExtensionRegistry:
         owns = client is None
         cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         try:
-            r = await cli.post(
+            async with cli.stream(
+                "POST",
                 f"{entry.url}/v1/approval-preview",
                 json=payload,
                 headers=entry.read_headers(),
-            )
-            if r.status_code != 200:
+            ) as r:
+                if r.status_code != 200:
+                    return None
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in r.aiter_bytes():
+                    total += len(chunk)
+                    if total > _PREVIEW_MAX_RESPONSE_BYTES:
+                        return None
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+
+            def _reject_non_finite(token: str) -> Any:
+                raise ValueError(f"non-finite JSON constant: {token}")
+
+            def _parse_finite_float(token: str) -> float:
+                val = float(token)
+                if not math.isfinite(val):
+                    raise ValueError(f"non-finite JSON float: {token}")
+                return val
+
+            raw_text = raw_bytes.decode("utf-8")
+            if _exceeds_json_depth(raw_bytes, _PREVIEW_MAX_PARSE_DEPTH):
                 return None
-            data = r.json()
+
+            data = json.loads(
+                raw_text,
+                parse_constant=_reject_non_finite,
+                parse_float=_parse_finite_float,
+            )
             return data if isinstance(data, dict) else None
         except Exception:
             return None
