@@ -58,7 +58,12 @@ from prometheus.computer.driver import (
     PreconditionResult,
     check_preconditions,
 )
-from prometheus.computer.targets import KIND_LOCAL, Target, TargetRegistry
+from prometheus.computer.targets import (
+    KIND_LOCAL,
+    KIND_REMOTE,
+    Target,
+    TargetRegistry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +96,11 @@ STATE_READY = "ready"
 STATE_DEGRADED = "degraded"
 STATE_DOWN = "down"
 STATE_NOT_PROBED = "unknown"
+
+#: Supported desktop driver backends selectable via ``computer_use.driver``.
+DRIVER_CUA = "cua"
+DRIVER_NOCA = "noca"
+SUPPORTED_DRIVER_BACKENDS: frozenset[str] = frozenset({DRIVER_CUA, DRIVER_NOCA})
 
 #: Words that name the driver in an MCP server's command line.
 _CUA_DRIVER_NAMES = ("cua-driver", "cua_driver")
@@ -186,6 +196,7 @@ class ComputerIntegration:
         self,
         *,
         enabled: bool,
+        driver_backend: str = DRIVER_CUA,
         targets: TargetRegistry | None = None,
         config_errors: list[str] | None = None,
         ttl_s: float = DEFAULT_TTL_S,
@@ -198,12 +209,15 @@ class ComputerIntegration:
         env: MutableMapping[str, str] | None = None,
     ) -> None:
         self.enabled = enabled
+        self.driver_backend = driver_backend
         self.targets = targets if enabled else None
         self.config_errors = list(config_errors or [])
         self.ttl_s = ttl_s
         self.timeout_s = timeout_s
         self._mcp_servers = dict(mcp_servers or {})
-        self._adapter_factory = adapter_factory or _default_adapter
+        self._adapter_factory = adapter_factory or (
+            self._noca_adapter if driver_backend == DRIVER_NOCA else _default_adapter
+        )
         self._preconditions = preconditions
         self._version_reader = version_reader
         self._clock = clock
@@ -233,6 +247,14 @@ class ComputerIntegration:
         # ONLY A LITERAL TRUE (computer_use_enabled).
         enabled = computer_use_enabled(config)
         errors: list[str] = []
+        raw_driver = block.get("driver", DRIVER_CUA)
+        driver_backend = str(raw_driver or DRIVER_CUA).strip().lower()
+        if driver_backend not in SUPPORTED_DRIVER_BACKENDS:
+            errors.append(
+                f"computer_use.driver {raw_driver!r} is unsupported "
+                f"(expected one of {sorted(SUPPORTED_DRIVER_BACKENDS)})"
+            )
+            driver_backend = DRIVER_CUA
         probe = block.get("probe") or {}
         if not isinstance(probe, Mapping):
             errors.append("computer_use.probe must be a mapping")
@@ -240,8 +262,14 @@ class ComputerIntegration:
         ttl_s = _number(probe.get("ttl_s", 60), DEFAULT_TTL_S, "ttl_s", errors)
         timeout_s = _number(probe.get("timeout_s", 5.0), DEFAULT_TIMEOUT_S,
                             "timeout_s", errors)
-        targets = _local_targets(block.get("targets"), errors) if enabled else None
-        return cls(enabled=enabled, targets=targets, config_errors=errors,
+        if not enabled:
+            targets = None
+        elif driver_backend == DRIVER_NOCA:
+            targets = _noca_targets(block.get("targets"), errors)
+        else:
+            targets = _local_targets(block.get("targets"), errors)
+        return cls(enabled=enabled, driver_backend=driver_backend,
+                   targets=targets, config_errors=errors,
                    ttl_s=ttl_s, timeout_s=timeout_s, **kwargs)
 
     # ── reads (no I/O) ──────────────────────────────────────────────────
@@ -353,6 +381,8 @@ class ComputerIntegration:
             return [Check("probe", DOWN, f"{exc.__class__.__name__}: {exc}")]
 
     def _chain(self) -> list[Check]:
+        if self.driver_backend == DRIVER_NOCA:
+            return self._chain_noca()
         out: list[Check] = []
 
         apply_telemetry_floor(self._env)
@@ -435,6 +465,77 @@ class ComputerIntegration:
             self._bound = local
         return out
 
+    def _chain_noca(self) -> list[Check]:
+        out: list[Check] = []
+        if self.config_errors:
+            out.append(Check("config", DOWN, "; ".join(self.config_errors)))
+            return out
+        out.append(Check("config", OK))
+
+        self._version = "noca-https"
+        out.append(Check("driver", OK, "noca computer_controller (HTTPS)"))
+
+        target_name = self._primary_target_name()
+        if target_name is None:
+            out.append(Check("target", DOWN, (
+                "no target is declared in computer_use.targets for the NOCA "
+                "driver — declare one with connection.base_url (https://)")))
+            return out
+        out.append(Check("target", OK, target_name))
+
+        adapter = self._adapter
+        if adapter is None or self._bound != target_name:
+            self._release()
+            adapter = self._adapter_factory(target_name)
+            self._adapter = adapter
+        try:
+            adapter.start()
+        except (DriverUnavailable, ValueError) as exc:
+            out.append(Check("runtime", DOWN, str(exc)))
+            return out
+        out.append(Check("runtime", OK, "NOCA computer_controller ready"))
+
+        list_apps = getattr(adapter, "list_apps", None)
+        if list_apps is None:
+            out.append(Check("observe", UNKNOWN, (
+                "NOCA adapter has no list_apps discovery")))
+        else:
+            try:
+                apps = list_apps()
+            except DriverUnavailable as exc:
+                out.append(Check("observe", DOWN, str(exc)))
+                return out
+            if not apps:
+                out.append(Check("observe", DOWN, (
+                    "list_apps returned no applications — an empty desktop is "
+                    "shaped exactly like a working one, so it is refused")))
+                return out
+            out.append(Check("observe", OK,
+                             f"{len(apps)} application(s) visible"))
+
+        if self.targets is not None:
+            self.targets.bind(target_name, adapter)
+            self._bound = target_name
+        return out
+
+    def _noca_adapter(self, target_name: str) -> Any:
+        from prometheus.computer.noca import NocaDriverAdapter, NocaTargetConfig
+
+        if self.targets is None:
+            raise DriverUnavailable("no computer_use targets registry")
+        target = self.targets.get(target_name)
+        cfg = NocaTargetConfig.from_mapping(target.connection)
+        return NocaDriverAdapter(
+            target=target.name,
+            base_url=cfg.base_url,
+            ca_file=cfg.ca_file,
+            token_file=cfg.token_file,
+            allow_remote=cfg.allow_remote,
+            timeout_s=cfg.timeout_s,
+            max_nodes=cfg.max_nodes,
+            max_depth=cfg.max_depth,
+        )
+
     def _mcp_check(self) -> Check:
         hits = mcp_servers_running_cua_driver(self._mcp_servers)
         if hits:
@@ -444,8 +545,19 @@ class ComputerIntegration:
         return Check("mcp", OK)
 
     def local_target(self) -> str | None:
-        """The declared local target's name, or None."""
+        """The declared primary target's name, or None."""
+        if self.driver_backend == DRIVER_NOCA:
+            return self._primary_target_name()
         return self._local_target_name()
+
+    def _primary_target_name(self) -> str | None:
+        if self.targets is None:
+            return None
+        local = self._local_target_name()
+        if local is not None:
+            return local
+        names = self.targets.names()
+        return names[0] if names else None
 
     def _local_target_name(self) -> str | None:
         if self.targets is None:
@@ -525,4 +637,65 @@ def _local_targets(raw: Any, errors: list[str]) -> TargetRegistry:
             name=str(name), kind=kind,
             description=str(spec.get("description", "")),
         ))
+    return registry
+
+
+def _noca_targets(raw: Any, errors: list[str]) -> TargetRegistry:
+    """Declared targets for the NOCA HTTPS ``computer_controller`` driver.
+
+    Validates every target's ``connection`` block (``https://`` mandatory,
+    loopback-only unless ``allow_remote: true``). Records errors rather than
+    raising; refused entries are never declared.
+    """
+    from prometheus.computer.noca import NocaTargetConfig
+
+    registry = TargetRegistry()
+    if raw is None:
+        return registry
+    if not isinstance(raw, Mapping):
+        errors.append("computer_use.targets must be a mapping of name -> target")
+        return registry
+    for name, spec in raw.items():
+        spec = spec or {}
+        if not isinstance(spec, Mapping):
+            errors.append(f"computer_use.targets.{name} must be a mapping")
+            continue
+        kind = str(spec.get("kind", KIND_LOCAL))
+        if kind not in (KIND_LOCAL, KIND_REMOTE):
+            errors.append(
+                f"computer_use.targets.{name}: unsupported kind {kind!r}"
+            )
+            continue
+        conn_raw = spec.get("connection")
+        if not isinstance(conn_raw, Mapping):
+            errors.append(
+                f"computer_use.targets.{name}: NOCA targets require a "
+                f"connection mapping with base_url (https://)"
+            )
+            continue
+        conn = dict(conn_raw)
+        if kind == KIND_LOCAL and conn.get("allow_remote", False) is True:
+            errors.append(
+                f"computer_use.targets.{name}: kind 'local' cannot set "
+                f"allow_remote: true (use kind: 'remote' for remote hosts)"
+            )
+            continue
+        if kind == KIND_REMOTE and conn.get("allow_remote", False) is not True:
+            errors.append(
+                f"computer_use.targets.{name}: kind 'remote' requires explicit "
+                f"connection.allow_remote: true"
+            )
+            continue
+        try:
+            NocaTargetConfig.from_mapping(conn)
+            target = Target(
+                name=str(name),
+                kind=kind,
+                connection=conn,
+                description=str(spec.get("description", "")),
+            )
+        except ValueError as exc:
+            errors.append(f"computer_use.targets.{name}: {exc}")
+            continue
+        registry.declare(target)
     return registry
