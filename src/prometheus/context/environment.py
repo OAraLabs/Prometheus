@@ -275,9 +275,11 @@ def runtime_report() -> dict[str, Any]:
     ``mapped_from_prefix`` / ``user_site_mapped`` are None where there is no
     ``/proc/self/maps`` (macOS). ``user_site_modules`` counts imported modules
     whose file is in a user site, on every platform; unlike maps it also sees
-    pure-Python modules. ``dumpable`` is the kernel's answer, None off Linux.
+    pure-Python modules. ``dumpable`` is the kernel's answer, None off Linux;
+    ``nondumpable_state`` records what :func:`make_nondumpable` did (e.g.
+    ``"set"`` or ``"skipped: disabled by PROMETHEUS_NONDUMPABLE=0"``).
     """
-    from prometheus.security.nondumpable import is_dumpable
+    from prometheus.security import nondumpable
 
     prefix = os.path.realpath(sys.prefix)
     from_prefix: bool | None
@@ -297,7 +299,8 @@ def runtime_report() -> dict[str, Any]:
         "mapped_from_prefix": from_prefix,
         "user_site_mapped": from_user_site,
         "user_site_modules": user_site_modules,
-        "dumpable": is_dumpable(),
+        "dumpable": nondumpable.is_dumpable(),
+        "nondumpable_state": nondumpable.STATE,
     }
 
 
