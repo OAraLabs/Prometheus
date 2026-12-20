@@ -351,18 +351,24 @@ def test_targets_are_read_from_the_call_and_fail_closed(arguments, expected) -> 
 
 
 @pytest.mark.parametrize("targets,preview,expected", [
-    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a"}]}, "item.a"),
-    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "relaxed": True}]}, "item.a"),
-    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a"}]}, None),
-    (("item.a",), {"tier": "critical", "devices": [{"id": "item.a"}]}, None),
-    (("item.lock",), {"tier": "ordinary", "devices": [{"id": "item.lamp"}]}, None),   # the preview names another
-    (("item.a", "item.b"), {"tier": "ordinary", "devices": [{"id": "item.a"}, {"id": "item.b"}]}, None),
-    (("all",), {"tier": "ordinary", "devices": [{"id": "all"}]}, None),
-    (("item.*",), {"tier": "ordinary", "devices": [{"id": "item.*"}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "Item A"}]}, "item.a"),
+    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "name": "Item A", "relaxed": True}]}, "item.a"),
+    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "name": "Item A"}]}, None),
+    (("item.a",), {"tier": "critical", "devices": [{"id": "item.a", "name": "Item A"}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "Item A", "tier": "critical"}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "Item A", "tier": "sensitive"}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "Item A", "tier": "CRITICAL"}]}, None),
+    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "name": "Item A", "tier": "CRITICAL", "relaxed": True}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a"}]}, None),          # missing device name
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": ""}]}, None),  # empty device name
+    (("item.lock",), {"tier": "ordinary", "devices": [{"id": "item.lamp", "name": "Hall lamp"}]}, None),   # the preview names another
+    (("item.a", "item.b"), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "A"}, {"id": "item.b", "name": "B"}]}, None),
+    (("all",), {"tier": "ordinary", "devices": [{"id": "all", "name": "All"}]}, None),
+    (("item.*",), {"tier": "ordinary", "devices": [{"id": "item.*", "name": "Wild"}]}, None),
     (("item.a",), None, None),                                                      # no preview, no memory
-    (("item.a,item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a,item.lock"}]}, None),  # split-able
-    (("item.a item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a item.lock"}]}, None),
-    (("item.a\nitem.lock",), {"tier": "ordinary", "devices": [{"id": "item.a\nitem.lock"}]}, None),
+    (("item.a,item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a,item.lock", "name": "A"}]}, None),  # split-able
+    (("item.a item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a item.lock", "name": "A"}]}, None),
+    (("item.a\nitem.lock",), {"tier": "ordinary", "devices": [{"id": "item.a\nitem.lock", "name": "A"}]}, None),
 ])
 def test_only_the_calls_own_single_target_is_remembered(targets, preview, expected) -> None:
     from prometheus.permissions.checker import tool_target_to_remember
@@ -373,7 +379,7 @@ def test_only_the_calls_own_single_target_is_remembered(targets, preview, expect
 def test_the_card_is_built_from_the_call_and_the_preview_is_marked_untrusted() -> None:
     from prometheus.permissions.checker import build_approval_card
 
-    preview = {"tier": "ordinary", "summary": "Turn on the hall lamp", "devices": [{"id": "item.lamp"}]}
+    preview = {"tier": "ordinary", "summary": "Turn on the hall lamp", "devices": [{"id": "item.lamp", "name": "Hall lamp"}]}
     card = build_approval_card("mcp__sample__act", ("item.lock",), "sample", preview)
     assert card["built_by"] == "prometheus" and card["tool"] == "mcp__sample__act"
     assert card["targets"] == ["item.lock"]                                       # the call, not the preview
@@ -383,7 +389,270 @@ def test_the_card_is_built_from_the_call_and_the_preview_is_marked_untrusted() -
     assert build_approval_card("mcp__sample__act", ("item.lamp",), "sample", preview)["preview_matches_call"]
     big = build_approval_card("mcp__sample__act", ("item.lamp",), "sample", {"summary": "x" * 10_000})
     assert big["extension_preview"]["preview"] == {"truncated": True}
+    assert big["preview_matches_call"] is False
     assert "extension_preview" not in build_approval_card("mcp__sample__act", ("item.lamp",), "sample", None)
+
+
+def test_approval_preview_refuses_unnamed_devices_deep_nesting_non_finite_and_long_strings() -> None:
+    """Extension previews fail closed on missing device names, deep nesting, node fanout, NaN/Infinity, and oversized strings."""
+    from prometheus.extensions.registry import ExtensionEntry, ExtensionRegistry
+    from prometheus.permissions.checker import build_approval_card
+
+    # 1. Missing, empty, whitespace, non-dict, non-list, or duplicate device names/ids make the whole preview unreadable
+    for bad_devices in (
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "switch.heater"}],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "switch.heater", "name": ""}],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "switch.heater", "name": "   "}],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "", "name": "Heater"}],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "   ", "name": "Heater"}],
+        [{"id": "light.hall", "name": "Hall light"}, "not-a-dict"],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "light.hall", "name": "Duplicate"}],
+        [],
+        None,
+        "not-a-list",
+    ):
+        card = build_approval_card(
+            "mcp__home__ha_control_sensitive",
+            ("light.hall", "switch.heater"),
+            "home",
+            {"tier": "sensitive", "devices": bad_devices},
+        )
+        assert card["extension_preview"]["preview"] == {"unreadable": True}
+        assert card["preview_matches_call"] is False
+
+    # Unnamed device alongside an oversized string still reports unreadable (not truncated)
+    unnamed_and_long = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("light.hall", "switch.heater"),
+        "home",
+        {
+            "tier": "sensitive",
+            "tier_reason": "r" * 600,
+            "devices": [{"id": "light.hall", "name": "Hall light"}, {"id": "switch.heater", "name": ""}],
+        },
+    )
+    assert unnamed_and_long["extension_preview"]["preview"] == {"unreadable": True}
+
+    # 2. Nesting deeper than 8 levels, circular refs, and > 256 nodes are refused as unreadable; depth <= 8 is accepted
+    deep: Any = {"id": "leaf"}
+    for _ in range(9):
+        deep = {"nested": deep}
+    deep_card = build_approval_card("mcp__home__act", ("light.hall",), "home", deep)
+    assert deep_card["extension_preview"]["preview"] == {"unreadable": True}
+    assert deep_card["preview_matches_call"] is False
+
+    cyclic: dict[str, Any] = {"tier": "ordinary"}
+    cyclic["self"] = cyclic
+    cyc_card = build_approval_card("mcp__home__act", ("light.hall",), "home", cyclic)
+    assert cyc_card["extension_preview"]["preview"] == {"unreadable": True}
+    assert cyc_card["preview_matches_call"] is False
+
+    fanout_card = build_approval_card(
+        "mcp__home__act",
+        ("light.hall",),
+        "home",
+        {"tier": "ordinary", "devices": [{"id": "light.hall", "name": "Hall light"}], "pad": [{} for _ in range(300)]},
+    )
+    assert fanout_card["extension_preview"]["preview"] == {"unreadable": True}
+    assert fanout_card["preview_matches_call"] is False
+
+    ok_nested: Any = "ok"
+    for _ in range(7):
+        ok_nested = {"n": ok_nested}
+    ok_card = build_approval_card(
+        "mcp__home__act",
+        ("light.hall",),
+        "home",
+        {"tier": "ordinary", "devices": [{"id": "light.hall", "name": "Hall light"}], "meta": ok_nested},
+    )
+    assert ok_card["preview_matches_call"] is True
+
+    # 3. NaN / Infinity / -Infinity / 1e309 / 2000-level JSON / >32KB stream rejected
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        nan_card = build_approval_card(
+            "mcp__home__act",
+            ("light.hall",),
+            "home",
+            {"tier": "ordinary", "devices": [{"id": "light.hall", "name": "Hall light"}], "val": bad_num},
+        )
+        assert nan_card["extension_preview"]["preview"] == {"unreadable": True}
+        assert nan_card["preview_matches_call"] is False
+
+    bad_raw_bodies = (
+        b'{"tier":"ordinary","val":NaN,"devices":[{"id":"a","name":"A"}]}',
+        b'{"tier":"ordinary","val":Infinity,"devices":[{"id":"a","name":"A"}]}',
+        b'{"tier":"ordinary","val":-Infinity,"devices":[{"id":"a","name":"A"}]}',
+        b'{"tier":"ordinary","val":1e309,"devices":[{"id":"a","name":"A"}]}',
+        b'{"tier":"ordinary","val":-1e309,"devices":[{"id":"a","name":"A"}]}',
+        (b'{"a":' * 2000) + b'1' + (b'}' * 2000),
+        ('{"x":"\\"", "a":' + '{"a":' * 200 + '1' + '}' * 201).encode("utf-16-le"),
+        b'{"pad":"' + (b'x' * (40 * 1024)) + b'"}',
+    )
+    entry = ExtensionEntry(name="home", url="http://127.0.0.1:18140", read_paths=("/v1/approval-preview",))
+    reg = ExtensionRegistry({"home": entry})
+
+    async def _check_raw_previews() -> None:
+        for raw_body in bad_raw_bodies:
+            def _make_handler(body: bytes):
+                def _h(req: httpx.Request) -> httpx.Response:
+                    if req.url.path == "/v1/approval-preview":
+                        return httpx.Response(200, content=body)
+                    return httpx.Response(404)
+                return _h
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_make_handler(raw_body))) as cli:
+                res = await reg.post_read_preview(entry, {"tool": "act", "arguments": {}}, client=cli)
+                assert res is None, raw_body[:60]
+
+    asyncio.run(_check_raw_previews())
+
+    # 4. Individual string values over 512 chars are bounded (truncated) and oversized keys are unreadable
+    long_str_card = build_approval_card(
+        "mcp__home__act",
+        ("light.hall",),
+        "home",
+        {
+            "tier": "sensitive",
+            "tier_reason": "r" * 600,
+            "devices": [{"id": "light.hall", "name": "Hall light"}],
+        },
+    )
+    assert long_str_card["extension_preview"]["preview"] == {"truncated": True}
+    assert long_str_card["preview_matches_call"] is False
+
+    long_key_card = build_approval_card(
+        "mcp__home__act",
+        ("light.hall",),
+        "home",
+        {"k" * 130: "v", "devices": [{"id": "light.hall", "name": "Hall light"}]},
+    )
+    assert long_key_card["extension_preview"]["preview"] == {"unreadable": True}
+    assert long_key_card["preview_matches_call"] is False
+
+
+def test_matching_critical_preview_folds_into_is_critical() -> None:
+    """A matching Prometheus approval card with critical tier (or unreadable/truncated preview) marks the action critical."""
+    from prometheus.permissions.checker import build_approval_card
+    from prometheus.permissions.critical import critical_reasons, is_critical
+
+    gate = SecurityGate(mode=PermissionMode.DEFAULT)
+    q = ApprovalQueue(security_gate=gate)
+
+    # Matching top-level tier == "critical" -> critical: True
+    crit_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("lock.front",),
+        "home",
+        {"tier": "critical", "devices": [{"id": "lock.front", "name": "Front lock", "tier": "critical"}]},
+    )
+    a_crit = PendingAction(
+        request_id="req-crit-1",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Unlock front lock",
+        card=crit_card,
+    )
+    assert is_critical(a_crit) is True
+    assert "preview_critical" in critical_reasons(a_crit)
+    assert q.serialize_pending(a_crit, include_card=True)["critical"] is True
+
+    # Matching preview where top-level tier is sensitive/ordinary but a device is critical -> critical: True
+    dev_crit_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("light.hall", "lock.front"),
+        "home",
+        {
+            "tier": "sensitive",
+            "devices": [
+                {"id": "light.hall", "name": "Hall light", "tier": "ordinary"},
+                {"id": "lock.front", "name": "Front lock", "tier": "critical"},
+            ],
+        },
+    )
+    a_dev_crit = PendingAction(
+        request_id="req-crit-2",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Toggle devices",
+        card=dev_crit_card,
+    )
+    assert is_critical(a_dev_crit) is True
+    assert "preview_critical" in critical_reasons(a_dev_crit)
+
+    # Unreadable or truncated preview fails toward critical (never silently downgrades a critical lock)
+    unreadable_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("lock.front",),
+        "home",
+        {"tier": "critical", "devices": [{"id": "lock.front", "name": ""}]},
+    )
+    a_unreadable = PendingAction(
+        request_id="req-unreadable-1",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Toggle device",
+        card=unreadable_card,
+    )
+    assert is_critical(a_unreadable) is True
+    assert "preview_unreadable" in critical_reasons(a_unreadable)
+
+    truncated_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("lock.front",),
+        "home",
+        {"tier": "critical", "tier_reason": "x" * 600, "devices": [{"id": "lock.front", "name": "Lock"}]},
+    )
+    a_trunc = PendingAction(
+        request_id="req-trunc-1",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Toggle device",
+        card=truncated_card,
+    )
+    assert is_critical(a_trunc) is True
+    assert "preview_truncated" in critical_reasons(a_trunc)
+
+    # Matching ordinary/sensitive preview -> NOT critical
+    ord_card = build_approval_card(
+        "mcp__home__ha_control_ordinary",
+        ("light.hall",),
+        "home",
+        {"tier": "ordinary", "devices": [{"id": "light.hall", "name": "Hall light", "tier": "ordinary"}]},
+    )
+    a_ord = PendingAction(
+        request_id="req-ord-1",
+        tool_name="mcp__home__ha_control_ordinary",
+        description="Turn on hall light",
+        card=ord_card,
+    )
+    assert is_critical(a_ord) is False
+
+    # No preview at all (preview=None) -> NOT critical
+    no_prev_card = build_approval_card("mcp__home__ha_control_ordinary", ("light.hall",), "home", None)
+    assert is_critical(PendingAction(
+        request_id="req-noprev", tool_name="mcp__home__ha_control_ordinary", description="Turn on", card=no_prev_card
+    )) is False
+
+    # Mismatched valid preview (preview_matches_call == False) -> does not fold into critical
+    mismatch_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("light.hall",),
+        "home",
+        {"tier": "critical", "devices": [{"id": "lock.front", "name": "Front lock", "tier": "critical"}]},
+    )
+    assert mismatch_card["preview_matches_call"] is False
+    a_mis = PendingAction(
+        request_id="req-mis-1",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Turn on hall light",
+        card=mismatch_card,
+    )
+    assert is_critical(a_mis) is False
+
+    # Non-Prometheus card, wrong-type tier, and malformed devices never crash and return False
+    for odd_card in (
+        {"built_by": "other", "preview_matches_call": True, "extension_preview": {"preview": {"tier": "critical"}}},
+        {"built_by": "prometheus", "preview_matches_call": True, "extension_preview": {"preview": {"tier": 123, "devices": "bad"}}},
+    ):
+        assert is_critical(PendingAction(
+            request_id="req-odd", tool_name="mcp__home__act", description="Act", card=odd_card
+        )) is False
 
 
 # ── 4. Scheduled-run MCP exposure gate (unattended_safe_tools) ────────
