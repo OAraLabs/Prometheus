@@ -18,29 +18,40 @@ target-VM desktop automation without adding any new dependencies.
 
 SECURITY INVARIANTS ENFORCED HERE
 ---------------------------------
-* **TLS mandatory, never ``verify=False``:** ``base_url`` must use ``https://``
-  with no embedded credentials, and ``httpx.Client`` runs with
-  ``follow_redirects=False`` so a 3xx redirect can never leak the bearer token.
+* **TLS mandatory, never ``verify=False``, no ambient proxy/netrc:**
+  ``base_url`` must use ``https://`` with no embedded credentials, no path/
+  params/query/fragment, and a valid port. ``httpx.Client`` runs with
+  ``trust_env=False`` and ``follow_redirects=False`` so ambient proxy env
+  vars, ``~/.netrc``, or 3xx redirects can never divert or leak the bearer
+  token.
+* **Bounded streaming reads:** Responses are streamed via ``client.stream()``
+  and aborted immediately if ``Content-Length`` or accumulated bytes exceed
+  ``MAX_NOCA_RESPONSE_BYTES``.
 * **Local-only by default (Decision 3):** ``base_url`` must target loopback
   (``127.0.0.1``, ``::1``, ``localhost``, or ``host.openshell.internal``)
   unless the operator explicitly sets ``allow_remote=True`` in target config.
 * **Narrow verb boundary:** Only ``click``, ``set_value``, ``type_text``,
-  ``press_key``, and ``scroll`` are implemented. ``browser_javascript``,
+  ``press_key`` (restricted to ``ALLOWED_KEYS``), and element-targeted
+  ``scroll`` are implemented. ``browser_javascript``,
   ``clipboard_write_and_paste``, ``drag``, ``move_pointer``, and ``hotkey``
   are deliberately absent.
-* **Token redaction:** Bearer tokens are read from ``token_file`` (stripping
-  NOCA's optional tab-separated scope list) and never appear in ``repr()``,
-  logs, or raised exceptions.
-* **D19 window identity & password floor:** ``Observation.app`` comes strictly
-  from the controller's authoritative root descriptor, never the caller's
-  claim. Nodes flagged ``protected=True`` have their labels/values redacted
-  and are surfaced as ``"password text"`` in ``WindowCapture.roles`` so
-  ``thumbnails.decide_capture`` always skips capturing protected screens.
+* **Token & path redaction:** Bearer tokens are read from ``token_file``
+  (stripping NOCA's optional tab-separated scope list) and never appear in
+  ``repr()``, logs, or raised exceptions. Local file-open errors omit raw
+  filesystem paths.
+* **D19 window identity & password floor:** ``observe()`` and ``capture()``
+  re-verify live window roots and assert ``header.root_id == info.root_id``.
+  Non-Linux remote providers leave negative web-content evidence as ``None``
+  (fail closed to ``SITE_UNKNOWN``). Nodes flagged ``protected=True`` or
+  password/secure roles/states are redacted and surfaced as
+  ``"password text"`` in ``WindowCapture.roles`` so ``thumbnails.py`` skips
+  capturing protected screens.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import math
 import ssl
@@ -52,6 +63,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from prometheus.computer.actions import ALLOWED_KEYS
 from prometheus.computer.discovery import AppRecord, WindowRecord
 from prometheus.computer.driver import (
     HALF_OK,
@@ -77,16 +89,24 @@ logger = logging.getLogger(__name__)
 DEFAULT_NOCA_TIMEOUT_S = 15.0
 DEFAULT_NOCA_MAX_NODES = 1000
 DEFAULT_NOCA_MAX_DEPTH = 25
+MAX_NOCA_NODES = 5000
+MAX_NOCA_DEPTH = 100
+MAX_NOCA_SCROLL_AMOUNT = 50
 MAX_NOCA_RESPONSE_BYTES = 16 * 1024 * 1024
 
 #: Hosts permitted when ``allow_remote`` is False (Decision 3 local-only floor,
 #: plus OpenShell's host-bridge alias ``host.openshell.internal``).
-_LOOPBACK_HOSTS: frozenset[str] = frozenset({
-    "127.0.0.1",
-    "::1",
+_LOOPBACK_DNS_HOSTS: frozenset[str] = frozenset({
     "localhost",
     "host.openshell.internal",
 })
+
+#: NOCA providers known to reliably flag embedded web content on nodes.
+#: Other providers (e.g. macOS AX / Windows UIA) report ``None`` rather than
+#: ``False`` so ``candidates.site_of`` fails closed to ``SITE_UNKNOWN``.
+_PROVIDERS_THAT_FLAG_WEB: frozenset[str] = frozenset({"linux_atspi"})
+
+_SCROLL_DIRECTIONS: frozenset[str] = frozenset({"up", "down", "left", "right"})
 
 #: NOCA ``ErrorCode`` values that mean the observation/state/target moved on.
 _STALE_ERROR_CODES: frozenset[str] = frozenset({
@@ -172,14 +192,51 @@ _IMPLEMENTED_VERBS: frozenset[str] = frozenset({
 })
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _strict_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and val.strip():
+        try:
+            return int(val.strip())
+        except ValueError:
+            pass
+    raise ValueError(f"{name} must be an integer")
+
+
+def _strict_pos_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a positive number")
+    fval = float(val)
+    if not math.isfinite(fval) or fval <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return fval
+
+
+def _strict_bounded_int(val: Any, name: str, lo: int, hi: int) -> int:
+    if not _is_strict_int(val):
+        raise ValueError(f"{name} must be an integer")
+    if val < lo or val > hi:
+        raise ValueError(f"{name} must be between {lo} and {hi}")
+    return val
+
+
 def _is_loopback_host(host: str) -> bool:
-    h = (host or "").strip().lower().rstrip(".")
-    if h in _LOOPBACK_HOSTS:
-        return True
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    # Check raw IP literals BEFORE stripping trailing dots so malformed IP
+    # strings like "127.0.0.1." are never treated as loopback IPs.
     try:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
-        return False
+        pass
+    return h.rstrip(".") in _LOOPBACK_DNS_HOSTS
 
 
 def validate_noca_base_url(base_url: str, *, allow_remote: bool = False) -> str:
@@ -187,12 +244,18 @@ def validate_noca_base_url(base_url: str, *, allow_remote: bool = False) -> str:
 
     Enforces:
     * ``https`` scheme only (bearer tokens never travel in cleartext).
-    * No embedded username/password in the URL.
-    * Non-empty hostname; loopback-only unless ``allow_remote=True``.
+    * No control characters, backslashes, embedded credentials, path prefix,
+      params, query, or fragment.
+    * Valid hostname and port (cross-checked with ``httpx.URL``).
+    * Loopback-only unless ``allow_remote=True``.
     """
     raw = str(base_url or "").strip()
     if not raw:
         raise ValueError("NOCA computer_controller base_url is required")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw) or "\\" in raw:
+        raise ValueError(
+            "NOCA computer_controller base_url contains illegal characters"
+        )
     parsed = urlparse(raw)
     if parsed.scheme.lower() != "https":
         raise ValueError(
@@ -206,10 +269,26 @@ def validate_noca_base_url(base_url: str, *, allow_remote: bool = False) -> str:
     host = parsed.hostname
     if not host:
         raise ValueError("NOCA computer_controller base_url must include a hostname")
-    if parsed.query or parsed.fragment:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"NOCA computer_controller base_url has invalid port: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("NOCA computer_controller base_url port out of range (1..65535)")
+    if parsed.path not in ("", "/"):
         raise ValueError(
-            "NOCA computer_controller base_url must not include query or fragment"
+            "NOCA computer_controller base_url must not include a path prefix"
         )
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(
+            "NOCA computer_controller base_url must not include params, query, or fragment"
+        )
+    try:
+        hx = httpx.URL(raw)
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"NOCA computer_controller base_url is invalid: {exc}") from exc
+    if hx.scheme != "https" or not hx.host:
+        raise ValueError("NOCA computer_controller base_url failed URL validation")
     if not allow_remote and not _is_loopback_host(host):
         raise ValueError(
             f"NOCA target host {host!r} is non-loopback and allow_remote is false "
@@ -224,7 +303,7 @@ def load_noca_token(*, token_file: str | Path | None = None,
 
     NOCA's token files store one literal token per line with an optional
     tab-separated scope list (``<token>\\tscope1,scope2``); only the token
-    before the first tab is returned.
+    before the first tab is returned. Error messages omit raw filesystem paths.
     """
     if token_file is not None:
         path = Path(token_file).expanduser()
@@ -232,7 +311,8 @@ def load_noca_token(*, token_file: str | Path | None = None,
             text = path.read_text(encoding="utf-8")
         except OSError as exc:
             raise DriverUnavailable(
-                f"NOCA auth token file could not be read: {exc.strerror or exc}"
+                f"NOCA auth token file could not be read: "
+                f"{exc.strerror or exc.__class__.__name__}"
             ) from exc
         for line in text.splitlines():
             stripped = line.strip()
@@ -248,6 +328,22 @@ def load_noca_token(*, token_file: str | Path | None = None,
             "NOCA computer_controller requires a bearer token (token_file)"
         )
     return tok
+
+
+def _is_protected_node(node: dict[str, Any]) -> bool:
+    if bool(node.get("protected", False)):
+        return True
+    raw_role = str(node.get("role") or "").strip().lower()
+    if "password" in raw_role or "secure" in raw_role:
+        return True
+    states = node.get("states")
+    if isinstance(states, list):
+        for st in states:
+            if isinstance(st, str):
+                low = st.strip().lower()
+                if "password" in low or "protected" in low:
+                    return True
+    return False
 
 
 def _normalise_role(raw_role: Any, *, protected: bool = False) -> str:
@@ -280,14 +376,17 @@ def _extract_field_opt_str(field_obj: Any, *, protected: bool = False) -> str | 
 def _extract_bounds(raw: Any) -> tuple[int, int, int, int] | None:
     if not isinstance(raw, dict):
         return None
-    try:
-        x = float(raw["x"])
-        y = float(raw["y"])
-        w = float(raw["width"])
-        h = float(raw["height"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0 or h <= 0:
+    vals: list[float] = []
+    for k in ("x", "y", "width", "height"):
+        v = raw.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        fv = float(v)
+        if not math.isfinite(fv):
+            return None
+        vals.append(fv)
+    x, y, w, h = vals
+    if w <= 0 or h <= 0:
         return None
     return (round(x), round(y), round(w), round(h))
 
@@ -328,15 +427,29 @@ class NocaTargetConfig:
         ca_file = str(ca_raw).strip() if ca_raw is not None and str(ca_raw).strip() else None
         tok_raw = raw.get("token_file")
         token_file = str(tok_raw).strip() if tok_raw is not None and str(tok_raw).strip() else None
-        timeout_s = float(raw.get("timeout_s", DEFAULT_NOCA_TIMEOUT_S))
-        if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError("NOCA connection.timeout_s must be a positive number")
+        timeout_s = _strict_pos_float(
+            raw.get("timeout_s", DEFAULT_NOCA_TIMEOUT_S), "NOCA connection.timeout_s"
+        )
+        max_nodes = _strict_bounded_int(
+            raw.get("max_nodes", DEFAULT_NOCA_MAX_NODES),
+            "NOCA connection.max_nodes",
+            1,
+            MAX_NOCA_NODES,
+        )
+        max_depth = _strict_bounded_int(
+            raw.get("max_depth", DEFAULT_NOCA_MAX_DEPTH),
+            "NOCA connection.max_depth",
+            1,
+            MAX_NOCA_DEPTH,
+        )
         return cls(
             base_url=base_url,
             ca_file=ca_file,
             token_file=token_file,
             allow_remote=allow_remote,
             timeout_s=timeout_s,
+            max_nodes=max_nodes,
+            max_depth=max_depth,
         )
 
 
@@ -345,6 +458,7 @@ class _RootInfo:
     root_id: str
     pid: int
     window_id: int
+    provider: str
     app_name: str
     bundle_id: str | None
     title: str
@@ -370,20 +484,23 @@ class NocaDriverAdapter:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._target = str(target)
+        if not isinstance(allow_remote, bool):
+            raise ValueError("allow_remote must be a boolean")
         self._base_url = validate_noca_base_url(
             base_url, allow_remote=allow_remote
         )
         self._ca_file = Path(ca_file).expanduser() if ca_file is not None else None
         self._token_file = Path(token_file).expanduser() if token_file is not None else None
         self._explicit_token = token
-        self._allow_remote = bool(allow_remote)
-        self._timeout_s = float(timeout_s)
-        self._max_nodes = int(max_nodes)
-        self._max_depth = int(max_depth)
+        self._allow_remote = allow_remote
+        self._timeout_s = _strict_pos_float(timeout_s, "timeout_s")
+        self._max_nodes = _strict_bounded_int(max_nodes, "max_nodes", 1, MAX_NOCA_NODES)
+        self._max_depth = _strict_bounded_int(max_depth, "max_depth", 1, MAX_NOCA_DEPTH)
         self._transport = transport
 
         self._client: httpx.Client | None = None
         self._bearer: str | None = None
+        self._lifecycle_lock = threading.Lock()
         self._busy = threading.Lock()
         self._state_lock = threading.Lock()
         #: Bijective maps between NOCA opaque root_ids and Prometheus int window_ids.
@@ -392,6 +509,8 @@ class NocaDriverAdapter:
         self._roots_by_key: dict[tuple[int, int], _RootInfo] = {}
         #: Live state_id per (pid, window_id) — superseded on every observe/error.
         self._snapshots: dict[tuple[int, int], str] = {}
+        #: Unusable observation reason per (pid, window_id) — refused in act().
+        self._unusable: dict[tuple[int, int], str] = {}
         #: Remembered advertised semantic actions per (state_id, element_token).
         self._node_actions: dict[tuple[str, str], tuple[str, ...]] = {}
 
@@ -404,52 +523,70 @@ class NocaDriverAdapter:
     # ── lifecycle ───────────────────────────────────────────────────────
 
     def start(self) -> None:
-        if self._client is not None:
-            return
-        bearer = load_noca_token(
-            token_file=self._token_file, token=self._explicit_token
-        )
-        verify: ssl.SSLContext | bool
-        if self._ca_file is not None:
+        with self._lifecycle_lock:
+            if self._client is not None:
+                return
+            bearer = load_noca_token(
+                token_file=self._token_file, token=self._explicit_token
+            )
+            verify: ssl.SSLContext
+            if self._ca_file is not None:
+                try:
+                    verify = ssl.create_default_context(cafile=str(self._ca_file))
+                except ssl.SSLError as exc:
+                    reason = getattr(exc, "reason", None) or exc.__class__.__name__
+                    raise DriverUnavailable(
+                        f"NOCA TLS CA file could not be loaded: {reason}"
+                    ) from exc
+                except OSError as exc:
+                    raise DriverUnavailable(
+                        f"NOCA TLS CA file could not be loaded: "
+                        f"{exc.strerror or exc.__class__.__name__}"
+                    ) from exc
+            else:
+                verify = ssl.create_default_context()
+
+            client_kwargs: dict[str, Any] = {
+                "base_url": self._base_url,
+                "headers": {"Authorization": f"Bearer {bearer}"},
+                "follow_redirects": False,
+                "trust_env": False,
+                "timeout": httpx.Timeout(self._timeout_s),
+            }
+            if self._transport is not None:
+                client_kwargs["transport"] = self._transport
+            else:
+                client_kwargs["verify"] = verify
+
+            client = httpx.Client(**client_kwargs)
             try:
-                verify = ssl.create_default_context(cafile=str(self._ca_file))
-            except (OSError, ssl.SSLError) as exc:
-                raise DriverUnavailable(
-                    f"NOCA TLS CA file could not be loaded: {exc}"
-                ) from exc
-        else:
-            verify = ssl.create_default_context()
-
-        client_kwargs: dict[str, Any] = {
-            "base_url": self._base_url,
-            "headers": {"Authorization": f"Bearer {bearer}"},
-            "follow_redirects": False,
-            "timeout": httpx.Timeout(self._timeout_s),
-        }
-        if self._transport is not None:
-            client_kwargs["transport"] = self._transport
-        else:
-            client_kwargs["verify"] = verify
-
-        client = httpx.Client(**client_kwargs)
-        try:
+                data = self._request(
+                    "GET", "/health/ready",
+                    client_override=client,
+                    bearer_override=bearer,
+                )
+                if not (isinstance(data, dict) and data.get("ready") is True):
+                    reason = (
+                        str(data.get("reason") or "").strip()
+                        if isinstance(data, dict) else ""
+                    ) or "controller did not report ready=true"
+                    raise DriverUnavailable(
+                        f"NOCA computer_controller is not ready: {reason}"
+                    )
+            except Exception:
+                client.close()
+                raise
+            # Publish client only after readiness succeeds.
             self._client = client
             self._bearer = bearer
-            data = self._request("GET", "/health/ready")
-            if isinstance(data, dict) and data.get("ready") is False:
-                reason = str(data.get("reason") or "controller reported ready=false")
-                raise DriverUnavailable(f"NOCA computer_controller is not ready: {reason}")
-        except Exception:
-            self._client = None
-            self._bearer = None
-            client.close()
-            raise
 
     def shutdown(self) -> None:
-        client, self._client = self._client, None
-        self._bearer = None
+        with self._lifecycle_lock:
+            client, self._client = self._client, None
+            self._bearer = None
         with self._state_lock:
             self._snapshots.clear()
+            self._unusable.clear()
             self._node_actions.clear()
         if client is not None:
             try:
@@ -471,11 +608,14 @@ class NocaDriverAdapter:
                 self.start()
             else:
                 data = self._request("GET", "/health/ready")
-                if isinstance(data, dict) and data.get("ready") is False:
-                    reason = str(data.get("reason") or "controller not ready")
+                if not (isinstance(data, dict) and data.get("ready") is True):
+                    reason = (
+                        str(data.get("reason") or "").strip()
+                        if isinstance(data, dict) else ""
+                    ) or "controller did not report ready=true"
                     return PreconditionResult(
-                        act=HalfResult(HALF_UNAVAILABLE, reason),
-                        observe=HalfResult(HALF_UNAVAILABLE, reason),
+                        act=HalfResult(HALF_UNAVAILABLE, "noca-controller", reason),
+                        observe=HalfResult(HALF_UNAVAILABLE, "noca-controller", reason),
                     )
             return PreconditionResult(
                 act=HalfResult(HALF_OK, "noca-controller"),
@@ -484,8 +624,8 @@ class NocaDriverAdapter:
         except DriverUnavailable as exc:
             detail = str(exc)
             return PreconditionResult(
-                act=HalfResult(HALF_UNAVAILABLE, detail),
-                observe=HalfResult(HALF_UNAVAILABLE, detail),
+                act=HalfResult(HALF_UNAVAILABLE, "noca-controller", detail),
+                observe=HalfResult(HALF_UNAVAILABLE, "noca-controller", detail),
             )
 
     # ── discovery (D8) ──────────────────────────────────────────────────
@@ -518,7 +658,8 @@ class NocaDriverAdapter:
         self, pid: int | None = None, on_screen_only: bool = True
     ) -> list[WindowRecord]:
         self.start()
-        roots = self._fetch_window_roots(pid=pid)
+        clean_pid = _strict_int(pid, "pid") if pid is not None else None
+        roots = self._fetch_window_roots(pid=clean_pid)
         out: list[WindowRecord] = []
         total = len(roots)
         for idx, info in enumerate(roots):
@@ -530,7 +671,7 @@ class NocaDriverAdapter:
                 pid=info.pid,
                 app_name=info.app_name,
                 title=info.title,
-                is_on_screen=True if on_screen_only else True,
+                is_on_screen=True,
                 z_index=z,
                 minimized=False,
             ))
@@ -542,16 +683,29 @@ class NocaDriverAdapter:
         self, target: str, app: str, pid: int, window_id: int
     ) -> Observation:
         self._assert_target(target)
+        clean_pid = _strict_int(pid, "pid")
+        clean_wid = _strict_int(window_id, "window_id")
         self.start()
-        key = (int(pid), int(window_id))
-        info = self._root_for(key)
+        key = (clean_pid, clean_wid)
+
+        # D19: re-verify live root identity for this PID rather than trusting
+        # a potentially stale cache from an earlier list_windows() call.
+        try:
+            live_roots = self._fetch_window_roots(pid=clean_pid)
+        except DriverBusy:
+            raise
+        except (StaleSnapshot, DriverUnavailable):
+            self._forget(key)
+            raise
+
+        info = next((r for r in live_roots if (r.pid, r.window_id) == key), None)
         if info is None:
             self._forget(key)
             return Observation(
-                target=target, app="", pid=pid, window_id=window_id,
+                target=target, app="", pid=clean_pid, window_id=clean_wid,
                 snapshot_id="", elements=(),
                 unusable_reason=(
-                    f"window ({pid}, {window_id}) is not known to the NOCA "
+                    f"window ({clean_pid}, {clean_wid}) is not known to the NOCA "
                     f"controller — refusing rather than falling back to the "
                     f"focused window"
                 ),
@@ -565,7 +719,9 @@ class NocaDriverAdapter:
         }
         try:
             data = self._request("POST", "/accessibility/snapshot", json_body=payload)
-        except DriverUnavailable:
+        except DriverBusy:
+            raise
+        except (StaleSnapshot, DriverUnavailable):
             self._forget(key)
             raise
 
@@ -573,7 +729,7 @@ class NocaDriverAdapter:
         if not isinstance(state, dict):
             self._forget(key)
             return Observation(
-                target=target, app="", pid=pid, window_id=window_id,
+                target=target, app="", pid=clean_pid, window_id=clean_wid,
                 snapshot_id="", elements=(),
                 unusable_reason="NOCA controller returned no retained semantic state",
             )
@@ -582,11 +738,22 @@ class NocaDriverAdapter:
         if not state_id:
             self._forget(key)
             return Observation(
-                target=target, app="", pid=pid, window_id=window_id,
+                target=target, app="", pid=clean_pid, window_id=clean_wid,
                 snapshot_id="", elements=(),
                 unusable_reason=(
                     "NOCA controller returned no state_id, so element refs "
                     "could not be bound to an observation"
+                ),
+            )
+        resp_root_id = str(header.get("root_id") or "").strip()
+        if resp_root_id != info.root_id:
+            self._forget(key)
+            return Observation(
+                target=target, app="", pid=clean_pid, window_id=clean_wid,
+                snapshot_id="", elements=(),
+                unusable_reason=(
+                    f"NOCA controller returned snapshot for unexpected root "
+                    f"(expected {info.root_id!r}, got {resp_root_id!r})"
                 ),
             )
 
@@ -602,6 +769,7 @@ class NocaDriverAdapter:
                 if ref:
                     ref_to_index[ref] = idx
 
+        provider_flags_web = info.provider.lower() in _PROVIDERS_THAT_FLAG_WEB
         elements: list[Element] = []
         context_nodes: list[ContextNode] = []
         actions_map: dict[tuple[str, str], tuple[str, ...]] = {}
@@ -610,7 +778,7 @@ class NocaDriverAdapter:
         for idx, node in enumerate(outline):
             if not isinstance(node, dict):
                 continue
-            protected = bool(node.get("protected", False))
+            protected = _is_protected_node(node)
             role = _normalise_role(node.get("role"), protected=protected)
             states_list = node.get("states") if isinstance(node.get("states"), list) else []
             in_web = _is_web_node(role, states_list)
@@ -643,7 +811,7 @@ class NocaDriverAdapter:
                 actions=actions_tuple,
                 enabled=node.get("enabled") if isinstance(node.get("enabled"), bool) else None,
                 selected=node.get("selected") if isinstance(node.get("selected"), bool) else None,
-                in_web_content=True if in_web else False,
+                in_web_content=True if in_web else (False if provider_flags_web else None),
                 parent_index=parent_index,
                 bounds=_extract_bounds(node.get("bounds")),
             ))
@@ -666,15 +834,28 @@ class NocaDriverAdapter:
             old_sid = self._snapshots.get(key)
             if old_sid and old_sid != state_id:
                 self._drop_actions_for_state(old_sid)
-            self._snapshots[key] = state_id
-            self._node_actions.update(actions_map)
+            if unusable:
+                self._snapshots.pop(key, None)
+                self._unusable[key] = unusable
+            else:
+                self._unusable.pop(key, None)
+                self._snapshots[key] = state_id
+                self._node_actions.update(actions_map)
+
+        web_content_seen: bool | None
+        if not outline:
+            web_content_seen = None
+        elif web_seen:
+            web_content_seen = True
+        else:
+            web_content_seen = False if provider_flags_web else None
 
         return Observation(
             target=target,
-            # D19: authoritative app name from controller root, never caller claim.
+            # D19: authoritative app name from live controller root, never caller claim.
             app=info.app_name,
-            pid=pid,
-            window_id=window_id,
+            pid=clean_pid,
+            window_id=clean_wid,
             snapshot_id=state_id,
             elements=tuple(elements),
             unusable_reason=unusable,
@@ -682,9 +863,9 @@ class NocaDriverAdapter:
             truncated=truncated,
             truncation_reason=truncation_reason,
             elements_complete=(not truncated),
-            total_element_count=int(total_count) if isinstance(total_count, int) else None,
-            returned_element_count=int(returned_count) if isinstance(returned_count, int) else None,
-            web_content_seen=web_seen if outline else None,
+            total_element_count=total_count if _is_strict_int(total_count) else None,
+            returned_element_count=returned_count if _is_strict_int(returned_count) else None,
+            web_content_seen=web_content_seen,
             context_nodes=tuple(context_nodes),
         )
 
@@ -695,26 +876,38 @@ class NocaDriverAdapter:
             )
         target = str(arguments.get("target") or "")
         self._assert_target(target)
-        self.start()
 
         try:
-            key = (int(arguments["pid"]), int(arguments["window_id"]))
+            key = (
+                _strict_int(arguments["pid"], "pid"),
+                _strict_int(arguments["window_id"], "window_id"),
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise DriverUnavailable(f"{verb}: missing valid pid/window_id") from exc
 
         sid = str(arguments.get("snapshot_id") or "").strip()
         with self._state_lock:
+            unusable_reason = self._unusable.get(key)
             live_sid = self._snapshots.get(key)
+        if unusable_reason:
+            raise DriverUnavailable(f"{verb}: refused against unusable observation ({unusable_reason})")
         if not sid or live_sid != sid:
             raise StaleSnapshot(
                 f"{verb}: snapshot {sid!r} is stale (live: {live_sid!r})"
             )
 
         route, body = self._build_action(verb, sid, arguments)
+        self.start()
         try:
             data = self._request("POST", route, json_body=body, is_mutation=True)
             return self._verdict(verb, data, arguments)
-        except (StaleSnapshot, ActionOutcomeUnknown):
+        except DriverBusy:
+            # DriverBusy proves nothing was dispatched; keep the live snapshot.
+            raise
+        except Exception:
+            # Any other failure (stale, unknown outcome, failed verification,
+            # transport/server error) means we can no longer vouch for the
+            # snapshot, so forget it immediately.
             self._forget(key)
             raise
 
@@ -726,20 +919,29 @@ class NocaDriverAdapter:
 
         Invalidates the live snapshot first (matching ``CuaDriverAdapter``),
         re-verifies the window root's authoritative ``app_name`` (D19), checks
-        the whole semantic walk for ``protected`` / password / unnamed text
-        fields, and only fetches pixels when the walk is complete and safe.
+        the whole semantic walk for completeness and ``protected`` / password /
+        unnamed text fields, and only fetches pixels when positive evidence
+        establishes the walk is complete and clean.
+
+        Note: NOCA exposes semantic snapshots and screenshots as two separate
+        endpoints (``POST /accessibility/snapshot`` then ``GET /screenshot/``),
+        which carries a narrow TOCTOU window between the password check and
+        the pixel read compared to Cua's single-call capture.
         """
         self._assert_target(target)
+        clean_pid = _strict_int(pid, "pid")
+        clean_wid = _strict_int(window_id, "window_id")
+        clean_dim = _strict_bounded_int(max_dimension, "max_dimension", 64, 4096)
         self.start()
-        key = (int(pid), int(window_id))
+        key = (clean_pid, clean_wid)
         self._forget(key)
 
         # Re-read live roots for this pid to catch window changes (D19).
-        live_roots = self._fetch_window_roots(pid=int(pid))
+        live_roots = self._fetch_window_roots(pid=clean_pid)
         info = next((r for r in live_roots if (r.pid, r.window_id) == key), None)
         if info is None:
             return WindowCapture(
-                target=target, app=app, pid=pid, window_id=window_id,
+                target=target, app=app, pid=clean_pid, window_id=clean_wid,
                 app_name=None,
             )
 
@@ -759,14 +961,58 @@ class NocaDriverAdapter:
         ) or (snap_data.get("state") if isinstance(snap_data, dict) else None)
         if not isinstance(export, dict):
             return WindowCapture(
-                target=target, app=app, pid=pid, window_id=window_id,
+                target=target, app=app, pid=clean_pid, window_id=clean_wid,
                 app_name=info.app_name or None,
                 degraded=True,
             )
 
-        outline = export.get("outline") if isinstance(export.get("outline"), list) else []
-        trunc = export.get("truncation") if isinstance(export.get("truncation"), dict) else {}
-        truncated = bool(trunc.get("truncated", False))
+        # Verify response root_id matches requested window root.
+        exp_root = str(
+            export.get("root_id")
+            or (export.get("header") or {}).get("root_id")
+            or ""
+        ).strip()
+        if exp_root != info.root_id:
+            return WindowCapture(
+                target=target, app=app, pid=clean_pid, window_id=clean_wid,
+                app_name=None,
+                degraded=True,
+            )
+
+        outline = export.get("outline")
+        trunc = export.get("truncation")
+        counts = export.get("counts") if isinstance(export.get("counts"), dict) else {}
+
+        # Positive-evidence floor: empty/missing outline, missing truncation
+        # report, or truncated/dropped counts fail closed as incomplete_walk.
+        truncated_nodes = counts.get("truncated_nodes")
+        retained_nodes = counts.get("retained_nodes")
+        returned_nodes = counts.get("returned_nodes")
+        missing_evidence = (
+            not isinstance(outline, list)
+            or len(outline) == 0
+            or not isinstance(trunc, dict)
+            or not isinstance(trunc.get("truncated"), bool)
+        )
+        counts_truncated = (
+            (_is_strict_int(truncated_nodes) and truncated_nodes > 0)
+            or (
+                _is_strict_int(retained_nodes)
+                and _is_strict_int(returned_nodes)
+                and retained_nodes != returned_nodes
+            )
+        )
+        truncated = bool(trunc.get("truncated")) if isinstance(trunc, dict) else True
+        if missing_evidence or counts_truncated or truncated:
+            return WindowCapture(
+                target=target,
+                app=app,
+                pid=clean_pid,
+                window_id=clean_wid,
+                app_name=info.app_name or None,
+                degraded=missing_evidence,
+                truncated=True if (truncated or counts_truncated) else False,
+            )
 
         roles: list[str] = []
         unnamed_text_fields = 0
@@ -774,7 +1020,7 @@ class NocaDriverAdapter:
         for node in outline:
             if not isinstance(node, dict):
                 continue
-            protected = bool(node.get("protected", False))
+            protected = _is_protected_node(node)
             role = _normalise_role(node.get("role"), protected=protected)
             roles.append(role)
             if protected or "password" in role.lower():
@@ -784,18 +1030,18 @@ class NocaDriverAdapter:
                 if not lbl:
                     unnamed_text_fields += 1
 
-        # Privacy floor: never even request pixels if incomplete or protected.
-        if truncated or has_password or unnamed_text_fields > 0:
+        # Privacy floor: never even request pixels if protected/unnamed text box.
+        if has_password or unnamed_text_fields > 0:
             return WindowCapture(
                 target=target,
                 app=app,
-                pid=pid,
-                window_id=window_id,
+                pid=clean_pid,
+                window_id=clean_wid,
                 app_name=info.app_name or None,
                 roles=tuple(roles),
                 unnamed_text_fields=unnamed_text_fields,
                 degraded=False,
-                truncated=truncated,
+                truncated=False,
                 frame_valid=None,
             )
 
@@ -805,7 +1051,7 @@ class NocaDriverAdapter:
             params={
                 "root_id": info.root_id,
                 "media_type": "image/png",
-                "model_width": max(64, int(max_dimension)),
+                "model_width": clean_dim,
             },
         )
         state = shot.get("state") if isinstance(shot, dict) else None
@@ -816,6 +1062,15 @@ class NocaDriverAdapter:
         frame_valid: bool | None = None
 
         if isinstance(state, dict):
+            shot_hdr = state.get("header")
+            if isinstance(shot_hdr, dict):
+                shot_root = str(shot_hdr.get("root_id") or "").strip()
+                if shot_root and shot_root != info.root_id:
+                    return WindowCapture(
+                        target=target, app=app, pid=clean_pid, window_id=clean_wid,
+                        app_name=None,
+                        roles=tuple(roles),
+                    )
             # Support inline base64 image payload from VisualStateSummary.
             img = state.get("image") or state.get("payload")
             if isinstance(img, dict) and img.get("disposition") == "inline":
@@ -828,9 +1083,9 @@ class NocaDriverAdapter:
             if isinstance(geom, dict):
                 w = geom.get("model_image_width_px") or geom.get("image_width_px")
                 h = geom.get("model_image_height_px") or geom.get("image_height_px")
-                if isinstance(w, int):
+                if _is_strict_int(w):
                     image_w = w
-                if isinstance(h, int):
+                if _is_strict_int(h):
                     image_h = h
             cursor = state.get("cursor")
             if isinstance(cursor, dict) and isinstance(cursor.get("composition_confirmed"), bool):
@@ -839,13 +1094,13 @@ class NocaDriverAdapter:
         return WindowCapture(
             target=target,
             app=app,
-            pid=pid,
-            window_id=window_id,
+            pid=clean_pid,
+            window_id=clean_wid,
             app_name=info.app_name or None,
             roles=tuple(roles),
             unnamed_text_fields=unnamed_text_fields,
             degraded=False,
-            truncated=truncated,
+            truncated=False,
             frame_valid=frame_valid,
             image_mime=image_mime,
             image_base64=image_b64,
@@ -865,6 +1120,7 @@ class NocaDriverAdapter:
     def _forget(self, key: tuple[int, int]) -> None:
         with self._state_lock:
             old_sid = self._snapshots.pop(key, None)
+            self._unusable.pop(key, None)
             if old_sid:
                 self._drop_actions_for_state(old_sid)
 
@@ -873,24 +1129,21 @@ class NocaDriverAdapter:
         for k in stale_keys:
             self._node_actions.pop(k, None)
 
-    def _root_for(self, key: tuple[int, int]) -> _RootInfo | None:
-        with self._state_lock:
-            return self._roots_by_key.get(key)
-
     def _fetch_window_roots(self, *, pid: int | None) -> list[_RootInfo]:
-        params = {"pid": int(pid)} if pid is not None else None
+        params = {"pid": pid} if pid is not None else None
         data = self._request("GET", "/accessibility/windows", params=params)
         raw_roots = data.get("roots") if isinstance(data, dict) else None
         if not isinstance(raw_roots, list):
             return []
         out: list[_RootInfo] = []
+        seen_keys: set[tuple[int, int]] = set()
         with self._state_lock:
             for item in raw_roots:
                 if not isinstance(item, dict):
                     continue
                 root_id = str(item.get("root_id") or "").strip()
                 item_pid = item.get("pid")
-                if not root_id or not isinstance(item_pid, int) or item_pid <= 0:
+                if not root_id or not _is_strict_int(item_pid) or item_pid <= 0:
                     continue
                 wid = self._root_to_wid.get(root_id)
                 if wid is None:
@@ -898,20 +1151,29 @@ class NocaDriverAdapter:
                     self._next_wid += 1
                     self._root_to_wid[root_id] = wid
                 app_name = str(item.get("app_name") or "").strip()
+                provider = str(item.get("provider") or "").strip()
                 bundle_raw = item.get("bundle_id")
                 bundle_id = str(bundle_raw).strip() if isinstance(bundle_raw, str) and bundle_raw.strip() else None
                 info = _RootInfo(
                     root_id=root_id,
                     pid=item_pid,
                     window_id=wid,
+                    provider=provider,
                     app_name=app_name,
                     bundle_id=bundle_id,
                     title=str(item.get("title") or ""),
                     active=bool(item.get("active", False)),
                     focused=bool(item.get("focused", False)),
                 )
-                self._roots_by_key[(info.pid, info.window_id)] = info
+                k = (info.pid, info.window_id)
+                self._roots_by_key[k] = info
+                seen_keys.add(k)
                 out.append(info)
+            # Prune vanished roots for the queried scope (all or single PID)
+            # so closed windows never remain cached.
+            for existing_key in list(self._roots_by_key):
+                if (pid is None or existing_key[0] == pid) and existing_key not in seen_keys:
+                    self._roots_by_key.pop(existing_key, None)
         return out
 
     def _build_action(
@@ -935,46 +1197,67 @@ class NocaDriverAdapter:
             token = str(arguments.get("element_token") or "").strip()
             if not token:
                 raise DriverUnavailable("set_value requires element_token")
-            text = str(arguments.get("text", ""))
+            raw_text = arguments.get("text")
+            if not isinstance(raw_text, str):
+                raise DriverUnavailable("set_value requires a string text argument")
             with self._state_lock:
                 advertised = self._node_actions.get((state_id, token), ())
             if "set_value" in advertised and "set_text" not in advertised:
                 act_obj: dict[str, Any] = {
                     "action": "set_value",
                     "target": {"ref": token},
-                    "value": text,
+                    "value": raw_text,
                 }
             else:
                 act_obj = {
                     "action": "set_text",
                     "target": {"ref": token},
-                    "text": text,
+                    "text": raw_text,
                 }
             return "/accessibility/action", {
                 "state_id": state_id,
                 "action": act_obj,
             }
         if verb == "type_text":
+            raw_text = arguments.get("text")
+            if not isinstance(raw_text, str):
+                raise DriverUnavailable("type_text requires a string text argument")
             return "/keyboard/type", {
                 "state_id": state_id,
                 "target": {"focused": True},
-                "text": str(arguments.get("text", "")),
+                "text": raw_text,
             }
         if verb == "press_key":
-            key = str(arguments.get("key") or "").strip()
-            if not key:
-                raise DriverUnavailable("press_key requires key")
+            raw_key = arguments.get("key")
+            key = str(raw_key or "").strip().lower() if isinstance(raw_key, str) else ""
+            if not key or key not in ALLOWED_KEYS:
+                raise DriverUnavailable(
+                    f"press_key refused disallowed key {raw_key!r} "
+                    f"(allowed: {sorted(ALLOWED_KEYS)})"
+                )
             return "/keyboard/keyPress", {
                 "state_id": state_id,
                 "target": {"focused": True},
                 "key": key,
             }
         if verb == "scroll":
+            # NOCA's /mouse/scroll requires a SemanticRefTarget (or visual
+            # coordinates, which this adapter deliberately does not expose).
             token = str(arguments.get("element_token") or "").strip()
             if not token:
-                raise DriverUnavailable("scroll requires element_token")
-            direction = str(arguments.get("direction") or "down").strip().lower()
-            amount = max(1, int(arguments.get("amount", 1)))
+                raise DriverUnavailable(
+                    "scroll on NocaDriverAdapter requires a semantic element_token"
+                )
+            direction = str(arguments.get("direction") or "").strip().lower()
+            if direction not in _SCROLL_DIRECTIONS:
+                raise DriverUnavailable(
+                    f"scroll direction {direction!r} must be one of {sorted(_SCROLL_DIRECTIONS)}"
+                )
+            raw_amount = arguments.get("amount", 1)
+            try:
+                amount = _strict_bounded_int(raw_amount, "amount", 1, MAX_NOCA_SCROLL_AMOUNT)
+            except ValueError as exc:
+                raise DriverUnavailable(f"scroll: {exc}") from exc
             return "/mouse/scroll", {
                 "state_id": state_id,
                 "target": {"ref": token},
@@ -1001,10 +1284,12 @@ class NocaDriverAdapter:
             )
         if status != "dispatched":
             err = item.get("error") if isinstance(item.get("error"), dict) else {}
-            code = str(err.get("code") or status)
-            msg = str(err.get("message") or "")
+            code = str(err.get("code") or status).lower()
+            msg = self._scrub(str(err.get("message") or ""))
             if code in _STALE_ERROR_CODES:
                 raise StaleSnapshot(f"{verb}: {code}" + (f": {msg}" if msg else ""))
+            if code in _BUSY_ERROR_CODES:
+                raise DriverBusy(f"{verb}: {code}" + (f": {msg}" if msg else ""))
             raise DriverUnavailable(
                 f"{verb} did not land: NOCA controller reported {code}"
                 + (f" ({msg})" if msg else "")
@@ -1033,6 +1318,12 @@ class NocaDriverAdapter:
             "escalation": None,
         }
 
+    def _scrub(self, text: str, *, bearer_override: str | None = None) -> str:
+        secret = bearer_override or self._bearer
+        if secret and secret in text:
+            return text.replace(secret, "[REDACTED]")
+        return text
+
     def _request(
         self,
         method: str,
@@ -1041,20 +1332,52 @@ class NocaDriverAdapter:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         is_mutation: bool = False,
+        client_override: httpx.Client | None = None,
+        bearer_override: str | None = None,
     ) -> Any:
-        client = self._client
+        client = client_override if client_override is not None else self._client
         if client is None:
             raise DriverUnavailable("NocaDriverAdapter is not started")
         if not self._busy.acquire(blocking=False):
             raise DriverBusy("another NOCA computer_controller call is already in flight")
         try:
             try:
-                resp = client.request(
+                with client.stream(
                     method,
                     path,
                     params=params,
                     json=json_body,
-                )
+                ) as resp:
+                    status_code = resp.status_code
+                    if 300 <= status_code < 400:
+                        raise DriverUnavailable(
+                            f"NOCA controller returned unexpected redirect "
+                            f"({status_code}) on {method} {path} — redirects are refused"
+                        )
+                    cl_header = resp.headers.get("content-length")
+                    if cl_header is not None:
+                        try:
+                            if int(cl_header) > MAX_NOCA_RESPONSE_BYTES:
+                                raise DriverUnavailable(
+                                    f"NOCA controller response exceeded "
+                                    f"{MAX_NOCA_RESPONSE_BYTES} bytes"
+                                )
+                        except ValueError:
+                            pass
+
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_bytes():
+                        total += len(chunk)
+                        if total > MAX_NOCA_RESPONSE_BYTES:
+                            raise DriverUnavailable(
+                                f"NOCA controller response exceeded "
+                                f"{MAX_NOCA_RESPONSE_BYTES} bytes"
+                            )
+                        chunks.append(chunk)
+                    raw_bytes = b"".join(chunks)
+            except DriverUnavailable:
+                raise
             except httpx.TimeoutException as exc:
                 if is_mutation:
                     raise ActionOutcomeUnknown(
@@ -1070,27 +1393,20 @@ class NocaDriverAdapter:
                     f"{exc.__class__.__name__}"
                 ) from exc
 
-            if resp.is_redirect:
-                raise DriverUnavailable(
-                    f"NOCA controller returned unexpected redirect ({resp.status_code}) "
-                    f"on {method} {path} — redirects are refused"
-                )
-            if len(resp.content) > MAX_NOCA_RESPONSE_BYTES:
-                raise DriverUnavailable(
-                    f"NOCA controller response exceeded {MAX_NOCA_RESPONSE_BYTES} bytes"
-                )
-
             try:
-                body = resp.json()
-            except ValueError as exc:
+                body = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
                 raise DriverUnavailable(
-                    f"NOCA controller returned non-JSON response (HTTP {resp.status_code})"
+                    f"NOCA controller returned non-JSON response (HTTP {status_code})"
                 ) from exc
 
-            if resp.status_code >= 400 or (isinstance(body, dict) and body.get("ok") is False):
+            if status_code >= 400 or (isinstance(body, dict) and body.get("ok") is False):
                 err = body.get("error") if isinstance(body, dict) and isinstance(body.get("error"), dict) else {}
-                code = str(err.get("code") or f"http_{resp.status_code}").lower()
-                msg = str(err.get("message") or "").strip()
+                code = str(err.get("code") or f"http_{status_code}").lower()
+                msg = self._scrub(
+                    str(err.get("message") or "").strip(),
+                    bearer_override=bearer_override,
+                )
                 detail = f"{code}: {msg}" if msg else code
                 if code in _STALE_ERROR_CODES:
                     raise StaleSnapshot(f"NOCA controller rejected stale state ({detail})")
@@ -1101,6 +1417,11 @@ class NocaDriverAdapter:
                         f"NOCA controller deadline exceeded ({detail}); the action may still land"
                     )
                 raise DriverUnavailable(f"NOCA controller error ({detail})")
+
+            if not (200 <= status_code < 300):
+                raise DriverUnavailable(
+                    f"NOCA controller returned unexpected HTTP {status_code} on {method} {path}"
+                )
 
             if not isinstance(body, dict) or "data" not in body:
                 raise DriverUnavailable(

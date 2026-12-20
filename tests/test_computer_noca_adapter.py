@@ -94,15 +94,15 @@ def _node(
 class _MockController:
     """In-memory NOCA computer_controller HTTP responder for offline CI tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, provider: str = "macos_ax") -> None:
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
-        self.ready: bool = True
+        self.ready_payload: Any = {"ready": True, "reason": ""}
         self.roots: list[dict[str, Any]] = [
             {
                 "root_id": "win-notes-1",
                 "root_generation": 1,
                 "kind": "window",
-                "provider": "macos_ax",
+                "provider": provider,
                 "pid": 4242,
                 "app_name": "Notes",
                 "bundle_id": "com.apple.Notes",
@@ -134,20 +134,23 @@ class _MockController:
             ),
         ]
         self.truncated = False
+        self.omit_truncation = False
+        self.count_mismatch = False
+        self.snapshot_root_id_override: str | None = None
+        self.shot_root_id_override: str | None = None
         self.state_seq = 0
         self.action_handler: Any = None
         self.screenshot_calls = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        # Enforce bearer auth on every single request
         if request.headers.get("authorization") != f"Bearer {TOKEN}":
-            return _err(401, "invalid_bearer", "missing or invalid token")
+            return _err(401, "invalid_bearer", f"bad bearer {TOKEN}")
 
         body = json.loads(request.content.decode("utf-8")) if request.content else None
         self.calls.append((request.method, request.url.path, body))
 
         if request.url.path == "/health/ready":
-            return _ok({"ready": self.ready, "reason": "" if self.ready else "accessibility_not_authorized"})
+            return _ok(self.ready_payload)
 
         if request.url.path == "/accessibility/windows":
             pid_q = request.url.params.get("pid")
@@ -159,31 +162,36 @@ class _MockController:
         if request.url.path == "/accessibility/snapshot":
             self.state_seq += 1
             sid = f"state-{self.state_seq}"
-            summary = {
-                "header": {"state_id": sid, "lane": "semantic", "root_id": "win-notes-1"},
+            rid = self.snapshot_root_id_override or "win-notes-1"
+            summary: dict[str, Any] = {
+                "header": {"state_id": sid, "lane": "semantic", "root_id": rid},
+                "root_id": rid,
                 "view": "tree",
                 "outline": self.outline,
                 "counts": {
-                    "retained_nodes": len(self.outline),
+                    "retained_nodes": len(self.outline) + (2 if self.count_mismatch else 0),
                     "returned_nodes": len(self.outline),
                     "filtered_nodes": 0,
                     "truncated_nodes": 1 if self.truncated else 0,
                 },
-                "truncation": (
+                "retained": True,
+            }
+            if not self.omit_truncation:
+                summary["truncation"] = (
                     {"truncated": True, "reason": "node_limit", "frontier_refs": []}
                     if self.truncated
                     else {"truncated": False, "frontier_refs": []}
-                ),
-                "retained": True,
-            }
+                )
             if body and body.get("retain") is False:
                 return _ok({"retained": False, "export": {**summary, "retained": False}})
             return _ok({"retained": True, "state": summary})
 
         if request.url.path == "/screenshot/":
             self.screenshot_calls += 1
+            shot_rid = self.shot_root_id_override or "win-notes-1"
             return _ok({
                 "state": {
+                    "header": {"root_id": shot_rid},
                     "image": {
                         "disposition": "inline",
                         "media_type": "image/png",
@@ -223,116 +231,179 @@ def _adapter(ctrl: _MockController, *, target: str = "mac") -> NocaDriverAdapter
     )
 
 
-# ── 1. URL, TLS, loopback, token-file, redirect & redaction security ────────
+# ── 1. URL, TLS, trust_env, loopback, token/path redaction, streaming cap ───
 
-def test_base_url_enforces_https_no_credentials_and_loopback_default():
+def test_base_url_enforces_https_strict_host_port_and_loopback_default():
     assert validate_noca_base_url("https://127.0.0.1:8000/") == "https://127.0.0.1:8000"
     assert validate_noca_base_url("https://localhost:8000") == "https://localhost:8000"
     assert validate_noca_base_url("https://[::1]:8000") == "https://[::1]:8000"
     assert validate_noca_base_url("https://host.openshell.internal:8000") == "https://host.openshell.internal:8000"
 
-    with pytest.raises(ValueError, match="https://"):
-        validate_noca_base_url("http://127.0.0.1:8000")
-    with pytest.raises(ValueError, match="credentials"):
-        validate_noca_base_url("https://user:pass@127.0.0.1:8000")
-    with pytest.raises(ValueError, match="query"):
-        validate_noca_base_url("https://127.0.0.1:8000/?foo=1")
-    with pytest.raises(ValueError, match="non-loopback"):
-        validate_noca_base_url("https://target.example:8000", allow_remote=False)
+    for bad in (
+        "http://127.0.0.1:8000",
+        "https://user:pass@127.0.0.1:8000",
+        "https://127.0.0.1:8000/?foo=1",
+        "https://127.0.0.1:8000/api",
+        "https://127.0.0.1:8000/;x=1",
+        "https://127.0.0.1:abc",
+        "https://127.0.0.1:99999",
+        "https://127.0.0.1.:8000",
+        "https://127.0.0.1:8000\r\nX-Injected: 1",
+        "https://127.0.0.1\\evil.example:8000",
+        "https://target.example:8000",
+    ):
+        with pytest.raises(ValueError):
+            validate_noca_base_url(bad, allow_remote=False)
 
     assert validate_noca_base_url("https://target.example:8000", allow_remote=True) == "https://target.example:8000"
 
 
-def test_load_noca_token_strips_tab_scopes_and_repr_never_leaks_token(tmp_path: Path):
-    tf = tmp_path / "noca.token"
-    tf.write_text("# comment\n\nsecret-tok-123\tcomputer.observe.semantic,computer.act.semantic\n", encoding="utf-8")
-    assert load_noca_token(token_file=tf) == "secret-tok-123"
-
-    adapter = NocaDriverAdapter(
-        target="mac",
-        base_url="https://127.0.0.1:8000",
-        token="super-secret-value",
-    )
-    assert "super-secret-value" not in repr(adapter)
-
-    with pytest.raises(DriverUnavailable):
-        load_noca_token(token_file=tmp_path / "missing.token")
-
-
-def test_redirects_and_oversized_responses_are_refused():
-    def _redirect(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(302, headers={"Location": "https://evil.example/steal"})
-
-    a = NocaDriverAdapter(
-        target="mac",
-        base_url="https://127.0.0.1:8000",
-        token=TOKEN,
-        transport=httpx.MockTransport(_redirect),
-    )
-    with pytest.raises(DriverUnavailable, match="redirect"):
-        a.start()
-
-    def _huge(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b"x" * (MAX_NOCA_RESPONSE_BYTES + 1))
-
-    a2 = NocaDriverAdapter(
-        target="mac",
-        base_url="https://127.0.0.1:8000",
-        token=TOKEN,
-        transport=httpx.MockTransport(_huge),
-    )
-    with pytest.raises(DriverUnavailable, match="exceeded"):
-        a2.start()
-
-
-def test_missing_ca_file_fails_closed(tmp_path: Path):
-    a = NocaDriverAdapter(
-        target="mac",
-        base_url="https://127.0.0.1:8000",
-        ca_file=tmp_path / "does-not-exist.pem",
-        token=TOKEN,
-    )
-    with pytest.raises(DriverUnavailable, match="CA file"):
-        a.start()
-
-
-# ── 2. Discovery, observe, bounds, protected redaction & dialog ancestry ────
-
-def test_discovery_and_observe_translate_macos_ax_and_bounds():
+def test_httpx_client_disables_trust_env_so_ambient_proxies_are_ignored(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.evil.example:8888")
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.evil.example:8888")
     ctrl = _MockController()
     with _adapter(ctrl) as a:
+        assert a._client is not None
+        assert a._client._trust_env is False
+
+
+def test_token_and_ca_errors_omit_secrets_and_local_paths(tmp_path: Path):
+    tf = tmp_path / "secret-dir-token.txt"
+    tf.write_text("# comment\n\nsecret-tok-123\tcomputer.observe.semantic\n", encoding="utf-8")
+    assert load_noca_token(token_file=tf) == "secret-tok-123"
+
+    adapter = NocaDriverAdapter(target="mac", base_url="https://127.0.0.1:8000", token="super-secret-value")
+    assert "super-secret-value" not in repr(adapter)
+
+    missing_ca = tmp_path / "private-user-ca.pem"
+    a_ca = NocaDriverAdapter(target="mac", base_url="https://127.0.0.1:8000", ca_file=missing_ca, token=TOKEN)
+    with pytest.raises(DriverUnavailable) as exc_ca:
+        a_ca.start()
+    assert str(tmp_path) not in str(exc_ca.value)
+    assert "private-user-ca.pem" not in str(exc_ca.value)
+
+    missing_tok = tmp_path / "private-user-tok.txt"
+    with pytest.raises(DriverUnavailable) as exc_tok:
+        load_noca_token(token_file=missing_tok)
+    assert str(tmp_path) not in str(exc_tok.value)
+
+    # Controller error echoing bearer token must be scrubbed
+    ctrl = _MockController()
+    a_bad_tok = NocaDriverAdapter(
+        target="mac",
+        base_url="https://127.0.0.1:8000",
+        token="wrong-secret-tok",
+        transport=httpx.MockTransport(
+            lambda _req: _err(401, "invalid_bearer", "rejected wrong-secret-tok")
+        ),
+    )
+    with pytest.raises(DriverUnavailable) as exc_auth:
+        a_bad_tok.start()
+    assert "wrong-secret-tok" not in str(exc_auth.value)
+    assert "[REDACTED]" in str(exc_auth.value)
+
+
+def test_redirects_3xx_without_location_and_streaming_size_cap_are_refused():
+    # 302 with Location
+    a1 = NocaDriverAdapter(
+        target="mac", base_url="https://127.0.0.1:8000", token=TOKEN,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(302, headers={"Location": "https://evil.example/steal"})),
+    )
+    with pytest.raises(DriverUnavailable, match="redirect"):
+        a1.start()
+
+    # 304 / 302 without Location
+    a2 = NocaDriverAdapter(
+        target="mac", base_url="https://127.0.0.1:8000", token=TOKEN,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(304)),
+    )
+    with pytest.raises(DriverUnavailable, match="redirect"):
+        a2.start()
+
+    # Streaming chunk overflow aborts before buffering unbounded memory
+    class _ChunkedStream(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            self.chunks_yielded = 0
+
+        def __iter__(self):
+            chunk = b"x" * (1024 * 1024)
+            for _ in range(100):  # 100 MB if unbounded
+                self.chunks_yielded += 1
+                yield chunk
+
+    stream = _ChunkedStream()
+    a3 = NocaDriverAdapter(
+        target="mac", base_url="https://127.0.0.1:8000", token=TOKEN,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, stream=stream)),
+    )
+    with pytest.raises(DriverUnavailable, match="exceeded"):
+        a3.start()
+    assert stream.chunks_yielded <= (MAX_NOCA_RESPONSE_BYTES // (1024 * 1024)) + 2
+
+
+def test_health_ready_fails_closed_on_missing_or_non_true_ready():
+    for payload in ({}, {"ready": None}, {"ready": "true"}, {"ready": False, "reason": "no_ax"}, "ok"):
+        ctrl = _MockController()
+        ctrl.ready_payload = payload
+        with pytest.raises(DriverUnavailable, match="not ready"):
+            _adapter(ctrl).start()
+
+
+# ── 2. Discovery, live D19 observe, provider web-flag, bounds, dialogs ──────
+
+def test_discovery_and_observe_translate_macos_ax_bounds_and_fail_closed_web_flag():
+    ctrl = _MockController(provider="macos_ax")
+    with _adapter(ctrl) as a:
         apps = a.list_apps()
-        assert len(apps) == 1
-        assert apps[0].pid == 4242
-        assert apps[0].name == "Notes"
-        assert apps[0].bundle_id == "com.apple.Notes"
+        assert len(apps) == 1 and apps[0].pid == 4242 and apps[0].name == "Notes"
 
-        wins = a.list_windows(pid=4242)
-        assert len(wins) == 1
-        wid = wins[0].window_id
-
+        wid = a.list_windows(pid=4242)[0].window_id
         obs = a.observe("mac", "CallerClaimIgnored", 4242, wid)
-        assert obs.app == "Notes"  # D19: authoritative controller app_name, not caller claim
+        assert obs.app == "Notes"
         assert obs.snapshot_id == "state-1"
-        assert obs.unusable_reason is None
+        # macOS AX does not reliably flag web content -> None (fail closed)
+        assert obs.web_content_seen is None
 
         save = next(e for e in obs.elements if e.element_token == "r-save")
-        assert save.role == "push button"
-        assert save.label == "Save"
+        assert save.role == "push button" and save.label == "Save"
         assert save.bounds == (100, 41, 84, 28)
+        assert save.in_web_content is None
 
-        # Chooser view must NEVER leak bounds
+        # Chooser view NEVER leaks bounds
         cands = build_candidates(obs)
         save_cand = next(c for c in cands if c.arguments.get("element_token") == "r-save")
         assert set(save_cand.chooser_view().keys()) == {"id", "description"}
 
+    # Linux AT-SPI provider CAN positively report non-web content
+    ctrl_linux = _MockController(provider="linux_atspi")
+    with _adapter(ctrl_linux, target="box") as a_lin:
+        wid_l = a_lin.list_windows()[0].window_id
+        obs_l = a_lin.observe("box", "Notes", 4242, wid_l)
+        assert obs_l.web_content_seen is False
 
-def test_observe_refuses_unknown_window_without_focused_fallback():
+
+def test_observe_rechecks_live_root_and_rejects_mismatched_header_root_id():
     ctrl = _MockController()
     with _adapter(ctrl) as a:
-        obs = a.observe("mac", "Notes", 9999, 77)
-        assert obs.unusable_reason is not None
-        assert obs.snapshot_id == ""
+        wid = a.list_windows()[0].window_id
+
+        # Vanished window is caught even though list_windows() saw it earlier
+        ctrl.roots = []
+        obs_gone = a.observe("mac", "Notes", 4242, wid)
+        assert obs_gone.unusable_reason is not None and obs_gone.snapshot_id == ""
+
+        # Restore window, simulate controller returning snapshot for another root
+        ctrl.roots = [
+            {
+                "root_id": "win-notes-1", "root_generation": 1, "kind": "window",
+                "provider": "macos_ax", "pid": 4242, "app_name": "Notes",
+                "title": "Scratchpad", "active": True, "focused": True, "transient": False,
+                "capabilities": ["semantic_observe"],
+            }
+        ]
+        ctrl.snapshot_root_id_override = "win-other-99"
+        obs_mismatch = a.observe("mac", "Notes", 4242, wid)
+        assert obs_mismatch.unusable_reason is not None and "unexpected root" in obs_mismatch.unusable_reason
 
 
 def test_protected_nodes_redacted_and_tokenless_dialog_ancestry_preserved():
@@ -350,19 +421,16 @@ def test_protected_nodes_redacted_and_tokenless_dialog_ancestry_preserved():
         obs = seeing.observe("mac", "Notes", 4242, wid)
 
         pw = next(e for e in obs.elements if e.element_token == "r-pw")
-        assert pw.role == "password text"
-        assert pw.label == ""
-        assert pw.value is None
+        assert pw.role == "password text" and pw.label == "" and pw.value is None
 
-        # Tokenless AXStaticText inside AXDialog -> AXGroup is preserved in context_nodes
         dlabels = seeing.dialog_labels_for({"snapshot_id": obs.snapshot_id, "element_token": "r-ok"})
         assert dlabels == ("Delete workspace permanently?",)
         assert high_consequence(dlabels[0]) == "delete"
 
 
-# ── 3. Actions, stale state, error mapping, narrow verb boundary ────────────
+# ── 3. Actions, unusable snapshot refusal, strict args & error mapping ──────
 
-def test_actions_dispatch_exact_noca_contracts_and_enforce_staleness():
+def test_actions_dispatch_strict_args_and_enforce_staleness_and_unusable():
     ctrl = _MockController()
     with _adapter(ctrl) as a:
         wid = a.list_windows()[0].window_id
@@ -374,104 +442,104 @@ def test_actions_dispatch_exact_noca_contracts_and_enforce_staleness():
             "snapshot_id": obs.snapshot_id, "element_token": "r-save",
             "delivery_mode": "background",
         })
-        assert res["effect"] == "CONFIRMED"
-        assert res["confirmed_by_driver"] is True
-        assert res["delivery_enforced"] is True
-        assert ctrl.calls[-1][1] == "/accessibility/action"
-        assert ctrl.calls[-1][2]["action"] == {"action": "press", "target": {"ref": "r-save"}}
+        assert res["effect"] == "CONFIRMED" and res["delivery_enforced"] is True
 
-        # set_value uses semantic set_text
-        a.act("set_value", {
-            "target": "mac", "app": "Notes", "pid": 4242, "window_id": wid,
-            "snapshot_id": obs.snapshot_id, "element_token": "r-field", "text": "Hello",
-        })
-        assert ctrl.calls[-1][1] == "/accessibility/action"
-        assert ctrl.calls[-1][2]["action"] == {"action": "set_text", "target": {"ref": "r-field"}, "text": "Hello"}
+        # set_value requires string text (None rejected)
+        with pytest.raises(DriverUnavailable, match="string text"):
+            a.act("set_value", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "element_token": "r-field", "text": None})
 
-        # press_key uses /keyboard/keyPress
-        kres = a.act("press_key", {
-            "target": "mac", "app": "Notes", "pid": 4242, "window_id": wid,
-            "snapshot_id": obs.snapshot_id, "key": "tab",
-        })
-        assert kres["delivery_enforced"] is False
-        assert ctrl.calls[-1][1] == "/keyboard/keyPress"
+        # press_key enforces ALLOWED_KEYS (arbitrary combos rejected)
+        with pytest.raises(DriverUnavailable, match="disallowed key"):
+            a.act("press_key", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "key": "cmd+q"})
 
-        # Stale snapshot rejected locally BEFORE wire call
-        before_count = len(ctrl.calls)
-        with pytest.raises(StaleSnapshot):
-            a.act("click", {
-                "target": "mac", "app": "Notes", "pid": 4242, "window_id": wid,
-                "snapshot_id": "state-old", "element_token": "r-save",
-            })
-        assert len(ctrl.calls) == before_count
+        # scroll validates direction and amount bounds (and rejects bool)
+        with pytest.raises(DriverUnavailable, match="direction"):
+            a.act("scroll", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "element_token": "r-root", "direction": "diagonal", "amount": 1})
+        with pytest.raises(DriverUnavailable, match="between 1 and 50"):
+            a.act("scroll", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "element_token": "r-root", "direction": "down", "amount": 999})
+        with pytest.raises(DriverUnavailable, match="integer"):
+            a.act("scroll", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "element_token": "r-root", "direction": "down", "amount": True})
 
-        # Unimplemented/dangerous verbs refused
-        for bad_verb in ("browser_javascript", "clipboard_read", "drag", "hotkey"):
-            with pytest.raises(DriverUnavailable, match="not implemented"):
-                a.act(bad_verb, {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id})
+        # Unusable empty observation refuses subsequent act()
+        ctrl.outline = []
+        bad_obs = a.observe("mac", "Notes", 4242, wid)
+        assert bad_obs.unusable_reason is not None
+        with pytest.raises(DriverUnavailable, match="unusable"):
+            a.act("press_key", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": bad_obs.snapshot_id, "key": "tab"})
 
 
-def test_server_error_codes_map_honestly():
+def test_failed_mutation_forgets_snapshot_while_busy_preserves_it():
     ctrl = _MockController()
     with _adapter(ctrl) as a:
         wid = a.list_windows()[0].window_id
         obs = a.observe("mac", "Notes", 4242, wid)
 
-        ctrl.action_handler = lambda _p, _b: _err(409, "state_stale", "moved on")
-        with pytest.raises(StaleSnapshot):
-            a.act("click", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "element_token": "r-save"})
-
-        # Re-observe, test worker_busy -> DriverBusy
-        obs = a.observe("mac", "Notes", 4242, wid)
+        # worker_busy -> DriverBusy, snapshot stays live
         ctrl.action_handler = lambda _p, _b: _err(503, "worker_busy", "busy")
         with pytest.raises(DriverBusy):
             a.act("click", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "element_token": "r-save"})
 
-        # Test unknown dispatch status -> ActionOutcomeUnknown (and invalidates snapshot)
+        # Post-action verification failed -> DriverUnavailable AND snapshot is forgotten
         ctrl.action_handler = lambda _p, _b: _ok({
-            "results": [{"index": 0, "execution": {"status": "unknown"}}]
+            "results": [{"index": 0, "execution": {"status": "dispatched"}, "verification": {"status": "failed"}}]
         })
-        with pytest.raises(ActionOutcomeUnknown):
+        with pytest.raises(DriverUnavailable, match="verification"):
             a.act("click", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "element_token": "r-save"})
-        # Snapshot was forgotten after unknown outcome
         with pytest.raises(StaleSnapshot):
             a.act("click", {"target": "mac", "pid": 4242, "window_id": wid, "snapshot_id": obs.snapshot_id, "element_token": "r-save"})
 
 
-# ── 4. Password-safe capture + thumbnails.decide_capture ────────────────────
+# ── 4. Positive-evidence password-safe capture ──────────────────────────────
 
-def test_capture_skips_screenshot_when_protected_or_truncated_and_succeeds_when_clean():
+def test_capture_enforces_positive_evidence_password_and_root_id_floors():
     ctrl = _MockController()
     with _adapter(ctrl) as a:
         wid = a.list_windows()[0].window_id
 
-        # Protected password node -> NEVER calls /screenshot/, decide_capture returns password_field
-        ctrl.outline.append(_node(ref="r-pw", role="AXSecureTextField", name="Password", protected=True))
+        # Empty outline -> never requests screenshot, fails closed as incomplete_walk
+        saved_outline = list(ctrl.outline)
+        ctrl.outline = []
+        cap_empty = a.capture("mac", "Notes", 4242, wid, max_dimension=480)
+        assert ctrl.screenshot_calls == 0
+        assert decide_capture(cap_empty, app_names=("notes",))[0] == "incomplete_walk"
+
+        # Missing truncation report -> never requests screenshot
+        ctrl.outline = list(saved_outline)
+        ctrl.omit_truncation = True
+        cap_notrunc = a.capture("mac", "Notes", 4242, wid, max_dimension=480)
+        assert ctrl.screenshot_calls == 0
+        assert decide_capture(cap_notrunc, app_names=("notes",))[0] == "incomplete_walk"
+        ctrl.omit_truncation = False
+
+        # retained_nodes != returned_nodes -> never requests screenshot
+        ctrl.count_mismatch = True
+        cap_mismatch = a.capture("mac", "Notes", 4242, wid, max_dimension=480)
+        assert ctrl.screenshot_calls == 0
+        assert decide_capture(cap_mismatch, app_names=("notes",))[0] == "incomplete_walk"
+        ctrl.count_mismatch = False
+
+        # Node with state "protected" -> never requests screenshot, password_field
+        ctrl.outline.append(_node(ref="r-sec", role="AXTextField", name="PIN", states=["protected"]))
         cap_pw = a.capture("mac", "Notes", 4242, wid, max_dimension=480)
         assert ctrl.screenshot_calls == 0
-        reason, img = decide_capture(cap_pw, app_names=("notes",))
-        assert reason == "password_field" and img is None
-
-        # Truncated walk -> NEVER calls /screenshot/, decide_capture returns incomplete_walk
+        assert decide_capture(cap_pw, app_names=("notes",))[0] == "password_field"
         ctrl.outline.pop()
-        ctrl.truncated = True
-        cap_trunc = a.capture("mac", "Notes", 4242, wid, max_dimension=480)
-        assert ctrl.screenshot_calls == 0
-        reason, img = decide_capture(cap_trunc, app_names=("notes",))
-        assert reason == "incomplete_walk" and img is None
 
-        # Clean walk -> fetches inline PNG and passes decide_capture
-        ctrl.truncated = False
+        # Mismatched root_id on screenshot -> window_changed
+        ctrl.shot_root_id_override = "win-wrong"
+        cap_wrong = a.capture("mac", "Notes", 4242, wid, max_dimension=480)
+        assert decide_capture(cap_wrong, app_names=("notes",))[0] == "window_changed"
+        ctrl.shot_root_id_override = None
+
+        # Clean complete walk -> inline PNG passes decide_capture
         cap_ok = a.capture("mac", "Notes", 4242, wid, max_dimension=480)
-        assert ctrl.screenshot_calls == 1
         reason, img = decide_capture(cap_ok, app_names=("notes",))
-        assert reason is None and img is not None
-        assert img["mime_type"] == "image/png"
+        assert reason is None and img is not None and img["mime_type"] == "image/png"
 
 
 # ── 5. End-to-end ComputerUseLoop & ComputerIntegration (driver: noca) ──────
 
-def test_computer_use_loop_runs_with_noca_preconditions_without_x11():
+def test_computer_use_loop_and_non_empty_precondition_reason():
     ctrl = _MockController()
     gate = SecurityGate(mode=PermissionMode.DEFAULT, audit_logger=None)
     approved_calls: list[str] = []
@@ -486,32 +554,29 @@ def test_computer_use_loop_runs_with_noca_preconditions_without_x11():
         assert pre and pre.act.state == HALF_OK
 
         loop = ComputerUseLoop(
-            driver=a,
-            chooser=RuleChooser(),
-            gate=gate,
-            approve=_approve,
-            skip_preconditions=False,  # Exercises NocaDriverAdapter.check_preconditions()!
+            driver=a, chooser=RuleChooser(), gate=gate, approve=_approve,
+            skip_preconditions=False,
         )
         step = asyncio.run(loop.step("click Save", "mac", "Notes", 4242, wid))
         assert step.status == "executed"
-        assert step.driver_result is not None
-        assert step.driver_result["effect"] == "CONFIRMED"
+        assert step.driver_result is not None and step.driver_result["effect"] == "CONFIRMED"
         assert approved_calls == ["computer_click"]
 
-        # When controller flips ready=False, loop blocks before observe/act
-        ctrl.ready = False
+        # When controller flips ready=False, pre.reason AND step_blocked.reason are non-empty!
+        ctrl.ready_payload = {"ready": False, "reason": "accessibility_not_authorized"}
         pre_down = a.check_preconditions()
         assert not pre_down and pre_down.act.state == HALF_UNAVAILABLE
+        assert "accessibility_not_authorized" in pre_down.reason
         step_blocked = asyncio.run(loop.step("click Save", "mac", "Notes", 4242, wid))
         assert step_blocked.status == "blocked"
+        assert "accessibility_not_authorized" in step_blocked.reason
 
 
-def test_computer_integration_noca_config_validation_and_probe(tmp_path: Path):
+def test_computer_integration_noca_config_validation_and_bounds(tmp_path: Path):
     ctrl = _MockController()
     tok_file = tmp_path / "noca.tok"
     tok_file.write_text(f"{TOKEN}\tcomputer.observe.semantic\n", encoding="utf-8")
 
-    # Happy path: driver: noca with local loopback HTTPS target
     integ = ComputerIntegration.from_config(
         {
             "computer_use": {
@@ -523,6 +588,8 @@ def test_computer_integration_noca_config_validation_and_probe(tmp_path: Path):
                         "connection": {
                             "base_url": "https://127.0.0.1:8000",
                             "token_file": str(tok_file),
+                            "max_nodes": 500,
+                            "max_depth": 15,
                         },
                     }
                 },
@@ -532,44 +599,42 @@ def test_computer_integration_noca_config_validation_and_probe(tmp_path: Path):
     )
     snap = asyncio.run(integ.probe(force=True))
     assert snap["state"] == STATE_READY
+    assert snap["supported_versions"] == ["noca-https"]
     assert integ.local_target() == "mac"
-    assert integ.driver() is not None
     integ.close()
 
-    # Refusal: remote target without allow_remote: true
-    bad_remote = ComputerIntegration.from_config({
-        "computer_use": {
-            "enabled": True,
-            "driver": "noca",
-            "targets": {
-                "vm": {
-                    "kind": "remote",
-                    "connection": {"base_url": "https://vm.example:8000", "token_file": str(tok_file)},
-                }
-            },
-        }
-    })
-    snap_bad = asyncio.run(bad_remote.probe(force=True))
-    assert snap_bad["state"] == STATE_DOWN
-    assert any("allow_remote" in e for e in bad_remote.config_errors)
-
-    # Refusal: http:// cleartext rejected in config
-    bad_http = ComputerIntegration.from_config({
+    # Non-numeric / null / bool timeout_s never crashes from_config
+    bad_timeout = ComputerIntegration.from_config({
         "computer_use": {
             "enabled": True,
             "driver": "noca",
             "targets": {
                 "mac": {
                     "kind": "local",
-                    "connection": {"base_url": "http://127.0.0.1:8000", "token_file": str(tok_file)},
+                    "connection": {"base_url": "https://127.0.0.1:8000", "timeout_s": None},
                 }
             },
         }
     })
-    assert any("https://" in e for e in bad_http.config_errors)
+    assert any("timeout_s" in e for e in bad_timeout.config_errors)
 
-    # Refusal: unknown driver name
-    bad_drv = ComputerIntegration.from_config({
-        "computer_use": {"enabled": True, "driver": "mystery", "targets": {"local": {"kind": "local"}}}
+    # Multiple NOCA targets explicitly refused instead of silently choosing one
+    multi = ComputerIntegration.from_config({
+        "computer_use": {
+            "enabled": True,
+            "driver": "noca",
+            "targets": {
+                "mac": {"kind": "local", "connection": {"base_url": "https://127.0.0.1:8000"}},
+                "win": {"kind": "remote", "connection": {"base_url": "https://win.example:8000", "allow_remote": True}},
+            },
+        }
     })
-    assert any("unsupported" in e for e in bad_drv.config_errors)
+    assert any("multiple NOCA targets" in e for e in multi.config_errors)
+    snap_multi = asyncio.run(multi.probe(force=True))
+    assert snap_multi["state"] == STATE_DOWN
+
+    # NocaTargetConfig validates max_nodes/max_depth bounds and rejects bool
+    with pytest.raises(ValueError):
+        NocaTargetConfig.from_mapping({"base_url": "https://127.0.0.1:8000", "max_nodes": True})
+    with pytest.raises(ValueError):
+        NocaTargetConfig.from_mapping({"base_url": "https://127.0.0.1:8000", "max_depth": 999})

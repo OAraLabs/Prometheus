@@ -304,7 +304,10 @@ class ComputerIntegration:
             "enabled": self.enabled,
             "state": self.state,
             "version": self._version,
-            "supported_versions": sorted(SUPPORTED_DRIVER_VERSIONS),
+            "supported_versions": (
+                ["noca-https"] if self.driver_backend == DRIVER_NOCA
+                else sorted(SUPPORTED_DRIVER_VERSIONS)
+            ),
             "execution_mode": EXECUTION_MODE,
             "telemetry": ("forced_off" if telemetry_floor_holds(self._env)
                           else "not_forced"),
@@ -694,8 +697,13 @@ def _noca_targets(raw: Any, errors: list[str]) -> TargetRegistry:
                 connection=conn,
                 description=str(spec.get("description", "")),
             )
-        except ValueError as exc:
+            registry.declare(target)
+        except (TypeError, ValueError) as exc:
             errors.append(f"computer_use.targets.{name}: {exc}")
             continue
-        registry.declare(target)
+    if len(registry.names()) > 1:
+        errors.append(
+            "computer_use.targets: multiple NOCA targets are not yet supported "
+            f"(declared: {', '.join(registry.names())}); declare a single target"
+        )
     return registry
