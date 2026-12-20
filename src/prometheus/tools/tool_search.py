@@ -18,6 +18,22 @@ def _permitted(tool_name: str) -> bool:
     return profile_permits(current_run_profile(), tool_name)
 
 
+def _offered_tools() -> frozenset[str]:
+    """Tool names already offered (callable) in the active agent round, or empty outside a run."""
+    import sys
+
+    mod = sys.modules.get("prometheus.engine.agent_loop")
+    if mod is None:
+        return frozenset()
+    var = getattr(mod, "_ROUND_OFFERED", None)
+    offered = var.get() if var is not None else None
+    return frozenset(offered) if offered else frozenset()
+
+
+def _already_loaded_note(tool_name: str) -> str:
+    return f"'{tool_name}' is already loaded and callable directly — call {tool_name}(...) now."
+
+
 # ---------------------------------------------------------------------------
 # Inline Levenshtein (avoids circular imports from adapter/validator)
 # ---------------------------------------------------------------------------
@@ -205,9 +221,13 @@ class ToolSearchTool(BaseTool):
         the query (the longest when names nest, as ``grep`` in ``lcm_grep``).
         Two candidates resolve nothing. A miss lists the 5 closest names."""
         assert self._registry is not None
+        offered = _offered_tools()
         tool = self._registry.get(name)
         if tool is not None and _permitted(tool.name):
-            return self._tool_schema(tool)
+            return self._tool_schema(
+                tool,
+                already_loaded=(tool.name in offered) if offered else None,
+            )
 
         # Check skills (a run whose profile does not permit the skill tool is not shown the skill catalogue;
         # a bot run is restricted strictly to its assigned manifest.skills and never sees host paths).
@@ -231,7 +251,11 @@ class ToolSearchTool(BaseTool):
         # After both exact lookups, so a skill named like a tool stays the skill.
         near = self._near_miss(name)
         if near is not None:
-            return self._tool_schema(near, resolved_from=name)
+            return self._tool_schema(
+                near,
+                resolved_from=name,
+                already_loaded=(near.name in offered) if offered else None,
+            )
 
         return ToolResult(
             output=json.dumps({
@@ -243,11 +267,20 @@ class ToolSearchTool(BaseTool):
         )
 
     @staticmethod
-    def _tool_schema(tool: BaseTool, resolved_from: str | None = None) -> ToolResult:
+    def _tool_schema(
+        tool: BaseTool,
+        resolved_from: str | None = None,
+        *,
+        already_loaded: bool | None = None,
+    ) -> ToolResult:
         result = tool.to_api_schema()
         result["type"] = "tool"
         if resolved_from is not None:
             result["resolved_from"] = resolved_from
+        if already_loaded is not None:
+            result["already_loaded"] = already_loaded
+            if already_loaded:
+                result["note"] = _already_loaded_note(tool.name)
         return ToolResult(output=json.dumps(result, indent=2))
 
     def _visible_tools(self) -> list[BaseTool]:
@@ -327,14 +360,19 @@ class ToolSearchTool(BaseTool):
         if not self.include_mcp:
             tools = [t for t in tools if not t.name.startswith("mcp__")]
 
-        # Empty query: return all tool + skill names
+        offered = _offered_tools()
+
+        # Empty query: return all tool + skill names (and already-callable names inside a run).
+        # Compact JSON avoids blowing the WebSocket tool-result preview cap on large registries.
         if not query.strip():
             names = sorted(t.name for t in tools)
             result: dict[str, Any] = {"tools": names}
+            if offered:
+                result["already_loaded"] = sorted(n for n in names if n in offered)
             visible_skills = self._visible_skills()
             if self._skill_registry is not None and _permitted("skill"):
                 result["skills"] = sorted(s.name for s in visible_skills)
-            return ToolResult(output=json.dumps(result, indent=2))
+            return ToolResult(output=json.dumps(result, separators=(",", ":")))
 
         query_lower = query.lower()
         scored: list[tuple[float, str, dict[str, Any]]] = []  # (score, type, entry)
@@ -345,6 +383,11 @@ class ToolSearchTool(BaseTool):
             entry = tool.to_api_schema()
             entry["type"] = "tool"
             entry["match_score"] = round(score, 3)
+            if offered:
+                is_loaded = tool.name in offered
+                entry["already_loaded"] = is_loaded
+                if is_loaded:
+                    entry["note"] = _already_loaded_note(tool.name)
             scored.append((score, "tool", entry))
 
         # Score skills — only those that actually match the query (SKILL_MIN_MATCH);
