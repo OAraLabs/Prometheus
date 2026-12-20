@@ -667,7 +667,7 @@ def create_app(
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
             # An UPLOAD-ONLY device (the browser extension's credential) gets exactly one door and not even the
             # chat client's list: a token that can only upload cannot be turned into a chat session.
-            # A STUDIO-ONLY device (OAra Studio's credential) likewise gets only its own list: media and speech.
+            # A STUDIO-ONLY device (OAra Studio's credential) likewise gets only its own list: media generation.
             if identity.upload_only:
                 if not is_upload_only_allowed(request.method, path):
                     return JSONResponse(status_code=403, content={
@@ -677,7 +677,7 @@ def create_app(
                 if not is_studio_only_allowed(request.method, path):
                     return JSONResponse(status_code=403, content={
                         "error": "studio_only",
-                        "detail": "this credential may generate media and speech for OAra Studio "
+                        "detail": "this credential may generate media for OAra Studio "
                                   "and do nothing else"})
             elif not identity.is_operator and not is_scoped_allowed(
                     request.method, path,
@@ -796,7 +796,7 @@ def create_app(
         if not isinstance(studio_only, bool):
             return JSONResponse(status_code=400, content={"error": "studio_only must be true or false"})
         if studio_only:
-            # OAra Studio's credential: media and speech generation and nothing else, so Studio never holds the
+            # OAra Studio's credential: media generation and nothing else, so Studio never holds the
             # owner token. Its media spend is held to web.studio_device.daily_cap_usd.
             if owner or upload_only:
                 return JSONResponse(status_code=400, content={
@@ -875,7 +875,7 @@ def create_app(
             # The browser extension's credential: it may upload a recording and nothing else.
             "upload_only": d.id in _uploaders,
             "extension_id": _uploaders.get(d.id),
-            # OAra Studio's credential: media and speech generation, metered, and nothing else.
+            # OAra Studio's credential: media generation, metered, and nothing else.
             "studio_only": d.id in _studios,
         } for d in _store.list_devices() if _everyone or d.id == self_id]
 

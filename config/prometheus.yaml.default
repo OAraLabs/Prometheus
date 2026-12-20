@@ -1337,12 +1337,12 @@ web:
     extension_ids: []
     allow_loopback_ports: false
   # OAra Studio's own credential: a studio-only device, minted once with the master token
-  # (POST /api/devices {"name": "OAra Studio", "studio_only": true}). It may call the media and speech routes
-  # Studio uses and nothing else. Each media request it makes is charged an ESTIMATE before the provider is
-  # called (image_usd per image, video_second_usd per second of video), and a request that would take the
-  # device's total for the UTC day over daily_cap_usd is refused with 429. Set the estimates from your
-  # providers' prices for their default models (the only models this device may use); the shipped ones are on
-  # the high side. A blank daily_cap_usd refuses every metered request. Speech is not metered.
+  # (POST /api/devices {"name": "OAra Studio", "studio_only": true}). It may call the media routes Studio
+  # uses and nothing else (not speech yet). Each media request it makes is charged an ESTIMATE before the
+  # provider is called (image_usd per image, video_second_usd per second of video), and a request that would
+  # take the device's total for the UTC day over daily_cap_usd is refused with 429. Set the estimates from
+  # your providers' prices for their default models (the only models this device may use); the shipped ones
+  # are on the high side. A blank daily_cap_usd refuses every metered request.
   studio_device:
     daily_cap_usd: 5.0
     image_usd: 0.10

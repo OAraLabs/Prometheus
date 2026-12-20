@@ -138,8 +138,9 @@ UPLOAD_ONLY_ALLOWED: frozenset[tuple[str, str]] = frozenset({
 STUDIO_ONLY_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/media/providers"),                     # which media providers are ready (no network)
     ("POST", "/api/media/generate"),                     # an image or a video; metered against the daily cap
-    ("POST", "/api/speech/speak"),                       # voiceover: text to speech
-    ("POST", "/api/speech/transcribe"),                  # captions: speech to text
+    # Not the speech routes (speak, transcribe): Studio does not call them yet (it calls /api/speech/tts and
+    # /stt, which the daemon does not have, and its captions need word timings transcribe does not return), and
+    # speech is not metered. They join this table when Studio uses them and their spend is metered.
 })
 
 #: The slash commands a scoped device may type. A message that is a command is not a conversation turn and runs

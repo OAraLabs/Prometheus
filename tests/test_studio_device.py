@@ -1,4 +1,4 @@
-"""A studio-only device (OAra Studio's credential) generates media and speech, is metered, and does nothing else."""
+"""A studio-only device (OAra Studio's credential) generates media, is metered, and does nothing else."""
 
 from __future__ import annotations
 
@@ -87,8 +87,6 @@ def test_its_table_is_exactly_studios_routes_and_every_route_exists():
     assert route_access.STUDIO_ONLY_ALLOWED == {
         ("GET", "/api/media/providers"),
         ("POST", "/api/media/generate"),
-        ("POST", "/api/speech/speak"),
-        ("POST", "/api/speech/transcribe"),
     }
     app = create_app({"web": {"api_token": "t"}})
     registered = {(m, r.path) for r in app.routes for m in getattr(r, "methods", None) or ()}
@@ -96,6 +94,9 @@ def test_its_table_is_exactly_studios_routes_and_every_route_exists():
     assert not route_access.is_studio_only_allowed("GET", "/api/media/generate")
     assert not route_access.is_studio_only_allowed("POST", "/api/media/generate/x")
     assert not route_access.is_studio_only_allowed("GET", "/api/speech")
+    # Not speech, until Studio calls the daemon's real speech routes and speech is metered (Will, 2026-12-20).
+    assert not route_access.is_studio_only_allowed("POST", "/api/speech/speak")
+    assert not route_access.is_studio_only_allowed("POST", "/api/speech/transcribe")
     # The media routes are still the operator's for every OTHER scoped device.
     assert ("POST", "/api/media/generate") in route_access.OPERATOR_ONLY
     assert ("GET", "/api/media/providers") in route_access.OPERATOR_ONLY
@@ -107,13 +108,16 @@ def test_it_reaches_its_routes(world, monkeypatch):
     with patch("prometheus.providers.xai_oauth.is_logged_in", return_value=False):
         r = client.get("/api/media/providers", headers=_bearer(minted["token"]))
     assert r.status_code == 200, r.text
-    # The speech routes answer it (the voice box may be off here); the middleware does not refuse it.
+
+
+def test_the_speech_routes_refuse_it(world):
+    # The speech routes are a chat client's, and not metered: the middleware refuses them before any voice box.
+    client, _, minted = world
     for path, kw in (("/api/speech/speak", {"json": {"text": "hello"}}),
-                     ("/api/speech/transcribe", {"content": b"", "headers": {"Content-Type": "audio/wav"}})):
+                     ("/api/speech/transcribe", {"content": b"RIFF", "headers": {"Content-Type": "audio/wav"}})):
         headers = {**_bearer(minted["token"]), **kw.pop("headers", {})}
         r = client.post(path, headers=headers, **kw)
-        assert r.status_code != 403, (path, r.status_code, r.text)
-        assert "studio_only" not in r.text
+        assert r.status_code == 403 and r.json()["error"] == "studio_only", (path, r.status_code, r.text)
 
 
 @pytest.mark.parametrize("method, path", [
@@ -172,7 +176,7 @@ def test_the_websocket_refuses_it(world):
     bridge = WebSocketBridge(config={"web": {"api_token": GLOBAL}}, device_store=store)
     bridge._api_token = GLOBAL
     identity, reason, _ = bridge._auth_decision(json.dumps({"type": "auth", "token": minted["token"]}))
-    assert identity is None and "media and speech" in reason
+    assert identity is None and "only generate media over REST" in reason
 
 
 def test_a_loopback_browser_origin_refuses_it(tmp_path):
@@ -347,6 +351,42 @@ def test_a_studio_caller_may_use_only_the_model_its_estimate_prices(tmp_path):
           patch("prometheus.providers.xai_oauth.get_access_token", return_value="oauth-tok-123456789")):
         assert owner.post("/api/media/generate", json={"provider": "xai", "slot": "image", "prompt": "a lamp",
                                                        "model": "some-premium-model-v9"}).status_code == 200
+
+
+def test_a_studio_caller_may_not_name_another_video_model(tmp_path):
+    from prometheus.web.media_proxy_routes import DEFAULT_XAI_VIDEO_MODEL
+
+    store, ident = _studio(tmp_path)
+    calls: list[str] = []
+    cfg = {"web": {"studio_device": {"daily_cap_usd": 100.0}}}
+    client = TestClient(_metered_app(_png_handler(calls), store, ident, cfg))
+    with (patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True),
+          patch("prometheus.providers.xai_oauth.get_access_token", return_value="oauth-tok-123456789")):
+        r = client.post("/api/media/generate", json={"provider": "xai", "slot": "video", "prompt": "waves",
+                                                     "duration_s": 5, "model": "some-premium-video-v9"})
+    assert r.status_code == 400 and r.json()["error"] == "model_not_allowed"
+    assert r.json()["allowed_model"] == DEFAULT_XAI_VIDEO_MODEL
+    assert calls == [] and store.studio_spent(ident.id, media_proxy_routes._utc_day()) == 0.0
+
+
+def test_auto_falling_back_to_gemini_pins_gemini_s_default(tmp_path, monkeypatch):
+    # With xAI not set up, auto resolves to Gemini; a model named for xAI is then refused against Gemini's default,
+    # before any charge. (Studio should leave ``model`` out when it asks for auto.)
+    from prometheus.web.media_proxy_routes import DEFAULT_GEMINI_IMAGE_MODEL, DEFAULT_XAI_IMAGE_MODEL
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTEST-gemini-key-0123456789")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    store, ident = _studio(tmp_path)
+    calls: list[str] = []
+    cfg = {"web": {"studio_device": {"daily_cap_usd": 100.0}}}
+    client = TestClient(_metered_app(_png_handler(calls), store, ident, cfg))
+    with patch("prometheus.providers.xai_oauth.is_logged_in", return_value=False):
+        r = client.post("/api/media/generate", json={"slot": "image", "prompt": "a lamp",
+                                                     "model": DEFAULT_XAI_IMAGE_MODEL})
+    assert r.status_code == 400 and r.json()["error"] == "model_not_allowed"
+    assert r.json()["allowed_model"] == DEFAULT_GEMINI_IMAGE_MODEL
+    assert calls == [] and store.studio_spent(ident.id, media_proxy_routes._utc_day()) == 0.0
 
 
 def test_auto_is_metered_on_the_provider_it_picks(tmp_path, monkeypatch):

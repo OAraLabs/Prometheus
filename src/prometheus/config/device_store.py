@@ -785,7 +785,7 @@ class DeviceStore:
     # A STUDIO-ONLY device: OAra Studio's credential
     # ------------------------------------------------------------------
     #
-    # OAra Studio generates media and speech through the daemon and must never hold the owner's token. Its device
+    # OAra Studio generates media through the daemon and must never hold the owner's token. Its device
     # is minted by the master token alone (POST /api/devices with ``studio_only``) and may call exactly the routes
     # in ``web/route_access.STUDIO_ONLY_ALLOWED``: never chat, never a session, never the WebSocket. What it spends
     # on media generation is metered per UTC day (``reserve_studio_spend``) against the owner's cap. Its tables
