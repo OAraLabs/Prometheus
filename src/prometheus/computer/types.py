@@ -107,6 +107,10 @@ class Element:
     #: term needs (computer-use v1.1 §5.4); carried here, not yet ruled on.
     in_web_content: bool | None = None
     parent_index: int | None = None
+    #: Optional logical screen bounds ``(x, y, width, height)`` when the driver
+    #: reports semantic geometry (e.g. NOCA ``computer_controller``). Never
+    #: exposed to the chooser (``Candidate.chooser_view`` stays id+description).
+    bounds: tuple[int, int, int, int] | None = None
 
     def describe(self) -> str:
         """How this element reads to a human — and to the chooser.

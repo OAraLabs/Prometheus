@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **551** of
+Every key in `config/prometheus.yaml.default` — **554** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -451,6 +451,7 @@ none either — the key is documented so its absence is visible.
 | `backend_probe.timeout_s` | `5.0` |
 | `computer_use` | *(section)* |
 | `computer_use.enabled` | `False` |
+| `computer_use.driver` | `cua` |
 | `computer_use.targets` | `{}` *(open map)* |
 | `computer_use.probe` | *(section)* |
 | `computer_use.probe.ttl_s` | `60` |
@@ -494,8 +495,10 @@ none either — the key is documented so its absence is visible.
 | `pillars` | *(section)* |
 | `pillars.shadow` | *(section)* |
 | `pillars.shadow.enabled` | `False` |
+| `pillars.shadow.content` | `False` |
 | `pillars.shadow.command` | `[]` |
 | `pillars.shadow.pillar` | `instinct` |
+| `pillars.shadow.points` | `['tool_choice']` |
 | `pillars.shadow.timeout_s` | `2.0` |
 | `pillars.shadow.max_queue` | `256` |
 | `pillars.shadow.db_path` | *(empty — no code default)* |

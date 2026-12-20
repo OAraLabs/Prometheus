@@ -501,6 +501,32 @@ def _glob_could_reach(pattern: str, roots: Iterable[str]) -> bool:
     return False
 
 
+def _card_preview_critical_reason(card: Any) -> str | None:
+    """Return a critical reason if Prometheus's approval card has a critical, unreadable, or truncated preview."""
+    if not isinstance(card, Mapping) or card.get("built_by") != "prometheus":
+        return None
+    ep = card.get("extension_preview")
+    if not isinstance(ep, Mapping):
+        return None
+    preview = ep.get("preview")
+    if not isinstance(preview, Mapping):
+        return None
+    if preview.get("unreadable") is True:
+        return "preview_unreadable"
+    if preview.get("truncated") is True:
+        return "preview_truncated"
+    if card.get("preview_matches_call") is not True:
+        return None
+    if preview.get("tier") == "critical":
+        return "preview_critical"
+    devices = preview.get("devices")
+    if isinstance(devices, list):
+        for dev in devices:
+            if isinstance(dev, Mapping) and dev.get("tier") == "critical":
+                return "preview_critical"
+    return None
+
+
 def critical_reasons(action: Any) -> tuple[str, ...]:
     """Why *action* must be answered in the app; empty when it may be answered from a notification.
 
@@ -516,6 +542,9 @@ def critical_reasons(action: Any) -> tuple[str, ...]:
         reasons.append("always_ask")
     if getattr(action, "arguments_cut", False):
         reasons.append("arguments_cut")
+    preview_reason = _card_preview_critical_reason(getattr(action, "card", None))
+    if preview_reason is not None:
+        reasons.append(preview_reason)
     description = str(getattr(action, "description", "") or "")
     if len(description) > DESCRIPTION_MAX_CHARS or len(description.splitlines()) > DESCRIPTION_MAX_LINES:
         reasons.append("long_description")
