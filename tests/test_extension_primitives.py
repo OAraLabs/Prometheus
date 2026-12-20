@@ -523,3 +523,191 @@ def test_an_approval_card_is_never_stored_with_the_event() -> None:
     assert "card" in payload                                                    # the live copy keeps it
     plain = ActivitySignal(kind="approval_pending", payload={"request_id": "r2"}, source="test")
     assert SignalBus.at_rest(plain) is plain                                     # nothing to drop: unchanged
+
+
+def test_extension_read_subpath_query_params_with_strict_query_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/extensions/{name}/v1/{subpath} accepts declared bounded query params under StrictQueryRoute
+    and rejects undeclared parameters with 400 (naming accepted parameters)."""
+    from prometheus.web.server import create_app
+    from prometheus.web.strict_query import StrictQueryRoute, known_query_names
+
+    # Verify the real create_app wires the route as a StrictQueryRoute with the exact 5 declared params.
+    real_app = create_app({})
+    ext_route = next(
+        r for r in real_app.routes
+        if isinstance(r, StrictQueryRoute) and r.path == "/api/extensions/{name}/v1/{subpath:path}"
+    )
+    assert known_query_names(ext_route.dependant) == {"before", "device", "limit", "room", "tier"}
+
+    monkeypatch.setenv("EXT_READ_TOK", "read-tok-q")
+    forwarded: list[dict[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/integration/manifest":
+            return httpx.Response(200, json={
+                "schema": "prometheus-extension-manifest/1",
+                "name": "sample",
+                "version": "0.1.0",
+                "kind": "connector",
+                "capabilities": ["sample/1"],
+                "read_paths": ["/v1/items", "/v1/activity"],
+                "read_params": None,  # null optional field must NOT lock out query parameters
+            })
+        if req.url.path == "/v1/activity":
+            q = dict(req.url.params)
+            forwarded.append(q)
+            return httpx.Response(200, json={"entries": [], "next_before": None, "echo": q})
+        return httpx.Response(404, json={"error": "not_found"})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg: dict[str, Any] = {
+        "extensions": {
+            "sample": {
+                "enabled": True,
+                "kind": "connector",
+                "url": "http://127.0.0.1:18130",
+                "token_env": "EXT_READ_TOK",
+            }
+        }
+    }
+    app = FastAPI()
+    app.router.route_class = StrictQueryRoute
+    register_extension_routes(app, config=cfg, client_factory=lambda: mock_client)
+    client = TestClient(app)
+
+    # 1. Declared bounded parameter succeeds (including exact 1 and 200 bounds) and forwards cleanly
+    r = client.get("/api/extensions/sample/v1/activity?limit=50")
+    assert r.status_code == 200
+    assert r.json()["echo"] == {"limit": "50"}
+    assert client.get("/api/extensions/sample/v1/activity?limit=1").status_code == 200
+    assert client.get("/api/extensions/sample/v1/activity?limit=200").status_code == 200
+
+    # 2. All five declared filter/paging params forward cleanly
+    r_all = client.get(
+        "/api/extensions/sample/v1/activity?limit=2&before=a_123&device=item.a&room=ZoneA&tier=critical"
+    )
+    assert r_all.status_code == 200
+    assert r_all.json()["echo"] == {
+        "limit": "2",
+        "before": "a_123",
+        "device": "item.a",
+        "room": "ZoneA",
+        "tier": "critical",
+    }
+
+    # 3. No parameters still succeeds
+    r_empty = client.get("/api/extensions/sample/v1/activity")
+    assert r_empty.status_code == 200
+    assert r_empty.json()["echo"] == {}
+
+    # 4. Undeclared parameter returns strict 400 naming both unknown and accepted params
+    sent_before = len(forwarded)
+    r_bad = client.get("/api/extensions/sample/v1/activity?bogus=1")
+    assert r_bad.status_code == 400
+    body = r_bad.json()
+    assert body["unknown"] == ["bogus"]
+    assert body["accepted"] == ["before", "device", "limit", "room", "tier"]
+    assert len(forwarded) == sent_before
+
+    # 5. Out-of-bounds limit and oversized string params are rejected before reaching the extension
+    assert client.get("/api/extensions/sample/v1/activity?limit=0").status_code == 422
+    assert client.get("/api/extensions/sample/v1/activity?limit=201").status_code == 422
+    assert client.get(f"/api/extensions/sample/v1/activity?device={'x' * 257}").status_code == 422
+    assert client.get(f"/api/extensions/sample/v1/activity?tier={'x' * 65}").status_code == 422
+    assert len(forwarded) == sent_before
+
+    # 6. Control characters in string query parameters are refused with 400
+    assert client.get("/api/extensions/sample/v1/activity?room=ZoneA%0d%0aInjected").status_code == 400
+    assert len(forwarded) == sent_before
+
+
+def test_extension_read_subpath_respects_manifest_read_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an extension declares per-path read_params in its manifest, only those params are forwarded,
+    accepted lists intersect with route params, and stale read_params clear if a later probe omits them."""
+    from prometheus.extensions.registry import sanitize_read_params
+    from prometheus.web.strict_query import StrictQueryRoute
+
+    # sanitize_read_params drops unsafe paths, invalid param names, and non-dict inputs
+    assert sanitize_read_params(None) == {}
+    assert sanitize_read_params(["not-a-dict"]) == {}
+    assert sanitize_read_params({
+        "/v1/activity": ["limit", "limit", "bad param", "before", "123invalid"],
+        "/v1/bad/../escape": ["limit"],
+        "/v1/items?x=1": ["limit"],
+        "/etc/passwd": ["limit"],
+    }) == {"/v1/activity": ["limit", "before"]}
+
+    monkeypatch.setenv("EXT_READ_TOK", "read-tok-mp")
+    manifest_state: dict[str, Any] = {
+        "include_read_params": True,
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/integration/manifest":
+            body: dict[str, Any] = {
+                "schema": "prometheus-extension-manifest/1",
+                "name": "sample",
+                "version": "0.1.0",
+                "kind": "connector",
+                "capabilities": ["sample/1"],
+                "read_paths": ["/v1/items", "/v1/activity"],
+            }
+            if manifest_state["include_read_params"]:
+                body["read_params"] = {
+                    "/v1/activity": ["limit", "before", "undeclared_by_route"],
+                    "/v1/items": [],
+                    "/v1/not_in_read_paths": ["limit"],
+                }
+            return httpx.Response(200, json=body)
+        if req.url.path in ("/v1/activity", "/v1/items"):
+            return httpx.Response(200, json={"echo": dict(req.url.params)})
+        return httpx.Response(404, json={"error": "not_found"})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg: dict[str, Any] = {
+        "extensions": {
+            "sample": {
+                "enabled": True,
+                "kind": "connector",
+                "url": "http://127.0.0.1:18131",
+                "token_env": "EXT_READ_TOK",
+            }
+        }
+    }
+    app = FastAPI()
+    app.router.route_class = StrictQueryRoute
+    register_extension_routes(app, config=cfg, client_factory=lambda: mock_client)
+    client = TestClient(app)
+
+    assert client.get("/api/extensions/sample/v1/activity?limit=10&before=cur1").status_code == 200
+    # tier is allowed by the route generally, but NOT declared for /v1/activity by this manifest;
+    # undeclared_by_route must NOT be advertised in accepted (intersected with route params).
+    r_narrow = client.get("/api/extensions/sample/v1/activity?tier=critical")
+    assert r_narrow.status_code == 400
+    assert r_narrow.json()["unknown"] == ["tier"]
+    assert r_narrow.json()["accepted"] == ["before", "limit"]
+    # Empty-string disallowed param is STILL rejected (never silently dropped)
+    assert client.get("/api/extensions/sample/v1/activity?tier=").status_code == 400
+    # Route still rejects undeclared_by_route even though manifest listed it
+    assert client.get("/api/extensions/sample/v1/activity?undeclared_by_route=1").status_code == 400
+    # /v1/items declared [] params -> ?limit=10 and ?tier= are 400
+    r_items = client.get("/api/extensions/sample/v1/items?limit=10")
+    assert r_items.status_code == 400
+    assert r_items.json()["unknown"] == ["limit"]
+    assert r_items.json()["accepted"] == []
+    assert client.get("/api/extensions/sample/v1/items?tier=").status_code == 400
+    # read_params cannot widen read_paths
+    assert client.get("/api/extensions/sample/v1/not_in_read_paths?limit=1").status_code == 404
+
+    # Subsequent probe omitting read_params clears stale restrictions
+    manifest_state["include_read_params"] = False
+    assert client.get("/api/extensions").status_code == 200
+    assert client.get("/api/extensions/sample/v1/activity?tier=critical").status_code == 200

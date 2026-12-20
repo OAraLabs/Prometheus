@@ -25,9 +25,10 @@ import httpx
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 MANIFEST_SAFE_KEYS = frozenset({
-    "schema", "name", "version", "kind", "capabilities", "scopes", "api_version", "read_paths",
+    "schema", "name", "version", "kind", "capabilities", "scopes", "api_version", "read_paths", "read_params",
 })
 _READ_PATH_TEMPLATE_RE = re.compile(r"^/v1(?:/(?:[A-Za-z0-9._-]+|\{[A-Za-z0-9_]+\}))+$")
+_READ_PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 #: One segment of a proxied read path, as the web layer hands it over (already percent-decoded once). No ``%``:
 #: a segment that still holds one was encoded twice, and the extension would decode it again (``%2e%2e`` to
 #: ``..``, ``%2f`` to ``/``) into a path the allowlist never saw.
@@ -48,6 +49,28 @@ def sanitize_read_paths(raw: Any) -> list[str]:
         if _READ_PATH_TEMPLATE_RE.match(p):
             if p not in out:
                 out.append(p)
+    return out
+
+
+def sanitize_read_params(raw: Any) -> dict[str, list[str]]:
+    """Keep only safe ``/v1/...`` path template -> declared query param name lists."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for k, v in list(raw.items())[:32]:
+        if not isinstance(k, str) or not isinstance(v, (list, tuple)):
+            continue
+        p = k.strip()
+        if ".." in p or "?" in p or "#" in p or not _READ_PATH_TEMPLATE_RE.match(p):
+            continue
+        names: list[str] = []
+        for item in v[:16]:
+            if not isinstance(item, str):
+                continue
+            n = item.strip()
+            if _READ_PARAM_NAME_RE.fullmatch(n) and n not in names:
+                names.append(n)
+        out[p] = names
     return out
 
 
@@ -74,12 +97,22 @@ class ExtensionConfigError(ValueError):
 class ExtensionUnavailable(RuntimeError):
     """Extension service could not be reached or answered an error."""
 
-    def __init__(self, message: str, *, status_code: int = 503, code: str = "extension_unavailable",
-                 upstream_status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 503,
+        code: str = "extension_unavailable",
+        upstream_status: int | None = None,
+        unknown: list[str] | None = None,
+        accepted: list[str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.upstream_status = upstream_status
+        self.unknown = unknown
+        self.accepted = accepted
 
 
 def _upstream_error(status: int) -> ExtensionUnavailable:
@@ -177,6 +210,9 @@ def sanitize_manifest(raw: Any) -> dict[str, Any]:
             continue
         if k == "read_paths":
             out[k] = sanitize_read_paths(raw[k])
+        elif k == "read_params":
+            if isinstance(raw[k], dict):
+                out[k] = sanitize_read_params(raw[k])
         else:
             out[k] = raw[k]
     return out
@@ -188,6 +224,7 @@ class ExtensionRegistry:
     def __init__(self, entries: dict[str, ExtensionEntry] | None = None) -> None:
         self._entries: dict[str, ExtensionEntry] = dict(entries or {})
         self._manifest_read_paths: dict[str, tuple[str, ...]] = {}
+        self._manifest_read_params: dict[str, dict[str, tuple[str, ...]]] = {}
 
     def names(self) -> list[str]:
         return sorted(self._entries)
@@ -244,8 +281,16 @@ class ExtensionRegistry:
                     if mr.status_code == 200:
                         manifest = mr.json()
                         clean_manifest = sanitize_manifest(manifest)
-                        if "read_paths" in clean_manifest:
-                            self._manifest_read_paths[entry.name] = tuple(clean_manifest["read_paths"])
+                        if isinstance(manifest, dict):
+                            if "read_paths" in clean_manifest:
+                                self._manifest_read_paths[entry.name] = tuple(clean_manifest["read_paths"])
+                            if "read_params" in clean_manifest:
+                                self._manifest_read_params[entry.name] = {
+                                    path: tuple(params)
+                                    for path, params in clean_manifest["read_params"].items()
+                                }
+                            else:
+                                self._manifest_read_params.pop(entry.name, None)
                 except Exception:
                     manifest = None
         finally:
@@ -292,19 +337,33 @@ class ExtensionRegistry:
             raise ExtensionUnavailable("invalid extension read path", status_code=400, code="bad_extension_path")
         target_path = "/v1/" + "/".join(segments)
         allowed = await self._ensure_read_paths(entry, client=client)
-        if not any(_matches_read_template(target_path, tmpl) for tmpl in allowed):
+        matched_template = next((tmpl for tmpl in allowed if _matches_read_template(target_path, tmpl)), None)
+        if matched_template is None:
             raise ExtensionUnavailable(
                 f"read path {target_path!r} is not declared by extension {entry.name!r}",
                 status_code=404,
                 code="extension_path_not_allowed",
             )
+        declared_map = self._manifest_read_params.get(entry.name)
+        if query_params and declared_map is not None:
+            accepted_for_path = set(declared_map.get(matched_template, ()))
+            unknown = sorted(set(query_params) - accepted_for_path)
+            if unknown:
+                raise ExtensionUnavailable(
+                    f"unknown query parameter{'s' if len(unknown) > 1 else ''}: {', '.join(unknown)}",
+                    status_code=400,
+                    code="unknown_query_parameter",
+                    unknown=unknown,
+                    accepted=sorted(accepted_for_path),
+                )
+        forward_params = {k: v for k, v in (query_params or {}).items() if v != ""}
         owns = client is None
         cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         try:
             try:
                 r = await cli.get(
                     f"{entry.url}{target_path}",
-                    params=query_params or None,
+                    params=forward_params or None,
                     headers=entry.read_headers(),
                 )
             except Exception as exc:
