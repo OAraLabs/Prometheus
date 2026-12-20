@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -857,15 +858,18 @@ class DeviceStore:
         remaining amount. A charge is never refunded: it is made before the provider is called, and a provider
         that failed may still have billed.
         """
-        if usd < 0 or cap < 0:
-            raise ValueError("spend and cap are never negative")
+        if not (math.isfinite(usd) and math.isfinite(cap)) or usd < 0 or cap < 0:
+            raise ValueError("spend and cap are finite and never negative")
         if not self._has_studio_table():
             raise ValueError("no studio-only device has been minted")
+        if self._conn.in_transaction:
+            # Joining another writer's open transaction would commit or roll back its work with ours. Refuse: the
+            # caller answers 503 and nothing is generated.
+            raise RuntimeError("the device registry has an open transaction")
         try:
-            if not self._conn.in_transaction:
-                # Take the write lock before reading, so another connection to this file cannot charge between
-                # this read and this write.
-                self._conn.execute("BEGIN IMMEDIATE")
+            # Take the write lock before reading, so another connection to this file cannot charge between this read
+            # and this write.
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
                 "SELECT usd FROM studio_spend WHERE device_id = ? AND day = ?", (device_id, day)).fetchone()
             spent = float(row["usd"]) if row is not None else 0.0

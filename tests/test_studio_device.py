@@ -319,3 +319,136 @@ def test_two_connections_cannot_both_spend_the_last_of_the_cap(tmp_path):
     assert store.reserve_studio_spend(ident.id, 0.0, cap=5.0, day="d")[0] is True
     with pytest.raises(ValueError):
         store.reserve_studio_spend(ident.id, -1.0, cap=5.0, day="d")
+
+
+# ── Review #1 on ca658d0 ─────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_a_studio_caller_may_use_only_the_model_its_estimate_prices(tmp_path):
+    from prometheus.web.media_proxy_routes import DEFAULT_XAI_IMAGE_MODEL
+
+    store, ident = _studio(tmp_path)
+    calls: list[str] = []
+    cfg = {"web": {"studio_device": {"daily_cap_usd": 1.0}}}
+    client = TestClient(_metered_app(_png_handler(calls), store, ident, cfg))
+    with (patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True),
+          patch("prometheus.providers.xai_oauth.get_access_token", return_value="oauth-tok-123456789")):
+        r = client.post("/api/media/generate", json={"provider": "xai", "slot": "image", "prompt": "a lamp",
+                                                     "model": "some-premium-model-v9"})
+        assert r.status_code == 400 and r.json()["error"] == "model_not_allowed"
+        assert r.json()["allowed_model"] == DEFAULT_XAI_IMAGE_MODEL
+        assert calls == [] and store.studio_spent(ident.id, media_proxy_routes._utc_day()) == 0.0
+        ok = client.post("/api/media/generate", json={"provider": "xai", "slot": "image", "prompt": "a lamp",
+                                                      "model": DEFAULT_XAI_IMAGE_MODEL})
+        assert ok.status_code == 200 and len(calls) == 1
+    # The owner still chooses any model.
+    owner = TestClient(_metered_app(_png_handler(calls), store, GLOBAL_IDENTITY, cfg))
+    with (patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True),
+          patch("prometheus.providers.xai_oauth.get_access_token", return_value="oauth-tok-123456789")):
+        assert owner.post("/api/media/generate", json={"provider": "xai", "slot": "image", "prompt": "a lamp",
+                                                       "model": "some-premium-model-v9"}).status_code == 200
+
+
+def test_auto_is_metered_on_the_provider_it_picks(tmp_path, monkeypatch):
+    store, ident = _studio(tmp_path)
+    calls: list[str] = []
+    cfg = {"web": {"studio_device": {"daily_cap_usd": 1.0, "image_usd": 0.25}}}
+    client = TestClient(_metered_app(_png_handler(calls), store, ident, cfg))
+    with (patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True),
+          patch("prometheus.providers.xai_oauth.get_access_token", return_value="oauth-tok-123456789")):
+        r = client.post("/api/media/generate", json={"slot": "image", "prompt": "a lamp"})   # provider: auto
+    assert r.status_code == 200 and len(calls) == 1
+    assert store.studio_spent(ident.id, media_proxy_routes._utc_day()) == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("asked, sent", [(1, 4), (6, 6), (30, 8), (-5, 4)])
+def test_gemini_video_is_charged_the_seconds_it_is_asked_to_make(tmp_path, monkeypatch, asked, sent):
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTEST-gemini-key-0123456789")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    file_uri = "https://generativelanguage.googleapis.com/v1beta/files/v1:download?alt=media"
+    seconds_sent: list[int] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith(":predictLongRunning"):
+            seconds_sent.append(json.loads(req.content)["parameters"]["durationSeconds"])
+            return httpx.Response(200, json={"name": "operations/op-1"})
+        if req.url.path == "/v1beta/operations/op-1":
+            return httpx.Response(200, json={"done": True, "response": {"generateVideoResponse": {
+                "generatedSamples": [{"video": {"uri": file_uri}}]}}})
+        if str(req.url) == file_uri:
+            return httpx.Response(200, content=b"\x00\x00\x00\x18ftypmp42v")
+        return httpx.Response(404)
+
+    store, ident = _studio(tmp_path)
+    cfg = {"web": {"studio_device": {"daily_cap_usd": 100.0, "video_second_usd": 0.5}}}
+    client = TestClient(_metered_app(handler, store, ident, cfg))
+    with patch("prometheus.providers.xai_oauth.is_logged_in", return_value=False):
+        monkeypatch.delenv("XAI_API_KEY", raising=False)
+        r = client.post("/api/media/generate", json={"slot": "video", "prompt": "waves", "duration_s": asked})
+    assert r.status_code == 200, r.text
+    assert seconds_sent == [sent]
+    assert store.studio_spent(ident.id, media_proxy_routes._utc_day()) == pytest.approx(0.5 * sent)
+
+
+def test_parser_and_internal_error_text_never_reaches_studio(tmp_path):
+    store, ident = _studio(tmp_path)
+    cfg = {"web": {"studio_device": {"daily_cap_usd": 1.0}}}
+
+    def html(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>not json</html>")
+
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise RuntimeError("internal-detail-7f3a")
+
+    for handler in (html, boom):
+        studio = TestClient(_metered_app(handler, store, ident, cfg))
+        r = _image(studio)
+        assert r.status_code == 502
+        assert "Expecting value" not in r.text and "internal-detail-7f3a" not in r.text, r.text
+    assert _image(TestClient(_metered_app(html, store, ident, cfg))).json()["error"] == "upstream_response_invalid"
+    # The owner still sees the cause.
+    owner = TestClient(_metered_app(boom, store, GLOBAL_IDENTITY, cfg))
+    assert "internal-detail-7f3a" in _image(owner).text
+
+
+def test_a_blank_cap_refuses_everything():
+    assert studio_spend_settings({"web": {"studio_device": {"daily_cap_usd": None}}})[0] == 0.0
+    assert studio_spend_settings({"web": {"studio_device": {}}})[0] == 5.0
+
+
+def test_the_store_refuses_nan_and_an_open_transaction(tmp_path):
+    store, ident = _studio(tmp_path)
+    for usd, cap in ((float("nan"), 5.0), (1.0, float("nan")), (float("inf"), 5.0), (1.0, float("inf"))):
+        with pytest.raises(ValueError):
+            store.reserve_studio_spend(ident.id, usd, cap=cap, day="d")
+    store._conn.execute("INSERT INTO studio_spend (device_id, day, usd) VALUES ('x', 'd', 0)")  # left open
+    with pytest.raises(RuntimeError):
+        store.reserve_studio_spend(ident.id, 1.0, cap=5.0, day="d")
+    store._conn.rollback()
+    assert store.reserve_studio_spend(ident.id, 1.0, cap=5.0, day="d") == (True, 1.0)
+
+
+def test_concurrent_connections_never_spend_past_the_cap(tmp_path):
+    import threading
+
+    store, ident = _studio(tmp_path)
+    db = tmp_path / "devices.db"
+    results: list[bool] = []
+    lock = threading.Lock()
+    start = threading.Barrier(8)
+
+    def worker() -> None:
+        own = DeviceStore(db)
+        start.wait()
+        for _ in range(10):
+            ok, _ = own.reserve_studio_spend(ident.id, 0.5, cap=5.0, day="race")
+            with lock:
+                results.append(ok)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(True) == 10                         # exactly cap / charge, never more
+    assert store.studio_spent(ident.id, "race") == pytest.approx(5.0)

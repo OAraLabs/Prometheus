@@ -223,13 +223,14 @@ def _usd(value: Any, fallback: float) -> float | None:
 def studio_spend_settings(config: Any) -> tuple[float, float, float]:
     """``(daily_cap_usd, image_usd, video_second_usd)`` from ``web.studio_device``.
 
-    A cap set to anything but a number >= 0 is 0 (every metered request refused, never unlimited); a bad estimate
-    falls back to the shipped one.
+    A cap that is SET to anything but a number >= 0 (a blank value included) is 0: every metered request refused,
+    never unlimited. Only a cap that is absent is the shipped one. A bad estimate falls back to the shipped one.
     """
     web = config.get("web") if isinstance(config, dict) else None
     section = web.get("studio_device") if isinstance(web, dict) else None
     section = section if isinstance(section, dict) else {}
-    cap = _usd(section.get("daily_cap_usd", 5.0), STUDIO_DAILY_CAP_USD)
+    raw_cap = section.get("daily_cap_usd", 5.0)
+    cap = None if raw_cap is None else _usd(raw_cap, STUDIO_DAILY_CAP_USD)
     if cap is None:
         logger.warning("web.studio_device.daily_cap_usd is not a number >= 0: refusing every metered request")
         cap = 0.0
@@ -245,6 +246,18 @@ def studio_estimate_usd(provider: str, slot: str, duration_s: int, *, image_usd:
         return image_usd
     seconds = max(4, min(8, int(duration_s))) if provider == "gemini" else max(1, min(15, int(duration_s)))
     return video_second_usd * seconds
+
+
+def studio_default_model(provider: str, slot: str) -> str:
+    """The one model a studio-only device may ask for on *provider* and *slot*: the one its estimate prices."""
+    if provider == "gemini":
+        return DEFAULT_GEMINI_IMAGE_MODEL if slot == "image" else DEFAULT_GEMINI_VIDEO_MODEL
+    return DEFAULT_XAI_IMAGE_MODEL if slot == "image" else DEFAULT_XAI_VIDEO_MODEL
+
+
+#: The ValueError codes the generators raise on purpose. A studio-only device is told these; any other ValueError
+#: (a parser's or a codec's message) is reported to it as ``upstream_response_invalid``.
+_KNOWN_REJECTIONS = frozenset({"unsafe_media_url", "media_too_large", "too_many_redirects", "media_download_failed"})
 
 
 def _studio_identity(request: Request) -> Any:
@@ -707,6 +720,20 @@ def register_media_proxy_routes(
         studio = _studio_identity(request)
         estimate: float | None = None
         if studio is not None:
+            # The estimate prices the provider's default model, so that is the only model this credential may use:
+            # a pricier one would be charged the default's estimate and the cap would no longer bound dollars.
+            allowed_model = studio_default_model(chosen_provider, slot)
+            if model is not None and model != allowed_model:
+                _audit(request, allowed=False, reason="media generate refused: model_not_allowed",
+                       tool_input={"provider": chosen_provider, "slot": slot, "model": model})
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "model_not_allowed",
+                             "detail": f"This credential may use only {allowed_model} for {chosen_provider} "
+                                       f"{slot}s; leave model out to use it.",
+                             "provider": chosen_provider, "allowed_model": allowed_model},
+                    headers=_NO_STORE,
+                )
             cap, image_usd, video_second_usd = studio_spend_settings(config() if config is not None else None)
             estimate = round(studio_estimate_usd(chosen_provider, slot, duration_s, image_usd=image_usd,
                                                  video_second_usd=video_second_usd), 6)
@@ -801,6 +828,10 @@ def register_media_proxy_routes(
             )
         except ValueError as exc:
             code = str(exc)
+            if studio is not None and code not in _KNOWN_REJECTIONS:
+                # A parser's or codec's message: the log has it, OAra Studio's credential gets a fixed code.
+                logger.warning("media proxy: upstream response rejected for a studio-only device", exc_info=True)
+                code = "upstream_response_invalid"
             refused: dict[str, Any] = {"provider": chosen_provider, "slot": slot, "auth_source": auth_source,
                                        **charged_note}
             content: dict[str, Any] = {
