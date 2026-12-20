@@ -1629,6 +1629,10 @@ backend_probe:
 # time, once each. Enabling it registers NO tool: a model cannot call it.
 computer_use:
   enabled: false
+  # Desktop driver backend: "cua" (default, local Linux AT-SPI via cua-driver)
+  # or "noca" (NVIDIA NOCA standalone CA-pinned HTTPS computer_controller for
+  # macOS AX, Windows UIA, or Linux AT-SPI).
+  driver: cua
   # Named machines — the first term of every desktop grant. Local only (the
   # local-only ruling); none is implied, so enabling needs one, e.g.
   #   targets:
