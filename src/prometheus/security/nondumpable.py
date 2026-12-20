@@ -35,7 +35,8 @@ SCOPE
   Default behaviour is unchanged (unset or any value other than ``"0"`` still
   enables the hardening). This opt-out exists for sandboxes such as OpenShell
   0.1.12 whose seccomp-unotify network broker falls back to reading
-  ``/proc/<tid>/mem`` under Docker's default seccomp profile, which returns
+  ``/proc/<tid>/mem`` (observed when ``process_vm_readv`` returned ``EPERM``
+  under the Docker driver; the cause is not confirmed), which returns
   ``EACCES`` on a non-dumpable process.
 
 Source: novel code for Prometheus, 2026-10-17.

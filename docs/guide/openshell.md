@@ -287,7 +287,37 @@ openshell service expose prometheus 8010 ws --authorization-mode bearer-passthro
 
 ## Secrets
 
-Gateway tokens and provider keys can be passed with `--env NAME=value` at create time; they then live as ordinary environment variables inside the sandbox. OpenShell 0.1.12 recommends attaching secrets via `--provider` so the sandbox never holds raw credentials; that path has not been tested with Prometheus yet.
+Gateway tokens and provider keys can be passed with `--env NAME=value` at create time; they then live as ordinary environment variables inside the sandbox, readable by anything running as the sandbox user (including `/proc/<pid>/environ`).
+
+The better path on OpenShell 0.1.12 is `--provider`: the sandbox only ever sees an `openshell:resolve:env:…` placeholder, and OpenShell swaps the real value in on the way out, only for the endpoints and request location the provider's profile names.
+
+1. Keep the real values in your shell on the host, never in the sandbox. For Telegram, Prometheus reads **`PROMETHEUS_TELEGRAM_TOKEN`** (not `TELEGRAM_BOT_TOKEN`), and `gateway.telegram_token` must stay `""` in `prometheus.yaml` so the variable is what it uses:
+
+   ```bash
+   export PROMETHEUS_TELEGRAM_TOKEN=…
+   ```
+
+   Model keys use the variable your provider entry names (`api_key_env`), e.g. `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+
+2. Import a provider profile for each. OpenShell 0.1.12 ships no profiles in its binaries, and its upstream examples allow only `curl`, so each profile must list the daemon's interpreter, `/usr/local/bin/python3.12`, under `binaries`. There is no upstream Telegram example; these are the fields that matter:
+
+   | | Model key | Telegram bot token |
+   |---|---|---|
+   | `env_vars` | `[OPENAI_API_KEY]` (or your key's name) | `[PROMETHEUS_TELEGRAM_TOKEN]` |
+   | `auth_style` | `bearer` (`header_name: authorization`) | `path_subtree`, `path_template: "/bot{credential}"` |
+   | `endpoints` | the provider's API host, `protocol: rest`, `enforcement: enforce` | `api.telegram.org:443`, `protocol: rest`, `enforcement: enforce` |
+   | `binaries` | `[/usr/local/bin/python3.12]` | `[/usr/local/bin/python3.12]` |
+
+   ```bash
+   openshell provider profile lint -f telegram-profile.yaml
+   openshell provider profile import -f telegram-profile.yaml --global
+   ```
+
+3. Create a provider from each profile while the variable is exported (see `openshell provider --help`), and attach them when you create the sandbox with `--provider <name>`, once per provider.
+
+**Telegram file downloads don't work through `--provider` on 0.1.12.** Bot API calls (`/bot<token>/…`: messages, `getUpdates`) are substituted, but attachments are fetched from `/file/bot<token>/…`, which a `path_template` of `/bot{credential}` does not match, so OpenShell refuses them (`403 credential_placement_mismatch`). If your bot needs to receive files, pass `PROMETHEUS_TELEGRAM_TOKEN` with `--env` instead.
+
+This was tested on 0.1.12 (`arm64`, Docker driver) with stand-in credentials against local echo servers: the sandbox held only placeholders (no real value in its environment, `/proc/self/environ` or files), the real value reached the server only on the matching endpoint and location, and a placeholder sent to the wrong endpoint or header was refused with `403`.
 
 The API token authenticates requests coming *in*, so it cannot be a placeholder. It is minted into `/sandbox/.config/prometheus/env`, or supplied with `--env PROMETHEUS_API_TOKEN=…`.
 
@@ -296,7 +326,7 @@ The API token authenticates requests coming *in*, so it cannot be a placeholder.
 ## Inside the sandbox
 
 - **The bash floors are off by circumstance.** The AppArmor read floor and the bubblewrap write floor cannot run inside a sandbox: no AppArmor profile can be loaded from inside, and bubblewrap is not in the image (OpenShell's seccomp filter refuses the user namespaces it needs). The daemon logs this at boot, and `/api/status` reports both as `dark`. OpenShell's own Landlock filesystem rules and network policy are the boundary instead. Don't set `security.bash_confinement: required`: it would refuse every shell command.
-- **Process non-dumpable hardening is off in the sandbox image (`PROMETHEUS_NONDUMPABLE=0`).** OpenShell 0.1.12's seccomp-unotify network broker (`openshell-sandbox`) inspects `connect(2)` targets via `process_vm_readv` (denied `EPERM` under Docker's default seccomp profile) and falls back to `/proc/<tid>/mem`. When the daemon calls `prctl(PR_SET_DUMPABLE, 0)`, `/proc/<tid>/mem` becomes root-owned (`EACCES`) for the same-UID broker and every daemon `connect(2)` is refused. The sandbox `Dockerfile` therefore sets `ENV PROMETHEUS_NONDUMPABLE=0` (logged at boot and reported in `/api/status` under `runtime.nondumpable_state`). Little is lost inside the sandbox: the shell already runs as the same user in writable `/sandbox` and can read `/sandbox/.config/prometheus/env` (and `/proc/<pid>/environ`, which is why OpenShell `--provider` is preferable to `--env` for upstream API keys), while OpenShell's Landlock and egress network policy remain the boundary.
+- **Process non-dumpable hardening is off in the sandbox image (`PROMETHEUS_NONDUMPABLE=0`).** OpenShell 0.1.12's seccomp-unotify network broker (`openshell-sandbox`) inspects `connect(2)` targets via `process_vm_readv` and falls back to `/proc/<tid>/mem`. In our Docker-driver runs `process_vm_readv` returned `EPERM` (observed; the cause is not confirmed), so the broker used the fallback. When the daemon calls `prctl(PR_SET_DUMPABLE, 0)`, `/proc/<tid>/mem` becomes root-owned (`EACCES`) for the same-UID broker and every daemon `connect(2)` is refused. The sandbox `Dockerfile` therefore sets `ENV PROMETHEUS_NONDUMPABLE=0` (logged at boot and reported in `/api/status` under `runtime.nondumpable_state`). Little is lost inside the sandbox: the shell already runs as the same user in writable `/sandbox` and can read `/sandbox/.config/prometheus/env` (and `/proc/<pid>/environ`, which is why OpenShell `--provider` is preferable to `--env` for upstream API keys), while OpenShell's Landlock and egress network policy remain the boundary.
 - **`web_fetch` fails closed under OpenShell 0.1.12 Policy DNS.** On 0.1.12, Policy DNS resolves every hostname inside the sandbox to a synthetic RFC 2544 address in `198.18.0.0/15`, which Prometheus's `url_guard` classifies as non-public and refuses (`SsrfBlocked`) before any packet leaves Python. (On 0.1.3's explicit proxy, `web_fetch` resolved real IPs and OpenShell refused the IP-pinned connect.) Keeping `web_fetch` fail-closed here is deliberate while upstream Policy-DNS guidance is pending: container-local loopback (`127.0.0.1:8005`) and `host.openshell.internal` are otherwise reachable from inside the sandbox, so `url_guard` cannot simply be turned off. `web_search` is not in the default policy either.
 
 ---
@@ -359,6 +389,6 @@ CI builds the sandbox image on both `amd64` and `arm64` and runs `packaging/open
 - macOS, WSL, and the Podman, Kubernetes, and MicroVM drivers.
 - Live Telegram, Slack, and Discord bots: only that their hosts answer the daemon's interpreter. Slack's Socket Mode WebSocket needs an app token and was not opened.
 - Calls to the cloud model providers: their hosts are in the policy, but none was called.
-- OpenShell's credential substitution (`--provider` and placeholders) with Prometheus.
+- `--provider` against the real Telegram and model provider APIs: tested only with stand-in credentials against local echo servers (see [Secrets](#secrets)).
 - Full Beacon desktop/iOS UI pairing end to end over `openshell service expose` with gateway TLS + wildcard DNS (REST/WS wire protocol verified from a second device).
 - Discovery on the local network (mDNS). Not expected to work: the sandbox's sockets bind to its loopback.
