@@ -45,6 +45,7 @@ def nondumpable_child():
     """A same-user process that has cleared its dumpable flag; stopped by its own Popen."""
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(
         p for p in (str(SRC), os.environ.get("PYTHONPATH", "")) if p)}
+    env.pop(nondumpable.ENV_VAR, None)
     name, value = MARK.split("=", 1)
     env[name] = value
     proc = subprocess.Popen([sys.executable, "-s", "-c", _CHILD], env=env, text=True,
@@ -95,6 +96,7 @@ class TestARealNonDumpableProcess:
 
 
 def test_off_linux_it_says_unsupported_and_does_nothing(monkeypatch):
+    monkeypatch.delenv(nondumpable.ENV_VAR, raising=False)
     monkeypatch.setattr(nondumpable.sys, "platform", "darwin")
     monkeypatch.setattr(nondumpable, "STATE", "not-attempted")
     assert nondumpable.make_nondumpable() == "unsupported"
@@ -103,6 +105,7 @@ def test_off_linux_it_says_unsupported_and_does_nothing(monkeypatch):
 
 def test_a_refused_prctl_is_reported_not_raised(monkeypatch):
     """A daemon that cannot set the flag still boots, and run_daemon says so."""
+    monkeypatch.delenv(nondumpable.ENV_VAR, raising=False)
     monkeypatch.setattr(nondumpable.sys, "platform", "linux")
     monkeypatch.setattr(nondumpable, "_prctl", lambda: (lambda *a: -1))
     monkeypatch.setattr(nondumpable, "STATE", "not-attempted")
@@ -111,21 +114,130 @@ def test_a_refused_prctl_is_reported_not_raised(monkeypatch):
 
 
 def test_no_libc_prctl_is_reported_not_raised(monkeypatch):
+    monkeypatch.delenv(nondumpable.ENV_VAR, raising=False)
     monkeypatch.setattr(nondumpable.sys, "platform", "linux")
     monkeypatch.setattr(nondumpable, "_prctl", lambda: None)
     monkeypatch.setattr(nondumpable, "STATE", "not-attempted")
     assert nondumpable.make_nondumpable() == "failed: libc prctl not found"
 
 
+def test_off_linux_it_says_unsupported_even_with_env_zero(monkeypatch):
+    monkeypatch.setenv(nondumpable.ENV_VAR, "0")
+    monkeypatch.setattr(nondumpable.sys, "platform", "darwin")
+    monkeypatch.setattr(nondumpable, "STATE", "not-attempted")
+    assert nondumpable.make_nondumpable() == "unsupported"
+    assert nondumpable.is_dumpable() is None
+
+
+def test_env_zero_skips_prctl_and_records_skipped_state(monkeypatch):
+    """PROMETHEUS_NONDUMPABLE=0 skips prctl completely and reports the exact state."""
+    called = False
+
+    def boom():
+        nonlocal called
+        called = True
+        raise AssertionError("_prctl must not be called when disabled")
+
+    monkeypatch.setenv(nondumpable.ENV_VAR, "0")
+    monkeypatch.setattr(nondumpable.sys, "platform", "linux")
+    monkeypatch.setattr(nondumpable, "_prctl", boom)
+    monkeypatch.setattr(nondumpable, "STATE", "not-attempted")
+    assert nondumpable.make_nondumpable() == "skipped: disabled by PROMETHEUS_NONDUMPABLE=0"
+    assert nondumpable.STATE == "skipped: disabled by PROMETHEUS_NONDUMPABLE=0"
+    assert not called
+
+    # runtime_report() queries PR_GET_DUMPABLE and reports the skipped state.
+    monkeypatch.setattr(nondumpable, "_prctl", lambda: (lambda opt, *a: 1 if opt == nondumpable.PR_GET_DUMPABLE else -1))
+    rt = runtime_report()
+    assert rt["dumpable"] is True
+    assert rt["nondumpable_state"] == "skipped: disabled by PROMETHEUS_NONDUMPABLE=0"
+
+
+@pytest.mark.parametrize("val", ["", "1", "false", "no", "00", " 0 "])
+def test_non_zero_env_values_still_enforce_prctl(monkeypatch, val):
+    """Fail closed: only literal '0' disables the hardening control."""
+    calls: list[tuple[int, int]] = []
+
+    def fake_prctl(option, arg2, arg3, arg4, arg5):
+        calls.append((option, arg2))
+        return 0
+
+    monkeypatch.setenv(nondumpable.ENV_VAR, val)
+    monkeypatch.setattr(nondumpable.sys, "platform", "linux")
+    monkeypatch.setattr(nondumpable, "_prctl", lambda: fake_prctl)
+    monkeypatch.setattr(nondumpable, "STATE", "not-attempted")
+    assert nondumpable.make_nondumpable() == "set"
+    assert (nondumpable.PR_SET_DUMPABLE, 0) in calls
+
+
+@pytest.mark.skipif(not LINUX, reason="prctl(PR_SET_DUMPABLE) is Linux-only")
+def test_real_child_with_env_zero_stays_dumpable():
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            p for p in (str(SRC), os.environ.get("PYTHONPATH", "")) if p
+        ),
+        nondumpable.ENV_VAR: "0",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-s", "-c", _CHILD],
+        env=env,
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        line = proc.stdout.readline()
+        assert line, "the child printed nothing"
+        out = json.loads(line)
+        assert out["state"] == "skipped: disabled by PROMETHEUS_NONDUMPABLE=0"
+        assert out["runtime"]["dumpable"] is True
+        assert out["runtime"]["nondumpable_state"] == "skipped: disabled by PROMETHEUS_NONDUMPABLE=0"
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=10)
+
+
 def test_main_sets_it_before_anything_else():
     """Before parse_args, before setup mode, before the env file: the secrets are
     already in the starting block when main() is entered."""
     from prometheus import daemon
+    from prometheus.security.env_scrub import is_secret_name
 
     src = inspect.getsource(daemon.main)
     assert src.index("make_nondumpable()") < src.index("snapshot_startup_env()")
-    assert "_nondumpable.STATE" in inspect.getsource(daemon.run_daemon), (
-        "the outcome must reach the boot log")
+    assert "_log_nondumpable_state" in inspect.getsource(daemon.run_daemon), (
+        "the outcome must reach the boot log"
+    )
+    assert not is_secret_name(nondumpable.ENV_VAR)
+
+
+def test_boot_log_emits_expected_levels(monkeypatch, caplog):
+    import logging
+    from prometheus import daemon
+
+    test_logger = logging.getLogger("test.nondumpable")
+    with caplog.at_level(logging.INFO, logger="test.nondumpable"):
+        monkeypatch.setattr(nondumpable, "STATE", "set")
+        daemon._log_nondumpable_state(test_logger)
+        assert any(r.levelno == logging.INFO and "non-dumpable" in r.message for r in caplog.records)
+
+        caplog.clear()
+        monkeypatch.setattr(nondumpable, "STATE", nondumpable.SKIPPED_STATE)
+        daemon._log_nondumpable_state(test_logger)
+        assert any(
+            r.levelno == logging.WARNING
+            and "skipped: disabled by PROMETHEUS_NONDUMPABLE=0" in r.message
+            for r in caplog.records
+        )
+
+        caplog.clear()
+        monkeypatch.setattr(nondumpable, "STATE", "failed: prctl errno 1 (Operation not permitted)")
+        daemon._log_nondumpable_state(test_logger)
+        assert any(
+            r.levelno == logging.WARNING and "failed: prctl errno 1" in r.message
+            for r in caplog.records
+        )
 
 
 MAPS = """\
@@ -155,10 +267,11 @@ def test_maps_evidence_sees_a_user_site_mapping():
 def test_runtime_report_shape_and_pid():
     rt = runtime_report()
     assert set(rt) == {"pid", "prefix", "mapped_from_prefix", "user_site_mapped",
-                       "user_site_modules", "dumpable"}
+                       "user_site_modules", "dumpable", "nondumpable_state"}
     assert rt["pid"] == os.getpid()
     assert rt["prefix"] == os.path.realpath(sys.prefix)
     assert isinstance(rt["user_site_modules"], int)
+    assert rt["nondumpable_state"] == nondumpable.STATE
 
 
 def test_runtime_report_counts_a_user_site_module(monkeypatch):
