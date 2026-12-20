@@ -362,17 +362,17 @@ class ToolSearchTool(BaseTool):
 
         offered = _offered_tools()
 
-        # Empty query: return all tool + skill names (and partition already-callable vs deferred inside a run)
+        # Empty query: return all tool + skill names (and already-callable names inside a run).
+        # Compact JSON avoids blowing the WebSocket tool-result preview cap on large registries.
         if not query.strip():
             names = sorted(t.name for t in tools)
             result: dict[str, Any] = {"tools": names}
             if offered:
                 result["already_loaded"] = sorted(n for n in names if n in offered)
-                result["deferred"] = sorted(n for n in names if n not in offered)
             visible_skills = self._visible_skills()
             if self._skill_registry is not None and _permitted("skill"):
                 result["skills"] = sorted(s.name for s in visible_skills)
-            return ToolResult(output=json.dumps(result, indent=2))
+            return ToolResult(output=json.dumps(result, separators=(",", ":")))
 
         query_lower = query.lower()
         scored: list[tuple[float, str, dict[str, Any]]] = []  # (score, type, entry)

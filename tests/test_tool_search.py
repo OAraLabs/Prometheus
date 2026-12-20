@@ -335,13 +335,13 @@ async def test_search_marks_already_loaded_and_excludes_loaded_from_deferred(too
         assert by_name["grep"]["already_loaded"] is False
         assert "note" not in by_name["grep"]
 
-        # Empty query partitions already_loaded vs deferred cleanly.
-        empty = json.loads((await tool.execute(ToolSearchInput(query=""), ctx)).output)
+        # Empty query returns compact JSON with tools + already_loaded (no redundant deferred key).
+        empty_raw = (await tool.execute(ToolSearchInput(query=""), ctx)).output
+        assert "\n" not in empty_raw
+        empty = json.loads(empty_raw)
         assert empty["tools"] == ["bash", "grep", "read_file"]
         assert empty["already_loaded"] == ["bash", "read_file"]
-        assert empty["deferred"] == ["grep"]
-        assert "bash" not in empty["deferred"]
-        assert "read_file" not in empty["deferred"]
+        assert "deferred" not in empty
     finally:
         _ROUND_OFFERED.reset(tok)
 
@@ -428,7 +428,6 @@ async def test_tool_search_in_agent_loop_reports_offered_vs_deferred(tmp_path):
     assert sel_res["name"] == "bash"
     assert sel_res["already_loaded"] is True
     assert "callable directly" in sel_res["note"]
+    assert empty_res["tools"] == ["bash", "grep", "read_file", "tool_search"]
     assert empty_res["already_loaded"] == ["bash", "tool_search"]
-    assert empty_res["deferred"] == ["grep", "read_file"]
-    assert "bash" not in empty_res["deferred"]
-    assert "tool_search" not in empty_res["deferred"]
+    assert "deferred" not in empty_res
