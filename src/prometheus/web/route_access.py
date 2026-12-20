@@ -226,6 +226,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("DELETE", "/api/mcp/servers/{name}/oauth"),
     # /api/media
     ("GET", "/api/media"),
+    # /api/media/providers & /api/media/generate — owner-only media generation proxy (uses daemon's xAI OAuth / API keys)
+    ("GET", "/api/media/providers"),
+    ("POST", "/api/media/generate"),
     # /api/memory
     ("GET", "/api/memory/current"),
     ("PUT", "/api/memory/current"),
