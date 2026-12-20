@@ -4019,10 +4019,13 @@ def create_app(
             return err
         code = body.get("code")
         state = body.get("state")
+        raw_iss = body.get("iss")
         if not isinstance(code, str) or not isinstance(state, str):
             return JSONResponse(status_code=400, content={"error": "body needs code and state"})
+        if raw_iss is not None and not isinstance(raw_iss, str):
+            return JSONResponse(status_code=400, content={"error": "iss must be a string"})
         try:
-            oauth_status = await _mcp_oauth_manager().complete(name, code, state)
+            oauth_status = await _mcp_oauth_manager().complete(name, code, state, iss=raw_iss)
         except McpOAuthError as exc:
             return JSONResponse(status_code=400, content={"error": str(exc)})
         applies = "live"
@@ -4047,7 +4050,7 @@ def create_app(
             request, remote_https=_is_remote_https_mcp_definition(definition)
         )) is not None:
             return err
-        rev = await _mcp_oauth_manager().revoke_with_provider(name)
+        rev = await _mcp_oauth_manager().revoke_with_provider(name, keep_client=True)
         applies = "live"
         if definition.get("enabled", True):
             try:
