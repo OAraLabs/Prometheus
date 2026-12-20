@@ -12,6 +12,8 @@
 #               memory, logs and ~/.config/prometheus/env (the API token) live in the one place the
 #               filesystem policy makes writable.
 #   iproute2    for the sandbox's network namespace isolation.
+#   PROMETHEUS_NONDUMPABLE=0  keeps /proc/<tid>/mem readable to OpenShell 0.1.12's
+#                             seccomp-unotify network broker.
 #
 # The user stays the official image's 10001:10001, numeric and non-root, which the sandbox requires.
 # BASE_IMAGE is a released tag; to build on an image you built yourself, pass --build-arg BASE_IMAGE=<tag>.
@@ -27,5 +29,16 @@ RUN set -eu; \
     install -d -o 10001 -g 10001 -m 0700 /sandbox
 
 ENV HOME=/sandbox
+# OpenShell 0.1.12's seccomp-unotify network broker intercepts connect(2) and
+# reads the target sockaddr via process_vm_readv (denied EPERM under Docker's
+# default seccomp profile) with a fallback to /proc/<tid>/mem. Clearing the
+# Linux dumpable flag (PR_SET_DUMPABLE=0) makes /proc/<tid>/mem root-owned
+# (EACCES) for the same-UID broker, blocking all daemon egress. Little is lost
+# by keeping the process dumpable here: the sandbox shell runs as the same user
+# inside writable /sandbox and can already read ~/.config/prometheus/env (the
+# API token file); note that /proc/<pid>/environ is also readable to same-UID
+# children, so prefer OpenShell --provider over --env for upstream API keys.
+# OpenShell's Landlock and egress network policy are the isolation boundary.
+ENV PROMETHEUS_NONDUMPABLE=0
 WORKDIR /sandbox
 USER 10001:10001

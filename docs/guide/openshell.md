@@ -4,7 +4,7 @@ Prometheus can run inside an [OpenShell](https://github.com/ai-openshell/openshe
 
 [← README](../../README.md) · [Docker](docker.md)
 
-**Status of testing.** Tested with OpenShell 0.1.3 on Linux amd64 (Ubuntu, Docker Engine 29.2.1, Docker driver) on 2026-10-11, using `packaging/openshell/smoke_openshell.py --openshell`. OpenShell's current stable release is **0.1.12** (2026-12-08); the CLI flags on this page were checked against 0.1.12 help output, while CI builds and smoke-tests the sandbox image on both `amd64` and `arm64` under plain Docker. See [What was tested](#what-was-tested) and [Not tested](#not-tested).
+**Status of testing.** Tested with OpenShell 0.1.3 on Linux amd64 (Ubuntu, Docker Engine 29.2.1, Docker driver) on 2026-10-11, and with OpenShell **0.1.12** on Linux `arm64` (DGX Spark GB10, Ubuntu 24.04, Docker Engine 29.6.2, Docker driver) on 2026-12-20, using `packaging/openshell/smoke_openshell.py --openshell` (8/8 passed on both). CI also builds and smoke-tests the sandbox image on both `amd64` and `arm64` under plain Docker. See [What was tested](#what-was-tested) and [Not tested](#not-tested).
 
 ---
 
@@ -34,7 +34,7 @@ Prometheus can run inside an [OpenShell](https://github.com/ai-openshell/openshe
 
 | Platform | Architecture | Notes |
 |---|---|---|
-| DGX Spark (GB10) | `arm64` (`aarch64`) | Runs Prometheus alongside llama.cpp, vLLM, TensorFold, or Ollama on the same machine (`arm64` sandbox image is CI-tested under plain Docker; live OpenShell testing on DGX Spark is still pending). |
+| DGX Spark (GB10) | `arm64` (`aarch64`) | Runs Prometheus alongside llama.cpp, vLLM, TensorFold, or Ollama on the same machine. Configuration tested end to end with OpenShell 0.1.12 (`smoke_openshell.py --openshell`, 8/8 passed). |
 | Generic Linux PC or server | `amd64` | Configuration tested end to end with OpenShell 0.1.3. |
 
 ### Software
@@ -56,13 +56,13 @@ git --version
 
 ## Step 1. Install OpenShell
 
-Install the CLI, the policy prover, and a local gateway with the official installer:
+Install the CLI, the policy prover, and a local gateway with the official installer, pinning `OPENSHELL_VERSION=v0.1.12` for now:
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
+curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=v0.1.12 sh
 ```
 
-The official repository is [`ai-openshell/openshell`](https://github.com/ai-openshell/openshell) (CNCF). To pin a release, prefix the command with `OPENSHELL_VERSION=v0.1.12` (which publishes both `amd64` and `arm64` Debian packages, including `openshell_0.1.12-1_arm64.deb`).
+The official repository is [`ai-openshell/openshell`](https://github.com/ai-openshell/openshell) (CNCF). Pin `OPENSHELL_VERSION=v0.1.12` on Linux for now: `v0.1.13` stopped publishing Linux `.deb`/`.rpm` packages and compute drivers in core releases (moving them to `ai-openshell/packages`), so an unpinned `install.sh` run exits on Ubuntu/Debian. `v0.1.12` publishes both `amd64` and `arm64` Debian packages (including `openshell_0.1.12-1_arm64.deb`) and standalone `aarch64`/`x86_64` tarballs.
 
 Open a new shell so `openshell` is on your `PATH`, then check the gateway:
 
@@ -97,7 +97,8 @@ git checkout v0.10.2   # optional: pin a specific release tag
 [`packaging/openshell/Dockerfile`](../../packaging/openshell/Dockerfile) adds what a sandbox needs on top of the official image:
 
 - `/sandbox` as the workspace, owned by the image's non-root user (`10001:10001`) and set as `HOME`, so the config, memory, logs, and the API token all live in the one writable place;
-- `iproute2`.
+- `iproute2`;
+- `ENV PROMETHEUS_NONDUMPABLE=0`, which disables Linux `prctl(PR_SET_DUMPABLE, 0)` on the daemon process (see [Inside the sandbox](#inside-the-sandbox) for why OpenShell 0.1.12 needs this).
 
 The official base image `ghcr.io/oaralabs/prometheus` is published for both `linux/amd64` and `linux/arm64`, so this works directly:
 
@@ -224,7 +225,16 @@ openshell sandbox exec -n prometheus -- oara token show
 
 Connect Beacon on this machine to `http://127.0.0.1:8005` with that token, or call the API with `Authorization: Bearer <token>`. Stop the forwards with `openshell forward stop 8005 prometheus` (and `8010`).
 
-**Beacon on another device** (a phone or another computer) is not covered by this guide yet. Forwards bind this machine's loopback. OpenShell can expose a sandbox service through its gateway with `openshell service expose`, which strips the incoming `Authorization` header unless created with `--authorization-mode bearer-passthrough`, and that path has not been tested with Beacon.
+**Beacon on another device (LAN / tailnet via `openshell service expose`).** `openshell forward` binds only the host's loopback. To reach Prometheus from another device on your local network or tailnet, expose both ports through the OpenShell gateway with `--authorization-mode bearer-passthrough`:
+
+```bash
+openshell service expose prometheus 8005 api --authorization-mode bearer-passthrough
+openshell service expose prometheus 8010 ws --authorization-mode bearer-passthrough
+```
+
+- **REST (`8005`):** OpenShell forwards `Authorization: Bearer <token>` unchanged (default `strip` mode removes it) and validates only `Bearer` header syntax when present (returning `400` on non-Bearer or empty `Authorization` headers; missing `Authorization` passes through so Prometheus answers `401`).
+- **WebSocket (`8010`):** Prometheus authenticates WebSockets with a first-frame `{"type": "auth", "token": ...}` message rather than a handshake header. Under `bearer-passthrough`, the WebSocket upgrade succeeds with **no `Authorization` header**, forwards `Origin` so Prometheus enforces `web.cors` (`4403` on disallowed origins), closes invalid/missing first-frame auth with `4401`, and stays open across long idle periods (verified with a 15-minute idle hold, both silent and with keepalive pings, plus drop/reconnect recovery).
+- **Beacon setup:** Because `openshell service expose` assigns REST and WebSocket **two distinct hostnames on the same gateway port** (instead of `:8005` and `:8010` on one host), enter both the REST URL and the explicit WebSocket URL in Beacon rather than letting Beacon derive `:8010` from the REST host. Keep the exposed gateway scoped to your private LAN or tailnet — never the open internet.
 
 ---
 
@@ -286,7 +296,8 @@ The API token authenticates requests coming *in*, so it cannot be a placeholder.
 ## Inside the sandbox
 
 - **The bash floors are off by circumstance.** The AppArmor read floor and the bubblewrap write floor cannot run inside a sandbox: no AppArmor profile can be loaded from inside, and bubblewrap is not in the image (OpenShell's seccomp filter refuses the user namespaces it needs). The daemon logs this at boot, and `/api/status` reports both as `dark`. OpenShell's own Landlock filesystem rules and network policy are the boundary instead. Don't set `security.bash_confinement: required`: it would refuse every shell command.
-- **`web_fetch`** resolves a name itself and connects to the IP address (its SSRF guard), so a hostname rule does not match it and the policy refuses it. `web_search` is not in the default policy either.
+- **Process non-dumpable hardening is off in the sandbox image (`PROMETHEUS_NONDUMPABLE=0`).** OpenShell 0.1.12's seccomp-unotify network broker (`openshell-sandbox`) inspects `connect(2)` targets via `process_vm_readv` (denied `EPERM` under Docker's default seccomp profile) and falls back to `/proc/<tid>/mem`. When the daemon calls `prctl(PR_SET_DUMPABLE, 0)`, `/proc/<tid>/mem` becomes root-owned (`EACCES`) for the same-UID broker and every daemon `connect(2)` is refused. The sandbox `Dockerfile` therefore sets `ENV PROMETHEUS_NONDUMPABLE=0` (logged at boot and reported in `/api/status` under `runtime.nondumpable_state`). Little is lost inside the sandbox: the shell already runs as the same user in writable `/sandbox` and can read `/sandbox/.config/prometheus/env` (and `/proc/<pid>/environ`, which is why OpenShell `--provider` is preferable to `--env` for upstream API keys), while OpenShell's Landlock and egress network policy remain the boundary.
+- **`web_fetch` fails closed under OpenShell 0.1.12 Policy DNS.** On 0.1.12, Policy DNS resolves every hostname inside the sandbox to a synthetic RFC 2544 address in `198.18.0.0/15`, which Prometheus's `url_guard` classifies as non-public and refuses (`SsrfBlocked`) before any packet leaves Python. (On 0.1.3's explicit proxy, `web_fetch` resolved real IPs and OpenShell refused the IP-pinned connect.) Keeping `web_fetch` fail-closed here is deliberate while upstream Policy-DNS guidance is pending: container-local loopback (`127.0.0.1:8005`) and `host.openshell.internal` are otherwise reachable from inside the sandbox, so `url_guard` cannot simply be turned off. `web_search` is not in the default policy either.
 
 ---
 
@@ -319,8 +330,8 @@ openshell sandbox download prometheus /sandbox ./prometheus-sandbox-backup
 | `curl` from inside the sandbox fails to an allowed host | Expected: rules name only `/usr/local/bin/python3.12` | Use `/opt/prometheus/bin/python` for checks from inside |
 | `curl http://127.0.0.1:8005/health` fails on the host | The forward isn't running | Check `openshell forward list`; restart with `openshell forward start 8005 prometheus -d` |
 | `/api/status` shows the bash floors as `dark` | Expected inside a sandbox | Nothing to do. Don't set `security.bash_confinement: required` |
-| `web_fetch` fails | Expected: it connects by IP, which hostname rules don't match | Leave it unused inside a strict sandbox |
-| Beacon on another device or phone can't connect | Forwards bind this machine's loopback only | Not supported yet; see Step 7 |
+| `web_fetch` fails | Expected: on 0.1.12 Policy DNS returns synthetic `198.18.0.0/15` IPs that `url_guard` refuses (deliberate fail-closed); on 0.1.3 hostname rules reject IP-pinned connects | Leave it unused inside a strict sandbox |
+| Beacon on another device or phone can't connect | `openshell forward` binds loopback only, or Beacon guessed `:8010` on the REST service hostname | Expose both `8005` and `8010` with `openshell service expose ... --authorization-mode bearer-passthrough` and enter the exposed WebSocket URL explicitly in Beacon (Step 7) |
 
 ---
 
@@ -336,17 +347,18 @@ openshell sandbox download prometheus /sandbox ./prometheus-sandbox-backup
 6. The filesystem: `/sandbox` writable; `/opt/prometheus`, `/home/prometheus`, and `/etc` not.
 7. `openshell sandbox stop` and `start`: the start command found the config and did not run setup again, and the API token was unchanged.
 
+`packaging/openshell/smoke_openshell.py --openshell` was also run against OpenShell **0.1.12** (official `aarch64` release tarballs, checksums verified; Docker driver, Docker Engine 29.6.2), Linux `arm64` (DGX Spark GB10, Ubuntu 24.04), 2026-12-20 — **8/8 checks passed** with the stock sandbox image (`ENV PROMETHEUS_NONDUMPABLE=0`). Remote access via `openshell service expose ... --authorization-mode bearer-passthrough` (REST `8005` and WebSocket `8010`) was verified from a second device on the private local network, including first-frame WebSocket auth with no upgrade `Authorization` header, `Origin`/`web.cors` enforcement, a 15-minute idle WebSocket hold (both silent and with keepalive pings), and link drop/reconnect recovery.
+
 CI builds the sandbox image on both `amd64` and `arm64` and runs `packaging/openshell/smoke_openshell.py --docker`: the image under plain Docker, with the daemon's state under `/sandbox`.
 
 ## Not tested
 
-- **OpenShell 0.1.4 through 0.1.12.** Only the CLI flags used on this page were checked against 0.1.12 help output.
-- **`arm64` inside OpenShell, including DGX Spark (GB10).** CI runs the `arm64` image under plain Docker only.
-- **Real model servers inside OpenShell:** the automated run used a stub; llama.cpp, TensorFold, Ollama, and vLLM have not been run through this guide end to end.
+- **OpenShell 0.1.13+** (`v0.1.13` moved Linux packages and compute drivers out of core releases).
+- **Real model servers inside OpenShell:** the automated runs used a stub; llama.cpp, TensorFold, Ollama, and vLLM have not been run through this guide end to end.
 - **The trimmed local-only policy snippet on its own:** assembled from the shipped `policy.yaml`.
 - macOS, WSL, and the Podman, Kubernetes, and MicroVM drivers.
 - Live Telegram, Slack, and Discord bots: only that their hosts answer the daemon's interpreter. Slack's Socket Mode WebSocket needs an app token and was not opened.
 - Calls to the cloud model providers: their hosts are in the policy, but none was called.
 - OpenShell's credential substitution (`--provider` and placeholders) with Prometheus.
-- Beacon on another device (`openshell service expose`).
+- Full Beacon desktop/iOS UI pairing end to end over `openshell service expose` with gateway TLS + wildcard DNS (REST/WS wire protocol verified from a second device).
 - Discovery on the local network (mDNS). Not expected to work: the sandbox's sockets bind to its loopback.
