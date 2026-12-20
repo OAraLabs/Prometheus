@@ -166,13 +166,15 @@ KNOWN_UNREAD: dict[str, str] = {
     "symbiote.backup.pre_graft_backup": "DECIDE — symbiote may be dormant",
     "printing_press.auto_suggest": "DECIDE",
     "profiles.custom_dir": "DECIDE — profiles load from a fixed dir",
-    "whisper.device": "DECIDE — engine picks its own device",
     # (learning.auto_skill_creation left the register 2026-08-03: daemon.py
     # _wire_skill_creator now reads it — the register only shrinks.)
     "learning.curator_telegram_summary": "DECIDE",
     "sentinel.idle_threshold_minutes": "DECIDE — observer uses its own constant",
     "security.audit.retention_days": "DECIDE — no pruner exists",
     "evals.skip_network_tasks": "DECIDE — runner does not branch on it",
+    # (whisper.device left the register 2026-12-20 as a scanner false positive:
+    # the bare name "device" became an extension read query param in PR 1100.
+    # It is still NOT read — the template comment on the key says so.)
     # (tools.deferred_loading.search_mcp and .mcp_always_deferred left the
     # register 2026-08-28: mcp.bootstrap reads both — the register only
     # shrinks.)
