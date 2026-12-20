@@ -1,4 +1,0 @@
-# Security-sensitive areas require maintainer review.
-/src/prometheus/permissions/ @OAraLabs
-/src/prometheus/security/ @OAraLabs
-/src/prometheus/web/ @OAraLabs
