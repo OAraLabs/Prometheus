@@ -34,7 +34,7 @@ import subprocess
 import pytest
 
 from tests.support.gate_daemon import MCP_TOOLS, build_and_boot, checkout_under_test
-from tests.support.scripted_llama import ScriptedLlamaServer, want_then_answer
+from tests.support.scripted_llama import ScriptedLlamaServer, tool_results, want_then_answer
 from tests.support.served_template import recorded_props
 
 pytestmark = pytest.mark.integration
@@ -240,7 +240,17 @@ def test_access_the_daemon_registers_nothing_this_suite_misses(reach):
     daemon, model = reach
     model.scripts["inventory"] = want_then_answer("tool_search", {"query": "", "action": "search"})
     turn = daemon.turn("[gate:inventory] List everything.")
-    result = next((p.get("result", "") for p in turn.of("tool_call_end") if p.get("tool_name") == "tool_search"), "")
+    full_results = [
+        body
+        for ex in model.of("inventory")
+        for name, body in tool_results(ex.request.get("messages", []))
+        if name == "tool_search"
+    ]
+    result = (
+        full_results[-1]
+        if full_results
+        else next((p.get("result", "") for p in turn.of("tool_call_end") if p.get("tool_name") == "tool_search"), "")
+    )
     try:
         listed = set(json.loads(result).get("tools", []))
     except ValueError:

@@ -258,3 +258,176 @@ async def test_search_results_capped_at_five(ctx):
     result = await ts.execute(ToolSearchInput(query="bash"), ctx)
     data = json.loads(result.output)
     assert len(data) == 5
+
+
+# ---------------------------------------------------------------------------
+# Active-round already_loaded / deferred reporting (_ROUND_OFFERED)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_already_loaded_omitted_outside_active_round(tool, ctx):
+    from prometheus.engine.agent_loop import _ROUND_OFFERED
+    from prometheus.tools.tool_search import ToolSearchInput
+
+    tok = _ROUND_OFFERED.set(None)
+    try:
+        sel = json.loads((await tool.execute(ToolSearchInput(query="bash", action="select"), ctx)).output)
+        assert "already_loaded" not in sel
+        assert "note" not in sel
+
+        srch = json.loads((await tool.execute(ToolSearchInput(query="bash"), ctx)).output)
+        assert all("already_loaded" not in entry for entry in srch)
+
+        empty = json.loads((await tool.execute(ToolSearchInput(query=""), ctx)).output)
+        assert "already_loaded" not in empty
+        assert "deferred" not in empty
+    finally:
+        _ROUND_OFFERED.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_select_reports_already_loaded_for_callable_and_deferred_tools(tool, ctx):
+    from prometheus.engine.agent_loop import _ROUND_OFFERED
+    from prometheus.tools.tool_search import ToolSearchInput
+
+    tok = _ROUND_OFFERED.set(frozenset({"bash", "read_file"}))
+    try:
+        loaded_exact = json.loads(
+            (await tool.execute(ToolSearchInput(query="bash", action="select"), ctx)).output
+        )
+        assert loaded_exact["name"] == "bash"
+        assert loaded_exact["already_loaded"] is True
+        assert "callable directly" in loaded_exact["note"]
+        assert "bash(...)" in loaded_exact["note"]
+
+        # Near-miss select also marks already_loaded accurately.
+        loaded_near = json.loads(
+            (await tool.execute(ToolSearchInput(query="select bash", action="select"), ctx)).output
+        )
+        assert loaded_near["name"] == "bash"
+        assert loaded_near["resolved_from"] == "select bash"
+        assert loaded_near["already_loaded"] is True
+        assert "callable directly" in loaded_near["note"]
+
+        # Deferred tool is not marked already_loaded.
+        deferred = json.loads(
+            (await tool.execute(ToolSearchInput(query="grep", action="select"), ctx)).output
+        )
+        assert deferred["name"] == "grep"
+        assert deferred["already_loaded"] is False
+        assert "note" not in deferred
+    finally:
+        _ROUND_OFFERED.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_search_marks_already_loaded_and_excludes_loaded_from_deferred(tool, ctx):
+    from prometheus.engine.agent_loop import _ROUND_OFFERED
+    from prometheus.tools.tool_search import ToolSearchInput
+
+    tok = _ROUND_OFFERED.set(frozenset({"bash", "read_file"}))
+    try:
+        # Non-empty search marks each tool entry.
+        srch = json.loads((await tool.execute(ToolSearchInput(query="bash"), ctx)).output)
+        by_name = {entry["name"]: entry for entry in srch}
+        assert by_name["bash"]["already_loaded"] is True
+        assert "callable directly" in by_name["bash"]["note"]
+        assert by_name["grep"]["already_loaded"] is False
+        assert "note" not in by_name["grep"]
+
+        # Empty query returns compact JSON with tools + already_loaded (no redundant deferred key).
+        empty_raw = (await tool.execute(ToolSearchInput(query=""), ctx)).output
+        assert "\n" not in empty_raw
+        empty = json.loads(empty_raw)
+        assert empty["tools"] == ["bash", "grep", "read_file"]
+        assert empty["already_loaded"] == ["bash", "read_file"]
+        assert "deferred" not in empty
+    finally:
+        _ROUND_OFFERED.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_tool_search_in_agent_loop_reports_offered_vs_deferred(tmp_path):
+    """Inside a real agent_loop round, tool_search reads _ROUND_OFFERED and
+    marks offered tools already_loaded while leaving them out of deferred."""
+    from collections.abc import AsyncIterator
+    from typing import Any
+
+    from prometheus.context.dynamic_tools import DynamicToolLoader
+    from prometheus.engine.agent_loop import LoopContext, run_loop
+    from prometheus.engine.messages import ConversationMessage, TextBlock, ToolUseBlock
+    from prometheus.engine.usage import UsageSnapshot
+    from prometheus.providers.base import (
+        ApiMessageCompleteEvent,
+        ApiMessageRequest,
+        ModelProvider,
+    )
+
+    reg = ToolRegistry()
+    reg.register(BashTool())
+    reg.register(FileReadTool())
+    reg.register(GrepTool())
+    ts = ToolSearchTool()
+    ts.set_registry(reg)
+    reg.register(ts)
+
+    loader = DynamicToolLoader(
+        reg,
+        deferred_config={
+            "enabled": True,
+            "local_catalog": "names",
+            "always_loaded": ["bash", "tool_search"],
+        },
+    )
+
+    class _Provider(ModelProvider):
+        def __init__(self) -> None:
+            self.round = 0
+            self.tool_results: list[dict[str, Any]] = []
+
+        async def stream_message(self, request: ApiMessageRequest) -> AsyncIterator[Any]:
+            self.round += 1
+            if self.round == 1:
+                msg = ConversationMessage(
+                    role="assistant",
+                    content=[
+                        ToolUseBlock(name="tool_search", input={"query": "bash", "action": "select"}),
+                        ToolUseBlock(name="tool_search", input={"query": "", "action": "search"}),
+                    ],
+                )
+                stop = "tool_calls"
+            else:
+                for m in request.messages:
+                    if isinstance(m.content, list):
+                        for b in m.content:
+                            if getattr(b, "type", None) == "tool_result":
+                                self.tool_results.append(json.loads(b.content))
+                msg = ConversationMessage(role="assistant", content=[TextBlock(text="done")])
+                stop = "stop"
+            yield ApiMessageCompleteEvent(
+                message=msg,
+                usage=UsageSnapshot(input_tokens=10, output_tokens=5),
+                stop_reason=stop,
+            )
+
+    prov = _Provider()
+    ctx = LoopContext(
+        provider=prov,
+        model="stub-model",
+        system_prompt="",
+        max_tokens=256,
+        tool_registry=reg,
+        tool_loader=loader,
+        cwd=tmp_path,
+    )
+    async for _ in run_loop(ctx, [ConversationMessage.from_user_text("find tools")]):
+        pass
+
+    assert len(prov.tool_results) == 2
+    sel_res, empty_res = prov.tool_results
+    assert sel_res["name"] == "bash"
+    assert sel_res["already_loaded"] is True
+    assert "callable directly" in sel_res["note"]
+    assert empty_res["tools"] == ["bash", "grep", "read_file", "tool_search"]
+    assert empty_res["already_loaded"] == ["bash", "tool_search"]
+    assert "deferred" not in empty_res
