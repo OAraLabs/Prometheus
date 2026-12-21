@@ -409,6 +409,13 @@ def test_load_shadow_config_points_defaults_and_filters():
     assert shadow.load_shadow_config(template_cfg).points == shadow.DEFAULT_SHADOW_POINTS
     assert shadow.load_shadow_config(template_cfg).enabled is False
     assert shadow.load_shadow_config(template_cfg).content is False
+    assert shadow.load_shadow_config(template_cfg).startup_timeout_s == shadow.DEFAULT_STARTUP_TIMEOUT_S
+    assert shadow.load_shadow_config({}).startup_timeout_s == 30.0
+    assert shadow.load_shadow_config({"pillars": {"shadow": {"startup_timeout_s": 0.2}}}).startup_timeout_s == 1.0
+    assert shadow.load_shadow_config({"pillars": {"shadow": {"startup_timeout_s": 500}}}).startup_timeout_s == 120.0
+    assert shadow.load_shadow_config({"pillars": {"shadow": {"startup_timeout_s": "bad"}}}).startup_timeout_s == 30.0
+    assert shadow.load_shadow_config({"pillars": {"shadow": {"startup_timeout_s": float("nan")}}}).startup_timeout_s == 30.0
+    assert shadow.load_shadow_config({"pillars": {"shadow": {"startup_timeout_s": 45}}}).startup_timeout_s == 45.0
     cfg = shadow.load_shadow_config({
         "pillars": {
             "shadow": {

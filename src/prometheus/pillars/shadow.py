@@ -125,6 +125,11 @@ _SHADOW_REDACT_CAP = 8192
 #: (``goal``, ``history``, ``facts.tool_input_preview``) is sent to a pillar.
 REQUIRED_CONTENT_NETWORK = "loopback-only"
 
+#: Bounded startup deadline waiting for a pillar subprocess's initial ``hello``
+#: line (runs on the background ``pillars-shadow`` thread; never blocks a turn).
+DEFAULT_STARTUP_TIMEOUT_S = 30.0
+_MIN_STARTUP_TIMEOUT_S = 1.0
+_MAX_STARTUP_TIMEOUT_S = 120.0
 #: Hard per-line cap for NDJSON frames from a pillar subprocess (prevents OOM on
 #: noisy/malicious stdout without a newline).
 _MAX_LINE_BYTES = 262_144
@@ -220,6 +225,9 @@ class ShadowConfig:
     db_path: Path | None = None
     #: Seconds to wait for one reply before dropping the shadow consult.
     timeout_s: float = 2.0
+    #: Seconds to wait for a newly spawned pillar subprocess's initial ``hello``
+    #: line (runs on the background ``pillars-shadow`` thread; never blocks a turn).
+    startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S
     #: How many unconsulted requests may queue before new ones are dropped.
     max_queue: int = 256
     pillar: str = "instinct"
@@ -252,6 +260,14 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
         timeout_s = 2.0
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         timeout_s = 2.0
+    raw_startup_timeout = block.get("startup_timeout_s", 30.0)
+    try:
+        startup_timeout_s = float(raw_startup_timeout)
+    except (TypeError, ValueError):
+        startup_timeout_s = 30.0
+    if not math.isfinite(startup_timeout_s):
+        startup_timeout_s = 30.0
+    startup_timeout_s = max(_MIN_STARTUP_TIMEOUT_S, min(_MAX_STARTUP_TIMEOUT_S, startup_timeout_s))
     raw_max_q = block.get("max_queue", 256)
     try:
         max_queue = int(raw_max_q)
@@ -272,6 +288,7 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
             command=command,
             db_path=Path(db).expanduser() if isinstance(db, str) and db.strip() else None,
             timeout_s=timeout_s,
+            startup_timeout_s=startup_timeout_s,
             max_queue=max_queue,
             pillar=pillar,
             points=points,
@@ -290,6 +307,7 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
         command=command,
         db_path=db_path,
         timeout_s=timeout_s,
+        startup_timeout_s=startup_timeout_s,
         max_queue=max_queue,
         pillar=pillar,
         points=points,
@@ -416,12 +434,27 @@ class SubprocessTransport(Transport):
     for the life of the daemon.
     """
 
-    def __init__(self, command: Sequence[str], *, env: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S,
+    ) -> None:
         validated = _validate_command(list(command))
         if not validated:
             raise ValueError(f"invalid pillar command: {command!r}")
         self._command = list(validated)
         self._env = dict(env) if env is not None else None
+        try:
+            parsed_startup = float(startup_timeout_s)
+        except (TypeError, ValueError):
+            parsed_startup = DEFAULT_STARTUP_TIMEOUT_S
+        if not math.isfinite(parsed_startup):
+            parsed_startup = DEFAULT_STARTUP_TIMEOUT_S
+        self._startup_timeout_s = max(
+            _MIN_STARTUP_TIMEOUT_S, min(_MAX_STARTUP_TIMEOUT_S, parsed_startup)
+        )
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._next_id = 0
@@ -451,7 +484,7 @@ class SubprocessTransport(Transport):
         # instead of silently hanging on the first consult.
         try:
             assert self._proc.stdout is not None
-            line = _readline_with_timeout(self._proc.stdout, 5.0)
+            line = _readline_with_timeout(self._proc.stdout, self._startup_timeout_s)
             if line is None or not line.strip():
                 log.warning("pillars.shadow: %r sent no hello", self._command[:1])
                 self._kill()
@@ -990,7 +1023,9 @@ def build_shadow_seam(
         return None
     if transport is None:
         try:
-            transport = SubprocessTransport(shadow.command)
+            transport = SubprocessTransport(
+                shadow.command, startup_timeout_s=shadow.startup_timeout_s
+            )
         except ValueError as exc:
             log.warning("pillars.shadow: %s; shadow seam NOT started", exc)
             return None

@@ -17,43 +17,41 @@ The shadow seam is strictly **observe-only**:
 - Prometheus sends decision requests asynchronously, records Instinct's reply in `telemetry.db`'s `hook_calls` table with `applied = 0`, and **never acts on the reply**.
 - Turns, model requests, tool calls, and security-gate verdicts are identical whether `pillars.shadow.enabled` is `true` or `false`.
 - `pillars.shadow.enabled` defaults to `false` (no subprocess, no worker thread, no `hook_calls` table).
+- Startup waiting (`pillars.shadow.startup_timeout_s`, default `30.0` seconds) and per-consult calls run on the background `pillars-shadow` worker thread and never block a turn.
 - If the pillar subprocess is slow, errors, or crashes (2 consecutive failures or 5 within 60 seconds), Prometheus disables the shadow transport for the rest of the daemon's run without interrupting your turns.
 
 ---
 
-## Prerequisites
+## Quickstart (PyPI single-process mode — Prometheus `0.10.6+` and `oara-instinct` `0.2.1+`)
 
-- **Prometheus** with the `pillars.shadow` hooks (`skill_surface`, `tool_surface`, and `pre_tool_guard` are the default `points` once this guide's release ships; on earlier builds that default to `[tool_choice]`, set `points` explicitly as shown below).
-- **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
-- **A local loopback `/v1/systemone` model server** running on `http://127.0.0.1:8000/v1/systemone`, serving an Apache-2.0 OAra Instinct model ([`OAraLabs/OAra-Instinct-0.6B`](https://huggingface.co/OAraLabs/OAra-Instinct-0.6B) or [`OAraLabs/OAra-Instinct-1.7B`](https://huggingface.co/OAraLabs/OAra-Instinct-1.7B)) or any compatible loopback System-1 decision server (for example `NVIDIA-Nemotron-3.5-Decision-8B` via vLLM or SGLang).
+The simplest way to run OAra Instinct is installing `oara-instinct[local]` from PyPI so it loads a pinned Apache-2.0 checkpoint directly in-process (no separate HTTP server needed).
 
----
+> **Version requirements:** Single-process `--local` mode requires **Prometheus `0.10.6+`** (for `pillars.shadow.startup_timeout_s`, default `30.0` s) and **`oara-instinct` `0.2.1+`** (which warms up Metal/CUDA kernels before `hello`). If you are on **Prometheus `0.10.5`**, use the [alternative loopback HTTP server setup](#alternative-clone--loopback-http-server-works-on-prometheus-0105) below.
 
-## Step 1. Install OAra Instinct locally
+### Step 1. Install `oara-instinct[local]` and fetch a pinned checkpoint
 
-Clone the repository and create its virtual environment:
+Install with `uv` (recommended) or `pip`:
 
 ```bash
-git clone https://github.com/OAraLabs/OAra-Instinct.git
-cd OAra-Instinct
-uv sync
+uv tool install "oara-instinct[local]"
+# or: pip install "oara-instinct[local]"
 ```
 
-Note the absolute path to the venv's Python binary (for example `/path/to/OAra-Instinct/.venv/bin/python`).
+Download and SHA-256 verify a pinned Apache-2.0 checkpoint (`1.7b` or the smaller `0.6b`):
 
----
+```bash
+oara-instinct fetch 1.7b
+```
 
-## Step 2. Start your local loopback decision model server
+Find the absolute path to the installed binary — Prometheus launches the shadow pillar with a scrubbed environment (`PATH` may not include `~/.local/bin` or a virtualenv):
 
-Start a loopback-only `/v1/systemone` server listening on `127.0.0.1:8000` (see the model card for [`OAraLabs/OAra-Instinct-0.6B`](https://huggingface.co/OAraLabs/OAra-Instinct-0.6B) or [`OAraLabs/OAra-Instinct-1.7B`](https://huggingface.co/OAraLabs/OAra-Instinct-1.7B) for the included server script).
+```bash
+which oara-instinct
+```
 
-`instinct.serve` refuses non-loopback endpoints — never point a live shadow pillar at a hosted API.
+### Step 2. Configure `pillars.shadow` in `prometheus.yaml`
 
----
-
-## Step 3. Configure `pillars.shadow` in `prometheus.yaml`
-
-Add a `pillars.shadow` block to `~/.prometheus/prometheus.yaml`. Keep **`content: false`** (the default and recommended setting) to start:
+Add a `pillars.shadow` block to `~/.prometheus/prometheus.yaml`, replacing `/absolute/path/to/oara-instinct` with the output of `which oara-instinct`. Keep **`content: false`** (the default and recommended setting) to start:
 
 ```yaml
 pillars:
@@ -63,18 +61,15 @@ pillars:
     pillar: instinct
     points: [skill_surface, tool_surface, pre_tool_guard]
     command:
-      - /path/to/OAra-Instinct/.venv/bin/python
-      - -m
-      - instinct.serve
-      - --endpoint
-      - http://127.0.0.1:8000/v1/systemone
-      - --model
-      - OAraLabs/OAra-Instinct-1.7B   # or OAraLabs/OAra-Instinct-0.6B / your served model id
+      - /absolute/path/to/oara-instinct
+      - serve
+      - --local
+      - 1.7b
+      - --points
+      - skill_surface,tool_surface,pre_tool_guard
 ```
 
-Restart Prometheus so it spawns the shadow subprocess.
-
-> **Note:** Listing `points: [skill_surface, tool_surface, pre_tool_guard]` explicitly works on every build with the `pillars.shadow` hooks; on builds where those three are already the default, you may omit `points`.
+Restart Prometheus so it spawns the shadow subprocess. `serve --local` verifies the pinned checkpoint's SHA-256 on disk, warms up the local compute kernels, and makes zero network calls.
 
 ---
 
@@ -89,7 +84,7 @@ Restart Prometheus so it spawns the shadow subprocess.
 
 ---
 
-## Step 4. Verify shadow telemetry
+## Verify shadow telemetry
 
 Send a normal turn in Prometheus, then inspect the `hook_calls` table in `~/.prometheus/telemetry.db`:
 
@@ -101,7 +96,42 @@ sqlite3 ~/.prometheus/telemetry.db \
    LIMIT 20;"
 ```
 
-Every row should show `applied = 0`. With `content: false`, `skill_surface`, `tool_surface`, and `pre_tool_guard` rows record abstains (empty input); once you opt into `content: true` against a running loopback server, you will see real choices, confidences, and latencies.
+Every row should show `applied = 0`. With `content: false`, `skill_surface`, `tool_surface`, and `pre_tool_guard` rows record abstains (empty input); once you opt into `content: true`, you will see real choices, confidences, and durations.
+
+---
+
+## Alternative: clone + loopback HTTP server (works on Prometheus `0.10.5`)
+
+If you are running **Prometheus `0.10.5`**, prefer keeping the model loaded in a separate long-lived loopback server across daemon restarts, or want to point Instinct at another loopback `/v1/systemone` server (such as `NVIDIA-Nemotron-3.5-Decision-8B` via vLLM or SGLang):
+
+1. Clone the repository and sync its zero-dependency core environment:
+
+   ```bash
+   git clone https://github.com/OAraLabs/OAra-Instinct.git
+   cd OAra-Instinct
+   uv sync
+   ```
+
+2. Start a loopback-only `/v1/systemone` server listening on `127.0.0.1:8000` (see the model card for [`OAraLabs/OAra-Instinct-0.6B`](https://huggingface.co/OAraLabs/OAra-Instinct-0.6B) or [`OAraLabs/OAra-Instinct-1.7B`](https://huggingface.co/OAraLabs/OAra-Instinct-1.7B) for the included server script). `instinct.serve` refuses non-loopback endpoints — never point a live shadow pillar at a hosted API.
+
+3. Point `pillars.shadow.command` at the cloned venv (`points` must be listed explicitly on `0.10.5`):
+
+   ```yaml
+   pillars:
+     shadow:
+       enabled: true
+       content: false   # recommended default
+       pillar: instinct
+       points: [skill_surface, tool_surface, pre_tool_guard]
+       command:
+         - /path/to/OAra-Instinct/.venv/bin/python
+         - -m
+         - instinct.serve
+         - --endpoint
+         - http://127.0.0.1:8000/v1/systemone
+         - --model
+         - OAraLabs/OAra-Instinct-1.7B   # or OAraLabs/OAra-Instinct-0.6B / your served model id
+   ```
 
 ---
 
