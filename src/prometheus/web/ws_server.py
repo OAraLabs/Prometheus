@@ -1591,6 +1591,9 @@ class WebSocketBridge:
         caps.append("approval_critical")
         # GET /api/sessions/{id}/toolsets (web/toolsets_routes.py): which tool groups a chat's next run is offered.
         caps.append("toolsets")
+        # Bot local folder triggers (watch_folders) and workspace files explorer (/api/bots/{id}/files*).
+        caps.append("bot_folder_triggers")
+        caps.append("bot_files")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
     async def _system_note(self, session_id: str, content: str) -> None:

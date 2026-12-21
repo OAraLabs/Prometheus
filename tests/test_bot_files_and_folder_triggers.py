@@ -398,3 +398,14 @@ def test_workspace_and_watch_folder_scans_do_not_leak_fds(tmp_path: Path) -> Non
         assert snap is not None and "sample.txt" in snap
     after = _open_fd_count()
     assert after <= before + 2, f"FD leak detected: before={before}, after={after}"
+
+
+def test_server_capabilities_lists_bot_files_and_folder_triggers() -> None:
+    from prometheus.web.ws_server import WebSocketBridge
+
+    bridge = WebSocketBridge.__new__(WebSocketBridge)
+    bridge.config = {}
+    caps = bridge._server_capabilities()
+    assert "bot_folder_triggers" in caps
+    assert "bot_files" in caps
+
