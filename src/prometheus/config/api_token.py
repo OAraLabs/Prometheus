@@ -545,6 +545,10 @@ class DeviceIdentity:
     #: only ``web/route_access.UPLOAD_ONLY_ALLOWED`` over REST and is refused on the WebSocket. Set by
     #: :func:`verify_token` from the registry, like ``owner``.
     upload_only: bool = False
+    #: A studio-only device (``DeviceStore.mint_studio``: OAra Studio's credential). It may use only
+    #: ``web/route_access.STUDIO_ONLY_ALLOWED`` over REST, is refused on the WebSocket, and its media spend is
+    #: metered against ``web.studio_device.daily_cap_usd``. Set by :func:`verify_token` from the registry.
+    studio_only: bool = False
 
     @property
     def is_global(self) -> bool:
@@ -589,7 +593,9 @@ def verify_token(presented: str, global_token: str, store=None) -> DeviceIdentit
             store.touch(row.id)
             is_owner = getattr(store, "is_owner", None)  # a registry without tiers has no owners
             is_uploader = getattr(store, "is_uploader", None)
+            is_studio = getattr(store, "is_studio", None)
             return DeviceIdentity(id=row.id, name=row.name, platform=row.platform,
                                   owner=bool(is_owner(row.id)) if callable(is_owner) else False,
-                                  upload_only=bool(is_uploader(row.id)) if callable(is_uploader) else False)
+                                  upload_only=bool(is_uploader(row.id)) if callable(is_uploader) else False,
+                                  studio_only=bool(is_studio(row.id)) if callable(is_studio) else False)
     return None
