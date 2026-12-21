@@ -53,7 +53,7 @@ of Instinct's interpreter; the pillar starts with a scrubbed environment):
 pillars:
   shadow:
     enabled: true
-    command: ["/path/to/instinct/.venv/bin/python", "-m", "instinct.serve",
+    command: ["/path/to/OAra-Instinct/.venv/bin/python", "-m", "instinct.serve",
               "--endpoint", "http://127.0.0.1:8097/v1/systemone",
               "--model", "OAraLabs/OAra-Instinct-1.7B",
               "--points", "skill_surface,tool_surface,pre_tool_guard"]
