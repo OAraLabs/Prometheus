@@ -39,7 +39,7 @@ Entries for the next release are in [changelog.d/](changelog.d/), one file per p
 
 ### Experimental: Instinct (off by default, observe-only)
 
-[Instinct](https://github.com/OAraLabs/instinct) is a separate local decision pillar. Prometheus can now ask it which
+[Instinct](https://github.com/OAraLabs/OAra-Instinct) is a separate local decision pillar. Prometheus can now ask it which
 skills and tools to surface for a turn and whether a tool call looks like a prompt injection (`skill_surface`,
 `tool_surface`, `pre_tool_guard`). Its answers are recorded in `hook_calls` and never applied: they do not change a
 turn, the tools offered or any approval. It is off by default. With `content: false` (the default) Instinct sees only
