@@ -170,7 +170,12 @@ def test_seam_on_and_off_send_byte_identical_requests(tmp_path: Path):
     tp = _StubTransport(reply=advised_reply)
     seam = shadow.ShadowSeam(
         config=shadow.ShadowConfig(
-            enabled=True, command=("stub",), db_path=db, timeout_s=1.0, max_queue=64
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("tool_choice",),
         ),
         transport=tp,
         recorder=shadow._Recorder(db),
@@ -199,7 +204,12 @@ def test_seam_records_one_row_per_auto_round_with_real_facts(tmp_path: Path):
     tp = _StubTransport()
     seam = shadow.ShadowSeam(
         config=shadow.ShadowConfig(
-            enabled=True, command=("stub",), db_path=db, timeout_s=1.0, max_queue=64
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("tool_choice",),
         ),
         transport=tp,
         recorder=shadow._Recorder(db),
@@ -256,7 +266,12 @@ def test_a_dead_pillar_still_leaves_the_turn_untouched(tmp_path: Path):
     tp = _StubTransport(fail=True)
     seam = shadow.ShadowSeam(
         config=shadow.ShadowConfig(
-            enabled=True, command=("stub",), db_path=db, timeout_s=1.0, max_queue=64
+            enabled=True,
+            command=("stub",),
+            db_path=db,
+            timeout_s=1.0,
+            max_queue=64,
+            points=("tool_choice",),
         ),
         transport=tp,
         recorder=shadow._Recorder(db),

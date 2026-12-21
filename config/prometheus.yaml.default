@@ -1824,7 +1824,7 @@ pillars:
     content: false       # opt-in: send redacted user/tool content on non-ephemeral turns (local pillar only)
     command: []          # argv that starts the local pillar server; required when enabled
     pillar: instinct     # recorded on every hook_calls row (description only)
-    points: [tool_choice]  # observe-only points: tool_choice, skill_surface, tool_surface, pre_tool_guard
+    points: [skill_surface, tool_surface, pre_tool_guard]  # observe-only points: skill_surface, tool_surface, pre_tool_guard, tool_choice
     timeout_s: 2.0       # per-consult deadline; a miss is recorded, never waited on
     max_queue: 256       # unconsulted requests buffered; a full queue DROPS and counts
     db_path: null        # where `hook_calls` rows land (null defaults to telemetry.db)

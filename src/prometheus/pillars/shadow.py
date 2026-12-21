@@ -99,8 +99,12 @@ VALID_SHADOW_POINTS: frozenset[str] = frozenset({
     POINT_TOOL_SURFACE,
     POINT_PRE_TOOL_GUARD,
 })
-#: Default points preserve existing behavior unless an operator opts into more.
-DEFAULT_SHADOW_POINTS: tuple[str, ...] = (POINT_TOOL_CHOICE,)
+#: Default points match the three live observe-only decisions Instinct answers.
+DEFAULT_SHADOW_POINTS: tuple[str, ...] = (
+    POINT_SKILL_SURFACE,
+    POINT_TOOL_SURFACE,
+    POINT_PRE_TOOL_GUARD,
+)
 #: Cap skill/tool options to leave one code for explicit ``none`` inside 256-code models.
 _MAX_SKILL_OPTIONS = 255
 _MAX_TOOL_OPTIONS = 255
@@ -205,9 +209,10 @@ class ShadowConfig:
     ``enabled`` False (the default) means ``observe()`` is a no-op. When True,
     ``command`` is the argv that starts the pillar server speaking the NDJSON
     protocol. ``db_path`` is telemetry.db. ``points`` selects which observe-only
-    points fire (defaults to ``("tool_choice",)``). ``content`` defaults to
-    ``False``: when False, content-bearing points send empty ``goal``,
-    ``history``, and ``tool_input_preview`` just like ephemeral sessions.
+    points fire (defaults to ``("skill_surface", "tool_surface",
+    "pre_tool_guard")``). ``content`` defaults to ``False``: when False,
+    content-bearing points send empty ``goal``, ``history``, and
+    ``tool_input_preview`` just like ephemeral sessions.
     """
 
     enabled: bool = False
@@ -255,7 +260,9 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
     if max_queue < 1:
         max_queue = 1
     pillar = str(block.get("pillar", "instinct"))
-    points = _validate_points(block.get("points", ["tool_choice"]))
+    points = _validate_points(
+        block.get("points", ["skill_surface", "tool_surface", "pre_tool_guard"])
+    )
     db = block.get("db_path", None)
     if not enabled:
         # Off by default: return immediately without importing config.paths or

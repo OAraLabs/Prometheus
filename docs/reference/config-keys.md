@@ -498,7 +498,7 @@ none either — the key is documented so its absence is visible.
 | `pillars.shadow.content` | `False` |
 | `pillars.shadow.command` | `[]` |
 | `pillars.shadow.pillar` | `instinct` |
-| `pillars.shadow.points` | `['tool_choice']` |
+| `pillars.shadow.points` | `['skill_surface', 'tool_surface', 'pre_tool_guard']` |
 | `pillars.shadow.timeout_s` | `2.0` |
 | `pillars.shadow.max_queue` | `256` |
 | `pillars.shadow.db_path` | *(empty — no code default)* |
