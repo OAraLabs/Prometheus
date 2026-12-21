@@ -397,7 +397,18 @@ def test_worker_survives_malformed_reply_model_and_records_safely(tmp_path: Path
 
 
 def test_load_shadow_config_points_defaults_and_filters():
-    assert shadow.load_shadow_config({}).points == ("tool_choice",)
+    import yaml
+
+    assert shadow.load_shadow_config({}).points == (
+        "skill_surface",
+        "tool_surface",
+        "pre_tool_guard",
+    )
+    template = Path(__file__).resolve().parents[1] / "config" / "prometheus.yaml.default"
+    template_cfg = yaml.safe_load(template.read_text(encoding="utf-8"))
+    assert shadow.load_shadow_config(template_cfg).points == shadow.DEFAULT_SHADOW_POINTS
+    assert shadow.load_shadow_config(template_cfg).enabled is False
+    assert shadow.load_shadow_config(template_cfg).content is False
     cfg = shadow.load_shadow_config({
         "pillars": {
             "shadow": {
