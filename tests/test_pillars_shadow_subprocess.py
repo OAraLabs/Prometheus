@@ -343,3 +343,62 @@ def test_close_is_bounded_even_with_full_slow_queue(tmp_path: Path):
     seam.close()
     elapsed = time.perf_counter() - t0
     assert elapsed < 4.0, f"ShadowSeam.close() hung for {elapsed:.2f}s on slow queue"
+
+
+def test_startup_timeout_accepts_slow_hello_within_limit_and_refuses_over_limit(
+    tmp_path: Path, caplog
+):
+    """SubprocessTransport honours startup_timeout_s: a slow hello within the
+    limit comes up and answers; a slow hello over the limit logs 'sent no hello'."""
+    slow_pillar = _write_pillar(
+        tmp_path,
+        "slow_hello.py",
+        """
+import json, sys, time
+time.sleep(1.3)
+print(json.dumps({"hello": True, "network": "loopback-only", "package": "slow", "version": "0.1", "backend": {"name": "slow.stub", "version": "1"}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    print(json.dumps({
+        "id": msg["id"],
+        "decision": {"abstain": True, "choice": "auto", "confidence": 0.5, "reason": "ok", "model": {"name": "slow.stub", "version": "1"}},
+    }), flush=True)
+""",
+    )
+    # 1. Slow hello (1.3s) within startup_timeout_s=3.0 -> comes up and answers.
+    tp_ok = shadow.SubprocessTransport([sys.executable, str(slow_pillar)], startup_timeout_s=3.0)
+    try:
+        reply = tp_ok.consult(_request(), 2.0)
+        assert reply is not None
+        assert reply["reason"] == "ok"
+        assert tp_ok.declared_network == "loopback-only"
+    finally:
+        tp_ok.close()
+
+    # 2. Slow hello (1.3s) over startup_timeout_s=1.0 -> logs "sent no hello" and fails.
+    caplog.clear()
+    tp_short = shadow.SubprocessTransport([sys.executable, str(slow_pillar)], startup_timeout_s=1.0)
+    try:
+        with caplog.at_level("WARNING", logger=shadow.__name__):
+            assert tp_short.consult(_request(), 2.0) is None
+        assert any("sent no hello" in rec.getMessage() for rec in caplog.records)
+    finally:
+        tp_short.close()
+
+    # 3. build_shadow_seam forwards configured startup_timeout_s to SubprocessTransport.
+    seam = shadow.build_shadow_seam({
+        "pillars": {
+            "shadow": {
+                "enabled": True,
+                "command": [sys.executable, str(slow_pillar)],
+                "startup_timeout_s": 42.0,
+                "db_path": str(tmp_path / "seam.db"),
+            }
+        }
+    })
+    assert seam is not None
+    try:
+        assert isinstance(seam.transport, shadow.SubprocessTransport)
+        assert seam.transport._startup_timeout_s == 42.0
+    finally:
+        seam.close()

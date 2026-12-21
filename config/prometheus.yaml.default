@@ -1826,6 +1826,7 @@ pillars:
     pillar: instinct     # recorded on every hook_calls row (description only)
     points: [skill_surface, tool_surface, pre_tool_guard]  # observe-only points: skill_surface, tool_surface, pre_tool_guard, tool_choice
     timeout_s: 2.0       # per-consult deadline; a miss is recorded, never waited on
+    startup_timeout_s: 30.0  # bounded 1-120s wait for initial `hello` on cold start; runs on the background pillars-shadow thread and never blocks a turn
     max_queue: 256       # unconsulted requests buffered; a full queue DROPS and counts
     db_path: null        # where `hook_calls` rows land (null defaults to telemetry.db)
 
