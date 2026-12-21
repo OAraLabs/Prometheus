@@ -6,6 +6,121 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.5 (2026-12-20)
+
+### Before you upgrade
+
+- Linux installs that use the AppArmor profile: `deploy/apparmor/prometheus-bash` changed (it now covers bots'
+  browser profiles). Reinstall it from this release (the git tag or the sdist) and reload it, then check its hash:
+
+  ```bash
+  sudo install -m 0644 deploy/apparmor/prometheus-bash /etc/apparmor.d/prometheus-bash
+  sudo apparmor_parser -r -W /etc/apparmor.d/prometheus-bash
+  sha256sum /etc/apparmor.d/prometheus-bash
+  ```
+
+  The hash should be `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`. Your own rules in
+  `/etc/apparmor.d/local/prometheus-bash` are left alone.
+- OpenShell: the sandbox image (`packaging/openshell/Dockerfile`) now sets `PROMETHEUS_NONDUMPABLE=0`, so the daemon
+  inside it stays dumpable. OpenShell 0.1.12's network broker reads a process's memory to check each `connect(2)`,
+  and it cannot do that for a non-dumpable process, so every connection the daemon made was refused. Little is
+  lost inside the sandbox: its shell already runs as the same user, and OpenShell's filesystem and network policy
+  stay the boundary. Everywhere else the default is unchanged; the boot log and `/api/status`
+  (`runtime.nondumpable_state`) say which applies.
+- Bots and approvals:
+  - Payment and phone-call actions through connectors now always ask the owner. No standing grant (including one
+    saved earlier), `/approve all` or autonomous mode covers them. An unattended bot that reached one of these
+    actions through a grant now fails at that step, unless its `bot.yaml` sets `approval_mode: ask`, which suspends
+    the bot until you approve and then resumes it (for up to `bots.unattended_approval_timeout_seconds`).
+  - A bot now finds and loads only the skills listed under `skills:` in its `bot.yaml`; a bot with none listed gets
+    no skills. If a bot used one of your skills, add it to its list.
+  - Connector tools (`mcp_tools`), skills (`skills`) and a browser (`browser:`) are given per bot in `bot.yaml`, and
+    adding any of them asks you to confirm.
+
+### Experimental: Instinct (off by default, observe-only)
+
+[Instinct](https://github.com/OAraLabs/OAra-Instinct) is a separate local decision pillar. Prometheus can now ask it which
+skills and tools to surface for a turn and whether a tool call looks like a prompt injection (`skill_surface`,
+`tool_surface`, `pre_tool_guard`). Its answers are recorded in `hook_calls` and never applied: they do not change a
+turn, the tools offered or any approval. It is off by default. With `content: false` (the default) Instinct sees only
+option ids, never your conversation; `content: true` sends redacted, bounded content, and only to a pillar that
+declares itself loopback-only.
+
+To try it, install Instinct, run its model server on loopback, and add this to your config (with the absolute path
+of Instinct's interpreter; the pillar starts with a scrubbed environment):
+
+```yaml
+pillars:
+  shadow:
+    enabled: true
+    command: ["/path/to/OAra-Instinct/.venv/bin/python", "-m", "instinct.serve",
+              "--endpoint", "http://127.0.0.1:8097/v1/systemone",
+              "--model", "OAraLabs/OAra-Instinct-1.7B",
+              "--points", "skill_surface,tool_surface,pre_tool_guard"]
+    points: [skill_surface, tool_surface, pre_tool_guard]
+```
+
+Set `points` as shown: the default point, `tool_choice`, is not one Instinct serves out of the box.
+
+- **Pillar shadow seam (`pillars.shadow.points`, `pillars.shadow.content`):** adds opt-in observe-only `skill_surface` (`turn_start`), `tool_surface` (`turn_start`), and `pre_tool_guard` (`pre_tool_use`, native 3-way `allow` / `block` / `escalate`) shadow consults beside `tool_choice`. Both `pillars.shadow.enabled` and `pillars.shadow.content` default to `false` (with `content: false` or on ephemeral sessions, all content fields — including skill/tool catalog descriptions and `auto` skills — are sent empty/omitted; with `content: true`, goal, head+middle+tail-bounded prior tool outputs, tool inputs, and catalog descriptions pass through Prometheus's redactors including `redact_secrets` and are sent only when the local pillar declares `{"network": "loopback-only"}` in its startup `hello` frame, otherwise a warning is logged and content is stripped). Answers are recorded strictly content-free in `hook_calls` (allowlisted choice IDs and machine reason codes only, `applied = 0`) and never alter turns, tool schemas, or approvals.
+
+### Changes
+
+- Docs: CONTRIBUTING.md and the pull request template list every check that must pass (ruff, the mypy gate and the generated-reference check too), count privacy settings (what may be sent to hosted models) as a two-review area, and no longer offer "N/A" for the changelog; CODEOWNERS is removed.
+- macOS: the shell's boot check no longer leaves its small disk image attached. It finds the image's
+  device from `hdiutil`'s structured output, detaches it with retries (`-force` only as the last resort),
+  checks that it is gone, and logs a warning if it is not.
+- Bots: an internal bot can be given specific connector (MCP) tools with `mcp_tools` in its `bot.yaml`, without widening its profile. Only tools the connector marks as safe for bots (`unattended_safe_tools`) are admitted, internet-facing bots cannot have any, and adding tools asks the owner to confirm. `/api/bots` shows the list.
+- Approvals: payment and phone-call actions through connectors now ask the owner every time: payment and money-transfer connectors, and actions named like pay, refund, transfer, checkout or place_call. No standing grant, `/approve all` or autonomous mode covers them. `security.always_ask_tools` adds your own tools to that list.
+- Bots: `approval_mode: ask` in `bot.yaml` (internal bots only; the default stays `fail`) lets an unattended bot pause and wait for the owner's approval instead of failing, for up to `bots.unattended_approval_timeout_seconds` (default 1800). Disabling or deleting the bot, or setting it back to `approval_mode: fail`, withdraws its pending approvals. `/api/bots` shows `approval_mode` and `pending_approvals_count`.
+- Bots: `skills` in `bot.yaml` assigns skills to a bot. A bot can find and load only the skills assigned to it, and adding a skill asks the owner to confirm. `/api/bots` shows the list.
+- Bots: an internal bot can use the browser with a profile of its own: `browser:` in `bot.yaml` (`enabled`,
+  `persistent`, and `allowed_domains`, up to 32 public hostnames or `*.domain` wildcards). Every navigation,
+  subresource and redirect hop is checked against that list; a page that leaves it is blanked. Internet-facing
+  bots can't have a browser, and turning it on, keeping its profile or adding a domain asks the owner to
+  confirm. A kept profile lives in `<config dir>/bots/<bot_id>/browser-profile`, which the file tools and the
+  agent's shell are refused on every platform (the Linux AppArmor profile changed for this). Owner-only routes
+  under `/api/bots/{bot_id}/browser-session` show the session, open a visible browser on the daemon's machine to
+  sign in, and delete the profile.
+- Bots: `triggers:` in `bot.yaml` starts a bot from a signed webhook (`POST /api/bots/{bot_id}/triggers/{trigger_id}`:
+  HMAC-SHA256 with a secret named by `secret_env`, a replay window, a 64 KiB body limit and rate limits) or from
+  messages in one `slack`, `telegram` or `discord` channel (optional sender allowlist, mention-only and prefix). A
+  triggered run is unattended and its event is marked as untrusted content. `GET /api/bots/{bot_id}/triggers`
+  (owner only) lists the triggers and recent runs, never a secret value.
+- Bots: `delegates_to:` (up to 8 bots; not on internet-facing bots) gives an internal bot a `delegate_to_bot`
+  tool that hands a task to one of those bots, with a depth limit (3), a fan-out limit (5) and deadlock
+  detection. The other bot runs unattended, with none of the caller's credentials or approvals. Bots still
+  cannot message each other with `sessions_send`.
+- Tools: `tool_search` marks each match with `already_loaded` and says when a tool can already be called
+  directly, so a model stops searching for a tool it has. An empty query also lists the already-loaded tools.
+- Added owner-only media generation proxy routes (`GET /api/media/providers` and
+  `POST /api/media/generate`) so local companion extensions can generate images
+  and videos through Prometheus's configured provider credentials (the xAI
+  sign-in, else `XAI_API_KEY`, and `GEMINI_API_KEY`) without ever
+  handling raw credentials.
+  Media downloads send the Gemini key only to the Gemini API's own host
+  and drop it on any cross-origin redirect, and each download hop connects to the
+  address that passed the public-IP check.
+  A failed media download or an upstream refusal answers 502 with the upstream
+  status in the body, never the upstream's own 401/403.
+- Added a studio-only device credential for OAra Studio. Only the master token can mint it, with
+  `POST /api/devices {"studio_only": true}`. It may call the two media routes Studio uses
+  (`GET /api/media/providers` and `POST /api/media/generate`) and nothing else, not yet the speech
+  routes. The WebSocket, `/acp` and loopback browser origins
+  all refuse it.
+  Its media generation is held to a daily estimated spend cap: `web.studio_device.daily_cap_usd`,
+  default $5, with `image_usd` and `video_second_usd` estimates. A request over the cap answers 429
+  before the provider is called.
+  It may use only each provider's default model, the one its estimate prices.
+- Extensions: the read proxy (`GET /api/extensions/{name}/v1/…`) accepts a bounded set of query parameters
+  (`limit` 1–200, `before`, `device`, `room`, `tier`; length-limited, no control characters) and forwards only
+  those. Any other parameter still answers `400`. An extension's manifest can narrow the list per read path with
+  `read_params`.
+- Security: defensive hardening of how approval cards read an action's preview.
+- Docs: the `computer_use.targets` comment explains local and remote NOCA targets; NOCA is described as CA-pinned only when `ca_file` is set; the OpenShell guide covers `--provider` setup (`PROMETHEUS_TELEGRAM_TOKEN`, profile import) and the Telegram file-download limit, and describes the broker's `process_vm_readv` `EPERM` as observed rather than caused by Docker's seccomp profile.
+- Computer use: add opt-in `NocaDriverAdapter` (`computer_use.driver: noca`) implementing Prometheus's `Driver` protocol over NOCA's standalone HTTPS `computer_controller` (CA-pinned when `ca_file` is set) (`macos_ax`, `windows_uia`, `linux_atspi`), with strict TLS/loopback-by-default validation, `Element.bounds` geometry support, password/protected capture gating, and controller-backed readiness preconditions.
+- Security / OpenShell: `make_nondumpable()` now honours `PROMETHEUS_NONDUMPABLE=0` (logging the skipped state at boot and reporting `runtime.nondumpable_state` on `/api/status`; default unchanged), and `packaging/openshell/Dockerfile` sets it so OpenShell 0.1.12's seccomp-unotify network broker can mediate daemon `connect(2)` calls; updated `docs/guide/openshell.md` with OpenShell 0.1.12, `arm64`, Policy DNS, and `service expose` notes.
+
 ## 0.10.4 (2026-12-17)
 
 ### Before you upgrade
