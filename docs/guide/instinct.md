@@ -23,7 +23,7 @@ The shadow seam is strictly **observe-only**:
 
 ## Prerequisites
 
-- **Prometheus** with the `pillars.shadow` hooks (`0.10.5` or newer; default `points` updated to `[skill_surface, tool_surface, pre_tool_guard]` for `0.10.6`).
+- **Prometheus** with the `pillars.shadow` hooks (`skill_surface`, `tool_surface`, and `pre_tool_guard` are the default `points` once this guide's release ships; on earlier builds that default to `[tool_choice]`, set `points` explicitly as shown below).
 - **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
 - **A local loopback `/v1/systemone` model server** running on `http://127.0.0.1:8000/v1/systemone`, serving an Apache-2.0 OAra Instinct model ([`OAraLabs/OAra-Instinct-0.6B`](https://huggingface.co/OAraLabs/OAra-Instinct-0.6B) or [`OAraLabs/OAra-Instinct-1.7B`](https://huggingface.co/OAraLabs/OAra-Instinct-1.7B)) or any compatible loopback System-1 decision server (for example `NVIDIA-Nemotron-3.5-Decision-8B` via vLLM or SGLang).
 
@@ -68,11 +68,13 @@ pillars:
       - instinct.serve
       - --endpoint
       - http://127.0.0.1:8000/v1/systemone
+      - --model
+      - OAraLabs/OAra-Instinct-1.7B   # or OAraLabs/OAra-Instinct-0.6B / your served model id
 ```
 
 Restart Prometheus so it spawns the shadow subprocess.
 
-> **Using Prometheus `0.10.5`?** Include `points: [skill_surface, tool_surface, pre_tool_guard]` explicitly as shown above (in `0.10.5` the default was `[tool_choice]`; from `0.10.6` onward `[skill_surface, tool_surface, pre_tool_guard]` is the default and you may omit `points`).
+> **Note:** Listing `points: [skill_surface, tool_surface, pre_tool_guard]` explicitly works on every build with the `pillars.shadow` hooks; on builds where those three are already the default, you may omit `points`.
 
 ---
 
@@ -93,7 +95,7 @@ Send a normal turn in Prometheus, then inspect the `hook_calls` table in `~/.pro
 
 ```bash
 sqlite3 ~/.prometheus/telemetry.db \
-  "SELECT decision_point, outcome, choice, round(confidence, 3), round(latency_ms, 1), applied
+  "SELECT decision_point, outcome, choice, round(confidence, 3), round(duration_ms, 1), applied
    FROM hook_calls
    ORDER BY id DESC
    LIMIT 20;"

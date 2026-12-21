@@ -210,8 +210,9 @@ class ShadowConfig:
     ``command`` is the argv that starts the pillar server speaking the NDJSON
     protocol. ``db_path`` is telemetry.db. ``points`` selects which observe-only
     points fire (defaults to ``("skill_surface", "tool_surface",
-    "pre_tool_guard")``). ``content`` defaults to ``False``: when False, content-bearing points send empty ``goal``,
-    ``history``, and ``tool_input_preview`` just like ephemeral sessions.
+    "pre_tool_guard")``). ``content`` defaults to ``False``: when False,
+    content-bearing points send empty ``goal``, ``history``, and
+    ``tool_input_preview`` just like ephemeral sessions.
     """
 
     enabled: bool = False
