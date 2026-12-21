@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from prometheus.web import hello as hello_mod
 from prometheus.web.bind import DEFAULT_BIND
 from prometheus.web.loopback import is_loopback_host_header, is_same_machine
-from prometheus.web.route_access import is_scoped_allowed, is_upload_only_allowed
+from prometheus.web.route_access import is_scoped_allowed, is_studio_only_allowed, is_upload_only_allowed
 from prometheus.web.public_routes import is_public_route
 from prometheus.web.pause_routes import paused_response, register_pause_routes
 from prometheus.web.serving import bound_port
@@ -648,14 +648,16 @@ def create_app(
                     "error": "pillar_scope_refused",
                     "detail": "Pillar credentials are restricted to their D22 scoped routes"})
             # Loopback-port browser origins (admitted ONLY via web.cors.allow_loopback_ports):
-            # require an enrolled scoped device token (NEVER main/global API key, owner device, or upload-only)
+            # require an enrolled scoped device token (NEVER main/global API key, owner device, upload-only or
+            # studio-only)
             # AND enforce route exclusions server-side (defense-in-depth for simple CORS requests without preflight).
             if loopback_only_origin:
-                if identity.is_operator or identity.upload_only:
+                if identity.is_operator or identity.upload_only or identity.studio_only:
                     return JSONResponse(status_code=403, content={
                         "error": "loopback_origin_scoped_device_only",
                         "detail": "loopback-port browser origins accept scoped device tokens only "
-                                  "(master API key, owner device, and upload-only credentials are refused)"})
+                                  "(master API key, owner device, upload-only and studio-only credentials "
+                                  "are refused)"})
                 if not _cors_policy.allows_loopback_route(request.method, path):
                     return JSONResponse(status_code=403, content={
                         "error": "loopback_origin_route_refused",
@@ -665,11 +667,18 @@ def create_app(
             # 401: the token is valid, and a client that read 401 as "my token died" would sign itself out.
             # An UPLOAD-ONLY device (the browser extension's credential) gets exactly one door and not even the
             # chat client's list: a token that can only upload cannot be turned into a chat session.
+            # A STUDIO-ONLY device (OAra Studio's credential) likewise gets only its own list: media generation.
             if identity.upload_only:
                 if not is_upload_only_allowed(request.method, path):
                     return JSONResponse(status_code=403, content={
                         "error": "upload_only",
                         "detail": "this credential may upload a recording and do nothing else"})
+            elif identity.studio_only:
+                if not is_studio_only_allowed(request.method, path):
+                    return JSONResponse(status_code=403, content={
+                        "error": "studio_only",
+                        "detail": "this credential may generate media for OAra Studio "
+                                  "and do nothing else"})
             elif not identity.is_operator and not is_scoped_allowed(
                     request.method, path,
                     marked=lambda: bool(_devices_or_create().computer_allowed(identity.id))):
@@ -783,6 +792,16 @@ def create_app(
         upload_only = body.get("upload_only", False)
         if not isinstance(upload_only, bool):
             return JSONResponse(status_code=400, content={"error": "upload_only must be true or false"})
+        studio_only = body.get("studio_only", False)
+        if not isinstance(studio_only, bool):
+            return JSONResponse(status_code=400, content={"error": "studio_only must be true or false"})
+        if studio_only:
+            # OAra Studio's credential: media generation and nothing else, so Studio never holds the
+            # owner token. Its media spend is held to web.studio_device.daily_cap_usd.
+            if owner or upload_only:
+                return JSONResponse(status_code=400, content={
+                    "error": "a studio_only device is never also owner or upload_only"})
+            return _devices_or_create().mint_studio(name)
         if upload_only:
             # The browser extension's credential: it may upload a recording and nothing else, so the extension
             # never holds the owner token. Registered with the extension's id, which is also the one extension
@@ -829,6 +848,7 @@ def create_app(
         _owners = _store.owner_sources(include_revoked=True)  # a tombstone keeps its history
         _held = _store.device_profiles()
         _uploaders = _store.uploader_devices()
+        _studios = _store.studio_device_ids()
         # An operator (the global token or an owner device) sees every device. A SCOPED device sees itself:
         # a client still finds its own row (is_self, its id, its push state), and learns nothing about who
         # else is enrolled (names, platforms, last seen, the owner flag), which an approved device is
@@ -855,6 +875,8 @@ def create_app(
             # The browser extension's credential: it may upload a recording and nothing else.
             "upload_only": d.id in _uploaders,
             "extension_id": _uploaders.get(d.id),
+            # OAra Studio's credential: media generation, metered, and nothing else.
+            "studio_only": d.id in _studios,
         } for d in _store.list_devices() if _everyone or d.id == self_id]
 
     def _may_manage_push(request: Request, device_id: str):
@@ -8659,7 +8681,10 @@ def create_app(
     # xAI OAuth subscription or provider API keys without ever reading credential files.
     from prometheus.web.media_proxy_routes import register_media_proxy_routes
 
-    register_media_proxy_routes(app)
+    register_media_proxy_routes(
+        app,
+        config=lambda: app.state.config if isinstance(getattr(app.state, "config", None), dict) else config,
+        devices=_devices_or_create)
 
     # ── Voice events: wake / PTT envelopes from the OAra Voice front ends (Phase 1) ────
     # One door for every node; the origin comes from the credential (permissions/origins.py).

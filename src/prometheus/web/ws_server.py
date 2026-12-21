@@ -250,6 +250,7 @@ def _relayed_by_serve(connection: Any, headers: Any, serve: Any) -> bool:
 
 #: Rejection reason returned by ``_auth_decision`` for an upload-only device token.
 _UPLOAD_ONLY_AUTH_REASON = "this credential may only upload a recording"
+_STUDIO_ONLY_AUTH_REASON = "this credential may only generate media over REST"
 
 #: The frames that carry a tool call awaiting approval (``serialize_pending`` / its resolution).
 _APPROVAL_FRAMES = APPROVAL_SIGNAL_TYPES
@@ -439,6 +440,9 @@ class WebSocketBridge:
             # The browser extension's credential uploads a recording over REST and nothing else: it is no chat
             # client, so it never gets a WebSocket session.
             return None, _UPLOAD_ONLY_AUTH_REASON, None
+        if identity is not None and identity.studio_only:
+            # OAra Studio's credential generates media over REST and nothing else: no WebSocket session.
+            return None, _STUDIO_ONLY_AUTH_REASON, None
         if identity is not None:
             return identity, "", None
         revoked = None
@@ -1096,7 +1100,7 @@ class WebSocketBridge:
             # up in _handler's finally alongside _clients.
             self._ws_identity[websocket] = identity
             return True
-        if loopback_only_origin and reason == _UPLOAD_ONLY_AUTH_REASON:
+        if loopback_only_origin and reason in (_UPLOAD_ONLY_AUTH_REASON, _STUDIO_ONLY_AUTH_REASON):
             self._log_rejection(websocket, reason, revoked)
             try:
                 await websocket.close(

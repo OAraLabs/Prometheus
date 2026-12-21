@@ -1336,6 +1336,17 @@ web:
     allowed_origins: []
     extension_ids: []
     allow_loopback_ports: false
+  # OAra Studio's own credential: a studio-only device, minted once with the master token
+  # (POST /api/devices {"name": "OAra Studio", "studio_only": true}). It may call the media routes Studio
+  # uses and nothing else (not speech yet). Each media request it makes is charged an ESTIMATE before the
+  # provider is called (image_usd per image, video_second_usd per second of video), and a request that would
+  # take the device's total for the UTC day over daily_cap_usd is refused with 429. Set the estimates from
+  # your providers' prices for their default models (the only models this device may use); the shipped ones
+  # are on the high side. A blank daily_cap_usd refuses every metered request.
+  studio_device:
+    daily_cap_usd: 5.0
+    image_usd: 0.10
+    video_second_usd: 0.75
   # The home network's TLS ports (pairing PR 5). Only used when network.home_network is on and the bind
   # reaches beyond this machine: the LAN is then served over TLS here, with a self-signed certificate over
   # the instance key (node/instance.crt), and api_port/ws_port above stay plain HTTP on 127.0.0.1 only.
