@@ -1641,11 +1641,13 @@ backend_probe:
 computer_use:
   enabled: false
   # Desktop driver backend: "cua" (default, local Linux AT-SPI via cua-driver)
-  # or "noca" (NVIDIA NOCA standalone CA-pinned HTTPS computer_controller for
-  # macOS AX, Windows UIA, or Linux AT-SPI).
+  # or "noca" (NVIDIA NOCA standalone HTTPS computer_controller for macOS AX,
+  # Windows UIA, or Linux AT-SPI; CA-pinned when connection.ca_file is set).
   driver: cua
-  # Named machines — the first term of every desktop grant. Local only (the
-  # local-only ruling); none is implied, so enabling needs one, e.g.
+  # Named machines — the first term of every desktop grant. With "cua" they are
+  # local only. With "noca" a target needs a connection block (https:// base_url,
+  # loopback by default); kind: remote with connection.allow_remote: true lets
+  # it reach another machine. None is implied, so enabling needs one, e.g.
   #   targets:
   #     local: {kind: local, description: this machine's desktop}
   targets: {}

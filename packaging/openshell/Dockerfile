@@ -30,8 +30,9 @@ RUN set -eu; \
 
 ENV HOME=/sandbox
 # OpenShell 0.1.12's seccomp-unotify network broker intercepts connect(2) and
-# reads the target sockaddr via process_vm_readv (denied EPERM under Docker's
-# default seccomp profile) with a fallback to /proc/<tid>/mem. Clearing the
+# reads the target sockaddr via process_vm_readv with a fallback to
+# /proc/<tid>/mem; in our Docker-driver runs process_vm_readv returned EPERM
+# (observed, cause not confirmed), so the fallback was used. Clearing the
 # Linux dumpable flag (PR_SET_DUMPABLE=0) makes /proc/<tid>/mem root-owned
 # (EACCES) for the same-UID broker, blocking all daemon egress. Little is lost
 # by keeping the process dumpable here: the sandbox shell runs as the same user
