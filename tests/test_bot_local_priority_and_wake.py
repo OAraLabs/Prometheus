@@ -671,3 +671,14 @@ async def test_delegated_local_bot_chains_reenter_slot_without_deadlock(
     assert observed_active == [("bot-c", 1, True)]
     assert gate.snapshot()["background_active"] == 0
 
+
+def test_server_capabilities_lists_bot_wake_and_run_summaries() -> None:
+    from prometheus.web.ws_server import WebSocketBridge
+
+    bridge = WebSocketBridge.__new__(WebSocketBridge)
+    bridge.config = {}
+    caps = bridge._server_capabilities()
+    assert "bot_wake_catchup" in caps
+    assert "bot_run_summaries" in caps
+
+
