@@ -11,7 +11,7 @@ Entries for the next release are in [changelog.d/](changelog.d/), one file per p
 ### Before you upgrade
 
 - Linux installs that use the AppArmor profile: `deploy/apparmor/prometheus-bash` changed (it now covers bots'
-  browser profiles). Reinstall it from this release (the git tag or the sdist) and reload it, then check its hash:
+  browser profiles). Reinstall it from the git tag (the sdist does not ship `deploy/`) and reload it, then check its hash:
 
   ```bash
   sudo install -m 0644 deploy/apparmor/prometheus-bash /etc/apparmor.d/prometheus-bash
