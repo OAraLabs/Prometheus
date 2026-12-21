@@ -805,7 +805,7 @@ gateway:
 whisper:
   enabled: false
   model: "base"
-  device: "auto"
+  device: "auto"          # not read yet — the speech engine picks its own device
   language: "en"
   url: ""                  # another name for stt.url (below); stt.url wins when both are set
 
