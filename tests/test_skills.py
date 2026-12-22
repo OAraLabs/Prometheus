@@ -282,6 +282,9 @@ def test_builtin_skills_are_core(tmp_path, monkeypatch):
     skills = {s.name: s for s in get_builtin_skills()}
     for name in ("commit", "debug", "plan"):
         assert skills[name].core is True, f"{name} should be core"
+    assert "beacon-skin" in skills
+    assert skills["beacon-skin"].core is False
+    assert "```beacon-skin" in skills["beacon-skin"].content
 
 
 def test_user_skill_core_flag_round_trip(tmp_path, monkeypatch):
