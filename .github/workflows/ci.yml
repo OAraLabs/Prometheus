@@ -227,11 +227,22 @@ jobs:
         # Remove when orjson ships a fix: bump the lock and drop these flags.
         #   PYSEC-2026-4403 (GHSA-8w9h-qcf8-jg86)  PYSEC-2026-4404 (GHSA-gxwc-9pfr-x84p)
         #   PYSEC-2026-4405 (GHSA-xx49-6mph-j9xm)  PYSEC-2026-4406 (GHSA-x24x-6cph-g679)
+        #
+        # ALSO IGNORED (2026-12-22): CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) in
+        # pillow 13.0.0, no fixed release (13.0.0, the latest, is affected). The
+        # flaw is a SIGFPE crash (CWE-190) in Pillow's ImageMath integer divide
+        # and modulo, reachable only by running an ImageMath op with a -1 operand
+        # over pixels from an untrusted mode-`I` image. Prometheus uses only
+        # `PIL.Image`, never `ImageMath`, so no code path reaches it. Pillow is a
+        # BASE dependency, so unlike the orjson four this one also fails the
+        # deploy gate (scripts/deploy.sh G2 ignores the same single ID). Remove
+        # when Pillow ships a fix: bump the lock and drop this flag in both places.
         run: |
           uv export --format requirements-txt --no-hashes --no-emit-project --all-extras > /tmp/requirements-audit.txt
           uv run pip-audit -r /tmp/requirements-audit.txt --no-deps --disable-pip --progress-spinner off \
             --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
-            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406 \
+            --ignore-vuln CVE-2026-137940
 
       - name: A stock Mac installs from wheels (no compiler)
         # `pip install oara-prometheus` on a Mac with no Apple command line tools must not compile anything, on the
