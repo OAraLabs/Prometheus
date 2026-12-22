@@ -1,11 +1,12 @@
-"""Re-record parity scenarios: the primary live, every other side from a stand-in.
+"""Re-record parity scenarios: the primary live, or every side from a stand-in.
 
     .venv/bin/python scripts/parity/rerecord.py SCENARIO [SCENARIO ...] \\
         [--live-alt model_switch=http://127.0.0.1:11434] \\
         [--tolerate-c2 repaired_tool_call:alt --tolerate-c2 hosted_route:hosted] \\
         [--tolerate-skill repaired_tool_call:alt=beacon-plate] \\
         [--tolerate-skill-tail repaired_tool_call:alt] \\
-        [--tolerate-output-cap hosted_route:hosted]
+        [--tolerate-output-cap hosted_route:hosted] \\
+        [--standin-primary --tolerate-skill-tail plain_chat:primary ...]
 
 Run from a clone's root on the machine that reaches the primary.
 
@@ -29,6 +30,12 @@ Run from a clone's root on the machine that reaches the primary.
   exactly "## 1 additional skill available on demand. …". Its stand-in also tries the request
   with exactly that count-1 line removed (`standin.skill_tail_line`). It refuses to start
   unless this checkout's builtins include exactly one non-core skill.
+- **Every side from a stand-in** (`--standin-primary`): the PRIMARY is served from the
+  committed exchanges too, so no live model is used and nothing is read from the deploy config
+  (the 4090 is not touched). Name the tolerance on the primary side like any other side it
+  serves a completion on (`--tolerate-skill-tail SCENARIO:primary`). A kept sample's model
+  answers are then the committed ones (byte-identical), and the only request change on any
+  side is the tolerated one — which is the proof a change adds exactly that and nothing else.
 - **A per-model output cap** (`--tolerate-output-cap SCENARIO:SIDE`) changes only a request's
   `max_tokens`; its stand-in also tries the request with that put back to the old flat 4096.
 - **The hosted key.** The harness requires a key for a hosted side. It is given a fake one in
@@ -175,13 +182,17 @@ def record_one(name: str, primary_url: str, *, live_alt: str | None, tolerate: s
                root: Path, seed: str | None = None,
                skills: dict[str, str] | None = None,
                caps: set[str] | None = None,
-               tails: set[str] | None = None) -> tuple[int, bool]:
+               tails: set[str] | None = None,
+               standin_primary: bool = False) -> tuple[int, bool]:
     """One attempt: (the harness's exit code, 0 = saved; whether the parity lock was held)."""
     exchanges = standin_exchanges(name, seed)
     # Whether a hosted side exists is the scenario's to say (the config this
     # recording builds), not a committed trace's: a new scenario has none.
     hosted = uses_hosted(build_config(cli.SRC_ROOT, BY_NAME[name]))
-    labels = ["alt"] + (["hosted"] if hosted else [])
+    # --standin-primary: the primary is a stand-in side too, so no live model is
+    # used and nothing is read from the deploy config. Its completions are
+    # answered from the committed exchanges, with whatever tolerance names it.
+    labels = (["primary"] if standin_primary else []) + ["alt"] + (["hosted"] if hosted else [])
     skills = skills or {}
     caps = caps or set()
     tails = tails or set()
@@ -189,8 +200,9 @@ def record_one(name: str, primary_url: str, *, live_alt: str | None, tolerate: s
     standin = StandIn(exchanges, labels,
                       tolerate={k: fn for k, fn in tolerances.items() if fn is not None})
     standin.start()
+    primary_arg = standin.url("primary") if standin_primary else primary_url
     argv = ["--root", str(root), "record", "--scenario", name,
-            "--upstream-primary", primary_url,
+            "--upstream-primary", primary_arg,
             "--upstream-alt", live_alt or standin.url("alt"), "--keep-failed"]
     if hosted:
         os.environ[FAKE_KEY_ENV] = "parity-stand-in-no-real-key"
@@ -207,10 +219,14 @@ def record_one(name: str, primary_url: str, *, live_alt: str | None, tolerate: s
         if label in tails:
             return "stand-in, tolerates the count-1 skill tail line"
         return strict
-    sides = {"alt": "live" if live_alt else _side("alt")}
+    sides = {}
+    if standin_primary:
+        sides["primary"] = _side("primary")
+    sides["alt"] = "live" if live_alt else _side("alt")
     if hosted:
         sides["hosted"] = _side("hosted")
-    print(f"[rerecord] {name}: primary live; {sides}", flush=True)
+    print(f"[rerecord] {name}: primary {'stand-in' if standin_primary else 'live'}; {sides}",
+          flush=True)
     tee = _Tee(sys.stderr)
     try:
         with contextlib.redirect_stderr(tee):
@@ -238,6 +254,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--standin-from", action="append", default=[], metavar="NEW=RECORDED",
                     help="a scenario with no committed trace: answer its other sides' probes "
                          "from RECORDED's committed exchanges, and refuse every completion")
+    ap.add_argument("--standin-primary", action="store_true",
+                    help="serve the PRIMARY side from the committed exchanges too, so no live "
+                         "model is used and nothing is read from the deploy config. Name the "
+                         "tolerance on the primary side like any other (e.g. --tolerate-skill-tail "
+                         "SCENARIO:primary). The closed window still does not apply (there is no "
+                         "model to protect), but it is honoured as written.")
     ap.add_argument("--attempts", type=int, default=5)
     ap.add_argument("--closed", default="06:15-10:00", help="local HH:MM-HH:MM, no attempt starts inside")
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
@@ -285,10 +307,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[rerecord] {seeds[name]} has no committed trace to seed {name}'s "
                   f"stand-in from", flush=True)
             return 2
-    primary_url = yaml.safe_load(DEPLOY_CONFIG.read_text())["model"]["base_url"]   # never printed
-    if not (isinstance(primary_url, str) and primary_url.startswith("http")):
-        print("[rerecord] no primary URL in the deploy config", flush=True)
-        return 2
+    if args.standin_primary:
+        primary_url = None   # no live primary: the primary side is served from committed exchanges
+    else:
+        primary_url = yaml.safe_load(DEPLOY_CONFIG.read_text())["model"]["base_url"]   # never printed
+        if not (isinstance(primary_url, str) and primary_url.startswith("http")):
+            print("[rerecord] no primary URL in the deploy config", flush=True)
+            return 2
 
     for name in args.scenarios:
         failures = 0
@@ -302,7 +327,8 @@ def main(argv: list[str] | None = None) -> int:
             rc, lock_held = record_one(name, primary_url, live_alt=live.get(name),
                                        tolerate=tolerate.get(name, set()), root=args.root,
                                        seed=seeds.get(name), skills=skill_tol.get(name),
-                                       caps=cap_tol.get(name), tails=tail_tol.get(name))
+                                       caps=cap_tol.get(name), tails=tail_tol.get(name),
+                                       standin_primary=args.standin_primary)
             if lock_held:
                 print("[rerecord] the parity lock is held by another run; waiting 60 s "
                       "(not an attempt)", flush=True)
