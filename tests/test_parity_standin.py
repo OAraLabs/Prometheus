@@ -420,3 +420,67 @@ def test_rerecord_wires_the_skill_tail_tolerance():
     with pytest.raises(SystemExit):
         rerecord.builtin_core_skill_line("beacon-skin")     # not core: the tail flag is its tolerance
     assert rerecord.builtin_tail_count() == 1, "beacon-skin is the one non-core builtin"
+
+
+def test_standin_primary_skips_the_deploy_config_and_marks_the_primary(monkeypatch, tmp_path):
+    """--standin-primary reads no live primary from the deploy config and tells record_one
+    the primary is a stand-in side, with the tolerance named for it carried through."""
+    from parity import rerecord
+
+    def unreadable():
+        raise AssertionError("the deploy config was read")
+    monkeypatch.setattr(rerecord, "DEPLOY_CONFIG",
+                        type("P", (), {"read_text": staticmethod(unreadable)}))
+    # The closed window reads the wall clock (test_the_closed_window pins it); left real,
+    # main() stops with 3 whenever this runs between 06:15 and 10:00 (UTC on a CI runner).
+    monkeypatch.setattr(rerecord, "_in_closed_window", lambda spec, now=None: False)
+    seen: dict = {}
+
+    def fake_record_one(name, primary_url, **kw):
+        seen["primary_url"], seen["standin_primary"] = primary_url, kw.get("standin_primary")
+        seen["tails"] = kw.get("tails")
+        return 0, False
+    monkeypatch.setattr(rerecord, "record_one", fake_record_one)
+    assert rerecord.main(["plain_chat", "--standin-primary", "--root", str(tmp_path / "root"),
+                          "--tolerate-skill-tail", "plain_chat:primary"]) == 0
+    assert seen["standin_primary"] is True
+    assert seen["primary_url"] is None            # nothing read from the deploy config
+    assert seen["tails"] == {"primary"}
+
+
+def test_standin_primary_serves_the_primary_from_the_committed_exchanges(monkeypatch):
+    """record_one(..., standin_primary=True) makes the primary a stand-in label with its named
+    tolerance, and points --upstream-primary at the stand-in rather than a live URL."""
+    from parity import rerecord
+
+    captured: dict = {}
+
+    class FakeStandIn:
+        def __init__(self, exchanges, labels, *, tolerate=None):
+            captured["labels"], captured["tolerate"] = labels, tolerate
+
+        def start(self):
+            return {}
+
+        def stop(self):
+            pass
+
+        def url(self, label):
+            return f"http://stand-in/{label}"
+
+        def summary(self):
+            return []
+
+    def fake_main(argv):
+        captured["argv"] = argv
+        return 0
+    monkeypatch.setattr(rerecord, "StandIn", FakeStandIn)
+    monkeypatch.setattr(rerecord.cli, "main", fake_main)
+    rc, held = rerecord.record_one("plain_chat", None, live_alt=None, tolerate=set(),
+                                   root=Path("/tmp/parity-x"), tails={"primary"},
+                                   standin_primary=True)
+    assert rc == 0 and held is False
+    assert "primary" in captured["labels"]
+    assert captured["tolerate"].get("primary") is rerecord.without_skill_tail
+    argv = captured["argv"]
+    assert argv[argv.index("--upstream-primary") + 1] == "http://stand-in/primary"
