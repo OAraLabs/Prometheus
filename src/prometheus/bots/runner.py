@@ -792,6 +792,8 @@ def build_bot_loop_context(
         and hasattr(base_ctx, "permission_prompt")
     ):
         updates["permission_prompt"] = None
+    if hasattr(base_ctx, "owner_present"):
+        updates["owner_present"] = False  # a bot's run is never the owner at the keyboard
     if hasattr(base_ctx, "compactor") and spend_ledger is not None:
         updates["compactor"] = _wrap_side_model_compactor(
             getattr(base_ctx, "compactor", None),

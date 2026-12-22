@@ -1024,6 +1024,9 @@ class DockerSandbox(Sandbox):
             # for the duration of a coding command — which can be minutes.
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                # `docker exec -i` keeps stdin open; DEVNULL so it reads /dev/null, never the daemon's terminal if
+                # the daemon was started in one.
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )

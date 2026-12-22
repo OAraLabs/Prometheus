@@ -479,10 +479,13 @@ class BashTool(BaseTool):
         write_floor: str,
         read_floor: str,
     ) -> ToolResult:
+        from prometheus.engine.tool_context import child_stdin
+
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             env=env,
+            stdin=child_stdin(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,

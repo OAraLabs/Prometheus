@@ -624,24 +624,48 @@ async def execute_job(job: dict[str, Any]) -> dict[str, Any]:
         return entry
 
     logger.info("Executing cron job %r: %s", name, command)
+    process: asyncio.subprocess.Process | None = None
     try:
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             env=env,
+            # Own session, no stdin. A cron job the model created runs behind the floor, but the daemon may be
+            # started in a terminal (the README quick start runs `oara daemon` there); a child left in the daemon's
+            # session could then type into that terminal. start_new_session severs the controlling terminal and
+            # DEVNULL stops it reading the keyboard. Its own session also lets a timeout kill the whole job tree.
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         stdout, stderr = await asyncio.wait_for(
             process.communicate(),
             timeout=300,
         )
+    except asyncio.CancelledError:
+        # Own session (above), so a terminal Ctrl+C or a daemon shutdown no longer reaches the job through the
+        # terminal. Before, a signal to the daemon's process group stopped it; now nothing would, so kill its whole
+        # group here — as the poll predicate does (tasks/watchers.py) — then let the cancellation propagate. Closing
+        # the terminal while the job runs can still leave it, like the predicate.
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        raise
     except asyncio.TimeoutError:
-        try:
-            process.kill()
-            await process.wait()
-        except Exception:
-            pass
+        # start_new_session made the job its own process-group leader, so kill the whole tree, not just the shell:
+        # a timed-out job leaves no child behind. A group whose process is already gone is harmless (ignored below).
+        if process is not None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            try:
+                await process.wait()
+            except Exception:
+                pass
         entry = {
             "name": name,
             "command": command,

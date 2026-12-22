@@ -12,8 +12,8 @@ This page is the complete map of what Prometheus can do: every entry point, tool
 
 | Command / flag | What it does |
 |---|---|
-| `prometheus` (no args) | Interactive REPL chat against the configured model |
-| `oara --once "QUERY"` | Run a single query non-interactively, then exit |
+| `prometheus` (no args) | Interactive REPL chat against the configured model. On a real terminal you count as present: what still needs a yes is asked there, `Allow this once? [y/N]` |
+| `oara --once "QUERY"` | Run a single query non-interactively, then exit. Runs under the background rules: nobody is asked, so what needs a yes is refused (piping into or out of the chat does the same) |
 | `oara --voice` | Interactive mode with push-to-talk voice in and out |
 | `--model` / `--provider` / `--config` / `--debug` | Per-run overrides |
 | `--reset-telemetry` / `--reset-data` | Wipe the telemetry database, or all user data |
