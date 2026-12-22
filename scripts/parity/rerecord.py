@@ -8,7 +8,9 @@
         [--tolerate-output-cap hosted_route:hosted] \\
         [--standin-primary --tolerate-skill-tail plain_chat:primary ...]
 
-Run from a clone's root on the machine that reaches the primary.
+Run from a clone's root, on x86_64 Linux, with the default `--root` (/tmp/prometheus-parity):
+see "The recording host" below. Without `--standin-primary` that machine must also reach the
+primary.
 
 - **The primary's URL** is read in-process from the deploy config (`model.base_url`), so it
   never appears on a command line or in output.
@@ -36,11 +38,24 @@ Run from a clone's root on the machine that reaches the primary.
   serves a completion on (`--tolerate-skill-tail SCENARIO:primary`). A kept sample's model
   answers are then the committed ones (byte-identical), and the only request change on any
   side is the tolerated one — which is the proof a change adds exactly that and nothing else.
+  It removes the need for a model, not for the recording host below.
 - **A per-model output cap** (`--tolerate-output-cap SCENARIO:SIDE`) changes only a request's
   `max_tokens`; its stand-in also tries the request with that put back to the old flat 4096.
 - **The hosted key.** The harness requires a key for a hosted side. It is given a fake one in
   its own variable (`PARITY_STANDIN_KEY`), which only ever reaches the stand-in; no real key
   is read.
+
+The recording host. The goldens are an x86_64 Linux artifact (the parity replay job pins
+ubuntu-24.04), so a re-record runs there, with or without `--standin-primary`:
+- `normalize.py` does not normalize the system prompt's `- Architecture:` line, nor `/tmp`
+  against macOS's `/private/tmp` (the daemon's working directory comes from `os.getcwd()`,
+  which macOS resolves). A run on a Mac differs from every committed golden by those host
+  strings even when nothing else changed: a stand-in side refuses the request, and a sample
+  kept on live sides would fail the replay.
+- Keep the default root, `/tmp/prometheus-parity`. The daemon collects instruction files
+  (`AGENTS.md`, `CLAUDE.md`, …) from its working directory up to `/`, so a `--root` below a
+  folder that holds one (`~/projects`, with a `~/projects/AGENTS.md`) adds that file to every
+  system prompt as Project Instructions.
 
 The stop rule, per scenario:
 - At most `--attempts` attempts (default 5). A scenario that fails them all stops the run.
@@ -178,7 +193,7 @@ def _tolerance(label: str, c2: set[str], skills: dict[str, str], caps: set[str] 
     return None
 
 
-def record_one(name: str, primary_url: str, *, live_alt: str | None, tolerate: set[str],
+def record_one(name: str, primary_url: str | None, *, live_alt: str | None, tolerate: set[str],
                root: Path, seed: str | None = None,
                skills: dict[str, str] | None = None,
                caps: set[str] | None = None,
@@ -258,8 +273,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="serve the PRIMARY side from the committed exchanges too, so no live "
                          "model is used and nothing is read from the deploy config. Name the "
                          "tolerance on the primary side like any other (e.g. --tolerate-skill-tail "
-                         "SCENARIO:primary). The closed window still does not apply (there is no "
-                         "model to protect), but it is honoured as written.")
+                         "SCENARIO:primary). It still has to run on x86_64 Linux with the default "
+                         "--root (see the module docstring). --closed is still honoured as "
+                         "written, though with no live model there is nothing for it to protect.")
     ap.add_argument("--attempts", type=int, default=5)
     ap.add_argument("--closed", default="06:15-10:00", help="local HH:MM-HH:MM, no attempt starts inside")
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
