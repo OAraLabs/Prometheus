@@ -318,3 +318,105 @@ def test_rerecord_takes_one_tolerance_per_side():
     assert rerecord._tolerance("hosted", set(), {}, {"hosted"}) is rerecord.with_flat_output_cap
     with pytest.raises(SystemExit):
         rerecord._tolerance("hosted", {"hosted"}, {}, {"hosted"})
+
+
+# ── the first non-core builtin: exactly the count-1 tail line (#1109) ────────
+
+def _assembled_skills_section(skills) -> str:
+    from prometheus.context.prompt_assembler import build_runtime_system_prompt
+
+    prompt = build_runtime_system_prompt(
+        cwd=".", config={"bootstrap": {"load_soul": False, "load_agents": False},
+                         "anatomy": {"include_in_system_prompt": False}},
+        memory_content="(none)", skills=skills,
+    )
+    start = prompt.index("# Available Skills")
+    end = prompt.find("\n\n# ", start + 1)
+    return prompt[start:end if end > 0 else None]
+
+
+def test_the_skill_tail_line_is_the_assemblers():
+    """skill_tail_line must render what prompt_assembler renders, byte for byte."""
+    from parity.standin import skill_tail_line
+
+    core = {"name": "commit", "description": "C.", "core": True}
+    one = _assembled_skills_section([core, {"name": "beacon-skin", "description": "S.", "core": False}])
+    assert one.split("\n")[-1] == skill_tail_line(1)
+    assert skill_tail_line(1) == ("## 1 additional skill available on demand. "
+                                  "Find one that fits with tool_search, then load it with the skill tool.")
+    two = _assembled_skills_section([core, {"name": "a", "description": "", "core": False},
+                                     {"name": "b", "description": "", "core": False}])
+    assert two.split("\n")[-1] == skill_tail_line(2)
+    assert skill_tail_line(1) not in _assembled_skills_section([core])
+
+
+def _with_tail(core_lines: list[str], tail: str | None, *, last: bool = False) -> str:
+    section = (f"# Available Skills\n\n{C2_SKILLS_INTRO}\n{C2_CORE_HEADER}\n"
+               + "\n".join(core_lines) + (f"\n{tail}" if tail else ""))
+    return f"You are Prometheus.\n\n{section}" + ("" if last else "\n\nBe brief.")
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_dropping_the_skill_tail_restores_the_committed_request(last):
+    from parity.standin import skill_tail_line, without_skill_tail
+
+    core = ["- **commit**: C.", "- **beacon-plate**: P."]
+    for shape in ("openai", "anthropic"):
+        def req(tail):
+            text = _with_tail(core, tail, last=last)
+            if shape == "openai":
+                return normalize_request({"messages": [{"role": "system", "content": text},
+                                                       {"role": "user", "content": "hi"}]})
+            return normalize_request({"model": "hosted", "system": [{"type": "text", "text": text}],
+                                      "messages": [{"role": "user", "content": "hi"}]})
+        reverted = {fingerprint(v) for v in without_skill_tail(req(skill_tail_line(1)))}
+        assert fingerprint(req(None)) in reverted
+
+
+def test_a_skill_tail_tolerance_refuses_any_other_difference():
+    from parity.standin import skill_tail_line, without_skill_tail
+
+    def req(core, tail, user="hi"):
+        return normalize_request({"messages": [{"role": "system", "content": _with_tail(core, tail)},
+                                               {"role": "user", "content": user}]})
+    committed = req(["- **commit**: C."], None)
+    tolerated = lambda r: {fingerprint(v) for v in without_skill_tail(r)}  # noqa: E731
+    assert fingerprint(committed) not in tolerated(req(["- **commit**: C2."], skill_tail_line(1)))
+    assert fingerprint(committed) not in tolerated(req(["- **commit**: C."], skill_tail_line(1), "hello"))
+    assert fingerprint(committed) not in tolerated(req(["- **commit**: C."], skill_tail_line(2))), \
+        "only the count-1 line is tolerated"
+    assert fingerprint(committed) not in tolerated(
+        req(["- **commit**: C.", "- **beacon-skin**: S."], skill_tail_line(1))), \
+        "a skill rendered as core is not the tail line"
+
+
+def test_a_skill_tail_tolerant_stand_in_serves_only_that_edit():
+    from parity.standin import skill_tail_line, without_skill_tail
+
+    def raw(tail, user="hi"):
+        return {"model": "alt", "messages": [{"role": "system", "content": _with_tail(["- **commit**: C."], tail)},
+                                             {"role": "user", "content": user}]}
+    committed = _exchange(normalize_request(raw(None)), "alt", "the committed reply")
+    for tolerant in (False, True):
+        s = StandIn([committed], ["alt"], tolerate={"alt": without_skill_tail} if tolerant else None)
+        s.start()
+        try:
+            status, body = _post(s.url("alt"), raw(skill_tail_line(1)))
+            if tolerant:
+                assert status == 200 and "the committed reply" in body
+            else:
+                assert status == 400
+            assert _post(s.url("alt"), raw(skill_tail_line(1), "hello"))[0] == 400
+        finally:
+            s.stop()
+
+
+def test_rerecord_wires_the_skill_tail_tolerance():
+    import parity.rerecord as rerecord
+
+    assert rerecord._tolerance("alt", set(), {}, set(), {"alt"}) is rerecord.without_skill_tail
+    with pytest.raises(SystemExit):
+        rerecord._tolerance("alt", set(), {"alt": "beacon-plate"}, set(), {"alt"})
+    with pytest.raises(SystemExit):
+        rerecord.builtin_core_skill_line("beacon-skin")     # not core: the tail flag is its tolerance
+    assert rerecord.builtin_tail_count() == 1, "beacon-skin is the one non-core builtin"

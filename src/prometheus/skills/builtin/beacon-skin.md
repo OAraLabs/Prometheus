@@ -34,7 +34,7 @@ Beacon recognizes a fenced **`beacon-skin`** JSON code block directly in your re
 ```
 
 ### Choosing `chrome`, `font`, and `radius`
-- **Apple / iOS / macOS minimalist:** `"chrome": "ios"`, `"font": "system"`, `"radius": "round"` (frosted translucent headers, capsule segmented pill bar, Messages-style accent user bubbles, SF Pro typography).
+- **Apple / iOS / macOS minimalist:** `"chrome": "ios"`, `"font": "system"`, `"radius": "round"` (frosted translucent headers, capsule segmented pill bar, Messages-style accent user bubbles, the system font (SF Pro on macOS)).
 - **Clean modern SaaS / Swiss / Linear:** `"chrome": "minimal"`, `"font": "sans"`, `"radius": "balanced"` (flat hairline chrome, Inter sans, crisp spacing).
 - **Beacon editorial / warm craft:** `"chrome": "codex"`, `"font": "editorial"` (or `"classic"`), `"radius": "balanced"`.
 - **Developer / retro CRT / hacker:** `"chrome": "terminal"`, `"font": "mono"`, `"radius": "sharp"`.
