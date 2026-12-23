@@ -115,7 +115,7 @@ def _serialize_bot(
             "id": r.id,
             "schedule": r.schedule,
             "enabled": r.enabled,
-            "missed_policy": getattr(r, "missed_policy", "skip"),
+            "missed_policy": getattr(r, "missed_policy", "run_once"),
             "missed_window_hours": int(getattr(r, "missed_window_hours", 6) or 6),
         }
         if include_detail:
@@ -338,6 +338,7 @@ def register_bots_routes(
                     config=partial_usage.get("config"),
                     unattended=False,
                     bot_runner=runner,
+                    owner_chat=True,
                 )
                 if base_ctx is not None
                 else None
@@ -356,8 +357,18 @@ def register_bots_routes(
                 partial_usage["provider_obj"] = getattr(prov, "_provider", prov) if is_proxied else prov
                 partial_usage["billed_by_proxy"] = False
             meter_cm = bot_budget_meter_context(budget_meter) if budget_meter is not None else nullcontext()
+            # The owner's turn has priority on the local model only when this bot's model is local:
+            # a bot chat on a cloud model does not hold back local background bots.
+            from prometheus.bots import is_local_bot_backend
+
+            gate_cm: Any = (
+                runner.local_inference_gate.interactive()
+                if is_local_bot_backend(manifest.model.backend, manifest.model.plan)
+                else nullcontext()
+            )
             with meter_cm:
-                result = await coro_factory(bot_ctx, partial_usage)
+                async with gate_cm:
+                    result = await coro_factory(bot_ctx, partial_usage)
             reply_text = ""
             usage = None
             if isinstance(result, tuple) and len(result) >= 2:
@@ -455,6 +466,18 @@ def register_bots_routes(
             )
         except Exception:  # noqa: BLE001
             return 0
+
+    def _forget_routine_watermarks(bot_id: str, routine_ids: Any = None) -> None:
+        """Clear saved catch-up watermarks for a deleted bot (*routine_ids* None) or deleted routines."""
+        scheduler = getattr(app.state, "bot_routine_scheduler", None)
+        if scheduler is not None and hasattr(scheduler, "forget_routines"):
+            scheduler.forget_routines(bot_id, routine_ids)
+            return
+        try:
+            _reg, ledger = _registry_and_ledger(reload_manifests=False)
+            ledger.delete_routine_watermarks(bot_id, routine_ids)
+        except Exception:  # noqa: BLE001 - best-effort; the scheduler also prunes on its next tick
+            logger.warning("failed to clear routine watermarks for bot %s", bot_id, exc_info=True)
 
     async def _cancel_and_withdraw_bot(bot_id: str, *, why: str) -> tuple[int, list[str]]:
         runner = getattr(app.state, "bot_runner", None)
@@ -666,6 +689,10 @@ def register_bots_routes(
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
         reg.reload(config=cfg, env=os.environ)
+        if old_manifest is not None:
+            removed_routines = {r.id for r in old_manifest.routines} - {r.id for r in manifest.routines}
+            if removed_routines:
+                _forget_routine_watermarks(bot_id, sorted(removed_routines))
         if (
             not manifest.enabled
             or manifest.approval_mode != "ask"
@@ -769,6 +796,7 @@ def register_bots_routes(
             bot_id,
             why=f"bot {bot_id!r} was deleted",
         )
+        _forget_routine_watermarks(bot_id)
         await _cancel_browser_sign_in(bot_id)
         from prometheus.tools.builtin.browser import close_bot_browser_contexts
 
@@ -967,10 +995,11 @@ def register_bots_routes(
                 )
         except _pause.Paused as exc:
             return JSONResponse(status_code=423, content={"error": "paused", "detail": str(exc)})
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
+            # A LocalModelQueueTimeout (a TimeoutError) says it was waiting for the local model.
             return JSONResponse(
                 status_code=504,
-                content={"error": "timeout", "detail": f"bot {bot_id!r} run timed out"},
+                content={"error": "timeout", "detail": str(exc) or f"bot {bot_id!r} run timed out"},
             )
         except BotBudgetExceededError as exc:
             return JSONResponse(status_code=402, content={"error": "budget_exceeded", "detail": str(exc)})

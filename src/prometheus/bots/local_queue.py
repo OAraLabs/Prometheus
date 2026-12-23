@@ -23,20 +23,159 @@ compute and unified memory. Without coordination:
 All counter transitions and waiter wakeups run synchronously (zero ``await``
 in ``finally:`` blocks), so task cancellation can never leak a permit or leave
 waiters stranded.
+
+Time a bot run spends waiting here (for a background slot, or yielding to a
+chat) is not running time: when the run has a :class:`RunQueueClock` bound in
+its context, the gate marks those waits on it, so the runner can keep them out
+of ``bots.unattended_run_timeout_seconds`` and hold them to the separate queue
+cap instead.
 """
 
 from __future__ import annotations
 
 import asyncio
 import collections
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from typing import Any
+import contextvars
+import time
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from typing import Any, ContextManager
 
 from prometheus.bots.runtime import _LOCAL_BACKENDS
 
 DEFAULT_MAX_CONCURRENT_LOCAL_BG: int = 1
 MAX_CONCURRENT_LOCAL_BG_CAP: int = 4
+
+
+class LocalModelQueueTimeout(TimeoutError):
+    """A bot run gave up while waiting for the local model (a background slot, or a chat it yielded to)."""
+
+
+class RunQueueClock:
+    """Splits one bot run's wall time into running time and waiting time.
+
+    * :meth:`waiting_for_local_model` marks time queued for the local model: a background slot, or
+      yielding to an owner's chat. It is not running time, and it counts against the queue cap.
+    * :meth:`waiting_for_bot` marks time spent waiting for the bot's own earlier turn to finish. It is
+      neither running time nor queue time (this wait was never part of the run timeout).
+
+    A delegated run's clock has its caller's clock as parent: while the delegate waits for the local
+    model, the caller (which is only waiting for the delegate) is waiting for it too. :meth:`close`
+    releases anything still marked, so a caller's clock is never left waiting by a finished delegate.
+    """
+
+    def __init__(self, *, parent: RunQueueClock | None = None) -> None:
+        self._parent = parent
+        self._started = time.monotonic()
+        self._closed = False
+        # Any wait (excluded from running time).
+        self._wait_depth = 0
+        self._wait_since: float | None = None
+        self._wait_total = 0.0
+        # Local-model waits only (held to the queue cap).
+        self._model_depth = 0
+        self._model_since: float | None = None
+        self._model_total = 0.0
+        #: Set on every change between running and waiting, so a watcher can re-arm its timer.
+        self.changed = asyncio.Event()
+
+    def _enter(self, *, local_model: bool) -> bool:
+        if self._closed:
+            return False
+        now = time.monotonic()
+        if self._wait_depth == 0:
+            self._wait_since = now
+            self.changed.set()
+        self._wait_depth += 1
+        if local_model:
+            if self._model_depth == 0:
+                self._model_since = now
+                self.changed.set()
+            self._model_depth += 1
+            if self._parent is not None:
+                self._parent._enter(local_model=True)
+        return True
+
+    def _leave(self, *, local_model: bool) -> None:
+        if self._closed:
+            return
+        now = time.monotonic()
+        if local_model and self._model_depth > 0:
+            self._model_depth -= 1
+            if self._model_depth == 0 and self._model_since is not None:
+                self._model_total += now - self._model_since
+                self._model_since = None
+                self.changed.set()
+            if self._parent is not None:
+                self._parent._leave(local_model=True)
+        if self._wait_depth > 0:
+            self._wait_depth -= 1
+            if self._wait_depth == 0 and self._wait_since is not None:
+                self._wait_total += now - self._wait_since
+                self._wait_since = None
+                self.changed.set()
+
+    @contextmanager
+    def _marked(self, *, local_model: bool) -> Iterator[None]:
+        counted = self._enter(local_model=local_model)
+        try:
+            yield
+        finally:
+            if counted:
+                self._leave(local_model=local_model)
+
+    def waiting_for_local_model(self) -> ContextManager[None]:
+        return self._marked(local_model=True)
+
+    def waiting_for_bot(self) -> ContextManager[None]:
+        return self._marked(local_model=False)
+
+    @property
+    def is_waiting(self) -> bool:
+        return self._wait_depth > 0
+
+    @property
+    def is_waiting_for_local_model(self) -> bool:
+        return self._model_depth > 0
+
+    def local_model_wait_seconds(self, now: float | None = None) -> float:
+        ref = time.monotonic() if now is None else now
+        live = (ref - self._model_since) if self._model_since is not None else 0.0
+        return self._model_total + max(0.0, live)
+
+    def running_seconds(self, now: float | None = None) -> float:
+        ref = time.monotonic() if now is None else now
+        live = (ref - self._wait_since) if self._wait_since is not None else 0.0
+        return max(0.0, (ref - self._started) - self._wait_total - max(0.0, live))
+
+    def close(self) -> None:
+        """Stop counting; release the parent from any wait this clock still marks."""
+        if self._closed:
+            return
+        if self._parent is not None:
+            for _ in range(self._model_depth):
+                self._parent._leave(local_model=True)
+        self._closed = True
+
+
+_CURRENT_RUN_CLOCK: contextvars.ContextVar[RunQueueClock | None] = contextvars.ContextVar(
+    "prometheus_bot_run_queue_clock", default=None
+)
+
+
+def current_run_clock() -> RunQueueClock | None:
+    """The :class:`RunQueueClock` of the bot run executing in this context, if any."""
+    return _CURRENT_RUN_CLOCK.get()
+
+
+def bind_run_clock(ctx: contextvars.Context, clock: RunQueueClock) -> None:
+    """Bind *clock* in *ctx* (a run's own context) so local-model waits inside the run are marked on it."""
+    ctx.run(_CURRENT_RUN_CLOCK.set, clock)
+
+
+def _local_model_wait() -> ContextManager[None]:
+    clock = _CURRENT_RUN_CLOCK.get()
+    return clock.waiting_for_local_model() if clock is not None else nullcontext()
 
 
 def is_local_bot_backend(backend: str | None, plan: str | None = None) -> bool:
@@ -132,7 +271,8 @@ class LocalInferenceGate:
             fut: asyncio.Future[None] = loop.create_future()
             self._idle_waiters.append(fut)
             try:
-                await fut
+                with _local_model_wait():
+                    await fut
             except BaseException:
                 if not fut.done():
                     fut.cancel()
@@ -157,7 +297,8 @@ class LocalInferenceGate:
             fut: asyncio.Future[None] = loop.create_future()
             self._bg_waiters.append(fut)
             try:
-                await fut
+                with _local_model_wait():
+                    await fut
             except BaseException:
                 if fut.done() and not fut.cancelled():
                     # Slot was granted right as cancellation arrived: return it synchronously.

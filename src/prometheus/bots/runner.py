@@ -33,12 +33,16 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
 
 from prometheus.bots.local_queue import (
     DEFAULT_MAX_CONCURRENT_LOCAL_BG,
     LocalInferenceGate,
+    LocalModelQueueTimeout,
+    RunQueueClock,
+    bind_run_clock,
+    current_run_clock,
     get_local_inference_gate,
     is_local_bot_backend,
 )
@@ -60,6 +64,8 @@ from prometheus.engine import pause as _pause
 from prometheus.memory.session_kind import BOT_ID_PATTERN
 
 log = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -146,6 +152,12 @@ _BOT_FORBIDDEN_TOOLS: frozenset[str] = frozenset(
 _DEFAULT_UNATTENDED_RUN_TIMEOUT_SECONDS: float = 300.0
 _DEFAULT_ATTENDED_RUN_TIMEOUT_SECONDS: float = 600.0
 _MAX_BOT_RUN_TIMEOUT_SECONDS: float = 86400.0
+#: Default cap on the time one bot run may spend queued for the local model (a background slot, or
+#: yielding to the owner's chats). Separate from, and not counted in, the run timeout.
+_DEFAULT_LOCAL_QUEUE_TIMEOUT_SECONDS: float = 7200.0
+_MIN_LOCAL_QUEUE_TIMEOUT_SECONDS: float = 60.0
+#: How often a queued run checks whether its own bot's lock is free (it waits for that without a slot).
+_BOT_LOCK_POLL_SECONDS: float = 0.05
 _CONSERVATIVE_CANCELLED_OUTPUT_TOKENS: int = 64
 _TTS_STANDARD_USD_PER_M_CHARS: float = 15.0
 _TTS_CONSERVATIVE_USD_PER_M_CHARS: float = 30.0
@@ -169,6 +181,27 @@ def _configured_run_timeout(config: Mapping[str, Any] | None, *, unattended: boo
     if not math.isfinite(val) or val <= 0:
         return fallback
     return min(val, _MAX_BOT_RUN_TIMEOUT_SECONDS)
+
+
+def _configured_local_queue_timeout(config: Mapping[str, Any] | None) -> float:
+    """Resolve ``bots.local_queue_timeout_seconds``: the cap on time a run spends queued for the local model."""
+    bots_cfg = config.get("bots", {}) if isinstance(config, Mapping) else {}
+    raw = bots_cfg.get("local_queue_timeout_seconds") if isinstance(bots_cfg, Mapping) else None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return _DEFAULT_LOCAL_QUEUE_TIMEOUT_SECONDS
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        return _DEFAULT_LOCAL_QUEUE_TIMEOUT_SECONDS
+    return max(_MIN_LOCAL_QUEUE_TIMEOUT_SECONDS, min(val, _MAX_BOT_RUN_TIMEOUT_SECONDS))
+
+
+def _format_wait(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    if seconds >= 3600:
+        return f"{seconds / 3600:.1f} h"
+    if seconds >= 60:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds:.0f} s"
 
 
 def _estimate_request_input_tokens(request: Any) -> int:
@@ -741,8 +774,12 @@ def build_bot_loop_context(
     bot_runner: Any | None = None,
     local_priority_gate: LocalInferenceGate | None = None,
     caller_holds_local_slot: bool = False,
+    owner_chat: bool = False,
 ) -> Any:
     """Clone *base_ctx* into an isolated per-bot ``LoopContext`` without mutating *base_ctx*.
+
+    *owner_chat* marks a turn that is part of the owner's live chat: the chat itself, or work handed
+    off from it. Its ``delegate_to_bot`` hands off as part of that chat (no local queue, no yielding).
 
     Security invariants:
     - Verifies the live provider actually matches ``manifest.model`` (backend/plan/base_url) and is
@@ -882,8 +919,10 @@ def build_bot_loop_context(
                 DelegateToBotTool(
                     runner=bot_runner,
                     caller_holds_local_slot=bool(
-                        caller_holds_local_slot or local_priority_gate is not None
+                        not owner_chat
+                        and (caller_holds_local_slot or local_priority_gate is not None)
                     ),
+                    from_owner_chat=owner_chat,
                 )
             )
             updates["tool_registry"] = cloned_reg
@@ -917,6 +956,7 @@ async def default_app_turn_executor(
     bot_runner: Any | None = None,
     local_priority_gate: LocalInferenceGate | None = None,
     caller_holds_local_slot: bool = False,
+    owner_chat: bool = False,
 ) -> BotTurnExecution:
     """Execute one bot turn through the daemon's real ``run_loop`` + ``session_mgr``.
 
@@ -954,6 +994,7 @@ async def default_app_turn_executor(
         bot_runner=bot_runner,
         local_priority_gate=local_priority_gate,
         caller_holds_local_slot=caller_holds_local_slot,
+        owner_chat=owner_chat,
     )
 
     from contextlib import nullcontext
@@ -1112,6 +1153,10 @@ class BotRunner:
         # Bots currently executing inside (or inheriting) a LocalInferenceGate background slot,
         # so delegated peer handoffs re-enter the caller's slot instead of deadlocking.
         self._local_slot_holders: set[str] = set()
+        # Bots whose current turn is the owner's live chat, or work handed off from one. Their handoffs
+        # are part of that chat: never queued for a background slot and never yielding (only one turn
+        # per bot runs at a time, under its per-bot lock, so a bot id names exactly one turn).
+        self._owner_chat_bots: set[str] = set()
         self._run_history: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=max(1, history_limit)
         )
@@ -1187,6 +1232,15 @@ class BotRunner:
     def bot_holds_local_slot(self, bot_id: str) -> bool:
         """Return True while *bot_id* is executing under an active local background slot."""
         return bot_id in self._local_slot_holders
+
+    @property
+    def local_inference_gate(self) -> LocalInferenceGate:
+        """The local-model priority gate this runner queues on (the daemon-wide one unless injected)."""
+        return self._local_gate if self._local_gate is not None else get_local_inference_gate()
+
+    def bot_serves_owner_chat(self, bot_id: str) -> bool:
+        """Return True while *bot_id*'s current turn is the owner's live chat or work handed off from it."""
+        return bot_id in self._owner_chat_bots
 
     def _effective_local_gate(self, cfg: Mapping[str, Any] | None = None) -> LocalInferenceGate:
         gate = self._local_gate if self._local_gate is not None else get_local_inference_gate()
@@ -1377,21 +1431,7 @@ class BotRunner:
     ) -> AsyncIterator[None]:
         """Acquire the per-bot lock with wait-for cycle detection and bounded delegation wait."""
         lock = self._lock_for(target_bot_id)
-        caller_id: str | None = None
-        if delegation_chain:
-            chain_set = set(delegation_chain)
-            caller_id = delegation_chain[-1]
-            cur: str | None = target_bot_id
-            seen: set[str] = set()
-            while cur is not None and cur not in seen:
-                if cur in chain_set:
-                    raise RuntimeError(
-                        f"bot delegation deadlock detected: {caller_id!r} -> {target_bot_id!r} "
-                        f"conflicts with active wait cycle involving {cur!r}"
-                    )
-                seen.add(cur)
-                cur = self._waiting_for.get(cur)
-            self._waiting_for[caller_id] = target_bot_id
+        caller_id = self._enter_wait_for(target_bot_id, delegation_chain)
         try:
             if lock_timeout_seconds is not None and lock_timeout_seconds > 0:
                 try:
@@ -1410,6 +1450,128 @@ class BotRunner:
         finally:
             lock.release()
 
+    async def _take_local_slot_then_lock(
+        self,
+        bot_id: str,
+        gate: LocalInferenceGate,
+        *,
+        clock: RunQueueClock,
+        run_stack: contextlib.AsyncExitStack,
+        bot_lock: contextlib.AsyncExitStack,
+        delegation_chain: tuple[str, ...] | None,
+        lock_wait_cap: float | None,
+    ) -> None:
+        """Queue for a background slot on the local model, then take *bot_id*'s lock.
+
+        A queued run never holds a slot while it waits for its own bot's lock: that lock may be
+        held by a turn that has no slot (an attended run, the owner's chat) and that then hands
+        work to a local bot needing the slot, which would deadlock. So the run waits for the lock
+        to be free (holding nothing, and without queueing on it), queues for the slot (without the
+        lock), and takes the lock only if it is free at once; if not, it gives the slot back and
+        starts over. The slot is
+        pushed on *run_stack* (released when the run ends), the lock on *bot_lock*."""
+        lock = self._lock_for(bot_id)
+        deadline = time.monotonic() + lock_wait_cap if lock_wait_cap is not None and lock_wait_cap > 0 else None
+        while True:
+            if self._bot_lock_busy(lock):
+                # Wait for the lock to be free without queueing on it (two queued runs of one bot
+                # queued on the lock would keep handing it to each other and never take a slot).
+                with clock.waiting_for_bot():
+                    caller_id = self._enter_wait_for(bot_id, delegation_chain)
+                    try:
+                        while self._bot_lock_busy(lock):
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise RuntimeError(
+                                    f"bot {bot_id!r} is busy; delegation lock acquisition timed out"
+                                )
+                            await asyncio.sleep(_BOT_LOCK_POLL_SECONDS)
+                    finally:
+                        if caller_id is not None and self._waiting_for.get(caller_id) == bot_id:
+                            self._waiting_for.pop(caller_id, None)
+            slot = contextlib.AsyncExitStack()
+            await slot.enter_async_context(gate.background())
+            taken = False
+            try:
+                # asyncio.Lock has no try-acquire. When it is free and nobody is waiting for it,
+                # acquire() completes without suspending, so the run never waits here with the slot.
+                if not self._bot_lock_busy(lock):
+                    await lock.acquire()
+                    bot_lock.callback(lock.release)
+                    taken = True
+            finally:
+                if not taken:
+                    await slot.aclose()
+            if taken:
+                run_stack.push_async_callback(slot.aclose)
+                return
+
+    def _enter_wait_for(self, target_bot_id: str, delegation_chain: tuple[str, ...] | None) -> str | None:
+        """Record that a delegated run's caller waits for *target_bot_id*, refusing a wait cycle."""
+        if not delegation_chain:
+            return None
+        chain_set = set(delegation_chain)
+        caller_id = delegation_chain[-1]
+        cur: str | None = target_bot_id
+        seen: set[str] = set()
+        while cur is not None and cur not in seen:
+            if cur in chain_set:
+                raise RuntimeError(
+                    f"bot delegation deadlock detected: {caller_id!r} -> {target_bot_id!r} "
+                    f"conflicts with active wait cycle involving {cur!r}"
+                )
+            seen.add(cur)
+            cur = self._waiting_for.get(cur)
+        self._waiting_for[caller_id] = target_bot_id
+        return caller_id
+
+    @staticmethod
+    def _bot_lock_busy(lock: asyncio.Lock) -> bool:
+        """True unless *lock* is free with nobody waiting for it (then acquire() takes it at once)."""
+        waiters = getattr(lock, "_waiters", None) or ()
+        return lock.locked() or any(not w.cancelled() for w in waiters)
+
+    @staticmethod
+    async def _await_run(
+        task: asyncio.Task[_T],
+        clock: RunQueueClock,
+        *,
+        run_timeout: float,
+        queue_timeout: float,
+        bot_id: str,
+    ) -> _T:
+        """Await *task*, timing out on running time only.
+
+        Time the run spends queued for the local model (a background slot, or yielding to the owner's
+        chats) counts against *queue_timeout* instead of *run_timeout*, and ends in
+        :class:`LocalModelQueueTimeout`. Time spent waiting for the bot's own earlier turn counts
+        against neither (a delegated handoff bounds that wait itself)."""
+        while True:
+            now = time.monotonic()
+            left: float | None
+            if clock.is_waiting_for_local_model:
+                waited = clock.local_model_wait_seconds(now)
+                left = queue_timeout - waited
+                if left <= 0:
+                    raise LocalModelQueueTimeout(
+                        f"bot {bot_id!r} gave up after waiting {_format_wait(waited)} for the local model "
+                        "(other bot runs or the owner's chats were using it); "
+                        "bots.local_queue_timeout_seconds caps that wait"
+                    )
+            elif clock.is_waiting:
+                left = None
+            else:
+                left = run_timeout - clock.running_seconds(now)
+                if left <= 0:
+                    raise asyncio.TimeoutError()
+            clock.changed.clear()
+            changed = asyncio.ensure_future(clock.changed.wait())
+            try:
+                await asyncio.wait({task, changed}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                changed.cancel()
+            if task.done():
+                return task.result()
+
     async def run_turn(
         self,
         bot_id: str,
@@ -1425,6 +1587,7 @@ class BotRunner:
         delegation_chain: tuple[str, ...] | None = None,
         catch_up: bool = False,
         caller_holds_local_slot: bool = False,
+        from_owner_chat: bool = False,
     ) -> BotTurnResult:
         """Run one guarded bot turn (manual run-now, routine, trigger, or peer handoff) and persist real usage spend.
 
@@ -1432,6 +1595,18 @@ class BotRunner:
         and attended manual runs enforce a configurable wall-clock cap (``bots.*_run_timeout_seconds``)
         so a stalled run cannot hold the per-bot lock indefinitely. Spend is stamped at record time
         (``now=None`` unless an explicit clock override is supplied).
+
+        An unattended run on a local backend first queues for a background slot on the local model,
+        WITHOUT this bot's lock, so the owner's chat with the bot and handoffs to it are not held up
+        by a run that has not started. Queue time (and time yielding to the owner's chats) is not
+        part of the run timeout; ``bots.local_queue_timeout_seconds`` caps it. Pause Everything,
+        disable and delete drop a queued run, and a run that was queued across a pause never starts.
+
+        ``caller_holds_local_slot`` and ``from_owner_chat`` are honoured only on a delegated handoff
+        (non-empty ``delegation_chain``). ``from_owner_chat`` marks work handed off from the owner's
+        live chat: it is part of that chat, so it never queues and never yields, and on a local
+        model it counts as interactive work itself. It changes queueing only: the run stays
+        unattended for approvals.
         """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
@@ -1442,142 +1617,184 @@ class BotRunner:
                 f"{manifest.exposure!r} (only 'internal' bots may be delegation targets)"
             )
         cfg = self._config_provider() or {}
-        effective_unattended_pre = True if (routine_id or delegation_chain) else bool(unattended)
+        effective_unattended = True if (routine_id or delegation_chain) else bool(unattended)
+        owner_chain = bool(delegation_chain and from_owner_chat)
+        # Option A (re-entrant local slot): only honored on an actual delegated handoff. While the
+        # caller is awaiting delegate_to_bot it is idle and already owns a local background slot;
+        # re-entering that slot prevents self-deadlock on A -> B (and A -> B -> C, including
+        # A(local) -> B(cloud) -> C(local)) under max_concurrent_bg=1 while keeping local inference
+        # serialized and still yielding to interactive turns.
+        caller_slot_held = bool(delegation_chain and caller_holds_local_slot and not owner_chain)
+        gate = (
+            self._effective_local_gate(cfg)
+            if effective_unattended and is_local_bot_backend(manifest.model.backend, manifest.model.plan)
+            else None
+        )
+        bg_gate = gate if not owner_chain else None
+        interactive_gate = gate if owner_chain else None
+        needs_new_local_slot = bool(bg_gate is not None and not caller_slot_held)
+        run_holds_local_slot = bool(bg_gate is not None or caller_slot_held)
+
         if timeout_seconds is not None and timeout_seconds > 0:
             lock_wait_cap: float | None = min(float(timeout_seconds), _DELEGATION_LOCK_TIMEOUT_SECONDS)
         elif delegation_chain:
             lock_wait_cap = min(
-                _configured_run_timeout(cfg, unattended=effective_unattended_pre),
+                _configured_run_timeout(cfg, unattended=effective_unattended),
                 _DELEGATION_LOCK_TIMEOUT_SECONDS,
             )
         else:
             lock_wait_cap = None
 
-        async with self._acquire_bot_lock(
-            manifest.id,
-            delegation_chain=delegation_chain,
-            lock_timeout_seconds=lock_wait_cap if delegation_chain else None,
-        ):
-            # Re-validate after acquiring per-bot lock in case bot was disabled/edited while waiting.
-            manifest = self._resolve_manifest(bot_id)
-            if delegation_chain and manifest.exposure != "internal":
-                raise BotManifestError(
-                    f"bot {manifest.id!r} cannot receive delegated handoffs because its exposure is "
-                    f"{manifest.exposure!r} (only 'internal' bots may be delegation targets)"
+        if timeout_seconds is not None and timeout_seconds > 0:
+            effective_timeout = min(float(timeout_seconds), _MAX_BOT_RUN_TIMEOUT_SECONDS)
+        else:
+            effective_timeout = _configured_run_timeout(cfg, unattended=effective_unattended)
+            if (
+                effective_unattended
+                and manifest.approval_mode == "ask"
+                and manifest.exposure == "internal"
+            ):
+                from prometheus.permissions.approval_queue import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+
+                bots_cfg = cfg.get("bots", {}) if isinstance(cfg, Mapping) else {}
+                raw_wait = (
+                    bots_cfg.get(
+                        "unattended_approval_timeout_seconds",
+                        DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+                    )
+                    if isinstance(bots_cfg, Mapping)
+                    else DEFAULT_APPROVAL_TIMEOUT_SECONDS
                 )
-            soul_text = resolve_bot_soul(manifest, bot_root=self._bot_root_for(manifest))
-            run_id = uuid.uuid4().hex
-            started_ts = float(now) if now is not None else time.time()
-            effective_delegated_by = (
-                delegated_by
-                if isinstance(delegated_by, str) and delegated_by.strip()
-                else (f"bot_routine:{routine_id}" if routine_id else "owner")
-            )
-            effective_unattended = True if (routine_id or delegation_chain) else bool(unattended)
-            cfg = self._config_provider() or {}
-            if timeout_seconds is not None and timeout_seconds > 0:
-                effective_timeout = min(float(timeout_seconds), _MAX_BOT_RUN_TIMEOUT_SECONDS)
-            else:
-                effective_timeout = _configured_run_timeout(cfg, unattended=effective_unattended)
-                if (
-                    effective_unattended
-                    and manifest.approval_mode == "ask"
-                    and manifest.exposure == "internal"
-                ):
-                    from prometheus.permissions.approval_queue import DEFAULT_APPROVAL_TIMEOUT_SECONDS
+                wait_budget = (
+                    float(raw_wait)
+                    if not isinstance(raw_wait, bool)
+                    and isinstance(raw_wait, (int, float))
+                    and math.isfinite(float(raw_wait))
+                    and float(raw_wait) > 0
+                    else float(DEFAULT_APPROVAL_TIMEOUT_SECONDS)
+                )
+                effective_timeout = min(
+                    effective_timeout + wait_budget,
+                    _MAX_BOT_RUN_TIMEOUT_SECONDS,
+                )
+        queue_timeout = _configured_local_queue_timeout(cfg)
 
-                    bots_cfg = cfg.get("bots", {}) if isinstance(cfg, Mapping) else {}
-                    raw_wait = (
-                        bots_cfg.get(
-                            "unattended_approval_timeout_seconds",
-                            DEFAULT_APPROVAL_TIMEOUT_SECONDS,
-                        )
-                        if isinstance(bots_cfg, Mapping)
-                        else DEFAULT_APPROVAL_TIMEOUT_SECONDS
-                    )
-                    wait_budget = (
-                        float(raw_wait)
-                        if not isinstance(raw_wait, bool)
-                        and isinstance(raw_wait, (int, float))
-                        and math.isfinite(float(raw_wait))
-                        and float(raw_wait) > 0
-                        else float(DEFAULT_APPROVAL_TIMEOUT_SECONDS)
-                    )
-                    effective_timeout = min(
-                        effective_timeout + wait_budget,
-                        _MAX_BOT_RUN_TIMEOUT_SECONDS,
-                    )
-            partial_usage: dict[str, Any] = {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "model": manifest.model.model or "",
-                "provider_obj": None,
-                "billed_by_proxy": False,
-            }
-            now_fn = (lambda: now) if now is not None else None
-            use_local_bg_gate = effective_unattended and is_local_bot_backend(
-                manifest.model.backend, manifest.model.plan
-            )
-            # Option A (re-entrant local slot): only honored on an actual delegated
-            # handoff (delegation_chain non-empty). While the caller is awaiting
-            # delegate_to_bot it is idle and already owns a local background slot;
-            # re-entering that slot prevents self-deadlock on A -> B (and A -> B -> C,
-            # including A(local) -> B(cloud) -> C(local)) under max_concurrent_bg=1
-            # while keeping local inference serialized and still yielding to interactive turns.
-            caller_slot_held = bool(delegation_chain and caller_holds_local_slot)
-            local_gate = self._effective_local_gate(cfg) if use_local_bg_gate else None
-            needs_new_local_slot = bool(local_gate is not None and not caller_slot_held)
-            run_holds_local_slot = bool(local_gate is not None or caller_slot_held)
+        run_id = uuid.uuid4().hex
+        started_ts = float(now) if now is not None else time.time()
+        # A Pause Everything + resume while this run waits (queue or lock) changes the saved resume
+        # record; compared by value, so a wall-clock step cannot refuse later runs.
+        resumed_at_queued = _last_resumed_at()
+        effective_delegated_by = (
+            delegated_by
+            if isinstance(delegated_by, str) and delegated_by.strip()
+            else (f"bot_routine:{routine_id}" if routine_id else "owner")
+        )
+        partial_usage: dict[str, Any] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "model": manifest.model.model or "",
+            "provider_obj": None,
+            "billed_by_proxy": False,
+        }
+        now_fn = (lambda: now) if now is not None else None
+        soul_text = ""
 
-            async def _execute_inner(session_id: str, effective_max_turns: int) -> BotTurnExecution:
-                if self._turn_executor is not None:
-                    return await self._turn_executor(
-                        manifest, session_id, prompt.strip(), effective_max_turns, soul_text
-                    )
-                if self._app is not None:
-                    return await default_app_turn_executor(
-                        self._app,
-                        manifest,
-                        session_id,
-                        prompt.strip(),
-                        effective_max_turns,
-                        soul_text,
-                        delegated_by=effective_delegated_by,
-                        partial_usage=partial_usage,
-                        spend_ledger=self.spend_ledger,
-                        run_id=run_id,
-                        config=cfg,
-                        unattended=effective_unattended,
-                        routine_id=routine_id,
-                        now_provider=now_fn,
-                        bot_runner=self,
-                        local_priority_gate=local_gate,
-                        caller_holds_local_slot=run_holds_local_slot,
-                    )
-                raise RuntimeError("no bot turn executor wired")
+        async def _execute_inner(session_id: str, effective_max_turns: int) -> BotTurnExecution:
+            if self._turn_executor is not None:
+                return await self._turn_executor(
+                    manifest, session_id, prompt.strip(), effective_max_turns, soul_text
+                )
+            if self._app is not None:
+                return await default_app_turn_executor(
+                    self._app,
+                    manifest,
+                    session_id,
+                    prompt.strip(),
+                    effective_max_turns,
+                    soul_text,
+                    delegated_by=effective_delegated_by,
+                    partial_usage=partial_usage,
+                    spend_ledger=self.spend_ledger,
+                    run_id=run_id,
+                    config=cfg,
+                    unattended=effective_unattended,
+                    routine_id=routine_id,
+                    now_provider=now_fn,
+                    bot_runner=self,
+                    local_priority_gate=bg_gate,
+                    caller_holds_local_slot=run_holds_local_slot,
+                    owner_chat=owner_chain,
+                )
+            raise RuntimeError("no bot turn executor wired")
 
-            async def _execute(session_id: str, effective_max_turns: int) -> BotTurnExecution:
-                if local_gate is not None and needs_new_local_slot:
-                    async with local_gate.background():
-                        self._local_slot_holders.add(manifest.id)
-                        try:
+        async def _execute(session_id: str, effective_max_turns: int) -> BotTurnExecution:
+            if owner_chain:
+                self._owner_chat_bots.add(manifest.id)
+                try:
+                    if interactive_gate is not None:
+                        # Local work for the owner's live chat: background bots yield to it.
+                        async with interactive_gate.interactive():
                             return await _execute_inner(session_id, effective_max_turns)
-                        finally:
-                            self._local_slot_holders.discard(manifest.id)
-                if run_holds_local_slot:
-                    self._local_slot_holders.add(manifest.id)
-                    try:
-                        return await _execute_inner(session_id, effective_max_turns)
-                    finally:
-                        self._local_slot_holders.discard(manifest.id)
-                return await _execute_inner(session_id, effective_max_turns)
+                    return await _execute_inner(session_id, effective_max_turns)
+                finally:
+                    self._owner_chat_bots.discard(manifest.id)
+            if run_holds_local_slot:
+                self._local_slot_holders.add(manifest.id)
+                try:
+                    return await _execute_inner(session_id, effective_max_turns)
+                finally:
+                    self._local_slot_holders.discard(manifest.id)
+            return await _execute_inner(session_id, effective_max_turns)
 
-            # Run inside a dedicated child task with a fresh empty contextvars.Context so:
-            # 1) cancel_bot() NEVER cancels a caller's outer task (B-5), and
-            # 2) zero ambient caller ContextVars (TURN_MCP_HEADERS, OWNER_APPROVED,
-            #    RUN_BOT_BUDGET_METER, etc.) can ever bleed into the target bot run.
-            child_task: asyncio.Task[BotTurnExecution] = asyncio.create_task(
-                self._guard().run(
+        async def _queue_then_run() -> BotTurnExecution:
+            nonlocal manifest, soul_text
+            async with contextlib.AsyncExitStack() as stack:
+                # This bot's lock is held on run_turn's own stack (bot_lock), not this one: it stays
+                # held until the run's spend and history are recorded, so the bot's next turn sees
+                # this run's spend.
+                if bg_gate is not None and needs_new_local_slot:
+                    # Refuse at once a run that could not start (disabled, paused, over budget...)
+                    # rather than after it waited its turn; BotRunGuard.run checks again at the start.
+                    self._guard().precheck(manifest, now=now, delegation_chain=delegation_chain)
+                    await self._take_local_slot_then_lock(
+                        manifest.id,
+                        bg_gate,
+                        clock=clock,
+                        run_stack=stack,
+                        bot_lock=bot_lock,
+                        delegation_chain=delegation_chain,
+                        lock_wait_cap=lock_wait_cap if delegation_chain else None,
+                    )
+                else:
+                    with clock.waiting_for_bot():
+                        await bot_lock.enter_async_context(
+                            self._acquire_bot_lock(
+                                manifest.id,
+                                delegation_chain=delegation_chain,
+                                lock_timeout_seconds=lock_wait_cap if delegation_chain else None,
+                            )
+                        )
+                # The run can start now. Re-validate: the bot may have been edited, disabled or
+                # deleted, or the routine removed or disabled, while this run waited, and a run that
+                # was queued across a Pause Everything must not start after the resume.
+                manifest = self._resolve_manifest(bot_id)
+                if delegation_chain and manifest.exposure != "internal":
+                    raise BotManifestError(
+                        f"bot {manifest.id!r} cannot receive delegated handoffs because its exposure is "
+                        f"{manifest.exposure!r} (only 'internal' bots may be delegation targets)"
+                    )
+                if routine_id is not None:
+                    routine = next((r for r in manifest.routines if r.id == routine_id), None)
+                    if routine is None:
+                        raise LookupError(f"unknown routine {routine_id!r} for bot {bot_id!r}")
+                    if not routine.enabled:
+                        raise BotManifestError(f"routine {routine_id!r} for bot {bot_id!r} is disabled")
+                resumed_at = _last_resumed_at()
+                if resumed_at is not None and resumed_at != resumed_at_queued:
+                    raise _pause.Paused(_pause.current() or _pause.PauseInfo(since=resumed_at, by="unknown"))
+                soul_text = resolve_bot_soul(manifest, bot_root=self._bot_root_for(manifest))
+                partial_usage["model"] = manifest.model.model or ""
+                return await self._guard().run(
                     manifest,
                     _execute,
                     session_suffix=session_suffix,
@@ -1585,13 +1802,35 @@ class BotRunner:
                     now=now,
                     unattended=effective_unattended,
                     delegation_chain=delegation_chain,
-                ),
-                context=contextvars.Context(),
-            )
+                )
+
+        # A delegated run's clock has its caller's as parent: while this run waits for the local
+        # model, so does the caller (which only waits for this run).
+        clock = RunQueueClock(parent=current_run_clock() if delegation_chain else None)
+        # Run inside a dedicated child task with a fresh contextvars.Context so:
+        # 1) cancel_bot() NEVER cancels a caller's outer task (B-5), and
+        # 2) zero ambient caller ContextVars (TURN_MCP_HEADERS, OWNER_APPROVED,
+        #    RUN_BOT_BUDGET_METER, etc.) can ever bleed into the target bot run.
+        # The one variable set in it is this run's own queue clock. The whole run, queue included,
+        # is a pause-tracked turn: Pause Everything drops it whether it is queued or running.
+        run_ctx = contextvars.Context()
+        bind_run_clock(run_ctx, clock)
+        bot_lock = contextlib.AsyncExitStack()
+        child_task: asyncio.Task[BotTurnExecution] = asyncio.create_task(
+            _pause.run_as_turn(_queue_then_run()),
+            context=run_ctx,
+        )
+        try:
             bucket = self._track_task(manifest.id, child_task)
             execution: BotTurnExecution | None = None
             try:
-                execution = await asyncio.wait_for(child_task, timeout=effective_timeout)
+                execution = await self._await_run(
+                    child_task,
+                    clock,
+                    run_timeout=effective_timeout,
+                    queue_timeout=queue_timeout,
+                    bot_id=manifest.id,
+                )
             except BaseException as exc:
                 if not child_task.done():
                     child_task.cancel()
@@ -1609,6 +1848,8 @@ class BotRunner:
                     err_status, err_msg = "budget_exceeded", str(exc)
                 elif isinstance(exc, MaxTurnsExhausted):
                     err_status, err_msg, err_stop_reason = "max_turns", str(exc), "max_turns"
+                elif isinstance(exc, LocalModelQueueTimeout):
+                    err_status, err_msg = "timed_out", str(exc)
                 elif isinstance(exc, asyncio.TimeoutError):
                     err_status, err_msg = "timed_out", None
                 elif isinstance(exc, asyncio.CancelledError):
@@ -1628,6 +1869,7 @@ class BotRunner:
                 )
                 raise
             finally:
+                clock.close()
                 bucket.discard(child_task)
                 if execution is None and not partial_usage.get("billed_by_proxy"):
                     # Stamp at record time (now=None unless explicit test override) and fail closed
@@ -1675,6 +1917,10 @@ class BotRunner:
                 status=run_status,
                 stop_reason=execution.stop_reason,
             )
+        finally:
+            # Released only now, after this run's spend and history are recorded (the next turn of
+            # this bot must see them); the child's local-model slot was already freed when it ended.
+            await bot_lock.aclose()
 
     async def run_routine(
         self,
@@ -1752,9 +1998,14 @@ class BotRunner:
             }
 
             async def _wrapped(guarded_sid: str, effective_max_turns: int) -> tuple[Any, BotTurnExecution | None]:
-                return await coro_factory(
-                    manifest, soul_text, effective_max_turns, guarded_sid, partial_usage
-                )
+                # The owner's live chat: work this bot hands off is part of it (no queue, no yielding).
+                self._owner_chat_bots.add(manifest.id)
+                try:
+                    return await coro_factory(
+                        manifest, soul_text, effective_max_turns, guarded_sid, partial_usage
+                    )
+                finally:
+                    self._owner_chat_bots.discard(manifest.id)
 
             child_task: asyncio.Task[tuple[Any, BotTurnExecution | None]] = asyncio.create_task(
                 self._guard().run(
@@ -1954,11 +2205,16 @@ class BotRoutineScheduler:
       never replays missed slots as sleep catch-up.
     - On-time occurrences (age <= ``MISSED_GRACE_SECONDS``) dispatch normally for all policies.
     - Stale occurrences missed during OS sleep or daemon downtime (age > ``MISSED_GRACE_SECONDS``):
-      ``missed_policy="skip"`` advances the watermark without firing; ``missed_policy="run_once"``
-      dispatches AT MOST ONE catch-up run if within ``missed_window_hours`` (and never replays
-      occurrences covered by Pause Everything).
+      ``missed_policy="run_once"`` (the default) dispatches AT MOST ONE catch-up run if within
+      ``missed_window_hours`` (and never replays occurrences covered by Pause Everything);
+      ``missed_policy="skip"`` advances the watermark without firing. Each occurrence skipped as
+      missed is logged once.
     - Durable watermarks persist inside the existing OS-floored ``bot_spend_ledger.db`` SQLite
-      database when ``watermark_ledger`` is provided.
+      database when ``watermark_ledger`` is provided. The saved row is kept current for every
+      policy (a stale row would replay a run that already happened once a routine is switched back
+      to ``run_once``), and rows for deleted bots and routines are removed.
+    - A routine with no saved row (the first start after an upgrade, or one added while the daemon
+      was stopped) starts from its current slot and never replays anything.
     - Each due routine executes in its own isolated child task so cancelling/disabling one bot
       never kills the scheduler or stalls other bots (B-5).
     """
@@ -1993,6 +2249,59 @@ class BotRoutineScheduler:
         except Exception as exc:  # noqa: BLE001
             log.warning("bot scheduler could not persist routine watermarks: %s", exc)
 
+    def forget_routines(self, bot_id: str, routine_ids: Any = None) -> None:
+        """Drop watermarks (in memory and saved) for a deleted bot (*routine_ids* None) or deleted routines."""
+        ids = None if routine_ids is None else {rid for rid in routine_ids if isinstance(rid, str) and rid}
+        keys = [k for k in self._watermarks if k[0] == bot_id and (ids is None or k[1] in ids)]
+        for key in keys:
+            self._watermarks.pop(key, None)
+        if self._watermark_ledger is None:
+            return
+        try:
+            self._watermark_ledger.delete_routine_watermarks(bot_id, None if ids is None else sorted(ids))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("bot scheduler could not delete routine watermarks for %s: %s", bot_id, exc)
+
+    def _prune_watermarks(self, manifests: list[BotManifest]) -> None:
+        """Forget watermarks of bots and routines that no longer exist (deleted by any route, or by hand)."""
+        live = {(m.id, r.id) for m in manifests for r in m.routines}
+        listed = {m.id for m in manifests}
+        gone: dict[str, set[str]] = {}
+        for bid, rid in self._watermarks:
+            if (bid, rid) not in live:
+                gone.setdefault(bid, set()).add(rid)
+        for bid, rids in gone.items():
+            if bid not in listed and self._manifest_on_disk(bid):
+                # Not loaded but still there (a hand edit that does not parse yet, say): keep its rows.
+                continue
+            self.forget_routines(bid, rids)
+
+    def _manifest_on_disk(self, bot_id: str) -> bool:
+        bots_dir = getattr(self.runner.registry, "bots_dir", None)
+        if not isinstance(bots_dir, Path):
+            return False
+        candidates = (
+            bots_dir / f"{bot_id}.yaml",
+            bots_dir / f"{bot_id}.yml",
+            bots_dir / bot_id / "bot.yaml",
+            bots_dir / bot_id / "bot.yml",
+        )
+        try:
+            return any(c.is_file() for c in candidates)
+        except OSError:
+            return True
+
+    @staticmethod
+    def _log_missed_skip(bot_id: str, routine_id: str, occ_dt: datetime, why: str) -> None:
+        log.info(
+            "bot routine %s/%s: the run due %s was missed while the host was asleep or offline "
+            "and is skipped (%s)",
+            bot_id,
+            routine_id,
+            occ_dt.isoformat(),
+            why,
+        )
+
     @property
     def history(self) -> list[dict[str, Any]]:
         return list(self._history)
@@ -2025,16 +2334,22 @@ class BotRoutineScheduler:
         for m in manifests:
             for r in m.routines:
                 key = (m.id, r.id)
-                # Preserve a previously persisted watermark ONLY for enabled ``run_once`` routines
-                # on enabled bots so a daemon restart after laptop sleep can catch up once within
-                # ``missed_window_hours`` without ever replaying disabled bots/routines.
-                if m.enabled and r.enabled and r.missed_policy == "run_once" and key in self._watermarks:
+                saved = self._watermarks.get(key)
+                # Keep a saved watermark ONLY for enabled ``run_once`` routines on enabled bots, so a
+                # daemon restart after laptop sleep can catch up once within ``missed_window_hours``
+                # without ever replaying disabled bots/routines. Everything else starts from its
+                # current slot; with no saved row (first start after an upgrade, or a routine added
+                # while the daemon was stopped) nothing is replayed.
+                if m.enabled and r.enabled and r.missed_policy == "run_once" and saved is not None:
                     continue
                 occ_dt = _routine_occurrence_dt(r.schedule, now_dt, tz=tz)
-                if occ_dt is not None and self._watermarks.get(key) != occ_dt:
+                if occ_dt is None:
+                    continue
+                if m.enabled and r.enabled and saved is not None and occ_dt > saved:
+                    self._log_missed_skip(m.id, r.id, occ_dt, f"missed_policy={r.missed_policy}")
+                if saved != occ_dt:
                     self._watermarks[key] = occ_dt
-                    if r.missed_policy == "run_once":
-                        dirty[key] = occ_dt
+                    dirty[key] = occ_dt
         self._seeded = True
         self._persist_watermarks(dirty)
 
@@ -2086,9 +2401,11 @@ class BotRoutineScheduler:
             entry["status"] = "budget_exceeded"
             entry["error"] = str(exc)
             log.warning("BotRoutineScheduler: %s/%s skipped: %s", bot_id, routine_id, exc)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
             entry["status"] = "timed_out"
-            log.warning("BotRoutineScheduler: %s/%s timed out", bot_id, routine_id)
+            if str(exc):
+                entry["error"] = str(exc)
+            log.warning("BotRoutineScheduler: %s/%s timed out%s", bot_id, routine_id, f": {exc}" if str(exc) else "")
         except asyncio.CancelledError:
             # Child routine cancelled (e.g. bot disabled/deleted mid-run): record and keep
             # scheduler alive unless the scheduler's own task is being cancelled.
@@ -2139,6 +2456,7 @@ class BotRoutineScheduler:
             env=self.runner._env_provider(),
         )
         manifests = self.runner.registry.list_manifests()
+        self._prune_watermarks(manifests)
 
         if seed_only or not self._seeded:
             self._seed_watermarks(manifests, now_dt, tz=routine_tz)
@@ -2153,8 +2471,7 @@ class BotRoutineScheduler:
                     occ_dt = _routine_occurrence_dt(r.schedule, now_dt, tz=routine_tz)
                     if occ_dt is not None and self._watermarks.get((m.id, r.id)) != occ_dt:
                         self._watermarks[(m.id, r.id)] = occ_dt
-                        if r.missed_policy == "run_once":
-                            dirty_paused[(m.id, r.id)] = occ_dt
+                        dirty_paused[(m.id, r.id)] = occ_dt
             self._persist_watermarks(dirty_paused)
             return []
 
@@ -2183,15 +2500,13 @@ class BotRoutineScheduler:
                     # Advance watermarks while disabled so re-enabling never replays skipped slots.
                     if self._watermarks.get(key) != occ_dt:
                         self._watermarks[key] = occ_dt
-                        if r.missed_policy == "run_once":
-                            dirty[key] = occ_dt
+                        dirty[key] = occ_dt
                     continue
                 prev = self._watermarks.get(key)
                 if prev is None:
                     # Newly added routine: watermark to current slot; fires on next slot.
                     self._watermarks[key] = occ_dt
-                    if r.missed_policy == "run_once":
-                        dirty[key] = occ_dt
+                    dirty[key] = occ_dt
                     continue
                 if occ_dt <= prev:
                     continue
@@ -2206,8 +2521,7 @@ class BotRoutineScheduler:
                     and occ_dt.timestamp() <= resumed_at
                 ):
                     self._watermarks[key] = occ_dt
-                    if r.missed_policy == "run_once":
-                        dirty[key] = occ_dt
+                    dirty[key] = occ_dt
                     continue
                 # Laptop sleep/wake missed-occurrence policy:
                 age_seconds = max(0.0, now_ts - occ_dt.timestamp())
@@ -2215,18 +2529,22 @@ class BotRoutineScheduler:
                 if age_seconds > self._missed_grace_seconds:
                     if r.missed_policy != "run_once":
                         self._watermarks[key] = occ_dt
+                        dirty[key] = occ_dt
+                        self._log_missed_skip(m.id, r.id, occ_dt, "missed_policy=skip")
                         continue
                     max_window_seconds = float(r.missed_window_hours) * 3600.0
                     if age_seconds > max_window_seconds:
                         self._watermarks[key] = occ_dt
                         dirty[key] = occ_dt
+                        self._log_missed_skip(
+                            m.id, r.id, occ_dt, f"older than missed_window_hours={r.missed_window_hours}"
+                        )
                         continue
                     is_catch_up = True
                 # Remember dispatch BEFORE running so a crash never causes a runaway loop.
                 occ = occ_dt.isoformat()
                 self._watermarks[key] = occ_dt
-                if r.missed_policy == "run_once":
-                    dirty[key] = occ_dt
+                dirty[key] = occ_dt
                 task = asyncio.create_task(
                     self._run_one_routine(
                         m.id,

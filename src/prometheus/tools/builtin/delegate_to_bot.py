@@ -82,9 +82,15 @@ class DelegateToBotTool(BaseTool):
         runner: Any,
         *,
         caller_holds_local_slot: bool = False,
+        from_owner_chat: bool = False,
     ) -> None:
         self._runner = runner
         self._caller_holds_local_slot = bool(caller_holds_local_slot)
+        self._from_owner_chat = bool(from_owner_chat)
+
+    def _runner_says(self, method: str, bot_id: str) -> bool:
+        check = getattr(self._runner, method, None)
+        return bool(callable(check) and check(bot_id))
 
     def is_read_only(self, _arguments: Any = None) -> bool:
         return False
@@ -186,12 +192,13 @@ class DelegateToBotTool(BaseTool):
 
         counter[0] += 1
 
-        caller_holds_slot = bool(
-            self._caller_holds_local_slot
-            or (
-                callable(getattr(self._runner, "bot_holds_local_slot", None))
-                and self._runner.bot_holds_local_slot(scope.bot_id)
-            )
+        # A handoff from the owner's live chat (or from work handed off from it) is part of that chat:
+        # the target neither queues for a local background slot nor yields. Approvals are unchanged.
+        from_owner_chat = bool(
+            self._from_owner_chat or self._runner_says("bot_serves_owner_chat", scope.bot_id)
+        )
+        caller_holds_slot = (not from_owner_chat) and bool(
+            self._caller_holds_local_slot or self._runner_says("bot_holds_local_slot", scope.bot_id)
         )
 
         framed_prompt = _format_handoff_prompt(scope.bot_id, len(chain), task_text)
@@ -204,6 +211,7 @@ class DelegateToBotTool(BaseTool):
                 delegated_by=f"bot:{scope.bot_id}",
                 delegation_chain=chain,
                 caller_holds_local_slot=caller_holds_slot,
+                from_owner_chat=from_owner_chat,
             )
         except Exception as exc:  # noqa: BLE001
             return ToolResult(

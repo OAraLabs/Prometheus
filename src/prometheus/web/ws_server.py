@@ -2365,26 +2365,19 @@ class WebSocketBridge:
                         if self.bot_session_runner is None:
                             raise RuntimeError("bot session guard is not wired; refusing unguarded bot turn")
 
+                        # The bot session runner marks this turn interactive on the local model when the
+                        # bot's model is local (a bot chat on a cloud model does not hold back local bots).
                         async def _run_guarded_bot(
                             bot_ctx: Any,
                             usage_acc: dict[str, Any] | None = None,
                         ) -> tuple[str, Any]:
-                            from contextlib import nullcontext
-
-                            local_gate = getattr(self, "local_inference_gate", None)
-                            gate_cm = (
-                                local_gate.interactive()
-                                if local_gate is not None and hasattr(local_gate, "interactive")
-                                else nullcontext()
+                            return await self._run_agent_locked(
+                                clean_sid, session, mode=mode, tool_choice=tool_choice,
+                                raise_on_error=raise_on_error, msg_id=msg_id,
+                                progress=progress, operator=operator, origin=origin,
+                                override_context=bot_ctx,
+                                usage_accumulator=usage_acc,
                             )
-                            async with gate_cm:
-                                return await self._run_agent_locked(
-                                    clean_sid, session, mode=mode, tool_choice=tool_choice,
-                                    raise_on_error=raise_on_error, msg_id=msg_id,
-                                    progress=progress, operator=operator, origin=origin,
-                                    override_context=bot_ctx,
-                                    usage_accumulator=usage_acc,
-                                )
 
                         try:
                             return await self.bot_session_runner(

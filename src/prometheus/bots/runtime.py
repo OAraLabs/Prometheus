@@ -23,7 +23,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -239,6 +239,25 @@ class BotSpendLedger:
             conn.commit()
             if self._db_path is not None:
                 _chmod_ledger_files(self._db_path)
+
+    def delete_routine_watermarks(self, bot_id: str, routine_ids: Iterable[str] | None = None) -> int:
+        """Delete persisted routine watermarks for *bot_id* (all of its routines when *routine_ids* is None)."""
+        with self._lock:
+            conn = self._ensure_conn_locked(create=False)
+            if conn is None:
+                return 0
+            if routine_ids is None:
+                cur = conn.execute("DELETE FROM bot_routine_watermarks WHERE bot_id = ?", (bot_id,))
+            else:
+                ids = [rid for rid in routine_ids if isinstance(rid, str) and rid]
+                if not ids:
+                    return 0
+                cur = conn.executemany(
+                    "DELETE FROM bot_routine_watermarks WHERE bot_id = ? AND routine_id = ?",
+                    [(bot_id, rid) for rid in ids],
+                )
+            conn.commit()
+            return max(0, int(cur.rowcount or 0))
 
     def spent_today(self, bot_id: str, *, now: float | None = None) -> float:
         day = _utc_day(now)
@@ -653,26 +672,17 @@ class BotRunGuard:
         self._config = config
         self._env = env
 
-    async def run(
+    def precheck(
         self,
         manifest: BotManifest,
-        coro_factory: Callable[[str, int], Awaitable[T]],
         *,
-        session_suffix: str = "main",
-        requested_max_turns: int | None = None,
         now: float | None = None,
-        unattended: bool = False,
         delegation_chain: tuple[str, ...] | None = None,
-    ) -> T:
-        """Execute *coro_factory(session_id, effective_max_turns)* under all bot guards.
-
-        * Refuses immediately if Pause Everything is active (raises ``pause.Paused``).
-        * Refuses disabled bots, interactive-only plans (B-5), or exhausted daily budgets.
-        * Scopes ``RUN_BOT_ID``, ``RUN_SESSION``, additive ``RUN_EXTRA_CRITICAL``,
-          ``RUN_BOT_MEMORY_SCOPE``, and ``RUN_BOT_DELEGATION_SCOPE`` for the duration of
-          the turn, and tracks the task under ``pause.run_as_turn`` so activating Pause
-          Everything mid-run cancels it.
-        """
+    ) -> None:
+        """Refuse a turn that may not start: disabled bot, non-internal delegation target, Pause
+        Everything, an ineligible model/plan, or an exhausted daily budget. :meth:`run` calls this
+        first; the runner also calls it before a run queues for the local model, so a run that could
+        not start is refused at once instead of after waiting its turn."""
         if not manifest.enabled:
             raise BotManifestError(f"bot {manifest.id!r} is disabled")
         if delegation_chain and manifest.exposure != "internal":
@@ -693,6 +703,28 @@ class BotRunGuard:
 
         # 3. Enforce daily spend cap.
         self.spend_ledger.check_budget(manifest, now=now)
+
+    async def run(
+        self,
+        manifest: BotManifest,
+        coro_factory: Callable[[str, int], Awaitable[T]],
+        *,
+        session_suffix: str = "main",
+        requested_max_turns: int | None = None,
+        now: float | None = None,
+        unattended: bool = False,
+        delegation_chain: tuple[str, ...] | None = None,
+    ) -> T:
+        """Execute *coro_factory(session_id, effective_max_turns)* under all bot guards.
+
+        * Refuses immediately if Pause Everything is active (raises ``pause.Paused``).
+        * Refuses disabled bots, interactive-only plans (B-5), or exhausted daily budgets.
+        * Scopes ``RUN_BOT_ID``, ``RUN_SESSION``, additive ``RUN_EXTRA_CRITICAL``,
+          ``RUN_BOT_MEMORY_SCOPE``, and ``RUN_BOT_DELEGATION_SCOPE`` for the duration of
+          the turn, and tracks the task under ``pause.run_as_turn`` so activating Pause
+          Everything mid-run cancels it.
+        """
+        self.precheck(manifest, now=now, delegation_chain=delegation_chain)
 
         # 4. Cap max_turns to the manifest's ceiling.
         effective_max_turns = manifest.limits.max_turns_per_run

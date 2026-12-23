@@ -208,6 +208,10 @@ class BotModelSpec:
 
 
 MISSED_POLICIES: frozenset[str] = frozenset({"skip", "run_once"})
+#: ``run_once``: a routine missed while the machine slept or the daemon was off runs once when it
+#: comes back, if the missed slot is within ``missed_window_hours`` (what routines did before this
+#: setting existed, while the daemon stayed up). ``skip`` waits for the next slot instead.
+DEFAULT_MISSED_POLICY: str = "run_once"
 DEFAULT_MISSED_WINDOW_HOURS: int = 6
 MAX_MISSED_WINDOW_HOURS: int = 72
 
@@ -220,7 +224,7 @@ class BotRoutineSpec:
     schedule: str
     prompt: str
     enabled: bool = True
-    missed_policy: str = "skip"
+    missed_policy: str = DEFAULT_MISSED_POLICY
     missed_window_hours: int = DEFAULT_MISSED_WINDOW_HOURS
 
 
@@ -1119,9 +1123,9 @@ def _parse_routines(raw: Any) -> tuple[BotRoutineSpec, ...]:
             raise BotManifestError(f"routines[{i}].prompt must be a non-empty string")
         if not isinstance(enabled, bool):
             raise BotManifestError(f"routines[{i}].enabled must be a boolean")
-        raw_missed = item.get("missed_policy", "skip")
+        raw_missed = item.get("missed_policy", DEFAULT_MISSED_POLICY)
         if raw_missed is None:
-            missed_policy = "skip"
+            missed_policy = DEFAULT_MISSED_POLICY
         elif isinstance(raw_missed, str) and raw_missed.strip().lower() in MISSED_POLICIES:
             missed_policy = raw_missed.strip().lower()
         else:
@@ -1668,7 +1672,10 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
                         "missed_policy": r.missed_policy,
                         "missed_window_hours": r.missed_window_hours,
                     }
-                    if r.missed_policy != "skip" or r.missed_window_hours != DEFAULT_MISSED_WINDOW_HOURS
+                    # Anything but the default is written out, so an owner's "skip" is explicit in
+                    # the YAML and never changes if the default does.
+                    if r.missed_policy != DEFAULT_MISSED_POLICY
+                    or r.missed_window_hours != DEFAULT_MISSED_WINDOW_HOURS
                     else {}
                 ),
             }
