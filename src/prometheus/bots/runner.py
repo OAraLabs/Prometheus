@@ -1247,7 +1247,7 @@ class BotRunner:
         if isinstance(cfg, Mapping):
             bots_cfg = cfg.get("bots")
             if isinstance(bots_cfg, Mapping) and "max_concurrent_local_background" in bots_cfg:
-                raw_lim = bots_cfg.get("max_concurrent_local_background")
+                raw_lim = bots_cfg.get("max_concurrent_local_background", 1)
                 if isinstance(raw_lim, int) and not isinstance(raw_lim, bool):
                     gate.set_max_concurrent_bg(raw_lim)
                 else:
