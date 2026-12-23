@@ -510,6 +510,7 @@ def register_bots_routes(
                 "budget_exceeded": 0,
                 "cancelled": 0,
                 "paused": 0,
+                "max_turns": 0,
                 "catch_up": 0,
                 "cost_usd": 0.0,
             }

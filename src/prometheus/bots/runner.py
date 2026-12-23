@@ -1143,7 +1143,7 @@ class BotRunner:
         """Compact operational summary of bot runs within the last *window_seconds*."""
         ref = float(now) if now is not None else time.time()
         cutoff = ref - max(60.0, float(window_seconds))
-        total = completed = failed = timed_out = budget_exceeded = cancelled = paused = catch_up = 0
+        total = completed = failed = timed_out = budget_exceeded = cancelled = paused = max_turns = catch_up = 0
         cost_usd = 0.0
         for item in self._run_history:
             ts = item.get("finished_at") or item.get("started_at") or 0.0
@@ -1163,6 +1163,8 @@ class BotRunner:
                 cancelled += 1
             elif st == "paused":
                 paused += 1
+            elif st == "max_turns":
+                max_turns += 1
             if item.get("catch_up") is True:
                 catch_up += 1
             c = item.get("cost_usd")
@@ -1177,6 +1179,7 @@ class BotRunner:
             "budget_exceeded": budget_exceeded,
             "cancelled": cancelled,
             "paused": paused,
+            "max_turns": max_turns,
             "catch_up": catch_up,
             "cost_usd": round(cost_usd, 4),
         }

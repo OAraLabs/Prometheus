@@ -242,6 +242,47 @@ async def test_runner_serializes_local_bg_but_not_cloud_bots(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_run_summary_counts_max_turns_runs(tmp_path: Path) -> None:
+    """A run that stopped at its turn cap (status ``max_turns``) has its own bucket in runs_summary,
+    whether the executor reported the stop or raised MaxTurnsExhausted."""
+    from prometheus.engine.agent_loop import MaxTurnsExhausted
+
+    bots_dir = tmp_path / "bots"
+    create_bot(bots_dir, _local_bot_payload("capped"))
+    ledger = BotSpendLedger(tmp_path / "spend.db")
+    outcomes = iter(["reported", "raised", "done"])
+
+    async def _exec(_manifest: Any, _sid: str, _prompt: str, _turns: int, _soul: str) -> BotTurnExecution:
+        outcome = next(outcomes)
+        if outcome == "reported":
+            return BotTurnExecution(reply="partial", model="qwen-local", stop_reason="max_turns")
+        if outcome == "raised":
+            raise MaxTurnsExhausted(4, [], "hit round cap")
+        return BotTurnExecution(reply="done", model="qwen-local")
+
+    runner = BotRunner(
+        registry=BotRegistry(bots_dir),
+        spend_ledger=ledger,
+        env_provider=lambda: {},
+        turn_executor=_exec,
+        local_gate=LocalInferenceGate(max_concurrent_bg=1),
+    )
+    first = await runner.run_turn("capped", "one", unattended=True)
+    assert first.status == "max_turns"
+    with pytest.raises(MaxTurnsExhausted):
+        await runner.run_turn("capped", "two", unattended=True)
+    third = await runner.run_turn("capped", "three", unattended=True)
+    assert third.status == "completed"
+
+    summary = runner.run_summary()
+    assert summary["total"] == 3
+    assert summary["max_turns"] == 2
+    assert summary["completed"] == 1
+    assert summary["failed"] == 0
+    ledger.close()
+
+
+@pytest.mark.asyncio
 async def test_budget_proxy_yields_between_local_bg_calls_for_interactive(tmp_path: Path) -> None:
     bots_dir = tmp_path / "bots"
     manifest = create_bot(bots_dir, _local_bot_payload("yieldbot"))
@@ -518,6 +559,7 @@ def test_bots_routes_expose_local_queue_runs_summary_and_missed_policy(
     assert body["local_queue"]["max_concurrent_bg"] >= 1
     assert "runs_summary" in body
     assert body["runs_summary"]["total"] == 0
+    assert body["runs_summary"]["max_turns"] == 0
     assert body["bots"][0]["routines"][0]["missed_policy"] == "run_once"
     assert body["bots"][0]["routines"][0]["missed_window_hours"] == 8
 
