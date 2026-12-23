@@ -69,6 +69,7 @@ class BotTurnExecution:
     billing_mode: str | None = None
     provider_obj: object | None = None
     cost_usd_override: float | None = None
+    stop_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ class BotTurnResult:
     remaining_usd: float
     routine_id: str | None = None
     status: str = "completed"
+    stop_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +109,7 @@ class BotTurnResult:
             "remaining_usd": round(self.remaining_usd, 4),
             "routine_id": self.routine_id,
             "status": self.status,
+            "stop_reason": self.stop_reason,
         }
 
 
@@ -190,6 +193,20 @@ def _estimate_request_input_tokens(request: Any) -> int:
 _COMPACTION_SETTLE_SECONDS = 30.0
 #: Maximum seconds a delegated bot handoff waits to acquire the target bot's run lock.
 _DELEGATION_LOCK_TIMEOUT_SECONDS = 15.0
+#: Default remaining-turn threshold for the wrap-up nudge on unattended bot runs.
+_DEFAULT_ROUTINE_WRAP_UP_REMAINING = 3
+
+
+def _compute_wrap_up_threshold(max_turns: int) -> int | None:
+    """Compute the remaining-turn wrap-up nudge threshold for an unattended bot run.
+
+    Returns 3 for standard caps (``max_turns >= 7``), scales down for smaller
+    turn caps so the nudge never fires on round 0, and returns ``None`` for
+    single-turn caps where no mid-run wrap-up is possible.
+    """
+    if max_turns <= 1:
+        return None
+    return min(_DEFAULT_ROUTINE_WRAP_UP_REMAINING, max(1, (max_turns - 1) // 2))
 
 
 class _BotBudgetProviderProxy:
@@ -703,6 +720,7 @@ def build_bot_loop_context(
     run_id: str | None = None,
     config: Mapping[str, Any] | None = None,
     unattended: bool = False,
+    routine_id: str | None = None,
     now_provider: Callable[[], float | None] | None = None,
     provider_override: Any | None = None,
     bot_runner: Any | None = None,
@@ -836,6 +854,12 @@ def build_bot_loop_context(
             updates["tool_registry"] = cloned_reg
     if manifest.model.model and hasattr(base_ctx, "model"):
         updates["model"] = manifest.model.model
+    if hasattr(base_ctx, "wrap_up_nudge_remaining"):
+        updates["wrap_up_nudge_remaining"] = (
+            _compute_wrap_up_threshold(effective_max_turns)
+            if unattended
+            else None
+        )
     return dataclasses.replace(base_ctx, **updates)
 
 
@@ -853,6 +877,7 @@ async def default_app_turn_executor(
     run_id: str | None = None,
     config: Mapping[str, Any] | None = None,
     unattended: bool = True,
+    routine_id: str | None = None,
     now_provider: Callable[[], float | None] | None = None,
     bot_runner: Any | None = None,
 ) -> BotTurnExecution:
@@ -862,7 +887,7 @@ async def default_app_turn_executor(
     provider) in :class:`_BotBudgetProviderProxy` so every round and side-model call checks
     and writes spend in real time.
     """
-    from prometheus.engine.agent_loop import run_loop
+    from prometheus.engine.agent_loop import MaxTurnsExhausted, _StopReason, run_loop
 
     bridge = getattr(app.state, "ws_bridge", None)
     base_ctx = getattr(bridge, "loop_context", None) if bridge is not None else None
@@ -887,6 +912,7 @@ async def default_app_turn_executor(
         run_id=run_id,
         config=config,
         unattended=unattended,
+        routine_id=routine_id,
         now_provider=now_provider,
         bot_runner=bot_runner,
     )
@@ -900,6 +926,7 @@ async def default_app_turn_executor(
     served_model = str(getattr(bot_ctx, "model", "") or manifest.model.model or "")
     total_in = 0
     total_out = 0
+    stop_reason: str | None = None
     proxied_provider = getattr(bot_ctx, "provider", None)
     budget_proxy = proxied_provider if isinstance(proxied_provider, _BotBudgetProviderProxy) else None
     if partial_usage is not None:
@@ -926,7 +953,9 @@ async def default_app_turn_executor(
             messages = session.get_messages()
             original_len = len(messages)
         else:
-            messages = [{"role": "user", "content": prompt}]
+            from prometheus.engine.messages import ConversationMessage, TextBlock
+
+            messages = [ConversationMessage(role="user", content=[TextBlock(text=prompt)])]
 
         try:
             async for event, usage in run_loop(
@@ -949,6 +978,9 @@ async def default_app_turn_executor(
                             text = msg.text or ""
                     if text:
                         final_text = text
+                    ev_stop = getattr(event, "stop_reason", None)
+                    if ev_stop in (_StopReason.ITERATION_LIMIT, _StopReason.MAX_TURNS):
+                        stop_reason = "max_turns"
                     sm = getattr(event, "served_model", None)
                     if sm:
                         served_model = str(sm)
@@ -959,6 +991,10 @@ async def default_app_turn_executor(
                         partial_usage["input_tokens"] = total_in
                         partial_usage["output_tokens"] = total_out
                         partial_usage["model"] = served_model
+        except MaxTurnsExhausted as exc:
+            stop_reason = "max_turns"
+            if not final_text and not reply_chunks:
+                final_text = exc.notice
         finally:
             if session is not None and original_len is not None and hasattr(session, "persist_loop_result"):
                 try:
@@ -991,6 +1027,7 @@ async def default_app_turn_executor(
             output_tokens=budget_proxy.recorded_output_tokens or total_out,
             provider_obj=budget_proxy._provider,
             cost_usd_override=budget_proxy.recorded_cost_usd,
+            stop_reason=stop_reason,
         )
     return BotTurnExecution(
         reply=reply,
@@ -998,6 +1035,7 @@ async def default_app_turn_executor(
         input_tokens=total_in,
         output_tokens=total_out,
         provider_obj=proxied_provider,
+        stop_reason=stop_reason,
     )
 
 
@@ -1056,6 +1094,7 @@ class BotRunner:
         run_id: str | None = None,
         cost_usd: float | None = None,
         error: str | None = None,
+        stop_reason: str | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "bot_id": bot_id,
@@ -1070,6 +1109,8 @@ class BotRunner:
             entry["cost_usd"] = round(float(cost_usd), 6)
         if error is not None:
             entry["error"] = error
+        if stop_reason is not None:
+            entry["stop_reason"] = stop_reason
         self._run_history.append(entry)
         self._last_run_by_bot[bot_id] = entry
         return dict(entry)
@@ -1372,6 +1413,7 @@ class BotRunner:
                         run_id=run_id,
                         config=cfg,
                         unattended=effective_unattended,
+                        routine_id=routine_id,
                         now_provider=now_fn,
                         bot_runner=self,
                     )
@@ -1405,10 +1447,15 @@ class BotRunner:
                     except BaseException:
                         pass
                 finished_ts = float(now) if now is not None else time.time()
+                from prometheus.engine.agent_loop import MaxTurnsExhausted
+
+                err_stop_reason: str | None = None
                 if isinstance(exc, _pause.Paused):
                     err_status, err_msg = "paused", None
                 elif isinstance(exc, BotBudgetExceededError):
                     err_status, err_msg = "budget_exceeded", str(exc)
+                elif isinstance(exc, MaxTurnsExhausted):
+                    err_status, err_msg, err_stop_reason = "max_turns", str(exc), "max_turns"
                 elif isinstance(exc, asyncio.TimeoutError):
                     err_status, err_msg = "timed_out", None
                 elif isinstance(exc, asyncio.CancelledError):
@@ -1423,6 +1470,7 @@ class BotRunner:
                     routine_id=routine_id,
                     run_id=run_id,
                     error=err_msg,
+                    stop_reason=err_stop_reason,
                 )
                 raise
             finally:
@@ -1444,14 +1492,16 @@ class BotRunner:
                 manifest.id, manifest.limits.spend_daily_usd, now=now
             )
             finished_ts = float(now) if now is not None else time.time()
+            run_status = "max_turns" if execution.stop_reason == "max_turns" else "completed"
             self._record_run(
                 bot_id=manifest.id,
-                status="completed",
+                status=run_status,
                 started_at=started_ts,
                 finished_at=finished_ts,
                 routine_id=routine_id,
                 run_id=run_id,
                 cost_usd=cost_usd,
+                stop_reason=execution.stop_reason,
             )
             return BotTurnResult(
                 run_id=run_id,
@@ -1467,6 +1517,8 @@ class BotRunner:
                 spent_today_usd=spent_today,
                 remaining_usd=remaining,
                 routine_id=routine_id,
+                status=run_status,
+                stop_reason=execution.stop_reason,
             )
 
     async def run_routine(
@@ -1776,9 +1828,18 @@ class BotRoutineScheduler:
                 now=clock_override,
                 tz=routine_tz,
             )
-            entry["status"] = "completed"
+            entry["status"] = result.status
             entry["run_id"] = result.run_id
             entry["cost_usd"] = result.cost_usd
+            if result.stop_reason is not None:
+                entry["stop_reason"] = result.stop_reason
+            if result.status == "max_turns":
+                log.warning(
+                    "BotRoutineScheduler: %s/%s hit max_turns cap (run_id=%s)",
+                    bot_id,
+                    routine_id,
+                    result.run_id,
+                )
         except _pause.Paused:
             entry["status"] = "paused"
         except BotBudgetExceededError as exc:
@@ -1796,9 +1857,17 @@ class BotRoutineScheduler:
                 raise
             entry["status"] = "cancelled"
         except Exception as exc:  # noqa: BLE001
-            entry["status"] = "failed"
-            entry["error"] = str(exc)
-            log.warning("BotRoutineScheduler: %s/%s failed: %s", bot_id, routine_id, exc)
+            from prometheus.engine.agent_loop import MaxTurnsExhausted
+
+            if isinstance(exc, MaxTurnsExhausted):
+                entry["status"] = "max_turns"
+                entry["stop_reason"] = "max_turns"
+                entry["error"] = str(exc)
+                log.warning("BotRoutineScheduler: %s/%s hit max_turns cap: %s", bot_id, routine_id, exc)
+            else:
+                entry["status"] = "failed"
+                entry["error"] = str(exc)
+                log.warning("BotRoutineScheduler: %s/%s failed: %s", bot_id, routine_id, exc)
         return entry
 
     async def tick(

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from html.parser import HTMLParser
 
@@ -60,9 +61,10 @@ class WebFetchTool(BaseTool):
         self, arguments: WebFetchInput, context: ToolExecutionContext
     ) -> ToolResult:
         # Pre-flight SSRF check — refuses the obvious case before a connection is
-        # opened. The per-hop guard inside fetch_url_text is what actually closes
-        # the redirect hole; this is the cheap early answer with a reason.
-        ok, reason = check_url(arguments.url)
+        # opened. Run off the event loop because check_url resolves DNS via
+        # synchronous socket.getaddrinfo; the per-hop guard inside fetch_url_text
+        # is what actually closes the redirect hole.
+        ok, reason = await asyncio.to_thread(check_url, arguments.url)
         if not ok:
             return ToolResult(
                 output=f"Blocked: {reason}.",
@@ -108,6 +110,36 @@ class FetchedText:
     content_type: str
     body: str
     truncated: bool
+    total_chars: int = 0
+    kept_chars: int = 0
+
+
+def _extract_response_body(
+    response: httpx.Response,
+    content_type: str,
+    max_chars: int,
+) -> tuple[str, bool, int, int]:
+    """Decode, optionally strip HTML, and apply truncation off the event loop."""
+    body = response.text
+    if "html" in content_type.lower():
+        body = _html_to_text(body)
+    body = body.strip()
+    total_chars = len(body)
+    truncated = total_chars > max_chars
+    if truncated:
+        kept_body = body[:max_chars].rstrip()
+        kept_chars = len(kept_body)
+        omitted_chars = total_chars - kept_chars
+        body = (
+            f"{kept_body}\n\n"
+            f"...[truncated] Showing {kept_chars:,} of {total_chars:,} chars "
+            f"({omitted_chars:,} chars omitted; max_chars={max_chars:,}). "
+            f"Omitted fields and content beyond this cutoff were NOT fetched — "
+            f"do NOT infer, guess, or assume missing values."
+        )
+    else:
+        kept_chars = total_chars
+    return body, truncated, total_chars, kept_chars
 
 
 async def fetch_url_text(url: str, *, max_chars: int, timeout: float = 20.0) -> FetchedText:
@@ -135,19 +167,18 @@ async def fetch_url_text(url: str, *, max_chars: int, timeout: float = 20.0) -> 
         response.raise_for_status()
 
     content_type = response.headers.get("content-type", "")
-    body = response.text
-    if "html" in content_type:
-        body = _html_to_text(body)
-    body = body.strip()
-    truncated = len(body) > max_chars
-    if truncated:
-        body = body[:max_chars].rstrip() + "\n...[truncated]"
+    # Offload response decoding + multi-pass HTMLParser extraction so concurrent
+    # web_fetch bursts cannot stall the asyncio event loop.
+    body, truncated, total_chars, kept_chars = await asyncio.to_thread(
+        _extract_response_body, response, content_type, max_chars
+    )
     return FetchedText(
         # NOT str(response.url): the SSRF guard pins the connection to the
         # validated IP, so that would report an address where the caller asked
         # for a name. display_url puts the name back.
         url=display_url(response), status=response.status_code,
         content_type=content_type, body=body, truncated=truncated,
+        total_chars=total_chars, kept_chars=kept_chars,
     )
 
 

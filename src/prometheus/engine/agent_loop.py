@@ -875,6 +875,12 @@ class LoopContext:
     # loop is invisible to every web / Beacon / Bridge turn. See the module
     # docstring of tests/test_run_async_web_parity.py.
     nudge: object | None = None
+    # Wrap-up nudge threshold for unattended bot runs. When set to a positive
+    # integer N, run_loop appends a request-only system-prompt addendum on every
+    # remaining round once remaining rounds or tool iterations drop to <= N, with
+    # updated counts each round, instructing the model to stop gathering new data
+    # and immediately save its deliverable. None = disabled (default everywhere).
+    wrap_up_nudge_remaining: int | None = None
 
     #: Fields a run rewrites. Sealed instances refuse them; :meth:`for_run`
     #: is how a run gets a copy it may write. ``pair_pending`` is here for a
@@ -2847,6 +2853,38 @@ async def _run_loop(
                 f"{per_call_system_prompt}\n\n{pending_periodic_nudge}"
             )
             pending_periodic_nudge = None
+
+        # Wrap-up nudge for unattended runs: inject via the request-only
+        # system-prompt channel on every remaining round once remaining turns or
+        # tool iterations reach context.wrap_up_nudge_remaining (never on turn 0,
+        # never written to saved conversation history).
+        wrap_up_threshold = context.wrap_up_nudge_remaining
+        if (
+            wrap_up_threshold is not None
+            and wrap_up_threshold > 0
+            and turn > 0
+        ):
+            turns_remaining = max(0, context.max_turns - turn)
+            effective_iter_limit = _effective_max_tool_iterations(context)
+            iters_remaining = max(0, effective_iter_limit - tool_iteration)
+            budget_remaining = min(turns_remaining, iters_remaining)
+            if budget_remaining <= wrap_up_threshold:
+                if iters_remaining <= 0:
+                    wrap_up_notice = (
+                        f"[WRAP-UP NOTICE: You have {turns_remaining} turn(s) and 0 tool calls "
+                        f"remaining before this unattended run hits its turn cap. "
+                        f"Do NOT call any more tools — immediately write your final summary "
+                        f"using the information you already gathered.]"
+                    )
+                else:
+                    wrap_up_notice = (
+                        f"[WRAP-UP NOTICE: You have {budget_remaining} turn(s) remaining "
+                        f"before this unattended run hits its turn cap "
+                        f"(rounds left: {turns_remaining}, tool calls left: {iters_remaining}). "
+                        f"Stop gathering new data now — immediately write/save your final "
+                        f"deliverable (e.g. with write_file) and return your final response.]"
+                    )
+                per_call_system_prompt = f"{per_call_system_prompt}\n\n{wrap_up_notice}"
 
         # H2: tier-full models lack native tool calling — their tools live in
         # the (formatter-augmented) system prompt and the GBNF grammar set on
