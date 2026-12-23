@@ -90,7 +90,12 @@ def test_it_meets_the_sandbox_image_requirements(sandbox_dockerfile):
     assert "iproute2" in runs
     assert re.search(r"install -d [^;&]*-o 10001 -g 10001[^;&]*/sandbox", runs), "/sandbox must be the user's own"
     env = " ".join(rest for word, rest in sandbox_dockerfile if word == "ENV")
-    assert "HOME=/sandbox" in env, "state follows HOME, and /sandbox is the one writable home a sandbox has"
+    env_tokens = env.split()
+    assert "HOME=/sandbox" in env_tokens, "state follows HOME, and /sandbox is the one writable home a sandbox has"
+    assert "PROMETHEUS_NONDUMPABLE=0" in env_tokens, (
+        "OpenShell 0.1.12's seccomp-unotify network broker falls back to /proc/<tid>/mem and denies "
+        "connect(2) when PR_SET_DUMPABLE=0 is set"
+    )
     assert [rest for word, rest in sandbox_dockerfile if word == "WORKDIR"][-1] == "/sandbox"
     users = [rest for word, rest in sandbox_dockerfile if word == "USER"]
     assert users[-1] == "10001:10001", "the last USER is the base image's non-root, numeric user"

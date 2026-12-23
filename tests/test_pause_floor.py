@@ -19,6 +19,7 @@ from prometheus.__main__ import create_security_gate
 from prometheus.config.shipped_defaults import DENIED_PATHS_DEFAULTS_SHIPPED, SHIPPED_DENIED_PATHS
 from prometheus.engine import pause
 from prometheus.permissions import confinement as C
+from tests.support.audit_store import audit_store_in
 
 ROOT = Path(__file__).resolve().parent.parent
 PROFILE_FILE = ROOT / "deploy" / "apparmor" / "prometheus-bash"
@@ -26,9 +27,11 @@ NAMES = ("pause.json", "pause.json.0a1b2c3d.tmp")
 
 
 @pytest.fixture(autouse=True)
-def _fresh(monkeypatch):
+def _fresh(monkeypatch, tmp_path_factory):
     for name in ("PROMETHEUS_DATA_DIR", "PROMETHEUS_CONFIG_DIR"):
         monkeypatch.delenv(name, raising=False)
+    # Unset, the data directory is the real ~/.prometheus/data: the gates' audit rows go to a temporary store.
+    audit_store_in(monkeypatch, tmp_path_factory.mktemp("audit"))
     C.reset_cache()
     yield
     C.reset_cache()

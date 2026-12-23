@@ -713,6 +713,26 @@ def _loaded_config_path(explicit: str | None) -> str | None:
     return str(found) if found is not None else None
 
 
+def _log_nondumpable_state(log: logging.Logger = logger) -> None:
+    """Log the outcome of :func:`make_nondumpable` once logging is configured."""
+    from prometheus.security import nondumpable as _nondumpable
+
+    if _nondumpable.STATE == "set":
+        log.info("Daemon process is non-dumpable: another same-user process cannot inspect it")
+    elif _nondumpable.STATE.startswith("skipped"):
+        log.warning(
+            "Daemon process remains dumpable (%s): same-user processes can inspect "
+            "/proc/<pid>/environ and /proc/<pid>/mem (see security/nondumpable.py)",
+            _nondumpable.STATE,
+        )
+    elif _nondumpable.STATE.startswith("failed"):
+        log.warning(
+            "Could not make the daemon process non-dumpable (%s): the process-hardening "
+            "layer is not active on this host (see security/nondumpable.py)",
+            _nondumpable.STATE,
+        )
+
+
 async def run_daemon(args: argparse.Namespace) -> bool:
     """Main async entry point — start all subsystems."""
     config = load_config(args.config)
@@ -776,15 +796,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             "Loaded %d variable(s) from %s", _env_loaded, get_env_file_path()
         )
     # Set in main(), before logging existed; said here, once, with the outcome.
-    from prometheus.security import nondumpable as _nondumpable
-    if _nondumpable.STATE == "set":
-        logger.info("Daemon process is non-dumpable: another same-user process cannot inspect it")
-    elif _nondumpable.STATE.startswith("failed"):
-        logger.warning(
-            "Could not make the daemon process non-dumpable (%s): the process-hardening "
-            "layer is not active on this host (see security/nondumpable.py)",
-            _nondumpable.STATE,
-        )
+    _log_nondumpable_state(logger)
 
     # ── Listen address (--bind > PROMETHEUS_WEB_BIND > web.bind > 0.0.0.0) ──
     # Resolved here, after the env file is loaded (so a PROMETHEUS_WEB_BIND kept

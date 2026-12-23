@@ -27,6 +27,14 @@ from prometheus.telemetry.tracker import telemetry_enabled
 
 _NO_STORE = {"Cache-Control": "no-store"}
 TRACE_EXPORT_MAX_LIMIT = 500
+EXTENSION_READ_MAX_LIMIT = 200
+EXTENSION_READ_PARAM_MAX_LEN = 256
+EXTENSION_READ_TIER_MAX_LEN = 64
+EXTENSION_READ_QUERY_PARAMS = frozenset({"limit", "before", "device", "room", "tier"})
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
 def _err(status_code: int, code: str, message: str, *, upstream_status: int | None = None) -> JSONResponse:
@@ -179,11 +187,27 @@ def register_extension_routes(
         return JSONResponse(content=data, headers=_NO_STORE)
 
     @app.get("/api/extensions/{name}/v1/{subpath:path}")
-    async def extension_read_subpath(name: str, subpath: str, request: Request) -> JSONResponse:
+    async def extension_read_subpath(
+        name: str,
+        subpath: str,
+        limit: int | None = Query(default=None, ge=1, le=EXTENSION_READ_MAX_LIMIT),
+        before: str | None = Query(default=None, max_length=EXTENSION_READ_PARAM_MAX_LEN),
+        device: str | None = Query(default=None, max_length=EXTENSION_READ_PARAM_MAX_LEN),
+        room: str | None = Query(default=None, max_length=EXTENSION_READ_PARAM_MAX_LEN),
+        tier: str | None = Query(default=None, max_length=EXTENSION_READ_TIER_MAX_LEN),
+    ) -> JSONResponse:
         entry = reg.get(name)
         if entry is None or not entry.enabled:
             return _err(404, "extension_not_found", f"unknown or disabled extension {name!r}")
-        params = dict(request.query_params)
+        params: dict[str, str] = {}
+        if limit is not None:
+            params["limit"] = str(limit)
+        for key, val in (("before", before), ("device", device), ("room", room), ("tier", tier)):
+            if val is None:
+                continue
+            if _has_control_chars(val):
+                return _err(400, "invalid_query_param", f"query parameter {key!r} contains control characters")
+            params[key] = val
         try:
             data = await reg.fetch_read_subpath(
                 entry,
@@ -192,6 +216,13 @@ def register_extension_routes(
                 client=_get_client(),
             )
         except ExtensionUnavailable as exc:
+            if exc.status_code == 400 and exc.unknown is not None and exc.accepted is not None:
+                accepted = sorted(set(exc.accepted) & EXTENSION_READ_QUERY_PARAMS)
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": str(exc), "unknown": exc.unknown, "accepted": accepted},
+                    headers=_NO_STORE,
+                )
             return _err(exc.status_code, exc.code, str(exc), upstream_status=exc.upstream_status)
         return JSONResponse(content=data, headers=_NO_STORE)
 

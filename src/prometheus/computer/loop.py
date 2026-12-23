@@ -142,9 +142,12 @@ class ComputerUseLoop:
             identity = AppIdentity(names=(app,))
         if not self._skip_preconditions:
             # OFF THE LOOP. This is not a cheap predicate: it opens a unix
-            # socket to the X display and shells out to gdbus, and both block
-            # the thread that calls them.
-            pre = await asyncio.to_thread(check_preconditions)
+            # socket to the X display and shells out to gdbus (or queries a
+            # remote controller's readiness endpoint), and both block the
+            # thread that calls them.
+            driver_pre = getattr(self._driver, "check_preconditions", None)
+            pre_fn = driver_pre if callable(driver_pre) else check_preconditions
+            pre = await asyncio.to_thread(pre_fn)
             if not pre:
                 # REFUSE, do not degrade. See driver.check_preconditions: the
                 # observe and act halves fail independently on this box, and

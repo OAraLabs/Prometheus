@@ -24,6 +24,14 @@ A third, for per-model output caps (0.9.12): every request used to carry
 ``max_tokens: 4096``. On the sides named for it, a request is also tried with
 exactly its ``max_tokens`` put back to 4096 (``with_flat_output_cap``). Nothing
 else is touched, so any other difference is still refused.
+
+A fourth, for the first builtin skill that is NOT core (beacon-skin, #1109).
+Until then every builtin was core, so the prompt assembler never rendered its
+tail line; with one non-core builtin every system prompt gains exactly
+"## 1 additional skill available on demand. …". On the sides named for it, a
+request is also tried with exactly that count-1 line removed
+(``without_skill_tail``). Nothing else is touched, so any other difference is
+still refused.
 """
 
 from __future__ import annotations
@@ -159,6 +167,25 @@ def without_core_skill(line: str) -> Callable[[Any], list[Any]]:
                     block["text"] = _drop_line(block["text"], line)
         return [base]
     return revert
+
+
+# ---------------------------------------------------------------------------
+# The first non-core builtin: the tail line after the core skills.
+# ---------------------------------------------------------------------------
+
+def skill_tail_line(count: int) -> str:
+    """The line the prompt assembler renders after the core skills when ``count``
+    skills are not core (``prompt_assembler.build_runtime_system_prompt``)."""
+    return (f"## {count} additional skill{'s' if count != 1 else ''} "
+            "available on demand. "
+            "Find one that fits with tool_search, then load it with the skill tool.")
+
+
+def without_skill_tail(norm: Any) -> list[Any]:
+    """A tolerance: the request with exactly the count-1 tail line removed from its
+    system prompt, once. Only that line: a request whose tail counts 2 or more
+    skills, or that differs in anything else, still matches nothing committed."""
+    return without_core_skill(skill_tail_line(1))(norm)
 
 
 #: The ``max_tokens`` every request carried before per-model output caps.

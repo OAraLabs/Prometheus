@@ -15,6 +15,8 @@ Security invariants:
 from __future__ import annotations
 
 import ipaddress
+import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -25,13 +27,44 @@ import httpx
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 MANIFEST_SAFE_KEYS = frozenset({
-    "schema", "name", "version", "kind", "capabilities", "scopes", "api_version", "read_paths",
+    "schema", "name", "version", "kind", "capabilities", "scopes", "api_version", "read_paths", "read_params",
 })
 _READ_PATH_TEMPLATE_RE = re.compile(r"^/v1(?:/(?:[A-Za-z0-9._-]+|\{[A-Za-z0-9_]+\}))+$")
+_READ_PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 #: One segment of a proxied read path, as the web layer hands it over (already percent-decoded once). No ``%``:
 #: a segment that still holds one was encoded twice, and the extension would decode it again (``%2e%2e`` to
 #: ``..``, ``%2f`` to ``/``) into a path the allowlist never saw.
 _READ_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+#: Hard cap on bytes buffered from ``POST /v1/approval-preview`` before JSON parsing.
+_PREVIEW_MAX_RESPONSE_BYTES = 32 * 1024
+#: Hard cap on JSON container nesting depth accepted by ``post_read_preview`` before ``json.loads``.
+_PREVIEW_MAX_PARSE_DEPTH = 64
+
+
+def _exceeds_json_depth(raw: bytes, max_depth: int) -> bool:
+    """Return True when raw JSON bytes nest ``{``/``[`` deeper than *max_depth*."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for b in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif b == 0x5C:  # \
+                escaped = True
+            elif b == 0x22:  # "
+                in_string = False
+            continue
+        if b == 0x22:  # "
+            in_string = True
+        elif b in (0x7B, 0x5B):  # { or [
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif b in (0x7D, 0x5D):  # } or ]
+            if depth > 0:
+                depth -= 1
+    return False
 
 
 def sanitize_read_paths(raw: Any) -> list[str]:
@@ -48,6 +81,28 @@ def sanitize_read_paths(raw: Any) -> list[str]:
         if _READ_PATH_TEMPLATE_RE.match(p):
             if p not in out:
                 out.append(p)
+    return out
+
+
+def sanitize_read_params(raw: Any) -> dict[str, list[str]]:
+    """Keep only safe ``/v1/...`` path template -> declared query param name lists."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for k, v in list(raw.items())[:32]:
+        if not isinstance(k, str) or not isinstance(v, (list, tuple)):
+            continue
+        p = k.strip()
+        if ".." in p or "?" in p or "#" in p or not _READ_PATH_TEMPLATE_RE.match(p):
+            continue
+        names: list[str] = []
+        for item in v[:16]:
+            if not isinstance(item, str):
+                continue
+            n = item.strip()
+            if _READ_PARAM_NAME_RE.fullmatch(n) and n not in names:
+                names.append(n)
+        out[p] = names
     return out
 
 
@@ -74,12 +129,22 @@ class ExtensionConfigError(ValueError):
 class ExtensionUnavailable(RuntimeError):
     """Extension service could not be reached or answered an error."""
 
-    def __init__(self, message: str, *, status_code: int = 503, code: str = "extension_unavailable",
-                 upstream_status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 503,
+        code: str = "extension_unavailable",
+        upstream_status: int | None = None,
+        unknown: list[str] | None = None,
+        accepted: list[str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.upstream_status = upstream_status
+        self.unknown = unknown
+        self.accepted = accepted
 
 
 def _upstream_error(status: int) -> ExtensionUnavailable:
@@ -177,6 +242,9 @@ def sanitize_manifest(raw: Any) -> dict[str, Any]:
             continue
         if k == "read_paths":
             out[k] = sanitize_read_paths(raw[k])
+        elif k == "read_params":
+            if isinstance(raw[k], dict):
+                out[k] = sanitize_read_params(raw[k])
         else:
             out[k] = raw[k]
     return out
@@ -188,6 +256,7 @@ class ExtensionRegistry:
     def __init__(self, entries: dict[str, ExtensionEntry] | None = None) -> None:
         self._entries: dict[str, ExtensionEntry] = dict(entries or {})
         self._manifest_read_paths: dict[str, tuple[str, ...]] = {}
+        self._manifest_read_params: dict[str, dict[str, tuple[str, ...]]] = {}
 
     def names(self) -> list[str]:
         return sorted(self._entries)
@@ -244,8 +313,16 @@ class ExtensionRegistry:
                     if mr.status_code == 200:
                         manifest = mr.json()
                         clean_manifest = sanitize_manifest(manifest)
-                        if "read_paths" in clean_manifest:
-                            self._manifest_read_paths[entry.name] = tuple(clean_manifest["read_paths"])
+                        if isinstance(manifest, dict):
+                            if "read_paths" in clean_manifest:
+                                self._manifest_read_paths[entry.name] = tuple(clean_manifest["read_paths"])
+                            if "read_params" in clean_manifest:
+                                self._manifest_read_params[entry.name] = {
+                                    path: tuple(params)
+                                    for path, params in clean_manifest["read_params"].items()
+                                }
+                            else:
+                                self._manifest_read_params.pop(entry.name, None)
                 except Exception:
                     manifest = None
         finally:
@@ -292,19 +369,33 @@ class ExtensionRegistry:
             raise ExtensionUnavailable("invalid extension read path", status_code=400, code="bad_extension_path")
         target_path = "/v1/" + "/".join(segments)
         allowed = await self._ensure_read_paths(entry, client=client)
-        if not any(_matches_read_template(target_path, tmpl) for tmpl in allowed):
+        matched_template = next((tmpl for tmpl in allowed if _matches_read_template(target_path, tmpl)), None)
+        if matched_template is None:
             raise ExtensionUnavailable(
                 f"read path {target_path!r} is not declared by extension {entry.name!r}",
                 status_code=404,
                 code="extension_path_not_allowed",
             )
+        declared_map = self._manifest_read_params.get(entry.name)
+        if query_params and declared_map is not None:
+            accepted_for_path = set(declared_map.get(matched_template, ()))
+            unknown = sorted(set(query_params) - accepted_for_path)
+            if unknown:
+                raise ExtensionUnavailable(
+                    f"unknown query parameter{'s' if len(unknown) > 1 else ''}: {', '.join(unknown)}",
+                    status_code=400,
+                    code="unknown_query_parameter",
+                    unknown=unknown,
+                    accepted=sorted(accepted_for_path),
+                )
+        forward_params = {k: v for k, v in (query_params or {}).items() if v != ""}
         owns = client is None
         cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         try:
             try:
                 r = await cli.get(
                     f"{entry.url}{target_path}",
-                    params=query_params or None,
+                    params=forward_params or None,
                     headers=entry.read_headers(),
                 )
             except Exception as exc:
@@ -337,14 +428,41 @@ class ExtensionRegistry:
         owns = client is None
         cli = client or httpx.AsyncClient(timeout=entry.timeout_s, trust_env=False)
         try:
-            r = await cli.post(
+            async with cli.stream(
+                "POST",
                 f"{entry.url}/v1/approval-preview",
                 json=payload,
                 headers=entry.read_headers(),
-            )
-            if r.status_code != 200:
+            ) as r:
+                if r.status_code != 200:
+                    return None
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in r.aiter_bytes():
+                    total += len(chunk)
+                    if total > _PREVIEW_MAX_RESPONSE_BYTES:
+                        return None
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+
+            def _reject_non_finite(token: str) -> Any:
+                raise ValueError(f"non-finite JSON constant: {token}")
+
+            def _parse_finite_float(token: str) -> float:
+                val = float(token)
+                if not math.isfinite(val):
+                    raise ValueError(f"non-finite JSON float: {token}")
+                return val
+
+            raw_text = raw_bytes.decode("utf-8")
+            if _exceeds_json_depth(raw_bytes, _PREVIEW_MAX_PARSE_DEPTH):
                 return None
-            data = r.json()
+
+            data = json.loads(
+                raw_text,
+                parse_constant=_reject_non_finite,
+                parse_float=_parse_finite_float,
+            )
             return data if isinstance(data, dict) else None
         except Exception:
             return None

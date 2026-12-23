@@ -158,6 +158,9 @@ def _serialize_bot(
         "last_status": (
             last_run.get("status") if isinstance(last_run, Mapping) else None
         ),
+        "last_stop_reason": (
+            last_run.get("stop_reason") if isinstance(last_run, Mapping) else None
+        ),
         "last_routine": (
             last_run.get("routine_id") if isinstance(last_run, Mapping) else None
         ),

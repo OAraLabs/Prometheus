@@ -805,7 +805,7 @@ gateway:
 whisper:
   enabled: false
   model: "base"
-  device: "auto"
+  device: "auto"          # not read yet — the speech engine picks its own device
   language: "en"
   url: ""                  # another name for stt.url (below); stt.url wins when both are set
 
@@ -1336,6 +1336,17 @@ web:
     allowed_origins: []
     extension_ids: []
     allow_loopback_ports: false
+  # OAra Studio's own credential: a studio-only device, minted once with the master token
+  # (POST /api/devices {"name": "OAra Studio", "studio_only": true}). It may call the media routes Studio
+  # uses and nothing else (not speech yet). Each media request it makes is charged an ESTIMATE before the
+  # provider is called (image_usd per image, video_second_usd per second of video), and a request that would
+  # take the device's total for the UTC day over daily_cap_usd is refused with 429. Set the estimates from
+  # your providers' prices for their default models (the only models this device may use); the shipped ones
+  # are on the high side. A blank daily_cap_usd refuses every metered request.
+  studio_device:
+    daily_cap_usd: 5.0
+    image_usd: 0.10
+    video_second_usd: 0.75
   # The home network's TLS ports (pairing PR 5). Only used when network.home_network is on and the bind
   # reaches beyond this machine: the LAN is then served over TLS here, with a self-signed certificate over
   # the instance key (node/instance.crt), and api_port/ws_port above stay plain HTTP on 127.0.0.1 only.
@@ -1629,8 +1640,14 @@ backend_probe:
 # time, once each. Enabling it registers NO tool: a model cannot call it.
 computer_use:
   enabled: false
-  # Named machines — the first term of every desktop grant. Local only (the
-  # local-only ruling); none is implied, so enabling needs one, e.g.
+  # Desktop driver backend: "cua" (default, local Linux AT-SPI via cua-driver)
+  # or "noca" (NVIDIA NOCA standalone HTTPS computer_controller for macOS AX,
+  # Windows UIA, or Linux AT-SPI; CA-pinned when connection.ca_file is set).
+  driver: cua
+  # Named machines — the first term of every desktop grant. With "cua" they are
+  # local only. With "noca" a target needs a connection block (https:// base_url,
+  # loopback by default); kind: remote with connection.allow_remote: true lets
+  # it reach another machine. None is implied, so enabling needs one, e.g.
   #   targets:
   #     local: {kind: local, description: this machine's desktop}
   targets: {}
@@ -1768,19 +1785,35 @@ hooks: {}
 
 # Local pillars (hooks/1.0, hooks/1.1) — observe-only shadow seam, off by default.
 # A pillar is a locally installed package reached over a stdio NDJSON subprocess
-# transport (e.g. an advisory classifier or local coordination pillar).
+# transport (``pillars.shadow.command``). Every consult is sent ONLY to that
+# local subprocess; never configure a content-bearing shadow point to forward
+# user data to a hosted API.
 #
-# OBSERVE-ONLY: with `enabled: true` the daemon sends one content-free decision
-# request per model round to the pillar, RECORDS its answer in telemetry.db's
-# `hook_calls` table with `applied = 0`, and never acts on the reply. The turn
-# is byte-identical with the seam on or off; any action a pillar takes goes
-# through the daemon API with its own scoped token, never through the seam reply.
+# OBSERVE-ONLY: with `enabled: true` the daemon sends decision requests at the
+# configured points (`tool_choice` at `before_model_call`; `skill_surface` and
+# `tool_surface` at `turn_start`; `pre_tool_guard` at `pre_tool_use` after open
+# SecurityGate allows or asks, never on DENY), RECORDS the reply in
+# telemetry.db's `hook_calls` table with `applied = 0` (always content-free),
+# and never acts on the reply. The turn is byte-identical with the seam on or
+# off; any action a pillar takes goes through the daemon API with its own
+# scoped token, never through the seam reply.
+#
+# PRIVACY (`content`, default false): `tool_choice` is always content-free.
+# `skill_surface`, `tool_surface`, and `pre_tool_guard` ALSO send empty `goal`,
+# `history`, and `tool_input_preview` unless `pillars.shadow.content: true` is
+# explicitly set (and the session is not ephemeral) AND the pillar declares
+# `{"network": "loopback-only"}` in its startup `hello` frame (otherwise the
+# daemon logs a warning and sends empty content). Even with `content: true`,
+# every text field passes through the same secret redactor as approval cards
+# (permissions/argument_view.py + AuditLogger) and is length-bounded before
+# leaving the daemon; ephemeral sessions always suppress content.
 #
 # `enabled: false` (the shipped default) constructs nothing — no thread, no
 # subprocess, no `hook_calls` table. Example:
 #   pillars:
 #     shadow:
 #       enabled: true
+#       content: false       # opt-in to send redacted, bounded goal/tool text to local pillar
 #       command:
 #         - /path/to/pillar/.venv/bin/python
 #         - -m
@@ -1788,9 +1821,12 @@ hooks: {}
 pillars:
   shadow:
     enabled: false
-    command: []          # argv that starts the pillar server; required when enabled
+    content: false       # opt-in: send redacted user/tool content on non-ephemeral turns (local pillar only)
+    command: []          # argv that starts the local pillar server; required when enabled
     pillar: instinct     # recorded on every hook_calls row (description only)
+    points: [skill_surface, tool_surface, pre_tool_guard]  # observe-only points: skill_surface, tool_surface, pre_tool_guard, tool_choice
     timeout_s: 2.0       # per-consult deadline; a miss is recorded, never waited on
+    startup_timeout_s: 30.0  # bounded 1-120s wait for initial `hello` on cold start; runs on the background pillars-shadow thread and never blocks a turn
     max_queue: 256       # unconsulted requests buffered; a full queue DROPS and counts
     db_path: null        # where `hook_calls` rows land (null defaults to telemetry.db)
 

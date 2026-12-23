@@ -1029,6 +1029,10 @@ async def run_interactive(
     """
     messages: list[ConversationMessage] = []
     voice_config = voice_config or {}
+    # Approvals are asked on this terminal, so text the model chose may not
+    # steer it. Piped, the text goes out as it always did.
+    from prometheus.cli.terminal_approval import printable
+    shown = printable if context.owner_present else str
 
     print(f"Prometheus {__version__} — interactive mode")
     for line in _interactive_header_lines(context):
@@ -1120,31 +1124,31 @@ async def run_interactive(
         try:
             async for event, usage in run_loop(context, messages, surface="cli"):
                 if isinstance(event, AssistantTextDelta):
-                    print(event.text, end="", flush=True)
+                    print(shown(event.text), end="", flush=True)
                     response_text += event.text
                 elif isinstance(event, ToolExecutionStarted):
-                    print(f"\n[tool] {event.tool_name}...", flush=True)
+                    print(f"\n[tool] {shown(event.tool_name)}...", flush=True)
                 elif isinstance(event, ToolExecutionCompleted):
                     status = "error" if event.is_error else "ok"
                     output_preview = event.output[:200] if event.output else ""
-                    print(f"[tool] {event.tool_name} -> {status}", flush=True)
+                    print(f"[tool] {shown(event.tool_name)} -> {status}", flush=True)
                     if output_preview:
-                        print(f"  {output_preview}", flush=True)
+                        print(f"  {shown(output_preview)}", flush=True)
                 elif isinstance(event, AssistantTurnComplete):
                     if event.message.text and not response_text:
-                        print(event.message.text, end="", flush=True)
+                        print(shown(event.message.text), end="", flush=True)
                         response_text = event.message.text
         except MaxTurnsExhausted as cap:
             # #774: a budget stop, not a failure. The turn's rounds are already
             # on ``messages`` (run_loop appends in place) and stay there, so the
             # next prompt continues from them; only the note is new.
-            print(f"\n{cap.notice}\n")
+            print(f"\n{shown(cap.notice)}\n")
             if lcm_engine:
                 await lcm_engine.ingest(session_id, "assistant", cap.notice)
                 await lcm_engine.maybe_compact(session_id)
             continue
         except Exception as exc:
-            print(f"\n[error] {exc}")
+            print(f"\n[error] {shown(str(exc))}")
             # Remove the last user message so we can retry
             if messages and messages[-1].role == "user":
                 messages.pop()
@@ -2456,7 +2460,8 @@ def main() -> None:
         tool_registry=registry,
         permission_checker=security_gate,
         # A worker asks its parent conversation (cli/worker_approval.py);
-        # with nobody to ask, the gate's refusal stands.
+        # interactive chat on a terminal is given its own prompt below; with
+        # nobody to ask, the gate's refusal stands.
         permission_prompt=_worker_permission_prompt(args),
         hook_executor=hook_executor,
         adapter=adapter,
@@ -2544,8 +2549,12 @@ def main() -> None:
                     quiet=args.quiet,
                 ):
                     print()
+                # Only here: a person at a real terminal counts as the owner
+                # being present and is asked y/N. --once and --worker above,
+                # and a chat whose input or output is piped, do not.
+                from prometheus.cli.terminal_approval import with_owner_at_terminal
                 await run_interactive(
-                    context, lcm_engine, session_id,
+                    with_owner_at_terminal(context), lcm_engine, session_id,
                     voice_mode=bool(getattr(args, "voice", False)),
                     voice_config=voice_cfg,
                     config=config,

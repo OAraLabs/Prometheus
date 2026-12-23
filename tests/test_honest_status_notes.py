@@ -150,7 +150,7 @@ def test_every_doc_states_the_same_skill_count():
 
 
 def test_only_three_skills_are_package_bundled():
-    """The bullet names them: commit, debug, plan."""
+    """The bullet names every package-bundled builtin and states how many there are."""
     bundled = sorted(
         p.stem for p in (REPO / "src" / "prometheus" / "skills" / "builtin").glob("*.md")
     )
