@@ -201,6 +201,16 @@ class DelegateToBotTool(BaseTool):
             reply = reply[:MAX_HANDOFF_REPLY_CHARS] + "\n...[truncated]"
         run_id = getattr(result, "run_id", "")
         cost_usd = float(getattr(result, "cost_usd", 0.0) or 0.0)
+        status = str(getattr(result, "status", None) or "completed")
+        stop_reason = getattr(result, "stop_reason", None)
+        if status == "max_turns" or stop_reason == "max_turns":
+            header = (
+                f"[Handoff result from bot `{target_id}` "
+                f"(run_id={run_id}, cost=${cost_usd:.4f}, status=max_turns, stop_reason=max_turns)]\n"
+                f"WARNING: Target bot `{target_id}` stopped at its turn limit; "
+                f"the answer below may be incomplete."
+            )
+            return ToolResult(output=f"{header}\n\n{reply}")
         return ToolResult(
             output=(
                 f"[Handoff result from bot `{target_id}` (run_id={run_id}, cost=${cost_usd:.4f})]\n\n"

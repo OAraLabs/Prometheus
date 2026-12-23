@@ -460,27 +460,44 @@ class BotTriggerDispatcher:
 
         async def _run_bg() -> None:
             try:
-                await runner.run_turn(
+                result = await runner.run_turn(
                     manifest.id,
                     framed_prompt,
                     session_suffix=f"trigger-{trigger.id}",
                     unattended=True,
                     delegated_by=f"trigger:{trigger.id}",
                 )
-                record["status"] = "completed"
+                status = str(getattr(result, "status", None) or "completed")
+                stop_reason = getattr(result, "stop_reason", None)
+                record["status"] = status
+                if stop_reason is not None:
+                    record["stop_reason"] = stop_reason
             except Exception as exc:  # noqa: BLE001
-                record["status"] = "failed"
-                log.warning(
-                    "bot %s webhook trigger %s (%s) failed: %s",
-                    manifest.id,
-                    trigger.id,
-                    event_id,
-                    exc,
-                )
+                from prometheus.engine.agent_loop import MaxTurnsExhausted
+
+                if isinstance(exc, MaxTurnsExhausted):
+                    record["status"] = "max_turns"
+                    record["stop_reason"] = "max_turns"
+                    log.warning(
+                        "bot %s webhook trigger %s (%s) hit max_turns cap: %s",
+                        manifest.id,
+                        trigger.id,
+                        event_id,
+                        exc,
+                    )
+                else:
+                    record["status"] = "failed"
+                    log.warning(
+                        "bot %s webhook trigger %s (%s) failed: %s",
+                        manifest.id,
+                        trigger.id,
+                        event_id,
+                        exc,
+                    )
 
         if wait_for_completion:
             await _run_bg()
-            return 202, {
+            resp_payload: dict[str, Any] = {
                 "ok": True,
                 "queued": True,
                 "event_id": event_id,
@@ -489,6 +506,9 @@ class BotTriggerDispatcher:
                 "event_type": event_type,
                 "status": record["status"],
             }
+            if "stop_reason" in record:
+                resp_payload["stop_reason"] = record["stop_reason"]
+            return 202, resp_payload
 
         task = asyncio.create_task(_run_bg(), name=f"prometheus-bot-trigger-{manifest.id}-{trigger.id}-{event_id}")
         track_fn = getattr(runner, "_track_task", None)
@@ -578,17 +598,28 @@ class BotTriggerDispatcher:
                     _eid: str = event_id,
                 ) -> None:
                     try:
-                        await runner.run_turn(
+                        result = await runner.run_turn(
                             _mid,
                             _prompt,
                             session_suffix=f"trigger-{_tid}",
                             unattended=True,
                             delegated_by=f"channel:{clean_platform}:{_tid}",
                         )
-                        _rec["status"] = "completed"
+                        status = str(getattr(result, "status", None) or "completed")
+                        stop_reason = getattr(result, "stop_reason", None)
+                        _rec["status"] = status
+                        if stop_reason is not None:
+                            _rec["stop_reason"] = stop_reason
                     except Exception as exc:  # noqa: BLE001
-                        _rec["status"] = "failed"
-                        log.warning("bot %s channel trigger %s (%s) failed: %s", _mid, _tid, _eid, exc)
+                        from prometheus.engine.agent_loop import MaxTurnsExhausted
+
+                        if isinstance(exc, MaxTurnsExhausted):
+                            _rec["status"] = "max_turns"
+                            _rec["stop_reason"] = "max_turns"
+                            log.warning("bot %s channel trigger %s (%s) hit max_turns cap: %s", _mid, _tid, _eid, exc)
+                        else:
+                            _rec["status"] = "failed"
+                            log.warning("bot %s channel trigger %s (%s) failed: %s", _mid, _tid, _eid, exc)
 
                 if wait_for_completion:
                     await _run_chan()

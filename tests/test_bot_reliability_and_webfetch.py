@@ -1,10 +1,13 @@
-"""Regression tests for unattended bot routine reliability and web_fetch hardening.
+"""Regression tests for unattended bot run reliability and web_fetch hardening.
 
 Covers:
-1. One-shot wrap-up nudge on unattended bot routines when remaining turns/tool calls
-   reach the threshold (scaled safely for small caps; never fires on early completion).
+1. Request-only wrap-up notice on all unattended bot runs (routines, triggers,
+   handoffs, unattended manual runs) on every remaining round once remaining
+   turns/tool calls reach the threshold, with updated counts each round and no
+   saved-history pollution (attended chat unchanged).
 2. Distinct ``max_turns`` status & ``stop_reason`` in BotRunner run history,
-   BotRoutineScheduler history, BotTurnResult, and ``GET /api/bots`` / ``GET /api/bots/{id}``
+   BotRoutineScheduler history, webhook/channel trigger dispatches,
+   ``delegate_to_bot`` handoffs, and ``GET /api/bots`` / ``GET /api/bots/{id}``
    when hitting either ``MaxTurnsExhausted`` or ``max_tool_iterations``.
 3. Explicit, unmistakable truncation footer on oversized ``web_fetch`` responses
    (leaving non-truncated responses byte-for-byte unchanged).
@@ -15,6 +18,8 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
@@ -35,17 +40,21 @@ from prometheus.bots.runner import (
     build_bot_loop_context,
 )
 from prometheus.bots.runtime import BotRegistry, BotSpendLedger
+from prometheus.bots.triggers import BotTriggerDispatcher
 from prometheus.engine.agent_loop import LoopContext, MaxTurnsExhausted, run_loop
 from prometheus.engine.messages import ConversationMessage, TextBlock, ToolUseBlock
+from prometheus.engine.tool_context import BotDelegationScope, bot_run_context
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.base import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
+    ApiTextDeltaEvent,
     ModelProvider,
 )
 from prometheus.security import url_guard
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult
 from prometheus.tools.builtin import web_fetch as web_fetch_mod
+from prometheus.tools.builtin.delegate_to_bot import DelegateToBotInput, DelegateToBotTool
 from prometheus.tools.builtin.web_fetch import WebFetchInput, WebFetchTool, fetch_url_text
 
 
@@ -77,10 +86,18 @@ class _ScriptedToolProvider(ModelProvider):
     model = "local-9b"
     base_url = "http://127.0.0.1:11434"
 
-    def __init__(self, *, tool_rounds: int, calls_per_round: int = 1, final_text: str = "All done.") -> None:
+    def __init__(
+        self,
+        *,
+        tool_rounds: int,
+        calls_per_round: int = 1,
+        final_text: str = "All done.",
+        round_text: str = "",
+    ) -> None:
         self._tool_rounds = tool_rounds
         self._calls_per_round = calls_per_round
         self._final_text = final_text
+        self._round_text = round_text
         self.seen_system_prompts: list[str] = []
         self._round = 0
 
@@ -89,14 +106,19 @@ class _ScriptedToolProvider(ModelProvider):
         idx = self._round
         self._round += 1
         if idx < self._tool_rounds:
-            blocks = [
+            blocks: list[Any] = []
+            if self._round_text:
+                delta_text = f"{self._round_text} (round {idx})\n"
+                yield ApiTextDeltaEvent(text=delta_text)
+                blocks.append(TextBlock(text=delta_text))
+            blocks.extend(
                 ToolUseBlock(
                     id=f"tc-{idx}-{j}",
                     name="dummy_fetch",
                     input={"query": f"item-{idx}-{j}"},
                 )
                 for j in range(self._calls_per_round)
-            ]
+            )
             msg = ConversationMessage(role="assistant", content=blocks)
         else:
             msg = ConversationMessage(role="assistant", content=[TextBlock(text=self._final_text)])
@@ -183,10 +205,10 @@ def test_wrap_up_threshold_scaling() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wrap_up_nudge_injects_once_at_threshold_in_run_loop(tmp_path: Path) -> None:
+async def test_wrap_up_nudge_injects_on_every_remaining_round_with_updated_counts(tmp_path: Path) -> None:
     reg = ToolRegistry()
     reg.register(_DummyReadTool())
-    provider = _ScriptedToolProvider(tool_rounds=6, final_text="Saved final deliverable.")
+    provider = _ScriptedToolProvider(tool_rounds=7, final_text="Saved final deliverable.")
     ctx = LoopContext(
         provider=provider,
         model="local-9b",
@@ -202,12 +224,17 @@ async def test_wrap_up_nudge_injects_once_at_threshold_in_run_loop(tmp_path: Pat
     async for _ev, _usage in run_loop(ctx, messages, mode="agent", surface="bot"):
         pass
 
-    assert len(provider.seen_system_prompts) == 7  # turns 0..6
+    assert len(provider.seen_system_prompts) == 8  # turns 0..7
     nudge_rounds = [i for i, sp in enumerate(provider.seen_system_prompts) if "[WRAP-UP NOTICE:" in sp]
-    # max_turns=8, threshold=3 -> turns_remaining==3 at turn index 5. Must fire ONCE only.
-    assert nudge_rounds == [5]
+    # max_turns=8, threshold=3 -> fires on every remaining round: turns 5 (3 left), 6 (2 left), 7 (1 left).
+    assert nudge_rounds == [5, 6, 7]
     assert "3 turn(s) remaining" in provider.seen_system_prompts[5]
+    assert "unattended run" in provider.seen_system_prompts[5]
     assert "Stop gathering new data" in provider.seen_system_prompts[5]
+    assert "2 turn(s) remaining" in provider.seen_system_prompts[6]
+    assert "rounds left: 2, tool calls left: 2" in provider.seen_system_prompts[6]
+    assert "1 turn(s) remaining" in provider.seen_system_prompts[7]
+    assert "rounds left: 1, tool calls left: 1" in provider.seen_system_prompts[7]
     # Request-only channel: never written into conversation messages history.
     assert all("[WRAP-UP NOTICE:" not in m.text for m in messages)
 
@@ -263,7 +290,7 @@ async def test_wrap_up_nudge_triggers_on_parallel_tool_iteration_budget(tmp_path
     assert "tool calls left: 2" in provider.seen_system_prompts[1]
 
 
-def test_build_bot_loop_context_enables_wrap_up_only_for_unattended_routines(tmp_path: Path) -> None:
+def test_build_bot_loop_context_enables_wrap_up_for_all_unattended_runs(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     manifest = parse_bot_manifest(
@@ -300,6 +327,19 @@ def test_build_bot_loop_context_enables_wrap_up_only_for_unattended_routines(tmp
     )
     assert routine_ctx.wrap_up_nudge_remaining == 3
 
+    # Triggers, handoffs, and unattended manual runs (unattended=True, routine_id=None) also get it.
+    manual_unattended_ctx = build_bot_loop_context(
+        base_ctx,
+        manifest,
+        session_id="bot:editor:trigger-gh",
+        effective_max_turns=30,
+        soul_text="Write posts.",
+        unattended=True,
+        routine_id=None,
+    )
+    assert manual_unattended_ctx.wrap_up_nudge_remaining == 3
+
+    # Attended owner chat stays unchanged (disabled).
     chat_ctx = build_bot_loop_context(
         base_ctx,
         manifest,
@@ -310,17 +350,6 @@ def test_build_bot_loop_context_enables_wrap_up_only_for_unattended_routines(tmp
         routine_id=None,
     )
     assert chat_ctx.wrap_up_nudge_remaining is None
-
-    manual_unattended_ctx = build_bot_loop_context(
-        base_ctx,
-        manifest,
-        session_id="bot:editor:main",
-        effective_max_turns=30,
-        soul_text="Write posts.",
-        unattended=True,
-        routine_id=None,
-    )
-    assert manual_unattended_ctx.wrap_up_nudge_remaining is None
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +517,312 @@ async def test_custom_executor_raising_max_turns_exhausted_records_max_turns(tmp
         assert last is not None
         assert last["status"] == "max_turns"
         assert last["stop_reason"] == "max_turns"
+    finally:
+        ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# 1c. Triggers & delegate_to_bot handoffs preserve max_turns (both paths)
+# ---------------------------------------------------------------------------
+
+
+def _sign_webhook(secret: str, body: bytes, ts: str) -> str:
+    payload = f"{ts}.".encode("utf-8") + body
+    digest = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def _write_trigger_and_handoff_bots(bots_dir: Path, *, max_turns_per_run: int = 4) -> None:
+    target_ws = bots_dir / "worker" / "workspace"
+    target_ws.mkdir(parents=True, exist_ok=True)
+    (bots_dir / "worker" / "bot.yaml").write_text(
+        (
+            "id: worker\n"
+            "name: Worker\n"
+            "soul: Process triggered work.\n"
+            "deployment: light\n"
+            "exposure: internal\n"
+            "memory: isolated\n"
+            "profile: full\n"
+            f"workspace: {target_ws}\n"
+            "model:\n"
+            "  backend: ollama\n"
+            "  model: local-9b\n"
+            "limits:\n"
+            "  spend_daily_usd: 5.0\n"
+            f"  max_turns_per_run: {max_turns_per_run}\n"
+            "triggers:\n"
+            "  - id: gh-hook\n"
+            "    kind: webhook\n"
+            "    secret_env: TEST_HOOK_SECRET\n"
+            "    signature_header: X-Hub-Signature-256\n"
+            "    require_timestamp: true\n"
+            "    rate_limit_per_minute: 30\n"
+            "    prompt_template: Handle webhook event.\n"
+            "  - id: ops-chan\n"
+            "    kind: channel\n"
+            "    platform: slack\n"
+            "    channel_id: C123\n"
+            "    rate_limit_per_minute: 30\n"
+            "    prompt_template: Handle channel event.\n"
+        ),
+        encoding="utf-8",
+    )
+
+    caller_ws = bots_dir / "lead" / "workspace"
+    caller_ws.mkdir(parents=True, exist_ok=True)
+    (bots_dir / "lead" / "bot.yaml").write_text(
+        (
+            "id: lead\n"
+            "name: Lead\n"
+            "soul: Delegate subtasks.\n"
+            "deployment: light\n"
+            "exposure: internal\n"
+            "memory: isolated\n"
+            "profile: full\n"
+            f"workspace: {caller_ws}\n"
+            "delegates_to:\n"
+            "  - worker\n"
+            "model:\n"
+            "  backend: ollama\n"
+            "  model: local-9b\n"
+            "limits:\n"
+            "  spend_daily_usd: 5.0\n"
+            "  max_turns_per_run: 6\n"
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario,tool_rounds,calls_per_round",
+    [
+        ("max_turns_exhausted", 10, 1),
+        ("iteration_limit", 2, 5),
+    ],
+)
+async def test_webhook_and_channel_triggers_record_max_turns_outcome(
+    tmp_path: Path,
+    scenario: str,
+    tool_rounds: int,
+    calls_per_round: int,
+) -> None:
+    bots_dir = tmp_path / "bots"
+    _write_trigger_and_handoff_bots(bots_dir, max_turns_per_run=4)
+    env = {"TEST_HOOK_SECRET": "super-secret-webhook-key-12345"}
+
+    def _make_runner() -> tuple[BotRunner, BotRegistry, BotSpendLedger, _ScriptedToolProvider]:
+        tool_reg = ToolRegistry()
+        tool_reg.register(_DummyReadTool())
+        provider = _ScriptedToolProvider(
+            tool_rounds=tool_rounds,
+            calls_per_round=calls_per_round,
+            round_text="Partial trigger progress",
+        )
+        fake_app = SimpleNamespace(
+            state=SimpleNamespace(
+                loop_context=LoopContext(
+                    provider=provider,
+                    model="local-9b",
+                    system_prompt="Base",
+                    max_tokens=512,
+                    tool_registry=tool_reg,
+                    cwd=tmp_path,
+                )
+            )
+        )
+        reg = BotRegistry(bots_dir=bots_dir, config={}, env=env)
+        reg.reload(config={}, env=env)
+        ledger = BotSpendLedger(tmp_path / f"spend-{scenario}.db")
+        runner = BotRunner(
+            registry=reg,
+            spend_ledger=ledger,
+            config_provider=lambda: {},
+            env_provider=lambda: env,
+            app=fake_app,
+        )
+        return runner, reg, ledger, provider
+
+    # 1) Webhook trigger
+    runner, reg, ledger, wh_provider = _make_runner()
+    dispatcher = BotTriggerDispatcher(env_provider=lambda: env)
+    try:
+        manifest = reg.get("worker")
+        assert manifest is not None
+        body = b'{"event":"issues.opened"}'
+        ts = str(int(time.time()))
+        headers = {
+            "X-Hub-Signature-256": _sign_webhook(env["TEST_HOOK_SECRET"], body, ts),
+            "X-Prometheus-Timestamp": ts,
+            "X-GitHub-Delivery": f"deliv-{scenario}",
+        }
+        code, payload = await dispatcher.dispatch_webhook(
+            manifest=manifest,
+            trigger_id="gh-hook",
+            raw_body=body,
+            headers=headers,
+            client_ip="127.0.0.1",
+            runner=runner,
+            wait_for_completion=True,
+        )
+        assert code == 202
+        assert payload["status"] == "max_turns"
+        assert payload["stop_reason"] == "max_turns"
+        rec = dispatcher.recent_for_bot("worker")[0]
+        assert rec["status"] == "max_turns"
+        assert rec["stop_reason"] == "max_turns"
+        if scenario == "max_turns_exhausted":
+            assert any("[WRAP-UP NOTICE:" in sp for sp in wh_provider.seen_system_prompts)
+    finally:
+        ledger.close()
+
+    # 2) Channel trigger
+    runner2, reg2, ledger2, _ch_provider = _make_runner()
+    dispatcher2 = BotTriggerDispatcher()
+    try:
+        dispatched = await dispatcher2.dispatch_channel_event(
+            manifests=reg2.list_manifests(),
+            platform="slack",
+            channel_id="C123",
+            sender_id="U1",
+            text="Please triage this alert",
+            runner=runner2,
+            mentioned=True,
+            wait_for_completion=True,
+        )
+        assert len(dispatched) == 1
+        assert dispatched[0]["status"] == "max_turns"
+        assert dispatched[0]["stop_reason"] == "max_turns"
+        rec2 = dispatcher2.recent_for_bot("worker")[0]
+        assert rec2["status"] == "max_turns"
+        assert rec2["stop_reason"] == "max_turns"
+    finally:
+        ledger2.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario,tool_rounds,calls_per_round",
+    [
+        ("max_turns_exhausted", 10, 1),
+        ("iteration_limit", 2, 5),
+    ],
+)
+async def test_delegate_to_bot_warns_when_target_hits_turn_limit(
+    tmp_path: Path,
+    scenario: str,
+    tool_rounds: int,
+    calls_per_round: int,
+) -> None:
+    bots_dir = tmp_path / "bots"
+    _write_trigger_and_handoff_bots(bots_dir, max_turns_per_run=4)
+    env = {"TEST_HOOK_SECRET": "super-secret-webhook-key-12345"}
+
+    tool_reg = ToolRegistry()
+    tool_reg.register(_DummyReadTool())
+    provider = _ScriptedToolProvider(
+        tool_rounds=tool_rounds,
+        calls_per_round=calls_per_round,
+        round_text="Partial handoff notes",
+    )
+    fake_app = SimpleNamespace(
+        state=SimpleNamespace(
+            loop_context=LoopContext(
+                provider=provider,
+                model="local-9b",
+                system_prompt="Base",
+                max_tokens=512,
+                tool_registry=tool_reg,
+                cwd=tmp_path,
+            )
+        )
+    )
+    reg = BotRegistry(bots_dir=bots_dir, config={}, env=env)
+    reg.reload(config={}, env=env)
+    ledger = BotSpendLedger(tmp_path / f"handoff-{scenario}.db")
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=ledger,
+        config_provider=lambda: {},
+        env_provider=lambda: env,
+        app=fake_app,
+    )
+    try:
+        lead_manifest = reg.get("lead")
+        assert lead_manifest is not None
+        tool = DelegateToBotTool(runner=runner)
+        with bot_run_context(
+            "lead",
+            unattended=True,
+            delegation_scope=BotDelegationScope(bot_id="lead", allowed_targets=lead_manifest.delegates_to),
+        ):
+            res = await tool.execute(
+                DelegateToBotInput(target_bot_id="worker", task="Gather status and report back."),
+                ToolExecutionContext(cwd=lead_manifest.workspace, metadata={"session_id": "bot:lead:main"}),
+            )
+        assert not res.is_error
+        assert "status=max_turns" in res.output
+        assert "stop_reason=max_turns" in res.output
+        assert "stopped at its turn limit" in res.output
+        assert "may be incomplete" in res.output
+        if scenario == "max_turns_exhausted":
+            assert "Partial handoff notes" in res.output
+            assert any("[WRAP-UP NOTICE:" in sp for sp in provider.seen_system_prompts)
+        else:
+            assert "Tool iteration limit reached" in res.output
+    finally:
+        ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_delegate_to_bot_normal_completion_has_no_turn_limit_warning(tmp_path: Path) -> None:
+    bots_dir = tmp_path / "bots"
+    _write_trigger_and_handoff_bots(bots_dir, max_turns_per_run=4)
+    env = {"TEST_HOOK_SECRET": "super-secret-webhook-key-12345"}
+
+    tool_reg = ToolRegistry()
+    tool_reg.register(_DummyReadTool())
+    provider = _ScriptedToolProvider(tool_rounds=1, calls_per_round=1, final_text="Complete handoff answer.")
+    fake_app = SimpleNamespace(
+        state=SimpleNamespace(
+            loop_context=LoopContext(
+                provider=provider,
+                model="local-9b",
+                system_prompt="Base",
+                max_tokens=512,
+                tool_registry=tool_reg,
+                cwd=tmp_path,
+            )
+        )
+    )
+    reg = BotRegistry(bots_dir=bots_dir, config={}, env=env)
+    reg.reload(config={}, env=env)
+    ledger = BotSpendLedger(tmp_path / "handoff-ok.db")
+    runner = BotRunner(
+        registry=reg,
+        spend_ledger=ledger,
+        config_provider=lambda: {},
+        env_provider=lambda: env,
+        app=fake_app,
+    )
+    try:
+        lead_manifest = reg.get("lead")
+        assert lead_manifest is not None
+        tool = DelegateToBotTool(runner=runner)
+        with bot_run_context(
+            "lead",
+            unattended=True,
+            delegation_scope=BotDelegationScope(bot_id="lead", allowed_targets=lead_manifest.delegates_to),
+        ):
+            res = await tool.execute(
+                DelegateToBotInput(target_bot_id="worker", task="Quick check."),
+                ToolExecutionContext(cwd=lead_manifest.workspace, metadata={"session_id": "bot:lead:main"}),
+            )
+        assert not res.is_error
+        assert "Complete handoff answer." in res.output
+        assert "stopped at its turn limit" not in res.output
+        assert "status=max_turns" not in res.output
     finally:
         ledger.close()
 

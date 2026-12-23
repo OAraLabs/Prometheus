@@ -193,14 +193,14 @@ def _estimate_request_input_tokens(request: Any) -> int:
 _COMPACTION_SETTLE_SECONDS = 30.0
 #: Maximum seconds a delegated bot handoff waits to acquire the target bot's run lock.
 _DELEGATION_LOCK_TIMEOUT_SECONDS = 15.0
-#: Default remaining-turn threshold for the one-shot wrap-up nudge on unattended routines.
+#: Default remaining-turn threshold for the wrap-up nudge on unattended bot runs.
 _DEFAULT_ROUTINE_WRAP_UP_REMAINING = 3
 
 
 def _compute_wrap_up_threshold(max_turns: int) -> int | None:
-    """Compute the remaining-turn wrap-up nudge threshold for an unattended routine.
+    """Compute the remaining-turn wrap-up nudge threshold for an unattended bot run.
 
-    Returns 3 for standard routines (``max_turns >= 7``), scales down for smaller
+    Returns 3 for standard caps (``max_turns >= 7``), scales down for smaller
     turn caps so the nudge never fires on round 0, and returns ``None`` for
     single-turn caps where no mid-run wrap-up is possible.
     """
@@ -857,7 +857,7 @@ def build_bot_loop_context(
     if hasattr(base_ctx, "wrap_up_nudge_remaining"):
         updates["wrap_up_nudge_remaining"] = (
             _compute_wrap_up_threshold(effective_max_turns)
-            if (unattended and routine_id is not None)
+            if unattended
             else None
         )
     return dataclasses.replace(base_ctx, **updates)
