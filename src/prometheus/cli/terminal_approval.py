@@ -31,6 +31,7 @@ Source: novel code for Prometheus, 2026-12-22.
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import re
@@ -327,6 +328,21 @@ def _interrupts() -> Iterator[list[bool]]:
         signal.signal(signal.SIGINT, before if before is not None else signal.default_int_handler)
 
 
+def _readable(fd: int) -> bool:
+    """Is there something to read on *fd* now? ``select()`` takes no descriptor past 1023. The keyboard is 0, so only a
+    process holding very many files, with its terminal opened late (a long test run), needs ``poll()`` here."""
+    try:
+        return bool(select.select([fd], [], [], 0)[0])
+    except ValueError:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        for _fd, event in poller.poll(0):
+            if event & select.POLLNVAL:  # not one poll() can watch: reading it could wait for ever
+                raise OSError(errno.EBADF, os.strerror(errno.EBADF)) from None
+            return True
+        return False
+
+
 async def _read_line(fd: int, interrupted: list[bool]) -> str | None:
     """One line from the terminal, trimmed; None when there was no answer. What was typed (or pasted) before the question is thrown away: it was not an
     answer to it. Polled, not read in a thread, so the wait can always be ended and nothing is left to eat a line."""
@@ -335,7 +351,7 @@ async def _read_line(fd: int, interrupted: list[bool]) -> str | None:
     termios.tcflush(fd, termios.TCIFLUSH)
     typed = b""
     while len(typed) <= _MAX_ANSWER_BYTES and not interrupted:
-        if not select.select([fd], [], [], 0)[0]:
+        if not _readable(fd):
             await asyncio.sleep(_POLL_SECONDS)
             continue
         chunk = os.read(fd, _MAX_ANSWER_BYTES)

@@ -630,6 +630,37 @@ def test_the_question_gives_ctrl_c_back_answered_or_cancelled(terminal, tmp_path
     asyncio.run(both())
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS poll() does not watch terminals; the keyboard is 0 there")
+@pytest.mark.parametrize("typed,answer", [("y\n", True), ("n\n", False), ("\x04", False)])
+def test_a_terminal_on_a_high_descriptor_is_still_asked(terminal, tmp_path, typed, answer):
+    """select() refuses a descriptor past 1023, which a long run in one process can reach: the question must still
+    wait for its answer there, not be refused at once."""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
+    if wanted < 2048:
+        pytest.skip("this machine does not allow descriptors past 1023")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, wanted), hard))
+    high = fcntl.fcntl(terminal.slave, fcntl.F_DUPFD, 1100)
+    try:
+        with open(high, closefd=False) as stdin:
+            ask = terminal_prompt(cwd=tmp_path, stdin=stdin, stdout=terminal.streams["stdout"])
+
+            async def one() -> bool:
+                task = asyncio.create_task(ask("bash", "why", arguments={"command": "x"}))
+                await _until(lambda: ASK in terminal.text)
+                await asyncio.sleep(0.2)
+                assert not task.done()
+                terminal.type(typed)
+                return await asyncio.wait_for(task, timeout=5)
+
+            assert asyncio.run(one()) is answer
+    finally:
+        os.close(high)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
 def _set_window(term: Terminal, columns: int, rows: int) -> None:
     termios.tcsetwinsize(term.slave, (rows, columns))
 
