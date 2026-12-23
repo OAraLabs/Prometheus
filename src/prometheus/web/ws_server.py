@@ -1595,6 +1595,9 @@ class WebSocketBridge:
         caps.append("approval_critical")
         # GET /api/sessions/{id}/toolsets (web/toolsets_routes.py): which tool groups a chat's next run is offered.
         caps.append("toolsets")
+        # GET /api/pillars, PUT /api/pillars/{id} (web/pillars_routes.py): always served; a pillar with no program
+        # configured is listed as not_set_up so the client can say how to set it up.
+        caps.append("pillars")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
     async def _system_note(self, session_id: str, content: str) -> None:

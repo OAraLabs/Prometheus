@@ -138,3 +138,5 @@ If you are running **Prometheus `0.10.5`**, prefer keeping the model loaded in a
 ## Turning it off
 
 Set `pillars.shadow.enabled: false` (or remove the `pillars` block) in `~/.prometheus/prometheus.yaml` and restart Prometheus. Nothing is started and no new `hook_calls` rows are written.
+
+Or, once a `command` is configured, switch it from Beacon's Pillars settings (or `PUT /api/pillars/instinct`, owner only) with no restart: **Off** or **Watch only**, and whether it can read your messages (`content`). The change applies from the next message; a reply already running finishes as it started. Only `pillars.shadow.enabled` and `pillars.shadow.content` are written to the config file, with its comments kept. The command line is never shown or changed there: it stays a config-file setting.

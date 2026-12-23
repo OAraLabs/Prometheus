@@ -8676,6 +8676,12 @@ def create_app(
 
     register_speech_backends_routes(app)
 
+    # The Pillars settings page: mode and reads_messages for each local pillar, switched live (capability
+    # `pillars`). The OWNER's only (OPERATOR_ONLY in route_access); the launcher sets app.state.shadow_slot.
+    from prometheus.web.pillars_routes import register_pillars_routes
+
+    register_pillars_routes(app)
+
     # Owner-only media generation proxy (/api/media/providers, /api/media/generate):
     # lets local companion apps (e.g. OAra Studio) generate images/video through Prometheus's
     # xAI OAuth subscription or provider API keys without ever reading credential files.
