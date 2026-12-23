@@ -1,1 +1,0 @@
-- Pillars: default `pillars.shadow.points` to `[skill_surface, tool_surface, pre_tool_guard]` (matching OAra Instinct's live observe-only points; `enabled: false` and `content: false` remain off by default) and add `docs/guide/instinct.md` documenting local shadow setup, privacy defaults, and opt-in `content: true`.

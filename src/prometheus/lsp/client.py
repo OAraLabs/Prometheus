@@ -185,6 +185,9 @@ class LSPClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(self.project_root),
+            # Own session, so it never holds a controlling terminal: if the daemon was started in a terminal, a
+            # language server must not be able to type into it. (Interactive `oara` starts no language server.)
+            start_new_session=True,
         )
         self._reader_task = asyncio.create_task(self._reader_loop())
         # Every language server logs to stderr. A PIPE nobody reads fills at

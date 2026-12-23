@@ -1371,6 +1371,7 @@ async def test_r2_f1_unattended_runs_fail_closed_on_approval_and_apply_unattende
         tool_registry=tool_reg,
         permission_checker=gate,
         permission_prompt=_never_called_prompt,
+        owner_present=True,
     )
     mcp_cfg = {"mcp_servers": {"srv": {"unattended_safe_tools": ["safe_read"]}}}
     bot_ctx = build_bot_loop_context(
@@ -1383,6 +1384,7 @@ async def test_r2_f1_unattended_runs_fail_closed_on_approval_and_apply_unattende
         unattended=True,
     )
     assert bot_ctx.permission_prompt is None
+    assert bot_ctx.owner_present is False  # a bot's run is never the owner at the keyboard
 
     # Wire unattended_safe_tools on EVERY bot path (advertisement + direct call refusal).
     adv = resolve_run_advertisement(

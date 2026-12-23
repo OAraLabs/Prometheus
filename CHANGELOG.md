@@ -6,6 +6,41 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.6 (2026-12-22)
+
+### Before you upgrade
+
+- Interactive `oara` on a terminal now counts as you being there. Network and install commands you ask for
+  (`curl`, `pip install`, `git push`) run instead of being refused, and anything that still needs a yes asks
+  `Allow this once? [y/N]` on the terminal (default No). `--once`, `--worker`, piped chats, scheduled jobs, bots
+  and subagents keep the background rules.
+- Cron jobs now stop with the daemon: when you stop or restart it, a job that is still running is stopped too,
+  with anything it started — your own jobs as well as the agent's. Let a long job finish before you restart.
+- The new `beacon-skin` skill's preview card needs Beacon 0.6.8; Beacon 0.6.7 shows it as a plain code block.
+- On a machine without a GPU, Instinct's `--local` start can take more than 30 seconds. If the shadow pillar times
+  out at startup, raise `pillars.shadow.startup_timeout_s` (up to 120).
+- No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
+  `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
+  `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
+
+### Changes
+
+- **Interactive `oara` on a terminal is now treated as you being there**, as Beacon and Telegram already are. It used to count as a background run, so `curl`, `pip install` and `git push` were refused with "no approver available". Network and install commands you ask for now run, and anything that still needs a yes (a write outside the workspace, an MCP tool, a sensitive upload, an always-ask action) asks `Allow this once? [y/N]` with the whole command or path shown, a window at a time if it is long. The default is No; Ctrl+C and Ctrl+D are also No, and one yes covers one call. A relative path is checked against the denied paths before you are asked. In that chat, model text, tool output and log lines are printed without terminal control characters, and shells the agent starts are not handed your keyboard. `--once`, `--worker`, a chat whose input or output is piped, scheduled jobs, background tasks, bots and subagents keep the background rules, and no denied path, blocked command, mode or default changed.
+- Cron jobs now run in their own session with no input. When the daemon stops, a job that is still running is stopped with it, together with anything it started — your own jobs as well as the agent's. A job that times out is stopped the same way.
+- Skills: new built-in skill `beacon-skin`. The agent designs a Beacon skin as a live preview card in chat, and
+  you click Apply to use it. The preview card needs the next Beacon release (0.6.8); Beacon 0.6.7 shows it as a
+  plain code block. The skill is loaded on demand, so the standing system prompt gains one line ("1 additional
+  skill available on demand").
+- Pillars: default `pillars.shadow.points` to `[skill_surface, tool_surface, pre_tool_guard]` (matching OAra Instinct's live observe-only points; `enabled: false` and `content: false` remain off by default) and add `docs/guide/instinct.md` documenting local shadow setup, privacy defaults, and opt-in `content: true`.
+- Pillars: add `pillars.shadow.startup_timeout_s` (default `30.0`, bounded `1–120`s on the background `pillars-shadow` thread; never blocks a turn) and update `docs/guide/instinct.md` to lead with the `oara-instinct[local]` PyPI single-process path (keeping `content: false` recommended and the loopback HTTP server path as the alternative for `0.10.5`).
+- CI/deploy: the dependency audit ignores `CVE-2026-137940` (GHSA-rr9w-vmjp-9cg9) in Pillow 13.0.0 until Pillow ships a fix (13.0.0, the latest, is affected, so no lock move clears it). The flaw is a SIGFPE crash in Pillow's `ImageMath` integer divide and modulo; Prometheus uses only `PIL.Image`, never `ImageMath`, so no code path reaches it. Pillow is a base dependency, so this one is ignored in both the CI audit (`.github/workflows/ci.yml`) and the deploy gate (`scripts/deploy.sh` G2), while every other advisory still fails. Remove when Pillow ships a fix.
+- Parity tooling: `scripts/parity/rerecord.py --standin-primary` serves the primary side from the committed
+  exchanges too, so a re-record whose only request change is a tolerated one (e.g. `--tolerate-skill-tail
+  SCENARIO:primary`) uses no live model and reads nothing from the deploy config. A re-record still runs on
+  x86_64 Linux with the default root `/tmp/prometheus-parity`: the goldens carry that host's `- Architecture:`
+  line and `/tmp` paths, which `normalize.py` leaves as they are. Tooling only; no golden changes.
+- CHANGELOG: the 0.10.5 AppArmor note now says to reinstall the profile from the git tag; the sdist does not ship `deploy/`.
+
 ## 0.10.5 (2026-12-20)
 
 ### Before you upgrade

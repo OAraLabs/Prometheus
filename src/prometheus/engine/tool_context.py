@@ -22,6 +22,7 @@ import contextvars
 import ipaddress
 import re
 import socket
+import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +92,17 @@ RUN_ACTING: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "prometheus_run_acting", default=None)
 RUN_DELEGATED: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "prometheus_run_delegated", default=None)
+
+
+#: True in interactive ``oara`` with its owner at the terminal (cli/terminal_approval.py), where approvals are answered
+#: on the keyboard. Follows that chat and everything it starts.
+OWNER_TERMINAL: contextvars.ContextVar[bool] = contextvars.ContextVar("prometheus_owner_terminal", default=False)
+
+
+def child_stdin() -> int | None:
+    """``stdin=`` for a shell the model asked for: nothing, when this process's own is the keyboard its owner answers
+    approvals on; otherwise None, inherited, as it always was."""
+    return subprocess.DEVNULL if OWNER_TERMINAL.get() else None
 
 
 @contextlib.contextmanager

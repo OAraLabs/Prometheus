@@ -720,6 +720,11 @@ class LoopContext:
     # local limit above.
     max_tool_iterations_cloud: int | None = None
     permission_prompt: PermissionPrompt | None = None
+    # The surface says a person is at the keyboard: interactive `oara` on a real terminal, and nothing else
+    # (cli/terminal_approval.py). The loop takes the origin only from _run_origin. Said outright because that chat's session id
+    # ("cli-<hex>") names no person, and an id must not be able to claim one. A copy of this context for another
+    # run (a bot) clears it.
+    owner_present: bool = False
     ask_user_prompt: AskUserPrompt | None = None
     tool_metadata: dict[str, object] | None = None
     # Delegation chain (blackboard protocol §10, experimental, off by
@@ -998,6 +1003,21 @@ _ROUND_SERVING: contextvars.ContextVar = contextvars.ContextVar("prometheus_roun
 # pending request with the session that raised it); this is that same object.
 from prometheus.engine.tool_context import RUN_SESSION as _RUN_SESSION  # noqa: E402
 from prometheus.engine.tool_context import TURN_TRUST as _TURN_TRUST_VAR  # noqa: E402
+
+
+def _run_origin(context: LoopContext) -> str:
+    """Whether a person is present for this run: ``"user"`` or ``"system"``, for the loop's own two readers.
+
+    ``owner_present`` never counts in a bot's or an unattended run, whatever context it was handed. Tools are not told
+    about it: the message tool still reads the session id alone, so from a terminal chat a Discord or webhook message
+    goes only to the URL the owner configured. (Telegram and Slack take a recipient at any origin.)
+    """
+    from prometheus.engine.tool_context import is_bot_run_context, is_unattended_run
+    from prometheus.permissions.checker import ORIGIN_USER, origin_from_session_id
+
+    if context.owner_present is True and not (is_bot_run_context() or is_unattended_run()):
+        return ORIGIN_USER
+    return origin_from_session_id(context.session_id)
 
 
 def _turn_trust() -> tuple[bool, str | None]:
@@ -6502,6 +6522,20 @@ async def _execute_tool_call(
                         _bot_candidate = str(_raw_joined)
                     if _bot_state_denial(_bot_candidate, writes=_path_is_write):
                         _file_path = _bot_candidate
+            elif context.owner_present is True:
+                # Terminal chat has someone to ask, so an unknown path is a question there, not a refusal. The gate
+                # must rule on the file the tool would open first, so a denied one is refused with no question, and
+                # that file is the one pinned below. It still asks: _path_unknown is unchanged.
+                from prometheus.permissions.tool_paths import TOOL_PATH_PARAM as _TOOL_PATH_PARAM
+
+                _raw_val = (tool_input or {}).get(_TOOL_PATH_PARAM.get(tool_name) or "")
+                if isinstance(_raw_val, str) and _raw_val.strip():
+                    try:
+                        _file_path = str((Path(_run_cwd).expanduser() / Path(_raw_val.strip()).expanduser()).resolve())
+                    except ValueError:  # a NUL byte: no such file can exist, and the question refuses it unasked
+                        _file_path = None
+                    # Nothing else is caught: a link loop (RuntimeError before Python 3.13) must not become a question
+                    # about a path the gate never ruled on and nothing pins.
         # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
         # land somewhere else, and that would be what the tool opened.
         _decided_path = _file_path or None
@@ -6514,14 +6548,14 @@ async def _execute_tool_call(
             tool_name, tool_input, schema=_gate_schema,
         )
         # TRUST-CONTEXT: derive origin from the session_id already
-        # threaded through LoopContext (agent_loop.py:538-542 convention).
+        # threaded through LoopContext (agent_loop.py:538-542 convention),
+        # or from the surface saying the owner is present (_run_origin).
         # User-initiated calls (telegram:/cli/web) skip the
         # ExfiltrationDetector and the network/install approve-patterns;
         # background/automated calls (system, None, SYMBIOTE/GEPA/SENTINEL
         # uuids) get the full restriction set.
         try:
-            from prometheus.permissions.checker import origin_from_session_id
-            _origin = origin_from_session_id(context.session_id)
+            _origin = _run_origin(context)
         except Exception as exc:
             # SPRINT-4 audit HIGH-RISK #12 fix: log a WARN with a session_id
             # snippet so the next deploy that regresses origin resolution
@@ -7019,10 +7053,8 @@ async def _execute_tool_call(
         and (context.tool_metadata or {}).get("printing_press") is not None
     ):
         try:
-            from prometheus.permissions.checker import (
-                ORIGIN_USER, origin_from_session_id,
-            )
-            if origin_from_session_id(context.session_id) == ORIGIN_USER:
+            from prometheus.permissions.checker import ORIGIN_USER
+            if _run_origin(context) == ORIGIN_USER:
                 press = context.tool_metadata["printing_press"]
                 suggestion = await _maybe_suggest_printing_press(
                     press, result.output

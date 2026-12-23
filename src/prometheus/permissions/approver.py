@@ -15,6 +15,7 @@ This step RECORDS and refuses nothing. Every surface names its caller:
     Telegram / Slack / Discord  <platform>:<the SENDER's user id>
                                 (the person, not the chat they wrote in)
     in-process (a script)     in-process:<name>
+    interactive `oara`        terminal:owner
 
 ``ApprovalQueue.approve``/``deny`` take it as a REQUIRED keyword, so a new
 surface cannot reach the queue without saying who is answering. A sender a
@@ -38,6 +39,8 @@ TELEGRAM = "telegram"
 SLACK = "slack"
 DISCORD = "discord"
 IN_PROCESS = "in-process"
+#: A y at the keyboard of an interactive `oara` (cli/terminal_approval.py).
+TERMINAL = "terminal"
 #: An answer that arrived over ACP, from a paired ACP client's own credential
 #: (never the daemon's API token). A LOWER-TRUST channel than a paired Beacon
 #: device: it may approve ordinary actions, never a critical one — the refusal
@@ -150,6 +153,11 @@ def in_process(name: str) -> Approver:
     in the daemon's memory.
     """
     return Approver(IN_PROCESS, name, name)
+
+
+def terminal() -> Approver:
+    """The person at the terminal of an interactive ``oara``, answering that process's own question."""
+    return Approver(TERMINAL, "owner", "terminal")
 
 
 def acp_client(client_id: str, name: str = "") -> Approver:

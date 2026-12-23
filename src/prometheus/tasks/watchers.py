@@ -17,9 +17,11 @@ state transitions and signal emission. Three detection modes:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fnmatch
 import logging
 import os
+import signal
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -204,6 +206,7 @@ async def _run_predicate(
     The argv and environment are built OUTSIDE the try below, so a refusal by
     the floor propagates instead of being counted as one more failed poll.
     """
+    from prometheus.engine.tool_context import child_stdin
     from prometheus.security.shell_floor import floored_argv, model_shell_env
 
     argv, _floors = floored_argv(command, cwd=cwd, workspaces=workspaces)
@@ -213,10 +216,21 @@ async def _run_predicate(
             *argv,
             cwd=cwd,
             env=env,
+            stdin=child_stdin(),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            # The bash tool's rule. In interactive `oara` a child left in the CLI's session keeps its terminal, and
+            # could type the answer to an approval question. The cost: if the CLI is killed or hung up, nothing stops a
+            # predicate that is still running (a normal exit does, below).
+            start_new_session=True,
         )
-        await proc.wait()
+        try:
+            await proc.wait()
+        except asyncio.CancelledError:
+            # Its own session, so a Ctrl+C at the terminal no longer reaches it: stop it here.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
         return proc.returncode if proc.returncode is not None else 1
     except Exception as exc:  # noqa: BLE001 — predicate failures are non-fatal
         log.warning("poll predicate failed to run: %s", exc)

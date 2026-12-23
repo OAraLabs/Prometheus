@@ -1,1 +1,0 @@
-- Pillars: add `pillars.shadow.startup_timeout_s` (default `30.0`, bounded `1–120`s on the background `pillars-shadow` thread; never blocks a turn) and update `docs/guide/instinct.md` to lead with the `oara-instinct[local]` PyPI single-process path (keeping `content: false` recommended and the loopback HTTP server path as the alternative for `0.10.5`).
