@@ -1658,6 +1658,13 @@ computer_use:
     # Words a person may use for an app, e.g. {editor: [gnome-text-editor]}.
     # Otherwise the app's own name, bundle id or launch-path basename.
     aliases: {}
+  # Additive private-app / private-site denylist ("Never look at ...").
+  # Hardcoded password-manager vaults (1Password, Bitwarden, KeePass, Apple
+  # Passwords, chrome://password-manager, about:logins, etc.) are ALWAYS
+  # refused in code regardless of these lists.
+  privacy:
+    private_apps: []
+    private_sites: []
   # Ceilings for one desktop task. Each ends the task when reached.
   task:
     max_steps: 20        # actions dispatched
@@ -1692,7 +1699,7 @@ computer_use:
   #
   # The 256 KB frame cap and the password-field skip are FLOORS in code, not
   # keys: a misconfiguration cannot lift them. Any doubt skips the picture
-  # and says why on the step (window_changed, incomplete_walk,
+  # and says why on the step (window_changed, private_target, incomplete_walk,
   # password_field, frame_invalid, capture_failed, too_large, no_viewer).
   thumbnails:
     enabled: true

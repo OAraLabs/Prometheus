@@ -98,8 +98,10 @@ from prometheus.computer.door import (
     IntegrationDown,
     NeedsConsent,
     PersonCheck,
+    PrivateTargetRefused,
     TaskBusy,
 )
+from prometheus.computer.privacy import PrivacyConfig, private_target_reason
 from prometheus.computer.loop import VERB_FOR_TOOL_NAME, ComputerUseLoop
 from prometheus.computer.types import (
     Observation,
@@ -148,10 +150,70 @@ APP_TEXT_CAP = 120
 #: under a remembered grant. Cua RFC 4268's risk tags, as data. A denylist on
 #: app text: a mitigation, not a control — Return and payload verbs ask
 #: regardless, because no label list can see what Return would activate.
+#: Includes NFKD-folded Latin-script equivalents (DE/FR/ES/IT/PT/NL/PL/TR/SV).
 HIGH_CONSEQUENCE: tuple[str, ...] = (
+    # English
     "send", "delete", "remove", "pay", "transfer", "purchase", "submit",
     "confirm", "sign",
+    # German (NFKD-folded)
+    "senden", "absenden", "loschen", "entfernen", "verwerfen", "kaufen",
+    "bezahlen", "veroffentlichen", "bestellen", "uberweisen", "uberschreiben",
+    "abmelden", "kundigen",
+    # French
+    "envoyer", "supprimer", "effacer", "acheter", "payer", "publier",
+    "deconnecter", "desabonner", "resilier",
+    # Spanish
+    "enviar", "eliminar", "borrar", "comprar", "pagar", "publicar",
+    # Italian
+    "invia", "elimina", "cancella", "acquista", "paga", "pubblica",
+    "disconnetti",
+    # Portuguese
+    "apagar", "excluir", "remover",
+    # Dutch
+    "verzenden", "verstuur", "verwijder", "kopen", "betalen", "opzeggen",
+    "uitloggen",
+    # Polish / Swedish / Turkish
+    "wyslij", "usun", "zaplac", "skicka", "radera", "gonder", "sil",
 )
+
+#: Non-Latin high-consequence button labels (Japanese, Chinese, Korean,
+#: Russian, Hebrew, Arabic) matched as substrings after NFKD + Cf/Mn/Cc strip.
+_HIGH_CONSEQUENCE_SCRIPTS: tuple[str, ...] = (
+    # Japanese
+    "送信", "削除", "購入", "支払", "注文", "ログアウト", "上書き", "保存しない",
+    # Chinese (Simplified & Traditional)
+    "发送", "發送", "傳送", "删除", "刪除", "购买", "購買", "付款",
+    "发布", "發佈", "退出登录", "登出",
+    # Korean
+    "보내기", "삭제", "구매", "결제", "게시", "주문", "로그아웃",
+    # Russian
+    "отправить", "удалить", "купить", "оплатить", "опубликовать", "заказать",
+    # Hebrew
+    "שלח", "מחק", "קנה", "שלם", "פרסם",
+    # Arabic
+    "إرسال", "حذف", "شراء", "دفع", "نشر",
+)
+
+#: Verbs a person may explicitly forbid in their goal ("don't send it",
+#: "without closing", "never delete"). Enforced in code regardless of chooser.
+_FORBIDDEN_GOAL_RE = re.compile(
+    r"\b(?:don['’]?t|do\s+not|never|without)\b"
+    r"(?:\s+[a-z0-9']+){0,2}?\s+"
+    r"(send|post|submit|publish|share|reply|tweet|repost|"
+    r"delete|delet|remove|remov|buy|purchase|purchas|order|pay|"
+    r"save|sav|clos|quit)[a-z]*\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_CANON: dict[str, str] = {
+    "delet": "delete",
+    "remov": "remove",
+    "purchas": "purchase",
+    "sav": "save",
+}
+_SEND_FAMILY_VERBS: frozenset[str] = frozenset({
+    "send", "post", "submit", "publish", "share", "reply", "tweet", "repost",
+})
+_ENTER_KEYS: frozenset[str] = frozenset({"return", "enter", "kp_enter"})
 
 _MENU_ROLES: frozenset[str] = frozenset({"menu", "menu item", "menu bar",
                                         "menubar", "menuitem"})
@@ -268,15 +330,7 @@ def _is_dialog_role(role: Any) -> bool:
     return r in _DIALOG_ROLES or "dialog" in r or "alert" in r
 
 
-def _words(text: str) -> list[str]:
-    """Tokenize app text for high-consequence denylist matching.
-
-    Runs NFKD first and drops Cf (zero-width/bidi/soft-hyphen), Mn (combining
-    marks, variation selectors, combining grapheme joiner), and non-whitespace
-    Cc control characters before lowercasing and splitting. Known boundary of
-    denylist normalization (see HIGH_CONSEQUENCE): cross-script homoglyphs
-    (e.g. Cyrillic 'е') and invisible Lo fillers are not folded here.
-    """
+def _clean_text(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text or "")
     cleaned_chars: list[str] = []
     for ch in decomposed:
@@ -286,7 +340,19 @@ def _words(text: str) -> list[str]:
         if cat == "Cc" and not ch.isspace():
             continue
         cleaned_chars.append(ch)
-    cleaned = "".join(cleaned_chars).lower()
+    return "".join(cleaned_chars).lower()
+
+
+def _words(text: str) -> list[str]:
+    """Tokenize app text for high-consequence denylist matching.
+
+    Runs NFKD first and drops Cf (zero-width/bidi/soft-hyphen), Mn (combining
+    marks, variation selectors, combining grapheme joiner), and non-whitespace
+    Cc control characters before lowercasing and splitting. Known boundary of
+    denylist normalization (see HIGH_CONSEQUENCE): cross-script homoglyphs
+    (e.g. Cyrillic 'е') and invisible Lo fillers are not folded here.
+    """
+    cleaned = _clean_text(text)
     return [w for w in re.split(r"[^a-z0-9]+", cleaned) if w]
 
 
@@ -296,6 +362,56 @@ def high_consequence(label: str) -> str | None:
         for risky in HIGH_CONSEQUENCE:
             if word.startswith(risky):
                 return risky
+    cleaned = _clean_text(label)
+    if cleaned:
+        for script_risky in _HIGH_CONSEQUENCE_SCRIPTS:
+            if _clean_text(script_risky) in cleaned:
+                return script_risky
+    return None
+
+
+def forbidden_verbs_for_goal(goal: str) -> tuple[str, ...]:
+    """Verbs the person explicitly forbade in *goal* (e.g. "don't send it")."""
+    cleaned = _clean_text(goal)
+    if not cleaned:
+        return ()
+    seen: list[str] = []
+    for match in _FORBIDDEN_GOAL_RE.finditer(cleaned):
+        raw_verb = match.group(1).lower()
+        verb = _FORBIDDEN_CANON.get(raw_verb, raw_verb)
+        if verb not in seen:
+            seen.append(verb)
+    return tuple(seen)
+
+
+def ruled_out_by_goal(
+    goal: str,
+    *,
+    verb: str | None,
+    label: str = "",
+    key: str = "",
+    dialog_labels: tuple[str, ...] = (),
+) -> str | None:
+    """Refusal reason if *goal* explicitly forbade this action, else None.
+
+    Enforced in code so the chooser cannot ignore "don't send it" /
+    "without closing" / "never delete". Also blocks Return/Enter when any
+    send/post/submit/publish/reply verb is forbidden.
+    """
+    verbs = forbidden_verbs_for_goal(goal)
+    if not verbs:
+        return None
+    texts = [t for t in (label, *dialog_labels) if t]
+    for fverb in verbs:
+        for text in texts:
+            for word in _words(text):
+                if word.startswith(fverb):
+                    pretty = "close" if fverb == "clos" else fverb
+                    return f"goal explicitly forbade '{pretty}' — refused"
+    if verb == "press_key" and normalise_key(key) in _ENTER_KEYS:
+        for fverb in verbs:
+            if fverb in _SEND_FAMILY_VERBS:
+                return f"goal explicitly forbade '{fverb}' (blocking Return) — refused"
     return None
 
 
@@ -482,6 +598,9 @@ class _SeeingDriver:
                 return el
         return None
 
+    def observation_for(self, arguments: Mapping[str, Any]) -> Observation | None:
+        return self._seen.get(str(arguments.get("snapshot_id") or ""))
+
     def dialog_labels_for(self, arguments: Mapping[str, Any]) -> tuple[str, ...]:
         """Labels of any enclosing dialog/alert ancestor (and its non-editable
         static-text descendants) for the target element in the remembered
@@ -588,6 +707,45 @@ class SessionConsent:
     def _stopped(self) -> bool:
         return self._task.stop_requested
 
+    def _private_window_reason(self, arguments: Mapping[str, Any]) -> str | None:
+        obs_fn = getattr(self._driver, "observation_for", None)
+        obs = obs_fn(arguments) if callable(obs_fn) else None
+        app_name = getattr(obs, "app", "") if obs is not None else getattr(self._task, "app", "")
+        title = getattr(obs, "window_title", "") if obs is not None else ""
+        names_fn = getattr(self._binding, "_app_names", None)
+        app_names = names_fn() if callable(names_fn) else ()
+        why = private_target_reason(
+            str(app_name or ""),
+            str(title or ""),
+            config=getattr(self._runner, "privacy", None),
+            app_names=app_names,
+        )
+        if why == "vault":
+            return "password-manager vault is in front — refused"
+        if why == "private":
+            return "window matches your private-app/site denylist — refused"
+        return None
+
+    def _ruled_out_reason(
+        self,
+        verb: str | None,
+        element: Any,
+        arguments: Mapping[str, Any],
+        fallback_label: str = "",
+    ) -> str | None:
+        goal = str(getattr(self._task, "goal", "") or "")
+        el_label = str(getattr(element, "label", "") or "") if element is not None else ""
+        label = el_label or fallback_label
+        dialog_labels_fn = getattr(self._driver, "dialog_labels_for", None)
+        dlabels = dialog_labels_fn(arguments) if callable(dialog_labels_fn) else ()
+        return ruled_out_by_goal(
+            goal,
+            verb=verb,
+            label=label,
+            key=str(arguments.get("key") or ""),
+            dialog_labels=tuple(dlabels),
+        )
+
     # ── approve: the loop's callback when the gate says APPROVE ─────────
 
     async def approve(self, tool_name: str, reason: str, *,
@@ -596,6 +754,12 @@ class SessionConsent:
             return False
         verb = VERB_FOR_TOOL_NAME.get(tool_name)
         element = self._driver.element_for(arguments)
+        if (priv := self._private_window_reason(arguments)) is not None:
+            self.fence_reason = priv
+            return False
+        if (ruled := self._ruled_out_reason(verb, element, arguments)) is not None:
+            self.fence_reason = ruled
+            return False
         extent = None
         try:
             if verb is not None:
@@ -692,8 +856,15 @@ class SessionConsent:
         arguments = candidate.arguments
         prompted = self._prompted == self._key(arguments)
         verb = VERB_FOR_TOOL_NAME.get(candidate.tool_name, "")
+        label = str(candidate.target_description or "")
+        element = self._driver.element_for(arguments)
+        if (priv := self._private_window_reason(arguments)) is not None:
+            self.fence_reason = priv
+            return False
+        if (ruled := self._ruled_out_reason(verb, element, arguments, label)) is not None:
+            self.fence_reason = ruled
+            return False
         if not prompted:
-            label = str(candidate.target_description or "")
             if verb in _ALWAYS_ASK_VERBS:
                 self.fence_reason = (f"{verb} always asks, and nothing asked "
                                      f"— refused")
@@ -704,7 +875,6 @@ class SessionConsent:
                                      f"asks, and a remembered grant cannot ask "
                                      f"— refused rather than let through")
                 return False
-            element = self._driver.element_for(arguments)
             if self._label_asks(element, arguments) or high_consequence(label):
                 self.fence_reason = (
                     f"{cap_app_text(label)} always asks, and a remembered "
@@ -733,6 +903,7 @@ class ComputerTaskRunner:
         people: PersonCheck,
         limits: TaskLimits | None = None,
         aliases: Mapping[str, list[str]] | None = None,
+        privacy: PrivacyConfig | None = None,
         chooser_factory: Callable[[], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
@@ -745,6 +916,7 @@ class ComputerTaskRunner:
         self.people = people
         self.limits = limits or TaskLimits()
         self.aliases = dict(aliases or {})
+        self.privacy = privacy or PrivacyConfig()
         self._chooser_factory = chooser_factory or RuleChooser
         self._clock = clock
         self._wall = wall
@@ -787,10 +959,39 @@ class ComputerTaskRunner:
         windows = await asyncio.to_thread(driver.list_windows, None, True)
         return list(apps), list(windows)
 
+    def _filter_private_discovery(
+        self, apps: list[AppRecord], windows: list[WindowRecord],
+    ) -> tuple[list[AppRecord], list[WindowRecord]]:
+        kept_apps: list[AppRecord] = []
+        blocked_pids: set[int] = set()
+        for app_rec in apps:
+            names = [app_rec.name]
+            if app_rec.bundle_id:
+                names.append(app_rec.bundle_id)
+            if app_rec.launch_path:
+                names.append(app_rec.launch_path)
+            if private_target_reason(
+                app_rec.name, config=self.privacy, app_names=names
+            ) is not None:
+                blocked_pids.add(app_rec.pid)
+                continue
+            kept_apps.append(app_rec)
+        kept_windows = [
+            w for w in windows
+            if w.pid not in blocked_pids
+            and private_target_reason(
+                getattr(w, "app_name", "") or "",
+                getattr(w, "title", "") or "",
+                config=self.privacy,
+            ) is None
+        ]
+        return kept_apps, kept_windows
+
     async def app_names(self) -> list[str]:
-        """Running apps with an on-screen window — names only."""
+        """Running apps with an on-screen window — names only (private/vault apps excluded)."""
         driver = await self._driver()
         apps, windows = await self._discover(driver)
+        apps, windows = self._filter_private_discovery(apps, windows)
         res = resolve_app("", apps, windows, self.aliases)
         return list(res.options)
 
@@ -800,7 +1001,8 @@ class ComputerTaskRunner:
         if phrase:
             return resolve_app(phrase, apps, windows, self.aliases)
         # No app named: the one running app with a window is the proposal;
-        # several (or none) is a question.
+        # several (or none) is a question. Never propose a vault/private app.
+        apps, windows = self._filter_private_discovery(apps, windows)
         res = resolve_app("", apps, windows, self.aliases)
         if len(res.options) == 1:
             return resolve_app(res.options[0], apps, windows, self.aliases)
@@ -833,6 +1035,21 @@ class ComputerTaskRunner:
         if res.status != RESOLVED or res.app is None:
             raise NeedsConsent(res.question or "Pick an app that is running.",
                                options=res.options)
+        identity = AppIdentity.of(res.app, res.window)
+        why_private = private_target_reason(
+            res.app.name,
+            getattr(res.window, "title", "") if res.window is not None else "",
+            config=self.privacy,
+            app_names=identity.names,
+        )
+        if why_private == "vault":
+            raise PrivateTargetRefused(
+                "Password managers and vaults cannot be bound to computer use."
+            )
+        if why_private == "private":
+            raise PrivateTargetRefused(
+                "This app or window is on your computer_use.privacy denylist."
+            )
         target = self._target()
         now = self._wall()
         binding = Binding(
@@ -840,7 +1057,7 @@ class ComputerTaskRunner:
             target=target, app=res.app.name, scope=scope,
             set_by={"surface": surface, "by": by.label},
             created_at=now, expires_at=now + MAX_BINDING_SECONDS,
-            identity=AppIdentity.of(res.app, res.window))
+            identity=identity)
         self._bindings[session_id] = binding
         self._audit_note(by, f"computer binding {binding.binding_id} on: "
                              f"{binding.app} ({scope}) for {session_id}")
@@ -912,6 +1129,21 @@ class ComputerTaskRunner:
         if res.status != RESOLVED or res.app is None:
             raise NeedsConsent(res.question or f"{binding.app} is not on screen.",
                                options=res.options)
+        start_identity = AppIdentity.of(res.app, res.window)
+        why_private = private_target_reason(
+            res.app.name,
+            getattr(res.window, "title", "") if res.window is not None else "",
+            config=self.privacy,
+            app_names=start_identity.names,
+        )
+        if why_private == "vault":
+            raise PrivateTargetRefused(
+                "Password managers and vaults cannot be controlled by computer use."
+            )
+        if why_private == "private":
+            raise PrivateTargetRefused(
+                "The active window matches your computer_use.privacy denylist."
+            )
         # Again after the last await: a pause that landed during the awaits above found nothing to stop, and
         # nothing yields between here and the task being listed, where the pause's sweep will find it.
         _refuse_while_paused()
@@ -1024,6 +1256,20 @@ class ComputerTaskRunner:
                 if window is None:
                     outcome, reason = "failed", ("the app's window is gone — "
                                                  "nothing else is used instead")
+                    break
+                win_private = private_target_reason(
+                    task.app,
+                    getattr(window, "title", "") or "",
+                    config=self.privacy,
+                    app_names=binding._app_names(),
+                )
+                if win_private is not None:
+                    outcome = "refused"
+                    reason = (
+                        "password-manager vault is in front — refused"
+                        if win_private == "vault"
+                        else "window matches your private-app/site denylist — refused"
+                    )
                     break
                 consent.begin_step()
                 consent.dispatching = False
@@ -1165,7 +1411,7 @@ class ComputerTaskRunner:
                 duration_ms=int((self._clock() - started) * 1000),
                 reason=consent.fence_reason or result.reason,
                 capture=capture, capture_app_names=capture_app_names,
-                thumbnail_skip=thumbnail_skip)
+                thumbnail_skip=thumbnail_skip, privacy=self.privacy)
         except Exception:  # noqa: BLE001 - the log never ends a task
             logger.debug("action log step failed", exc_info=True)
 

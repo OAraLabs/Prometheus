@@ -969,6 +969,7 @@ class NocaDriverAdapter:
             return WindowCapture(
                 target=target, app=app, pid=clean_pid, window_id=clean_wid,
                 app_name=info.app_name or None,
+            window_title=info.title or "",
                 degraded=True,
             )
 
@@ -1017,6 +1018,7 @@ class NocaDriverAdapter:
                 pid=clean_pid,
                 window_id=clean_wid,
                 app_name=info.app_name or None,
+            window_title=info.title or "",
                 degraded=missing_evidence,
                 truncated=True if (truncated or counts_truncated) else False,
             )
@@ -1047,6 +1049,7 @@ class NocaDriverAdapter:
                 pid=clean_pid,
                 window_id=clean_wid,
                 app_name=info.app_name or None,
+            window_title=info.title or "",
                 roles=tuple(roles),
                 unnamed_text_fields=unnamed_text_fields,
                 degraded=False,
@@ -1106,6 +1109,7 @@ class NocaDriverAdapter:
             pid=clean_pid,
             window_id=clean_wid,
             app_name=info.app_name or None,
+            window_title=info.title or "",
             roles=tuple(roles),
             unnamed_text_fields=unnamed_text_fields,
             degraded=False,

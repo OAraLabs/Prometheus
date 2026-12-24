@@ -204,6 +204,9 @@ class WindowCapture:
     #: The driver's report of which app owns this window right now. None means
     #: it could not say, which fails closed — see thumbnails.decide_capture.
     app_name: str | None = None
+    #: Optional window title at capture time (used only for the local vault /
+    #: private-site privacy floor, never sent on the wire).
+    window_title: str = ""
     #: Every node the walk returned, INCLUDING tokenless ones. The password
     #: check reads the whole walk: a password field is exactly the kind of node
     #: a filter drops from the clickable set.

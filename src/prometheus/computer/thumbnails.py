@@ -76,6 +76,9 @@ SKIP_REASONS = frozenset({
     "frame_invalid",
     # Over the 256 KB floor. Skipped whole — never sent in pieces.
     "too_large",
+    # The window belongs to a hardcoded password-manager vault or an
+    # operator-excluded private app/site (even with no password input on screen).
+    "private_target",
     # No eligible device is connected, so nothing is captured at all. The
     # picture exists only to be watched.
     "no_viewer",
@@ -191,6 +194,7 @@ def frame_valid(capture: Any) -> bool:
 
 def decide_capture(
     capture: Any, *, app_names: Any, max_bytes: int = MAX_THUMBNAIL_BYTES,
+    privacy: Any = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Apply every post-capture rule to one ``WindowCapture``.
 
@@ -230,6 +234,17 @@ def decide_capture(
     # evidence, as everywhere else in this file.
     if reported is None or reported not in names:
         return "window_changed", None
+    from prometheus.computer.privacy import private_target_reason
+
+    raw_reported = getattr(capture, "app_name", None)
+    raw_title = getattr(capture, "window_title", "") or ""
+    if private_target_reason(
+        raw_reported if isinstance(raw_reported, str) else "",
+        str(raw_title),
+        config=privacy,
+        app_names=app_names or (),
+    ) is not None:
+        return "private_target", None
     if not walk_is_positive_evidence(capture):
         return "incomplete_walk", None
     if (walk_hides_a_password(getattr(capture, "roles", None))
