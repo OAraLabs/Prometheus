@@ -81,15 +81,32 @@ _PROGRESS_ROLES: frozenset[str] = frozenset({
 })
 
 # Standalone hardcoded password-manager vault floor (matches NFKD-folded text).
-_VAULT_RE = re.compile(
+# Will be replaced with prometheus.computer.privacy once #1119 lands on main.
+_VAULT_APP_RE = re.compile(
     r"(?:1password|agilebits|bitwarden|vaultwarden|lastpass|dashlane|"
     r"nordpass|keepass(?:xc)?|keepersecurity|keeper\s+password|enpass|"
     r"roboform|strongbox|proton(?:\s+|\.)?pass|keychain\s+access|"
     r"com\.apple\.passwords|passwords\s+and\s+keys|icloud\s+passwords|"
-    r"seahorse|kwalletmanager|gnome-keyring|"
-    r"password\s+manager|logins\s*(?:&|and)\s*passwords|"
-    r"chrome://password-manager|about:logins|"
-    r"vault\.bitwarden\.|passwords\.google\.com|pass\.proton\.me)",
+    r"seahorse|kwalletmanager|gnome-keyring)",
+    re.IGNORECASE,
+)
+_BROWSER_SUFFIX = r"(?:google\s+chrome|chromium|brave|microsoft\s+edge|edge|safari|mozilla\s+firefox|firefox|vivaldi|opera|arc)"
+_VAULT_TITLE_RE = re.compile(
+    r"^(?:"
+    rf"(?:google\s+)?password\s+manager(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
+    r"(?:logins\s*(?:&|and)\s*passwords|passwords)\s*[-—–|]\s*(?:mozilla\s+)?firefox$|"
+    rf"icloud\s+passwords(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
+    r"(?:bitwarden(?:\s+web)?\s+vault|vaultwarden(?:\s+web)?|(?:my\s+)?vault\s*[-—–|]\s*bitwarden)(?:\s*[-—–|].*)?$|"
+    r"(?:all\s+items|favorites|vaults?|my\s+vault)\s*[-—–|]\s*1password(?:\s*[-—–|].*)?$|"
+    rf"1password(?:\s+(?:web|vault))?(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
+    rf"proton(?:\s+|\.)?pass(?:\s*[-—–|]\s*(?:{_BROWSER_SUFFIX}|vault))?$|"
+    r"(?:dashlane(?:\s+web)?\s+vault|(?:my\s+)?vault\s*[-—–|]\s*lastpass|lastpass\s+vault|nordpass\s+vault|keeper\s+(?:web\s+)?vault)(?:\s*[-—–|].*)?$"
+    r")",
+    re.IGNORECASE,
+)
+_VAULT_URL_RE = re.compile(
+    r"(?:chrome://password-manager|about:logins|vault\.bitwarden\.|"
+    r"passwords\.google\.com|pass\.proton\.me|app\.dashlane\.com|icloud\.com/passwords)",
     re.IGNORECASE,
 )
 
@@ -108,8 +125,9 @@ def _strip_controls(text: str) -> str:
 
 
 def _fold_words(text: str) -> str:
-    cleaned = _strip_controls(text).lower()
-    return " ".join(re.findall(r"[a-z0-9]+", cleaned))
+    """Extract Unicode word tokens (supports Latin, Cyrillic, CJK, Arabic, etc.)."""
+    cleaned = _strip_controls(text).casefold()
+    return " ".join(re.findall(r"[^\W_]+", cleaned))
 
 
 def _cap(text: str, limit: int = 80) -> str:
@@ -124,10 +142,13 @@ def _is_vault_or_private(
     privacy: Any = None,
     app_names: tuple[str, ...] = (),
 ) -> bool:
-    for candidate in (app_name, title, *app_names):
+    for candidate in (app_name, *app_names):
         folded = _strip_controls(candidate).lower()
-        if folded and _VAULT_RE.search(folded):
+        if folded and _VAULT_APP_RE.search(folded):
             return True
+    folded_title = _strip_controls(title).lower()
+    if folded_title and (_VAULT_TITLE_RE.search(folded_title) or _VAULT_URL_RE.search(folded_title)):
+        return True
     if privacy is not None and importlib.util.find_spec("prometheus.computer.privacy") is not None:
         try:
             from prometheus.computer.privacy import private_target_reason
@@ -162,12 +183,39 @@ def _role_is_progress(role: str) -> bool:
     return low in _PROGRESS_ROLES or "progress" in low
 
 
-def _parse_percent(text: str) -> int | None:
-    m = re.search(r"(\d{1,3})\s*%", text or "")
-    if m:
-        val = int(m.group(1))
-        if 0 <= val <= 100:
-            return val
+def _parse_percent(raw: Any) -> int | None:
+    """Parse progress percentage from '%' strings, 0..1 fractions ('1.0'), or 0..100 numbers ('100')."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
+        if 0.0 <= raw <= 1.0:
+            return int(round(raw * 100.0))
+        if 0.0 <= raw <= 100.0:
+            return int(round(raw))
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= 100 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    m_pct = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", text)
+    if m_pct:
+        val = float(m_pct.group(1))
+        if 0.0 <= val <= 100.0:
+            return int(round(val))
+        return None
+    m_num = re.fullmatch(r"(\d+(?:\.\d+)?)", text)
+    if m_num:
+        num_str = m_num.group(1)
+        val = float(num_str)
+        if not math.isfinite(val):
+            return None
+        if "." in num_str and 0.0 <= val <= 1.0:
+            return int(round(val * 100.0))
+        if 0.0 <= val <= 100.0:
+            return int(round(val))
     return None
 
 
@@ -231,8 +279,10 @@ def _progress_bars(obs: Any) -> list[tuple[int, int | None]]:
         if not _role_is_progress(role):
             continue
         seen.add(idx)
-        label = str(getattr(node, "label", "") or "")
-        out.append((idx, _parse_percent(label)))
+        pct = _parse_percent(getattr(node, "value", None))
+        if pct is None:
+            pct = _parse_percent(getattr(node, "label", ""))
+        out.append((idx, pct))
     return out
 
 

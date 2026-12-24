@@ -324,3 +324,146 @@ async def test_watch_review1_rebind_d19_password_degraded_and_nan(tmp_path, monk
     await asyncio.wait_for(bw._task, timeout=5.0)
     assert bw.status == "happened"
     assert bw.polls == 3  # poll 1 was 60%, poll 2 & 3 were 100%
+
+
+# ── Review #2 tests: value progress parsing, Unicode words, and HTTP REST ──
+
+def test_review2_unicode_words_and_value_progress_parsing():
+    # Japanese phrase works (not dropped by ASCII-only regex)
+    jp_obs = _obs("s-jp", Element(0, "t0", "label", "ビルド完了"))
+    assert observation_contains_phrase(jp_obs, "ビルド完了") is True
+    assert observation_contains_phrase(jp_obs, "失敗") is False
+
+    # Russian "Сборка 100" must NOT match English "Error 100"
+    ru_obs = _obs("s-ru", Element(0, "t0", "label", "Сборка 100"))
+    assert observation_contains_phrase(ru_obs, "Сборка 100") is True
+    assert observation_contains_phrase(ru_obs, "Error 100") is False
+
+    # Progress bar value parsing: 0..1 float ("1.0", "0.5"), 0..100 ("100"), and "%"
+    assert watch_mod._parse_percent("1.0") == 100
+    assert watch_mod._parse_percent("0.5") == 50
+    assert watch_mod._parse_percent("0.0") == 0
+    assert watch_mod._parse_percent("100") == 100
+    assert watch_mod._parse_percent("45") == 45
+    assert watch_mod._parse_percent("75%") == 75
+    assert watch_mod._parse_percent(1.0) == 100
+    assert watch_mod._parse_percent(0.25) == 25
+    assert watch_mod._parse_percent(100) == 100
+
+
+@pytest.mark.asyncio
+async def test_review2_progress_bar_reads_element_value_1_0(tmp_path, monkeypatch):
+    monkeypatch.setattr(watch_mod, "MIN_POLL_INTERVAL_S", 0.01)
+    driver = FixtureDriver(
+        [
+            _obs("s0", Element(0, "t0", "progress bar", label="Export", value="0.4")),
+            _obs("s1", Element(0, "t1", "progress bar", label="Export", value="1.0")),
+            _obs("s2", Element(0, "t2", "progress bar", label="Export", value="1.0")),
+        ],
+        apps=[AppRecord(pid=PID, name=APP)],
+        windows=[WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Export", z_index=1)],
+    )
+    rig = _rig(tmp_path, [], driver=driver)
+    await rig.runner.bind(SESSION, APP, scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    mgr = WatchManager(rig.runner)
+    w = await mgr.start(WatchSpec(session_id=SESSION, progress=True, poll_interval_s=0.01), by=PERSON)
+    assert w._task is not None
+    await asyncio.wait_for(w._task, timeout=5.0)
+    assert w.status == "happened"
+    assert "100%" in w.detail
+
+
+def test_review2_http_watch_routes_auth_pause_isolation_and_cancel(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from prometheus.config.device_store import DeviceStore
+    from prometheus.engine import pause as _pause
+    from prometheus.web.server import create_app
+
+    prev_pause = _pause.installed()
+    local_pause = _pause.PauseState(tmp_path / "pause.json")
+    _pause.install(local_pause)
+    try:
+        token = "watch-global-test-token"
+        monkeypatch.setenv("PROMETHEUS_API_TOKEN", token)
+        store = DeviceStore(tmp_path / "devices.db")
+        driver = FixtureDriver(
+            [_obs(f"s{i}", Element(0, f"t{i}", "label", "Idle")) for i in range(40)],
+            apps=[AppRecord(pid=PID, name=APP)],
+            windows=[WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Work", z_index=1)],
+        )
+        rig = _rig(tmp_path, [], driver=driver, device_store=store)
+        app = create_app({}, device_store=store, computer_runner=rig.runner)
+
+        phone_a = store.mint("Phone A", "ios")
+        store.set_computer(phone_a["id"], True, by="telegram:456")
+        phone_b = store.mint("Phone B", "ios")
+        store.set_computer(phone_b["id"], True, by="telegram:456")
+        unmarked = store.mint("Unmarked Tablet", "other")
+
+        h_global = {"Authorization": f"Bearer {token}"}
+        h_a = {"Authorization": f"Bearer {phone_a['token']}"}
+        h_b = {"Authorization": f"Bearer {phone_b['token']}"}
+        h_unmarked = {"Authorization": f"Bearer {unmarked['token']}"}
+
+        with TestClient(app) as client:
+            # Create sessions owned by phone_a and phone_b
+            sa = client.post("/api/sessions", json={}, headers=h_a).json()["session_id"]
+            sb = client.post("/api/sessions", json={}, headers=h_b).json()["session_id"]
+
+            # 1. Global API token -> 401 not_a_person
+            r_global = client.post("/api/computer/watches", json={"session_id": sa, "shows": "Done"}, headers=h_global)
+            assert r_global.status_code == 401, r_global.text
+
+            # 2. Unmarked scoped device -> 403 operator_only
+            r_unmarked = client.post("/api/computer/watches", json={"session_id": sa, "shows": "Done"}, headers=h_unmarked)
+            assert r_unmarked.status_code == 403, r_unmarked.text
+
+            # 3. Marked device on unbound session -> 409 needs_app
+            r_unbound = client.post("/api/computer/watches", json={"session_id": sa, "shows": "Done"}, headers=h_a)
+            assert r_unbound.status_code == 409, r_unbound.text
+
+            # 4. Bind app for session A, then test bad inputs -> 400
+            r_bind = client.put(f"/api/sessions/{sa}/computer", json={"app": APP}, headers=h_a)
+            assert r_bind.status_code == 200, r_bind.text
+            r_bad = client.post(
+                "/api/computer/watches",
+                json={"session_id": sa, "shows": "A", "gone": "B"},
+                headers=h_a,
+            )
+            assert r_bad.status_code == 400, r_bad.text
+
+            # 5. Paused daemon -> 423 refused
+            local_pause.pause(by="test", reason="testing")
+            r_paused = client.post("/api/computer/watches", json={"session_id": sa, "shows": "Done"}, headers=h_a)
+            assert r_paused.status_code == 423, r_paused.text
+            local_pause.resume(by="test")
+
+            # 6. Start watch for session A -> 202
+            r_start = client.post(
+                "/api/computer/watches",
+                json={"session_id": sa, "shows": "Build Succeeded", "poll_interval_s": 10},
+                headers=h_a,
+            )
+            assert r_start.status_code == 202, r_start.text
+            watch_id = r_start.json()["watch_id"]
+            assert r_start.json()["status"] == "watching"
+
+            # 7. Session A sees its watch; Session B does NOT see Session A's watch
+            list_a = client.get("/api/computer/watches", headers=h_a)
+            assert list_a.status_code == 200
+            assert any(w["watch_id"] == watch_id for w in list_a.json()["watches"])
+
+            list_b = client.get("/api/computer/watches", headers=h_b)
+            assert list_b.status_code == 200
+            assert list_b.json()["watches"] == []
+            del sb
+
+            # 8. Cancel watch via DELETE -> 200 cancelled=True (allowed for any valid token)
+            r_del = client.delete(f"/api/computer/watches/{watch_id}", headers=h_global)
+            assert r_del.status_code == 200, r_del.text
+            assert r_del.json()["cancelled"] is True
+            assert client.delete("/api/computer/watches/no-such-id", headers=h_global).status_code == 404
+    finally:
+        _pause.install(prev_pause)
