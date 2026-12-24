@@ -68,6 +68,7 @@ COMPUTER_FRAME_KINDS = (
     "computer_step",
     "computer_task_ended",
     "computer_stream_error",
+    "computer_watch_update",
 )
 
 SOURCE = "computer"
@@ -553,3 +554,17 @@ class ComputerLiveStream:
             })
         self._seq.pop(task.task_id, None)
         self._prune(task.session_id)
+
+    async def watch_update(self, watch: Any) -> None:
+        """Emit a content-free update for a passive read-only WindowWatch."""
+        await self._emit("computer_watch_update", {
+            "watch_id": str(getattr(watch, "watch_id", "")),
+            "session_id": str(getattr(watch, "session_id", "")),
+            "target": str(getattr(watch, "target", "")),
+            "app": str(getattr(watch, "app", "")),
+            "what": _cap(getattr(watch, "what", ""), 120),
+            "mode": str(getattr(watch, "mode", "")),
+            "status": str(getattr(watch, "status", "")),
+            "detail": _cap(getattr(watch, "detail", ""), _REASON_CAP),
+            "polls": int(getattr(watch, "polls", 0) or 0),
+        })

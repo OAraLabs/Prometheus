@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 207 paths
+## Daemon app — 209 paths
 
 | Path | Methods |
 |---|---|
@@ -76,6 +76,8 @@ one is the explanation.
 | `/api/computer/tasks` | POST |
 | `/api/computer/tasks/{task_id}` | GET |
 | `/api/computer/tasks/{task_id}/stop` | POST |
+| `/api/computer/watches` | GET, POST |
+| `/api/computer/watches/{watch_id}` | DELETE |
 | `/api/config` | GET |
 | `/api/cron` | GET, POST |
 | `/api/cron/{name}` | DELETE, PUT |
