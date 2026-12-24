@@ -427,10 +427,13 @@ def test_spend_ledger_persists_across_restart_and_blocks_next_run(
     )
 
     db_path = default_spend_ledger_path()
-    # Bare read creates nothing on disk
-    fresh_empty = BotSpendLedger(db_path=db_path)
+    # Bare read creates nothing on disk. (The default ledger may already exist: the routine
+    # scheduler saves each routine's watermark as soon as it starts.)
+    fresh_path = tmp_path / "fresh" / "bot_spend_ledger.db"
+    fresh_empty = BotSpendLedger(db_path=fresh_path)
     assert fresh_empty.spent_today("budgetbot") == 0.0
-    assert not db_path.exists()
+    assert not fresh_path.exists()
+    assert BotSpendLedger(db_path=db_path).spent_today("budgetbot") == 0.0
 
     # Run once with real token counts on claude-sonnet-4-6 ($3/1M in, $15/1M out):
     # 10,000 in ($0.03) + 2,000 out ($0.03) = $0.06 > $0.05 daily cap.

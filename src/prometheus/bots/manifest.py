@@ -207,6 +207,15 @@ class BotModelSpec:
     base_url: str | None = None
 
 
+MISSED_POLICIES: frozenset[str] = frozenset({"skip", "run_once"})
+#: ``run_once``: a routine missed while the machine slept or the daemon was off runs once when it
+#: comes back, if the missed slot is within ``missed_window_hours`` (what routines did before this
+#: setting existed, while the daemon stayed up). ``skip`` waits for the next slot instead.
+DEFAULT_MISSED_POLICY: str = "run_once"
+DEFAULT_MISSED_WINDOW_HOURS: int = 6
+MAX_MISSED_WINDOW_HOURS: int = 72
+
+
 @dataclass(frozen=True)
 class BotRoutineSpec:
     """One scheduled routine belonging to a bot."""
@@ -215,6 +224,8 @@ class BotRoutineSpec:
     schedule: str
     prompt: str
     enabled: bool = True
+    missed_policy: str = DEFAULT_MISSED_POLICY
+    missed_window_hours: int = DEFAULT_MISSED_WINDOW_HOURS
 
 
 TriggerKind = Literal["webhook", "channel"]
@@ -1112,12 +1123,36 @@ def _parse_routines(raw: Any) -> tuple[BotRoutineSpec, ...]:
             raise BotManifestError(f"routines[{i}].prompt must be a non-empty string")
         if not isinstance(enabled, bool):
             raise BotManifestError(f"routines[{i}].enabled must be a boolean")
+        raw_missed = item.get("missed_policy", DEFAULT_MISSED_POLICY)
+        if raw_missed is None:
+            missed_policy = DEFAULT_MISSED_POLICY
+        elif isinstance(raw_missed, str) and raw_missed.strip().lower() in MISSED_POLICIES:
+            missed_policy = raw_missed.strip().lower()
+        else:
+            raise BotManifestError(
+                f"routines[{i}].missed_policy must be one of {sorted(MISSED_POLICIES)}, got {raw_missed!r}"
+            )
+        raw_window = item.get("missed_window_hours", DEFAULT_MISSED_WINDOW_HOURS)
+        if raw_window is None:
+            missed_window_hours = DEFAULT_MISSED_WINDOW_HOURS
+        elif (
+            isinstance(raw_window, int)
+            and not isinstance(raw_window, bool)
+            and 1 <= raw_window <= MAX_MISSED_WINDOW_HOURS
+        ):
+            missed_window_hours = raw_window
+        else:
+            raise BotManifestError(
+                f"routines[{i}].missed_window_hours must be an integer between 1 and {MAX_MISSED_WINDOW_HOURS}, got {raw_window!r}"
+            )
         out.append(
             BotRoutineSpec(
                 id=rid,
                 schedule=schedule.strip(),
                 prompt=prompt.strip(),
                 enabled=enabled,
+                missed_policy=missed_policy,
+                missed_window_hours=missed_window_hours,
             )
         )
     return tuple(out)
@@ -1632,6 +1667,17 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
                 "schedule": r.schedule,
                 "prompt": r.prompt,
                 "enabled": r.enabled,
+                **(
+                    {
+                        "missed_policy": r.missed_policy,
+                        "missed_window_hours": r.missed_window_hours,
+                    }
+                    # Anything but the default is written out, so an owner's "skip" is explicit in
+                    # the YAML and never changes if the default does.
+                    if r.missed_policy != DEFAULT_MISSED_POLICY
+                    or r.missed_window_hours != DEFAULT_MISSED_WINDOW_HOURS
+                    else {}
+                ),
             }
             for r in manifest.routines
         ]
