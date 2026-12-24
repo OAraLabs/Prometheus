@@ -102,7 +102,11 @@ from prometheus.computer.door import (
     PrivateTargetRefused,
     TaskBusy,
 )
-from prometheus.computer.privacy import PrivacyConfig, private_target_reason
+from prometheus.computer.privacy import (
+    PrivacyConfig,
+    extract_browser_url,
+    private_target_reason,
+)
 from prometheus.computer.loop import VERB_FOR_TOOL_NAME, ComputerUseLoop
 from prometheus.computer.types import (
     Observation,
@@ -237,7 +241,24 @@ _FORBIDDEN_CLAUSE_RE = re.compile(
 _FORBIDDEN_CLAUSE_STOP: frozenset[str] = frozenset({
     "but", "instead", "just", "only", "then", "however",
 })
-_ENTER_KEYS: frozenset[str] = frozenset({"return", "enter", "kp_enter"})
+#: Idioms that use a negative word as an encouraging/positive request rather
+#: than forbidding the verb that follows ("don't forget to send it",
+#: "don't hesitate to reply", "don't stop until you submit", "why don't you send").
+_POSITIVE_NEGATION_IDIOM_RE = re.compile(
+    r"\b(?:"
+    r"(?:don['’]?t|do\s+not)\s+(?:forget|hesitate)\s+to\b|"
+    r"(?:don['’]?t|do\s+not)\s+stop\s+until\b|"
+    r"why\s+(?:don['’]?t|do\s+not)\s+(?:you|we)\b"
+    r")",
+    re.IGNORECASE,
+)
+#: Double-negation idiom ("don't close/quit/leave/exit ... without saving")
+#: where "without saving" means DO save rather than forbidding save.
+_DOUBLE_NEGATION_WITHOUT_SAVE_RE = re.compile(
+    r"\b(?:don['’]?t|do\s+not|never)\b[^,.;\n!?]{0,40}\b(?:close|closing|quit|quitting|leave|leaving|exit|exiting)\b"
+    r"[^,.;\n!?]{0,40}\bwithout\s+saving\b",
+    re.IGNORECASE,
+)
 _DELETE_KEYS: frozenset[str] = frozenset({"delete", "backspace", "kp_delete"})
 
 _MENU_ROLES: frozenset[str] = frozenset({"menu", "menu item", "menu bar",
@@ -406,17 +427,25 @@ def forbidden_verbs_for_goal(goal: str) -> tuple[str, ...]:
     """Verbs the person explicitly forbade in *goal* (e.g. "don't send it").
 
     Handles quoted/hyphenated targets ('don't click "Send"', 'don't re-send'),
-    'not to <verb>', and compound lists ('without saving or closing'), while
-    stopping at positive contrast boundaries ('but', 'instead', 'just').
+    'not to <verb>', and compound/comma-separated clauses while skipping common
+    positive idioms ('don't forget to send', 'don't hesitate to reply',
+    'don't stop until you submit', 'why don't you send', and double-negation
+    'don't close ... without saving').
     """
     cleaned = _clean_text(goal)
     if not cleaned:
         return ()
+    # Strip double-negation "without saving" inside "don't close ... without saving"
+    # so "close" remains forbidden while "save" is NOT falsely flagged.
+    cleaned = _DOUBLE_NEGATION_WITHOUT_SAVE_RE.sub(
+        lambda m: re.sub(r"\bwithout\s+saving\b", "", m.group(0), flags=re.IGNORECASE),
+        cleaned,
+    )
+    # Neutralize encouraging/positive idioms so they don't trigger a false negation.
+    cleaned = _POSITIVE_NEGATION_IDIOM_RE.sub(" ", cleaned)
     seen: list[str] = []
     for match in _FORBIDDEN_CLAUSE_RE.finditer(cleaned):
-        # Stop before commas or positive contrast connectors; tokenize keeping
-        # hyphenated parts split so "auto-save" / "re-send" yield "save" / "send".
-        tail = match.group(1).split(",", 1)[0]
+        tail = match.group(1)
         tokens = [w for w in re.split(r"[^a-z0-9]+", tail) if w]
         for idx, tok in enumerate(tokens):
             if idx >= 8 or tok in _FORBIDDEN_CLAUSE_STOP:
@@ -436,13 +465,12 @@ def ruled_out_by_goal(
     menu_path: tuple[str, ...] = (),
     dialog_labels: tuple[str, ...] = (),
 ) -> str | None:
-    """Refusal reason if *goal* explicitly forbade this action, else None.
+    """Reason string if *goal* appears to forbid this action, else None.
 
-    Enforced in code so the chooser cannot ignore "don't send it" /
-    "without closing" / "never delete". Also blocks Return/Enter (which can
-    activate any focused/default confirmation button) whenever any action verb
-    is forbidden, blocks Delete/Backspace when delete/remove is forbidden, and
-    inspects invoke_menu paths.
+    Treated like ``_label_asks``: forces an explicit approval prompt showing
+    this reason (so a person can still confirm if the goal was misread), and
+    refuses under a remembered grant where nothing can ask. Return/Enter is
+    NOT blocked here because Return already always prompts via ``BINDING_KEYS``.
     """
     verbs = forbidden_verbs_for_goal(goal)
     if not verbs:
@@ -453,14 +481,11 @@ def ruled_out_by_goal(
             for word in _words(text):
                 if word.startswith(fverb):
                     pretty = "close" if fverb == "clos" else fverb
-                    return f"goal explicitly forbade '{pretty}' — refused"
+                    return f"goal appears to forbid '{pretty}'"
     if verb == "press_key":
         norm_key = normalise_key(key)
-        if norm_key in _ENTER_KEYS:
-            pretty = "close" if verbs[0] == "clos" else verbs[0]
-            return f"goal explicitly forbade '{pretty}' (blocking Return) — refused"
         if norm_key in _DELETE_KEYS and ("delete" in verbs or "remove" in verbs):
-            return f"goal explicitly forbade 'delete' (blocking {key}) — refused"
+            return f"goal appears to forbid 'delete' (key {key})"
     return None
 
 
@@ -761,11 +786,13 @@ class SessionConsent:
         obs = obs_fn(arguments) if callable(obs_fn) else None
         app_name = getattr(obs, "app", "") if obs is not None else getattr(self._task, "app", "")
         title = getattr(obs, "window_title", "") if obs is not None else ""
+        obs_url = extract_browser_url(obs) if obs is not None else ""
         names_fn = getattr(self._binding, "_app_names", None)
         app_names = names_fn() if callable(names_fn) else ()
         why = private_target_reason(
             str(app_name or ""),
             str(title or ""),
+            obs_url,
             config=getattr(self._runner, "privacy", None),
             app_names=app_names,
         )
@@ -813,9 +840,7 @@ class SessionConsent:
         if (priv := self._private_window_reason(arguments)) is not None:
             self.fence_reason = priv
             return False
-        if (ruled := self._ruled_out_reason(verb, element, arguments)) is not None:
-            self.fence_reason = ruled
-            return False
+        ruled = self._ruled_out_reason(verb, element, arguments)
         extent = None
         try:
             if verb is not None:
@@ -828,7 +853,8 @@ class SessionConsent:
 
         if (extent is not None and verb not in _ALWAYS_ASK_VERBS
                 and self._binding.covers(extent, arguments)
-                and not self._label_asks(element, arguments)):
+                and not self._label_asks(element, arguments)
+                and ruled is None):
             self._runner._audit_binding(tool_name, self._binding, extent)
             self.consent = "binding"
             return True
@@ -845,6 +871,8 @@ class SessionConsent:
             risky_dialog = self._risky_dialog_label(arguments)
             if risky_dialog:
                 what = f"{what} (in dialog {cap_app_text(risky_dialog)!r})"
+        if ruled is not None:
+            what = f"{what} ({ruled})"
         description = f"{what} — {reason}" if reason else what
         shown = {k: arguments[k] for k in ("text", "key") if k in arguments}
         started = self._runner._clock()
@@ -875,29 +903,34 @@ class SessionConsent:
             return False
         # Re-check live window title after approval wait so a browser tab flip
         # to a vault or private site during the prompt wait never slips through.
+        # Fail closed on missing window or lookup error: mark stale_approval so
+        # the loop re-observes and asks again rather than acting unverified.
         pid = arguments.get("pid")
         raw_drv = getattr(self._driver, "_driver", None)
         if isinstance(pid, int) and raw_drv is not None and callable(getattr(raw_drv, "list_windows", None)):
             try:
                 live_win = await asyncio.to_thread(resolve_window, raw_drv, pid)
-                if live_win is not None:
-                    names_fn = getattr(self._binding, "_app_names", None)
-                    app_names = names_fn() if callable(names_fn) else ()
-                    why_now = private_target_reason(
-                        getattr(live_win, "app_name", "") or self._task.app,
-                        getattr(live_win, "title", "") or "",
-                        config=getattr(self._runner, "privacy", None),
-                        app_names=app_names,
-                    )
-                    if why_now is not None:
-                        self.fence_reason = (
-                            "password-manager vault is in front — refused"
-                            if why_now == "vault"
-                            else "window matches your private-app/site denylist — refused"
-                        )
-                        return False
-            except Exception:  # noqa: BLE001 - best-effort live re-check
-                pass
+            except Exception:  # noqa: BLE001 - cannot verify window; look again
+                self.stale_approval = True
+                return False
+            if live_win is None:
+                self.stale_approval = True
+                return False
+            names_fn = getattr(self._binding, "_app_names", None)
+            app_names = names_fn() if callable(names_fn) else ()
+            why_now = private_target_reason(
+                getattr(live_win, "app_name", "") or self._task.app,
+                getattr(live_win, "title", "") or "",
+                config=getattr(self._runner, "privacy", None),
+                app_names=app_names,
+            )
+            if why_now is not None:
+                self.fence_reason = (
+                    "password-manager vault is in front — refused"
+                    if why_now == "vault"
+                    else "window matches your private-app/site denylist — refused"
+                )
+                return False
         self._prompted = self._key(arguments)
         self.consent = "prompt"
         return True
@@ -942,10 +975,13 @@ class SessionConsent:
         if (priv := self._private_window_reason(arguments)) is not None:
             self.fence_reason = priv
             return False
-        if (ruled := self._ruled_out_reason(verb, element, arguments, label)) is not None:
-            self.fence_reason = ruled
-            return False
         if not prompted:
+            if (ruled := self._ruled_out_reason(verb, element, arguments, label)) is not None:
+                self.fence_reason = (
+                    f"{ruled}, and a remembered grant cannot ask "
+                    f"— refused rather than let through"
+                )
+                return False
             if verb in _ALWAYS_ASK_VERBS:
                 self.fence_reason = (f"{verb} always asks, and nothing asked "
                                      f"— refused")

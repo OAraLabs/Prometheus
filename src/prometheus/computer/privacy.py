@@ -107,24 +107,39 @@ _VAULT_BROWSER_SCHEME_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: Browser/window titles of built-in, hosted, or self-hosted password vaults.
+#: Anchored browser/window titles of vault pages' own titles only.
+#: Deliberately anchored so web search results or articles mentioning
+#: "password manager" or "1Password" (e.g. "Best password manager - Google Search")
+#: are NOT false-blocked.
+_BROWSER_SUFFIX = r"(?:google\s+chrome|chromium|brave|microsoft\s+edge|edge|safari|mozilla\s+firefox|firefox|vivaldi|opera|arc)"
 _VAULT_TITLE_RE = re.compile(
-    r"\b(?:"
-    r"bitwarden(?:\s+web)?\s+vault|"
-    r"vault\s*[|\-—–]\s*bitwarden|"
-    r"my\s+vault\b.{0,60}\b(?:bitwarden|1password|lastpass|nordpass|dashlane|roboform|zoho|keeper)|"
-    r"vaultwarden(?:\s+web)?|"
-    r"(?:google\s+)?password\s+manager|"
-    r"logins\s*(?:&|and)\s*passwords|"
-    r"passwords\s*[|\-—–]\s*(?:mozilla\s+)?(?:firefox|safari|chrome|edge|brave)|"
-    r"icloud\s+passwords|"
-    r"keeper\s+vault|"
-    r"(?:all\s+items\s*[|\-—–]\s*)?1password\b|"
-    r"proton(?:\s+|\.)?pass\b|"
-    r"dashlane(?:\s+web)?\s+vault|"
-    r"lastpass\s+vault|"
-    r"nordpass\s+vault"
-    r")\b",
+    r"^(?:"
+    rf"(?:google\s+)?password\s+manager(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
+    r"(?:logins\s*(?:&|and)\s*passwords|passwords)\s*[-—–|]\s*(?:mozilla\s+)?firefox$|"
+    rf"icloud\s+passwords(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
+    r"(?:bitwarden(?:\s+web)?\s+vault|vaultwarden(?:\s+web)?|(?:my\s+)?vault\s*[-—–|]\s*bitwarden)(?:\s*[-—–|].*)?$|"
+    r"(?:all\s+items|favorites|vaults?|my\s+vault)\s*[-—–|]\s*1password(?:\s*[-—–|].*)?$|"
+    rf"1password(?:\s+(?:web|vault))?(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
+    rf"proton(?:\s+|\.)?pass(?:\s*[-—–|]\s*(?:{_BROWSER_SUFFIX}|vault))?$|"
+    r"(?:dashlane(?:\s+web)?\s+vault|(?:my\s+)?vault\s*[-—–|]\s*lastpass|lastpass\s+vault|nordpass\s+vault|keeper\s+(?:web\s+)?vault)(?:\s*[-—–|].*)?$"
+    r")",
+    re.IGNORECASE,
+)
+
+#: Roles and label patterns of browser address / URL bars (non-web chrome).
+_ADDRESS_BAR_ROLES: frozenset[str] = frozenset({
+    "text", "entry", "text box", "textbox", "combo box", "combobox", "edit",
+    "line edit", "axtextfield", "axcombobox", "search box", "searchbox",
+})
+_ADDRESS_BAR_LABEL_RE = re.compile(
+    r"\b(?:address(?:\s+and\s+search)?\s*bar|address\s+and\s+search|"
+    r"search\s+with\s+.+?\s+or\s+enter\s+address|smart\s+search\s+field|"
+    r"location(?:\s+bar)?|url(?:\s+bar)?|website\s+address|^address$)\b",
+    re.IGNORECASE,
+)
+_LOOKS_LIKE_URL_RE = re.compile(
+    r"^(?:(?:https?|chrome|edge|brave|vivaldi|opera)://\S+|about:[a-z0-9_-]+|"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{2,})+(?::\d{1,5})?(?:/\S*)?)$",
     re.IGNORECASE,
 )
 
@@ -370,6 +385,35 @@ def _matches_private_entry(
         if h and _host_matches_site(h, clean_site):
             return True
     return False
+
+
+def extract_browser_url(obs: Any) -> str:
+    """Read the browser's address bar URL from an Observation, if exposed.
+
+    Scans non-web-content chrome elements whose role and label identify a
+    browser address/URL bar and whose ``value`` looks like a URL or hostname.
+    Returns ``""`` when the driver or browser does not expose the address bar.
+    """
+    if obs is None:
+        return ""
+    for el in getattr(obs, "elements", ()) or ():
+        if getattr(el, "in_web_content", False) is True:
+            continue
+        role = str(getattr(el, "role", "") or "").strip().lower()
+        if "password" in role or "secure" in role or role not in _ADDRESS_BAR_ROLES:
+            continue
+        label = _fold(str(getattr(el, "label", "") or ""))
+        if not label or _ADDRESS_BAR_LABEL_RE.search(label) is None:
+            continue
+        raw_val = getattr(el, "value", None)
+        if not isinstance(raw_val, str):
+            continue
+        val = raw_val.strip()
+        if not val or " " in val or len(val) > 2048:
+            continue
+        if _LOOKS_LIKE_URL_RE.match(val):
+            return val
+    return ""
 
 
 def private_target_reason(

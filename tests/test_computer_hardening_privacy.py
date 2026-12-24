@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 
 import pytest
@@ -11,6 +12,7 @@ from prometheus.computer.door import PrivateTargetRefused
 from prometheus.computer.driver import FixtureDriver
 from prometheus.computer.privacy import (
     PrivacyConfig,
+    extract_browser_url,
     is_vault_app,
     is_vault_url,
     is_vault_window,
@@ -83,17 +85,18 @@ def test_forbidden_verbs_extracted_from_goal():
     assert forbidden_verbs_for_goal("Click Save") == ()
 
 
-def test_ruled_out_blocks_matching_button_and_return():
+def test_ruled_out_asks_on_matching_button_and_does_not_block_return():
     assert ruled_out_by_goal(
         "Fill out the draft, don't send it",
         verb="click",
         label="Send Message",
     ) is not None
+    # Return already always asks via BINDING_KEYS; never ruled out here
     assert ruled_out_by_goal(
-        "Fill out the draft, don't send it",
+        "Type hello and press enter. Don't delete anything.",
         verb="press_key",
         key="Return",
-    ) is not None
+    ) is None
     assert ruled_out_by_goal(
         "Fill out the draft, don't send it",
         verb="click",
@@ -114,8 +117,10 @@ def test_ruled_out_blocks_matching_button_and_return():
 
 
 @pytest.mark.asyncio
-async def test_task_refuses_action_explicitly_forbidden_by_goal(tmp_path):
-    """Even when a chooser picks 'Close', 'without closing' refuses before dispatch."""
+async def test_task_asks_person_with_reason_when_goal_forbids_action(tmp_path):
+    """'without closing' bypasses binding and prompts the person with the reason; denying stops safely."""
+    from tests.test_computer_door import _next_pending
+
     obs = Observation(
         snapshot_id="s-1",
         target="box",
@@ -152,9 +157,14 @@ async def test_task_refuses_action_explicitly_forbidden_by_goal(tmp_path):
         surface="beacon",
         by=PERSON,
     )
+    seen: set[str] = set()
+    rid = await _next_pending(rig.channel, seen)
+    pending = rig.channel.pending[rid]
+    assert "close" in pending.description.lower()
+    assert "forbid" in pending.description.lower()
+    assert await rig.channel.deny(rid, by=PERSON)
     ended = await rig.runner.wait(task.task_id, timeout=5.0)
     assert ended.outcome == "refused"
-    assert "close" in ended.reason.lower()
     assert driver.dispatched == []
 
 
@@ -335,10 +345,115 @@ def test_review1_negative_goal_quotes_compounds_and_keys():
     # No false positives on "quite" / "closely"
     assert forbidden_verbs_for_goal("Work without quite finishing") == ()
     assert forbidden_verbs_for_goal("Inspect without closely editing") == ()
-    # Return blocked for non-send forbidden verbs too; Delete key blocked for never delete; menu path checked
-    assert ruled_out_by_goal("Never delete anything", verb="press_key", key="Return") is not None
+    # Delete key flagged for never delete; menu path checked; Return NOT blocked
+    assert ruled_out_by_goal("Never delete anything", verb="press_key", key="Return") is None
     assert ruled_out_by_goal("Never delete anything", verb="press_key", key="Delete") is not None
     assert ruled_out_by_goal("Inspect without closing", verb="invoke_menu", menu_path=("File", "Close")) is not None
+
+
+def test_review2_positive_idioms_not_misread_as_forbidding():
+    assert forbidden_verbs_for_goal("Don't forget to send it") == ()
+    assert forbidden_verbs_for_goal("Reply to Sam and don't forget to save the file") == ()
+    assert forbidden_verbs_for_goal("Don't hesitate to reply") == ()
+    assert forbidden_verbs_for_goal("don't stop until you submit the form") == ()
+    assert forbidden_verbs_for_goal("Why don't you send the email to Bob") == ()
+    # Double negation: "close" is forbidden, "save" is NOT
+    verbs = forbidden_verbs_for_goal("Don't close the document without saving")
+    assert "clos" in verbs
+    assert "save" not in verbs
+
+
+def test_review2_narrow_vault_titles_and_browser_address_bar():
+    # Search results & articles mentioning "password manager" or "1Password" must NOT be blocked
+    for benign_title in (
+        "Best password manager 2026 - Google Search",
+        "How 1Password works - TechBlog",
+        "1Password review — Ars Technica",
+        "Comparing password managers on Linux - YouTube",
+    ):
+        assert is_vault_window("Google Chrome", title=benign_title) is False, benign_title
+
+    # Browser address bar URL extraction catches chase.com even when title says "Chase Online"
+    obs = Observation(
+        target="local",
+        app="Google Chrome",
+        pid=10,
+        window_id=1,
+        snapshot_id="s-url",
+        window_title="Chase Online - Google Chrome",
+        elements=(
+            Element(
+                element_index=0,
+                element_token="tok-addr",
+                role="text",
+                label="Address and search bar",
+                value="https://secure.chase.com/web/auth/dashboard",
+                in_web_content=False,
+            ),
+        ),
+    )
+    url = extract_browser_url(obs)
+    assert url == "https://secure.chase.com/web/auth/dashboard"
+    cfg = PrivacyConfig(private_sites=("chase.com",))
+    assert private_target_reason(obs.app, obs.window_title, url, config=cfg) == "private"
+
+
+@pytest.mark.asyncio
+async def test_review2_post_approval_recheck_sets_stale_on_missing_or_error(tmp_path):
+    """A missing window or lookup error after approval sets stale_approval (never silently passes)."""
+    from prometheus.computer.task import ComputerTask, SessionConsent, _SeeingDriver
+    from tests.test_computer_door import _next_pending
+
+    obs = Observation(
+        snapshot_id="s-1",
+        target="box",
+        app="gedit",
+        pid=4242,
+        window_id=7,
+        elements=(Element(0, "tok-send", "push button", "Send", enabled=True, in_web_content=False),),
+    )
+    driver = FixtureDriver(
+        [obs],
+        apps=[AppRecord(pid=4242, name="gedit")],
+        windows=[WindowRecord(window_id=7, pid=4242, app_name="gedit", title="notes.txt", z_index=1)],
+    )
+    rig = _rig(tmp_path, ["click-0"], driver=driver)
+    binding = await rig.runner.bind(SESSION, "gedit", scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    seeing = _SeeingDriver(driver)
+    seeing.observe("box", "gedit", 4242, 7)
+    task = ComputerTask(
+        task_id="t-stale", session_id=SESSION, goal="Send note",
+        app="gedit", target="box", surface="beacon", started_by=PERSON,
+    )
+    consent = SessionConsent(rig.runner, task, binding, seeing)
+    args = {
+        "target": "box", "app": "gedit", "site": "-", "pid": 4242,
+        "window_id": 7, "snapshot_id": "s-1", "element_token": "tok-send",
+    }
+
+    # Case A: window disappears during approval wait -> stale_approval = True
+    seen: set[str] = set()
+    driver.windows.clear()
+    coro = asyncio.create_task(consent.approve("computer_click", "", arguments=args))
+    rid = await _next_pending(rig.channel, seen)
+    assert await rig.channel.approve(rid, by=PERSON)
+    ok = await coro
+    assert ok is False
+    assert consent.stale_approval is True
+
+    # Case B: list_windows raises during re-check -> stale_approval = True
+    consent.begin_step()
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("driver hiccup")
+
+    driver.list_windows = _boom  # type: ignore[method-assign]
+    coro2 = asyncio.create_task(consent.approve("computer_click", "", arguments=args))
+    rid2 = await _next_pending(rig.channel, seen)
+    assert await rig.channel.approve(rid2, by=PERSON)
+    ok2 = await coro2
+    assert ok2 is False
+    assert consent.stale_approval is True
 
 
 def test_review1_real_browser_vault_titles_linux_ids_and_site_formats():
