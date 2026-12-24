@@ -28,6 +28,17 @@ from prometheus.permissions.checker import (
 from prometheus.permissions.critical import critical_reasons, is_critical
 
 
+async def _until_pending(queue: ApprovalQueue, count: int, *, timeout: float = 5.0) -> None:
+    """Wait until *count* approvals are pending. A fixed 20-30 ms sleep here was flaky on slow CI runners."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while len(queue.list_pending()) < count:
+        if loop.time() > deadline:
+            raise AssertionError(f"expected {count} pending approval(s), found {len(queue.list_pending())}")
+        await asyncio.sleep(0.005)
+
+
+
 def _manifest_dict(tmp_path: Path, **overrides: Any) -> dict[str, Any]:
     ws = tmp_path / "bot_ws"
     ws.mkdir(parents=True, exist_ok=True)
@@ -129,7 +140,7 @@ async def test_always_ask_ignores_standing_grants_autonomous_mode_and_forces_onc
     task = asyncio.create_task(
         gate.request_approval("mcp__stripe__create_refund", decision.reason, {"amount": 5000})
     )
-    await asyncio.sleep(0.02)
+    await _until_pending(queue, 1)
     pending = queue.list_pending()
     assert len(pending) == 1
     action = pending[0]
@@ -155,7 +166,7 @@ async def test_always_ask_ignores_standing_grants_autonomous_mode_and_forces_onc
     direct_task = asyncio.create_task(
         queue.request_approval("mcp__custom__wire_run", "Direct caller")
     )
-    await asyncio.sleep(0.02)
+    await _until_pending(queue, 1)
     direct_act = queue.list_pending()[0]
     assert direct_act.always_ask is True
     assert direct_act.once_only is True
@@ -169,7 +180,7 @@ async def test_always_ask_ignores_standing_grants_autonomous_mode_and_forces_onc
     ro_task = asyncio.create_task(
         gate.request_approval("mcp__paypal__list_transactions", ro_dec.reason, {})
     )
-    await asyncio.sleep(0.02)
+    await _until_pending(queue, 1)
     ro_act = queue.list_pending()[0]
     assert ro_act.always_ask is False
     assert ro_act.once_only is False
@@ -198,7 +209,7 @@ async def test_approve_all_skips_always_ask_and_unattended_requests() -> None:
     queue = ApprovalQueue(security_gate=gate, timeout_seconds=5)
     t_ord = asyncio.create_task(queue.request_approval("bash", "Run echo hi", grant_command="echo hi"))
     t_aa = asyncio.create_task(queue.request_approval("mcp__paypal__send_money", "Send $20", always_ask=True))
-    await asyncio.sleep(0.02)
+    await _until_pending(queue, 2)
     # Register an unattended bot pending request directly as well.
     unattended_act = PendingAction(
         request_id="bbbb1111",
@@ -311,7 +322,7 @@ async def test_unattended_bot_approval_mode_ask_suspends_and_resumes(tmp_path: P
     # 2. approval_mode=ask suspends, pushes an approve-once unattended request stamped with bot_id,
     #    and resumes to completion once the owner approves!
     run_task = asyncio.create_task(runner.run_routine("ops-ask", "morning"))
-    await asyncio.sleep(0.03)
+    await _until_pending(queue, 1)
     pending = queue.list_pending()
     assert len(pending) == 1
     act = pending[0]
@@ -334,7 +345,7 @@ async def test_unattended_bot_approval_mode_ask_suspends_and_resumes(tmp_path: P
 
     # 3. Cancelling / disabling the bot mid-wait withdraws the pending approval cleanly.
     run_task2 = asyncio.create_task(runner.run_routine("ops-ask", "morning"))
-    await asyncio.sleep(0.03)
+    await _until_pending(queue, 1)
     assert len(queue.list_pending()) == 1
     assert runner.cancel_bot("ops-ask") == 1
     with pytest.raises(asyncio.CancelledError):
@@ -410,7 +421,7 @@ async def test_live_agent_loop_execute_tool_call_suspends_and_resumes_for_unatte
             unattended=True,
         )
     )
-    await asyncio.sleep(0.03)
+    await _until_pending(queue, 1)
     pending = queue.list_pending()
     assert len(pending) == 1
     assert pending[0].bot_id == "loop-ask"

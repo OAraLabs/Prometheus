@@ -776,7 +776,8 @@ async def _shared_folder_runs(
     for i in range(polls):
         if run_seconds:
             await sched.tick(now=NOW + i * 15)
-            assert len(sched._inflight) <= 1, "two runs at once for one folder"
+            # A finished task stays in the set until its callback runs, so count only the ones going.
+            assert sum(not t.done() for t in sched._inflight) <= 1, "two runs at once for one folder"
             await asyncio.sleep(0.02)
         else:
             await sched.tick(now=NOW + i * 15, wait=True)
