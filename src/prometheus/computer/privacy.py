@@ -107,24 +107,47 @@ _VAULT_BROWSER_SCHEME_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: Anchored browser/window titles of vault pages' own titles only.
-#: Deliberately anchored so web search results or articles mentioning
-#: "password manager" or "1Password" (e.g. "Best password manager - Google Search")
-#: are NOT false-blocked.
-_BROWSER_SUFFIX = r"(?:google\s+chrome|chromium|brave|microsoft\s+edge|edge|safari|mozilla\s+firefox|firefox|vivaldi|opera|arc)"
-_VAULT_TITLE_RE = re.compile(
-    r"^(?:"
-    rf"(?:google\s+)?password\s+manager(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
-    r"(?:logins\s*(?:&|and)\s*passwords|passwords)\s*[-—–|]\s*(?:mozilla\s+)?firefox$|"
-    rf"icloud\s+passwords(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
-    r"(?:bitwarden(?:\s+web)?\s+vault|vaultwarden(?:\s+web)?|(?:my\s+)?vault\s*[-—–|]\s*bitwarden)(?:\s*[-—–|].*)?$|"
-    r"(?:all\s+items|favorites|vaults?|my\s+vault)\s*[-—–|]\s*1password(?:\s*[-—–|].*)?$|"
-    rf"1password(?:\s+(?:web|vault))?(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
-    rf"proton(?:\s+|\.)?pass(?:\s*[-—–|]\s*(?:{_BROWSER_SUFFIX}|vault))?$|"
-    r"(?:dashlane(?:\s+web)?\s+vault|(?:my\s+)?vault\s*[-—–|]\s*lastpass|lastpass\s+vault|nordpass\s+vault|keeper\s+(?:web\s+)?vault)(?:\s*[-—–|].*)?$"
-    r")",
+#: A window title is read as segments ("Vaults | Bitwarden Web Vault - Google Chrome"). Vault pages put the
+#: vault's name last (or first), so whole segments are compared, never words inside one: "Best password manager
+#: - Google Search" and "How to use Bitwarden Web Vault - YouTube" are not vaults.
+_TITLE_SPLIT_RE = re.compile(r"\s+[-—–|]\s+|\s*\|\s*")
+_BROWSER_NAMES: frozenset[str] = frozenset({
+    "google chrome", "chrome", "chromium", "brave", "microsoft edge", "edge", "safari", "mozilla firefox",
+    "firefox", "vivaldi", "opera", "arc",
+})
+#: A segment that is a vault by itself, as the page's first or last segment.
+_VAULT_NAME_RE = re.compile(
+    r"(?:my\s+)?(?:bitwarden|vaultwarden|dashlane|lastpass|nordpass|keeper|roboform|1password)(?:\s+web)?\s+vault"
+    r"|vaultwarden(?:\s+web)?|zoho\s+vault|icloud\s+passwords|logins\s*(?:&|and)\s*passwords",
     re.IGNORECASE,
 )
+#: A segment that is a vault only as the page's last segment ("Personal | 1Password").
+_VAULT_LAST_RE = re.compile(
+    r"(?:(?:google|microsoft)\s+)?password\s+manager|1password(?:\s+web)?|proton(?:\s+|\.)?pass(?:\s+web)?",
+    re.IGNORECASE,
+)
+#: Vendors whose name also ends ordinary pages: a vault only next to a segment naming a vault page.
+_VAULT_VENDOR_RE = re.compile(r"bitwarden|lastpass|dashlane|nordpass|keeper|roboform", re.IGNORECASE)
+_VAULT_PAGE_RE = re.compile(r"(?:my\s+)?vaults?|all\s+items|favou?rites|passwords|logins", re.IGNORECASE)
+
+
+def _is_vault_title(folded_title: str) -> bool:
+    """True when a folded window title is a password vault page's own title."""
+    segments = [seg.strip() for seg in _TITLE_SPLIT_RE.split(folded_title) if seg.strip()]
+    browser = ""
+    for i in range(len(segments) - 1, 0, -1):
+        if segments[i] in _BROWSER_NAMES:  # what follows it is the browser's own (a profile name)
+            browser, segments = segments[i], segments[:i]
+            break
+    if not segments:
+        return False
+    first, last = segments[0], segments[-1]
+    if _VAULT_NAME_RE.fullmatch(first) or _VAULT_NAME_RE.fullmatch(last) or _VAULT_LAST_RE.fullmatch(last):
+        return True
+    if "firefox" in browser and segments == ["passwords"]:
+        return True
+    return bool(_VAULT_VENDOR_RE.fullmatch(last)) and any(_VAULT_PAGE_RE.fullmatch(seg) for seg in segments[:-1])
+
 
 #: Roles and label patterns of browser address / URL bars (non-web chrome).
 _ADDRESS_BAR_ROLES: frozenset[str] = frozenset({
@@ -318,7 +341,7 @@ def is_vault_window(app_name: str = "", title: str = "", url: str = "") -> bool:
     folded_title = _fold(title)
     if not folded_title:
         return False
-    if _VAULT_TITLE_RE.search(folded_title) is not None:
+    if _is_vault_title(folded_title):
         return True
     for match in _URL_IN_TEXT_RE.findall(folded_title):
         if is_vault_url(match):

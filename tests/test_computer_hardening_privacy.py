@@ -509,3 +509,32 @@ async def test_review1_propose_refuses_vault_and_filters_options(tmp_path):
     assert name is None
     assert "1Password" not in opts
     assert "gedit" in opts
+
+
+def test_vault_titles_are_compared_by_whole_segment():
+    """The vault's name is the page's last (or first) segment; words inside a segment never count."""
+    for title in (
+        "Vaults | Bitwarden Web Vault",
+        "Vaults | Bitwarden Web vault - Google Chrome",
+        "Vaults | Bitwarden Web vault - Google Chrome - Work",
+        "Vaults | Vaultwarden Web",
+        "Personal | 1Password",
+        "My LastPass Vault",
+        "Vault — LastPass",
+        "Passwords - Google Password Manager",
+        "All items - Proton Pass",
+        "Passwords — Mozilla Firefox",
+    ):
+        assert is_vault_window("Google Chrome", title=title) is True, title
+    for title in (
+        "best password manager 2026 - Google Search",
+        "The best password manager in 2026",
+        "Password manager - Wikipedia",
+        "1Password - Wikipedia",
+        "How to use Bitwarden Web Vault - YouTube",
+        "Bitwarden review - Wirecutter",
+        "Passwords - Wikipedia - Google Chrome",
+        "Google Chrome",
+        "- | -",
+    ):
+        assert is_vault_window("Google Chrome", title=title) is False, title
