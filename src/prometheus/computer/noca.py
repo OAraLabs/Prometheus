@@ -864,6 +864,7 @@ class NocaDriverAdapter:
             window_id=clean_wid,
             snapshot_id=state_id,
             elements=tuple(elements),
+            window_title=info.title or "",
             unusable_reason=unusable,
             degraded=False,
             truncated=truncated,
@@ -969,6 +970,7 @@ class NocaDriverAdapter:
             return WindowCapture(
                 target=target, app=app, pid=clean_pid, window_id=clean_wid,
                 app_name=info.app_name or None,
+                window_title=info.title or "",
                 degraded=True,
             )
 
@@ -1017,6 +1019,7 @@ class NocaDriverAdapter:
                 pid=clean_pid,
                 window_id=clean_wid,
                 app_name=info.app_name or None,
+                window_title=info.title or "",
                 degraded=missing_evidence,
                 truncated=True if (truncated or counts_truncated) else False,
             )
@@ -1039,14 +1042,18 @@ class NocaDriverAdapter:
                 if not lbl:
                     unnamed_text_fields += 1
 
-        # Privacy floor: never even request pixels if protected/unnamed text box.
-        if has_password or unnamed_text_fields > 0:
+        from prometheus.computer.privacy import is_vault_window
+
+        # Privacy floor: never even request pixels if protected/unnamed text box
+        # or if the window belongs to a hardcoded password-manager vault.
+        if has_password or unnamed_text_fields > 0 or is_vault_window(info.app_name, info.title):
             return WindowCapture(
                 target=target,
                 app=app,
                 pid=clean_pid,
                 window_id=clean_wid,
                 app_name=info.app_name or None,
+                window_title=info.title or "",
                 roles=tuple(roles),
                 unnamed_text_fields=unnamed_text_fields,
                 degraded=False,
@@ -1106,6 +1113,7 @@ class NocaDriverAdapter:
             pid=clean_pid,
             window_id=clean_wid,
             app_name=info.app_name or None,
+            window_title=info.title or "",
             roles=tuple(roles),
             unnamed_text_fields=unnamed_text_fields,
             degraded=False,

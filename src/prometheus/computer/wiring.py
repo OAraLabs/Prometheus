@@ -135,11 +135,13 @@ def wire_computer_use(
 
     from prometheus.computer.approvals import ComputerApprovalChannel
     from prometheus.computer.door import PersonCheck
+    from prometheus.computer.privacy import PrivacyConfig
     from prometheus.computer.task import ComputerTaskRunner, TaskLimits
 
     block = (config or {}).get("computer_use") or {}
     errors: list[str] = []
     limits = TaskLimits.from_config(block.get("task"), errors)
+    privacy = PrivacyConfig.from_config(block.get("privacy"), errors)
     apps = block.get("apps") or {}
     aliases = _aliases(apps.get("aliases") if isinstance(apps, Mapping) else None,
                        errors)
@@ -149,7 +151,7 @@ def wire_computer_use(
                                       telegram_adapter=telegram_adapter)
     runner = ComputerTaskRunner(integration=integration, gate=gate,
                                 channel=channel, people=people, limits=limits,
-                                aliases=aliases)
+                                aliases=aliases, privacy=privacy)
     wiring.channel = channel
     wiring.runner = runner
     wiring.config_errors = errors

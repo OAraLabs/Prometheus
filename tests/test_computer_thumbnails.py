@@ -285,7 +285,8 @@ def test_every_reason_is_in_the_declared_set():
     closed and pinned. If this fails, SKIP_REASONS and the design both change."""
     assert T.SKIP_REASONS == {
         "password_field", "incomplete_walk", "window_changed",
-        "capture_failed", "frame_invalid", "too_large", "no_viewer",
+        "private_target", "capture_failed", "frame_invalid",
+        "too_large", "no_viewer",
     }
 
 

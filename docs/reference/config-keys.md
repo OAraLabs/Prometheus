@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **559** of
+Every key in `config/prometheus.yaml.default` — **562** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -458,6 +458,9 @@ none either — the key is documented so its absence is visible.
 | `computer_use.probe.timeout_s` | `5.0` |
 | `computer_use.apps` | *(section)* |
 | `computer_use.apps.aliases` | `{}` *(open map)* |
+| `computer_use.privacy` | *(section)* |
+| `computer_use.privacy.private_apps` | `[]` |
+| `computer_use.privacy.private_sites` | `[]` |
 | `computer_use.task` | *(section)* |
 | `computer_use.task.max_steps` | `20` |
 | `computer_use.task.max_seconds` | `600` |

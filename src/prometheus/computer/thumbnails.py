@@ -76,6 +76,9 @@ SKIP_REASONS = frozenset({
     "frame_invalid",
     # Over the 256 KB floor. Skipped whole — never sent in pieces.
     "too_large",
+    # The window belongs to a hardcoded password-manager vault or an
+    # operator-excluded private app/site (even with no password input on screen).
+    "private_target",
     # No eligible device is connected, so nothing is captured at all. The
     # picture exists only to be watched.
     "no_viewer",
@@ -191,6 +194,7 @@ def frame_valid(capture: Any) -> bool:
 
 def decide_capture(
     capture: Any, *, app_names: Any, max_bytes: int = MAX_THUMBNAIL_BYTES,
+    privacy: Any = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Apply every post-capture rule to one ``WindowCapture``.
 
@@ -202,15 +206,17 @@ def decide_capture(
        not one of the names the door resolved this app by (D19). An app_name
        of None is also a change: a window the driver cannot attribute is a
        window we did not prove is ours.
-    2. ``incomplete_walk`` — degraded or truncated, so a password field cannot
+    2. ``private_target`` — the window belongs to a hardcoded password-manager
+       vault or an operator-excluded private app/site.
+    3. ``incomplete_walk`` — degraded or truncated, so a password field cannot
        be ruled out.
-    3. ``password_field`` — anywhere in the walk, tokenless nodes included,
+    4. ``password_field`` — anywhere in the walk, tokenless nodes included,
        or an unnamed GTK4 text box, which may be one.
-    4. ``frame_invalid`` — the driver says the frame is not trustworthy.
-    5. ``capture_failed`` — no usable inline image.
-    6. ``too_large`` — over the byte floor.
+    5. ``frame_invalid`` — the driver says the frame is not trustworthy.
+    6. ``capture_failed`` — no usable inline image.
+    7. ``too_large`` — over the byte floor.
 
-    The privacy gates (1-4) run BEFORE the mechanical ones (5-6) because the
+    The privacy gates (1-5) run BEFORE the mechanical ones (6-7) because the
     mechanical answers are about transport, not about whether these pixels may
     leave the machine. A frame that fails a privacy gate must be dropped
     without ever being examined for size, and the reason a person is told
@@ -230,6 +236,17 @@ def decide_capture(
     # evidence, as everywhere else in this file.
     if reported is None or reported not in names:
         return "window_changed", None
+    from prometheus.computer.privacy import private_target_reason
+
+    raw_reported = getattr(capture, "app_name", None)
+    raw_title = getattr(capture, "window_title", "") or ""
+    if private_target_reason(
+        raw_reported if isinstance(raw_reported, str) else "",
+        str(raw_title),
+        config=privacy,
+        app_names=app_names or (),
+    ) is not None:
+        return "private_target", None
     if not walk_is_positive_evidence(capture):
         return "incomplete_walk", None
     if (walk_hides_a_password(getattr(capture, "roles", None))

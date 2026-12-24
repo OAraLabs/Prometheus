@@ -98,6 +98,13 @@ class HeldDevice(DoorRefused):
     code = "held_device"
 
 
+class PrivateTargetRefused(DoorRefused):
+    """A password-manager vault or operator-excluded private app/site: computer use never binds or acts on it."""
+
+    status = 403
+    code = "private_target"
+
+
 class NeedsConsent(DoorRefused):
     """No binding covers this session and app: the person must pick the app,
     and the pick IS the consent. Carries what to ask with."""
