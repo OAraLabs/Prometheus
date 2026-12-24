@@ -115,8 +115,9 @@ _MAX_SHADOW_DESC_CHARS = 180
 #: Free text (spaces, quotes, echoed user requests) is dropped to None so
 #: telemetry.db and daemon logs stay strictly content-free.
 _REASON_CODE_RE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
-#: Safe identifier shape for pillar-reported backend name / version metadata.
-_BACKEND_ID_RE = re.compile(r"^[A-Za-z0-9_.+:/-]{1,64}$")
+#: Safe identifier shape for pillar-reported backend name / version metadata. A model id may carry its pinned
+#: revision (``org/model@<hex commit>``), as Instinct's does; nothing else may contain an ``@``.
+_BACKEND_ID_RE = re.compile(r"^[A-Za-z0-9_.+:/-]{1,64}(?:@[0-9a-f]{7,64})?$")
 _MAX_SHADOW_HISTORY_ITEMS = 4
 #: Pre-redaction bound per half-end (matches ``argument_view._REDACT_CAP``) so
 #: huge strings never stall regex redaction.
@@ -459,12 +460,24 @@ class SubprocessTransport(Transport):
         self._lock = threading.Lock()
         self._next_id = 0
         self._disabled = False
+        #: True once close() ran: a closed transport is disabled too, but it did not trip the crash guard.
+        self._closed = False
         self._consecutive_deaths = 0
         self._recent_failures: deque[float] = deque()
         self.declared_network: str | None = None
         self._warned_network = False
+        #: Where the process is, for the settings view (GET /api/pillars): ``idle`` (not started, or it
+        #: exited and starts again on the next consult), ``starting`` (waiting for its hello) or ``running``.
+        #: Plain attribute writes, read without the lock: a view may be one step stale, never torn.
+        self.phase: str = "idle"
+        #: What the last good hello said, kept after the process exits so the view can name the pillar
+        #: (identifier-shaped only, like the hook_calls backend columns; None until it has started once).
+        self.hello_version: str | None = None
+        self.hello_model: str | None = None
+        self.hello_network: str | None = None
 
     def _spawn(self) -> bool:
+        self.phase = "starting"
         try:
             self._proc = subprocess.Popen(  # noqa: S603 - operator config, not model output
                 self._command,
@@ -479,6 +492,7 @@ class SubprocessTransport(Transport):
         except OSError as exc:
             log.warning("pillars.shadow: cannot start %r: %s", self._command[:1], exc)
             self._proc = None
+            self.phase = "idle"
             return False
         # Read the hello line so a server that can't load fails NOW, named,
         # instead of silently hanging on the first consult.
@@ -500,6 +514,10 @@ class SubprocessTransport(Transport):
             self.declared_network = (
                 str(raw_net).strip() if isinstance(raw_net, str) and raw_net.strip() else None
             )
+            self.hello_version = _backend_id(hello.get("version"))
+            self.hello_model = _hello_model(backend)
+            self.hello_network = self.declared_network
+            self.phase = "running"
             log.info(
                 "pillars.shadow: %s %s up (backend %s %s, network %s)",
                 str(hello.get("package") or "")[:64],
@@ -522,6 +540,7 @@ class SubprocessTransport(Transport):
         proc = self._proc
         self._proc = None
         self.declared_network = None
+        self.phase = "idle"
         if proc is not None:
             _kill_proc_group(proc, graceful=graceful)
 
@@ -624,9 +643,15 @@ class SubprocessTransport(Transport):
             self._note_failed_consult()
             return None
 
+    @property
+    def stopped_after_errors(self) -> bool:
+        """True when the crash-loop guard switched this transport off (not when close() did)."""
+        return self._disabled and not self._closed
+
     def close(self) -> None:
         # Close pipes & kill process group even if another thread is blocked
         # reading inside consult(), then acquire the lock to finalize state.
+        self._closed = True
         self._disabled = True
         proc = self._proc
         if proc is not None:
@@ -733,6 +758,19 @@ def _backend_id(val: Any) -> str | None:
     return val if _BACKEND_ID_RE.fullmatch(val) else None
 
 
+def _hello_model(backend: Mapping[str, Any]) -> str | None:
+    """The model a hello's ``backend`` names, for the settings view.
+
+    Instinct puts its decision backend in ``name`` and the model id in ``version``
+    (``instinct.nemotron.skill``, ``<org>/<model>@<revision>``): a ``version`` with a repo id's
+    slash is the model, shown without its revision. Otherwise the backend's own name is the best there is.
+    """
+    version = _backend_id(backend.get("version"))
+    if version is not None and "/" in version:
+        return version.partition("@")[0]
+    return _backend_id(backend.get("name"))
+
+
 def _allowed_choice_ids(request: Mapping[str, Any]) -> frozenset[str]:
     """Extract the exact option ids offered in *request*."""
     opts = request.get("options")
@@ -806,12 +844,25 @@ class _Recorder:
                     self._conn = None
 
 
+@dataclass(frozen=True, slots=True)
+class SeamStatus:
+    """A seam's pillar as the settings view reports it (``ShadowSeam.status``). No content, no command."""
+
+    phase: str = "idle"
+    stopped_after_errors: bool = False
+    version: str | None = None
+    model: str | None = None
+    network: str | None = None
+
+
 @dataclass(slots=True)
 class ShadowSeam:
     """The daemon's one shadow seam: a queue, a worker thread, a recorder.
 
-    Built once at daemon start (``build_shadow_seam``), shared by every turn
-    like the other services on LoopContext. The loop's whole interaction is
+    Built by ``build_shadow_seam`` at daemon start, and again whenever the
+    owner switches the pillar from the settings API (``web/pillars_routes.py``).
+    Turns reach it through ``pillars/live.ShadowSlot``, which hands each turn
+    the seam that was current when it started. The loop's whole interaction is
     ``enqueue(request_dict, meta)``: a ``put_nowait`` on a bounded queue, which
     is O(1) and cannot block. Everything else — the transport round-trip, the
     timeout, the telemetry row — happens on the worker thread.
@@ -844,6 +895,21 @@ class ShadowSeam:
     def sends_content(self) -> bool:
         """True only when the operator explicitly opted into ``pillars.shadow.content``."""
         return bool(self.config.content)
+
+    def status(self) -> SeamStatus:
+        """Where the pillar is, for the settings view. Reads attributes only: never blocks, never raises.
+
+        A transport that does not track its process (an in-process stub) reads as ``running``.
+        """
+        tp = self.transport
+        phase = getattr(tp, "phase", "running")
+        return SeamStatus(
+            phase=phase if phase in ("idle", "starting", "running") else "idle",
+            stopped_after_errors=bool(getattr(tp, "stopped_after_errors", False)),
+            version=_backend_id(getattr(tp, "hello_version", None)),
+            model=_backend_id(getattr(tp, "hello_model", None)),
+            network=getattr(tp, "hello_network", None) or getattr(tp, "declared_network", None),
+        )
 
     def enqueue(self, request: Mapping[str, Any], meta: Mapping[str, Any]) -> bool:
         """The loop's only entry point. Never blocks, never raises."""
