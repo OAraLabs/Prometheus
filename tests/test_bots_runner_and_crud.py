@@ -427,10 +427,13 @@ def test_spend_ledger_persists_across_restart_and_blocks_next_run(
     )
 
     db_path = default_spend_ledger_path()
-    # Bare read creates nothing on disk
-    fresh_empty = BotSpendLedger(db_path=db_path)
+    # Bare read creates nothing on disk. (The default ledger may already exist: the routine
+    # scheduler saves each routine's watermark as soon as it starts.)
+    fresh_path = tmp_path / "fresh" / "bot_spend_ledger.db"
+    fresh_empty = BotSpendLedger(db_path=fresh_path)
     assert fresh_empty.spent_today("budgetbot") == 0.0
-    assert not db_path.exists()
+    assert not fresh_path.exists()
+    assert BotSpendLedger(db_path=db_path).spent_today("budgetbot") == 0.0
 
     # Run once with real token counts on claude-sonnet-4-6 ($3/1M in, $15/1M out):
     # 10,000 in ($0.03) + 2,000 out ($0.03) = $0.06 > $0.05 daily cap.
@@ -1371,6 +1374,7 @@ async def test_r2_f1_unattended_runs_fail_closed_on_approval_and_apply_unattende
         tool_registry=tool_reg,
         permission_checker=gate,
         permission_prompt=_never_called_prompt,
+        owner_present=True,
     )
     mcp_cfg = {"mcp_servers": {"srv": {"unattended_safe_tools": ["safe_read"]}}}
     bot_ctx = build_bot_loop_context(
@@ -1383,6 +1387,7 @@ async def test_r2_f1_unattended_runs_fail_closed_on_approval_and_apply_unattende
         unattended=True,
     )
     assert bot_ctx.permission_prompt is None
+    assert bot_ctx.owner_present is False  # a bot's run is never the owner at the keyboard
 
     # Wire unattended_safe_tools on EVERY bot path (advertisement + direct call refusal).
     adv = resolve_run_advertisement(

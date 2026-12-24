@@ -23,7 +23,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -36,7 +36,16 @@ from prometheus.bots.manifest import (
 from prometheus.config.paths import data_dir_path
 from prometheus.engine import pause as _pause
 from prometheus.engine.tool_context import (
+    APPROVAL_REQUEST_ID,
+    APPROVED_CARD,
+    OWNER_APPROVED,
+    RUN_ACTING,
+    RUN_BOT_BUDGET_METER,
+    RUN_DELEGATED,
     RUN_SESSION,
+    TOOL_EXECUTION,
+    TURN_MCP_HEADERS,
+    TURN_TRUST,
     BotGuardRefusalError,
     bot_run_context,
     is_bot_run_context,
@@ -99,6 +108,13 @@ CREATE TABLE IF NOT EXISTS bot_spend_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_spend_bot_day
     ON bot_spend_entries (bot_id, utc_day);
+CREATE TABLE IF NOT EXISTS bot_routine_watermarks (
+    bot_id TEXT NOT NULL,
+    routine_id TEXT NOT NULL,
+    last_occurrence TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (bot_id, routine_id)
+);
 """
 
 
@@ -185,6 +201,63 @@ class BotSpendLedger:
                     self._conn.close()
                 finally:
                     self._conn = None
+
+    def load_routine_watermarks(self) -> dict[tuple[str, str], str]:
+        """Read persisted routine occurrence watermarks from this floored SQLite ledger."""
+        with self._lock:
+            conn = self._ensure_conn_locked(create=False)
+            if conn is None:
+                return {}
+            rows = conn.execute(
+                "SELECT bot_id, routine_id, last_occurrence FROM bot_routine_watermarks"
+            ).fetchall()
+            out: dict[tuple[str, str], str] = {}
+            for bid, rid, occ in rows:
+                if isinstance(bid, str) and bid and isinstance(rid, str) and rid and isinstance(occ, str) and occ:
+                    out[(bid, rid)] = occ
+            return out
+
+    def save_routine_watermarks(self, entries: Mapping[tuple[str, str], str]) -> None:
+        """Persist routine occurrence watermarks atomically inside this floored SQLite ledger."""
+        if not entries:
+            return
+        now_ts = time.time()
+        with self._lock:
+            conn = self._ensure_conn_locked(create=True)
+            if conn is None:
+                return
+            conn.executemany(
+                """
+                INSERT INTO bot_routine_watermarks (bot_id, routine_id, last_occurrence, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(bot_id, routine_id) DO UPDATE SET
+                    last_occurrence = excluded.last_occurrence,
+                    updated_at = excluded.updated_at
+                """,
+                [(bid, rid, occ, now_ts) for (bid, rid), occ in entries.items()],
+            )
+            conn.commit()
+            if self._db_path is not None:
+                _chmod_ledger_files(self._db_path)
+
+    def delete_routine_watermarks(self, bot_id: str, routine_ids: Iterable[str] | None = None) -> int:
+        """Delete persisted routine watermarks for *bot_id* (all of its routines when *routine_ids* is None)."""
+        with self._lock:
+            conn = self._ensure_conn_locked(create=False)
+            if conn is None:
+                return 0
+            if routine_ids is None:
+                cur = conn.execute("DELETE FROM bot_routine_watermarks WHERE bot_id = ?", (bot_id,))
+            else:
+                ids = [rid for rid in routine_ids if isinstance(rid, str) and rid]
+                if not ids:
+                    return 0
+                cur = conn.executemany(
+                    "DELETE FROM bot_routine_watermarks WHERE bot_id = ? AND routine_id = ?",
+                    [(bot_id, rid) for rid in ids],
+                )
+            conn.commit()
+            return max(0, int(cur.rowcount or 0))
 
     def spent_today(self, bot_id: str, *, now: float | None = None) -> float:
         day = _utc_day(now)
@@ -599,26 +672,24 @@ class BotRunGuard:
         self._config = config
         self._env = env
 
-    async def run(
+    def precheck(
         self,
         manifest: BotManifest,
-        coro_factory: Callable[[str, int], Awaitable[T]],
         *,
-        session_suffix: str = "main",
-        requested_max_turns: int | None = None,
         now: float | None = None,
-        unattended: bool = False,
-    ) -> T:
-        """Execute *coro_factory(session_id, effective_max_turns)* under all bot guards.
-
-        * Refuses immediately if Pause Everything is active (raises ``pause.Paused``).
-        * Refuses disabled bots, interactive-only plans (B-5), or exhausted daily budgets.
-        * Scopes ``RUN_BOT_ID``, ``RUN_SESSION``, and additive ``RUN_EXTRA_CRITICAL``
-          for the duration of the turn, and tracks the task under ``pause.run_as_turn``
-          so activating Pause Everything mid-run cancels it.
-        """
+        delegation_chain: tuple[str, ...] | None = None,
+    ) -> None:
+        """Refuse a turn that may not start: disabled bot, non-internal delegation target, Pause
+        Everything, an ineligible model/plan, or an exhausted daily budget. :meth:`run` calls this
+        first; the runner also calls it before a run queues for the local model, so a run that could
+        not start is refused at once instead of after waiting its turn."""
         if not manifest.enabled:
             raise BotManifestError(f"bot {manifest.id!r} is disabled")
+        if delegation_chain and manifest.exposure != "internal":
+            raise BotManifestError(
+                f"bot {manifest.id!r} cannot receive delegated handoffs because its exposure is "
+                f"{manifest.exposure!r} (only 'internal' bots may be delegation targets)"
+            )
 
         # 1. Pause Everything stops every bot before start.
         _pause.check()
@@ -633,6 +704,28 @@ class BotRunGuard:
         # 3. Enforce daily spend cap.
         self.spend_ledger.check_budget(manifest, now=now)
 
+    async def run(
+        self,
+        manifest: BotManifest,
+        coro_factory: Callable[[str, int], Awaitable[T]],
+        *,
+        session_suffix: str = "main",
+        requested_max_turns: int | None = None,
+        now: float | None = None,
+        unattended: bool = False,
+        delegation_chain: tuple[str, ...] | None = None,
+    ) -> T:
+        """Execute *coro_factory(session_id, effective_max_turns)* under all bot guards.
+
+        * Refuses immediately if Pause Everything is active (raises ``pause.Paused``).
+        * Refuses disabled bots, interactive-only plans (B-5), or exhausted daily budgets.
+        * Scopes ``RUN_BOT_ID``, ``RUN_SESSION``, additive ``RUN_EXTRA_CRITICAL``,
+          ``RUN_BOT_MEMORY_SCOPE``, and ``RUN_BOT_DELEGATION_SCOPE`` for the duration of
+          the turn, and tracks the task under ``pause.run_as_turn`` so activating Pause
+          Everything mid-run cancels it.
+        """
+        self.precheck(manifest, now=now, delegation_chain=delegation_chain)
+
         # 4. Cap max_turns to the manifest's ceiling.
         effective_max_turns = manifest.limits.max_turns_per_run
         if requested_max_turns is not None:
@@ -646,9 +739,24 @@ class BotRunGuard:
         effective_unattended_ask = bool(
             unattended and manifest.approval_mode == "ask" and manifest.exposure == "internal"
         )
+        browser_scope = manifest.browser_scope()
+        delegation_scope = manifest.delegation_scope()
 
         async def _scoped() -> T:
-            session_tok = RUN_SESSION.set(sid)
+            # Clear ambient caller ContextVars (per-turn MCP headers, prior tool approval flags,
+            # caller budget meter) as defense-in-depth so nothing leaks across bot handoffs.
+            cleared_tokens = (
+                (RUN_SESSION, RUN_SESSION.set(sid), None),
+                (TURN_MCP_HEADERS, TURN_MCP_HEADERS.set(None), None),
+                (OWNER_APPROVED, OWNER_APPROVED.set(False), False),
+                (APPROVED_CARD, APPROVED_CARD.set(None), None),
+                (APPROVAL_REQUEST_ID, APPROVAL_REQUEST_ID.set(None), None),
+                (TOOL_EXECUTION, TOOL_EXECUTION.set(None), None),
+                (RUN_BOT_BUDGET_METER, RUN_BOT_BUDGET_METER.set(None), None),
+                (RUN_ACTING, RUN_ACTING.set(None), None),
+                (RUN_DELEGATED, RUN_DELEGATED.set(None), None),
+                (TURN_TRUST, TURN_TRUST.set((True, None)), (True, None)),
+            )
             try:
                 with bot_run_context(
                     manifest.id,
@@ -657,12 +765,16 @@ class BotRunGuard:
                     unattended=unattended,
                     unattended_ask=effective_unattended_ask,
                     allowed_skills=manifest.skills,
+                    browser_scope=browser_scope,
+                    delegation_scope=delegation_scope,
+                    delegation_chain=delegation_chain,
                 ):
                     return await coro_factory(sid, effective_max_turns)
             finally:
-                try:
-                    RUN_SESSION.reset(session_tok)
-                except ValueError:
-                    RUN_SESSION.set(None)
+                for var, tok, fallback in reversed(cleared_tokens):
+                    try:
+                        var.reset(tok)  # type: ignore[arg-type]
+                    except ValueError:
+                        var.set(fallback)  # type: ignore[arg-type]
 
         return await _pause.run_as_turn(_scoped())

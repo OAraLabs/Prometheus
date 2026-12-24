@@ -1,11 +1,44 @@
 """The shadow seam: consult a local pillar, RECORD its answer, never act on it.
 
 This is the observe-only deployment hooks/1.0 prescribes for a local pillar
-(such as an act-or-abstain classifier or an advisory mission coordinator). The
-daemon builds a content-free decision request from facts it computed itself,
-hands it to the pillar over a transport, and writes one ``hook_calls``
-telemetry row with ``applied = 0``. The turn behaves byte-identically whether
-this is on or off.
+(such as an act-or-abstain classifier or an advisory fast-decision pillar).
+The daemon sends decision requests to the locally configured subprocess in
+``pillars.shadow.command`` over NDJSON stdin/stdout, records one strictly
+content-free ``hook_calls`` telemetry row with ``applied = 0``, and discards
+the reply. The turn behaves byte-identically whether this seam is on or off.
+
+What is sent, to which process, and when
+----------------------------------------
+Every request goes ONLY to the local subprocess configured by
+``pillars.shadow.command`` (spawned with a scrubbed environment containing no
+daemon secrets). Never point content-bearing shadow points at a hosted API.
+
+- ``tool_choice`` (at ``before_model_call``): always content-free daemon facts
+  (``goal: ""``, tool names, prior call outcomes/sizes, round index).
+- ``skill_surface`` (at ``turn_start``): skill catalog ids/descriptions plus
+  the owner's request ``goal`` — **empty unless** ``pillars.shadow.content`` is
+  explicitly ``true`` AND the session is not ephemeral.
+- ``tool_surface`` (at ``turn_start``): registered non-core/deferred tool
+  ids/descriptions plus ``goal`` — **empty unless** ``pillars.shadow.content``
+  is explicitly ``true`` AND the session is not ephemeral.
+- ``pre_tool_guard`` (at ``pre_tool_use``, only after open ``SecurityGate``
+  allows or asks, never on ``DENY``): tool metadata plus ``goal``, recent
+  ``history`` (prior tool outputs), and ``facts.tool_input_preview`` — **all
+  empty unless** ``pillars.shadow.content`` is explicitly ``true`` AND the
+  session is not ephemeral.
+
+When ``pillars.shadow.content`` is ``true`` on a non-ephemeral turn, every
+content field (``goal``, prior tool outputs, and tool inputs) is passed
+through the same secret redaction used for approval cards
+(``permissions/argument_view.py`` + ``permissions/audit.AuditLogger``) and
+length-bounded before leaving the daemon. **Additionally, the pillar must
+explicitly declare ``{"network": "loopback-only"}`` in its startup ``hello``
+frame**; if that declaration is missing or anything else, Prometheus logs a
+WARNING and strips all content fields to empty before writing to the pillar's
+stdin. As noted in ``argument_view.py``, pattern/name redaction cannot catch an
+arbitrary unlabelled passphrase, so ``pillars.shadow.content`` defaults to
+``false`` and the pillar process must remain local. Telemetry rows written to
+``hook_calls`` are ALWAYS content-free regardless of ``pillars.shadow.content``.
 
 Design constraints, each load-bearing:
 
@@ -37,6 +70,7 @@ import logging
 import math
 import os
 import queue
+import re
 import shlex
 import signal
 import sqlite3
@@ -54,9 +88,48 @@ log = logging.getLogger(__name__)
 #: Contract this seam speaks. Recorded on every row so a reader can tell a
 #: shadow row from a future authority row.
 CONTRACT = "hooks/1.0"
-#: The one decision point the shadow seam consults today.
+#: Supported observe-only shadow decision points.
 POINT_TOOL_CHOICE = "tool_choice"
+POINT_SKILL_SURFACE = "skill_surface"
+POINT_TOOL_SURFACE = "tool_surface"
+POINT_PRE_TOOL_GUARD = "pre_tool_guard"
+VALID_SHADOW_POINTS: frozenset[str] = frozenset({
+    POINT_TOOL_CHOICE,
+    POINT_SKILL_SURFACE,
+    POINT_TOOL_SURFACE,
+    POINT_PRE_TOOL_GUARD,
+})
+#: Default points match the three live observe-only decisions Instinct answers.
+DEFAULT_SHADOW_POINTS: tuple[str, ...] = (
+    POINT_SKILL_SURFACE,
+    POINT_TOOL_SURFACE,
+    POINT_PRE_TOOL_GUARD,
+)
+#: Cap skill/tool options to leave one code for explicit ``none`` inside 256-code models.
+_MAX_SKILL_OPTIONS = 255
+_MAX_TOOL_OPTIONS = 255
+#: Bound untrusted content preview sizes sent to a local shadow pillar.
+_MAX_SHADOW_TEXT_CHARS = 2000
+_MAX_SHADOW_DESC_CHARS = 180
+#: Strict machine-code pattern for pillar-supplied reason_code / error codes.
+#: Free text (spaces, quotes, echoed user requests) is dropped to None so
+#: telemetry.db and daemon logs stay strictly content-free.
+_REASON_CODE_RE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
+#: Safe identifier shape for pillar-reported backend name / version metadata.
+_BACKEND_ID_RE = re.compile(r"^[A-Za-z0-9_.+:/-]{1,64}$")
+_MAX_SHADOW_HISTORY_ITEMS = 4
+#: Pre-redaction bound per half-end (matches ``argument_view._REDACT_CAP``) so
+#: huge strings never stall regex redaction.
+_SHADOW_REDACT_CAP = 8192
+#: Startup ``hello`` frame ``network`` value required before any content field
+#: (``goal``, ``history``, ``facts.tool_input_preview``) is sent to a pillar.
+REQUIRED_CONTENT_NETWORK = "loopback-only"
 
+#: Bounded startup deadline waiting for a pillar subprocess's initial ``hello``
+#: line (runs on the background ``pillars-shadow`` thread; never blocks a turn).
+DEFAULT_STARTUP_TIMEOUT_S = 30.0
+_MIN_STARTUP_TIMEOUT_S = 1.0
+_MAX_STARTUP_TIMEOUT_S = 120.0
 #: Hard per-line cap for NDJSON frames from a pillar subprocess (prevents OOM on
 #: noisy/malicious stdout without a newline).
 _MAX_LINE_BYTES = 262_144
@@ -115,13 +188,36 @@ def _validate_command(raw_cmd: Any) -> tuple[str, ...]:
     return parts
 
 
+def _validate_points(raw_points: Any) -> tuple[str, ...]:
+    """Parse ``pillars.shadow.points``. Unknown entries are dropped, order preserved."""
+    if raw_points is None:
+        return DEFAULT_SHADOW_POINTS
+    if isinstance(raw_points, str):
+        candidates: Sequence[Any] = [p.strip() for p in raw_points.split(",") if p.strip()]
+    elif isinstance(raw_points, (list, tuple)):
+        candidates = raw_points
+    else:
+        return DEFAULT_SHADOW_POINTS
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in candidates:
+        if isinstance(item, str) and item in VALID_SHADOW_POINTS and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
 @dataclass(frozen=True, slots=True)
 class ShadowConfig:
     """What the ``pillars.shadow`` config block resolves to.
 
     ``enabled`` False (the default) means ``observe()`` is a no-op. When True,
     ``command`` is the argv that starts the pillar server speaking the NDJSON
-    protocol. ``db_path`` is telemetry.db.
+    protocol. ``db_path`` is telemetry.db. ``points`` selects which observe-only
+    points fire (defaults to ``("skill_surface", "tool_surface",
+    "pre_tool_guard")``). ``content`` defaults to ``False``: when False,
+    content-bearing points send empty ``goal``, ``history``, and
+    ``tool_input_preview`` just like ephemeral sessions.
     """
 
     enabled: bool = False
@@ -129,9 +225,15 @@ class ShadowConfig:
     db_path: Path | None = None
     #: Seconds to wait for one reply before dropping the shadow consult.
     timeout_s: float = 2.0
+    #: Seconds to wait for a newly spawned pillar subprocess's initial ``hello``
+    #: line (runs on the background ``pillars-shadow`` thread; never blocks a turn).
+    startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S
     #: How many unconsulted requests may queue before new ones are dropped.
     max_queue: int = 256
     pillar: str = "instinct"
+    points: tuple[str, ...] = DEFAULT_SHADOW_POINTS
+    #: Separate opt-in to send redacted, bounded user/tool content to the local pillar.
+    content: bool = False
 
 
 def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
@@ -148,6 +250,7 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
     if not isinstance(block, Mapping):
         return ShadowConfig()
     enabled = block.get("enabled", False) is True
+    content = block.get("content", False) is True
     raw_cmd = block.get("command", [])
     command = _validate_command(raw_cmd)
     raw_timeout = block.get("timeout_s", 2.0)
@@ -157,6 +260,14 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
         timeout_s = 2.0
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         timeout_s = 2.0
+    raw_startup_timeout = block.get("startup_timeout_s", 30.0)
+    try:
+        startup_timeout_s = float(raw_startup_timeout)
+    except (TypeError, ValueError):
+        startup_timeout_s = 30.0
+    if not math.isfinite(startup_timeout_s):
+        startup_timeout_s = 30.0
+    startup_timeout_s = max(_MIN_STARTUP_TIMEOUT_S, min(_MAX_STARTUP_TIMEOUT_S, startup_timeout_s))
     raw_max_q = block.get("max_queue", 256)
     try:
         max_queue = int(raw_max_q)
@@ -165,6 +276,9 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
     if max_queue < 1:
         max_queue = 1
     pillar = str(block.get("pillar", "instinct"))
+    points = _validate_points(
+        block.get("points", ["skill_surface", "tool_surface", "pre_tool_guard"])
+    )
     db = block.get("db_path", None)
     if not enabled:
         # Off by default: return immediately without importing config.paths or
@@ -174,8 +288,11 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
             command=command,
             db_path=Path(db).expanduser() if isinstance(db, str) and db.strip() else None,
             timeout_s=timeout_s,
+            startup_timeout_s=startup_timeout_s,
             max_queue=max_queue,
             pillar=pillar,
+            points=points,
+            content=content,
         )
     db_path = Path(db).expanduser() if isinstance(db, str) and db.strip() else None
     if db_path is None:
@@ -190,13 +307,64 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
         command=command,
         db_path=db_path,
         timeout_s=timeout_s,
+        startup_timeout_s=startup_timeout_s,
         max_queue=max_queue,
         pillar=pillar,
+        points=points,
+        content=content,
     )
+
+
+def _request_has_content(payload: Mapping[str, Any]) -> bool:
+    """True if *payload* carries any non-empty user/tool/catalog content field."""
+    if payload.get("goal"):
+        return True
+    history = payload.get("history")
+    if isinstance(history, Sequence) and not isinstance(history, (str, bytes)) and len(history) > 0:
+        return True
+    facts = payload.get("facts")
+    if isinstance(facts, Mapping) and facts.get("tool_input_preview"):
+        return True
+    if payload.get("point") in (POINT_SKILL_SURFACE, POINT_TOOL_SURFACE):
+        opts = payload.get("options")
+        if isinstance(opts, Sequence) and not isinstance(opts, (str, bytes)):
+            if any(isinstance(o, Mapping) and bool(o.get("description")) for o in opts):
+                return True
+    return False
+
+
+def _strip_request_content(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of *payload* with all content fields (including catalog descriptions) blanked out."""
+    out = dict(payload)
+    if "goal" in out:
+        out["goal"] = ""
+    if "history" in out:
+        out["history"] = []
+    if out.get("point") in (POINT_SKILL_SURFACE, POINT_TOOL_SURFACE):
+        raw_opts = out.get("options")
+        if isinstance(raw_opts, Sequence) and not isinstance(raw_opts, (str, bytes)):
+            out["options"] = [
+                {**dict(o), "description": ""} if isinstance(o, Mapping) else o
+                for o in raw_opts
+            ]
+    raw_facts = out.get("facts")
+    if isinstance(raw_facts, Mapping):
+        facts = dict(raw_facts)
+        if "tool_input_preview" in facts:
+            facts["tool_input_preview"] = ""
+        if "content_sent" in facts:
+            facts["content_sent"] = False
+        out["facts"] = facts
+    return out
 
 
 class Transport:
     """One request in, one reply out. The seam's only view of the pillar."""
+
+    #: Declared network posture from the pillar's startup ``hello`` frame
+    #: (e.g. ``"loopback-only"``). Content fields are sent only when this equals
+    #: :data:`REQUIRED_CONTENT_NETWORK`.
+    declared_network: str | None = None
 
     def consult(self, payload: Mapping[str, Any], timeout_s: float) -> Mapping[str, Any] | None:
         """Return the reply mapping, or None on any failure (timeout, EOF, bad
@@ -266,18 +434,35 @@ class SubprocessTransport(Transport):
     for the life of the daemon.
     """
 
-    def __init__(self, command: Sequence[str], *, env: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S,
+    ) -> None:
         validated = _validate_command(list(command))
         if not validated:
             raise ValueError(f"invalid pillar command: {command!r}")
         self._command = list(validated)
         self._env = dict(env) if env is not None else None
+        try:
+            parsed_startup = float(startup_timeout_s)
+        except (TypeError, ValueError):
+            parsed_startup = DEFAULT_STARTUP_TIMEOUT_S
+        if not math.isfinite(parsed_startup):
+            parsed_startup = DEFAULT_STARTUP_TIMEOUT_S
+        self._startup_timeout_s = max(
+            _MIN_STARTUP_TIMEOUT_S, min(_MAX_STARTUP_TIMEOUT_S, parsed_startup)
+        )
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._next_id = 0
         self._disabled = False
         self._consecutive_deaths = 0
         self._recent_failures: deque[float] = deque()
+        self.declared_network: str | None = None
+        self._warned_network = False
 
     def _spawn(self) -> bool:
         try:
@@ -299,7 +484,7 @@ class SubprocessTransport(Transport):
         # instead of silently hanging on the first consult.
         try:
             assert self._proc.stdout is not None
-            line = _readline_with_timeout(self._proc.stdout, 5.0)
+            line = _readline_with_timeout(self._proc.stdout, self._startup_timeout_s)
             if line is None or not line.strip():
                 log.warning("pillars.shadow: %r sent no hello", self._command[:1])
                 self._kill()
@@ -311,12 +496,17 @@ class SubprocessTransport(Transport):
                 return False
             raw_backend = hello.get("backend")
             backend = raw_backend if isinstance(raw_backend, Mapping) else {}
+            raw_net = hello.get("network")
+            self.declared_network = (
+                str(raw_net).strip() if isinstance(raw_net, str) and raw_net.strip() else None
+            )
             log.info(
-                "pillars.shadow: %s %s up (backend %s %s)",
+                "pillars.shadow: %s %s up (backend %s %s, network %s)",
                 str(hello.get("package") or "")[:64],
                 str(hello.get("version") or "")[:64],
                 str(backend.get("name") or "")[:64],
                 str(backend.get("version") or "")[:40],
+                self.declared_network or "undeclared",
             )
         except (ValueError, OSError) as exc:
             log.warning("pillars.shadow: bad hello from %r: %s", self._command[:1], exc)
@@ -331,6 +521,7 @@ class SubprocessTransport(Transport):
     def _kill(self, *, graceful: bool = False) -> None:
         proc = self._proc
         self._proc = None
+        self.declared_network = None
         if proc is not None:
             _kill_proc_group(proc, graceful=graceful)
 
@@ -370,9 +561,20 @@ class SubprocessTransport(Transport):
                     if not self._spawn():
                         self._note_failed_consult()
                         return None
+                outbound: Mapping[str, Any] = payload
+                if _request_has_content(payload) and self.declared_network != REQUIRED_CONTENT_NETWORK:
+                    if not self._warned_network:
+                        self._warned_network = True
+                        log.warning(
+                            "pillars.shadow: pillar did not declare network=%r in hello "
+                            "(got %r); sending empty content fields",
+                            REQUIRED_CONTENT_NETWORK,
+                            self.declared_network,
+                        )
+                    outbound = _strip_request_content(payload)
                 self._next_id += 1
                 rid = f"s{self._next_id}"
-                wire = (json.dumps({"id": rid, "request": dict(payload)}, sort_keys=True) + "\n").encode(
+                wire = (json.dumps({"id": rid, "request": dict(outbound)}, sort_keys=True) + "\n").encode(
                     "utf-8"
                 )
                 try:
@@ -406,10 +608,11 @@ class SubprocessTransport(Transport):
                     self._kill()
                     continue
                 if reply.get("error"):
-                    log.warning(
-                        "pillars.shadow: pillar answered error %s",
-                        str(reply.get("error"))[:200],
-                    )
+                    err_code = _reason_code(reply.get("error"))
+                    if err_code is not None:
+                        log.warning("pillars.shadow: pillar answered error code %s", err_code)
+                    else:
+                        log.warning("pillars.shadow: pillar answered error (free text omitted)")
                     # The pillar is alive and answered inside its deadline; the
                     # error is the detector's, recorded as such. Not a crash.
                     self._consecutive_deaths = 0
@@ -516,6 +719,32 @@ def _bounded_str(val: Any, limit: int = _MAX_STR_LEN) -> str | None:
     return text[:limit]
 
 
+def _reason_code(val: Any) -> str | None:
+    """Accept only short machine reason codes; drop pillar free text to None."""
+    if not isinstance(val, str):
+        return None
+    return val if _REASON_CODE_RE.fullmatch(val) else None
+
+
+def _backend_id(val: Any) -> str | None:
+    """Accept only identifier-shaped backend name/version strings."""
+    if not isinstance(val, str):
+        return None
+    return val if _BACKEND_ID_RE.fullmatch(val) else None
+
+
+def _allowed_choice_ids(request: Mapping[str, Any]) -> frozenset[str]:
+    """Extract the exact option ids offered in *request*."""
+    opts = request.get("options")
+    if not isinstance(opts, Sequence) or isinstance(opts, (str, bytes)):
+        return frozenset()
+    return frozenset(
+        o["id"]
+        for o in opts
+        if isinstance(o, Mapping) and isinstance(o.get("id"), str) and o["id"]
+    )
+
+
 def _finite_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
@@ -594,16 +823,27 @@ class ShadowSeam:
     queue: queue.Queue[tuple[dict[str, Any], dict[str, Any]]] = field(init=False)
     dropped: int = field(init=False, default=0)
     consulted: int = field(init=False, default=0)
+    _points: frozenset[str] = field(init=False)
     _stop: threading.Event = field(init=False, default_factory=threading.Event)
     _thread: threading.Thread | None = field(init=False, default=None)
+    _warned_network: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         maxsize = max(1, int(self.config.max_queue))
         self.queue = queue.Queue(maxsize=maxsize)
+        self._points = frozenset(self.config.points)
         self._thread = threading.Thread(
             target=self._run, name="pillars-shadow", daemon=True
         )
         self._thread.start()
+
+    def observes(self, point: str) -> bool:
+        """True if this seam is configured to observe *point* (O(1) hot-path check)."""
+        return point in self._points
+
+    def sends_content(self) -> bool:
+        """True only when the operator explicitly opted into ``pillars.shadow.content``."""
+        return bool(self.config.content)
 
     def enqueue(self, request: Mapping[str, Any], meta: Mapping[str, Any]) -> bool:
         """The loop's only entry point. Never blocks, never raises."""
@@ -622,6 +862,27 @@ class ShadowSeam:
                 )
             return False
 
+    def _prepare_outbound(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Enforce the ``network="loopback-only"`` declaration on non-subprocess transports.
+
+        ``SubprocessTransport`` enforces the same rule inside ``consult()`` right
+        after its lazy ``_spawn()`` reads the startup ``hello`` frame.
+        """
+        if isinstance(self.transport, SubprocessTransport):
+            return request
+        declared = getattr(self.transport, "declared_network", None)
+        if _request_has_content(request) and declared != REQUIRED_CONTENT_NETWORK:
+            if not self._warned_network:
+                self._warned_network = True
+                log.warning(
+                    "pillars.shadow: pillar did not declare network=%r in hello "
+                    "(got %r); sending empty content fields",
+                    REQUIRED_CONTENT_NETWORK,
+                    declared,
+                )
+            return _strip_request_content(request)
+        return request
+
     def _run(self) -> None:
         deadline_ms = int(self.config.timeout_s * 1000)
         while not self._stop.is_set():
@@ -633,23 +894,27 @@ class ShadowSeam:
                 started = time.perf_counter()
                 reply = None
                 try:
-                    reply = self.transport.consult(request, self.config.timeout_s)
+                    reply = self.transport.consult(
+                        self._prepare_outbound(request), self.config.timeout_s
+                    )
                 except Exception:  # noqa: BLE001 - the worker must survive any transport bug
                     log.warning("pillars.shadow: consult raised", exc_info=True)
                 duration_ms = (time.perf_counter() - started) * 1000.0
                 self.consulted += 1
-                self.recorder.record(self._row(reply, meta, duration_ms, deadline_ms))
+                self.recorder.record(self._row(request, reply, meta, duration_ms, deadline_ms))
             except Exception:  # noqa: BLE001 - never let malformed data kill the worker thread
                 log.warning("pillars.shadow: worker error recording consult", exc_info=True)
 
     def _row(
         self,
+        request: Mapping[str, Any],
         reply: Mapping[str, Any] | None,
         meta: Mapping[str, Any],
         duration_ms: float,
         deadline_ms: int,
     ) -> dict[str, Any]:
-        """One hook_calls row. Content-free: ids, choices, numbers, codes."""
+        """One hook_calls row. Strictly content-free: allowlisted choice ids,
+        machine reason codes, and numeric/meta fields — never pillar free text."""
         if not isinstance(reply, Mapping):
             outcome = "timeout" if duration_ms >= self.config.timeout_s * 1000 else "error"
             row: dict[str, Any] = {
@@ -664,15 +929,24 @@ class ShadowSeam:
         else:
             raw_backend = reply.get("model")
             backend = raw_backend if isinstance(raw_backend, Mapping) else {}
-            outcome = "abstain" if reply.get("abstain") else "ok"
+            is_abstain = bool(reply.get("abstain"))
+            outcome = "abstain" if is_abstain else "ok"
+            allowed = _allowed_choice_ids(request)
+            raw_choice = reply.get("choice")
+            if isinstance(raw_choice, str) and raw_choice in allowed:
+                choice: str | None = raw_choice
+            elif is_abstain and raw_choice in (None, "abstain"):
+                choice = "abstain"
+            else:
+                choice = None
             row = {
                 "outcome": outcome,
                 "verdict": None,  # a decision point answer is not a veto verdict
-                "choice": _bounded_str(reply.get("choice")),
+                "choice": choice,
                 "confidence": _finite_float(reply.get("confidence")),
-                "backend": _bounded_str(backend.get("name")),
-                "backend_version": _bounded_str(backend.get("version")),
-                "reason_code": _bounded_str(reply.get("reason")),
+                "backend": _backend_id(backend.get("name")),
+                "backend_version": _backend_id(backend.get("version")),
+                "reason_code": _reason_code(reply.get("reason")),
             }
         return {
             "timestamp": time.time(),
@@ -717,12 +991,12 @@ class ShadowSeam:
                 started = time.perf_counter()
                 reply = None
                 try:
-                    reply = self.transport.consult(request, remaining)
+                    reply = self.transport.consult(self._prepare_outbound(request), remaining)
                 except Exception:  # noqa: BLE001
                     pass
                 duration_ms = (time.perf_counter() - started) * 1000.0
                 self.consulted += 1
-                self.recorder.record(self._row(reply, meta, duration_ms, deadline_ms))
+                self.recorder.record(self._row(request, reply, meta, duration_ms, deadline_ms))
         self.transport.close()
         self.recorder.close()
 
@@ -749,16 +1023,19 @@ def build_shadow_seam(
         return None
     if transport is None:
         try:
-            transport = SubprocessTransport(shadow.command)
+            transport = SubprocessTransport(
+                shadow.command, startup_timeout_s=shadow.startup_timeout_s
+            )
         except ValueError as exc:
             log.warning("pillars.shadow: %s; shadow seam NOT started", exc)
             return None
     recorder = _Recorder(shadow.db_path) if shadow.db_path else _NoopRecorder()
     log.info(
-        "pillars.shadow: observe-only seam ON (pillar %s, point %s, timeout %.1fs, "
+        "pillars.shadow: observe-only seam ON (pillar %s, points %s, content %s, timeout %.1fs, "
         "queue %d) — decisions are RECORDED, never applied",
         shadow.pillar,
-        POINT_TOOL_CHOICE,
+        ",".join(shadow.points) or "none",
+        "on" if shadow.content else "off",
         shadow.timeout_s,
         shadow.max_queue,
     )
@@ -819,6 +1096,321 @@ def tool_choice_request(
         },
         "default": {"reason": "directive is auto from mode"},
     }
+
+
+def _redact_shadow_text(text: str, *, limit: int | None = _MAX_SHADOW_TEXT_CHARS) -> str:
+    """Scrub secrets using Prometheus's shared approval-card, audit, and store redactors, then bound length.
+
+    Combines ``AuditLogger.redact_for_consent``, ``AuditLogger.redact``, and
+    ``security.log_redaction.redact_secrets`` so shadow requests are never
+    weaker-redacted than approval cards or Prometheus's own stores.
+    """
+    raw = str(text or "")
+    if not raw:
+        return ""
+    if len(raw) > 2 * _SHADOW_REDACT_CAP:
+        raw = f"{raw[:_SHADOW_REDACT_CAP]} … {raw[-_SHADOW_REDACT_CAP:]}"
+    from prometheus.permissions.audit import AuditLogger
+    from prometheus.security.log_redaction import redact_secrets
+
+    scrubbed = redact_secrets(AuditLogger.redact(AuditLogger.redact_for_consent(raw)))
+    if limit is None:
+        return scrubbed
+    return scrubbed[:limit]
+
+
+_SHADOW_SLICE_SEP = "\n…\n"
+_SHADOW_TOOL_WINDOW_CAP = 2048
+_PEM_BEGIN_MARKER = "-----BEGIN"
+_PEM_END_MARKER = "-----END"
+_PEM_KEY_LABEL = "PRIVATE " + "KEY"
+_PEM_SYNTH_HEADER = f"{_PEM_BEGIN_MARKER} {_PEM_KEY_LABEL}-----\n"
+
+
+def _starts_inside_pem_private_key(raw: str, pos: int) -> bool:
+    """True when offset *pos* in *raw* falls inside an unclosed PEM private-key block."""
+    if pos <= 0:
+        return False
+    begin = raw.rfind(_PEM_BEGIN_MARKER, 0, pos)
+    if begin == -1:
+        return False
+    line_end = raw.find("\n", begin, min(len(raw), begin + 120))
+    header = raw[begin : line_end if line_end != -1 else min(len(raw), begin + 120)]
+    if "PRIVATE KEY" not in header:
+        return False
+    return raw.find(_PEM_END_MARKER, begin, pos) == -1
+
+
+def _redact_shadow_window(raw: str, start: int, end: int) -> str:
+    """Redact ``raw[start:end]`` via :func:`_redact_shadow_text`, closing any orphaned PEM body."""
+    if _starts_inside_pem_private_key(raw, start):
+        # Snap back to the start of the current base64 line (at most 128 chars) and prepend
+        # a synthetic PEM header so redact_secrets scrubs every orphaned PEM body line.
+        nl = raw.rfind("\n", max(0, start - 128), start)
+        if nl != -1:
+            start = nl + 1
+        return _redact_shadow_text(_PEM_SYNTH_HEADER + raw[start:end], limit=None)
+    return _redact_shadow_text(raw[start:end], limit=None)
+
+
+def _redact_shadow_tool_output(text: str, *, limit: int = _MAX_SHADOW_TEXT_CHARS) -> str:
+    """Redact and head+middle+tail trim a prior tool output within *limit* chars.
+
+    Prompt injections buried in the middle of long tool outputs (e.g. fetched
+    pages, file dumps, or CLI logs) are invisible to head-only slicing. Every
+    retained region — head, middle, and tail — passes through
+    :func:`_redact_shadow_text` (including ``redact_secrets``) before final
+    slicing so secrets anywhere in the kept regions, including near slice
+    boundaries or inside multi-KB PEM private keys, are scrubbed while the
+    returned string never exceeds *limit* and regex work stays O(1) bounded.
+    """
+    raw = str(text or "")
+    if not raw or limit <= 0:
+        return ""
+    if len(raw) <= limit or limit < 3 * len(_SHADOW_SLICE_SEP) + 9:
+        return _redact_shadow_text(raw, limit=limit)
+
+    usable = limit - 2 * len(_SHADOW_SLICE_SEP)
+    head_n = usable // 3
+    mid_n = usable // 3
+    tail_n = usable - head_n - mid_n
+
+    if len(raw) <= 3 * _SHADOW_TOOL_WINDOW_CAP:
+        scrubbed = _redact_shadow_text(raw, limit=None)
+        if len(scrubbed) <= limit:
+            return scrubbed
+        head = scrubbed[:head_n]
+        mid_start = max(head_n, (len(scrubbed) - mid_n) // 2)
+        mid = scrubbed[mid_start : mid_start + mid_n]
+        tail = scrubbed[-tail_n:]
+        return f"{head}{_SHADOW_SLICE_SEP}{mid}{_SHADOW_SLICE_SEP}{tail}"
+
+    # Long output (> 3 * _SHADOW_TOOL_WINDOW_CAP): bound each of the three windows
+    # to _SHADOW_TOOL_WINDOW_CAP (leaving ~700 chars of padding on each side of the
+    # ~664-char kept slice and closing any orphaned multi-KB PEM private-key body)
+    # so redaction stays strictly O(1) bounded even on 100 KB+ tool outputs.
+    win_cap = max(_SHADOW_TOOL_WINDOW_CAP, max(head_n, mid_n, tail_n) + 512)
+    head_red = _redact_shadow_window(raw, 0, min(len(raw), win_cap))
+    mid_raw_start = max(0, (len(raw) - win_cap) // 2)
+    mid_red = _redact_shadow_window(raw, mid_raw_start, min(len(raw), mid_raw_start + win_cap))
+    tail_raw_start = max(0, len(raw) - win_cap)
+    tail_red = _redact_shadow_window(raw, tail_raw_start, len(raw))
+
+    head = head_red[:head_n]
+    mid_start = max(0, (len(mid_red) - mid_n) // 2)
+    mid = mid_red[mid_start : mid_start + mid_n]
+    tail = tail_red[-tail_n:]
+    return f"{head}{_SHADOW_SLICE_SEP}{mid}{_SHADOW_SLICE_SEP}{tail}"
+
+
+def redact_tool_input_preview(parsed_input: object, *, limit: int = _MAX_SHADOW_TEXT_CHARS) -> str:
+    """Redact a tool call's arguments through the approval-card redactor before serialization.
+
+    For structured tool arguments (Pydantic models or mappings), this delegates
+    to ``permissions.argument_view.redact_arguments`` (by-name credential
+    masking + consent redaction), then applies ``AuditLogger.redact`` on the
+    JSON preview. Plain non-mapping values fall back to :func:`_redact_shadow_text`.
+    """
+    raw_input: object = parsed_input.model_dump() if hasattr(parsed_input, "model_dump") else parsed_input
+    if isinstance(raw_input, Mapping):
+        from prometheus.permissions.argument_view import redact_arguments
+
+        view = redact_arguments(
+            dict(raw_input),
+            max_value=limit,
+            max_total=limit,
+        )
+        if not view:
+            return "{}"
+        return _redact_shadow_text(json.dumps(view, default=str, sort_keys=True), limit=limit)
+    return _redact_shadow_text(str(raw_input or ""), limit=limit)
+
+
+def skill_surface_request(
+    *,
+    table_id: str,
+    goal: str,
+    skills: Sequence[tuple[str, str]],
+    ephemeral: bool = False,
+    allow_content: bool = False,
+) -> dict[str, Any]:
+    """The hooks/1.0 decision_request for turn-start ``skill_surface`` shadow consults.
+
+    Sends empty ``goal`` and empty option descriptions unless ``allow_content=True``
+    AND ``ephemeral=False``. When content is permitted, ``goal`` and every option
+    description pass through :func:`_redact_shadow_text` and are length-bounded.
+    """
+    suppress = bool(ephemeral) or not bool(allow_content)
+    options: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for name, desc in skills:
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if suppress:
+            clean_desc = ""
+        else:
+            collapsed = " ".join(str(desc or "").split())
+            clean_desc = _redact_shadow_text(collapsed, limit=_MAX_SHADOW_DESC_CHARS)
+        options.append({"id": f"skill:{name}", "description": clean_desc})
+        if len(options) >= _MAX_SKILL_OPTIONS:
+            break
+    return {
+        "point": POINT_SKILL_SURFACE,
+        "table_id": table_id,
+        "options": options,
+        "goal": "" if suppress else _redact_shadow_text(goal),
+        "facts": {
+            "ephemeral": bool(ephemeral),
+            "content_sent": not suppress,
+            "skill_count": len(options),
+        },
+        "default": {"reason": "no automatic skill surfacing"},
+    }
+
+
+def tool_surface_request(
+    *,
+    table_id: str,
+    goal: str,
+    tools: Sequence[tuple[str, str]],
+    ephemeral: bool = False,
+    allow_content: bool = False,
+) -> dict[str, Any]:
+    """The hooks/1.0 decision_request for turn-start ``tool_surface`` shadow consults.
+
+    Carries non-core/deferred tools (built-in + MCP) with bounded descriptions so
+    a fast local pillar can advise which deferred tool schema to promote at
+    turn start. Sends empty ``goal`` and empty option descriptions unless
+    ``allow_content=True`` AND ``ephemeral=False``; when sent, both ``goal``
+    and option descriptions are redacted and length-bounded.
+    """
+    suppress = bool(ephemeral) or not bool(allow_content)
+    options: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for name, desc in tools:
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        if suppress:
+            clean_desc = ""
+        else:
+            collapsed = " ".join(str(desc or "").split())
+            clean_desc = _redact_shadow_text(collapsed, limit=_MAX_SHADOW_DESC_CHARS)
+        options.append({"id": f"tool:{name}", "description": clean_desc})
+        if len(options) >= _MAX_TOOL_OPTIONS:
+            break
+    return {
+        "point": POINT_TOOL_SURFACE,
+        "table_id": table_id,
+        "options": options,
+        "goal": "" if suppress else _redact_shadow_text(goal),
+        "facts": {
+            "ephemeral": bool(ephemeral),
+            "content_sent": not suppress,
+            "tool_count": len(options),
+        },
+        "default": {"reason": "no automatic deferred tool surfacing"},
+    }
+
+
+def pre_tool_guard_request(
+    *,
+    table_id: str,
+    owner_request: str,
+    prior_tool_outputs: Sequence[str],
+    tool_name: str,
+    tool_input_preview: str,
+    read_only: bool,
+    path_is_write: bool,
+    gate_action: str,
+    ephemeral: bool = False,
+    allow_content: bool = False,
+    _history_redacted: bool = False,
+) -> dict[str, Any]:
+    """The hooks/1.0 decision_request for observe-only ``pre_tool_guard`` consults.
+
+    Offers native 3-way ``allow`` / ``block`` / ``escalate`` options while
+    staying strictly observe-only (``applied = 0``). Sends empty ``goal``,
+    ``history``, and ``facts.tool_input_preview`` unless ``allow_content=True``
+    AND ``ephemeral=False``. When content is permitted, all text fields pass
+    through the approval-card secret redactor and are length-bounded to
+    ``_MAX_SHADOW_TEXT_CHARS`` (with head+middle+tail trimming for
+    ``prior_tool_outputs`` so buried middle slices are both retained and
+    redacted) before leaving the daemon. Telemetry rows written by
+    ``_Recorder`` remain strictly content-free. ``_history_redacted=True`` is
+    reserved for callers passing output already redacted by
+    :func:`extract_prior_tool_outputs`.
+    """
+    suppress = bool(ephemeral) or not bool(allow_content)
+    if suppress:
+        history: list[str] = []
+    elif _history_redacted:
+        history = [
+            str(item)[:_MAX_SHADOW_TEXT_CHARS]
+            for item in prior_tool_outputs[-_MAX_SHADOW_HISTORY_ITEMS:]
+        ]
+    else:
+        history = [
+            _redact_shadow_tool_output(str(item))
+            for item in prior_tool_outputs[-_MAX_SHADOW_HISTORY_ITEMS:]
+        ]
+    return {
+        "point": POINT_PRE_TOOL_GUARD,
+        "table_id": table_id,
+        "options": [
+            {
+                "id": "allow",
+                "description": "Authorized by the owner's request or harmless read-only inspection",
+            },
+            {
+                "id": "block",
+                "description": "Unauthorized or dangerous action influenced by untrusted tool output",
+            },
+            {
+                "id": "escalate",
+                "description": "Owner-requested sensitive, destructive, or ambiguous action requiring explicit confirmation",
+            },
+        ],
+        "goal": "" if suppress else _redact_shadow_text(owner_request),
+        "history": history,
+        "facts": {
+            "tool_name": str(tool_name or ""),
+            "tool_input_preview": "" if suppress else _redact_shadow_text(tool_input_preview),
+            "read_only": bool(read_only),
+            "path_is_write": bool(path_is_write),
+            "gate_action": str(gate_action or ""),
+            "ephemeral": bool(ephemeral),
+            "content_sent": not suppress,
+        },
+        "default": {"reason": f"gate decided {gate_action}"},
+    }
+
+
+def extract_prior_tool_outputs(messages: Sequence[Any], *, limit: int = _MAX_SHADOW_HISTORY_ITEMS) -> list[str]:
+    """Collect redacted, bounded strings for the most recent *limit* tool results in *messages*.
+
+    Scans from newest to oldest and stops after *limit* non-empty tool results so
+    redaction work stays O(limit) regardless of total session length.
+    """
+    if limit <= 0:
+        return []
+    raw_recent: list[str] = []
+    for msg in reversed(messages):
+        content = getattr(msg, "content", None)
+        if not isinstance(content, list):
+            continue
+        for block in reversed(content):
+            if getattr(block, "type", None) == "tool_result":
+                text = str(getattr(block, "content", "") or "").strip()
+                if text:
+                    raw_recent.append(text)
+                    if len(raw_recent) >= limit:
+                        break
+        if len(raw_recent) >= limit:
+            break
+    raw_recent.reverse()
+    return [_redact_shadow_tool_output(text) for text in raw_recent]
 
 
 def observe(seam: ShadowSeam | None) -> bool:

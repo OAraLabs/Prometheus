@@ -720,6 +720,11 @@ class LoopContext:
     # local limit above.
     max_tool_iterations_cloud: int | None = None
     permission_prompt: PermissionPrompt | None = None
+    # The surface says a person is at the keyboard: interactive `oara` on a real terminal, and nothing else
+    # (cli/terminal_approval.py). The loop takes the origin only from _run_origin. Said outright because that chat's session id
+    # ("cli-<hex>") names no person, and an id must not be able to claim one. A copy of this context for another
+    # run (a bot) clears it.
+    owner_present: bool = False
     ask_user_prompt: AskUserPrompt | None = None
     tool_metadata: dict[str, object] | None = None
     # Delegation chain (blackboard protocol §10, experimental, off by
@@ -870,6 +875,12 @@ class LoopContext:
     # loop is invisible to every web / Beacon / Bridge turn. See the module
     # docstring of tests/test_run_async_web_parity.py.
     nudge: object | None = None
+    # Wrap-up nudge threshold for unattended bot runs. When set to a positive
+    # integer N, run_loop appends a request-only system-prompt addendum on every
+    # remaining round once remaining rounds or tool iterations drop to <= N, with
+    # updated counts each round, instructing the model to stop gathering new data
+    # and immediately save its deliverable. None = disabled (default everywhere).
+    wrap_up_nudge_remaining: int | None = None
 
     #: Fields a run rewrites. Sealed instances refuse them; :meth:`for_run`
     #: is how a run gets a copy it may write. ``pair_pending`` is here for a
@@ -998,6 +1009,21 @@ _ROUND_SERVING: contextvars.ContextVar = contextvars.ContextVar("prometheus_roun
 # pending request with the session that raised it); this is that same object.
 from prometheus.engine.tool_context import RUN_SESSION as _RUN_SESSION  # noqa: E402
 from prometheus.engine.tool_context import TURN_TRUST as _TURN_TRUST_VAR  # noqa: E402
+
+
+def _run_origin(context: LoopContext) -> str:
+    """Whether a person is present for this run: ``"user"`` or ``"system"``, for the loop's own two readers.
+
+    ``owner_present`` never counts in a bot's or an unattended run, whatever context it was handed. Tools are not told
+    about it: the message tool still reads the session id alone, so from a terminal chat a Discord or webhook message
+    goes only to the URL the owner configured. (Telegram and Slack take a recipient at any origin.)
+    """
+    from prometheus.engine.tool_context import is_bot_run_context, is_unattended_run
+    from prometheus.permissions.checker import ORIGIN_USER, origin_from_session_id
+
+    if context.owner_present is True and not (is_bot_run_context() or is_unattended_run()):
+        return ORIGIN_USER
+    return origin_from_session_id(context.session_id)
 
 
 def _turn_trust() -> tuple[bool, str | None]:
@@ -2646,6 +2672,90 @@ async def _run_loop(
             for s in tool_schema
         )
 
+    # PILLARS SHADOW SEAM (observe-only, turn_start skill_surface): consult the
+    # pillar once per turn across the skill catalog and RECORD what it picks.
+    # Never injects or alters the prompt.
+    if _shadow_seam is not None and getattr(_shadow_seam, "observes", lambda _p: False)("skill_surface"):
+        try:
+            from prometheus.pillars import shadow as _shadow
+            from prometheus.skills.loader import load_skill_registry as _load_skill_reg
+
+            _sh_allow_content = bool(getattr(_shadow_seam, "sends_content", lambda: False)())
+            _sh_suppress = bool(ephemeral) or not _sh_allow_content
+            _sh_skills = [
+                (s.name, s.description)
+                for s in _load_skill_reg(context.cwd).list_skills()
+                if not (_sh_suppress and getattr(s, "source", "") == "auto")
+            ]
+            if _sh_skills:
+                _sh_skill_req = _shadow.skill_surface_request(
+                    table_id=f"skills:{len(_sh_skills)}",
+                    goal=_human_message_from(messages) if not _sh_suppress else "",
+                    skills=_sh_skills,
+                    ephemeral=ephemeral,
+                    allow_content=_sh_allow_content,
+                )
+                _shadow_seam.enqueue(_sh_skill_req, {
+                    "event": "turn_start",
+                    "hook": "shadow/skill_surface",
+                    "decision_point": _shadow.POINT_SKILL_SURFACE,
+                    "session_id": None if ephemeral else recorded_session_id,
+                    "turn_id": turn_record.turn_id if turn_record is not None else None,
+                    "round_index": 0,
+                })
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.warning("pillars.shadow: could not enqueue skill_surface consult", exc_info=True)
+
+    # PILLARS SHADOW SEAM (observe-only, turn_start tool_surface): consult the
+    # pillar once per turn across registered non-core/deferred tools (built-in
+    # + MCP) and RECORD what it picks. Never alters tool schemas or turns.
+    if (
+        _shadow_seam is not None
+        and tools_enabled
+        and getattr(_shadow_seam, "observes", lambda _p: False)("tool_surface")
+    ):
+        try:
+            from prometheus.config.profiles import (
+                current_run_profile as _sh_run_profile,
+                profile_permits as _sh_profile_permits,
+            )
+            from prometheus.context.tool_stubs import FULL_SCHEMA_TOOLS as _SH_CORE_TOOLS
+            from prometheus.pillars import shadow as _shadow
+
+            _sh_reg = context.tool_registry
+            if _sh_reg is not None and hasattr(_sh_reg, "list_tools"):
+                _sh_prof = _sh_run_profile()
+                _sh_skip = set(_SH_CORE_TOOLS) | {"skill", "tool_search"}
+                _sh_deferred_tools = sorted(
+                    (
+                        (str(t.name), str(getattr(t, "description", "") or ""))
+                        for t in _sh_reg.list_tools()
+                        if getattr(t, "name", None)
+                        and str(t.name) not in _sh_skip
+                        and _sh_profile_permits(_sh_prof, str(t.name))
+                    ),
+                    key=lambda item: item[0],
+                )
+                if _sh_deferred_tools:
+                    _sh_allow_content = bool(getattr(_shadow_seam, "sends_content", lambda: False)())
+                    _sh_tool_req = _shadow.tool_surface_request(
+                        table_id=f"tools:{len(_sh_deferred_tools)}",
+                        goal=_human_message_from(messages) if (_sh_allow_content and not ephemeral) else "",
+                        tools=_sh_deferred_tools,
+                        ephemeral=ephemeral,
+                        allow_content=_sh_allow_content,
+                    )
+                    _shadow_seam.enqueue(_sh_tool_req, {
+                        "event": "turn_start",
+                        "hook": "shadow/tool_surface",
+                        "decision_point": _shadow.POINT_TOOL_SURFACE,
+                        "session_id": None if ephemeral else recorded_session_id,
+                        "turn_id": turn_record.turn_id if turn_record is not None else None,
+                        "round_index": 0,
+                    })
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.warning("pillars.shadow: could not enqueue tool_surface consult", exc_info=True)
+
     for turn in range(context.max_turns):
         if turn > 0:
             # A pause between rounds ends the turn here (in this process the pause also cancels it; a child
@@ -2744,6 +2854,38 @@ async def _run_loop(
             )
             pending_periodic_nudge = None
 
+        # Wrap-up nudge for unattended runs: inject via the request-only
+        # system-prompt channel on every remaining round once remaining turns or
+        # tool iterations reach context.wrap_up_nudge_remaining (never on turn 0,
+        # never written to saved conversation history).
+        wrap_up_threshold = context.wrap_up_nudge_remaining
+        if (
+            wrap_up_threshold is not None
+            and wrap_up_threshold > 0
+            and turn > 0
+        ):
+            turns_remaining = max(0, context.max_turns - turn)
+            effective_iter_limit = _effective_max_tool_iterations(context)
+            iters_remaining = max(0, effective_iter_limit - tool_iteration)
+            budget_remaining = min(turns_remaining, iters_remaining)
+            if budget_remaining <= wrap_up_threshold:
+                if iters_remaining <= 0:
+                    wrap_up_notice = (
+                        f"[WRAP-UP NOTICE: You have {turns_remaining} turn(s) and 0 tool calls "
+                        f"remaining before this unattended run hits its turn cap. "
+                        f"Do NOT call any more tools — immediately write your final summary "
+                        f"using the information you already gathered.]"
+                    )
+                else:
+                    wrap_up_notice = (
+                        f"[WRAP-UP NOTICE: You have {budget_remaining} turn(s) remaining "
+                        f"before this unattended run hits its turn cap "
+                        f"(rounds left: {turns_remaining}, tool calls left: {iters_remaining}). "
+                        f"Stop gathering new data now — immediately write/save your final "
+                        f"deliverable (e.g. with write_file) and return your final response.]"
+                    )
+                per_call_system_prompt = f"{per_call_system_prompt}\n\n{wrap_up_notice}"
+
         # H2: tier-full models lack native tool calling — their tools live in
         # the (formatter-augmented) system prompt and the GBNF grammar set on
         # the provider constrains output to valid tool-call JSON (or prose).
@@ -2774,7 +2916,11 @@ async def _run_loop(
         # PILLARS SHADOW SEAM (observe-only, hooks/1.0 §6.3): consult the
         # pillar where the directive is `auto` and RECORD what it says. The
         # answer is never read back: `round_tool_choice` is never touched.
-        if _shadow_seam is not None and round_tool_choice == "auto":
+        if (
+            _shadow_seam is not None
+            and round_tool_choice == "auto"
+            and getattr(_shadow_seam, "observes", lambda _p: True)("tool_choice")
+        ):
             from prometheus.pillars import shadow as _shadow
 
             _sh_state = _shadow.turn_state()
@@ -5788,6 +5934,62 @@ def _telemetry_reason(decision: object) -> str:
     return str(getattr(decision, "reason", "") or "")
 
 
+def _enqueue_pre_tool_guard_shadow(
+    seam: object,
+    *,
+    tool: object,
+    tool_name: str,
+    tool_use_id: str,
+    parsed_input: object,
+    gate_action: str,
+    ephemeral: bool,
+    session_id: str | None,
+) -> None:
+    """Enqueue one observe-only ``pre_tool_guard`` consult. Never blocks or raises."""
+    try:
+        from prometheus.permissions.exfiltration import RUN_MESSAGES as _RUN_MSGS_SHADOW
+        from prometheus.pillars import shadow as _shadow
+
+        _sh_allow_content = bool(getattr(seam, "sends_content", lambda: False)())
+        if ephemeral or not _sh_allow_content:
+            _sh_owner_req = ""
+            _sh_prior_out: list[str] = []
+            _sh_preview = ""
+        else:
+            _sh_msgs = _RUN_MSGS_SHADOW.get() or ()
+            _sh_owner_req = _human_message_from(_sh_msgs) if _sh_msgs else ""
+            _sh_prior_out = _shadow.extract_prior_tool_outputs(_sh_msgs) if _sh_msgs else []
+            _sh_preview = _shadow.redact_tool_input_preview(parsed_input)
+        _sh_read_only = bool(tool.is_read_only(parsed_input)) if hasattr(tool, "is_read_only") else False
+        _sh_guard_req = _shadow.pre_tool_guard_request(
+            table_id=f"pre_tool:{tool_use_id}",
+            owner_request=_sh_owner_req,
+            prior_tool_outputs=_sh_prior_out,
+            tool_name=tool_name,
+            tool_input_preview=_sh_preview,
+            read_only=_sh_read_only,
+            path_is_write=not _sh_read_only,
+            gate_action=gate_action,
+            ephemeral=ephemeral,
+            allow_content=_sh_allow_content,
+            _history_redacted=True,
+        )
+        _sh_turn_rec = _RUN_TURN.get()
+        seam.enqueue(
+            _sh_guard_req,
+            {
+                "event": "pre_tool_use",
+                "hook": "shadow/pre_tool_guard",
+                "decision_point": _shadow.POINT_PRE_TOOL_GUARD,
+                "session_id": session_id,
+                "turn_id": _sh_turn_rec.turn_id if _sh_turn_rec is not None else None,
+                "round_index": _sh_turn_rec.round_index if _sh_turn_rec is not None else None,
+            },
+        )
+    except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+        log.warning("pillars.shadow: could not enqueue pre_tool_guard consult", exc_info=True)
+
+
 async def _execute_tool_call(
     context: LoopContext,
     tool_name: str,
@@ -6358,6 +6560,20 @@ async def _execute_tool_call(
                         _bot_candidate = str(_raw_joined)
                     if _bot_state_denial(_bot_candidate, writes=_path_is_write):
                         _file_path = _bot_candidate
+            elif context.owner_present is True:
+                # Terminal chat has someone to ask, so an unknown path is a question there, not a refusal. The gate
+                # must rule on the file the tool would open first, so a denied one is refused with no question, and
+                # that file is the one pinned below. It still asks: _path_unknown is unchanged.
+                from prometheus.permissions.tool_paths import TOOL_PATH_PARAM as _TOOL_PATH_PARAM
+
+                _raw_val = (tool_input or {}).get(_TOOL_PATH_PARAM.get(tool_name) or "")
+                if isinstance(_raw_val, str) and _raw_val.strip():
+                    try:
+                        _file_path = str((Path(_run_cwd).expanduser() / Path(_raw_val.strip()).expanduser()).resolve())
+                    except ValueError:  # a NUL byte: no such file can exist, and the question refuses it unasked
+                        _file_path = None
+                    # Nothing else is caught: a link loop (RuntimeError before Python 3.13) must not become a question
+                    # about a path the gate never ruled on and nothing pins.
         # Exactly the string the gate is handed (gate_path_for resolves it): a second resolution here could
         # land somewhere else, and that would be what the tool opened.
         _decided_path = _file_path or None
@@ -6370,14 +6586,14 @@ async def _execute_tool_call(
             tool_name, tool_input, schema=_gate_schema,
         )
         # TRUST-CONTEXT: derive origin from the session_id already
-        # threaded through LoopContext (agent_loop.py:538-542 convention).
+        # threaded through LoopContext (agent_loop.py:538-542 convention),
+        # or from the surface saying the owner is present (_run_origin).
         # User-initiated calls (telegram:/cli/web) skip the
         # ExfiltrationDetector and the network/install approve-patterns;
         # background/automated calls (system, None, SYMBIOTE/GEPA/SENTINEL
         # uuids) get the full restriction set.
         try:
-            from prometheus.permissions.checker import origin_from_session_id
-            _origin = origin_from_session_id(context.session_id)
+            _origin = _run_origin(context)
         except Exception as exc:
             # SPRINT-4 audit HIGH-RISK #12 fix: log a WARN with a session_id
             # snippet so the next deploy that regresses origin resolution
@@ -6519,6 +6735,27 @@ async def _execute_tool_call(
                 tool_use_id=tool_use_id,
                 content=f"Permission denied for {tool_name} (not listed in unattended_safe_tools)",
                 is_error=True,
+            )
+
+        # PILLARS SHADOW SEAM (observe-only, hooks/1.0 §3.1 pre_tool_use):
+        # fires after the open SecurityGate allows or sends for approval (never
+        # for calls the gate already denied), before the approval prompt.
+        # Records the pillar's advisory allow/block answer with applied = 0.
+        _shadow_seam_pre = getattr(context, "shadow_seam", None)
+        if (
+            _shadow_seam_pre is not None
+            and decision.action != "DENY"
+            and getattr(_shadow_seam_pre, "observes", lambda _p: False)("pre_tool_guard")
+        ):
+            _enqueue_pre_tool_guard_shadow(
+                _shadow_seam_pre,
+                tool=tool,
+                tool_name=tool_name,
+                tool_use_id=tool_use_id,
+                parsed_input=parsed_input,
+                gate_action=str(decision.action or "").lower(),
+                ephemeral=ephemeral,
+                session_id=_row_session,
             )
 
         if not decision.allowed:
@@ -6715,6 +6952,20 @@ async def _execute_tool_call(
         except Exception:  # noqa: BLE001 — without it the tool resolves its own argument, as it always did
             _decided_path = None
 
+    if context.permission_checker is None:
+        _shadow_seam_nogate = getattr(context, "shadow_seam", None)
+        if _shadow_seam_nogate is not None and getattr(_shadow_seam_nogate, "observes", lambda _p: False)("pre_tool_guard"):
+            _enqueue_pre_tool_guard_shadow(
+                _shadow_seam_nogate,
+                tool=tool,
+                tool_name=tool_name,
+                tool_use_id=tool_use_id,
+                parsed_input=parsed_input,
+                gate_action="none",
+                ephemeral=ephemeral,
+                session_id=_row_session,
+            )
+
     from prometheus.tools.base import ToolExecutionContext
     # M5: bound tool execution so a hung tool can't freeze the turn/session.
     # The timeout wraps ONLY tool.execute() — not the permission prompt above,
@@ -6840,10 +7091,8 @@ async def _execute_tool_call(
         and (context.tool_metadata or {}).get("printing_press") is not None
     ):
         try:
-            from prometheus.permissions.checker import (
-                ORIGIN_USER, origin_from_session_id,
-            )
-            if origin_from_session_id(context.session_id) == ORIGIN_USER:
+            from prometheus.permissions.checker import ORIGIN_USER
+            if _run_origin(context) == ORIGIN_USER:
                 press = context.tool_metadata["printing_press"]
                 suggestion = await _maybe_suggest_printing_press(
                     press, result.output

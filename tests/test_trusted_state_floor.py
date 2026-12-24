@@ -31,6 +31,7 @@ import pytest
 
 from prometheus.__main__ import create_security_gate
 from prometheus.permissions import confinement as C
+from tests.support.audit_store import audit_store_in
 
 PROFILE_FILE = Path(__file__).resolve().parent.parent / "deploy" / "apparmor" / "prometheus-bash"
 HOME = "/Users/someone"
@@ -39,9 +40,11 @@ TRUSTED_FILES = ("prometheus.yaml", "SOUL.md", "AGENTS.md", "ANATOMY.md", "MEMOR
 
 
 @pytest.fixture(autouse=True)
-def _fresh(monkeypatch):
+def _fresh(monkeypatch, tmp_path_factory):
     for name in ("PROMETHEUS_DATA_DIR", "PROMETHEUS_CONFIG_DIR", "PROMETHEUS_LOCAL_PAIRING_DIR"):
         monkeypatch.delenv(name, raising=False)
+    # Unset, the data directory is the real ~/.prometheus/data: the gates' audit rows go to a temporary store.
+    audit_store_in(monkeypatch, tmp_path_factory.mktemp("audit"))
     C.reset_cache()
     C.reset_loaded_config()
     yield

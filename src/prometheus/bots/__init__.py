@@ -33,6 +33,13 @@ from prometheus.bots.folder_watch import (
     list_bot_workspace_files,
     read_bot_workspace_file,
 )
+from prometheus.bots.local_queue import (
+    DEFAULT_MAX_CONCURRENT_LOCAL_BG,
+    LocalInferenceGate,
+    get_local_inference_gate,
+    is_local_bot_backend,
+    reset_local_inference_gate,
+)
 from prometheus.bots.manifest import (
     INTERNET_FACING_ALLOWED_PROFILES,
     INTERNET_FACING_SAFE_TOOLS,
@@ -45,6 +52,7 @@ from prometheus.bots.manifest import (
     BotModelSpec,
     BotPlanNotAllowedError,
     BotRoutineSpec,
+    BotTriggerSpec,
     BotWatchFolderSpec,
     assert_provider_matches_manifest,
     assert_provider_unattended_eligible,
@@ -70,6 +78,11 @@ from prometheus.bots.runtime import (
     assert_no_bot_to_bot_message,
     default_spend_ledger_path,
 )
+from prometheus.bots.triggers import (
+    BotTriggerDispatcher,
+    format_trigger_prompt,
+    verify_webhook_signature,
+)
 
 __all__ = [
     "BotAlreadyExistsError",
@@ -92,13 +105,17 @@ __all__ = [
     "BotRunGuard",
     "BotRunner",
     "BotSpendLedger",
+    "BotTriggerDispatcher",
+    "BotTriggerSpec",
     "BotTurnExecution",
     "BotTurnResult",
     "BotWatchFolderSpec",
     "BotWorkspacePathError",
+    "DEFAULT_MAX_CONCURRENT_LOCAL_BG",
     "INTERNET_FACING_ALLOWED_PROFILES",
     "INTERNET_FACING_SAFE_TOOLS",
     "KNOWN_MANIFEST_KEYS",
+    "LocalInferenceGate",
     "assert_no_bot_to_bot_message",
     "assert_provider_matches_manifest",
     "assert_provider_unattended_eligible",
@@ -112,11 +129,16 @@ __all__ = [
     "format_folder_trigger_prompt",
     "list_bot_workspace_files",
     "read_bot_workspace_file",
+    "get_local_inference_gate",
+    "is_local_bot_backend",
+    "reset_local_inference_gate",
     "detect_power_widening",
+    "format_trigger_prompt",
     "load_bot_manifest",
     "parse_bot_manifest",
     "resolve_bot_soul",
     "serialize_manifest_yaml",
     "set_bot_enabled",
     "update_bot",
+    "verify_webhook_signature",
 ]

@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -211,6 +212,9 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
     # holds the full reason of every safety-check refusal, which the model is shown only as "Blocked by a safety
     # check." (agent_loop, task/cron records, audit_query). The daemon writes and reads it itself, unconfined.
     "/*/.prometheus/data/security",
+    # Per-bot persistent Chromium browser profiles (cookies, session storage, saved logins).
+    # Floored for reads and writes across file tools, Seatbelt, AppArmor, and ACP outside agents.
+    "/*/.prometheus/bots/*/browser-profile",
 )
 
 # ⚠ LAUNCH CONFIGURATION: refused for WRITES, whatever the mode, the workspace or a grant says. Reading stays
@@ -259,6 +263,7 @@ def _this_process_state(*, writes: bool) -> list[str]:
     from prometheus.permissions.confinement import (
         ACP_CLIENT_DIR_NAME,
         AUDIT_DIR_NAME,
+        BOT_BROWSER_PROFILE_DIRNAME,
         CONFIG_LAUNCH_DIRS,
         CONFIG_LAUNCH_FILES,
         JOB_SHIM_DIR_NAME,
@@ -275,7 +280,8 @@ def _this_process_state(*, writes: bool) -> list[str]:
                 str((Path.home() / ".prometheus" / ACP_CLIENT_DIR_NAME).resolve()),
                 str(cfg / ACP_CLIENT_DIR_NAME),
                 str(data / MCP_STORE_NAME) + "*", str(data / MCP_OAUTH_NAME) + "*",
-                str(cfg / XAI_OAUTH_NAME) + "*", str(data / AUDIT_DIR_NAME)]
+                str(cfg / XAI_OAUTH_NAME) + "*", str(data / AUDIT_DIR_NAME),
+                str(cfg / "bots" / "*" / BOT_BROWSER_PROFILE_DIRNAME)]
     return [str(data / JOB_SHIM_DIR_NAME), str(lcm_db_path().expanduser().resolve()) + "*",
             str(data / "bot_spend_ledger.db") + "*",
             *(str(cfg / n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS))]
@@ -666,6 +672,14 @@ _WILDCARD_TARGETS = frozenset({"all", "none", "*"})
 _WILDCARD_CHARS = frozenset("*?[];|")
 #: Most bytes of an extension's preview carried on an approval card; a bigger one is replaced by a note.
 _CARD_PREVIEW_MAX = 4096
+#: Maximum nesting depth of an extension's preview object (root dict is depth 0).
+_CARD_PREVIEW_MAX_DEPTH = 8
+#: Maximum total JSON nodes (dicts, lists, keys/elements) allowed inside an extension preview.
+_CARD_PREVIEW_MAX_NODES = 256
+#: Maximum character length for any individual string value inside an extension preview.
+_CARD_PREVIEW_MAX_STRING = 512
+#: Maximum character length for any dict key inside an extension preview.
+_CARD_PREVIEW_MAX_KEY = 128
 
 
 def extract_mcp_tool_targets(arguments: dict[str, Any] | None) -> tuple[str, ...]:
@@ -717,13 +731,94 @@ def tool_target_args_digest(arguments: dict[str, Any] | None) -> str | None:
 
 
 def _preview_target_ids(preview: dict[str, Any] | None) -> list[str] | None:
-    """The target ids an extension's preview lists, or None when it lists none readably."""
+    """The target ids an extension's preview lists, or None when any device lacks a usable id or name."""
     if not isinstance(preview, dict) or not isinstance(preview.get("devices"), list):
         return None
-    ids = [d.get("id") for d in preview["devices"] if isinstance(d, dict)]
-    if not ids or len(ids) != len(preview["devices"]) or not all(isinstance(i, str) and i for i in ids):
+    devices = preview["devices"]
+    if not devices:
         return None
+    ids: list[str] = []
+    seen: set[str] = set()
+    for dev in devices:
+        if not isinstance(dev, dict):
+            return None
+        dev_id = dev.get("id")
+        dev_name = dev.get("name")
+        if not isinstance(dev_id, str) or not dev_id.strip():
+            return None
+        if not isinstance(dev_name, str) or not dev_name.strip():
+            return None
+        key = dev_id.strip()
+        if key in seen:
+            return None
+        seen.add(key)
+        ids.append(dev_id)
     return ids
+
+
+def _inspect_preview_value(value: Any, *, depth: int, budget: list[int]) -> tuple[bool, bool]:
+    """Validate preview JSON structure, depth, node budget, and finite numbers; track string-length bounds.
+
+    Returns ``(structure_ok, strings_within_limit)``.
+    """
+    if depth > _CARD_PREVIEW_MAX_DEPTH:
+        return False, False
+    budget[0] += 1
+    if budget[0] > _CARD_PREVIEW_MAX_NODES:
+        return False, False
+    if value is None or isinstance(value, (bool, int)):
+        return True, True
+    if isinstance(value, float):
+        return math.isfinite(value), True
+    if isinstance(value, str):
+        return True, len(value) <= _CARD_PREVIEW_MAX_STRING
+    if isinstance(value, (list, tuple)):
+        strings_ok = True
+        for item in value:
+            ok, s_ok = _inspect_preview_value(item, depth=depth + 1, budget=budget)
+            if not ok:
+                return False, False
+            if not s_ok:
+                strings_ok = False
+        return True, strings_ok
+    if isinstance(value, dict):
+        strings_ok = True
+        for k, v in value.items():
+            if not isinstance(k, str) or len(k) > _CARD_PREVIEW_MAX_KEY:
+                return False, False
+            ok, s_ok = _inspect_preview_value(v, depth=depth + 1, budget=budget)
+            if not ok:
+                return False, False
+            if not s_ok:
+                strings_ok = False
+        return True, strings_ok
+    return False, False
+
+
+def _validate_card_preview(preview: Any) -> tuple[dict[str, Any], bool]:
+    """Validate and bound an extension's approval preview.
+
+    Returns ``(body, is_valid)`` where ``body`` is either the validated preview dict,
+    ``{"truncated": True}`` when byte or string limits are exceeded, or ``{"unreadable": True}``
+    when the preview is malformed, too deeply nested, exceeds the node budget, contains
+    NaN/Infinity, or lists a device without a non-empty id and name.
+    """
+    if not isinstance(preview, dict):
+        return {"unreadable": True}, False
+    struct_ok, strings_ok = _inspect_preview_value(preview, depth=0, budget=[0])
+    if not struct_ok:
+        return {"unreadable": True}, False
+    try:
+        encoded = json.dumps(preview, allow_nan=False)
+    except (TypeError, ValueError):
+        return {"unreadable": True}, False
+    if len(encoded.encode("utf-8")) > _CARD_PREVIEW_MAX:
+        return {"truncated": True}, False
+    if "devices" in preview and _preview_target_ids(preview) is None:
+        return {"unreadable": True}, False
+    if not strings_ok:
+        return {"truncated": True}, False
+    return preview, True
 
 
 def tool_target_to_remember(targets: tuple[str, ...], preview: dict[str, Any] | None) -> str | None:
@@ -741,13 +836,18 @@ def tool_target_to_remember(targets: tuple[str, ...], preview: dict[str, Any] | 
             or "," in target or any(c.isspace() or not c.isprintable() for c in target)):
         # A wildcard, or one string a server may split into several targets (``a,b``, ``a b``).
         return None
-    if _preview_target_ids(preview) != [target]:
+    if preview is None:
+        return None
+    _body, valid = _validate_card_preview(preview)
+    if not valid or _preview_target_ids(preview) != [target]:
         return None
     assert isinstance(preview, dict)
+    dev = preview["devices"][0]
+    dev_tier = dev.get("tier")
     tier = preview.get("tier")
-    if tier == "ordinary":
+    if tier == "ordinary" and dev_tier in (None, "ordinary"):
         return target
-    if tier == "sensitive" and preview["devices"][0].get("relaxed") is True:
+    if tier == "sensitive" and dev_tier in (None, "ordinary", "sensitive") and dev.get("relaxed") is True:
         return target
     return None
 
@@ -769,18 +869,14 @@ def build_approval_card(
         "extension": extension,
     }
     if preview is not None:
-        try:
-            body: Any = preview if len(json.dumps(preview, default=str)) <= _CARD_PREVIEW_MAX else {
-                "truncated": True}
-        except (TypeError, ValueError):
-            body = {"unreadable": True}
-        ids = _preview_target_ids(preview)
+        body, valid = _validate_card_preview(preview)
+        ids = _preview_target_ids(body) if valid else None
         card["extension_preview"] = {
             "untrusted": True,
             "label": f"From the {extension} extension, not checked by Prometheus",
             "preview": body,
         }
-        card["preview_matches_call"] = bool(targets) and ids is not None and sorted(ids) == sorted(targets)
+        card["preview_matches_call"] = valid and bool(targets) and ids is not None and sorted(ids) == sorted(targets)
     return card
 
 

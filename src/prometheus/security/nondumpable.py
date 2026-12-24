@@ -30,6 +30,14 @@ SCOPE
 * It applies to the daemon process only. ``execve`` resets the flag, so this
   says nothing about child processes.
 * It is Linux-only; on macOS it is a no-op (there is no equivalent control).
+* Setting ``PROMETHEUS_NONDUMPABLE=0`` in the process environment skips the
+  ``prctl`` call and records ``STATE = "skipped: disabled by PROMETHEUS_NONDUMPABLE=0"``.
+  Default behaviour is unchanged (unset or any value other than ``"0"`` still
+  enables the hardening). This opt-out exists for sandboxes such as OpenShell
+  0.1.12 whose seccomp-unotify network broker falls back to reading
+  ``/proc/<tid>/mem`` (observed when ``process_vm_readv`` returned ``EPERM``
+  under the Docker driver; the cause is not confirmed), which returns
+  ``EACCES`` on a non-dumpable process.
 
 Source: novel code for Prometheus, 2026-10-17.
 License: MIT
@@ -44,8 +52,12 @@ import sys
 PR_GET_DUMPABLE = 3
 PR_SET_DUMPABLE = 4
 
+ENV_VAR = "PROMETHEUS_NONDUMPABLE"
+SKIPPED_STATE = f"skipped: disabled by {ENV_VAR}=0"
+
 #: What :func:`make_nondumpable` did in this process, for the boot log and the
-#: ``runtime`` report: "not-attempted", "set", "unsupported" or "failed: …".
+#: ``runtime`` report: "not-attempted", "set", "skipped: …", "unsupported" or
+#: "failed: …".
 STATE = "not-attempted"
 
 
@@ -61,11 +73,16 @@ def _prctl():
 def make_nondumpable() -> str:
     """Clear this process's dumpable flag (Linux). Returns the new :data:`STATE`.
 
-    Never raises: a daemon that cannot set the flag still boots, and says so.
+    Honours ``PROMETHEUS_NONDUMPABLE=0`` as an explicit opt-out (strict match on
+    ``"0"`` so typos fail closed). Never raises: a daemon that cannot set the
+    flag still boots, and says so.
     """
     global STATE
     if not sys.platform.startswith("linux"):
         STATE = "unsupported"
+        return STATE
+    if os.environ.get(ENV_VAR) == "0":
+        STATE = SKIPPED_STATE
         return STATE
     prctl = _prctl()
     if prctl is None:

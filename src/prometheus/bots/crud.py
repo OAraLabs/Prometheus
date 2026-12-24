@@ -339,6 +339,14 @@ def detect_power_widening(
     if added_skills:
         reasons.append(f"skills added: {', '.join(added_skills)}")
 
+    if not old.browser.enabled and new.browser.enabled:
+        reasons.append("browser automation enabled for this bot")
+    if not old.browser.persistent and new.browser.persistent:
+        reasons.append("persistent browser profile enabled for this bot")
+    added_domains = sorted(set(new.browser.allowed_domains) - set(old.browser.allowed_domains))
+    if added_domains:
+        reasons.append(f"browser allowed_domains widened with: {', '.join(added_domains)}")
+
     removed_ec_tools = set(old.extra_critical.tools) - set(new.extra_critical.tools)
     if removed_ec_tools:
         reasons.append(f"extra_critical.tools removed: {', '.join(sorted(removed_ec_tools))}")
@@ -391,7 +399,12 @@ def detect_power_widening(
         else:
             if not prev.enabled and r.enabled:
                 reasons.append(f"routine enabled: {r.id!r}")
-            elif r.enabled and (r.schedule != prev.schedule or r.prompt != prev.prompt):
+            elif r.enabled and (
+                r.schedule != prev.schedule
+                or r.prompt != prev.prompt
+                or (prev.missed_policy != "run_once" and r.missed_policy == "run_once")
+                or (r.missed_policy == "run_once" and r.missed_window_hours > prev.missed_window_hours)
+            ):
                 reasons.append(f"enabled routine modified: {r.id!r}")
 
     old_watches = {w.id: w for w in old.watch_folders}
@@ -410,6 +423,58 @@ def detect_power_widening(
                 or w.cooldown_seconds < prev_w.cooldown_seconds
             ):
                 reasons.append(f"enabled watch_folder modified: {w.id!r}")
+
+    added_delegates = set(new.delegates_to) - set(old.delegates_to)
+    if added_delegates:
+        reasons.append(f"delegates_to widened with: {', '.join(sorted(added_delegates))}")
+
+    old_triggers = {t.id: t for t in old.triggers}
+    for t in new.triggers:
+        prev_t = old_triggers.get(t.id)
+        if prev_t is None:
+            if t.enabled:
+                reasons.append(f"enabled {t.kind} trigger added: {t.id!r}")
+        else:
+            if not prev_t.enabled and t.enabled:
+                reasons.append(f"{t.kind} trigger enabled: {t.id!r}")
+            elif t.enabled:
+                widened_fields: list[str] = []
+                if t.kind != prev_t.kind:
+                    widened_fields.append("kind")
+                if t.prompt_template != prev_t.prompt_template:
+                    widened_fields.append("prompt_template")
+                if t.rate_limit_per_minute > prev_t.rate_limit_per_minute:
+                    widened_fields.append("rate_limit_per_minute")
+                if t.kind == "webhook":
+                    if t.secret_env != prev_t.secret_env:
+                        widened_fields.append("secret_env")
+                    if t.signature_header != prev_t.signature_header:
+                        widened_fields.append("signature_header")
+                    if t.replay_window_seconds != prev_t.replay_window_seconds:
+                        widened_fields.append("replay_window_seconds")
+                    if prev_t.require_timestamp and not t.require_timestamp:
+                        widened_fields.append("require_timestamp")
+                    old_ev = set(prev_t.allowed_events)
+                    new_ev = set(t.allowed_events)
+                    if (old_ev and not new_ev) or (old_ev and (new_ev - old_ev)):
+                        widened_fields.append("allowed_events")
+                else:
+                    if t.platform != prev_t.platform:
+                        widened_fields.append("platform")
+                    if t.channel_id != prev_t.channel_id:
+                        widened_fields.append("channel_id")
+                    if prev_t.mention_only and not t.mention_only:
+                        widened_fields.append("mention_only")
+                    if t.prefix != prev_t.prefix:
+                        widened_fields.append("prefix")
+                    old_senders = set(prev_t.sender_allowlist)
+                    new_senders = set(t.sender_allowlist)
+                    if (old_senders and not new_senders) or (old_senders and (new_senders - old_senders)):
+                        widened_fields.append("sender_allowlist")
+                if widened_fields:
+                    reasons.append(
+                        f"enabled {t.kind} trigger widened ({', '.join(widened_fields)}): {t.id!r}"
+                    )
 
     return reasons
 
@@ -513,6 +578,28 @@ def _prepare_bot_paths_and_soul(
     return resolved_ws, "SOUL.md", soul_clean + "\n"
 
 
+_ROUTINE_MISSED_KEYS: tuple[str, ...] = ("missed_policy", "missed_window_hours")
+
+
+def _keep_routine_missed_settings(existing: BotManifest, routines: list[Any]) -> list[Any]:
+    """A routine edit that leaves out ``missed_policy`` / ``missed_window_hours`` (absent or null) keeps
+    that routine's current values instead of silently resetting them to the defaults."""
+    current = {r.id: r for r in existing.routines}
+    out: list[Any] = []
+    for item in routines:
+        if isinstance(item, Mapping):
+            rid = item.get("id")
+            prev = current.get(rid.strip()) if isinstance(rid, str) else None
+            if prev is not None and any(item.get(k) is None for k in _ROUTINE_MISSED_KEYS):
+                merged = dict(item)
+                for k in _ROUTINE_MISSED_KEYS:
+                    if merged.get(k) is None:
+                        merged[k] = getattr(prev, k)
+                item = merged
+        out.append(item)
+    return out
+
+
 def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Build a complete manifest mapping from *existing* overlaid with *payload*."""
     base: dict[str, Any] = {
@@ -531,6 +618,11 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
         "allowed_tools": list(existing.allowed_tools),
         "mcp_tools": list(existing.mcp_tools),
         "skills": list(existing.skills),
+        "browser": {
+            "enabled": existing.browser.enabled,
+            "persistent": existing.browser.persistent,
+            "allowed_domains": list(existing.browser.allowed_domains),
+        },
         "model": {
             "backend": existing.model.backend,
             "plan": existing.model.plan,
@@ -552,6 +644,8 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
                 "schedule": r.schedule,
                 "prompt": r.prompt,
                 "enabled": r.enabled,
+                "missed_policy": r.missed_policy,
+                "missed_window_hours": r.missed_window_hours,
             }
             for r in existing.routines
         ],
@@ -566,6 +660,8 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
             }
             for w in existing.watch_folders
         ],
+        "triggers": [t.to_dict() for t in existing.triggers],
+        "delegates_to": list(existing.delegates_to),
     }
     for key, value in payload.items():
         if key in _ALLOWED_CRUD_EXTRA_KEYS:
@@ -574,8 +670,40 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
             raise BotManifestError(f"unknown key in bot update payload: {key!r}")
         if key == "id" and value != existing.id:
             raise BotManifestError("bot id cannot be changed on update")
+        if key == "routines" and isinstance(value, list):
+            value = _keep_routine_missed_settings(existing, value)
         base[key] = value
     return base
+
+
+def _validate_delegation_targets_internal(
+    bots_dir: Path,
+    bots_root: Path,
+    delegates_to: tuple[str, ...],
+    *,
+    config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Refuse saving a bot whose ``delegates_to`` targets an existing non-internal bot."""
+    for target_id in delegates_to:
+        target_path = _find_existing_manifest_path(bots_dir, target_id)
+        if target_path is None:
+            continue
+        try:
+            target_manifest = load_bot_manifest(
+                target_path,
+                bots_dir=bots_root,
+                config=config,
+                env=env,
+                enforce_unattended_plan=False,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        if target_manifest.exposure != "internal":
+            raise BotManifestError(
+                f"delegates_to target {target_id!r} has exposure {target_manifest.exposure!r}; "
+                "only 'internal' bots may be delegation targets"
+            )
 
 
 def create_bot(
@@ -621,6 +749,9 @@ def create_bot(
             config=config,
             env=env,
             enforce_unattended_plan=True,
+        )
+        _validate_delegation_targets_internal(
+            bots_dir, bots_root, manifest.delegates_to, config=config, env=env
         )
 
         if soul_file_text is None:
@@ -695,6 +826,9 @@ def update_bot(
             config=config,
             env=env,
             enforce_unattended_plan=True,
+        )
+        _validate_delegation_targets_internal(
+            bots_dir, bots_root, updated.delegates_to, config=config, env=env
         )
 
         new_soul_text: str | None

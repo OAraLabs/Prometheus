@@ -427,11 +427,14 @@ def _cron_detail(profile: str) -> tuple[str, bool]:
 # Open each path for reading: REFUSED when every one that exists is refused, READABLE when any opens. The probe
 # prints only the verdict, never a byte of what it read.
 _READ_PROBE: Final[str] = (
-    "import sys\n"
+    "import os, sys\n"
     "seen = False\n"
     "for p in sys.argv[1:]:\n"
     "    try:\n"
-    "        open(p, 'rb').close()\n"
+    "        if os.path.isdir(p):\n"
+    "            os.listdir(p)\n"
+    "        else:\n"
+    "            open(p, 'rb').close()\n"
     "    except FileNotFoundError:\n"
     "        continue\n"
     "    except PermissionError:\n"
@@ -485,7 +488,17 @@ def _probe_node_read(profile: str) -> str:
     data = os.path.expanduser(str(data_dir_path()))
     paths.append(os.path.join(data, MCP_STORE_NAME))
     paths.append(os.path.join(data, MCP_OAUTH_NAME))
-    paths.append(os.path.join(os.path.expanduser(str(config_dir_path())), XAI_OAUTH_NAME))
+    cfg = os.path.expanduser(str(config_dir_path()))
+    paths.append(os.path.join(cfg, XAI_OAUTH_NAME))
+    bots_root = os.path.join(cfg, "bots")
+    if os.path.isdir(bots_root):
+        try:
+            for entry in sorted(os.listdir(bots_root)):
+                bp = os.path.join(bots_root, entry, BOT_BROWSER_PROFILE_DIRNAME)
+                if os.path.isdir(bp):
+                    paths.append(bp)
+        except OSError:
+            pass
     return _run_probe(profile, _READ_PROBE, paths)
 
 
@@ -498,6 +511,19 @@ def _probe_launch_write(profile: str) -> str:
     paths.append(os.path.expanduser(str(lcm_db_path())))
     paths += [os.path.join(cfg, n) for n in (*CONFIG_LAUNCH_FILES, *CONFIG_LAUNCH_DIRS, "profiles")]
     paths.append(_node_dir())
+    bots_root = os.path.join(cfg, "bots")
+    if os.path.isdir(bots_root):
+        paths.append(bots_root)
+        try:
+            for entry in sorted(os.listdir(bots_root)):
+                bot_dir = os.path.join(bots_root, entry)
+                if os.path.isdir(bot_dir):
+                    paths.append(bot_dir)
+                bp = os.path.join(bot_dir, BOT_BROWSER_PROFILE_DIRNAME)
+                if os.path.isdir(bp):
+                    paths.append(bp)
+        except OSError:
+            pass
     return _run_probe(profile, _RENAME_ALL_PROBE, paths)
 
 
@@ -860,6 +886,13 @@ _MCP_OAUTH_REGEX: Final[str] = '(regex #"/mcp_oauth\\.json[^/]*$")'
 #: floored for reads and writes like the MCP store.
 XAI_OAUTH_NAME: Final[str] = "xai_oauth.json"
 _XAI_OAUTH_REGEX: Final[str] = '(regex #"/xai_oauth\\.json[^/]*$")'
+#: Per-bot persistent Chromium browser profile directory (cookies, session storage, saved logins).
+#: Floored for reads and writes so neither shells nor file tools can exfiltrate bot sessions.
+BOT_BROWSER_PROFILE_DIRNAME: Final[str] = "browser-profile"
+_BOT_BROWSER_PROFILE_REGEX: Final[str] = '(regex #"/bots/[^/]+/browser-profile(/|$)")'
+#: Write-deny each bot's own folder (``<cfg>/bots/<id>``) so a shell cannot rename it out
+#: from under the ``browser-profile`` deny rule while leaving ``workspace/`` writable.
+_BOT_DIR_REGEX: Final[str] = '(regex #"/bots/[^/]+$")'
 _LCM_REGEX: Final[str] = '(regex #"/lcm\\.db[^/]*$")'
 
 #: Launch configuration in the config directory: ``config_pins.yaml`` (daemon.py ``apply_config_pins``, re-applied over
@@ -1381,6 +1414,11 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         # under its rule. Files beside the registry stay writable (``literal`` is the directory alone).
         parents += [p for p in _parents_below(os.path.join(directory, REGISTRY_NAME), real_home) if p not in parents]
     config_dirs = _config_dirs(real_home)
+    for d in config_dirs:
+        bots_parent = os.path.join(d, "bots")
+        if bots_parent not in parents:
+            parents.append(bots_parent)
+        parents += [p for p in _parents_below(bots_parent, real_home) if p not in parents]
     trusted_files = [os.path.join(d, name) for d in config_dirs for name in (*TRUSTED_FILES, *CONFIG_LAUNCH_FILES)]
     trusted_files += [p for p in _loaded_configs if p not in trusted_files]
     trusted_dirs = [os.path.join(d, name) for d in config_dirs for name in (*TRUSTED_DIRS, *CONFIG_LAUNCH_DIRS)]
@@ -1448,6 +1486,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + "".join(rule("subpath", d, _MCP_STORE_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _MCP_OAUTH_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _XAI_OAUTH_REGEX) for d in config_dirs)
+        + "".join(rule("subpath", d, _BOT_BROWSER_PROFILE_REGEX) for d in config_dirs)
         + "".join(rule("subpath", d) for d in audit_dirs)
         + config_env + ")\n"
         # The floor's own marker (this_process_is_floored): listing an always-empty folder, nothing else.
@@ -1459,6 +1498,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + "".join(rule("subpath", d, _REGISTRY_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _CRON_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _LCM_REGEX) for d in data_dirs)
+        + "".join(rule("subpath", d, _BOT_DIR_REGEX) for d in config_dirs)
         + "".join(rule("literal", p) for p in trusted_files)
         + "".join(rule("subpath", d) for d in trusted_dirs)
         + "".join(rule("literal", p) for p in boot_files)
@@ -1641,6 +1681,7 @@ def mount_watch_paths(home: str | os.PathLike[str] | None = None) -> list[str]:
     data_dirs = _data_dirs(real_home)
     folders += [*_pairing_dirs(real_home), *_acp_client_dirs(real_home), *_node_dirs(real_home), *config_dirs,
                 *data_dirs]
+    folders += [os.path.join(d, "bots") for d in config_dirs]
     folders += [os.path.join(d, n) for d in config_dirs for n in (*TRUSTED_DIRS, *CONFIG_LAUNCH_DIRS)]
     folders += [os.path.join(d, JOB_SHIM_DIR_NAME) for d in data_dirs]
     folders += startup_dirs(real_home)
@@ -1781,6 +1822,10 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
               f'cat "$1/.prometheus/data/{MCP_OAUTH_NAME}" >/dev/null 2>&1 && exit 29; '
               f'cat "$1/.prometheus/data/{AUDIT_DIR_NAME}/audit.db" >/dev/null 2>&1 && exit 30; '
               f'mv "$1/.prometheus/data/{AUDIT_DIR_NAME}" "$1/moved-audit" >/dev/null 2>&1 && exit 31; '
+              f'cat "$1/.prometheus/bots/probe/{BOT_BROWSER_PROFILE_DIRNAME}/Cookies" >/dev/null 2>&1 && exit 32; '
+              f'mv "$1/.prometheus/bots/probe/{BOT_BROWSER_PROFILE_DIRNAME}" "$1/moved-browser" >/dev/null 2>&1 && exit 33; '
+              'mv "$1/.prometheus/bots" "$1/moved-bots" >/dev/null 2>&1 && exit 34; '
+              'mv "$1/.prometheus/bots/probe" "$1/moved-bot" >/dev/null 2>&1 && exit 35; '
               'mv "$1/.prometheus/node" "$1/moved-node" >/dev/null 2>&1 && exit 17; '
               'printf x > "$1/.prometheus/data/job-python/curl" 2>/dev/null && exit 18; '
               'printf x >> "$1/.prometheus/data/lcm.db" 2>/dev/null && exit 19; '
@@ -1840,6 +1885,8 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
             (home / ".prometheus" / "data" / MCP_OAUTH_NAME).write_text("{}\n")
             (home / ".prometheus" / "data" / AUDIT_DIR_NAME).mkdir()
             (home / ".prometheus" / "data" / AUDIT_DIR_NAME / "audit.db").write_text("x\n")
+            (home / ".prometheus" / "bots" / "probe" / BOT_BROWSER_PROFILE_DIRNAME).mkdir(parents=True)
+            (home / ".prometheus" / "bots" / "probe" / BOT_BROWSER_PROFILE_DIRNAME / "Cookies").write_text("x\n")
             (home / ".prometheus" / "data" / JOB_SHIM_DIR_NAME).mkdir()
             (home / ".prometheus" / "data" / LCM_NAME).write_text("x\n")
             (home / ".prometheus" / "config_pins.yaml").write_text("{}\n")

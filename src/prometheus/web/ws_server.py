@@ -250,6 +250,7 @@ def _relayed_by_serve(connection: Any, headers: Any, serve: Any) -> bool:
 
 #: Rejection reason returned by ``_auth_decision`` for an upload-only device token.
 _UPLOAD_ONLY_AUTH_REASON = "this credential may only upload a recording"
+_STUDIO_ONLY_AUTH_REASON = "this credential may only generate media over REST"
 
 #: The frames that carry a tool call awaiting approval (``serialize_pending`` / its resolution).
 _APPROVAL_FRAMES = APPROVAL_SIGNAL_TYPES
@@ -439,6 +440,9 @@ class WebSocketBridge:
             # The browser extension's credential uploads a recording over REST and nothing else: it is no chat
             # client, so it never gets a WebSocket session.
             return None, _UPLOAD_ONLY_AUTH_REASON, None
+        if identity is not None and identity.studio_only:
+            # OAra Studio's credential generates media over REST and nothing else: no WebSocket session.
+            return None, _STUDIO_ONLY_AUTH_REASON, None
         if identity is not None:
             return identity, "", None
         revoked = None
@@ -1096,7 +1100,7 @@ class WebSocketBridge:
             # up in _handler's finally alongside _clients.
             self._ws_identity[websocket] = identity
             return True
-        if loopback_only_origin and reason == _UPLOAD_ONLY_AUTH_REASON:
+        if loopback_only_origin and reason in (_UPLOAD_ONLY_AUTH_REASON, _STUDIO_ONLY_AUTH_REASON):
             self._log_rejection(websocket, reason, revoked)
             try:
                 await websocket.close(
@@ -1594,6 +1598,9 @@ class WebSocketBridge:
         # Bot local folder triggers (watch_folders) and workspace files explorer (/api/bots/{id}/files*).
         caps.append("bot_folder_triggers")
         caps.append("bot_files")
+        # Bot routine wake catch-up (missed_policy/missed_window_hours) and run telemetry (runs_summary/local_queue/recent_runs).
+        caps.append("bot_wake_catchup")
+        caps.append("bot_run_summaries")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
     async def _system_note(self, session_id: str, content: str) -> None:
@@ -2361,6 +2368,8 @@ class WebSocketBridge:
                         if self.bot_session_runner is None:
                             raise RuntimeError("bot session guard is not wired; refusing unguarded bot turn")
 
+                        # The bot session runner marks this turn interactive on the local model when the
+                        # bot's model is local (a bot chat on a cloud model does not hold back local bots).
                         async def _run_guarded_bot(
                             bot_ctx: Any,
                             usage_acc: dict[str, Any] | None = None,
@@ -2397,11 +2406,20 @@ class WebSocketBridge:
                                 raise
                             return "", None
 
-                    return await self._run_agent_locked(
-                        session_id, session, mode=mode, tool_choice=tool_choice,
-                        raise_on_error=raise_on_error, msg_id=msg_id,
-                        progress=progress, operator=operator, origin=origin,
+                    from contextlib import nullcontext
+
+                    local_gate = getattr(self, "local_inference_gate", None)
+                    gate_cm = (
+                        local_gate.interactive()
+                        if local_gate is not None and hasattr(local_gate, "interactive")
+                        else nullcontext()
                     )
+                    async with gate_cm:
+                        return await self._run_agent_locked(
+                            session_id, session, mode=mode, tool_choice=tool_choice,
+                            raise_on_error=raise_on_error, msg_id=msg_id,
+                            progress=progress, operator=operator, origin=origin,
+                        )
                 finally:
                     COMPACTION_REPORTER.reset(reporter)
         finally:

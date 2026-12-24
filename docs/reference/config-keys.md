@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **547** of
+Every key in `config/prometheus.yaml.default` — **557** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -83,7 +83,7 @@ none either — the key is documented so its absence is visible.
 | `security.workspace_root` | `~/.prometheus/workspace` |
 | `security.dashboard_tool_bind_host` | `127.0.0.1` |
 | `security.denied_commands` | `['DROP TABLE']` |
-| `security.denied_paths` | `['/etc', '/sys', '/boot', '/*/.ssh', '/*/.gnupg', '/*/.config/*/*env', '/*/Library/Application Support/Prometheus/pairing', '/*/.local/share/prometheus/pairing', '/*/.prometheus/data/devices.db*', '/*/.prometheus/data/cron_jobs.json*', '/*/.prometheus/data/cron_history.jsonl*', '/*/.prometheus/data/cron_undelivered.jsonl*', '/*/.prometheus/data/cron_scheduler.pid*', '/*/.prometheus/node', '/*/.prometheus/data/mcp_servers.json*', '/*/.prometheus/xai_oauth.json*', '/*/.prometheus/data/pause.json*', '/*/.config/prometheus', '/*/.prometheus/data/mcp_oauth.json*', '/*/.prometheus/data/security']` |
+| `security.denied_paths` | `['/etc', '/sys', '/boot', '/*/.ssh', '/*/.gnupg', '/*/.config/*/*env', '/*/Library/Application Support/Prometheus/pairing', '/*/.local/share/prometheus/pairing', '/*/.prometheus/data/devices.db*', '/*/.prometheus/data/cron_jobs.json*', '/*/.prometheus/data/cron_history.jsonl*', '/*/.prometheus/data/cron_undelivered.jsonl*', '/*/.prometheus/data/cron_scheduler.pid*', '/*/.prometheus/node', '/*/.prometheus/data/mcp_servers.json*', '/*/.prometheus/xai_oauth.json*', '/*/.prometheus/data/pause.json*', '/*/.config/prometheus', '/*/.prometheus/data/mcp_oauth.json*', '/*/.prometheus/data/security', '/*/.prometheus/bots/*/browser-profile']` |
 | `security.bash_confinement` | `auto` |
 | `security.bash_allow_ssh` | `False` |
 | `security.bash_write_confinement` | `auto` |
@@ -369,6 +369,10 @@ none either — the key is documented so its absence is visible.
 | `web.cors.allowed_origins` | `[]` |
 | `web.cors.extension_ids` | `[]` |
 | `web.cors.allow_loopback_ports` | `False` |
+| `web.studio_device` | *(section)* |
+| `web.studio_device.daily_cap_usd` | `5.0` |
+| `web.studio_device.image_usd` | `0.1` |
+| `web.studio_device.video_second_usd` | `0.75` |
 | `web.tls_api_port` | `8006` |
 | `web.tls_ws_port` | `8011` |
 | `web.bind` | *(empty — no code default)* |
@@ -447,6 +451,7 @@ none either — the key is documented so its absence is visible.
 | `backend_probe.timeout_s` | `5.0` |
 | `computer_use` | *(section)* |
 | `computer_use.enabled` | `False` |
+| `computer_use.driver` | `cua` |
 | `computer_use.targets` | `{}` *(open map)* |
 | `computer_use.probe` | *(section)* |
 | `computer_use.probe.ttl_s` | `60` |
@@ -490,9 +495,12 @@ none either — the key is documented so its absence is visible.
 | `pillars` | *(section)* |
 | `pillars.shadow` | *(section)* |
 | `pillars.shadow.enabled` | `False` |
+| `pillars.shadow.content` | `False` |
 | `pillars.shadow.command` | `[]` |
 | `pillars.shadow.pillar` | `instinct` |
+| `pillars.shadow.points` | `['skill_surface', 'tool_surface', 'pre_tool_guard']` |
 | `pillars.shadow.timeout_s` | `2.0` |
+| `pillars.shadow.startup_timeout_s` | `30.0` |
 | `pillars.shadow.max_queue` | `256` |
 | `pillars.shadow.db_path` | *(empty — no code default)* |
 | `blackboard` | *(section)* |
@@ -563,3 +571,5 @@ none either — the key is documented so its absence is visible.
 | `bots.unattended_run_timeout_seconds` | `300` |
 | `bots.attended_run_timeout_seconds` | `600` |
 | `bots.unattended_approval_timeout_seconds` | `1800` |
+| `bots.max_concurrent_local_background` | `1` |
+| `bots.local_queue_timeout_seconds` | `7200` |

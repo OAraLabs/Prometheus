@@ -184,10 +184,18 @@ for d in ("fastapi", "starlette", "uvicorn", "python-multipart", "anyio"):
 EOF
 
 say "G2 pip-audit"
+# IGNORED (2026-12-22): CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) in pillow 13.0.0,
+# no fixed release. A SIGFPE crash in Pillow's ImageMath integer divide/modulo;
+# Prometheus uses only PIL.Image, never ImageMath, so no code path reaches it.
+# Pillow is a BASE dependency, so it lands here even though the orjson four (CI
+# only, evals extra) do not. The ONLY id ignored here; any other advisory still
+# fails. Remove when Pillow ships a fix: bump the lock and drop this flag here
+# and in .github/workflows/ci.yml.
 (cd "$ROOT" && "$UV" export --quiet --project "$SRC" --locked --no-dev --no-emit-project \
     --no-hashes ${extra_args[@]+"${extra_args[@]}"} > "$VENV/requirements.txt")
 (cd "$ROOT" && "$UV" tool run --quiet pip-audit -r "$VENV/requirements.txt" \
-    --no-deps --disable-pip --progress-spinner off) \
+    --no-deps --disable-pip --progress-spinner off \
+    --ignore-vuln CVE-2026-137940) \
     || die "G2 failed: pip-audit found advisories in $REF's lock for these extras — the daemon was not touched"
 
 say "G3 import smoke"

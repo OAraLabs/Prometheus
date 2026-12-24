@@ -351,18 +351,24 @@ def test_targets_are_read_from_the_call_and_fail_closed(arguments, expected) -> 
 
 
 @pytest.mark.parametrize("targets,preview,expected", [
-    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a"}]}, "item.a"),
-    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "relaxed": True}]}, "item.a"),
-    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a"}]}, None),
-    (("item.a",), {"tier": "critical", "devices": [{"id": "item.a"}]}, None),
-    (("item.lock",), {"tier": "ordinary", "devices": [{"id": "item.lamp"}]}, None),   # the preview names another
-    (("item.a", "item.b"), {"tier": "ordinary", "devices": [{"id": "item.a"}, {"id": "item.b"}]}, None),
-    (("all",), {"tier": "ordinary", "devices": [{"id": "all"}]}, None),
-    (("item.*",), {"tier": "ordinary", "devices": [{"id": "item.*"}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "Item A"}]}, "item.a"),
+    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "name": "Item A", "relaxed": True}]}, "item.a"),
+    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "name": "Item A"}]}, None),
+    (("item.a",), {"tier": "critical", "devices": [{"id": "item.a", "name": "Item A"}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "Item A", "tier": "critical"}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "Item A", "tier": "sensitive"}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "Item A", "tier": "CRITICAL"}]}, None),
+    (("item.a",), {"tier": "sensitive", "devices": [{"id": "item.a", "name": "Item A", "tier": "CRITICAL", "relaxed": True}]}, None),
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a"}]}, None),          # missing device name
+    (("item.a",), {"tier": "ordinary", "devices": [{"id": "item.a", "name": ""}]}, None),  # empty device name
+    (("item.lock",), {"tier": "ordinary", "devices": [{"id": "item.lamp", "name": "Hall lamp"}]}, None),   # the preview names another
+    (("item.a", "item.b"), {"tier": "ordinary", "devices": [{"id": "item.a", "name": "A"}, {"id": "item.b", "name": "B"}]}, None),
+    (("all",), {"tier": "ordinary", "devices": [{"id": "all", "name": "All"}]}, None),
+    (("item.*",), {"tier": "ordinary", "devices": [{"id": "item.*", "name": "Wild"}]}, None),
     (("item.a",), None, None),                                                      # no preview, no memory
-    (("item.a,item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a,item.lock"}]}, None),  # split-able
-    (("item.a item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a item.lock"}]}, None),
-    (("item.a\nitem.lock",), {"tier": "ordinary", "devices": [{"id": "item.a\nitem.lock"}]}, None),
+    (("item.a,item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a,item.lock", "name": "A"}]}, None),  # split-able
+    (("item.a item.lock",), {"tier": "ordinary", "devices": [{"id": "item.a item.lock", "name": "A"}]}, None),
+    (("item.a\nitem.lock",), {"tier": "ordinary", "devices": [{"id": "item.a\nitem.lock", "name": "A"}]}, None),
 ])
 def test_only_the_calls_own_single_target_is_remembered(targets, preview, expected) -> None:
     from prometheus.permissions.checker import tool_target_to_remember
@@ -373,7 +379,7 @@ def test_only_the_calls_own_single_target_is_remembered(targets, preview, expect
 def test_the_card_is_built_from_the_call_and_the_preview_is_marked_untrusted() -> None:
     from prometheus.permissions.checker import build_approval_card
 
-    preview = {"tier": "ordinary", "summary": "Turn on the hall lamp", "devices": [{"id": "item.lamp"}]}
+    preview = {"tier": "ordinary", "summary": "Turn on the hall lamp", "devices": [{"id": "item.lamp", "name": "Hall lamp"}]}
     card = build_approval_card("mcp__sample__act", ("item.lock",), "sample", preview)
     assert card["built_by"] == "prometheus" and card["tool"] == "mcp__sample__act"
     assert card["targets"] == ["item.lock"]                                       # the call, not the preview
@@ -383,7 +389,270 @@ def test_the_card_is_built_from_the_call_and_the_preview_is_marked_untrusted() -
     assert build_approval_card("mcp__sample__act", ("item.lamp",), "sample", preview)["preview_matches_call"]
     big = build_approval_card("mcp__sample__act", ("item.lamp",), "sample", {"summary": "x" * 10_000})
     assert big["extension_preview"]["preview"] == {"truncated": True}
+    assert big["preview_matches_call"] is False
     assert "extension_preview" not in build_approval_card("mcp__sample__act", ("item.lamp",), "sample", None)
+
+
+def test_approval_preview_refuses_unnamed_devices_deep_nesting_non_finite_and_long_strings() -> None:
+    """Extension previews fail closed on missing device names, deep nesting, node fanout, NaN/Infinity, and oversized strings."""
+    from prometheus.extensions.registry import ExtensionEntry, ExtensionRegistry
+    from prometheus.permissions.checker import build_approval_card
+
+    # 1. Missing, empty, whitespace, non-dict, non-list, or duplicate device names/ids make the whole preview unreadable
+    for bad_devices in (
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "switch.heater"}],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "switch.heater", "name": ""}],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "switch.heater", "name": "   "}],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "", "name": "Heater"}],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "   ", "name": "Heater"}],
+        [{"id": "light.hall", "name": "Hall light"}, "not-a-dict"],
+        [{"id": "light.hall", "name": "Hall light"}, {"id": "light.hall", "name": "Duplicate"}],
+        [],
+        None,
+        "not-a-list",
+    ):
+        card = build_approval_card(
+            "mcp__home__ha_control_sensitive",
+            ("light.hall", "switch.heater"),
+            "home",
+            {"tier": "sensitive", "devices": bad_devices},
+        )
+        assert card["extension_preview"]["preview"] == {"unreadable": True}
+        assert card["preview_matches_call"] is False
+
+    # Unnamed device alongside an oversized string still reports unreadable (not truncated)
+    unnamed_and_long = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("light.hall", "switch.heater"),
+        "home",
+        {
+            "tier": "sensitive",
+            "tier_reason": "r" * 600,
+            "devices": [{"id": "light.hall", "name": "Hall light"}, {"id": "switch.heater", "name": ""}],
+        },
+    )
+    assert unnamed_and_long["extension_preview"]["preview"] == {"unreadable": True}
+
+    # 2. Nesting deeper than 8 levels, circular refs, and > 256 nodes are refused as unreadable; depth <= 8 is accepted
+    deep: Any = {"id": "leaf"}
+    for _ in range(9):
+        deep = {"nested": deep}
+    deep_card = build_approval_card("mcp__home__act", ("light.hall",), "home", deep)
+    assert deep_card["extension_preview"]["preview"] == {"unreadable": True}
+    assert deep_card["preview_matches_call"] is False
+
+    cyclic: dict[str, Any] = {"tier": "ordinary"}
+    cyclic["self"] = cyclic
+    cyc_card = build_approval_card("mcp__home__act", ("light.hall",), "home", cyclic)
+    assert cyc_card["extension_preview"]["preview"] == {"unreadable": True}
+    assert cyc_card["preview_matches_call"] is False
+
+    fanout_card = build_approval_card(
+        "mcp__home__act",
+        ("light.hall",),
+        "home",
+        {"tier": "ordinary", "devices": [{"id": "light.hall", "name": "Hall light"}], "pad": [{} for _ in range(300)]},
+    )
+    assert fanout_card["extension_preview"]["preview"] == {"unreadable": True}
+    assert fanout_card["preview_matches_call"] is False
+
+    ok_nested: Any = "ok"
+    for _ in range(7):
+        ok_nested = {"n": ok_nested}
+    ok_card = build_approval_card(
+        "mcp__home__act",
+        ("light.hall",),
+        "home",
+        {"tier": "ordinary", "devices": [{"id": "light.hall", "name": "Hall light"}], "meta": ok_nested},
+    )
+    assert ok_card["preview_matches_call"] is True
+
+    # 3. NaN / Infinity / -Infinity / 1e309 / 2000-level JSON / >32KB stream rejected
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        nan_card = build_approval_card(
+            "mcp__home__act",
+            ("light.hall",),
+            "home",
+            {"tier": "ordinary", "devices": [{"id": "light.hall", "name": "Hall light"}], "val": bad_num},
+        )
+        assert nan_card["extension_preview"]["preview"] == {"unreadable": True}
+        assert nan_card["preview_matches_call"] is False
+
+    bad_raw_bodies = (
+        b'{"tier":"ordinary","val":NaN,"devices":[{"id":"a","name":"A"}]}',
+        b'{"tier":"ordinary","val":Infinity,"devices":[{"id":"a","name":"A"}]}',
+        b'{"tier":"ordinary","val":-Infinity,"devices":[{"id":"a","name":"A"}]}',
+        b'{"tier":"ordinary","val":1e309,"devices":[{"id":"a","name":"A"}]}',
+        b'{"tier":"ordinary","val":-1e309,"devices":[{"id":"a","name":"A"}]}',
+        (b'{"a":' * 2000) + b'1' + (b'}' * 2000),
+        ('{"x":"\\"", "a":' + '{"a":' * 200 + '1' + '}' * 201).encode("utf-16-le"),
+        b'{"pad":"' + (b'x' * (40 * 1024)) + b'"}',
+    )
+    entry = ExtensionEntry(name="home", url="http://127.0.0.1:18140", read_paths=("/v1/approval-preview",))
+    reg = ExtensionRegistry({"home": entry})
+
+    async def _check_raw_previews() -> None:
+        for raw_body in bad_raw_bodies:
+            def _make_handler(body: bytes):
+                def _h(req: httpx.Request) -> httpx.Response:
+                    if req.url.path == "/v1/approval-preview":
+                        return httpx.Response(200, content=body)
+                    return httpx.Response(404)
+                return _h
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_make_handler(raw_body))) as cli:
+                res = await reg.post_read_preview(entry, {"tool": "act", "arguments": {}}, client=cli)
+                assert res is None, raw_body[:60]
+
+    asyncio.run(_check_raw_previews())
+
+    # 4. Individual string values over 512 chars are bounded (truncated) and oversized keys are unreadable
+    long_str_card = build_approval_card(
+        "mcp__home__act",
+        ("light.hall",),
+        "home",
+        {
+            "tier": "sensitive",
+            "tier_reason": "r" * 600,
+            "devices": [{"id": "light.hall", "name": "Hall light"}],
+        },
+    )
+    assert long_str_card["extension_preview"]["preview"] == {"truncated": True}
+    assert long_str_card["preview_matches_call"] is False
+
+    long_key_card = build_approval_card(
+        "mcp__home__act",
+        ("light.hall",),
+        "home",
+        {"k" * 130: "v", "devices": [{"id": "light.hall", "name": "Hall light"}]},
+    )
+    assert long_key_card["extension_preview"]["preview"] == {"unreadable": True}
+    assert long_key_card["preview_matches_call"] is False
+
+
+def test_matching_critical_preview_folds_into_is_critical() -> None:
+    """A matching Prometheus approval card with critical tier (or unreadable/truncated preview) marks the action critical."""
+    from prometheus.permissions.checker import build_approval_card
+    from prometheus.permissions.critical import critical_reasons, is_critical
+
+    gate = SecurityGate(mode=PermissionMode.DEFAULT)
+    q = ApprovalQueue(security_gate=gate)
+
+    # Matching top-level tier == "critical" -> critical: True
+    crit_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("lock.front",),
+        "home",
+        {"tier": "critical", "devices": [{"id": "lock.front", "name": "Front lock", "tier": "critical"}]},
+    )
+    a_crit = PendingAction(
+        request_id="req-crit-1",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Unlock front lock",
+        card=crit_card,
+    )
+    assert is_critical(a_crit) is True
+    assert "preview_critical" in critical_reasons(a_crit)
+    assert q.serialize_pending(a_crit, include_card=True)["critical"] is True
+
+    # Matching preview where top-level tier is sensitive/ordinary but a device is critical -> critical: True
+    dev_crit_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("light.hall", "lock.front"),
+        "home",
+        {
+            "tier": "sensitive",
+            "devices": [
+                {"id": "light.hall", "name": "Hall light", "tier": "ordinary"},
+                {"id": "lock.front", "name": "Front lock", "tier": "critical"},
+            ],
+        },
+    )
+    a_dev_crit = PendingAction(
+        request_id="req-crit-2",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Toggle devices",
+        card=dev_crit_card,
+    )
+    assert is_critical(a_dev_crit) is True
+    assert "preview_critical" in critical_reasons(a_dev_crit)
+
+    # Unreadable or truncated preview fails toward critical (never silently downgrades a critical lock)
+    unreadable_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("lock.front",),
+        "home",
+        {"tier": "critical", "devices": [{"id": "lock.front", "name": ""}]},
+    )
+    a_unreadable = PendingAction(
+        request_id="req-unreadable-1",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Toggle device",
+        card=unreadable_card,
+    )
+    assert is_critical(a_unreadable) is True
+    assert "preview_unreadable" in critical_reasons(a_unreadable)
+
+    truncated_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("lock.front",),
+        "home",
+        {"tier": "critical", "tier_reason": "x" * 600, "devices": [{"id": "lock.front", "name": "Lock"}]},
+    )
+    a_trunc = PendingAction(
+        request_id="req-trunc-1",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Toggle device",
+        card=truncated_card,
+    )
+    assert is_critical(a_trunc) is True
+    assert "preview_truncated" in critical_reasons(a_trunc)
+
+    # Matching ordinary/sensitive preview -> NOT critical
+    ord_card = build_approval_card(
+        "mcp__home__ha_control_ordinary",
+        ("light.hall",),
+        "home",
+        {"tier": "ordinary", "devices": [{"id": "light.hall", "name": "Hall light", "tier": "ordinary"}]},
+    )
+    a_ord = PendingAction(
+        request_id="req-ord-1",
+        tool_name="mcp__home__ha_control_ordinary",
+        description="Turn on hall light",
+        card=ord_card,
+    )
+    assert is_critical(a_ord) is False
+
+    # No preview at all (preview=None) -> NOT critical
+    no_prev_card = build_approval_card("mcp__home__ha_control_ordinary", ("light.hall",), "home", None)
+    assert is_critical(PendingAction(
+        request_id="req-noprev", tool_name="mcp__home__ha_control_ordinary", description="Turn on", card=no_prev_card
+    )) is False
+
+    # Mismatched valid preview (preview_matches_call == False) -> does not fold into critical
+    mismatch_card = build_approval_card(
+        "mcp__home__ha_control_sensitive",
+        ("light.hall",),
+        "home",
+        {"tier": "critical", "devices": [{"id": "lock.front", "name": "Front lock", "tier": "critical"}]},
+    )
+    assert mismatch_card["preview_matches_call"] is False
+    a_mis = PendingAction(
+        request_id="req-mis-1",
+        tool_name="mcp__home__ha_control_sensitive",
+        description="Turn on hall light",
+        card=mismatch_card,
+    )
+    assert is_critical(a_mis) is False
+
+    # Non-Prometheus card, wrong-type tier, and malformed devices never crash and return False
+    for odd_card in (
+        {"built_by": "other", "preview_matches_call": True, "extension_preview": {"preview": {"tier": "critical"}}},
+        {"built_by": "prometheus", "preview_matches_call": True, "extension_preview": {"preview": {"tier": 123, "devices": "bad"}}},
+    ):
+        assert is_critical(PendingAction(
+            request_id="req-odd", tool_name="mcp__home__act", description="Act", card=odd_card
+        )) is False
 
 
 # ── 4. Scheduled-run MCP exposure gate (unattended_safe_tools) ────────
@@ -523,3 +792,191 @@ def test_an_approval_card_is_never_stored_with_the_event() -> None:
     assert "card" in payload                                                    # the live copy keeps it
     plain = ActivitySignal(kind="approval_pending", payload={"request_id": "r2"}, source="test")
     assert SignalBus.at_rest(plain) is plain                                     # nothing to drop: unchanged
+
+
+def test_extension_read_subpath_query_params_with_strict_query_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/extensions/{name}/v1/{subpath} accepts declared bounded query params under StrictQueryRoute
+    and rejects undeclared parameters with 400 (naming accepted parameters)."""
+    from prometheus.web.server import create_app
+    from prometheus.web.strict_query import StrictQueryRoute, known_query_names
+
+    # Verify the real create_app wires the route as a StrictQueryRoute with the exact 5 declared params.
+    real_app = create_app({})
+    ext_route = next(
+        r for r in real_app.routes
+        if isinstance(r, StrictQueryRoute) and r.path == "/api/extensions/{name}/v1/{subpath:path}"
+    )
+    assert known_query_names(ext_route.dependant) == {"before", "device", "limit", "room", "tier"}
+
+    monkeypatch.setenv("EXT_READ_TOK", "read-tok-q")
+    forwarded: list[dict[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/integration/manifest":
+            return httpx.Response(200, json={
+                "schema": "prometheus-extension-manifest/1",
+                "name": "sample",
+                "version": "0.1.0",
+                "kind": "connector",
+                "capabilities": ["sample/1"],
+                "read_paths": ["/v1/items", "/v1/activity"],
+                "read_params": None,  # null optional field must NOT lock out query parameters
+            })
+        if req.url.path == "/v1/activity":
+            q = dict(req.url.params)
+            forwarded.append(q)
+            return httpx.Response(200, json={"entries": [], "next_before": None, "echo": q})
+        return httpx.Response(404, json={"error": "not_found"})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg: dict[str, Any] = {
+        "extensions": {
+            "sample": {
+                "enabled": True,
+                "kind": "connector",
+                "url": "http://127.0.0.1:18130",
+                "token_env": "EXT_READ_TOK",
+            }
+        }
+    }
+    app = FastAPI()
+    app.router.route_class = StrictQueryRoute
+    register_extension_routes(app, config=cfg, client_factory=lambda: mock_client)
+    client = TestClient(app)
+
+    # 1. Declared bounded parameter succeeds (including exact 1 and 200 bounds) and forwards cleanly
+    r = client.get("/api/extensions/sample/v1/activity?limit=50")
+    assert r.status_code == 200
+    assert r.json()["echo"] == {"limit": "50"}
+    assert client.get("/api/extensions/sample/v1/activity?limit=1").status_code == 200
+    assert client.get("/api/extensions/sample/v1/activity?limit=200").status_code == 200
+
+    # 2. All five declared filter/paging params forward cleanly
+    r_all = client.get(
+        "/api/extensions/sample/v1/activity?limit=2&before=a_123&device=item.a&room=ZoneA&tier=critical"
+    )
+    assert r_all.status_code == 200
+    assert r_all.json()["echo"] == {
+        "limit": "2",
+        "before": "a_123",
+        "device": "item.a",
+        "room": "ZoneA",
+        "tier": "critical",
+    }
+
+    # 3. No parameters still succeeds
+    r_empty = client.get("/api/extensions/sample/v1/activity")
+    assert r_empty.status_code == 200
+    assert r_empty.json()["echo"] == {}
+
+    # 4. Undeclared parameter returns strict 400 naming both unknown and accepted params
+    sent_before = len(forwarded)
+    r_bad = client.get("/api/extensions/sample/v1/activity?bogus=1")
+    assert r_bad.status_code == 400
+    body = r_bad.json()
+    assert body["unknown"] == ["bogus"]
+    assert body["accepted"] == ["before", "device", "limit", "room", "tier"]
+    assert len(forwarded) == sent_before
+
+    # 5. Out-of-bounds limit and oversized string params are rejected before reaching the extension
+    assert client.get("/api/extensions/sample/v1/activity?limit=0").status_code == 422
+    assert client.get("/api/extensions/sample/v1/activity?limit=201").status_code == 422
+    assert client.get(f"/api/extensions/sample/v1/activity?device={'x' * 257}").status_code == 422
+    assert client.get(f"/api/extensions/sample/v1/activity?tier={'x' * 65}").status_code == 422
+    assert len(forwarded) == sent_before
+
+    # 6. Control characters in string query parameters are refused with 400
+    assert client.get("/api/extensions/sample/v1/activity?room=ZoneA%0d%0aInjected").status_code == 400
+    assert len(forwarded) == sent_before
+
+
+def test_extension_read_subpath_respects_manifest_read_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an extension declares per-path read_params in its manifest, only those params are forwarded,
+    accepted lists intersect with route params, and stale read_params clear if a later probe omits them."""
+    from prometheus.extensions.registry import sanitize_read_params
+    from prometheus.web.strict_query import StrictQueryRoute
+
+    # sanitize_read_params drops unsafe paths, invalid param names, and non-dict inputs
+    assert sanitize_read_params(None) == {}
+    assert sanitize_read_params(["not-a-dict"]) == {}
+    assert sanitize_read_params({
+        "/v1/activity": ["limit", "limit", "bad param", "before", "123invalid"],
+        "/v1/bad/../escape": ["limit"],
+        "/v1/items?x=1": ["limit"],
+        "/etc/passwd": ["limit"],
+    }) == {"/v1/activity": ["limit", "before"]}
+
+    monkeypatch.setenv("EXT_READ_TOK", "read-tok-mp")
+    manifest_state: dict[str, Any] = {
+        "include_read_params": True,
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/integration/manifest":
+            body: dict[str, Any] = {
+                "schema": "prometheus-extension-manifest/1",
+                "name": "sample",
+                "version": "0.1.0",
+                "kind": "connector",
+                "capabilities": ["sample/1"],
+                "read_paths": ["/v1/items", "/v1/activity"],
+            }
+            if manifest_state["include_read_params"]:
+                body["read_params"] = {
+                    "/v1/activity": ["limit", "before", "undeclared_by_route"],
+                    "/v1/items": [],
+                    "/v1/not_in_read_paths": ["limit"],
+                }
+            return httpx.Response(200, json=body)
+        if req.url.path in ("/v1/activity", "/v1/items"):
+            return httpx.Response(200, json={"echo": dict(req.url.params)})
+        return httpx.Response(404, json={"error": "not_found"})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg: dict[str, Any] = {
+        "extensions": {
+            "sample": {
+                "enabled": True,
+                "kind": "connector",
+                "url": "http://127.0.0.1:18131",
+                "token_env": "EXT_READ_TOK",
+            }
+        }
+    }
+    app = FastAPI()
+    app.router.route_class = StrictQueryRoute
+    register_extension_routes(app, config=cfg, client_factory=lambda: mock_client)
+    client = TestClient(app)
+
+    assert client.get("/api/extensions/sample/v1/activity?limit=10&before=cur1").status_code == 200
+    # tier is allowed by the route generally, but NOT declared for /v1/activity by this manifest;
+    # undeclared_by_route must NOT be advertised in accepted (intersected with route params).
+    r_narrow = client.get("/api/extensions/sample/v1/activity?tier=critical")
+    assert r_narrow.status_code == 400
+    assert r_narrow.json()["unknown"] == ["tier"]
+    assert r_narrow.json()["accepted"] == ["before", "limit"]
+    # Empty-string disallowed param is STILL rejected (never silently dropped)
+    assert client.get("/api/extensions/sample/v1/activity?tier=").status_code == 400
+    # Route still rejects undeclared_by_route even though manifest listed it
+    assert client.get("/api/extensions/sample/v1/activity?undeclared_by_route=1").status_code == 400
+    # /v1/items declared [] params -> ?limit=10 and ?tier= are 400
+    r_items = client.get("/api/extensions/sample/v1/items?limit=10")
+    assert r_items.status_code == 400
+    assert r_items.json()["unknown"] == ["limit"]
+    assert r_items.json()["accepted"] == []
+    assert client.get("/api/extensions/sample/v1/items?tier=").status_code == 400
+    # read_params cannot widen read_paths
+    assert client.get("/api/extensions/sample/v1/not_in_read_paths?limit=1").status_code == 404
+
+    # Subsequent probe omitting read_params clears stale restrictions
+    manifest_state["include_read_params"] = False
+    assert client.get("/api/extensions").status_code == 200
+    assert client.get("/api/extensions/sample/v1/activity?tier=critical").status_code == 200

@@ -76,6 +76,7 @@ License: MIT
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 from dataclasses import dataclass
@@ -463,8 +464,12 @@ async def guard_request_hop(request) -> None:
     # with no httpx change and no state of our own to keep in sync.
     from_redirect = request.extensions.get(_HOP_SEEN) is not None
 
-    target, reason = resolve_pinned(
-        str(request.url), block_tailnet=True if from_redirect else None
+    # Offload synchronous socket.getaddrinfo DNS resolution off the event loop
+    # so concurrent web_fetch / download_file bursts cannot stall asyncio ticks.
+    target, reason = await asyncio.to_thread(
+        resolve_pinned,
+        str(request.url),
+        block_tailnet=True if from_redirect else None,
     )
     if target is None:
         if from_redirect:

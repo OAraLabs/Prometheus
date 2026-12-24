@@ -560,3 +560,20 @@ async def test_malformed_frame_marks_dead_and_does_not_leak_cancel(
     assert not client.is_alive
     with pytest.raises(LSPError):
         await waiter
+
+
+@pytest.mark.asyncio
+async def test_a_server_gets_no_controlling_terminal(tmp_path, monkeypatch):
+    """Its own session, so it never holds a controlling terminal: a daemon started in a terminal is not one a
+    language server can type into. (Interactive ``oara`` starts no language server; this guards a daemon run.)"""
+    seen: dict = {}
+
+    async def spawn(*argv, **kw):
+        seen.update(kw)
+        raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr("prometheus.lsp.client.asyncio.create_subprocess_exec", spawn)
+    client = LSPClient(LSPServerDef(language_id="x", extensions=[".x"], command=["x"], root_markers=[]), tmp_path)
+    with pytest.raises(FileNotFoundError):
+        await client.start()
+    assert seen["start_new_session"] is True

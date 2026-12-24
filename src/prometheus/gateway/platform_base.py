@@ -90,6 +90,32 @@ class BasePlatformAdapter(ABC):
         self._printing_press: Any = None         # PrintingPressRegistry (/press)
         self._backup_vault: Any = None           # BackupVault (/symbiote backup*)
         self._morph_engine: Any = None           # MorphEngine (/symbiote morph/swap)
+        self.bot_channel_trigger_hook: Any = None  # Phase 5: lazy bot channel trigger dispatcher
+
+    async def _maybe_dispatch_bot_channel_triggers(
+        self,
+        *,
+        channel_id: Any,
+        sender_id: Any,
+        text: str,
+        mentioned: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Dispatch any matching Phase 5 bot ``channel`` triggers without blocking or breaking owner chat."""
+        hook = getattr(self, "bot_channel_trigger_hook", None)
+        if not callable(hook):
+            return []
+        try:
+            res = await hook(
+                platform=self.platform.value,
+                channel_id=str(channel_id),
+                sender_id=str(sender_id),
+                text=str(text or ""),
+                mentioned=bool(mentioned),
+            )
+            return list(res) if isinstance(res, list) else []
+        except Exception:  # noqa: BLE001 - bot trigger errors must never disrupt owner gateway chat
+            logger.debug("bot channel trigger dispatch failed", exc_info=True)
+            return []
 
     @property
     def platform(self) -> Platform:

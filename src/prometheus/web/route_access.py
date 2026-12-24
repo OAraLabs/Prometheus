@@ -132,6 +132,17 @@ UPLOAD_ONLY_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/learning/live-upload"),
 })
 
+#: What a STUDIO-ONLY device (OAra Studio's credential, ``DeviceStore.mint_studio``) may use: this and nothing
+#: else, not even what a chat client may. The media routes stay in OPERATOR_ONLY for every other scoped device.
+#: Its media spend is metered per day (``web/media_proxy_routes.py``, ``web.studio_device``).
+STUDIO_ONLY_ALLOWED: frozenset[tuple[str, str]] = frozenset({
+    ("GET", "/api/media/providers"),                     # which media providers are ready (no network)
+    ("POST", "/api/media/generate"),                     # an image or a video; metered against the daily cap
+    # Not the speech routes (speak, transcribe): Studio does not call them yet (it calls /api/speech/tts and
+    # /stt, which the daemon does not have, and its captions need word timings transcribe does not return), and
+    # speech is not metered. They join this table when Studio uses them and their spend is metered.
+})
+
 #: The slash commands a scoped device may type. A message that is a command is not a conversation turn and runs
 #: with the OPERATOR's authority (``/gate off`` turns the permission gate off for the whole process, ``/revoke``
 #: removes a grant, and a dozen read daemon-wide state), so a scoped device's chat is default-deny here too: this
@@ -226,6 +237,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("DELETE", "/api/mcp/servers/{name}/oauth"),
     # /api/media
     ("GET", "/api/media"),
+    # /api/media/providers & /api/media/generate — owner-only media generation proxy (uses daemon's xAI OAuth / API keys)
+    ("GET", "/api/media/providers"),
+    ("POST", "/api/media/generate"),
     # /api/memory
     ("GET", "/api/memory/current"),
     ("PUT", "/api/memory/current"),
@@ -403,6 +417,10 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("PUT", "/api/bots/{bot_id}/grants/{grant_id}/run-mode"),
     ("GET", "/api/bots/{bot_id}/files"),
     ("GET", "/api/bots/{bot_id}/files/read"),
+    ("GET", "/api/bots/{bot_id}/browser-session"),
+    ("POST", "/api/bots/{bot_id}/browser-session/sign-in"),
+    ("DELETE", "/api/bots/{bot_id}/browser-session"),
+    ("GET", "/api/bots/{bot_id}/triggers"),
 })
 
 #: D22 limited scope for a Blackboard coordination pillar credential (``platform == "pillar:blackboard"``).
@@ -438,6 +456,11 @@ _OPERATOR_ONLY_LITERALS: frozenset[tuple[str, str]] = frozenset(
 def is_upload_only_allowed(method: str, path: str) -> bool:
     """May an upload-only device call *method* *path* (the ROUTED path)? Only :data:`UPLOAD_ONLY_ALLOWED`."""
     return _listed(UPLOAD_ONLY_ALLOWED, method, path)
+
+
+def is_studio_only_allowed(method: str, path: str) -> bool:
+    """May a studio-only device call *method* *path* (the ROUTED path)? Only :data:`STUDIO_ONLY_ALLOWED`."""
+    return _listed(STUDIO_ONLY_ALLOWED, method, path)
 
 
 def is_scoped_allowed(method: str, path: str, *, marked: Callable[[], bool] | None = None) -> bool:
@@ -498,7 +521,8 @@ def is_loopback_cors_excluded_path(path: str) -> bool:
 
 #: Exact subset of :data:`SCOPED_ALLOWED` permitted via ``web.cors.allow_loopback_ports``:
 #: excludes approvals, uploads, ``/acp``, ``OPERATOR_ONLY``, ``MARKED_DEVICE_ALLOWED``,
-#: ``UPLOAD_ONLY_ALLOWED``, ``PUBLIC_ROUTES``, and ``OUTSIDE_THE_GATE``.
+#: ``UPLOAD_ONLY_ALLOWED``, ``STUDIO_ONLY_ALLOWED`` (its token is refused there anyway), ``PUBLIC_ROUTES``,
+#: and ``OUTSIDE_THE_GATE``.
 LOOPBACK_CORS_ALLOWED: frozenset[tuple[str, str]] = frozenset(
     (m, p) for m, p in SCOPED_ALLOWED if not is_loopback_cors_excluded_path(p)
 )
