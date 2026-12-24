@@ -304,6 +304,10 @@ class BotWatchFolderSpec:
     glob: str = "*"
     enabled: bool = True
     cooldown_seconds: int = DEFAULT_WATCH_COOLDOWN_SECONDS
+    # Set only when a saved folder stopped being valid after it was saved (it became a link, or a
+    # denied path now covers it). The bot still loads; this one trigger is skipped and the reason is
+    # shown. ``path`` then holds the text as saved, so the YAML round-trips unchanged.
+    unavailable_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1303,7 +1307,14 @@ def _parse_watch_folders(
     bot_id: str,
     exposure: ExposureMode,
     config: Mapping[str, Any] | None = None,
+    lenient_watch_paths: bool = False,
 ) -> tuple[BotWatchFolderSpec, ...]:
+    """Parse ``watch_folders``.
+
+    Saving is always strict. With *lenient_watch_paths* (loading a saved manifest), a folder whose
+    path check fails is kept with ``unavailable_reason`` set instead of refusing the whole bot.
+    Every other field stays strict: those cannot change after the file was saved.
+    """
     if raw is None:
         return ()
     if not isinstance(raw, list):
@@ -1326,7 +1337,15 @@ def _parse_watch_folders(
         if wid in seen_ids:
             raise BotManifestError(f"duplicate watch_folders id {wid!r}")
         seen_ids.add(wid)
-        resolved_path = _validate_watch_folder_path(item.get("path"), bot_id=bot_id, config=config)
+        unavailable_reason: str | None = None
+        try:
+            resolved_path = _validate_watch_folder_path(item.get("path"), bot_id=bot_id, config=config)
+        except BotManifestError as exc:
+            raw_path = item.get("path")
+            if not lenient_watch_paths or not isinstance(raw_path, str) or not raw_path.strip():
+                raise
+            resolved_path = raw_path.strip()
+            unavailable_reason = str(exc)
         raw_glob = item.get("glob", "*")
         if raw_glob is None or raw_glob == "":
             glob_clean = "*"
@@ -1375,6 +1394,7 @@ def _parse_watch_folders(
                 glob=glob_clean,
                 enabled=enabled,
                 cooldown_seconds=cooldown,
+                unavailable_reason=unavailable_reason,
             )
         )
     return tuple(out)
@@ -1930,8 +1950,13 @@ def parse_bot_manifest(
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
     enforce_unattended_plan: bool = True,
+    lenient_watch_paths: bool = False,
 ) -> BotManifest:
-    """Validate a raw manifest mapping and return a frozen :class:`BotManifest`."""
+    """Validate a raw manifest mapping and return a frozen :class:`BotManifest`.
+
+    *lenient_watch_paths* is for loading a saved manifest only (never for saving): a watch folder
+    whose path has become invalid is kept but marked unavailable, so it costs that trigger only.
+    """
     if not isinstance(data, Mapping):
         raise BotManifestError("bot manifest must be a YAML mapping")
 
@@ -2108,6 +2133,7 @@ def parse_bot_manifest(
         bot_id=bot_id,
         exposure=exposure,
         config=config,
+        lenient_watch_paths=lenient_watch_paths,
     )
     triggers = _parse_triggers(data.get("triggers"))
     delegates_to = _parse_delegates_to(
@@ -2158,6 +2184,7 @@ def load_bot_manifest(
     config: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
     enforce_unattended_plan: bool = True,
+    lenient_watch_paths: bool = False,
 ) -> BotManifest:
     """Load and validate a Bot YAML manifest from *path*."""
     manifest_path = Path(path).expanduser()
@@ -2180,4 +2207,5 @@ def load_bot_manifest(
         config=config,
         env=env,
         enforce_unattended_plan=enforce_unattended_plan,
+        lenient_watch_paths=lenient_watch_paths,
     )

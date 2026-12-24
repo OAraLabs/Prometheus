@@ -798,6 +798,9 @@ def update_bot(
             config=config,
             env=env,
             enforce_unattended_plan=False,
+            # A watch folder that became invalid after it was saved must not lock the owner out of
+            # fixing or removing it. The save below is strict, so it is never written back as valid.
+            lenient_watch_paths=True,
         )
         try:
             old_soul_text: str | None = resolve_bot_soul(
@@ -916,6 +919,7 @@ def set_bot_enabled(
             config=config,
             env=env,
             enforce_unattended_plan=enabled,
+            lenient_watch_paths=True,
         )
         if enabled and not existing.enabled:
             reasons = [
@@ -971,6 +975,9 @@ def set_bot_enabled(
             config=config,
             env=env,
             enforce_unattended_plan=enabled,
+            # Disabling must always work, even with a watch folder that became invalid since it was
+            # saved (it is written back unchanged). Enabling stays strict.
+            lenient_watch_paths=not enabled,
         )
         atomic_write_0600(existing_path, serialize_manifest_yaml(updated))
         return updated

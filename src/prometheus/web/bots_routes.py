@@ -130,6 +130,10 @@ def _serialize_bot(
             "enabled": w.enabled,
             "cooldown_seconds": w.cooldown_seconds,
         }
+        unavailable = getattr(w, "unavailable_reason", None)
+        if unavailable:
+            # Saved folder that stopped being valid later: this trigger is off, the bot still runs.
+            w_item["unavailable_reason"] = unavailable
         if include_detail:
             w_item["prompt"] = w.prompt
         watch_folders_out.append(w_item)

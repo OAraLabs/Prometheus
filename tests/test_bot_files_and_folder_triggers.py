@@ -305,7 +305,7 @@ async def test_folder_watch_scheduler_seed_settle_cooldown_and_pause(tmp_path: P
 
         reg = BotRegistry(bots_dir)
         runner = BotRunner(registry=reg, spend_ledger=ledger, turn_executor=_exec)
-        watcher = BotFolderWatchScheduler(runner, min_settle_seconds=2.0)
+        watcher = BotFolderWatchScheduler(runner)
 
         t0 = time.time()
         # 1. Seed does NOT fire for pre-existing old.pdf
@@ -321,48 +321,40 @@ async def test_folder_watch_scheduler_seed_settle_cooldown_and_pause(tmp_path: P
         outside.write_text("secret", encoding="utf-8")
         os.symlink(outside, drop_dir / "linked.pdf")
         assert await watcher.tick(now=t0 + 20.0, wait=True) == []
+        assert await watcher.tick(now=t0 + 30.0, wait=True) == []
         assert calls == []
 
-        # 3. Drop a real PDF with mtime = t0 + 25.0:
-        #    - At t0 + 25.5 (age 0.5s < 2.0s settle): waits!
-        #    - At t0 + 28.0 (age 3.0s >= 2.0s settle): fires ONCE with <untrusted_file_event>
+        # 3. A PDF dropped with a month-old date (as Finder or cp -p keep it): the first poll that
+        #    sees it waits; the next poll that sees it unchanged fires ONCE.
         inv = drop_dir / "invoice-001.pdf"
         inv.write_text("pdf bytes", encoding="utf-8")
-        os.utime(inv, (t0 + 25.0, t0 + 25.0))
-        assert await watcher.tick(now=t0 + 25.5, wait=True) == []
+        os.utime(inv, (t0 - 30 * 86400, t0 - 30 * 86400))
+        assert await watcher.tick(now=t0 + 40.0, wait=True) == []
         assert calls == []
 
-        fired = await watcher.tick(now=t0 + 28.0, wait=True)
+        fired = await watcher.tick(now=t0 + 50.0, wait=True)
         assert len(fired) == 1
         assert fired[0]["status"] == "completed"
         assert calls[0][0] == "bot:intake:folder-pdfs"
         assert "<untrusted_file_event_" in calls[0][1]
         assert "invoice-001.pdf" in calls[0][1]
 
-        # 4. Drop another PDF within cooldown (t0 + 40 < t0 + 28 + 60): held until cooldown expires
-        inv2 = drop_dir / "invoice-002.pdf"
-        inv2.write_text("pdf 2", encoding="utf-8")
-        os.utime(inv2, (t0 + 35.0, t0 + 35.0))
-        assert await watcher.tick(now=t0 + 40.0, wait=True) == []
+        # 4. Another PDF, settled within the cooldown (t0 + 70 < t0 + 50 + 60): held until it expires
+        (drop_dir / "invoice-002.pdf").write_text("pdf 2", encoding="utf-8")
+        assert await watcher.tick(now=t0 + 60.0, wait=True) == []
+        assert await watcher.tick(now=t0 + 70.0, wait=True) == []
         assert len(calls) == 1
 
-        # After cooldown expires (t0 + 90): fires once for invoice-002.pdf
-        fired2 = await watcher.tick(now=t0 + 90.0, wait=True)
+        fired2 = await watcher.tick(now=t0 + 110.0, wait=True)
         assert len(fired2) == 1
         assert "invoice-002.pdf" in calls[1][1]
 
-        # 5. Pause Everything (including a short pause/resume BETWEEN polls) never replays drops
+        # 5. A short pause and resume BETWEEN two polls: the drop it covered never fires
         pause_state.pause(by="owner", reason="test")
-        inv3 = drop_dir / "invoice-during-pause.pdf"
-        inv3.write_text("paused", encoding="utf-8")
-        os.utime(inv3, (t0 + 160.0, t0 + 160.0))
+        (drop_dir / "invoice-during-pause.pdf").write_text("paused", encoding="utf-8")
         pause_state.resume(by="owner")
-        import json
-
-        parsed_pause = json.loads(pause_state.path.read_text(encoding="utf-8"))
-        parsed_pause["resumed_at"] = t0 + 165.0
-        pause_state.path.write_text(json.dumps(parsed_pause), encoding="utf-8")
-        assert await watcher.tick(now=t0 + 170.0, wait=True) == []
+        assert await watcher.tick(now=t0 + 200.0, wait=True) == []
+        assert await watcher.tick(now=t0 + 210.0, wait=True) == []
         assert len(calls) == 2
     finally:
         ledger.close()
@@ -409,3 +401,291 @@ def test_server_capabilities_lists_bot_files_and_folder_triggers() -> None:
     assert "bot_folder_triggers" in caps
     assert "bot_files" in caps
 
+
+# --- Review #2 of #1095: folder triggers with ordinary files (moved in from the review) ---------
+
+import asyncio  # noqa: E402
+from functools import partial  # noqa: E402
+
+import prometheus.bots.folder_watch as fw  # noqa: E402
+from prometheus.bots import LocalInferenceGate  # noqa: E402
+
+NOW = time.time()
+OLD = NOW - 30 * 86400
+
+
+@pytest.fixture(autouse=True)
+def _restore_installed_pause() -> Any:
+    prev = _pause.installed()
+    yield
+    _pause.install(prev)
+
+
+def _setup(tmp_path: Path, execute):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    pause = _pause.PauseState(tmp_path / "pause.json")
+    _pause.install(pause)
+    bots = tmp_path / "bots"
+    create_bot(bots, {
+        "id": "bot-a", "name": "Bot A", "deployment": "light", "soul_text": "x", "profile": "minimal",
+        "exposure": "internal", "memory": "isolated", "enabled": True,
+        "limits": {"spend_daily_usd": 5.0, "max_turns_per_run": 10},
+        "model": {"backend": "local", "plan": "local", "model": "q"},
+        "watch_folders": [{"id": "inbox", "path": str(inbox), "prompt": "Summarize each file.",
+                           "cooldown_seconds": 10}],
+    })
+    registry = BotRegistry(bots)
+    registry.reload()
+    gate = LocalInferenceGate()
+    runner = BotRunner(registry=registry, spend_ledger=BotSpendLedger(), turn_executor=execute, local_gate=gate,
+                       config_provider=dict)
+    return inbox, pause, gate, runner, BotFolderWatchScheduler(runner)
+
+
+def _drop(path: Path, text: str = "data", mtime: float | None = None) -> None:
+    path.write_text(text)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+
+
+def _recorder(prompts: list[str]):
+    async def _execute(_m, _sid, prompt, _turns, _soul):
+        prompts.append(prompt)
+        return BotTurnExecution(reply="ok", model="q")
+    return _execute
+
+
+async def _polls(sched, start: float, count: int, step: float = 15.0) -> None:
+    for i in range(count):
+        await sched.tick(now=start + i * step, wait=True)
+
+
+async def test_an_old_document_dropped_in_fires_even_after_an_earlier_pause(tmp_path: Path) -> None:
+    """Finder, cp -p, unzip and mv keep a file's date. A pause used once, ever, must not make old files invisible."""
+    prompts: list[str] = []
+    inbox, pause, _gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    pause.pause(by="t")
+    pause.resume(by="t")
+    await sched.tick(seed_only=True)
+    _drop(inbox / "invoice.pdf", mtime=OLD)
+    await _polls(sched, NOW + 60, 4)
+    assert len(prompts) == 1 and "invoice.pdf" in prompts[0]
+
+
+async def test_a_file_dropped_between_two_polls_with_a_short_pause_is_still_not_replayed(tmp_path: Path) -> None:
+    """The rule the mtime check was for, which must keep holding: a drop covered by a short pause never fires."""
+    prompts: list[str] = []
+    inbox, pause, _gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    await sched.tick(seed_only=True)
+    await sched.tick()
+    pause.pause(by="t")
+    _drop(inbox / "during-pause.pdf")
+    pause.resume(by="t")
+    await _polls(sched, time.time() + 30, 4)
+    assert prompts == []
+
+
+async def test_a_copy_in_progress_waits_until_it_stops_changing(tmp_path: Path) -> None:
+    """A copy that already carries its old date is not settled: only "unchanged since the last poll" is."""
+    prompts: list[str] = []
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    await sched.tick(seed_only=True)
+    for i, size in enumerate((10, 500, 1000)):
+        _drop(inbox / "big.mov", "x" * size, mtime=OLD)
+        await sched.tick(now=NOW + i * 15, wait=True)
+    await _polls(sched, NOW + 60, 4)
+    assert len(prompts) == 1 and "(1000 bytes)" in prompts[0]
+
+
+async def test_a_bot_that_saves_into_its_watched_folder_does_not_run_forever(tmp_path: Path) -> None:
+    runs = [0]
+    clock = [NOW]
+    holder: list[Path] = []
+
+    async def _execute(_m, _sid, _prompt, _turns, _soul):
+        runs[0] += 1
+        _drop(holder[0] / f"summary-{runs[0]}.md", mtime=clock[0])
+        return BotTurnExecution(reply="ok", model="q")
+
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _execute)
+    holder.append(inbox)
+    await sched.tick(seed_only=True)
+    _drop(inbox / "notes.txt", mtime=NOW - 5)
+    for i in range(80):  # 20 minutes
+        clock[0] = NOW + i * 15
+        await sched.tick(now=clock[0], wait=True)
+    assert 1 <= runs[0] <= 10, f"{runs[0]} runs in 20 minutes from one dropped file"
+
+
+async def test_drops_during_a_busy_model_become_one_run_with_every_file(tmp_path: Path) -> None:
+    prompts: list[str] = []
+    inbox, _pause_state, gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    await sched.tick(seed_only=True)
+    async with gate.interactive():
+        for i in range(8):
+            _drop(inbox / f"f{i}.txt", mtime=NOW + i * 20)
+            await sched.tick(now=NOW + i * 20 + 10)
+        await asyncio.sleep(0.1)
+        assert len(sched._inflight) <= 1, f"{len(sched._inflight)} runs queued for one folder"
+    await sched.drain()
+    await _polls(sched, NOW + 600, 4)
+    text = "\n".join(prompts)
+    assert len(prompts) <= 2 and all(f"f{i}.txt" in text for i in range(8))
+
+
+async def test_the_folder_history_reports_the_turn_limit(tmp_path: Path) -> None:
+    async def _execute(_m, _sid, _prompt, _turns, _soul):
+        return BotTurnExecution(reply="ok", model="q", stop_reason="max_turns")
+
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _execute)
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.txt", mtime=NOW - 5)
+    await _polls(sched, NOW + 10, 3)
+    assert [h["status"] for h in sched.history] == ["max_turns"]
+
+
+async def test_the_run_is_recorded_as_started_by_the_folder_not_the_owner(tmp_path: Path) -> None:
+    seen: list[str | None] = []
+    inbox, _pause_state, _gate, runner, sched = _setup(tmp_path, _recorder([]))
+    await sched.tick(seed_only=True)
+
+    async def _spy(*_a, **kw):
+        seen.append(kw.get("delegated_by"))
+        raise RuntimeError("stop here")
+
+    runner.run_turn = _spy
+    _drop(inbox / "a.txt", mtime=NOW - 5)
+    await _polls(sched, NOW + 10, 3)
+    assert seen == ["folder:inbox"]
+
+
+async def test_a_folder_past_the_scan_cap_never_reports_old_files_as_new(tmp_path: Path, monkeypatch) -> None:
+    prompts: list[str] = []
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    monkeypatch.setattr(fw, "_scan_watch_folder", partial(fw._scan_watch_folder, max_entries=50))
+    for i in range(60):
+        _drop(inbox / f"old-{i:03}.txt", mtime=OLD)
+    await sched.tick(seed_only=True)
+    for i in range(12):
+        (inbox / f"old-{i:03}.txt").unlink()
+    await _polls(sched, NOW + 20, 4)
+    assert prompts == []
+
+
+async def test_a_watched_folder_that_stops_being_valid_does_not_unload_the_bot(tmp_path: Path) -> None:
+    """Saving such a folder stays refused. One that turns into a link later costs that trigger, not the whole bot."""
+    inbox, _pause_state, _gate, runner, sched = _setup(tmp_path, _recorder([]))
+    await sched.tick(seed_only=True)
+    moved = tmp_path / "moved"
+    inbox.rename(moved)
+    inbox.symlink_to(moved)
+    await sched.tick(now=NOW + 10)
+    assert [m.id for m in runner.registry.list_manifests()] == ["bot-a"]
+
+
+# --- Follow-ups to Review #2's items -----------------------------------------------------------
+
+
+async def test_an_owner_file_during_the_backoff_still_runs_and_resets_it(tmp_path: Path) -> None:
+    """Item 3: the backoff only delays; a file the owner drops is never dropped and ends the backoff."""
+    prompts: list[str] = []
+    clock = [NOW]
+    holder: list[Path] = []
+
+    async def _execute(_m, _sid, prompt, _turns, _soul):
+        prompts.append(prompt)
+        _drop(holder[0] / f"summary-{len(prompts)}.md", mtime=clock[0])
+        return BotTurnExecution(reply="ok", model="q")
+
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _execute)
+    holder.append(inbox)
+    await sched.tick(seed_only=True)
+    _drop(inbox / "notes.txt")
+    for i in range(20):  # 5 minutes: the bot's own summaries back off
+        clock[0] = NOW + i * 15
+        await sched.tick(now=clock[0], wait=True)
+    before = len(prompts)
+    state = next(iter(sched._states.values()))
+    assert state.self_streak >= 2
+    _drop(inbox / "owner-report.pdf")
+    clock[0] = NOW + 20 * 15
+    await sched.tick(now=clock[0], wait=True)  # first seen
+    clock[0] = NOW + 21 * 15
+    await sched.tick(now=clock[0], wait=True)  # unchanged: runs at once, no backoff wait
+    assert any("owner-report.pdf" in p for p in prompts[before:])
+    assert state.self_streak == 0
+
+
+async def test_an_unreadable_folder_is_logged_once_and_again_when_it_recovers(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """Items 7 and 9: a folder past the scan cap is not watched, said once, and watched again once it shrinks."""
+    import logging
+
+    prompts: list[str] = []
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    monkeypatch.setattr(fw, "_scan_watch_folder", partial(fw._scan_watch_folder, max_entries=5))
+    await sched.tick(seed_only=True)
+    for i in range(8):
+        _drop(inbox / f"x-{i}.txt")
+    with caplog.at_level(logging.INFO, logger="prometheus.bots.folder_watch"):
+        await _polls(sched, NOW + 10, 5)
+        not_watching = [r for r in caplog.records if "not watching" in r.getMessage()]
+        assert len(not_watching) == 1 and "more than 5 entries" in not_watching[0].getMessage()
+        for i in range(8):
+            (inbox / f"x-{i}.txt").unlink()
+        _drop(inbox / "after.txt")
+        await _polls(sched, NOW + 100, 3)
+    assert sum("watching" in r.getMessage() and "again" in r.getMessage() for r in caplog.records) == 1
+    assert len(prompts) == 1 and "after.txt" in prompts[0]
+
+
+def test_a_folder_that_became_a_link_is_shown_kept_and_refused_on_save(tmp_path: Path) -> None:
+    """Item 8: at load only that trigger is off (with its reason); saving it stays refused; disabling always works."""
+    from prometheus.bots import load_bot_manifest, set_bot_enabled, update_bot
+    from prometheus.web.bots_routes import _serialize_bot
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    bots_dir = tmp_path / "bots"
+    create_bot(
+        bots_dir,
+        _bot_payload("intake", watch_folders=[{"id": "inbox", "path": str(inbox), "prompt": "Summarize."}]),
+    )
+    saved_path = str(inbox.resolve())
+    moved = tmp_path / "moved"
+    inbox.rename(moved)
+    inbox.symlink_to(moved)
+
+    reg = BotRegistry(bots_dir)
+    reg.reload()
+    (m,) = reg.list_manifests()
+    (w,) = m.watch_folders
+    assert w.unavailable_reason and "symlink" in w.unavailable_reason
+    assert w.path == saved_path
+    payload = _serialize_bot(m, ledger=BotSpendLedger(), grants_count=0, paused=False)
+    assert "symlink" in payload["watch_folders"][0]["unavailable_reason"]
+    manifest_file = bots_dir / "intake" / "bot.yaml"
+
+    # Strict everywhere a manifest is saved: an unrelated edit is refused while the folder is broken.
+    with pytest.raises(BotManifestError, match="symlink"):
+        update_bot(bots_dir, "intake", {"name": "Renamed"})
+    import yaml
+
+    with pytest.raises(BotManifestError, match="symlink"):
+        parse_bot_manifest(
+            yaml.safe_load(manifest_file.read_text(encoding="utf-8")),
+            source_path=manifest_file,
+            bots_dir=bots_dir,
+        )
+
+    # Disabling works and writes the saved entry back unchanged.
+    set_bot_enabled(bots_dir, "intake", enabled=False)
+    assert saved_path in manifest_file.read_text(encoding="utf-8")
+    reloaded = load_bot_manifest(manifest_file, bots_dir=bots_dir, lenient_watch_paths=True)
+    assert reloaded.enabled is False and reloaded.watch_folders[0].unavailable_reason
+
+    # The owner can remove the broken trigger.
+    updated, _reasons = update_bot(bots_dir, "intake", {"watch_folders": []})
+    assert updated.watch_folders == ()
