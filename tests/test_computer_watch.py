@@ -467,3 +467,30 @@ def test_review2_http_watch_routes_auth_pause_isolation_and_cancel(tmp_path, mon
             assert client.delete("/api/computer/watches/no-such-id", headers=h_global).status_code == 404
     finally:
         _pause.install(prev_pause)
+
+
+def test_a_phrase_in_a_script_without_spaces_matches_inside_a_run():
+    obs = _obs("s0", Element(0, "t0", "label", "アップロードが完了しました"))
+    assert observation_contains_phrase(obs, "完了") is True
+    assert observation_contains_phrase(obs, "失敗") is False
+    # Spaced scripts still need whole words.
+    assert observation_contains_phrase(_obs("s1", Element(0, "t0", "label", "Incomplete")), "complete") is False
+    assert observation_contains_phrase(_obs("s2", Element(0, "t0", "label", "Сборка 1000")), "Сборка 100") is False
+
+
+@pytest.mark.asyncio
+async def test_a_private_site_in_the_address_bar_cannot_be_watched(tmp_path):
+    """The tab title says "Chase Online"; only the address bar names the site."""
+    from prometheus.computer.privacy import PrivacyConfig
+
+    driver = FixtureDriver(
+        [_obs("s0", Element(0, "t0", "entry", "Address and search bar", value="secure.chase.com/web"),
+              Element(1, "t1", "label", "Loading"))],
+        apps=[AppRecord(pid=PID, name=APP)],
+        windows=[WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Chase Online", z_index=1)],
+    )
+    rig = _rig(tmp_path, [], driver=driver)
+    await rig.runner.bind(SESSION, APP, scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    rig.runner.privacy = PrivacyConfig(private_sites=("chase.com",))
+    with pytest.raises(DoorRefused, match="private window"):
+        await WatchManager(rig.runner).start(WatchSpec(session_id=SESSION, shows="Done"), by=PERSON)

@@ -27,7 +27,6 @@ DESIGN & SECURITY FLOORS
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import logging
 import math
 import os
@@ -49,6 +48,7 @@ from prometheus.computer.door import (
     PersonCheck,
     TaskBusy,
 )
+from prometheus.computer.privacy import extract_browser_url, private_target_reason
 from prometheus.computer.types import is_content_or_document_role
 from prometheus.engine.tool_context import in_tool_execution
 from prometheus.permissions.approver import Approver
@@ -80,35 +80,8 @@ _PROGRESS_ROLES: frozenset[str] = frozenset({
     "axprogressindicator", "axlevelindicator",
 })
 
-# Standalone hardcoded password-manager vault floor (matches NFKD-folded text).
-# Will be replaced with prometheus.computer.privacy once #1119 lands on main.
-_VAULT_APP_RE = re.compile(
-    r"(?:1password|agilebits|bitwarden|vaultwarden|lastpass|dashlane|"
-    r"nordpass|keepass(?:xc)?|keepersecurity|keeper\s+password|enpass|"
-    r"roboform|strongbox|proton(?:\s+|\.)?pass|keychain\s+access|"
-    r"com\.apple\.passwords|passwords\s+and\s+keys|icloud\s+passwords|"
-    r"seahorse|kwalletmanager|gnome-keyring)",
-    re.IGNORECASE,
-)
-_BROWSER_SUFFIX = r"(?:google\s+chrome|chromium|brave|microsoft\s+edge|edge|safari|mozilla\s+firefox|firefox|vivaldi|opera|arc)"
-_VAULT_TITLE_RE = re.compile(
-    r"^(?:"
-    rf"(?:google\s+)?password\s+manager(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
-    r"(?:logins\s*(?:&|and)\s*passwords|passwords)\s*[-—–|]\s*(?:mozilla\s+)?firefox$|"
-    rf"icloud\s+passwords(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
-    r"(?:bitwarden(?:\s+web)?\s+vault|vaultwarden(?:\s+web)?|(?:my\s+)?vault\s*[-—–|]\s*bitwarden)(?:\s*[-—–|].*)?$|"
-    r"(?:all\s+items|favorites|vaults?|my\s+vault)\s*[-—–|]\s*1password(?:\s*[-—–|].*)?$|"
-    rf"1password(?:\s+(?:web|vault))?(?:\s*[-—–|]\s*{_BROWSER_SUFFIX})?$|"
-    rf"proton(?:\s+|\.)?pass(?:\s*[-—–|]\s*(?:{_BROWSER_SUFFIX}|vault))?$|"
-    r"(?:dashlane(?:\s+web)?\s+vault|(?:my\s+)?vault\s*[-—–|]\s*lastpass|lastpass\s+vault|nordpass\s+vault|keeper\s+(?:web\s+)?vault)(?:\s*[-—–|].*)?$"
-    r")",
-    re.IGNORECASE,
-)
-_VAULT_URL_RE = re.compile(
-    r"(?:chrome://password-manager|about:logins|vault\.bitwarden\.|"
-    r"passwords\.google\.com|pass\.proton\.me|app\.dashlane\.com|icloud\.com/passwords)",
-    re.IGNORECASE,
-)
+# Scripts written without spaces between words: a phrase there is matched inside a run of text.
+_UNSPACED_SCRIPT_RE = re.compile(r"[\u0e00-\u0eff\u1100-\u11ff\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
 def _strip_controls(text: str) -> str:
@@ -141,25 +114,12 @@ def _is_vault_or_private(
     *,
     privacy: Any = None,
     app_names: tuple[str, ...] = (),
+    obs: Any = None,
 ) -> bool:
-    for candidate in (app_name, *app_names):
-        folded = _strip_controls(candidate).lower()
-        if folded and _VAULT_APP_RE.search(folded):
-            return True
-    folded_title = _strip_controls(title).lower()
-    if folded_title and (_VAULT_TITLE_RE.search(folded_title) or _VAULT_URL_RE.search(folded_title)):
-        return True
-    if privacy is not None and importlib.util.find_spec("prometheus.computer.privacy") is not None:
-        try:
-            from prometheus.computer.privacy import private_target_reason
-
-            if private_target_reason(
-                app_name, title, config=privacy, app_names=app_names
-            ) is not None:
-                return True
-        except Exception:  # noqa: BLE001 - fail closed if privacy check errors
-            return True
-    return False
+    """The computer-use privacy floor (``privacy.py``); with *obs*, the browser's address bar counts too."""
+    return private_target_reason(
+        app_name, title, extract_browser_url(obs), config=privacy, app_names=app_names
+    ) is not None
 
 
 def _role_is_password(role: str) -> bool:
@@ -246,13 +206,17 @@ def _observation_safety_issue(obs: Any) -> str | None:
 
 
 def observation_contains_phrase(obs: Any, phrase: str) -> bool:
-    """Exact word-sequence match across non-editable, non-password, non-web AX nodes."""
+    """Exact word-sequence match across non-editable, non-password, non-web AX nodes.
+
+    A phrase in a script written without spaces (Chinese, Japanese, Thai, ...) matches inside a run of text.
+    """
     if _observation_safety_issue(obs) is not None:
         return False
     needle = _fold_words(phrase)
     if not needle:
         return False
     padded_needle = f" {needle} "
+    unspaced_needle = needle.replace(" ", "") if _UNSPACED_SCRIPT_RE.search(needle) else ""
     for node in _all_nodes(obs):
         if _role_is_excluded_for_watch(node):
             continue
@@ -261,6 +225,8 @@ def observation_contains_phrase(obs: Any, phrase: str) -> bool:
             continue
         folded = _fold_words(label)
         if folded and padded_needle in f" {folded} ":
+            return True
+        if unspaced_needle and unspaced_needle in folded.replace(" ", ""):
             return True
     return False
 
@@ -505,7 +471,7 @@ class WatchManager:
         if not _app_matches_binding(obs_app, allowed_names):
             raise DoorRefused(f"Observed window does not match bound app {binding.app}.")
         if _is_vault_or_private(
-            obs_app, obs_title, privacy=privacy, app_names=tuple(app_identifiers)
+            obs_app, obs_title, privacy=privacy, app_names=tuple(app_identifiers), obs=initial_obs
         ):
             raise DoorRefused("Cannot watch a password-manager vault or excluded private window.")
         safety = _observation_safety_issue(initial_obs)
@@ -707,7 +673,7 @@ class WatchManager:
                     watch.detail = f"Stopped watching because the observed window no longer belongs to {watch.app}."
                     break
                 if _is_vault_or_private(
-                    obs_app, obs_title, privacy=privacy, app_names=tuple(allowed_names)
+                    obs_app, obs_title, privacy=privacy, app_names=tuple(allowed_names), obs=obs
                 ):
                     watch.status = "lost"
                     watch.detail = "Stopped watching because a private window came to the front."
