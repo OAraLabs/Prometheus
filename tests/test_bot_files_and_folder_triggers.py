@@ -689,3 +689,194 @@ def test_a_folder_that_became_a_link_is_shown_kept_and_refused_on_save(tmp_path:
     # The owner can remove the broken trigger.
     updated, _reasons = update_bot(bots_dir, "intake", {"watch_folders": []})
     assert updated.watch_folders == ()
+
+
+# --- Independent review of the Review #2 fix: shared folders, pause inside a tick, end-scan failure ---
+
+
+def _scan_hook(monkeypatch, action):
+    """Run *action* once, inside the next scan, before the folder is read (after the tick started)."""
+    real = fw._scan_watch_folder
+    armed = [True]
+
+    def _wrapped(watch, **kw):
+        if armed[0]:
+            armed[0] = False
+            action()
+        return real(watch, **kw)
+
+    monkeypatch.setattr(fw, "_scan_watch_folder", _wrapped)
+
+
+async def test_a_pause_resume_and_drop_inside_one_tick_never_fires(tmp_path: Path, monkeypatch) -> None:
+    prompts: list[str] = []
+    inbox, pause, _gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    await sched.tick(seed_only=True)
+    await sched.tick(now=NOW)
+
+    def _pause_drop_resume() -> None:
+        pause.pause(by="t")
+        _drop(inbox / "during-pause.pdf")
+        pause.resume(by="t")
+
+    _scan_hook(monkeypatch, _pause_drop_resume)
+    await _polls(sched, NOW + 30, 4)
+    assert prompts == []
+
+
+async def test_a_pause_and_drop_inside_one_tick_never_fires_after_the_resume(tmp_path: Path, monkeypatch) -> None:
+    prompts: list[str] = []
+    inbox, pause, _gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    await sched.tick(seed_only=True)
+    await sched.tick(now=NOW)
+
+    def _pause_then_drop() -> None:
+        pause.pause(by="t")
+        _drop(inbox / "dropped-while-paused.pdf")
+
+    _scan_hook(monkeypatch, _pause_then_drop)
+    await _polls(sched, NOW + 30, 4)
+    pause.resume(by="t")
+    await _polls(sched, NOW + 300, 4)
+    assert prompts == []
+
+
+async def _shared_folder_runs(
+    tmp_path: Path, specs: list[tuple[str, list[dict[str, Any]]]], *, run_seconds: float | None = None, polls: int = 240
+) -> int:
+    inbox = tmp_path / "inbox"
+    runs = [0]
+    _pause.install(_pause.PauseState(tmp_path / "pause.json"))
+
+    async def _execute(m, _sid, _prompt, _turns, _soul):
+        runs[0] += 1
+        if run_seconds:
+            await asyncio.sleep(run_seconds / 2)
+        _drop(inbox / f"{m.id}-out-{runs[0]}.md")
+        if run_seconds:
+            await asyncio.sleep(run_seconds / 2)
+        return BotTurnExecution(reply="ok", model="q")
+
+    bots = tmp_path / "bots"
+    for bot_id, watches in specs:
+        create_bot(bots, {
+            "id": bot_id, "name": bot_id, "deployment": "light", "soul_text": "x", "profile": "minimal",
+            "exposure": "internal", "memory": "isolated", "enabled": True,
+            "limits": {"spend_daily_usd": 50.0, "max_turns_per_run": 10},
+            "model": {"backend": "local", "plan": "local", "model": "q"},
+            "watch_folders": watches,
+        })
+    registry = BotRegistry(bots)
+    registry.reload()
+    runner = BotRunner(registry=registry, spend_ledger=BotSpendLedger(), turn_executor=_execute,
+                       local_gate=LocalInferenceGate(), config_provider=dict)
+    sched = BotFolderWatchScheduler(runner)
+    await sched.tick(seed_only=True)
+    _drop(inbox / "notes.txt")
+    for i in range(polls):
+        if run_seconds:
+            await sched.tick(now=NOW + i * 15)
+            assert len(sched._inflight) <= 1, "two runs at once for one folder"
+            await asyncio.sleep(0.02)
+        else:
+            await sched.tick(now=NOW + i * 15, wait=True)
+    await sched.drain()
+    return runs[0]
+
+
+async def test_two_watches_of_one_bot_on_one_folder_back_off_together(tmp_path: Path) -> None:
+    (tmp_path / "inbox").mkdir()
+    inbox = str(tmp_path / "inbox")
+    watches = [{"id": "w1", "path": inbox, "prompt": "p", "cooldown_seconds": 10},
+               {"id": "w2", "path": inbox, "prompt": "q", "cooldown_seconds": 10}]
+    assert await _shared_folder_runs(tmp_path, [("bot-a", watches)]) <= 20  # one watch alone: 8 an hour
+
+
+async def test_two_bots_on_one_folder_back_off_together(tmp_path: Path) -> None:
+    (tmp_path / "inbox").mkdir()
+    w = {"id": "w", "path": str(tmp_path / "inbox"), "prompt": "p", "cooldown_seconds": 10}
+    assert await _shared_folder_runs(tmp_path, [("bot-a", [w]), ("bot-b", [w])]) <= 20
+    # With runs that take real time the two bots could overlap and restart each other: they must not.
+    (tmp_path / "rt").mkdir()
+    rt = tmp_path / "rt"
+    (rt / "inbox").mkdir()
+    w_rt = {**w, "path": str(rt / "inbox")}
+    assert await _shared_folder_runs(rt, [("bot-a", [w_rt]), ("bot-b", [w_rt])], run_seconds=0.01, polls=80) <= 12
+
+
+async def test_a_catch_all_and_a_narrow_watch_on_one_folder_run_one_at_a_time(tmp_path: Path) -> None:
+    """Runs take real time here, so overlap would show: never two at once, and the backoff still holds."""
+    (tmp_path / "inbox").mkdir()
+    inbox = str(tmp_path / "inbox")
+    watches = [{"id": "everything", "path": inbox, "prompt": "p", "cooldown_seconds": 10},
+               {"id": "markdown", "path": inbox, "glob": "*.md", "prompt": "q", "cooldown_seconds": 10}]
+    assert await _shared_folder_runs(tmp_path, [("bot-a", watches)], run_seconds=0.01, polls=80) <= 12
+
+
+async def test_turning_a_watch_off_and_on_during_a_run_never_starts_a_second(tmp_path: Path, caplog) -> None:
+    import logging
+
+    release = asyncio.Event()
+    started: list[str] = []
+
+    async def _execute(_m, _sid, prompt, _turns, _soul):
+        started.append(prompt)
+        await release.wait()
+        return BotTurnExecution(reply="ok", model="q")
+
+    from prometheus.bots import update_bot
+
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _execute)
+    bots = tmp_path / "bots"
+
+    async def _ticks(start: float, count: int) -> None:
+        for i in range(count):
+            await sched.tick(now=start + i * 15)
+            await asyncio.sleep(0.02)
+
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.txt")
+    await _ticks(NOW, 2)
+    assert len(sched._inflight) == 1
+    _drop(inbox / "held.txt")
+    await _ticks(NOW + 30, 2)
+    w = {"id": "inbox", "path": str(inbox), "prompt": "Summarize each file.", "cooldown_seconds": 10}
+    update_bot(bots, "bot-a", {"watch_folders": [{**w, "enabled": False}]})
+    with caplog.at_level(logging.INFO, logger="prometheus.bots.folder_watch"):
+        await _ticks(NOW + 60, 1)
+    assert any("will not start a run" in r.getMessage() for r in caplog.records)  # said, not silent
+    update_bot(bots, "bot-a", {"watch_folders": [w]}, confirm=True)
+    await _ticks(NOW + 75, 1)
+    _drop(inbox / "b.txt")
+    await _ticks(NOW + 90, 3)
+    assert len(sched._inflight) <= 1 and len(started) == 1
+    release.set()
+    await sched.drain(timeout=5)
+    await _polls(sched, NOW + 600, 4)
+    assert any("b.txt" in p for p in started[1:])
+
+
+async def test_a_run_whose_end_scan_fails_still_cannot_loop(tmp_path: Path, monkeypatch) -> None:
+    """With no scan to show what a run wrote, the next poll's new files count as the run's."""
+    runs = [0]
+    clock = [NOW]
+    holder: list[Path] = []
+
+    async def _execute(_m, _sid, _prompt, _turns, _soul):
+        runs[0] += 1
+        _drop(holder[0] / f"summary-{runs[0]}.md", mtime=clock[0])
+        return BotTurnExecution(reply="ok", model="q")
+
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _execute)
+    holder.append(inbox)
+
+    async def _no_scan(_self, _watch):
+        return None
+
+    monkeypatch.setattr(BotFolderWatchScheduler, "_scan_quietly", _no_scan)
+    await sched.tick(seed_only=True)
+    _drop(inbox / "notes.txt")
+    for i in range(80):
+        clock[0] = NOW + i * 15
+        await sched.tick(now=clock[0], wait=True)
+    assert 1 <= runs[0] <= 10, f"{runs[0]} runs in 20 minutes"

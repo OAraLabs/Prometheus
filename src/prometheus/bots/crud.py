@@ -921,6 +921,19 @@ def set_bot_enabled(
             enforce_unattended_plan=enabled,
             lenient_watch_paths=True,
         )
+        # Validate first, so a bot that cannot be enabled never uses up the owner's confirmation.
+        merged = _merge_update_payload(existing, {"enabled": bool(enabled)})
+        updated = parse_bot_manifest(
+            merged,
+            source_path=existing_path,
+            bots_dir=bots_root,
+            config=config,
+            env=env,
+            enforce_unattended_plan=enabled,
+            # Disabling must always work, even with a watch folder that became invalid since it was
+            # saved (it is written back unchanged). Enabling stays strict.
+            lenient_watch_paths=not enabled,
+        )
         if enabled and not existing.enabled:
             reasons = [
                 f"enabling bot {bot_id!r} activates unattended runs, "
@@ -967,18 +980,6 @@ def set_bot_enabled(
             elif confirm is not True:
                 raise BotConfirmationRequiredError("enable_requires_confirm", reasons)
 
-        merged = _merge_update_payload(existing, {"enabled": bool(enabled)})
-        updated = parse_bot_manifest(
-            merged,
-            source_path=existing_path,
-            bots_dir=bots_root,
-            config=config,
-            env=env,
-            enforce_unattended_plan=enabled,
-            # Disabling must always work, even with a watch folder that became invalid since it was
-            # saved (it is written back unchanged). Enabling stays strict.
-            lenient_watch_paths=not enabled,
-        )
         atomic_write_0600(existing_path, serialize_manifest_yaml(updated))
         return updated
 
