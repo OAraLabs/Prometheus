@@ -45,18 +45,24 @@ def _obs(snap_id: str, *elements: Element) -> Observation:
 
 
 def test_exact_word_sequence_and_password_oracle_exclusion():
-    obs = _obs(
+    # Window containing ANY password element fails closed for all matching
+    pw_obs = _obs(
         "s0",
-        Element(0, "t0", "label", "Build not complete"),
-        Element(1, "t1", "password text", "Build Succeeded"),
-        Element(2, "t2", "text box", "Build Succeeded"),
-        Element(3, "t3", "static text", "Status: Compiling…"),
+        Element(0, "t0", "password text", "Build Succeeded"),
+        Element(1, "t1", "static text", "Status: Compiling…"),
     )
-    # "build not complete" must NOT match "build complete"
+    assert observation_contains_phrase(pw_obs, "Build Succeeded") is False
+    assert observation_contains_phrase(pw_obs, "Status Compiling") is False
+
+    # Clean window without password fields: skips editable fields & requires exact word order
+    obs = _obs(
+        "s1",
+        Element(0, "t0", "label", "Build not complete"),
+        Element(1, "t1", "text box", "Build Succeeded"),
+        Element(2, "t2", "static text", "Status: Compiling…"),
+    )
     assert observation_contains_phrase(obs, "build complete") is False
-    # Password and editable text fields must NEVER be matched (prevents password oracle)
     assert observation_contains_phrase(obs, "Build Succeeded") is False
-    # Read-only static text IS matched
     assert observation_contains_phrase(obs, "Status Compiling") is True
 
 
@@ -205,3 +211,116 @@ async def test_watch_respects_per_session_cap_and_cancel(tmp_path, monkeypatch):
     for w in created:
         if w._task is not None:
             await asyncio.gather(w._task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_watch_review1_rebind_d19_password_degraded_and_nan(tmp_path, monkeypatch):
+    monkeypatch.setattr(watch_mod, "MIN_POLL_INTERVAL_S", 0.01)
+
+    # 1. NaN / Infinity rejected in _validate_spec
+    driver = FixtureDriver(
+        [_obs("s0", Element(0, "t0", "label", "Idle"))],
+        apps=[AppRecord(pid=PID, name=APP)],
+        windows=[WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Work", z_index=1)],
+    )
+    rig = _rig(tmp_path, [], driver=driver)
+    await rig.runner.bind(SESSION, APP, scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    mgr = WatchManager(rig.runner)
+
+    with pytest.raises(DoorRefused):
+        await mgr.start(WatchSpec(session_id=SESSION, shows="Done", poll_interval_s=float("nan")), by=PERSON)
+    with pytest.raises(DoorRefused):
+        await mgr.start(WatchSpec(session_id=SESSION, shows="Done", max_duration_s=float("inf")), by=PERSON)
+
+    # 2. Password element in initial observation refused (prevents synchronous password oracle)
+    pw_driver = FixtureDriver(
+        [_obs("s0", Element(0, "t0", "password text", "secret"), Element(1, "t1", "label", "Login"))],
+        apps=[AppRecord(pid=PID, name=APP)],
+        windows=[WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Work", z_index=1)],
+    )
+    pw_rig = _rig(tmp_path, [], driver=pw_driver)
+    await pw_rig.runner.bind(SESSION, APP, scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    with pytest.raises(DoorRefused):
+        await WatchManager(pw_rig.runner).start(WatchSpec(session_id=SESSION, shows="Done"), by=PERSON)
+
+    # 3. gone mode works cleanly and degraded observations do NOT false-trigger gone
+    degraded_obs = Observation(
+        target=TARGET, app=APP, pid=PID, window_id=WID, snapshot_id="s-deg",
+        elements=(), degraded=True, truncated=False, elements_complete=False,
+        total_element_count=0, returned_element_count=0, web_content_seen=False,
+    )
+    gone_driver = FixtureDriver(
+        [
+            _obs("s0", Element(0, "t0", "label", "Uploading…")),
+            degraded_obs,  # must NOT count as gone!
+            _obs("s2", Element(0, "t2", "label", "Uploading…")),
+            _obs("s3", Element(0, "t3", "label", "Complete")),
+            _obs("s4", Element(0, "t4", "label", "Complete")),
+        ],
+        apps=[AppRecord(pid=PID, name=APP)],
+        windows=[WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Uploader", z_index=1)],
+    )
+    gone_rig = _rig(tmp_path, [], driver=gone_driver)
+    await gone_rig.runner.bind(SESSION, APP, scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    gone_mgr = WatchManager(gone_rig.runner)
+    gw = await gone_mgr.start(WatchSpec(session_id=SESSION, gone="Uploading", poll_interval_s=0.01), by=PERSON)
+    assert gw._task is not None
+    await asyncio.wait_for(gw._task, timeout=5.0)
+    assert gw.status == "happened"
+    assert gw.polls == 3  # degraded snapshot did not increment polls or sure
+
+    # 4. Rebinding to another app invalidates watch pinned to old binding_id
+    rebind_driver = FixtureDriver(
+        [_obs(f"s{i}", Element(0, f"t{i}", "label", "Idle")) for i in range(10)],
+        apps=[AppRecord(pid=PID, name=APP), AppRecord(pid=999, name="calc")],
+        windows=[
+            WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Work", z_index=1),
+            WindowRecord(window_id=9, pid=999, app_name="calc", title="Calculator", z_index=2),
+        ],
+    )
+    rb_rig = _rig(tmp_path, [], driver=rebind_driver)
+    await rb_rig.runner.bind(SESSION, APP, scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    rb_mgr = WatchManager(rb_rig.runner)
+    rw = await rb_mgr.start(WatchSpec(session_id=SESSION, shows="Done", poll_interval_s=0.02), by=PERSON)
+    await rb_rig.runner.bind(SESSION, "calc", scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    assert rw._task is not None
+    await asyncio.wait_for(rw._task, timeout=5.0)
+    assert rw.status == "lost"
+    assert "binding" in rw.detail.lower()
+
+    # 5. D19 window-identity mismatch stops watch fail-closed
+    d19_driver = FixtureDriver(
+        [_obs(f"s{i}", Element(0, f"t{i}", "label", "Idle")) for i in range(10)],
+        apps=[AppRecord(pid=PID, name=APP)],
+        windows=[WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Work", z_index=1)],
+    )
+    d19_rig = _rig(tmp_path, [], driver=d19_driver)
+    await d19_rig.runner.bind(SESSION, APP, scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    d19_mgr = WatchManager(d19_rig.runner)
+    dw = await d19_mgr.start(WatchSpec(session_id=SESSION, shows="Done", poll_interval_s=0.02), by=PERSON)
+    d19_driver.windows[0] = WindowRecord(window_id=WID, pid=PID, app_name="other-app", title="Other", z_index=1)
+    assert dw._task is not None
+    await asyncio.wait_for(dw._task, timeout=5.0)
+    assert dw.status == "lost"
+    assert "no longer belongs" in dw.detail.lower()
+
+    # 6. Multi-progress-bar: already-100% bar at index 0 does not false-trigger active bar at index 1
+    bar_driver = FixtureDriver(
+        [
+            _obs("s0", Element(0, "t0", "progress bar", "100%"), Element(1, "t1", "progress bar", "30%")),
+            _obs("s1", Element(0, "t0", "progress bar", "100%"), Element(1, "t1", "progress bar", "60%")),
+            _obs("s2", Element(0, "t0", "progress bar", "100%"), Element(1, "t1", "progress bar", "100%")),
+            _obs("s3", Element(0, "t0", "progress bar", "100%"), Element(1, "t1", "progress bar", "100%")),
+        ],
+        apps=[AppRecord(pid=PID, name=APP)],
+        windows=[WindowRecord(window_id=WID, pid=PID, app_name=APP, title="Downloads", z_index=1)],
+    )
+    bar_rig = _rig(tmp_path, [], driver=bar_driver)
+    await bar_rig.runner.bind(SESSION, APP, scope=SCOPE_SESSION, by=PERSON, surface="beacon")
+    bar_mgr = WatchManager(bar_rig.runner)
+    bw = await bar_mgr.start(WatchSpec(session_id=SESSION, progress=True, poll_interval_s=0.01), by=PERSON)
+    assert bw.what == f"progress bar in {APP}"  # static label, never raw AX text
+    assert bw._task is not None
+    await asyncio.wait_for(bw._task, timeout=5.0)
+    assert bw.status == "happened"
+    assert bw.polls == 3  # poll 1 was 60%, poll 2 & 3 were 100%

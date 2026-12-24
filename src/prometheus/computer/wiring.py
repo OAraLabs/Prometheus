@@ -87,6 +87,9 @@ class ComputerWiring:
         """Daemon shutdown: stop every watch and task, then the runtime."""
         if self.watches is not None:
             self.watches.close()
+        lazy_watches = getattr(self.runner, "watches", None) if self.runner is not None else None
+        if lazy_watches is not None and lazy_watches is not self.watches:
+            lazy_watches.close()
         if self.runner is not None:
             for task in self.runner.running():
                 self.runner.stop(task.task_id)

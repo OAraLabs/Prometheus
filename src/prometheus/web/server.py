@@ -7371,6 +7371,9 @@ def create_app(
             return err
         runner.unbind(session_id)
         runner.stop_session(session_id)
+        watches = getattr(runner, "watches", None)
+        if watches is not None and callable(getattr(watches, "cancel_session", None)):
+            watches.cancel_session(session_id)
         return {"state": "off", "session_id": session_id}
 
     @app.post("/api/computer/tasks", status_code=202)
@@ -7473,10 +7476,12 @@ def create_app(
 
         poll_s = body.get("poll_interval_s", DEFAULT_POLL_INTERVAL_S)
         dur_s = body.get("max_duration_s", MAX_DURATION_S)
-        if isinstance(poll_s, bool) or not isinstance(poll_s, (int, float)):
-            return JSONResponse(status_code=400, content={"error": "poll_interval_s must be a number"})
-        if isinstance(dur_s, bool) or not isinstance(dur_s, (int, float)):
-            return JSONResponse(status_code=400, content={"error": "max_duration_s must be a number"})
+        import math as _math
+
+        if isinstance(poll_s, bool) or not isinstance(poll_s, (int, float)) or not _math.isfinite(float(poll_s)):
+            return JSONResponse(status_code=400, content={"error": "poll_interval_s must be a finite number"})
+        if isinstance(dur_s, bool) or not isinstance(dur_s, (int, float)) or not _math.isfinite(float(dur_s)):
+            return JSONResponse(status_code=400, content={"error": "max_duration_s must be a finite number"})
         try:
             watch = await _watch_manager(runner).start(
                 WatchSpec(

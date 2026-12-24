@@ -192,6 +192,12 @@ async def pause_everything(app: Any, *, by: str, reason: str) -> dict:
 
     runner = getattr(app.state, "computer_runner", None)
     if runner is not None:
+        watches = getattr(runner, "watches", None)
+        if watches is not None and callable(getattr(watches, "close", None)):
+            try:
+                watches.close()
+            except Exception:                                  # noqa: BLE001
+                logger.warning("pause: stopping desktop watches failed", exc_info=True)
         for task in list(getattr(runner, "running", lambda: [])()):
             try:
                 if runner.stop(task.task_id):
