@@ -856,7 +856,16 @@ async def test_mutual_concurrent_delegation_detects_deadlock_and_isolates_contex
         outcomes[manifest.id] = f"{res.is_error}:{res.output}"
         return BotTurnExecution(reply="finished", model="local")
 
-    ab_runner = BotRunner(registry=reg, spend_ledger=BotSpendLedger(), turn_executor=_abba_exec)
+    from prometheus.bots.local_queue import LocalInferenceGate
+
+    # AB-BA mutual delegation deadlock requires both top-level local bots to enter
+    # _abba_exec concurrently (2 slots under #1094's LocalInferenceGate).
+    ab_runner = BotRunner(
+        registry=reg,
+        spend_ledger=BotSpendLedger(),
+        turn_executor=_abba_exec,
+        local_gate=LocalInferenceGate(max_concurrent_bg=2),
+    )
     ab_runner_ref.append(ab_runner)
 
     await asyncio.wait_for(

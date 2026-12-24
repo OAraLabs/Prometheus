@@ -4,7 +4,7 @@
 
 # Config key reference (generated)
 
-Every key in `config/prometheus.yaml.default` — **555** of
+Every key in `config/prometheus.yaml.default` — **557** of
 them — with the value the template ships. This is what a fresh
 install gets, not what the code falls back to when a key is absent:
 those are pinned equal to each other by
@@ -571,3 +571,5 @@ none either — the key is documented so its absence is visible.
 | `bots.unattended_run_timeout_seconds` | `300` |
 | `bots.attended_run_timeout_seconds` | `600` |
 | `bots.unattended_approval_timeout_seconds` | `1800` |
+| `bots.max_concurrent_local_background` | `1` |
+| `bots.local_queue_timeout_seconds` | `7200` |
