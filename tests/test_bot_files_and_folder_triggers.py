@@ -881,3 +881,260 @@ async def test_a_run_whose_end_scan_fails_still_cannot_loop(tmp_path: Path, monk
         clock[0] = NOW + i * 15
         await sched.tick(now=clock[0], wait=True)
     assert 1 <= runs[0] <= 10, f"{runs[0]} runs in 20 minutes"
+
+
+# --- Follow-up to #1095 Review #2: runs that never start, and bots that start each other ---------
+
+from prometheus.bots import BotBudgetExceededError  # noqa: E402
+from prometheus.bots.local_queue import LocalModelQueueTimeout  # noqa: E402
+
+
+def _statuses(sched) -> list[str]:
+    return [h["status"] for h in sched.history]
+
+
+async def test_files_of_a_run_refused_over_budget_go_with_the_next_run(tmp_path: Path) -> None:
+    prompts: list[str] = []
+    inbox, _pause_state, _gate, runner, sched = _setup(tmp_path, _recorder(prompts))
+    over = [True]
+    real_check = runner.spend_ledger.check_budget
+
+    def _check(manifest, *, now=None):
+        if over[0]:
+            raise BotBudgetExceededError("bot 'bot-a' reached daily spend limit ($5.00 / $5.00)")
+        return real_check(manifest, now=now)
+
+    runner.spend_ledger.check_budget = _check
+    await sched.tick(seed_only=True)
+    _drop(inbox / "invoice.pdf")
+    await _polls(sched, NOW, 240)  # an hour, polled every 15 s, while over budget
+    refused = _statuses(sched)
+    assert prompts == []
+    assert set(refused) == {"budget_exceeded"}
+    # It keeps the file and retries, but the wait doubles each time: not every cooldown.
+    assert 3 <= len(refused) <= 9, refused
+    assert all(h["kept_for_next_run"] == 1 for h in sched.history)
+    starts = [h["started_at"] for h in sched.history]
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    # Each retry waits the 10 s cooldown doubled once more (seen at the next 15 s poll).
+    assert all(gap >= 10 * 2 ** (k + 1) for k, gap in enumerate(gaps)), gaps
+    over[0] = False
+    await _polls(sched, NOW + 86_400, 3)
+    assert len(prompts) == 1 and "invoice.pdf" in prompts[0]
+
+
+async def test_files_of_a_run_refused_by_pause_everything_go_with_the_first_run_after_resume(tmp_path: Path) -> None:
+    prompts: list[str] = []
+    inbox, pause, _gate, _runner, sched = _setup(tmp_path, _recorder(prompts))
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.txt")
+    await sched.tick(now=NOW)
+    receipts = await sched.tick(now=NOW + 15)
+    assert [r["status"] for r in receipts] == ["dispatched"]
+    pause.pause(by="t")  # lands after the dispatch, before the run starts
+    await sched.drain()
+    assert _statuses(sched) == ["paused"] and sched.history[0]["kept_for_next_run"] == 1
+    await _polls(sched, NOW + 30, 4)
+    assert prompts == []
+    pause.resume(by="t")
+    await _polls(sched, NOW + 600, 3)
+    assert len(prompts) == 1 and "a.txt" in prompts[0]
+
+
+async def test_files_of_a_run_that_gave_up_waiting_for_the_local_model_go_with_the_next_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import prometheus.bots.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_MIN_LOCAL_QUEUE_TIMEOUT_SECONDS", 0.0)
+    prompts: list[str] = []
+    inbox, _pause_state, gate, runner, sched = _setup(tmp_path, _recorder(prompts))
+    runner._config_provider = lambda: {"bots": {"local_queue_timeout_seconds": 0.2}}
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def _hold_the_local_model() -> None:
+        async with gate.background():
+            held.set()
+            await release.wait()
+
+    holder = asyncio.create_task(_hold_the_local_model())
+    await held.wait()
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.txt")
+    await _polls(sched, NOW, 3)
+    assert _statuses(sched) == ["timed_out"]
+    assert "local model" in sched.history[0]["error"] and sched.history[0]["kept_for_next_run"] == 1
+    release.set()
+    await holder
+    await _polls(sched, NOW + 600, 3)
+    assert len(prompts) == 1 and "a.txt" in prompts[0]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _pause.Paused(_pause.PauseInfo(since=NOW, by="t")),
+        BotBudgetExceededError("bot 'bot-a' reached daily spend limit"),
+        LocalModelQueueTimeout("bot 'bot-a' gave up after waiting 2 h for the local model"),
+    ],
+    ids=["paused", "budget", "local-queue"],
+)
+async def test_a_run_that_began_is_never_retried(tmp_path: Path, error: BaseException) -> None:
+    """Once the run has started it may have acted: the same refusals after the start are final."""
+    prompts: list[str] = []
+
+    async def _execute(_m, _sid, prompt, _turns, _soul):
+        prompts.append(prompt)
+        raise error
+
+    inbox, _pause_state, _gate, _runner, sched = _setup(tmp_path, _execute)
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.txt")
+    await _polls(sched, NOW, 40)
+    assert len(prompts) == 1
+    assert "kept_for_next_run" not in sched.history[0]
+
+
+async def test_the_runner_reports_when_a_run_begins_and_not_for_a_refusal(tmp_path: Path) -> None:
+    prompts: list[str] = []
+    _inbox, pause, _gate, runner, _sched = _setup(tmp_path, _recorder(prompts))
+    began: list[str] = []
+    await runner.run_turn("bot-a", "hello", on_run_start=lambda: began.append("x"))
+    assert began == ["x"] and len(prompts) == 1
+    pause.pause(by="t")
+    with pytest.raises(_pause.Paused):
+        await runner.run_turn("bot-a", "hello", on_run_start=lambda: began.append("y"))
+    assert began == ["x"]
+
+
+def _over_budget(runner) -> list[bool]:
+    over = [True]
+    real_check = runner.spend_ledger.check_budget
+
+    def _check(manifest, *, now=None):
+        if over[0]:
+            raise BotBudgetExceededError(f"bot {manifest.id!r} reached daily spend limit ($5.00 / $5.00)")
+        return real_check(manifest, now=now)
+
+    runner.spend_ledger.check_budget = _check
+    return over
+
+
+async def test_after_a_long_spell_over_budget_the_next_run_is_not_held_back(tmp_path: Path) -> None:
+    """The doubling only lasts while the reason does: once the budget allows, files go at the next poll."""
+    prompts: list[str] = []
+    inbox, _pause_state, _gate, runner, sched = _setup(tmp_path, _recorder(prompts))
+    over = _over_budget(runner)
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.pdf")
+    await _polls(sched, NOW, 720, step=60.0)  # 12 hours over budget
+    assert prompts == [] and len(sched.history) >= 8
+    over[0] = False
+    _drop(inbox / "b.pdf")
+    await _polls(sched, NOW + 720 * 60, 1, step=60.0)
+    assert len(prompts) == 1 and "a.pdf" in prompts[0]  # the first poll after the budget allows
+    await _polls(sched, NOW + 721 * 60, 2, step=60.0)
+    assert len(prompts) == 2 and "b.pdf" in prompts[1]  # a new drop: settled, then run
+
+
+async def test_refused_runs_do_not_count_as_runs_the_bot_started_itself(tmp_path: Path) -> None:
+    """A file the bot saved into its own folder waits one doubled cooldown, not one more per refusal."""
+    prompts: list[str] = []
+
+    async def _execute(_m, _sid, prompt, _turns, _soul):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            _drop(inbox / "notes-from-the-run.md")
+        return BotTurnExecution(reply="ok", model="q")
+
+    inbox, _pause_state, _gate, runner, sched = _setup(tmp_path, _execute)
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.txt")
+    await _polls(sched, NOW, 3)
+    assert len(prompts) == 1
+    over = _over_budget(runner)
+    await _polls(sched, NOW + 60, 240, step=60.0)
+    refusals = len(sched.history) - 1
+    assert refusals >= 5
+    over[0] = False
+    await _polls(sched, NOW + 60 + 240 * 60, 2, step=60.0)
+    assert len(prompts) == 2 and "notes-from-the-run.md" in prompts[1]
+
+
+async def test_a_run_put_back_with_its_files_gone_does_not_back_off(tmp_path: Path, monkeypatch) -> None:
+    import prometheus.bots.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_MIN_LOCAL_QUEUE_TIMEOUT_SECONDS", 0.0)
+    prompts: list[str] = []
+    inbox, _pause_state, gate, runner, sched = _setup(tmp_path, _recorder(prompts))
+    runner._config_provider = lambda: {"bots": {"local_queue_timeout_seconds": 0.3}}
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def _hold_the_local_model() -> None:
+        async with gate.background():
+            held.set()
+            await release.wait()
+
+    holder = asyncio.create_task(_hold_the_local_model())
+    await held.wait()
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.txt")
+    await sched.tick(now=NOW)
+    assert [r["status"] for r in await sched.tick(now=NOW + 15)] == ["dispatched"]
+    (inbox / "a.txt").unlink()
+    await sched.tick(now=NOW + 30)  # sees it gone while the run waits for the local model
+    await sched.drain()
+    release.set()
+    await holder
+    assert _statuses(sched) == ["timed_out"] and sched.history[0]["kept_for_next_run"] == 0
+    state = next(iter(sched._states.values()))
+    assert state.unstarted_streak == 0
+
+
+async def test_a_trigger_stuck_on_the_local_model_does_not_keep_a_shared_folder_from_another_bot(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import prometheus.bots.runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "_MIN_LOCAL_QUEUE_TIMEOUT_SECONDS", 0.0)
+    ran: list[str] = []
+
+    async def _execute(m, _sid, _prompt, _turns, _soul):
+        ran.append(m.id)
+        return BotTurnExecution(reply="ok", model="q")
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    _pause.install(_pause.PauseState(tmp_path / "pause.json"))
+    bots = tmp_path / "bots"
+    for bot_id, backend in (("bot-a", "local"), ("bot-b", "cloud")):
+        create_bot(bots, {
+            "id": bot_id, "name": bot_id, "deployment": "light", "soul_text": "x", "profile": "minimal",
+            "exposure": "internal", "memory": "isolated", "enabled": True,
+            "limits": {"spend_daily_usd": 5.0, "max_turns_per_run": 10},
+            "model": {"backend": backend, "plan": backend, "model": "q"},
+            "watch_folders": [{"id": "in", "path": str(inbox), "prompt": "p", "cooldown_seconds": 10}],
+        })
+    registry = BotRegistry(bots)
+    registry.reload()
+    gate = LocalInferenceGate()
+    runner = BotRunner(registry=registry, spend_ledger=BotSpendLedger(), turn_executor=_execute, local_gate=gate,
+                       config_provider=lambda: {"bots": {"local_queue_timeout_seconds": 0.1}})
+    sched = BotFolderWatchScheduler(runner)
+    held, release = asyncio.Event(), asyncio.Event()
+
+    async def _hold_the_local_model() -> None:
+        async with gate.background():
+            held.set()
+            await release.wait()
+
+    holder = asyncio.create_task(_hold_the_local_model())
+    await held.wait()
+    await sched.tick(seed_only=True)
+    _drop(inbox / "a.txt")
+    # bot-a comes first, takes the folder and gives up on the local model; then bot-b must get a turn.
+    await _polls(sched, NOW, 5, step=7200.0)
+    release.set()
+    await holder
+    assert "bot-b" in ran
+    assert _statuses(sched)[0] == "timed_out"
