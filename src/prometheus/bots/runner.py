@@ -1588,6 +1588,7 @@ class BotRunner:
         catch_up: bool = False,
         caller_holds_local_slot: bool = False,
         from_owner_chat: bool = False,
+        on_run_start: Callable[[], None] | None = None,
     ) -> BotTurnResult:
         """Run one guarded bot turn (manual run-now, routine, trigger, or peer handoff) and persist real usage spend.
 
@@ -1607,6 +1608,10 @@ class BotRunner:
         live chat: it is part of that chat, so it never queues and never yields, and on a local
         model it counts as interactive work itself. It changes queueing only: the run stays
         unattended for approvals.
+
+        ``on_run_start`` is called once, when the run begins: every check has passed and nothing is
+        queued any more. An error raised before it means the run never started and did nothing; an
+        error after it (a pause, the budget, a timeout) may follow actions the run already took.
         """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
@@ -1728,6 +1733,11 @@ class BotRunner:
             raise RuntimeError("no bot turn executor wired")
 
         async def _execute(session_id: str, effective_max_turns: int) -> BotTurnExecution:
+            if on_run_start is not None:
+                try:
+                    on_run_start()
+                except Exception:  # noqa: BLE001
+                    log.warning("bot %s: on_run_start callback raised", manifest.id, exc_info=True)
             if owner_chain:
                 self._owner_chat_bots.add(manifest.id)
                 try:
