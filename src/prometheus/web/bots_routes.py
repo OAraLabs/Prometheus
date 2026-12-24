@@ -121,6 +121,22 @@ def _serialize_bot(
         if include_detail:
             item["prompt"] = r.prompt
         routines_out.append(item)
+    watch_folders_out = []
+    for w in getattr(manifest, "watch_folders", ()) or ():
+        w_item: dict[str, Any] = {
+            "id": w.id,
+            "path": w.path,
+            "glob": w.glob,
+            "enabled": w.enabled,
+            "cooldown_seconds": w.cooldown_seconds,
+        }
+        unavailable = getattr(w, "unavailable_reason", None)
+        if unavailable:
+            # Saved folder that stopped being valid later: this trigger is off, the bot still runs.
+            w_item["unavailable_reason"] = unavailable
+        if include_detail:
+            w_item["prompt"] = w.prompt
+        watch_folders_out.append(w_item)
 
     payload: dict[str, Any] = {
         "id": manifest.id,
@@ -180,6 +196,7 @@ def _serialize_bot(
             "paths": list(manifest.extra_critical.paths),
         },
         "routines": routines_out,
+        "watch_folders": watch_folders_out,
     }
     if include_detail:
         payload["soul"] = manifest.soul
@@ -270,30 +287,48 @@ def register_bots_routes(
         return runner
 
     def _ensure_scheduler_running() -> None:
-        existing = getattr(app.state, "bot_routine_task", None)
-        if existing is not None and not existing.done():
-            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        from prometheus.bots import BotRoutineScheduler, get_local_inference_gate
+        from prometheus.bots import (
+            BotFolderWatchScheduler,
+            BotRoutineScheduler,
+            get_local_inference_gate,
+        )
+
+        routine_task = getattr(app.state, "bot_routine_task", None)
+        folder_task = getattr(app.state, "bot_folder_watch_task", None)
+        need_routine = routine_task is None or routine_task.done()
+        need_folder = folder_task is None or folder_task.done()
+        if not need_routine and not need_folder:
+            return
 
         runner = _get_runner(reload_manifests=True)
         bridge = getattr(app.state, "ws_bridge", None)
         if bridge is not None and getattr(bridge, "local_inference_gate", None) is None:
             bridge.local_inference_gate = get_local_inference_gate()
-        scheduler = getattr(app.state, "bot_routine_scheduler", None)
-        if not isinstance(scheduler, BotRoutineScheduler):
-            scheduler = BotRoutineScheduler(
-                runner,
-                watermark_ledger=runner.spend_ledger,
+        if need_routine:
+            scheduler = getattr(app.state, "bot_routine_scheduler", None)
+            if not isinstance(scheduler, BotRoutineScheduler):
+                scheduler = BotRoutineScheduler(
+                    runner,
+                    watermark_ledger=runner.spend_ledger,
+                )
+                app.state.bot_routine_scheduler = scheduler
+            app.state.bot_routine_task = loop.create_task(
+                scheduler.run_loop(),
+                name="prometheus-bot-routine-scheduler",
             )
-            app.state.bot_routine_scheduler = scheduler
-        app.state.bot_routine_task = loop.create_task(
-            scheduler.run_loop(),
-            name="prometheus-bot-routine-scheduler",
-        )
+        if need_folder:
+            folder_sched = getattr(app.state, "bot_folder_watch_scheduler", None)
+            if not isinstance(folder_sched, BotFolderWatchScheduler):
+                folder_sched = BotFolderWatchScheduler(runner)
+                app.state.bot_folder_watch_scheduler = folder_sched
+            app.state.bot_folder_watch_task = loop.create_task(
+                folder_sched.run_loop(),
+                name="prometheus-bot-folder-watch-scheduler",
+            )
 
     async def _run_bot_session_turn(
         session_id: str,
@@ -588,7 +623,7 @@ def register_bots_routes(
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
         reg.reload(config=cfg, env=os.environ)
-        if manifest.routines:
+        if manifest.routines or getattr(manifest, "watch_folders", ()):
             _ensure_scheduler_running()
         gate = _get_gate(app)
         paused = _pause.current() is not None
@@ -712,7 +747,7 @@ def register_bots_routes(
             from prometheus.tools.builtin.browser import close_bot_browser_contexts
 
             await close_bot_browser_contexts(bot_id)
-        if manifest.routines and manifest.enabled:
+        if (manifest.routines or getattr(manifest, "watch_folders", ())) and manifest.enabled:
             _ensure_scheduler_running()
         gate = _get_gate(app)
         paused = _pause.current() is not None
@@ -859,7 +894,7 @@ def register_bots_routes(
             return JSONResponse(status_code=400, content={"error": str(exc)})
 
         reg.reload(config=cfg, env=os.environ)
-        if manifest.routines:
+        if manifest.routines or getattr(manifest, "watch_folders", ()):
             _ensure_scheduler_running()
         gate = _get_gate(app)
         paused = _pause.current() is not None
@@ -1164,6 +1199,36 @@ def register_bots_routes(
             "bot_id": bot_id,
             "grant": _serialize_grant(updated),
         }
+
+    @app.get("/api/bots/{bot_id}/files")
+    async def list_bot_files_route(bot_id: str, path: str = "") -> Any:
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        reg, _ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        if manifest is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown bot: {bot_id!r}"})
+        from prometheus.bots.folder_watch import BotWorkspacePathError, list_bot_workspace_files
+
+        try:
+            return await asyncio.to_thread(list_bot_workspace_files, manifest.workspace, path)
+        except BotWorkspacePathError as exc:
+            return JSONResponse(status_code=exc.status_code, content={"error": str(exc)})
+
+    @app.get("/api/bots/{bot_id}/files/read")
+    async def read_bot_file_route(bot_id: str, path: str = "") -> Any:
+        if not isinstance(bot_id, str) or not BOT_ID_PATTERN.fullmatch(bot_id):
+            return JSONResponse(status_code=400, content={"error": f"invalid bot_id: {bot_id!r}"})
+        reg, _ledger = _registry_and_ledger(reload_manifests=True)
+        manifest = reg.get(bot_id)
+        if manifest is None:
+            return JSONResponse(status_code=404, content={"error": f"unknown bot: {bot_id!r}"})
+        from prometheus.bots.folder_watch import BotWorkspacePathError, read_bot_workspace_file
+
+        try:
+            return await asyncio.to_thread(read_bot_workspace_file, manifest.workspace, path)
+        except BotWorkspacePathError as exc:
+            return JSONResponse(status_code=exc.status_code, content={"error": str(exc)})
 
     # ── Phase 4: Per-bot persistent browser session (owner-only) ──────────────
 
@@ -1586,13 +1651,14 @@ def attach_bridge(app: FastAPI, bridge: Any, *, gateway_registry: Any = None) ->
                 starter()
 
     async def _on_shutdown() -> None:
-        task = getattr(app.state, "bot_routine_task", None)
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+        for attr in ("bot_routine_task", "bot_folder_watch_task"):
+            task = getattr(app.state, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
         sign_ins = getattr(app.state, "bot_browser_sign_in_tasks", None)
         if isinstance(sign_ins, dict):
             for _bid, st in list(sign_ins.items()):

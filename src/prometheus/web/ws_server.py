@@ -1595,6 +1595,9 @@ class WebSocketBridge:
         caps.append("approval_critical")
         # GET /api/sessions/{id}/toolsets (web/toolsets_routes.py): which tool groups a chat's next run is offered.
         caps.append("toolsets")
+        # Bot local folder triggers (watch_folders) and workspace files explorer (/api/bots/{id}/files*).
+        caps.append("bot_folder_triggers")
+        caps.append("bot_files")
         # Bot routine wake catch-up (missed_policy/missed_window_hours) and run telemetry (runs_summary/local_queue/recent_runs).
         caps.append("bot_wake_catchup")
         caps.append("bot_run_summaries")
