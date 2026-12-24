@@ -26,6 +26,13 @@ from prometheus.bots.crud import (
     set_bot_enabled,
     update_bot,
 )
+from prometheus.bots.folder_watch import (
+    BotFolderWatchScheduler,
+    BotWorkspacePathError,
+    format_folder_trigger_prompt,
+    list_bot_workspace_files,
+    read_bot_workspace_file,
+)
 from prometheus.bots.local_queue import (
     DEFAULT_MAX_CONCURRENT_LOCAL_BG,
     LocalInferenceGate,
@@ -46,6 +53,7 @@ from prometheus.bots.manifest import (
     BotPlanNotAllowedError,
     BotRoutineSpec,
     BotTriggerSpec,
+    BotWatchFolderSpec,
     assert_provider_matches_manifest,
     assert_provider_unattended_eligible,
     check_unattended_plan_eligibility,
@@ -82,6 +90,7 @@ __all__ = [
     "BotConfirmTokenStore",
     "BotConfirmationRequiredError",
     "BotExtraCritical",
+    "BotFolderWatchScheduler",
     "BotLimits",
     "BotManifest",
     "BotManifestError",
@@ -100,6 +109,8 @@ __all__ = [
     "BotTriggerSpec",
     "BotTurnExecution",
     "BotTurnResult",
+    "BotWatchFolderSpec",
+    "BotWorkspacePathError",
     "DEFAULT_MAX_CONCURRENT_LOCAL_BG",
     "INTERNET_FACING_ALLOWED_PROFILES",
     "INTERNET_FACING_SAFE_TOOLS",
@@ -115,6 +126,9 @@ __all__ = [
     "create_bot",
     "default_spend_ledger_path",
     "delete_bot",
+    "format_folder_trigger_prompt",
+    "list_bot_workspace_files",
+    "read_bot_workspace_file",
     "get_local_inference_gate",
     "is_local_bot_backend",
     "reset_local_inference_gate",

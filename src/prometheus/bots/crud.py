@@ -407,6 +407,23 @@ def detect_power_widening(
             ):
                 reasons.append(f"enabled routine modified: {r.id!r}")
 
+    old_watches = {w.id: w for w in old.watch_folders}
+    for w in new.watch_folders:
+        prev_w = old_watches.get(w.id)
+        if prev_w is None:
+            if w.enabled:
+                reasons.append(f"enabled watch_folder added: {w.id!r}")
+        else:
+            if not prev_w.enabled and w.enabled:
+                reasons.append(f"watch_folder enabled: {w.id!r}")
+            elif w.enabled and (
+                w.path != prev_w.path
+                or w.glob != prev_w.glob
+                or w.prompt != prev_w.prompt
+                or w.cooldown_seconds < prev_w.cooldown_seconds
+            ):
+                reasons.append(f"enabled watch_folder modified: {w.id!r}")
+
     added_delegates = set(new.delegates_to) - set(old.delegates_to)
     if added_delegates:
         reasons.append(f"delegates_to widened with: {', '.join(sorted(added_delegates))}")
@@ -632,6 +649,17 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
             }
             for r in existing.routines
         ],
+        "watch_folders": [
+            {
+                "id": w.id,
+                "path": w.path,
+                "glob": w.glob,
+                "prompt": w.prompt,
+                "enabled": w.enabled,
+                "cooldown_seconds": w.cooldown_seconds,
+            }
+            for w in existing.watch_folders
+        ],
         "triggers": [t.to_dict() for t in existing.triggers],
         "delegates_to": list(existing.delegates_to),
     }
@@ -770,6 +798,9 @@ def update_bot(
             config=config,
             env=env,
             enforce_unattended_plan=False,
+            # A watch folder that became invalid after it was saved must not lock the owner out of
+            # fixing or removing it. The save below is strict, so it is never written back as valid.
+            lenient_watch_paths=True,
         )
         try:
             old_soul_text: str | None = resolve_bot_soul(
@@ -888,10 +919,26 @@ def set_bot_enabled(
             config=config,
             env=env,
             enforce_unattended_plan=enabled,
+            lenient_watch_paths=True,
+        )
+        # Validate first, so a bot that cannot be enabled never uses up the owner's confirmation.
+        merged = _merge_update_payload(existing, {"enabled": bool(enabled)})
+        updated = parse_bot_manifest(
+            merged,
+            source_path=existing_path,
+            bots_dir=bots_root,
+            config=config,
+            env=env,
+            enforce_unattended_plan=enabled,
+            # Disabling must always work, even with a watch folder that became invalid since it was
+            # saved (it is written back unchanged). Enabling stays strict.
+            lenient_watch_paths=not enabled,
         )
         if enabled and not existing.enabled:
             reasons = [
-                f"enabling bot {bot_id!r} activates unattended runs and {sum(1 for r in existing.routines if r.enabled)} enabled routine(s)"
+                f"enabling bot {bot_id!r} activates unattended runs, "
+                f"{sum(1 for r in existing.routines if r.enabled)} enabled routine(s), "
+                f"and {sum(1 for w in existing.watch_folders if w.enabled)} enabled watch folder(s)"
             ]
             if confirm_store is not None:
                 try:
@@ -933,15 +980,6 @@ def set_bot_enabled(
             elif confirm is not True:
                 raise BotConfirmationRequiredError("enable_requires_confirm", reasons)
 
-        merged = _merge_update_payload(existing, {"enabled": bool(enabled)})
-        updated = parse_bot_manifest(
-            merged,
-            source_path=existing_path,
-            bots_dir=bots_root,
-            config=config,
-            env=env,
-            enforce_unattended_plan=enabled,
-        )
         atomic_write_0600(existing_path, serialize_manifest_yaml(updated))
         return updated
 
