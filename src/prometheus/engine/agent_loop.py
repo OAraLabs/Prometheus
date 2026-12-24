@@ -21,7 +21,7 @@ import time
 import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import AsyncIterator, Awaitable, Callable, ClassVar
+from typing import Any, AsyncIterator, Awaitable, Callable, ClassVar
 
 from prometheus.adapter import markup_guard
 from prometheus.engine.degeneration import Degeneration
@@ -2695,9 +2695,33 @@ async def _run_loop(
             for s in tool_schema
         )
 
-    # PILLARS SHADOW SEAM (observe-only, turn_start skill_surface): consult the
-    # pillar once per turn across the skill catalog and RECORD what it picks.
-    # Never injects or alters the prompt.
+    # PILLARS HELP MODE (pillars.shadow.apply, pillars/help.py): only on a turn a
+    # person started, whose message the pillar may read. Anything else (apply
+    # empty, watch) leaves _help_anchor None: no future, no wait, no change.
+    _help_anchor: Any = None
+    _help_pending: dict[str, Any] = {}
+    _help_text = ""
+    _help_rows: list[int] = []
+    _help_marked = [False]
+    _sh_skill_reg: Any = None
+    if (
+        _shadow_seam is not None
+        and callable(getattr(_shadow_seam, "applies", None))
+        and not ephemeral
+        and bool(getattr(_shadow_seam, "sends_content", lambda: False)())
+        and _shadow_seam.applies("skill_surface")
+    ):
+        try:
+            from prometheus.pillars import help as _help_mod
+
+            _help_anchor = _help_mod.turn_anchor(messages)
+        except Exception:  # noqa: BLE001 - a help bug must never touch the turn
+            log.warning("pillars.help: could not read the turn's message", exc_info=True)
+            _help_anchor = None
+
+    # PILLARS SHADOW SEAM (turn_start skill_surface): consult the pillar once per
+    # turn across the skill catalog and RECORD what it picks. In watch mode it
+    # never injects or alters the prompt; help mode is the block after these two.
     if _shadow_seam is not None and getattr(_shadow_seam, "observes", lambda _p: False)("skill_surface"):
         try:
             from prometheus.pillars import shadow as _shadow
@@ -2705,9 +2729,10 @@ async def _run_loop(
 
             _sh_allow_content = bool(getattr(_shadow_seam, "sends_content", lambda: False)())
             _sh_suppress = bool(ephemeral) or not _sh_allow_content
+            _sh_skill_reg = _load_skill_reg(context.cwd)
             _sh_skills = [
                 (s.name, s.description)
-                for s in _load_skill_reg(context.cwd).list_skills()
+                for s in _sh_skill_reg.list_skills()
                 if not (_sh_suppress and getattr(s, "source", "") == "auto")
             ]
             if _sh_skills:
@@ -2718,14 +2743,22 @@ async def _run_loop(
                     ephemeral=ephemeral,
                     allow_content=_sh_allow_content,
                 )
-                _shadow_seam.enqueue(_sh_skill_req, {
+                _sh_skill_meta = {
                     "event": "turn_start",
                     "hook": "shadow/skill_surface",
                     "decision_point": _shadow.POINT_SKILL_SURFACE,
                     "session_id": None if ephemeral else recorded_session_id,
                     "turn_id": turn_record.turn_id if turn_record is not None else None,
                     "round_index": 0,
-                })
+                }
+                if _help_anchor is not None and not _sh_suppress and _shadow_seam.applies("skill_surface"):
+                    import concurrent.futures as _cf
+
+                    _sh_skill_reply: Any = _cf.Future()
+                    if _shadow_seam.enqueue(_sh_skill_req, _sh_skill_meta, _sh_skill_reply):
+                        _help_pending["skill_surface"] = _sh_skill_reply
+                else:
+                    _shadow_seam.enqueue(_sh_skill_req, _sh_skill_meta)
         except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
             log.warning("pillars.shadow: could not enqueue skill_surface consult", exc_info=True)
 
@@ -2768,16 +2801,51 @@ async def _run_loop(
                         ephemeral=ephemeral,
                         allow_content=_sh_allow_content,
                     )
-                    _shadow_seam.enqueue(_sh_tool_req, {
+                    _sh_tool_meta = {
                         "event": "turn_start",
                         "hook": "shadow/tool_surface",
                         "decision_point": _shadow.POINT_TOOL_SURFACE,
                         "session_id": None if ephemeral else recorded_session_id,
                         "turn_id": turn_record.turn_id if turn_record is not None else None,
                         "round_index": 0,
-                    })
+                    }
+                    # Record-only in every mode: help mode never shows a tool pick. With a
+                    # skill pick pending, the turn also reads it: a tool that already fits
+                    # holds the skill suggestion back (pillars/help.py).
+                    if "skill_surface" in _help_pending:
+                        import concurrent.futures as _cf
+
+                        _sh_tool_reply: Any = _cf.Future()
+                        if _shadow_seam.enqueue(_sh_tool_req, _sh_tool_meta, _sh_tool_reply):
+                            _help_pending["tool_surface"] = _sh_tool_reply
+                    else:
+                        _shadow_seam.enqueue(_sh_tool_req, _sh_tool_meta)
         except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
             log.warning("pillars.shadow: could not enqueue tool_surface consult", exc_info=True)
+
+    # PILLARS HELP MODE: wait a short fixed time (help.HELP_WAIT_S) for the
+    # skill pick. Late, abstaining, below skill_min_confidence, or a skill this
+    # run may not use: no suggestion, and the turn goes on as in watch mode.
+    # A suggestion is daemon-written text added to the turn's own message in
+    # the request copy only (``_build_request``); never history, never the tools.
+    if _help_pending:
+        try:
+            from prometheus.pillars import help as _help_mod
+
+            _help_picks = await _help_mod.wait_for_picks(_help_pending, _help_mod.HELP_WAIT_S)
+            _help_sugs = _help_mod.suggestions(
+                _help_picks,
+                advertised=_sh_tool_names,
+                skill_registry=_sh_skill_reg,
+                min_confidence=_help_mod.min_confidence_of(_shadow_seam),
+                tool_pick_expected="tool_surface" in _help_pending,
+            )
+            _help_text = _help_mod.render(_help_sugs)
+            _help_rows = [_s.row_id for _s in _help_sugs if _s.row_id is not None]
+        except Exception:  # noqa: BLE001 - a help bug must never touch the turn
+            log.warning("pillars.help: no suggestion this turn", exc_info=True)
+            _help_text = ""
+            _help_rows = []
 
     for turn in range(context.max_turns):
         if turn > 0:
@@ -3062,13 +3130,24 @@ async def _run_loop(
             # request would ask the local backend to serve the cloud model's name. The output
             # cap follows the model the same way, and the one sent is kept for the round.
             round_max_tokens[0] = _output_cap(context, _model)
+            # Context-assembly: fence any untrusted injected turns (task
+            # output, watched-file contents, cron data) with the derived
+            # banner before the provider serializes them. The session/LCM
+            # copies stay clean — this projection is per-call only.
+            _rendered = render_messages_for_model(render_source)
+            if _help_text:
+                # Help mode: the suggestion rides on a copy of the turn's own
+                # message, every round of this turn; a row is applied once shown.
+                from prometheus.pillars import help as _help_mod
+
+                _rendered, _help_shown = _help_mod.with_tail(_rendered, _help_anchor, _help_text)
+                if _help_shown and not _help_marked[0]:
+                    _help_marked[0] = True
+                    for _rid in _help_rows:
+                        _shadow_seam.mark_applied(_rid)
             return ApiMessageRequest(
                 model=_model,
-                # Context-assembly: fence any untrusted injected turns (task
-                # output, watched-file contents, cron data) with the derived
-                # banner before the provider serializes them. The session/LCM
-                # copies stay clean — this projection is per-call only.
-                messages=render_messages_for_model(render_source),
+                messages=_rendered,
                 system_prompt=per_call_system_prompt,
                 max_tokens=round_max_tokens[0],
                 tools=_payload_tools,

@@ -1,4 +1,4 @@
-"""The shadow seam: consult a local pillar, RECORD its answer, never act on it.
+"""The shadow seam: consult a local pillar, RECORD its answer, and (help mode only) show a pick.
 
 This is the observe-only deployment hooks/1.0 prescribes for a local pillar
 (such as an act-or-abstain classifier or an advisory fast-decision pillar).
@@ -52,8 +52,17 @@ Design constraints, each load-bearing:
 - **Default off, one None-check.** ``observe()`` returns False unless the
   config enabled it AND a pillar loaded, so the disabled path is a single
   falsy check on the hot loop, not a try/except or a dict build.
-- **Never acts.** The answer is recorded and discarded. There is no code path
-  from a pillar reply to the request the loop sends.
+- **Acts only in help mode, and only by suggesting a skill.** With
+  ``pillars.shadow.apply`` empty (the default, "watch") the answer is recorded
+  and discarded: no code path leads from a pillar reply to the request. Help
+  mode (``apply: [skill_surface]``; ``tool_surface`` and ``pre_tool_guard``
+  stay record-only and are refused there) lets the turn wait a short fixed
+  time for the skill pick (``pillars/help.py``). A pick at or above
+  ``skill_min_confidence`` of a skill the run already allows becomes
+  request-only text the daemon writes itself (the skill's name and
+  description); the pillar's own words never reach the model, and every call
+  still goes through the gate and approvals. ``applied`` is set to 1 only on a
+  row whose pick was really shown.
 
 The ``hook_calls`` table is created LAZILY by this module, only on the first
 recorded row, and lives in telemetry.db beside the v2 tables. It is
@@ -64,6 +73,7 @@ perturb the migration contract when the feature is off.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextvars
 import json
 import logging
@@ -105,6 +115,11 @@ DEFAULT_SHADOW_POINTS: tuple[str, ...] = (
     POINT_TOOL_SURFACE,
     POINT_PRE_TOOL_GUARD,
 )
+#: Points whose picks help mode may show to the model (``pillars.shadow.apply``):
+#: skills only. ``tool_surface`` and ``pre_tool_guard`` stay record-only.
+APPLICABLE_POINTS: tuple[str, ...] = (POINT_SKILL_SURFACE,)
+#: ``pillars.shadow.skill_min_confidence``: a skill pick below it is not shown.
+DEFAULT_SKILL_MIN_CONFIDENCE = 0.40
 #: Cap skill/tool options to leave one code for explicit ``none`` inside 256-code models.
 _MAX_SKILL_OPTIONS = 255
 _MAX_TOOL_OPTIONS = 255
@@ -207,6 +222,48 @@ def _validate_points(raw_points: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _validate_apply(raw_apply: Any) -> tuple[str, ...]:
+    """Parse ``pillars.shadow.apply``: only ``skill_surface`` is kept.
+
+    ``tool_surface`` and ``pre_tool_guard`` are refused with a warning (they stay
+    record-only), as is anything else. Default and anything unreadable: ``()``, watch.
+    """
+    if raw_apply is None:
+        return ()
+    if isinstance(raw_apply, str):
+        candidates: Sequence[Any] = [p.strip() for p in raw_apply.split(",") if p.strip()]
+    elif isinstance(raw_apply, (list, tuple)):
+        candidates = raw_apply
+    else:
+        log.warning("pillars.shadow.apply must be a list; ignoring it (nothing is applied)")
+        return ()
+    out: list[str] = []
+    for item in candidates:
+        if item in APPLICABLE_POINTS:
+            if item not in out:
+                out.append(item)
+        elif item in (POINT_TOOL_SURFACE, POINT_PRE_TOOL_GUARD):
+            log.warning("pillars.shadow.apply: %s stays record-only; ignoring it", item)
+        else:
+            log.warning("pillars.shadow.apply: %r is not skill_surface; ignoring it", str(item)[:64])
+    return tuple(out)
+
+
+def _validate_min_confidence(raw: Any) -> float:
+    """Parse ``pillars.shadow.skill_min_confidence``: a number from 0 to 1, else the default 0.40."""
+    if isinstance(raw, bool):
+        return DEFAULT_SKILL_MIN_CONFIDENCE
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_SKILL_MIN_CONFIDENCE
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        log.warning("pillars.shadow.skill_min_confidence must be from 0 to 1; using %.2f",
+                    DEFAULT_SKILL_MIN_CONFIDENCE)
+        return DEFAULT_SKILL_MIN_CONFIDENCE
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class ShadowConfig:
     """What the ``pillars.shadow`` config block resolves to.
@@ -217,7 +274,10 @@ class ShadowConfig:
     points fire (defaults to ``("skill_surface", "tool_surface",
     "pre_tool_guard")``). ``content`` defaults to ``False``: when False,
     content-bearing points send empty ``goal``, ``history``, and
-    ``tool_input_preview`` just like ephemeral sessions.
+    ``tool_input_preview`` just like ephemeral sessions. ``apply`` (default
+    ``()``, watch) names the points whose confident picks help mode shows to the
+    model: ``skill_surface`` only. ``skill_min_confidence`` (default 0.40) is the
+    lowest confidence of a skill pick that is shown.
     """
 
     enabled: bool = False
@@ -234,6 +294,10 @@ class ShadowConfig:
     points: tuple[str, ...] = DEFAULT_SHADOW_POINTS
     #: Separate opt-in to send redacted, bounded user/tool content to the local pillar.
     content: bool = False
+    #: Help mode: the points whose picks may be shown (``skill_surface`` only).
+    apply: tuple[str, ...] = ()
+    #: Help mode: a skill pick below this confidence is not shown.
+    skill_min_confidence: float = DEFAULT_SKILL_MIN_CONFIDENCE
 
 
 def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
@@ -279,6 +343,8 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
     points = _validate_points(
         block.get("points", ["skill_surface", "tool_surface", "pre_tool_guard"])
     )
+    apply = _validate_apply(block.get("apply", []))
+    skill_min_confidence = _validate_min_confidence(block.get("skill_min_confidence", 0.40))
     db = block.get("db_path", None)
     if not enabled:
         # Off by default: return immediately without importing config.paths or
@@ -293,6 +359,8 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
             pillar=pillar,
             points=points,
             content=content,
+            apply=apply,
+            skill_min_confidence=skill_min_confidence,
         )
     db_path = Path(db).expanduser() if isinstance(db, str) and db.strip() else None
     if db_path is None:
@@ -312,6 +380,8 @@ def load_shadow_config(config: Mapping[str, Any] | None) -> ShadowConfig:
         pillar=pillar,
         points=points,
         content=content,
+        apply=apply,
+        skill_min_confidence=skill_min_confidence,
     )
 
 
@@ -804,21 +874,36 @@ class _Recorder:
             self._conn.executescript(_HOOK_CALLS_INDEXES)
         return self._conn
 
-    def record(self, row: Mapping[str, Any]) -> None:
+    def record(self, row: Mapping[str, Any]) -> int | None:
+        """Insert one row; its id, or None when nothing was written."""
         with self._lock:
             if self._closed:
-                return
+                return None
             try:
                 conn = self._ensure()
                 cols = list(row)
-                conn.execute(
+                cur = conn.execute(
                     f"INSERT INTO hook_calls ({', '.join(cols)}) "
                     f"VALUES ({', '.join('?' * len(cols))})",
                     [row[c] for c in cols],
                 )
                 conn.commit()
+                return cur.lastrowid
             except (sqlite3.Error, OSError):
                 log.warning("pillars.shadow: could not record a hook_calls row", exc_info=True)
+                return None
+
+    def mark_applied(self, row_id: int) -> None:
+        """Set ``applied = 1`` on one row: help mode really showed its pick."""
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                conn = self._ensure()
+                conn.execute("UPDATE hook_calls SET applied = 1 WHERE id = ?", (int(row_id),))
+                conn.commit()
+            except (sqlite3.Error, OSError, TypeError, ValueError):
+                log.warning("pillars.shadow: could not mark a hook_calls row applied", exc_info=True)
 
     def close(self) -> None:
         with self._lock:
@@ -828,6 +913,39 @@ class _Recorder:
                     self._conn.close()
                 finally:
                     self._conn = None
+
+
+@dataclass(frozen=True, slots=True)
+class Pick:
+    """What a consult answered, as help mode reads it: the recorded row's own fields.
+
+    ``choice`` is already limited to the ids the request offered (``_row``); ``row_id``
+    is the ``hook_calls`` row, for ``ShadowSeam.mark_applied``. ``goal_sent`` is True
+    only when the pillar really saw the message (content on, and the pillar declared
+    loopback-only): a pick made without it is never shown. Never any pillar text.
+    """
+
+    point: str | None
+    outcome: str
+    choice: str | None
+    confidence: float | None
+    row_id: int | None
+    goal_sent: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _MarkApplied:
+    row_id: int
+
+
+def _deliver(reply_to: concurrent.futures.Future[Pick | None] | None, pick: Pick | None) -> None:
+    """Hand a pick to the turn waiting for it. A turn that stopped waiting cancelled it: a no-op."""
+    if reply_to is None or reply_to.done():
+        return
+    try:
+        reply_to.set_result(pick)
+    except concurrent.futures.InvalidStateError:
+        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -851,16 +969,19 @@ class ShadowSeam:
     the seam that was current when it started. The loop's whole interaction is
     ``enqueue(request_dict, meta)``: a ``put_nowait`` on a bounded queue, which
     is O(1) and cannot block. Everything else — the transport round-trip, the
-    timeout, the telemetry row — happens on the worker thread.
+    timeout, the telemetry row — happens on the worker thread. In help mode a
+    turn passes ``reply_to``, a future the worker completes with the recorded
+    ``Pick``, and later ``mark_applied(row_id)`` (also queued) if it showed it.
     """
 
     config: ShadowConfig
     transport: Transport
     recorder: _Recorder
-    queue: queue.Queue[tuple[dict[str, Any], dict[str, Any]]] = field(init=False)
+    queue: queue.Queue[Any] = field(init=False)
     dropped: int = field(init=False, default=0)
     consulted: int = field(init=False, default=0)
     _points: frozenset[str] = field(init=False)
+    _apply: frozenset[str] = field(init=False)
     _stop: threading.Event = field(init=False, default_factory=threading.Event)
     _thread: threading.Thread | None = field(init=False, default=None)
     _warned_network: bool = field(init=False, default=False)
@@ -869,6 +990,7 @@ class ShadowSeam:
         maxsize = max(1, int(self.config.max_queue))
         self.queue = queue.Queue(maxsize=maxsize)
         self._points = frozenset(self.config.points)
+        self._apply = frozenset(self.config.apply) & self._points & frozenset(APPLICABLE_POINTS)
         self._thread = threading.Thread(
             target=self._run, name="pillars-shadow", daemon=True
         )
@@ -877,6 +999,10 @@ class ShadowSeam:
     def observes(self, point: str) -> bool:
         """True if this seam is configured to observe *point* (O(1) hot-path check)."""
         return point in self._points
+
+    def applies(self, point: str) -> bool:
+        """True if help mode may show *point*'s picks: named in ``apply`` and observed."""
+        return point in self._apply
 
     def sends_content(self) -> bool:
         """True only when the operator explicitly opted into ``pillars.shadow.content``."""
@@ -897,12 +1023,22 @@ class ShadowSeam:
             network=getattr(tp, "hello_network", None) or getattr(tp, "declared_network", None),
         )
 
-    def enqueue(self, request: Mapping[str, Any], meta: Mapping[str, Any]) -> bool:
-        """The loop's only entry point. Never blocks, never raises."""
+    def enqueue(
+        self,
+        request: Mapping[str, Any],
+        meta: Mapping[str, Any],
+        reply_to: concurrent.futures.Future[Pick | None] | None = None,
+    ) -> bool:
+        """The loop's only entry point. Never blocks, never raises.
+
+        ``reply_to`` (help mode) is completed on the worker thread with the recorded
+        ``Pick``, or None when the consult failed. False: nothing was queued, so
+        nothing will complete it.
+        """
         if self._stop.is_set():
             return False
         try:
-            self.queue.put_nowait((dict(request), dict(meta)))
+            self.queue.put_nowait((dict(request), dict(meta), reply_to))
             return True
         except queue.Full:
             self.dropped += 1
@@ -913,6 +1049,48 @@ class ShadowSeam:
                     self.dropped,
                 )
             return False
+
+    def mark_applied(self, row_id: int | None) -> bool:
+        """Queue ``applied = 1`` for one row (help mode showed its pick). Never blocks."""
+        if row_id is None:
+            return False
+        try:
+            self.queue.put_nowait(_MarkApplied(int(row_id)))
+            return True
+        except queue.Full:
+            log.warning("pillars.shadow: queue full; a shown pick stays recorded as applied=0")
+            return False
+
+    def _consult_and_record(self, item: Any, timeout_s: float, deadline_ms: int) -> None:
+        """One queued item on the worker thread: a consult, or an applied mark."""
+        if isinstance(item, _MarkApplied):
+            self.recorder.mark_applied(item.row_id)
+            return
+        request, meta, reply_to = item
+        pick: Pick | None = None
+        try:
+            started = time.perf_counter()
+            reply = None
+            try:
+                reply = self.transport.consult(self._prepare_outbound(request), timeout_s)
+            except Exception:  # noqa: BLE001 - the worker must survive any transport bug
+                log.warning("pillars.shadow: consult raised", exc_info=True)
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            self.consulted += 1
+            row = self._row(request, reply, meta, duration_ms, deadline_ms)
+            row_id = self.recorder.record(row)
+            if reply_to is not None:
+                pick = Pick(
+                    point=row["decision_point"],
+                    outcome=row["outcome"],
+                    choice=row["choice"],
+                    confidence=row["confidence"],
+                    row_id=row_id,
+                    goal_sent=bool(str(request.get("goal") or "").strip())
+                    and getattr(self.transport, "declared_network", None) == REQUIRED_CONTENT_NETWORK,
+                )
+        finally:
+            _deliver(reply_to, pick)
 
     def _prepare_outbound(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         """Enforce the ``network="loopback-only"`` declaration on non-subprocess transports.
@@ -939,21 +1117,11 @@ class ShadowSeam:
         deadline_ms = int(self.config.timeout_s * 1000)
         while not self._stop.is_set():
             try:
-                request, meta = self.queue.get(timeout=0.1)
+                item = self.queue.get(timeout=0.1)
             except queue.Empty:
                 continue
             try:
-                started = time.perf_counter()
-                reply = None
-                try:
-                    reply = self.transport.consult(
-                        self._prepare_outbound(request), self.config.timeout_s
-                    )
-                except Exception:  # noqa: BLE001 - the worker must survive any transport bug
-                    log.warning("pillars.shadow: consult raised", exc_info=True)
-                duration_ms = (time.perf_counter() - started) * 1000.0
-                self.consulted += 1
-                self.recorder.record(self._row(request, reply, meta, duration_ms, deadline_ms))
+                self._consult_and_record(item, self.config.timeout_s, deadline_ms)
             except Exception:  # noqa: BLE001 - never let malformed data kill the worker thread
                 log.warning("pillars.shadow: worker error recording consult", exc_info=True)
 
@@ -1013,7 +1181,8 @@ class ShadowSeam:
             "round_index": meta.get("round_index") if isinstance(meta.get("round_index"), int) else None,
             "deadline_ms": deadline_ms,
             "duration_ms": duration_ms,
-            # NEVER 1: the shadow seam does not act.
+            # 0 when recorded. Only help mode sets it to 1, later and through
+            # mark_applied, on a row whose pick was really shown to the model.
             "applied": 0,
             "decision_point": _bounded_str(meta.get("decision_point", POINT_TOOL_CHOICE)),
             **row,
@@ -1033,22 +1202,30 @@ class ShadowSeam:
         deadline_ms = int(self.config.timeout_s * 1000)
         drain_until = time.monotonic() + _CLOSE_DRAIN_BUDGET_S
         worker_still_alive = self._thread is not None and self._thread.is_alive()
-        if not worker_still_alive and not getattr(self.transport, "_disabled", False):
+        if not worker_still_alive:
+            disabled = bool(getattr(self.transport, "_disabled", False))
             while time.monotonic() < drain_until:
                 try:
-                    request, meta = self.queue.get_nowait()
+                    item = self.queue.get_nowait()
                 except queue.Empty:
                     break
+                if disabled and not isinstance(item, _MarkApplied):
+                    # A stopped pillar is not asked again; a waiting turn is told now.
+                    _deliver(item[2], None)
+                    continue
                 remaining = max(0.05, min(self.config.timeout_s, drain_until - time.monotonic()))
-                started = time.perf_counter()
-                reply = None
                 try:
-                    reply = self.transport.consult(self._prepare_outbound(request), remaining)
+                    self._consult_and_record(item, remaining, deadline_ms)
                 except Exception:  # noqa: BLE001
                     pass
-                duration_ms = (time.perf_counter() - started) * 1000.0
-                self.consulted += 1
-                self.recorder.record(self._row(request, reply, meta, duration_ms, deadline_ms))
+        # Anything still queued is dropped; a turn still waiting on it is told now.
+        while True:
+            try:
+                item = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            if not isinstance(item, _MarkApplied):
+                _deliver(item[2], None)
         self.transport.close()
         self.recorder.close()
 
@@ -1083,13 +1260,15 @@ def build_shadow_seam(
             return None
     recorder = _Recorder(shadow.db_path) if shadow.db_path else _NoopRecorder()
     log.info(
-        "pillars.shadow: observe-only seam ON (pillar %s, points %s, content %s, timeout %.1fs, "
-        "queue %d) — decisions are RECORDED, never applied",
+        "pillars.shadow: seam ON (pillar %s, points %s, content %s, timeout %.1fs, queue %d, "
+        "apply %s) — decisions are RECORDED%s",
         shadow.pillar,
         ",".join(shadow.points) or "none",
         "on" if shadow.content else "off",
         shadow.timeout_s,
         shadow.max_queue,
+        ",".join(shadow.apply) or "none",
+        "; confident skill picks are shown as suggestions" if shadow.apply else ", never applied",
     )
     return ShadowSeam(config=shadow, transport=transport, recorder=recorder)
 
@@ -1103,7 +1282,10 @@ class _NoopRecorder(_Recorder):
         self._lock = threading.Lock()
         self._closed = False
 
-    def record(self, row: Mapping[str, Any]) -> None:
+    def record(self, row: Mapping[str, Any]) -> int | None:
+        return None
+
+    def mark_applied(self, row_id: int) -> None:
         pass
 
     def close(self) -> None:
