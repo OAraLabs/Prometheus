@@ -228,11 +228,11 @@ def _hook(conn, *, point, outcome="ok", choice=None, ms=10.0, turn="t1", pillar=
     )
 
 
-def _call(conn, *, tool, turn, call_input=None):
+def _call(conn, *, tool, turn, call_input=None, age_days=0.0):
     conn.execute(
         "INSERT INTO tool_calls (id, timestamp, model, tool_name, success, turn_id, parsed_tool_call) "
         "VALUES (?, ?, 'm', ?, 1, ?, ?)",
-        (f"{tool}-{turn}-{time.monotonic_ns()}", time.time(), tool, turn,
+        (f"{tool}-{turn}-{time.monotonic_ns()}", time.time() - age_days * 86400, tool, turn,
          json.dumps({"name": tool, "input": call_input or {}})),
     )
 
@@ -299,6 +299,27 @@ def test_stats_count_picks_and_uses_joined_on_turn_id(tmp_path: Path):
     text = json.dumps(stats)
     for name in ("docx", "pdf", "web_fetch", "image_generate", "bash", "skill:", "tool:"):
         assert name not in text, "counts only: no skill or tool names"
+
+
+def test_uses_read_only_the_windows_tool_calls(tmp_path: Path):
+    """A call stamped before the window (plus its hour of slack) is not read, even on a pick's own turn id."""
+    db = tmp_path / "telemetry.db"
+    _stats_db(db)
+    conn = sqlite3.connect(db)
+    _hook(conn, point="tool_surface", choice="tool:web_fetch", turn="old", age_days=6.9)
+    _call(conn, tool="web_fetch", turn="old", age_days=7.1)
+    _hook(conn, point="skill_surface", choice="skill:docx", turn="old", age_days=6.9)
+    _call(conn, tool="skill", turn="old", call_input={"name": "docx"}, age_days=7.1)
+    _hook(conn, point="tool_surface", choice="tool:web_fetch", turn="edge", age_days=6.99)
+    _call(conn, tool="web_fetch", turn="edge", age_days=7.01)  # 14 minutes before the window: within the slack
+    _hook(conn, point="skill_surface", choice="skill:pdf", turn="edge", age_days=6.99)
+    _call(conn, tool="skill", turn="edge", call_input={"name": "PDF"}, age_days=7.01)
+    conn.commit()
+    conn.close()
+    stats = read_stats(db, "instinct")
+    assert stats is not None
+    assert stats["tools"] == {"decisions": 2, "picked": 2, "used": 1}
+    assert stats["skills"] == {"decisions": 2, "picked": 2, "used": 1}
 
 
 def test_a_point_never_consulted_is_null_and_telemetry_off_means_zero_uses(tmp_path: Path):

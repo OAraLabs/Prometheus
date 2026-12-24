@@ -59,21 +59,28 @@ ORDER BY duration_ms
 
 # A pick counts as used once, however many times its turn called the tool. The choice ids are the seam's own
 # allowlisted option ids ("tool:<name>", "skill:<name>"), compared here and never selected.
+#
+# Only the window's tool calls are read, once, into a lookup (an uncorrelated ``IN``): ``tool_calls`` is indexed on
+# timestamp, not on turn_id, so probing it per pick took minutes on a large telemetry.db. A pick's turn calls its
+# tools after the pick's row is stamped, so starting the calls an hour before the window loses nothing.
+_CALLS_SLACK_S = 3600.0
+
 _TOOLS_USED_SQL = """
 SELECT COUNT(*) FROM {hook} h
 WHERE h.pillar = ? AND h.timestamp >= ? AND h.decision_point = 'tool_surface' AND h.outcome = 'ok'
   AND h.choice LIKE 'tool:_%' AND h.turn_id IS NOT NULL
-  AND EXISTS (SELECT 1 FROM {calls} t WHERE t.turn_id = h.turn_id AND t.tool_name = substr(h.choice, 6))
+  AND (h.turn_id, substr(h.choice, 6)) IN (
+    SELECT t.turn_id, t.tool_name FROM {calls} t WHERE t.timestamp >= ? AND t.turn_id IS NOT NULL
+  )
 """
 
 _SKILLS_USED_SQL = """
 SELECT COUNT(*) FROM {hook} h
 WHERE h.pillar = ? AND h.timestamp >= ? AND h.decision_point = 'skill_surface' AND h.outcome = 'ok'
   AND h.choice LIKE 'skill:_%' AND h.turn_id IS NOT NULL
-  AND EXISTS (
-    SELECT 1 FROM {calls} t
-    WHERE t.turn_id = h.turn_id AND t.tool_name = 'skill' AND json_valid(t.parsed_tool_call)
-      AND lower(json_extract(t.parsed_tool_call, '$.input.name')) = lower(substr(h.choice, 7))
+  AND (h.turn_id, lower(substr(h.choice, 7))) IN (
+    SELECT t.turn_id, lower(json_extract(t.parsed_tool_call, '$.input.name')) FROM {calls} t
+    WHERE t.timestamp >= ? AND t.turn_id IS NOT NULL AND t.tool_name = 'skill' AND json_valid(t.parsed_tool_call)
   )
 """
 
@@ -141,10 +148,11 @@ def read_stats(
         tools_used = skills_used = 0
         if calls_table is not None:
             fmt = {"hook": "main.hook_calls", "calls": calls_table}
-            tools_used = int(conn.execute(_TOOLS_USED_SQL.format(**fmt), (pillar, since)).fetchone()[0] or 0)
+            used_args = (pillar, since, since - _CALLS_SLACK_S)
+            tools_used = int(conn.execute(_TOOLS_USED_SQL.format(**fmt), used_args).fetchone()[0] or 0)
             try:
                 skills_used = int(
-                    conn.execute(_SKILLS_USED_SQL.format(**fmt), (pillar, since)).fetchone()[0] or 0
+                    conn.execute(_SKILLS_USED_SQL.format(**fmt), used_args).fetchone()[0] or 0
                 )
             except sqlite3.OperationalError:
                 # An SQLite built without JSON functions: say zero rather than drop the whole block.
