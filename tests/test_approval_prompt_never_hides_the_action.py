@@ -198,7 +198,7 @@ def test_megabyte_values_are_handled_in_bounded_time():
 def test_an_env_assignment_is_never_masked_by_shape():
     for command in ("PATH=/tmp/evildir:$PATH git status", "LD_PRELOAD=/tmp/payload.so ls",
                     "NODE_OPTIONS=--require=/tmp/e.js node app", "GIT_SSH_COMMAND=/tmp/evilssh git pull",
-                    "HOME=/tmp/fakehome ssh h", "DIR=/home/whieber/Documents; rm -rf $DIR",
+                    "HOME=/tmp/fakehome ssh h", "DIR=/home/user/Documents; rm -rf $DIR",
                     "SCRIPT=/tmp/payload.sh; sh $SCRIPT", "true&&LD_PRELOAD=libevil.so cat x",
                     "PATH=:/tmp/evildir:$PATH git status", "PATH=evil/bindir:$PATH git status",
                     "PYTHONPATH=evil_pkgs_dir python x", "LD_PRELOAD=libevilpayload.so ls",
