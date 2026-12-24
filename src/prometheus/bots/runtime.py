@@ -563,6 +563,8 @@ class BotRegistry:
                     config=effective_config,
                     env=effective_env,
                     enforce_unattended_plan=True,
+                    # A watch folder that became invalid after saving costs that trigger only.
+                    lenient_watch_paths=True,
                 )
             except BotManifestError as exc:
                 new_errors[str(display_path)] = str(exc)
