@@ -5,9 +5,10 @@ The contract is Beacon's and Prometheus's together (Pillars settings contract v1
 
 * **One pillar today:** the one ``pillars.shadow`` configures. It is listed even when no program is configured
   (``state: not_set_up``), so a client can say how to set it up.
-* **What the owner can change:** ``mode`` (``off`` | ``watch``; ``help`` is a known value the daemon does not offer
-  yet, so asking for it is ``409 mode_unavailable``) and ``reads_messages``. They map to exactly two keys,
-  ``pillars.shadow.enabled`` and ``pillars.shadow.content``, and nothing else is ever written.
+* **What the owner can change:** ``mode`` (``off`` | ``watch`` | ``help``) and ``reads_messages``. They map to
+  three keys, ``pillars.shadow.enabled``, ``pillars.shadow.apply`` (``help`` writes :data:`HELP_APPLY`; ``watch``
+  writes ``[]`` when leaving help) and ``pillars.shadow.content``, and nothing else is ever written. Help shows
+  suggestions only from picks made with the message, so it does nothing while ``reads_messages`` is off.
 * **What is never returned or accepted:** the program's command line (``pillars.shadow.command``). It is set in
   the config file only; a body naming it, or any field but the two above, is a 400.
 * **Nothing can be turned on before a program is configured** (``409 not_set_up``). Turning things off always works.
@@ -29,7 +30,9 @@ from prometheus.pillars import shadow
 PILLAR_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
 #: Every mode the contract names, and the ones this daemon offers.
 MODES: tuple[str, ...] = ("off", "watch", "help")
-MODES_AVAILABLE: tuple[str, ...] = ("off", "watch")
+MODES_AVAILABLE: tuple[str, ...] = ("off", "watch", "help")
+#: What ``mode: help`` writes to ``pillars.shadow.apply``: skills only (tools and the guard stay record-only).
+HELP_APPLY: tuple[str, ...] = (shadow.POINT_SKILL_SURFACE,)
 #: When a change takes effect: the next turn leases the new seam (pillars/live.py).
 APPLIES = "next message"
 #: The only fields a PUT body may carry.
@@ -84,8 +87,20 @@ def is_set_up(block: Mapping[str, Any]) -> bool:
     return bool(shadow._validate_command(block.get("command", [])))
 
 
+def applied_points(block: Mapping[str, Any]) -> tuple[str, ...]:
+    """``pillars.shadow.apply`` as the seam reads it (``shadow._validate_apply``), without its warnings."""
+    raw = block.get("apply", [])
+    if isinstance(raw, str):
+        raw = [p.strip() for p in raw.split(",")]
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(dict.fromkeys(p for p in raw if p in shadow.APPLICABLE_POINTS))
+
+
 def mode_of(block: Mapping[str, Any]) -> str:
-    return "watch" if block.get("enabled", False) is True else "off"
+    if block.get("enabled", False) is not True:
+        return "off"
+    return "help" if applied_points(block) else "watch"
 
 
 def reads_messages(block: Mapping[str, Any]) -> bool:
@@ -156,15 +171,18 @@ def view(config: Mapping[str, Any], slot: Any, *, with_stats: bool = True) -> di
 
 @dataclass(frozen=True)
 class Change:
-    """What one PUT asks for, checked. ``file_values`` holds only the keys whose value changes."""
+    """What one PUT asks for, checked. ``file_values`` holds only the keys the body asks to set; ``apply`` is
+    None when the change leaves ``pillars.shadow.apply`` as it is."""
 
     enabled: bool
     content: bool
-    file_values: dict[tuple[str, ...], bool] = field(default_factory=dict)
+    file_values: dict[tuple[str, ...], Any] = field(default_factory=dict)
+    apply: tuple[str, ...] | None = None
 
 
 _ENABLED_KEY = ("pillars", "shadow", "enabled")
 _CONTENT_KEY = ("pillars", "shadow", "content")
+_APPLY_KEY = ("pillars", "shadow", "apply")
 
 
 def plan_change(config: Mapping[str, Any], target_id: str, body: Any) -> Change:
@@ -180,6 +198,8 @@ def plan_change(config: Mapping[str, Any], target_id: str, body: Any) -> Change:
         raise Refused(400, "unknown_field", 'Only "mode" and "reads_messages" can be changed here.')
     enabled = block.get("enabled", False) is True
     content = reads_messages(block)
+    current_apply = applied_points(block)
+    apply: tuple[str, ...] | None = None
     if "mode" in body:
         mode = body["mode"]
         if not isinstance(mode, str) or mode not in MODES:
@@ -187,27 +207,37 @@ def plan_change(config: Mapping[str, Any], target_id: str, body: Any) -> Change:
         if mode not in MODES_AVAILABLE:
             raise Refused(409, "mode_unavailable", f'This Prometheus does not offer "{mode}" yet.')
         enabled = mode != "off"
+        if mode == "help":
+            apply = HELP_APPLY
+        elif mode == "watch" and current_apply:
+            apply = ()
     if "reads_messages" in body:
         value = body["reads_messages"]
         if not isinstance(value, bool):
             raise Refused(400, "invalid_reads_messages", "reads_messages must be true or false.")
         content = value
     was_on = block.get("enabled", False) is True
-    turns_on = (enabled and not was_on) or (content and not reads_messages(block))
+    turns_on = (
+        (enabled and not was_on)
+        or (content and not reads_messages(block))
+        or bool(apply and not current_apply)
+    )
     if turns_on and not is_set_up(block):
         raise Refused(409, "not_set_up", "No program is configured for this pillar. Set pillars.shadow.command "
                                          "in the config file first.")
     # Only the keys the body names. The saver writes nothing when the file already says the value.
-    values: dict[tuple[str, ...], bool] = {}
+    values: dict[tuple[str, ...], Any] = {}
     if "mode" in body:
         values[_ENABLED_KEY] = enabled
+    if apply is not None:
+        values[_APPLY_KEY] = list(apply)
     if "reads_messages" in body:
         values[_CONTENT_KEY] = content
-    return Change(enabled=enabled, content=content, file_values=values)
+    return Change(enabled=enabled, content=content, file_values=values, apply=apply)
 
 
 def apply_in_memory(config: dict[str, Any], change: Change) -> bool:
-    """Set the two keys in the daemon's runtime config dict (never written to disk). True when either changed."""
+    """Set the keys in the daemon's runtime config dict (never written to disk). True when any changed."""
     pillars = config.get("pillars")
     if not isinstance(pillars, dict):
         pillars = {}
@@ -216,10 +246,12 @@ def apply_in_memory(config: dict[str, Any], change: Change) -> bool:
     if not isinstance(block, dict):
         block = {}
         pillars["shadow"] = block
-    before = (block.get("enabled", False) is True, block.get("content", False) is True)
+    before = (block.get("enabled", False) is True, block.get("content", False) is True, applied_points(block))
     block["enabled"] = change.enabled
     block["content"] = change.content
-    return before != (change.enabled, change.content)
+    if change.apply is not None:
+        block["apply"] = list(change.apply)
+    return before != (change.enabled, change.content, applied_points(block))
 
 
 def needs_rebuild(slot: Any, change: Change, changed: bool) -> bool:
