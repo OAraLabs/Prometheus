@@ -2,14 +2,15 @@
 
 * ``GET /api/pillars``: ``{"pillars": [ ... ]}``, one object per configured pillar: mode, state, what it said about
   itself when it started, whether it reads messages, and seven days of counts (``pillars/stats.py``).
-* ``PUT /api/pillars/{pillar_id}``: ``{"mode": "off" | "watch"}`` and/or ``{"reads_messages": true | false}``.
+* ``PUT /api/pillars/{pillar_id}``: ``{"mode": "off" | "watch" | "help"}`` and/or ``{"reads_messages": true | false}``.
   Answers with the same object as GET. Applies from the next message, with no restart; a turn already running
   finishes as it started (``pillars/live.py``).
 
 **Who may call:** the owner only. Both routes are in ``route_access.OPERATOR_ONLY``, so a chat-only device gets
 ``403 operator_only`` before these run: ``reads_messages`` decides whether the owner's messages reach a local model.
 
-**What is saved:** only ``pillars.shadow.enabled`` and ``pillars.shadow.content``, with the comment-preserving
+**What is saved:** only ``pillars.shadow.enabled``, ``.apply`` (help writes ``[skill_surface]``; skills only) and
+``.content``, with the comment-preserving
 config edit (``web/network.persist_values``: every other byte kept, verified, atomic, never created). The runtime
 config dict, which carries merged environment secrets, is never written to disk. A change that cannot be saved is
 not applied either (``409 not_saved``), so the file and the running daemon never disagree.
