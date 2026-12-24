@@ -419,6 +419,7 @@ class CuaDriverAdapter:
             window_id=window_id,
             snapshot_id=snapshot_id,
             elements=elements,
+            window_title=str(getattr(out, "window_title", "") or ""),
             unusable_reason=unusable,
             degraded=degraded,
             degraded_reason=degraded_reason,

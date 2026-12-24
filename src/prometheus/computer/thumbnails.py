@@ -206,15 +206,17 @@ def decide_capture(
        not one of the names the door resolved this app by (D19). An app_name
        of None is also a change: a window the driver cannot attribute is a
        window we did not prove is ours.
-    2. ``incomplete_walk`` — degraded or truncated, so a password field cannot
+    2. ``private_target`` — the window belongs to a hardcoded password-manager
+       vault or an operator-excluded private app/site.
+    3. ``incomplete_walk`` — degraded or truncated, so a password field cannot
        be ruled out.
-    3. ``password_field`` — anywhere in the walk, tokenless nodes included,
+    4. ``password_field`` — anywhere in the walk, tokenless nodes included,
        or an unnamed GTK4 text box, which may be one.
-    4. ``frame_invalid`` — the driver says the frame is not trustworthy.
-    5. ``capture_failed`` — no usable inline image.
-    6. ``too_large`` — over the byte floor.
+    5. ``frame_invalid`` — the driver says the frame is not trustworthy.
+    6. ``capture_failed`` — no usable inline image.
+    7. ``too_large`` — over the byte floor.
 
-    The privacy gates (1-4) run BEFORE the mechanical ones (5-6) because the
+    The privacy gates (1-5) run BEFORE the mechanical ones (6-7) because the
     mechanical answers are about transport, not about whether these pixels may
     leave the machine. A frame that fails a privacy gate must be dropped
     without ever being examined for size, and the reason a person is told

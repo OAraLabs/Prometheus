@@ -141,6 +141,9 @@ class Observation:
     window_id: int
     snapshot_id: str
     elements: tuple[Element, ...] = ()
+    #: Optional window title reported by the driver (used only for the local
+    #: vault / private-site privacy floor, never exposed to choosers or logs).
+    window_title: str = ""
     #: Set when the observation could not be trusted (no display, empty tree,
     #: a degraded walk, a stale session). An observation carrying this must
     #: NOT be built into candidates — see ``candidates.build_candidates``.

@@ -41,10 +41,17 @@ VAULT_APP_EXACT: frozenset[str] = frozenset({
     "com.apple.keychainaccess",
     "keychain access",
     "passwords",
+    "passwords and keys",
+    "icloud passwords",
     "seahorse",
+    "org.gnome.seahorse.application",
     "gnome-keyring",
+    "gnome-keyring-daemon",
     "kwalletmanager",
     "kwalletmanager5",
+    "kwalletmanager6",
+    "org.kde.kwalletmanager",
+    "org.kde.kwalletmanager5",
     "in.sinew.enpass-desktop",
     "keepassxc",
     "keepass",
@@ -53,8 +60,10 @@ VAULT_APP_EXACT: frozenset[str] = frozenset({
 #: Substring markers matching password-manager app names / bundle IDs.
 _VAULT_APP_RE = re.compile(
     r"(?:1password|agilebits|bitwarden|vaultwarden|lastpass|dashlane|"
-    r"nordpass|keepass(?:xc)?|keepersecurity|keeper\s*password|enpass|"
-    r"roboform|strongbox|proton\s*\.?\s*pass|keychain\s*access)",
+    r"nordpass|keepass(?:xc)?|keepersecurity|keeper\s+password|enpass|"
+    r"roboform|strongbox|proton(?:\s+|\.)?pass|keychain\s+access|"
+    r"passwords\s+and\s+keys|icloud\s+passwords|seahorse|kwalletmanager|"
+    r"gnome-keyring)",
     re.IGNORECASE,
 )
 
@@ -98,33 +107,49 @@ _VAULT_BROWSER_SCHEME_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: Browser/window titles of self-hosted or hosted password vaults.
+#: Browser/window titles of built-in, hosted, or self-hosted password vaults.
 _VAULT_TITLE_RE = re.compile(
     r"\b(?:"
     r"bitwarden(?:\s+web)?\s+vault|"
+    r"vault\s*[|\-—–]\s*bitwarden|"
+    r"my\s+vault\b.*\b(?:bitwarden|1password|lastpass|nordpass|dashlane|roboform|zoho|keeper)|"
     r"vaultwarden(?:\s+web)?|"
-    r"google\s+password\s+manager|"
+    r"(?:google\s+)?password\s+manager|"
+    r"logins\s*(?:&|and)\s*passwords|"
+    r"passwords\s*[|\-—–]\s*(?:mozilla\s+)?(?:firefox|safari|chrome|edge|brave)|"
+    r"icloud\s+passwords|"
     r"keeper\s+vault|"
-    r"1password\s+(?:vault|web)|"
-    r"proton\s+pass\b|"
-    r"dashlane\s+(?:web\s+)?vault|"
+    r"(?:all\s+items\s*[|\-—–]\s*)?1password\b|"
+    r"proton(?:\s+|\.)?pass\b|"
+    r"dashlane(?:\s+web)?\s+vault|"
     r"lastpass\s+vault|"
-    r"nordpass\s+vault|"
-    r"my\s+vault\b.*\b(?:1password|lastpass|nordpass|dashlane|roboform|zoho)"
+    r"nordpass\s+vault"
     r")\b",
     re.IGNORECASE,
 )
 
-#: URL-like substrings that may appear inside a window title or address bar.
+#: URL-like substrings or bare vault hostnames that may appear inside a window title.
 _URL_IN_TEXT_RE = re.compile(
     r"(?:(?:https?|chrome|edge|brave|vivaldi|opera)://[^\s\"'<>]+|about:logins\b)",
     re.IGNORECASE,
 )
+_BARE_HOST_RE = re.compile(
+    r"(?<![a-z0-9@._-])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?![a-z0-9-])",
+    re.IGNORECASE,
+)
+
+_LATIN_PREFOLD = str.maketrans({
+    "ł": "l", "Ł": "l",
+    "ø": "o", "Ø": "o",
+    "đ": "d", "Đ": "d",
+    "ß": "ss",
+    "ı": "i",
+})
 
 
 def _fold(text: str) -> str:
     """NFKD-normalize, strip invisible Cf/Mn and non-space Cc chars, collapse space."""
-    decomposed = unicodedata.normalize("NFKD", text or "")
+    decomposed = unicodedata.normalize("NFKD", (text or "").translate(_LATIN_PREFOLD))
     out: list[str] = []
     for ch in decomposed:
         cat = unicodedata.category(ch)
@@ -136,21 +161,52 @@ def _fold(text: str) -> str:
     return " ".join("".join(out).lower().split())
 
 
-def _normalize_entries(raw: Any, key: str, errors: list[str] | None) -> tuple[str, ...]:
+def _clean_site_entry(entry: str) -> str:
+    """Normalize operator site specs (*.chase.com, .chase.com, chase.com., https://chase.com:8443/x)."""
+    s = entry.strip().lower()
+    if "://" in s:
+        try:
+            parsed = urlsplit(s)
+            s = (parsed.hostname or s).lower()
+        except ValueError:
+            pass
+    else:
+        s = s.split("/", 1)[0]
+        # Strip host:port when given without scheme (ignore bracketed IPv6).
+        if ":" in s and not s.startswith("["):
+            host_part, maybe_port = s.rsplit(":", 1)
+            if maybe_port.isdigit():
+                s = host_part
+    while s.startswith("*."):
+        s = s[2:]
+    s = s.strip(".")
+    if s.startswith("www."):
+        s = s[4:]
+    return s
+
+
+def _normalize_entries(
+    raw: Any, key: str, errors: list[str] | None, *, is_site: bool = False,
+) -> tuple[str, ...]:
     if raw is None:
         return ()
+    if isinstance(raw, str):
+        raw = [raw]
     if not isinstance(raw, (list, tuple)):
         if errors is not None:
             errors.append(f"{key} must be a list of non-empty strings")
         return ()
     seen: set[str] = set()
     cleaned: list[str] = []
+    truncated = False
     for item in raw:
         if not isinstance(item, str):
             if errors is not None:
                 errors.append(f"{key} entries must be strings")
             continue
         folded = _fold(item)
+        if is_site:
+            folded = _clean_site_entry(folded)
         if not folded:
             continue
         if len(folded) > MAX_PRIVATE_ENTRY_LEN:
@@ -158,10 +214,15 @@ def _normalize_entries(raw: Any, key: str, errors: list[str] | None) -> tuple[st
                 errors.append(f"{key} entry exceeds {MAX_PRIVATE_ENTRY_LEN} characters; ignored")
             continue
         if folded not in seen:
+            if len(cleaned) >= MAX_PRIVATE_ENTRIES:
+                truncated = True
+                break
             seen.add(folded)
             cleaned.append(folded)
-        if len(cleaned) >= MAX_PRIVATE_ENTRIES:
-            break
+    if truncated and errors is not None:
+        errors.append(
+            f"{key} exceeds the limit of {MAX_PRIVATE_ENTRIES} entries; extra entries were ignored"
+        )
     return tuple(cleaned)
 
 
@@ -188,7 +249,10 @@ class PrivacyConfig:
             block.get("private_apps"), "computer_use.privacy.private_apps", errors
         )
         sites = _normalize_entries(
-            block.get("private_sites"), "computer_use.privacy.private_sites", errors
+            block.get("private_sites"),
+            "computer_use.privacy.private_sites",
+            errors,
+            is_site=True,
         )
         return cls(private_apps=apps, private_sites=sites)
 
@@ -244,11 +308,14 @@ def is_vault_window(app_name: str = "", title: str = "", url: str = "") -> bool:
     for match in _URL_IN_TEXT_RE.findall(folded_title):
         if is_vault_url(match):
             return True
+    for host in _BARE_HOST_RE.findall(folded_title):
+        if is_vault_url(host):
+            return True
     return False
 
 
 def _word_or_phrase_match(needle: str, haystack: str) -> bool:
-    """Match a folded needle as whole-word boundary in haystack (or domain match)."""
+    """Match a folded needle as whole-word boundary in haystack."""
     if not needle or not haystack:
         return False
     if needle == haystack:
@@ -258,13 +325,11 @@ def _word_or_phrase_match(needle: str, haystack: str) -> bool:
 
 
 def _host_matches_site(host: str, site: str) -> bool:
-    host = host.lower().rstrip(".")
-    site = site.lower().strip().lstrip(".")
+    host = host.lower().strip(".")
+    site = _clean_site_entry(site)
     if not host or not site:
         return False
-    if host == site or host.endswith(f".{site}"):
-        return True
-    return False
+    return host == site or host.endswith(f".{site}")
 
 
 def _matches_private_entry(
@@ -276,30 +341,16 @@ def _matches_private_entry(
     check_app: bool,
     check_site: bool,
 ) -> bool:
-    # Strip leading scheme/www if the user typed "https://chase.com/..."
-    clean_site = entry
-    if "://" in clean_site:
-        try:
-            clean_site = (urlsplit(clean_site).hostname or clean_site).lower()
-        except ValueError:
-            pass
-    clean_site = clean_site.split("/", 1)[0]
-    if clean_site.startswith("www."):
-        clean_site = clean_site[4:]
+    clean_site = _clean_site_entry(entry) if check_site else entry
 
     if check_app:
         for name in app_names:
             if _word_or_phrase_match(entry, name):
                 return True
     if title:
-        if _word_or_phrase_match(entry, title):
+        if _word_or_phrase_match(clean_site if check_site else entry, title):
             return True
-        if check_site and clean_site and clean_site != entry:
-            if _word_or_phrase_match(clean_site, title):
-                return True
-        # Also match the bare stem of a domain ("chase" from "chase.com")? No:
-        # "apple.com" shouldn't block "apple pie". Match exact domain or exact entry.
-        if check_site:
+        if check_site and clean_site:
             for found_url in _URL_IN_TEXT_RE.findall(title):
                 try:
                     h = (urlsplit(found_url).hostname or "").lower()
@@ -307,7 +358,10 @@ def _matches_private_entry(
                     h = ""
                 if h and _host_matches_site(h, clean_site):
                     return True
-    if check_site and url:
+            for host in _BARE_HOST_RE.findall(title):
+                if _host_matches_site(host, clean_site):
+                    return True
+    if check_site and url and clean_site:
         candidate = url if "://" in url else f"https://{url}"
         try:
             h = (urlsplit(candidate).hostname or "").lower()

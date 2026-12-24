@@ -307,3 +307,86 @@ def test_wiring_loads_computer_use_privacy_config():
     assert wiring.runner is not None
     assert wiring.runner.privacy.private_apps == ("signal",)
     assert wiring.runner.privacy.private_sites == ("chase.com",)
+
+
+# ── 4. Review #1 regression tests ─────────────────────────────────────────
+
+def test_review1_multilang_and_false_positive_hardening():
+    # Polish ł pre-fold
+    assert high_consequence("Zapłać teraz") == "zaplac"
+    # Spaced CJK buttons
+    assert high_consequence("送 信") is not None
+    assert high_consequence("削 除") is not None
+    # Turkish exact "sil" triggers, English "Silent"/"Silver"/"Silicon" do NOT
+    assert high_consequence("Sil") == "sil"
+    assert high_consequence("Silent Mode") is None
+    assert high_consequence("Silver") is None
+
+
+def test_review1_negative_goal_quotes_compounds_and_keys():
+    assert "send" in forbidden_verbs_for_goal('Draft the reply, don\'t click "Send"')
+    assert "save" in forbidden_verbs_for_goal("Edit draft, don't auto-save")
+    assert set(forbidden_verbs_for_goal("Edit without saving or closing")) >= {"save", "clos"}
+    assert "send" in forbidden_verbs_for_goal("Be sure not to send it")
+    # No false positives on "quite" / "closely"
+    assert forbidden_verbs_for_goal("Work without quite finishing") == ()
+    assert forbidden_verbs_for_goal("Inspect without closely editing") == ()
+    # Return blocked for non-send forbidden verbs too; Delete key blocked for never delete; menu path checked
+    assert ruled_out_by_goal("Never delete anything", verb="press_key", key="Return") is not None
+    assert ruled_out_by_goal("Never delete anything", verb="press_key", key="Delete") is not None
+    assert ruled_out_by_goal("Inspect without closing", verb="invoke_menu", menu_path=("File", "Close")) is not None
+
+
+def test_review1_real_browser_vault_titles_linux_ids_and_site_formats():
+    for title in (
+        "Password Manager - Google Chrome",
+        "Logins & Passwords — Mozilla Firefox",
+        "Passwords — Mozilla Firefox",
+        "All Items — 1Password - Google Chrome",
+        "My Vault — Bitwarden - Google Chrome",
+        "vault.bitwarden.com - Google Chrome",
+        "iCloud Passwords",
+    ):
+        assert is_vault_window("Chrome", title=title) is True, title
+    for app in (
+        "org.gnome.seahorse.Application",
+        "Passwords and Keys",
+        "org.kde.kwalletmanager5",
+        "kwalletmanager6",
+        "gnome-keyring-daemon",
+    ):
+        assert is_vault_app(app) is True, app
+
+    errors: list[str] = []
+    cfg = PrivacyConfig.from_config(
+        {
+            "private_apps": "Signal",
+            "private_sites": ["*.chase.com", ".mybank.org.", "bank.example:8443"],
+        },
+        errors,
+    )
+    assert errors == []
+    assert cfg.private_apps == ("signal",)
+    assert cfg.private_sites == ("chase.com", "mybank.org", "bank.example")
+    assert private_target_reason("Chrome", title="Checking - chase.com", config=cfg) == "private"
+    assert private_target_reason("Chrome", title="Portal - bank.example", config=cfg) == "private"
+
+    # Truncation past 64 entries records an explicit warning/error
+    many_errors: list[str] = []
+    PrivacyConfig.from_config({"private_apps": [f"app{i}" for i in range(70)]}, many_errors)
+    assert any("limit" in e.lower() for e in many_errors)
+
+
+@pytest.mark.asyncio
+async def test_review1_propose_refuses_vault_and_filters_options(tmp_path):
+    rig = _rig(tmp_path, [])
+    rig.driver.apps.append(AppRecord(pid=202, name="1Password", bundle_id="com.agilebits.onepassword"))
+    rig.driver.windows.append(
+        WindowRecord(window_id=2, pid=202, app_name="1Password", title="1Password Vault", z_index=2)
+    )
+    with pytest.raises(PrivateTargetRefused):
+        await rig.runner.propose("1Password")
+    name, opts = await rig.runner.propose("nonexistent-app")
+    assert name is None
+    assert "1Password" not in opts
+    assert "gedit" in opts
