@@ -10,9 +10,9 @@
 
 ---
 
-## Observe-only today
+## Observe-only by default (Watch)
 
-The shadow seam is strictly **observe-only**:
+Until you turn on [Help mode](#help-mode-skills-only), the shadow seam is strictly **observe-only**:
 
 - Prometheus sends decision requests asynchronously, records Instinct's reply in `telemetry.db`'s `hook_calls` table with `applied = 0`, and **never acts on the reply**.
 - Turns, model requests, tool calls, and security-gate verdicts are identical whether `pillars.shadow.enabled` is `true` or `false`.
@@ -80,7 +80,7 @@ Restart Prometheus so it spawns the shadow subprocess. `serve --local` verifies 
   - Prometheus sends **redacted, length-bounded** user goal text, bounded recent tool-output excerpts (`history`), bounded `tool_input_preview`, and bounded skill/tool catalog descriptions — **strictly over stdio to your local pillar subprocess only**.
   - Before any content leaves the daemon, Prometheus verifies that the pillar's startup `hello` frame declares `{"network": "loopback-only"}` (otherwise it logs a warning and keeps sending empty content) and passes every text field through the secret redactor (covering API tokens, PEM private keys, AWS keys, and bot tokens).
   - **Ephemeral sessions always suppress content**, even when `content: true` is configured.
-  - **`hook_calls` in `telemetry.db` is always content-free** — it records decision points, option ids, confidences, machine reason codes, latencies, and `applied = 0`, never user prompts or tool output text.
+  - **`hook_calls` in `telemetry.db` is always content-free** — it records decision points, option ids, confidences, machine reason codes, latencies, and `applied` (0, or 1 on a row whose skill pick Help mode showed), never user prompts or tool output text.
 
 ---
 
@@ -96,7 +96,7 @@ sqlite3 ~/.prometheus/telemetry.db \
    LIMIT 20;"
 ```
 
-Every row should show `applied = 0`. With `content: false`, `skill_surface`, `tool_surface`, and `pre_tool_guard` rows record abstains (empty input); once you opt into `content: true`, you will see real choices, confidences, and durations.
+In Watch mode every row shows `applied = 0`. With `content: false`, `skill_surface`, `tool_surface`, and `pre_tool_guard` rows record abstains (empty input); once you opt into `content: true`, you will see real choices, confidences, and durations.
 
 ---
 
@@ -135,8 +135,35 @@ If you are running **Prometheus `0.10.5`**, prefer keeping the model loaded in a
 
 ---
 
+## Help mode (skills only)
+
+Help mode lets Instinct's skill pick reach the model as a suggestion. It covers **skills only**: `tool_surface` and `pre_tool_guard` stay record-only, and `apply` refuses them.
+
+```yaml
+pillars:
+  shadow:
+    enabled: true
+    content: true                 # Help needs the pillar to read the message; without it nothing is shown
+    apply: [skill_surface]        # [] (the default) is Watch only
+    skill_min_confidence: 0.40    # a skill pick below this is not shown (0 to 1)
+```
+
+What happens on a turn you started yourself:
+
+- At the start of the turn Prometheus waits **at most 0.5 s** for the skill pick and for the record-only tool pick. A pick that is in sooner ends the wait sooner. Late, abstaining, failed, below `skill_min_confidence`, or made without your message: no suggestion, and the turn runs exactly as in Watch.
+- **A tool that already fits wins.** If the tool pick confidently names a tool this run already has, and is at least as sure as the skill pick (say `message` for "Send 'running late' to my Slack"), no skill is suggested. The tool pick itself is never shown.
+- A bot's own runs (routines, webhooks, hand-offs from another bot) get no suggestion: nobody typed that message. Chatting with a bot yourself does.
+- A skill is suggested only if the run may already use it: the `skill` tool is offered to this run, the skill is installed, and in a bot run it is one of the bot's skills.
+- The suggestion is text Prometheus writes itself, never the pillar's words: the skill's name and description, that a tool which does the job directly comes first, and how to load the skill. It rides on your message in the request only, for every round of that turn. It is never saved to the conversation, and the advertised tools and system prompt do not change (the prompt cache keeps them).
+- Every tool call the model then makes goes through the security gate and approvals as before.
+- The `hook_calls` row of a shown pick gets `applied = 1`; every other row stays `0`.
+
+Measured on the mini (Instinct 0.2.1 with the local 1.7B, the 9B serving, made-up tasks, 116 skills installed): a warm consult takes 15-18 ms inside the daemon (p90 18 ms), the first after the pillar starts about 0.4 s, and a cold start about 6 s, so the first turn after switching on usually gets no suggestion. On skills Instinct has not seen before it often picks the right one with low confidence (below 0.40 on 5 of 6 made-up skills); lower `skill_min_confidence` if your recorded picks say so.
+
+---
+
 ## Turning it off
 
 Set `pillars.shadow.enabled: false` (or remove the `pillars` block) in `~/.prometheus/prometheus.yaml` and restart Prometheus. Nothing is started and no new `hook_calls` rows are written.
 
-Or, once a `command` is configured, switch it from Beacon's Pillars settings (or `PUT /api/pillars/instinct`, owner only) with no restart: **Off** or **Watch only**, and whether it can read your messages (`content`). The change applies from the next message; a reply already running finishes as it started. Only `pillars.shadow.enabled` and `pillars.shadow.content` are written to the config file, with its comments kept. The command line is never shown or changed there: it stays a config-file setting.
+Or, once a `command` is configured, switch it from Beacon's Pillars settings (or `PUT /api/pillars/instinct`, owner only) with no restart: **Off**, **Watch only** or **Help**, and whether it can read your messages (`content`). The change applies from the next message; a reply already running finishes as it started. Only `pillars.shadow.enabled`, `pillars.shadow.apply` (Help writes `[skill_surface]`, Watch writes `[]` when leaving Help) and `pillars.shadow.content` are written to the config file, with its comments kept. A file that writes `apply` as a block list cannot be edited this way, and the change is refused (`409 not_saved`). The command line is never shown or changed there: it stays a config-file setting.

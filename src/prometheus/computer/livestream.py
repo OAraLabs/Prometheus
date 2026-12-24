@@ -426,6 +426,7 @@ class ComputerLiveStream:
         capture: Any = None,
         capture_app_names: Any = (),
         thumbnail_skip: str | None = None,
+        privacy: Any = None,
     ) -> None:
         seq = self._next_seq(task.task_id)
         executed = status in ("executed", "in_flight_at_stop")
@@ -449,7 +450,7 @@ class ComputerLiveStream:
             thumbnail, thumbnail_skip_reason = "skipped", thumbnail_skip
         elif capture is not None:
             skip, image = decide_capture(
-                capture, app_names=capture_app_names)
+                capture, app_names=capture_app_names, privacy=privacy)
             if skip is not None or image is None:
                 # The two are set together by decide_capture; naming both
                 # keeps the contract visible to the type checker rather than

@@ -419,6 +419,7 @@ class CuaDriverAdapter:
             window_id=window_id,
             snapshot_id=snapshot_id,
             elements=elements,
+            window_title=str(getattr(out, "window_title", "") or ""),
             unusable_reason=unusable,
             degraded=degraded,
             degraded_reason=degraded_reason,
@@ -701,6 +702,7 @@ def _window_capture(out: Any, target: str, app: str, pid: int,
         # app_name makes the identity gate skip as window_changed, which
         # is the fail-closed answer, not the caller's claim.
         app_name=_opt_str(getattr(out, "app_name", None)),
+        window_title=str(getattr(out, "window_title", "") or ""),
         # The WHOLE walk's roles, tokenless included — see the docstring.
         roles=tuple(str(getattr(e, "role", "") or "") for e in raw),
         unnamed_text_fields=sum(

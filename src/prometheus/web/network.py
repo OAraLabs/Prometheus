@@ -234,11 +234,14 @@ def _wanted(document: Mapping[str, Any], mode: str, current_bind: str) -> dict[t
 
 
 def _literal(value: Any) -> str:
-    """A YAML literal for *value*: true/false, a bare integer, or a double-quoted, escaped string."""
+    """A YAML literal for *value*: true/false, a bare integer, a double-quoted, escaped string, or a one-line
+    flow list of such strings (``["a", "b"]``)."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+        return "[" + ", ".join(json.dumps(v) for v in value) + "]"
     return json.dumps(str(value))  # ASCII: a raw line separator would break every later edit of the file
 
 
