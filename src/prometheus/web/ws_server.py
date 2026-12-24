@@ -1595,6 +1595,9 @@ class WebSocketBridge:
         caps.append("approval_critical")
         # GET /api/sessions/{id}/toolsets (web/toolsets_routes.py): which tool groups a chat's next run is offered.
         caps.append("toolsets")
+        # Bot routine wake catch-up (missed_policy/missed_window_hours) and run telemetry (runs_summary/local_queue/recent_runs).
+        caps.append("bot_wake_catchup")
+        caps.append("bot_run_summaries")
         # GET /api/pillars, PUT /api/pillars/{id} (web/pillars_routes.py): always served; a pillar with no program
         # configured is listed as not_set_up so the client can say how to set it up.
         caps.append("pillars")
@@ -2365,6 +2368,8 @@ class WebSocketBridge:
                         if self.bot_session_runner is None:
                             raise RuntimeError("bot session guard is not wired; refusing unguarded bot turn")
 
+                        # The bot session runner marks this turn interactive on the local model when the
+                        # bot's model is local (a bot chat on a cloud model does not hold back local bots).
                         async def _run_guarded_bot(
                             bot_ctx: Any,
                             usage_acc: dict[str, Any] | None = None,
@@ -2401,11 +2406,20 @@ class WebSocketBridge:
                                 raise
                             return "", None
 
-                    return await self._run_agent_locked(
-                        session_id, session, mode=mode, tool_choice=tool_choice,
-                        raise_on_error=raise_on_error, msg_id=msg_id,
-                        progress=progress, operator=operator, origin=origin,
+                    from contextlib import nullcontext
+
+                    local_gate = getattr(self, "local_inference_gate", None)
+                    gate_cm = (
+                        local_gate.interactive()
+                        if local_gate is not None and hasattr(local_gate, "interactive")
+                        else nullcontext()
                     )
+                    async with gate_cm:
+                        return await self._run_agent_locked(
+                            session_id, session, mode=mode, tool_choice=tool_choice,
+                            raise_on_error=raise_on_error, msg_id=msg_id,
+                            progress=progress, operator=operator, origin=origin,
+                        )
                 finally:
                     COMPACTION_REPORTER.reset(reporter)
         finally:

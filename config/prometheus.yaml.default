@@ -2086,3 +2086,8 @@ bots:
   # Extra wall-clock budget (seconds) granted to unattended internal bots with
   # `approval_mode: ask` while suspended waiting for owner approval.
   unattended_approval_timeout_seconds: 1800
+  # Unattended bot runs on a local model run this many at a time (1-4) and give
+  # way to your chats. Time queued or yielding is not part of the run timeout;
+  # local_queue_timeout_seconds caps it (minimum 60).
+  max_concurrent_local_background: 1
+  local_queue_timeout_seconds: 7200

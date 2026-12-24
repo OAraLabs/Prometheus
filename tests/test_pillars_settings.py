@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -228,11 +229,11 @@ def _hook(conn, *, point, outcome="ok", choice=None, ms=10.0, turn="t1", pillar=
     )
 
 
-def _call(conn, *, tool, turn, call_input=None):
+def _call(conn, *, tool, turn, call_input=None, age_days=0.0):
     conn.execute(
         "INSERT INTO tool_calls (id, timestamp, model, tool_name, success, turn_id, parsed_tool_call) "
         "VALUES (?, ?, 'm', ?, 1, ?, ?)",
-        (f"{tool}-{turn}-{time.monotonic_ns()}", time.time(), tool, turn,
+        (f"{tool}-{turn}-{time.monotonic_ns()}", time.time() - age_days * 86400, tool, turn,
          json.dumps({"name": tool, "input": call_input or {}})),
     )
 
@@ -299,6 +300,27 @@ def test_stats_count_picks_and_uses_joined_on_turn_id(tmp_path: Path):
     text = json.dumps(stats)
     for name in ("docx", "pdf", "web_fetch", "image_generate", "bash", "skill:", "tool:"):
         assert name not in text, "counts only: no skill or tool names"
+
+
+def test_uses_read_only_the_windows_tool_calls(tmp_path: Path):
+    """A call stamped before the window (plus its hour of slack) is not read, even on a pick's own turn id."""
+    db = tmp_path / "telemetry.db"
+    _stats_db(db)
+    conn = sqlite3.connect(db)
+    _hook(conn, point="tool_surface", choice="tool:web_fetch", turn="old", age_days=6.9)
+    _call(conn, tool="web_fetch", turn="old", age_days=7.1)
+    _hook(conn, point="skill_surface", choice="skill:docx", turn="old", age_days=6.9)
+    _call(conn, tool="skill", turn="old", call_input={"name": "docx"}, age_days=7.1)
+    _hook(conn, point="tool_surface", choice="tool:web_fetch", turn="edge", age_days=6.99)
+    _call(conn, tool="web_fetch", turn="edge", age_days=7.01)  # 14 minutes before the window: within the slack
+    _hook(conn, point="skill_surface", choice="skill:pdf", turn="edge", age_days=6.99)
+    _call(conn, tool="skill", turn="edge", call_input={"name": "PDF"}, age_days=7.01)
+    conn.commit()
+    conn.close()
+    stats = read_stats(db, "instinct")
+    assert stats is not None
+    assert stats["tools"] == {"decisions": 2, "picked": 2, "used": 1}
+    assert stats["skills"] == {"decisions": 2, "picked": 2, "used": 1}
 
 
 def test_a_point_never_consulted_is_null_and_telemetry_off_means_zero_uses(tmp_path: Path):
@@ -630,6 +652,32 @@ def test_the_process_phase_and_hello_facts_are_reported_and_kept(tmp_path, monke
     w.slot.seam.transport.phase = "idle"
     item = w.get().json()["pillars"][0]
     assert item["state"] == "idle" and item["version"] == "0.2.1" and item["local_only"] is True
+
+
+def test_the_model_is_read_from_a_real_hello_frame(tmp_path):
+    """The hello Instinct 0.2.1 sends: ``backend.name`` is its decision backend, ``backend.version`` the model."""
+    from prometheus.pillars.shadow import SubprocessTransport, _backend_id, _hello_model
+
+    revision = "e386b6e59c26"
+    model = "example/pillar-model-1.7B"
+    hello = {"hello": True, "package": "instinct", "version": "0.2.1", "network": "loopback-only",
+             "backend": {"name": "instinct.nemotron.skill", "version": f"{model}@{revision}"}}
+    script = ("import json, sys\n"
+              f"print(json.dumps({hello!r}), flush=True)\n"
+              "for line in sys.stdin:\n"
+              "    print(json.dumps({'id': json.loads(line)['id'], 'decision': {'abstain': True}}), flush=True)\n")
+    tp = SubprocessTransport([sys.executable, "-c", script], startup_timeout_s=30.0)
+    try:
+        assert tp.consult({"point": "tool_surface", "options": []}, 5.0) == {"abstain": True}
+        assert (tp.hello_version, tp.hello_model, tp.hello_network) == ("0.2.1", model, "loopback-only")
+    finally:
+        tp.close()
+    # hook_calls keeps the revision, so a week of rows can be told apart by model.
+    assert _backend_id(f"{model}@{revision}") == f"{model}@{revision}"
+    # A backend that names its model itself, and free text, which still never passes.
+    assert _hello_model({"name": "example/pillar-model", "version": "1.2"}) == "example/pillar-model"
+    assert _hello_model({"name": "a b", "version": "owner said hi/there @ noon"}) is None
+    assert _backend_id("someone@example.com") is None
 
 
 def test_stats_reach_the_view(tmp_path, monkeypatch):

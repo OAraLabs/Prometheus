@@ -399,7 +399,12 @@ def detect_power_widening(
         else:
             if not prev.enabled and r.enabled:
                 reasons.append(f"routine enabled: {r.id!r}")
-            elif r.enabled and (r.schedule != prev.schedule or r.prompt != prev.prompt):
+            elif r.enabled and (
+                r.schedule != prev.schedule
+                or r.prompt != prev.prompt
+                or (prev.missed_policy != "run_once" and r.missed_policy == "run_once")
+                or (r.missed_policy == "run_once" and r.missed_window_hours > prev.missed_window_hours)
+            ):
                 reasons.append(f"enabled routine modified: {r.id!r}")
 
     added_delegates = set(new.delegates_to) - set(old.delegates_to)
@@ -556,6 +561,28 @@ def _prepare_bot_paths_and_soul(
     return resolved_ws, "SOUL.md", soul_clean + "\n"
 
 
+_ROUTINE_MISSED_KEYS: tuple[str, ...] = ("missed_policy", "missed_window_hours")
+
+
+def _keep_routine_missed_settings(existing: BotManifest, routines: list[Any]) -> list[Any]:
+    """A routine edit that leaves out ``missed_policy`` / ``missed_window_hours`` (absent or null) keeps
+    that routine's current values instead of silently resetting them to the defaults."""
+    current = {r.id: r for r in existing.routines}
+    out: list[Any] = []
+    for item in routines:
+        if isinstance(item, Mapping):
+            rid = item.get("id")
+            prev = current.get(rid.strip()) if isinstance(rid, str) else None
+            if prev is not None and any(item.get(k) is None for k in _ROUTINE_MISSED_KEYS):
+                merged = dict(item)
+                for k in _ROUTINE_MISSED_KEYS:
+                    if merged.get(k) is None:
+                        merged[k] = getattr(prev, k)
+                item = merged
+        out.append(item)
+    return out
+
+
 def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> dict[str, Any]:
     """Build a complete manifest mapping from *existing* overlaid with *payload*."""
     base: dict[str, Any] = {
@@ -600,6 +627,8 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
                 "schedule": r.schedule,
                 "prompt": r.prompt,
                 "enabled": r.enabled,
+                "missed_policy": r.missed_policy,
+                "missed_window_hours": r.missed_window_hours,
             }
             for r in existing.routines
         ],
@@ -613,6 +642,8 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
             raise BotManifestError(f"unknown key in bot update payload: {key!r}")
         if key == "id" and value != existing.id:
             raise BotManifestError("bot id cannot be changed on update")
+        if key == "routines" and isinstance(value, list):
+            value = _keep_routine_missed_settings(existing, value)
         base[key] = value
     return base
 

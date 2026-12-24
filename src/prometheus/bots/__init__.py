@@ -26,6 +26,13 @@ from prometheus.bots.crud import (
     set_bot_enabled,
     update_bot,
 )
+from prometheus.bots.local_queue import (
+    DEFAULT_MAX_CONCURRENT_LOCAL_BG,
+    LocalInferenceGate,
+    get_local_inference_gate,
+    is_local_bot_backend,
+    reset_local_inference_gate,
+)
 from prometheus.bots.manifest import (
     INTERNET_FACING_ALLOWED_PROFILES,
     INTERNET_FACING_SAFE_TOOLS,
@@ -93,9 +100,11 @@ __all__ = [
     "BotTriggerSpec",
     "BotTurnExecution",
     "BotTurnResult",
+    "DEFAULT_MAX_CONCURRENT_LOCAL_BG",
     "INTERNET_FACING_ALLOWED_PROFILES",
     "INTERNET_FACING_SAFE_TOOLS",
     "KNOWN_MANIFEST_KEYS",
+    "LocalInferenceGate",
     "assert_no_bot_to_bot_message",
     "assert_provider_matches_manifest",
     "assert_provider_unattended_eligible",
@@ -106,6 +115,9 @@ __all__ = [
     "create_bot",
     "default_spend_ledger_path",
     "delete_bot",
+    "get_local_inference_gate",
+    "is_local_bot_backend",
+    "reset_local_inference_gate",
     "detect_power_widening",
     "format_trigger_prompt",
     "load_bot_manifest",
