@@ -2696,7 +2696,9 @@ async def _run_loop(
         )
 
     # PILLARS HELP MODE (pillars.shadow.apply, pillars/help.py): only on a turn a
-    # person started, whose message the pillar may read. Anything else (apply
+    # person started, whose message the pillar may read, in a run that has the
+    # skill tool. A bot's routine, webhook or hand-off is unattended: its prompt
+    # is stored as a user message, but nobody typed it. Anything else (apply
     # empty, watch) leaves _help_anchor None: no future, no wait, no change.
     _help_anchor: Any = None
     _help_pending: dict[str, Any] = {}
@@ -2708,13 +2710,15 @@ async def _run_loop(
         _shadow_seam is not None
         and callable(getattr(_shadow_seam, "applies", None))
         and not ephemeral
+        and "skill" in _sh_tool_names
         and bool(getattr(_shadow_seam, "sends_content", lambda: False)())
         and _shadow_seam.applies("skill_surface")
     ):
         try:
+            from prometheus.engine.tool_context import is_unattended_run as _help_unattended
             from prometheus.pillars import help as _help_mod
 
-            _help_anchor = _help_mod.turn_anchor(messages)
+            _help_anchor = None if _help_unattended() else _help_mod.turn_anchor(messages)
         except Exception:  # noqa: BLE001 - a help bug must never touch the turn
             log.warning("pillars.help: could not read the turn's message", exc_info=True)
             _help_anchor = None

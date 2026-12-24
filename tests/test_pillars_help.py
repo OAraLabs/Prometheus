@@ -6,8 +6,10 @@ THE RULES PINNED HERE
   stay record-only. ``skill_min_confidence`` (default 0.40) is the floor.
 * At turn start the loop waits at most ``HELP_WAIT_S`` for the picks. Late, abstaining, failed, below the floor, or
   made without the message: no suggestion, and the requests are byte-identical to watch.
-* A tool that already fits wins: when the (record-only) tool pick confidently names a tool this run has, no skill
-  is suggested ("Send 'running late' to my Slack" must still use the message tool). The tool pick is never shown.
+* A tool that already fits wins: when the (record-only) tool pick confidently names a tool this run has, and is at
+  least as sure as the skill pick, no skill is suggested ("Send 'running late' to my Slack" must still use the
+  message tool). The tool pick is never shown.
+* A bot's unattended run (routine, webhook, hand-off) gets no suggestion.
 * A suggestion is request-only text on the turn's own message: the skill's name and description. The advertised
   tools and the system prompt do not change; history does not carry it.
 * A skill is shown only if the run already allows it: the skill tool advertised, the skill known, and in a bot
@@ -426,6 +428,44 @@ def test_running_late_to_slack_still_gets_its_tool(tmp_path):
     rows = _wait_rows(db, lambda r: len(r) >= 2)
     assert {r["decision_point"]: r["applied"] for r in rows} == {"skill_surface": 0, "tool_surface": 0}
     assert {r["decision_point"]: r["choice"] for r in rows}["tool_surface"] == "tool:calendar_add"
+
+
+def test_a_surer_skill_pick_is_shown_next_to_a_less_sure_tool(tmp_path):
+    """An Excalidraw diagram: the skill at 0.96, a tool this run has at 0.94. A tie goes to the tool."""
+    sk = _skill()
+    for skill_conf, tool_conf, shown in ((0.96, 0.94, 1), (0.94, 0.94, 0), (0.90, 0.94, 0)):
+        db = tmp_path / f"{skill_conf}-{tool_conf}.db"
+        seam = _seam(db, _PickTransport({"skill_surface": {"choice": f"skill:{sk.name}", "confidence": skill_conf},
+                                         "tool_surface": {"choice": "tool:calendar_add", "confidence": tool_conf}}))
+        try:
+            prov, _ = _run(seam)
+        finally:
+            seam.close()
+        assert len(_tail_texts(prov.requests[0])) == shown, (skill_conf, tool_conf)
+
+
+@pytest.mark.parametrize("unattended", [True, False])
+def test_a_bots_own_run_gets_no_suggestion_but_a_chat_with_it_does(tmp_path, unattended):
+    """A routine's prompt is stored as a user message (``bots/runner.py``), but nobody typed it."""
+    from prometheus.engine.tool_context import bot_budget_meter_context, bot_run_context
+
+    class _Meter:
+        def wrap_provider(self, provider: Any) -> Any:
+            return provider
+
+    sk = _skill()
+    db = tmp_path / "t.db"
+    seam = _seam(db, _PickTransport({"skill_surface": {"choice": f"skill:{sk.name}", "confidence": 0.9}}))
+    try:
+        with (bot_run_context("bot-a", unattended=unattended, allowed_skills=[sk.name]),
+              bot_budget_meter_context(_Meter())):
+            prov, _ = _run(seam)
+    finally:
+        seam.close()
+    assert len(_tail_texts(prov.requests[0])) == (0 if unattended else 1)
+    rows = _wait_rows(db, lambda r: len(r) >= 2)
+    assert rows, "the picks are recorded either way"
+    assert any(r["applied"] for r in rows) is not unattended
 
 
 def test_the_configured_floor_decides(tmp_path):

@@ -13,10 +13,12 @@ How a turn uses it (``engine/agent_loop.py``, at turn start):
    made without the message, or below ``pillars.shadow.skill_min_confidence``
    (default 0.40) means no suggestion: the turn carries on as in watch mode.
 3. **A tool that already fits wins.** When the tool pick confidently names a
-   tool this run already has, no skill is suggested: on the 9B a skill hint
-   next to a fitting tool made it wander ("Send 'running late' to my Slack"
-   loaded the slack skill and never sent). The tool pick is never shown; it
-   can only hold a skill suggestion back. tool_surface stays record-only.
+   tool this run already has, and is at least as sure as the skill pick, no
+   skill is suggested: on the 9B a skill hint next to a fitting tool made it
+   wander ("Send 'running late' to my Slack" loaded the slack skill and never
+   sent). A surer skill pick is still shown (an Excalidraw diagram: the skill
+   at 0.96, image_generate at 0.94). The tool pick is never shown; it can only
+   hold a skill suggestion back. tool_surface stays record-only.
 4. A pick is shown only if the run already allows it (:func:`allowed_skill`):
    the run advertises the ``skill`` tool (its profile and session allow it),
    the skill exists, and in a bot run it is one of the bot's skills.
@@ -183,11 +185,13 @@ def suggestions(
     names = tuple(advertised)
     if tool_pick_expected and POINT_TOOL_SURFACE not in picks:
         return out
-    tool = picked_name(picks.get(POINT_TOOL_SURFACE), POINT_TOOL_SURFACE, min_confidence=TOOL_FITS_MIN_CONFIDENCE)
-    if tool and tool in names:
-        return out
     skill_pick = picks.get(POINT_SKILL_SURFACE)
     name = picked_name(skill_pick, POINT_SKILL_SURFACE, min_confidence=min_confidence)
+    tool_pick = picks.get(POINT_TOOL_SURFACE)
+    tool = picked_name(tool_pick, POINT_TOOL_SURFACE, min_confidence=TOOL_FITS_MIN_CONFIDENCE)
+    if (tool and tool in names and tool_pick is not None and skill_pick is not None
+            and (tool_pick.confidence or 0.0) >= (skill_pick.confidence or 0.0)):
+        return out  # the tool fits at least as well; a surer skill pick is still shown
     if name and skill_registry is not None and skill_pick is not None:
         skill = allowed_skill(name, advertised=names, registry=skill_registry)
         if skill is not None:
@@ -205,7 +209,8 @@ def turn_anchor(messages: list[Any]) -> Any | None:
 
     It must be the last message when the turn starts: the owner's own words (provenance
     ``user``), with text, and no tool results in it. A turn started by a task, a cron job
-    or a group member gets no suggestion.
+    or a group member gets no suggestion; nor does a bot's unattended run (the loop checks
+    that, since a routine's prompt carries provenance ``user``).
     """
     from prometheus.engine.messages import ImageBlock, TextBlock
 

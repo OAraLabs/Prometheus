@@ -151,7 +151,8 @@ pillars:
 What happens on a turn you started yourself:
 
 - At the start of the turn Prometheus waits **at most 0.5 s** for the skill pick and for the record-only tool pick. A pick that is in sooner ends the wait sooner. Late, abstaining, failed, below `skill_min_confidence`, or made without your message: no suggestion, and the turn runs exactly as in Watch.
-- **A tool that already fits wins.** If the tool pick confidently names a tool this run already has (say `message` for "Send 'running late' to my Slack"), no skill is suggested. The tool pick itself is never shown.
+- **A tool that already fits wins.** If the tool pick confidently names a tool this run already has, and is at least as sure as the skill pick (say `message` for "Send 'running late' to my Slack"), no skill is suggested. The tool pick itself is never shown.
+- A bot's own runs (routines, webhooks, hand-offs from another bot) get no suggestion: nobody typed that message. Chatting with a bot yourself does.
 - A skill is suggested only if the run may already use it: the `skill` tool is offered to this run, the skill is installed, and in a bot run it is one of the bot's skills.
 - The suggestion is text Prometheus writes itself, never the pillar's words: the skill's name and description, that a tool which does the job directly comes first, and how to load the skill. It rides on your message in the request only, for every round of that turn. It is never saved to the conversation, and the advertised tools and system prompt do not change (the prompt cache keeps them).
 - Every tool call the model then makes goes through the security gate and approvals as before.
