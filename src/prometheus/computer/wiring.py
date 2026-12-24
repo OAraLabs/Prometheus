@@ -35,6 +35,7 @@ class ComputerWiring:
     integration: ComputerIntegration
     channel: Any = None
     runner: Any = None
+    watches: Any = None
     config_errors: list[str] = field(default_factory=list)
 
     @property
@@ -83,7 +84,9 @@ class ComputerWiring:
         return bus
 
     def close(self) -> None:
-        """Daemon shutdown: stop every task, then the runtime."""
+        """Daemon shutdown: stop every watch and task, then the runtime."""
+        if self.watches is not None:
+            self.watches.close()
         if self.runner is not None:
             for task in self.runner.running():
                 self.runner.stop(task.task_id)
@@ -136,6 +139,7 @@ def wire_computer_use(
     from prometheus.computer.approvals import ComputerApprovalChannel
     from prometheus.computer.door import PersonCheck
     from prometheus.computer.task import ComputerTaskRunner, TaskLimits
+    from prometheus.computer.watch import WatchManager
 
     block = (config or {}).get("computer_use") or {}
     errors: list[str] = []
@@ -150,8 +154,11 @@ def wire_computer_use(
     runner = ComputerTaskRunner(integration=integration, gate=gate,
                                 channel=channel, people=people, limits=limits,
                                 aliases=aliases)
+    watches = WatchManager(runner)
+    setattr(runner, "watches", watches)
     wiring.channel = channel
     wiring.runner = runner
+    wiring.watches = watches
     wiring.config_errors = errors
     for err in errors:
         logger.warning("computer_use config: %s", err)

@@ -7436,6 +7436,89 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "no such task"})
         return {"task_id": task_id, "stopped": runner.stop(task_id)}
 
+    def _watch_manager(runner: Any):
+        mgr = getattr(runner, "watches", None)
+        if mgr is None:
+            from prometheus.computer.watch import WatchManager
+
+            mgr = WatchManager(runner)
+            runner.watches = mgr
+        return mgr
+
+    @app.post("/api/computer/watches", status_code=202)
+    async def computer_watch_start(request: Request):
+        """Start a passive read-only watch on a session's bound window."""
+        if (refusal := paused_response(request)) is not None:
+            return refusal
+        runner, err = _door_runner()
+        if err is not None:
+            return err
+        by, err = _door_person(request, runner)
+        if err is not None:
+            return err
+        body = await _door_body(request)
+        session_id = str(body.get("session_id") or "").strip()
+        if not session_id:
+            return JSONResponse(status_code=400, content={"error": "session_id is required"})
+        if not _access.admit(_scope(request), session_id):
+            return _unknown_session()
+        for key in ("shows", "gone"):
+            if body.get(key) is not None and not isinstance(body.get(key), str):
+                return JSONResponse(status_code=400, content={"error": f"{key} must be a string"})
+        progress = body.get("progress", False)
+        if not isinstance(progress, bool):
+            return JSONResponse(status_code=400, content={"error": "progress must be a boolean"})
+        from prometheus.computer.door import DoorRefused
+        from prometheus.computer.watch import DEFAULT_POLL_INTERVAL_S, MAX_DURATION_S, WatchSpec
+
+        poll_s = body.get("poll_interval_s", DEFAULT_POLL_INTERVAL_S)
+        dur_s = body.get("max_duration_s", MAX_DURATION_S)
+        if isinstance(poll_s, bool) or not isinstance(poll_s, (int, float)):
+            return JSONResponse(status_code=400, content={"error": "poll_interval_s must be a number"})
+        if isinstance(dur_s, bool) or not isinstance(dur_s, (int, float)):
+            return JSONResponse(status_code=400, content={"error": "max_duration_s must be a number"})
+        try:
+            watch = await _watch_manager(runner).start(
+                WatchSpec(
+                    session_id=session_id,
+                    shows=body.get("shows"),
+                    gone=body.get("gone"),
+                    progress=progress,
+                    poll_interval_s=float(poll_s),
+                    max_duration_s=float(dur_s),
+                ),
+                by=by,
+            )
+        except DoorRefused as exc:
+            return _door_refusal(exc)
+        return JSONResponse(status_code=202, content=watch.as_dict())
+
+    @app.get("/api/computer/watches")
+    async def computer_watch_list(request: Request, session_id: str | None = None):
+        runner, err = _door_runner()
+        if err is not None:
+            return err
+        by, err = _door_person(request, runner)
+        if err is not None:
+            return err
+        del by
+        scope = _scope(request)
+        watches = _watch_manager(runner).list(session_id)
+        return {
+            "watches": [w.as_dict() for w in watches if _access.owns(scope, w.session_id)],
+        }
+
+    @app.delete("/api/computer/watches/{watch_id}")
+    async def computer_watch_cancel(watch_id: str):
+        """Never refused to any authenticated caller: cancelling only stops observing."""
+        runner, err = _door_runner()
+        if err is not None:
+            return err
+        mgr = _watch_manager(runner)
+        if mgr.get(watch_id) is None:
+            return JSONResponse(status_code=404, content={"error": "no such watch"})
+        return {"watch_id": watch_id, "cancelled": mgr.cancel(watch_id)}
+
     @app.put("/api/devices/{device_id}/computer")
     async def computer_device_mark(device_id: str, request: Request):
         """Mark a device for computer use, or remove a mark.

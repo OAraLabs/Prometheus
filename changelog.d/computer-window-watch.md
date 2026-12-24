@@ -1,0 +1,1 @@
+- **Passive read-only Window Watch (`computer/watch.py`):** added read-only `WatchManager` and person-only `/api/computer/watches` endpoints (`shows`, `gone`, or `progress` on a bound window) with 2-poll flicker debounce, password-oracle and vault floors, and `computer_watch_update` SignalBus events.

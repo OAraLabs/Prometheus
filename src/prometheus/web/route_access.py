@@ -100,8 +100,9 @@ SCOPED_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/speech/event"),                           # wake / PTT envelopes; origin from the credential
     ("POST", "/api/speech/speak"),
     ("GET", "/api/sessions/{session_id}/speech"),
-    # the one desktop route open to every valid token: a stop can only end a task
+    # desktop stop/cancel routes open to every valid token: can only end observation/action
     ("POST", "/api/computer/tasks/{task_id}/stop"),
+    ("DELETE", "/api/computer/watches/{watch_id}"),
     # the tool calls of its own sessions: seen and denied. The approve route is listed for a desktop prompt, which
     # a device a person marked answers (the door's rule); the handler refuses a scoped device any other approval.
     ("GET", "/api/approvals"),
@@ -119,6 +120,8 @@ MARKED_DEVICE_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/computer/apps"),
     ("POST", "/api/computer/tasks"),
     ("GET", "/api/computer/tasks/{task_id}"),
+    ("POST", "/api/computer/watches"),
+    ("GET", "/api/computer/watches"),
     ("GET", "/api/sessions/{session_id}/computer"),
     ("PUT", "/api/sessions/{session_id}/computer"),
     ("DELETE", "/api/sessions/{session_id}/computer"),
