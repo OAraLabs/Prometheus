@@ -761,7 +761,10 @@ class BotFolderWatchScheduler:
                 return True
             return True
         if reason == "timed_out":
-            snap = self.runner._effective_local_gate(cfg).snapshot()
+            try:
+                snap = self.runner._effective_local_gate(cfg).snapshot()
+            except Exception:  # noqa: BLE001
+                return True
             return snap["interactive_active"] == 0 and snap["background_active"] < snap["max_concurrent_bg"]
         return True
 
