@@ -430,6 +430,35 @@ def test_running_late_to_slack_still_gets_its_tool(tmp_path):
     assert {r["decision_point"]: r["choice"] for r in rows}["tool_surface"] == "tool:calendar_add"
 
 
+@pytest.mark.parametrize("author", ["paperclip", "scoped-device"])
+def test_a_caller_that_is_not_the_owner_gets_no_anchor(author):
+    """Paperclip's heartbeat and a scoped device are stored as provenance user, but the owner did not type them."""
+    from prometheus.engine.messages import NOT_THE_OWNER
+
+    assert author in NOT_THE_OWNER
+    theirs = ConversationMessage(role="user", content=[TextBlock(text="plan my week please")], author=author)
+    assert theirs.provenance == "user"
+    assert help_mode.turn_anchor([theirs]) is None
+    mine = ConversationMessage(role="user", content=[TextBlock(text="plan my week please")])
+    assert help_mode.turn_anchor([mine]) is mine
+
+
+def test_a_paperclip_turn_is_byte_identical_to_watch(tmp_path):
+    """The loop path: a confident, allowed pick on a turn the Paperclip gateway ran is never shown."""
+    sk = _skill()
+    theirs = ConversationMessage(role="user", content=[TextBlock(text="plan my week please")], author="paperclip")
+    prov_off, _ = _run(None, message=theirs.model_copy())
+    db = tmp_path / "t.db"
+    seam = _seam(db, _PickTransport({"skill_surface": {"choice": f"skill:{sk.name}", "confidence": 0.9}}))
+    try:
+        prov_on, _ = _run(seam, message=theirs.model_copy())
+    finally:
+        seam.close()
+    assert _requests_bytes(prov_on) == _requests_bytes(prov_off)
+    rows = _wait_rows(db, lambda r: len(r) >= 1)
+    assert rows and not any(r["applied"] for r in rows), "recorded, never applied"
+
+
 def test_a_surer_skill_pick_is_shown_next_to_a_less_sure_tool(tmp_path):
     """An Excalidraw diagram: the skill at 0.96, a tool this run has at 0.94. A tie goes to the tool."""
     sk = _skill()

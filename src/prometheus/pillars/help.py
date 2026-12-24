@@ -209,15 +209,19 @@ def turn_anchor(messages: list[Any]) -> Any | None:
 
     It must be the last message when the turn starts: the owner's own words (provenance
     ``user``), with text, and no tool results in it. A turn started by a task, a cron job
-    or a group member gets no suggestion; nor does a bot's unattended run (the loop checks
-    that, since a routine's prompt carries provenance ``user``).
+    or a group member gets no suggestion; nor does a caller that is not the owner though
+    its message is stored as ``user`` (``engine.messages.NOT_THE_OWNER``: a scoped device,
+    the Paperclip gateway, whose prompt carries an outside tracker's text), nor a bot's
+    unattended run (the loop checks that, since a routine's prompt carries provenance ``user``).
     """
-    from prometheus.engine.messages import ImageBlock, TextBlock
+    from prometheus.engine.messages import NOT_THE_OWNER, ImageBlock, TextBlock
 
     if not messages:
         return None
     last = messages[-1]
     if getattr(last, "role", None) != "user" or getattr(last, "provenance", "user") != "user":
+        return None
+    if getattr(last, "author", None) in NOT_THE_OWNER:
         return None
     content = list(getattr(last, "content", None) or [])
     if not content or any(not isinstance(b, (TextBlock, ImageBlock)) for b in content):
