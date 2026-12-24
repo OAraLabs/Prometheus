@@ -15,7 +15,9 @@ Two local-first primitives for Prometheus bots:
    until two polls see a file unchanged, skips hidden/temp files and symlinks,
    runs one run at a time per folder (later files go together in the next),
    coalesces bursts under ``cooldown_seconds`` and backs off when a bot keeps
-   starting itself by saving into its own folder, honors Pause Everything
+   starting itself by saving into its own folder, keeps the files of a run
+   that never started (paused, over budget, local model busy) for the next
+   run, honors Pause Everything
    (files that appear in a poll gap containing a pause or resume are skipped),
    and delivers filenames inside an explicit per-event nonce untrusted-data
    delimiter block. Decisions use what the watcher saw, never file dates.
@@ -40,6 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from prometheus.bots.local_queue import LocalModelQueueTimeout
 from prometheus.bots.manifest import BotManifest, BotWatchFolderSpec
 from prometheus.bots.runner import BotRunner, _last_resumed_at
 from prometheus.bots.runtime import BotBudgetExceededError
@@ -472,6 +475,11 @@ class _WatchState:
     last_fired_at: float | None = None
     # Consecutive runs started only by files from the run before; each one doubles the cooldown.
     self_streak: int = 0
+    # Consecutive runs that never started, and why the last one did not ("paused",
+    # "budget_exceeded" or "timed_out"). Each doubles the cooldown, so an over-budget bot does not
+    # retry every minute, until the reason has gone or a run begins.
+    unstarted_streak: int = 0
+    unstarted_reason: str | None = None
 
 
 @dataclass
@@ -493,9 +501,31 @@ class _FolderState:
         return any(not t.done() for t in self.inflight)
 
 
+@dataclass
+class _Run:
+    """One folder run, from dispatch until it ends: what it took, to put back if it never starts."""
+
+    key: tuple[str, str, str]
+    state: _WatchState
+    # The files sent, as (size, mtime_ns), and which of them had appeared during a run.
+    files: dict[str, tuple[int, int]]
+    during_run: set[str]
+    # The entry's self_streak before this dispatch raised it.
+    prev_self_streak: int
+    began: bool = False
+
+
 def _all_files(watch: BotWatchFolderSpec) -> BotWatchFolderSpec:
     """The same folder with every file matched, to see what a run wrote whatever the entry's glob."""
     return dataclasses.replace(watch, glob="*")
+
+
+def _wait_seconds(watch: BotWatchFolderSpec, doublings: int) -> float:
+    """The cooldown doubled *doublings* times, up to a day (or the cooldown, if longer)."""
+    return min(
+        float(watch.cooldown_seconds) * (2 ** max(0, doublings)),
+        float(max(watch.cooldown_seconds, MAX_SELF_TRIGGER_BACKOFF_SECONDS)),
+    )
 
 
 class BotFolderWatchScheduler:
@@ -528,6 +558,7 @@ class BotFolderWatchScheduler:
         self._tick_no: int = 0
         self._history: collections.deque[dict[str, Any]] = collections.deque(maxlen=max(1, history_limit))
         self._inflight: set[asyncio.Task[dict[str, Any]]] = set()
+        self._runs: dict[asyncio.Task[dict[str, Any]], _Run] = {}
 
     @property
     def history(self) -> list[dict[str, Any]]:
@@ -659,6 +690,7 @@ class BotFolderWatchScheduler:
     def _on_done(self, folder: _FolderState, t: asyncio.Task[dict[str, Any]]) -> None:
         self._inflight.discard(t)
         folder.inflight.discard(t)
+        self._runs.pop(t, None)
         if t.cancelled():
             return
         exc = t.exception()
@@ -666,6 +698,72 @@ class BotFolderWatchScheduler:
             log.warning("BotFolderWatchScheduler child task raised unexpectedly", exc_info=exc)
             return
         self._history.append(t.result())
+
+    def _began(self, run: _Run) -> None:
+        run.began = True
+        if self._states.get(run.key) is run.state:
+            run.state.unstarted_streak = 0
+            run.state.unstarted_reason = None
+
+    def _put_back(self, run: _Run, watch: BotWatchFolderSpec, status: str) -> int:
+        """A run that never started did nothing: its files go with the next run. Returns how many."""
+        state = run.state
+        if self._states.get(run.key) is not state:
+            log.info(
+                "BotFolderWatchScheduler: folder trigger %s/%s was turned off; %d file(s) from a run "
+                "that did not start will not start a run",
+                run.key[0],
+                run.key[1],
+                len(run.files),
+            )
+            return 0
+        kept = 0
+        for name, meta in run.files.items():
+            if state.seen.get(name) != meta:
+                # Gone, or changed since (then it is pending again already).
+                continue
+            del state.seen[name]
+            if name not in state.pending:
+                state.pending[name] = meta
+                if name in run.during_run:
+                    state.pending_during_run.add(name)
+            kept += 1
+        # A run that never started does not count as one the bot started itself.
+        state.self_streak = run.prev_self_streak
+        if kept:
+            state.unstarted_streak = min(state.unstarted_streak + 1, 32)
+            state.unstarted_reason = status
+            log.warning(
+                "BotFolderWatchScheduler: %s/%s: the run did not start (%s); its %d file(s) go with the "
+                "next run, %.0f s after this one at the earliest unless the reason clears sooner",
+                run.key[0],
+                run.key[1],
+                status,
+                kept,
+                _wait_seconds(watch, state.unstarted_streak),
+            )
+        return kept
+
+    def _refusal_cleared(self, state: _WatchState, manifest: BotManifest | None, cfg: Any) -> bool:
+        """Whether what stopped this entry's last run from starting has gone."""
+        reason = state.unstarted_reason
+        if reason == "paused":
+            return _pause.current() is None
+        if reason == "budget_exceeded":
+            if manifest is None:
+                return True
+            try:
+                self.runner._guard().precheck(manifest)
+            except (_pause.Paused, BotBudgetExceededError):
+                return False
+            except Exception:  # noqa: BLE001
+                # Refused for another reason now: let the run report it.
+                return True
+            return True
+        if reason == "timed_out":
+            snap = self.runner._effective_local_gate(cfg).snapshot()
+            return snap["interactive_active"] == 0 and snap["background_active"] < snap["max_concurrent_bg"]
+        return True
 
     async def _scan_quietly(self, watch: BotWatchFolderSpec) -> dict[str, tuple[int, int]] | None:
         try:
@@ -703,6 +801,7 @@ class BotFolderWatchScheduler:
         started_ts: float,
         *,
         folder: _FolderState | None = None,
+        run: _Run | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "bot_id": bot_id,
@@ -713,6 +812,9 @@ class BotFolderWatchScheduler:
         if len(changed) > MAX_FILES_PER_TRIGGER:
             entry["files_total"] = len(changed)
         before = await self._scan_quietly(watch) if folder is not None else None
+        # Paused, over budget, or the local model stayed busy: if the run never began, its files
+        # go with the next run. Any other refusal is final.
+        retry_if_not_started = False
         try:
             prompt = format_folder_trigger_prompt(watch, changed, now=started_ts)
             result = await self.runner.run_turn(
@@ -721,6 +823,7 @@ class BotFolderWatchScheduler:
                 session_suffix=f"folder-{watch.id}",
                 unattended=True,
                 delegated_by=f"folder:{watch.id}",
+                on_run_start=(functools.partial(self._began, run) if run is not None else None),
             )
             entry["status"] = result.status
             entry["run_id"] = result.run_id
@@ -736,13 +839,16 @@ class BotFolderWatchScheduler:
                 )
         except _pause.Paused:
             entry["status"] = "paused"
+            retry_if_not_started = True
         except BotBudgetExceededError as exc:
             entry["status"] = "budget_exceeded"
+            retry_if_not_started = True
             entry["error"] = str(exc)
             log.warning("BotFolderWatchScheduler: %s/%s skipped: %s", bot_id, watch.id, exc)
         except asyncio.TimeoutError as exc:
             # LocalModelQueueTimeout is a TimeoutError whose message names the local model wait.
             entry["status"] = "timed_out"
+            retry_if_not_started = isinstance(exc, LocalModelQueueTimeout)
             if str(exc):
                 entry["error"] = str(exc)
             log.warning(
@@ -765,6 +871,11 @@ class BotFolderWatchScheduler:
                 entry["status"] = "failed"
                 entry["error"] = str(exc)
                 log.warning("BotFolderWatchScheduler: %s/%s failed: %s", bot_id, watch.id, exc)
+        if run is not None and not run.began:
+            # It never started, so it wrote nothing.
+            if retry_if_not_started:
+                entry["kept_for_next_run"] = self._put_back(run, watch, entry["status"])
+            return entry
         if folder is not None:
             await self._note_run_writes(watch, folder, before)
         return entry
@@ -783,7 +894,9 @@ class BotFolderWatchScheduler:
 
         cfg = self.runner._config_provider() or {}
         self.runner.registry.reload(config=cfg, env=self.runner._env_provider())
-        watches = self._active_watches(self.runner.registry.list_manifests())
+        manifests = self.runner.registry.list_manifests()
+        by_id = {m.id: m for m in manifests}
+        watches = self._active_watches(manifests)
 
         if seed_only or not self._seeded:
             for bot_id, w in watches:
@@ -821,7 +934,15 @@ class BotFolderWatchScheduler:
         dispatched_receipts: list[dict[str, Any]] = []
         observed: set[str] = set()
 
-        for bot_id, w in watches:
+        # Entries whose last run never started go last, so on a shared folder they do not keep
+        # taking it from the others while the reason lasts.
+        ordered = sorted(
+            watches,
+            key=lambda bw: bool(
+                (st := self._states.get((bw[0], bw[1].id, bw[1].path))) is not None and st.unstarted_streak
+            ),
+        )
+        for bot_id, w in ordered:
             key = (bot_id, w.id, w.path)
             folder = self._folder(w.path)
             # Pause state read on both sides of this folder's scan, so a pause (and a drop) landing
@@ -874,16 +995,23 @@ class BotFolderWatchScheduler:
                 # One run per folder: files that settle meanwhile go together in the next run.
                 continue
 
+            if state.unstarted_streak and self._refusal_cleared(state, by_id.get(bot_id), cfg):
+                state.unstarted_streak = 0
+                state.unstarted_reason = None
             during_run_only = all(name in state.pending_during_run for name in settled)
             streak = min(state.self_streak + 1, 32) if during_run_only else 0
-            wait_seconds = min(
-                float(w.cooldown_seconds) * (2**streak),
-                float(max(w.cooldown_seconds, MAX_SELF_TRIGGER_BACKOFF_SECONDS)),
-            )
+            wait_seconds = _wait_seconds(w, max(streak, state.unstarted_streak))
             if state.last_fired_at is not None and (now_ts - state.last_fired_at) < wait_seconds:
                 continue
 
             changed = [(name, snap[name][0]) for name in settled]
+            run = _Run(
+                key=key,
+                state=state,
+                files={name: snap[name] for name in settled},
+                during_run={name for name in settled if name in state.pending_during_run},
+                prev_self_streak=state.self_streak,
+            )
             for name in settled:
                 state.seen[name] = snap[name]
                 state.pending.pop(name, None)
@@ -902,9 +1030,10 @@ class BotFolderWatchScheduler:
             state.last_fired_at = now_ts
 
             task = asyncio.create_task(
-                self._run_one_watch(bot_id, w, changed, now_ts, folder=folder),
+                self._run_one_watch(bot_id, w, changed, now_ts, folder=folder, run=run),
                 name=f"bot-folder-watch-{bot_id}-{w.id}",
             )
+            self._runs[task] = run
             folder.inflight.add(task)
             self._inflight.add(task)
             task.add_done_callback(functools.partial(self._on_done, folder))
