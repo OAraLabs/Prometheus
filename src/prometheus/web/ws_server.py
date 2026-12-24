@@ -1598,6 +1598,9 @@ class WebSocketBridge:
         # Bot routine wake catch-up (missed_policy/missed_window_hours) and run telemetry (runs_summary/local_queue/recent_runs).
         caps.append("bot_wake_catchup")
         caps.append("bot_run_summaries")
+        # GET /api/pillars, PUT /api/pillars/{id} (web/pillars_routes.py): always served; a pillar with no program
+        # configured is listed as not_set_up so the client can say how to set it up.
+        caps.append("pillars")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
     async def _system_note(self, session_id: str, content: str) -> None:

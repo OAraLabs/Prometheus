@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 203 paths
+## Daemon app — 205 paths
 
 | Path | Methods |
 |---|---|
@@ -150,6 +150,8 @@ one is the explanation.
 | `/api/pieces/{piece_id}/approve` | POST |
 | `/api/pieces/{piece_id}/deny` | POST |
 | `/api/pieces/{piece_id}/ignore` | POST |
+| `/api/pillars` | GET |
+| `/api/pillars/{pillar_id}` | PUT |
 | `/api/profiles` | GET |
 | `/api/profiles/active` | PUT |
 | `/api/project-file` | GET, PUT |

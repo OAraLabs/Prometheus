@@ -208,6 +208,10 @@ async def launch_web(
     # it, and the config file it was read from (docs/PAIRING-APPROVAL-API.md, 2.2).
     app.state.resolved_bind = resolved
     app.state.config_path = config_path
+    # The Pillars settings routes switch the shadow seam live through the slot both loops hold
+    # (pillars/live.ShadowSlot; web/pillars_routes.py). None when no pillar program is configured: nothing to switch.
+    _slot = getattr(loop_context, "shadow_seam", None)
+    app.state.shadow_slot = _slot if callable(getattr(_slot, "lease", None)) else None
 
     # Announce the daemon on the home network. The advertiser is timid by construction (web/discovery.py):
     # it does nothing unless the mode is home_network and discovery.mdns is on, it needs the optional

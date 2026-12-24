@@ -685,9 +685,11 @@ class LoopContext:
     tool_registry: object | None = None       # ToolRegistry — wired in Sprint 2
     permission_checker: object | None = None  # PermissionChecker — wired in Sprint 4
     hook_executor: object | None = None       # HookExecutor — wired in Sprint 2
-    # Pillars shadow seam (hooks/1.0, observe-only): a ShadowSeam or None.
-    # None is the default everywhere and the ONLY state a daemon without
-    # pillars.shadow.enabled: true ever sees.
+    # Pillars shadow seam (hooks/1.0, observe-only): a ShadowSeam, a live
+    # ShadowSlot (pillars/live.py; run_loop resolves it to a seam or None once
+    # per turn, on the turn's own copy), or None. None is the default
+    # everywhere and the ONLY state a daemon with no pillar program configured
+    # ever sees.
     shadow_seam: object | None = None
     adapter: object | None = None             # ModelAdapter — wired in Sprint 3
     telemetry: object | None = None           # ToolCallTelemetry — wired in Sprint 3
@@ -1929,6 +1931,22 @@ async def run_loop(
             writer=_v2_writer,
         )
     _turn_token = _RUN_TURN.set(turn_record)
+    # Pillars shadow seam, live switch (pillars/live.py): a ShadowSlot is
+    # resolved HERE, once, to the seam that is current as the turn starts, and
+    # that seam (or None) replaces the slot on this run's own copy. Every seam
+    # read below sees a plain seam or None, so a turn finishes as it started
+    # whatever the owner switches meanwhile, and a slot holding nothing is
+    # exactly shadow_seam=None. Duck-typed: nothing is imported for it.
+    _shadow_lease = None
+    _shadow_slot = getattr(context, "shadow_seam", None)
+    if _shadow_slot is not None and callable(getattr(_shadow_slot, "lease", None)):
+        try:
+            _shadow_lease = _shadow_slot.lease()
+            context.shadow_seam = _shadow_lease.seam
+        except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+            log.warning("pillars.shadow: could not lease the seam; this turn runs without it", exc_info=True)
+            _shadow_lease = None
+            context.shadow_seam = None
     # Pillars shadow seam: per-turn fact accumulator (ContextVar). Off => one
     # falsy check, no import, nothing else on the hot path.
     _shadow_seam_outer = getattr(context, "shadow_seam", None)
@@ -1986,6 +2004,11 @@ async def run_loop(
             from prometheus.pillars import shadow as _shadow_reset
 
             _shadow_reset.reset_turn(_shadow_calls_token)
+        if _shadow_lease is not None:
+            try:
+                _shadow_lease.release()
+            except Exception:  # noqa: BLE001 - a shadow bug must never touch the turn
+                log.warning("pillars.shadow: could not release the seam lease", exc_info=True)
         _RUN_MESSAGES_VAR.reset(_messages_token)
         _RUN_PATHS.reset(_paths_token)
         _ROUND_SERVING.reset(_serving_token)
@@ -7301,6 +7324,7 @@ class AgentLoop:
         cwd: Path | None = None,
         chosen_work_root: Path | None = None,
         model_router: object | None = None,
+        shadow_seam: object | None = None,
         divergence_detector: object | None = None,
         post_result_hooks: list[object] | None = None,
         tool_loader: object | None = None,
@@ -7365,6 +7389,9 @@ class AgentLoop:
         self._max_tool_iterations_cloud = max_tool_iterations_cloud
         self._tool_registry = tool_registry
         self._hook_executor = hook_executor
+        # Pillars shadow seam (a ShadowSeam, a live ShadowSlot, or None): the same object the web bridge's
+        # LoopContext holds, forwarded per run so these surfaces are observed and switched like Beacon's.
+        self._shadow_seam = shadow_seam
         self._permission_checker = permission_checker
         self._adapter = adapter
         self._telemetry = telemetry
@@ -7514,6 +7541,7 @@ class AgentLoop:
             max_tool_iterations_cloud=self._max_tool_iterations_cloud,
             tool_registry=self._tool_registry,
             hook_executor=self._hook_executor,
+            shadow_seam=self._shadow_seam,
             permission_checker=self._permission_checker,
             adapter=self._adapter,
             telemetry=self._telemetry,

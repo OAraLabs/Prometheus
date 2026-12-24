@@ -1154,20 +1154,38 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     telemetry = build_daemon_telemetry(config)
 
     # Pillars shadow seam (hooks/1.0, observe-only). Off by default: when
-    # pillars.shadow.enabled is not explicitly true, do not even import
-    # prometheus.pillars — zero boot import overhead, no thread, no subprocess,
-    # no hook_calls table.
+    # pillars.shadow.enabled is not explicitly true, the seam module is not
+    # imported — no thread, no subprocess, no hook_calls table.
+    #
+    # When a pillar program IS configured (pillars.shadow.command), both loops
+    # get a ShadowSlot instead of the bare seam, so the Pillars settings API
+    # (web/pillars_routes.py) can switch it on and off without a restart; each
+    # turn leases whatever seam is current when it starts (pillars/live.py).
+    # With no command there is nothing the API could ever turn on (that is a
+    # config-file change and a restart), so the loops get the plain value as
+    # before: None, or the result of a build that refuses without a command.
     shadow_seam = None
+    _shadow_initial = None
+    _shadow_build_failed = False
     _pillars_cfg = config.get("pillars")
     _shadow_cfg = _pillars_cfg.get("shadow") if isinstance(_pillars_cfg, dict) else None
     if isinstance(_shadow_cfg, dict) and _shadow_cfg.get("enabled") is True:
         try:
             from prometheus.pillars.shadow import build_shadow_seam
 
-            shadow_seam = build_shadow_seam(config)
+            _shadow_initial = build_shadow_seam(config)
         except Exception:
             logger.warning("pillars.shadow: failed to initialize seam; continuing without it", exc_info=True)
-            shadow_seam = None
+            _shadow_initial = None
+        _shadow_build_failed = _shadow_initial is None
+    if isinstance(_shadow_cfg, dict) and _shadow_cfg.get("command"):
+        from prometheus.pillars.live import ShadowSlot
+
+        shadow_seam = ShadowSlot(_shadow_initial)
+        if _shadow_build_failed:
+            shadow_seam.build_problem = "It could not be started. The Prometheus log says why."
+    else:
+        shadow_seam = _shadow_initial
 
     # Cost tracker for cloud providers
     cost_tracker = None
@@ -1605,6 +1623,9 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         adapter=adapter,
         permission_checker=security_gate,
         hook_executor=hook_executor,
+        # The same seam (or live slot) the web bridge's LoopContext gets below: Telegram, Slack, Discord and
+        # POST /api/chat turns are observed exactly like Beacon's, and the Pillars switch reaches them too.
+        shadow_seam=shadow_seam,
         telemetry=telemetry,
         model_router=model_router,
         divergence_detector=divergence_detector,

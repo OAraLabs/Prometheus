@@ -163,6 +163,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     # /api/pause: pausing is the operator's; resuming is a person's (an owner device), which the handler checks
     ("PUT", "/api/pause"),
     ("DELETE", "/api/pause"),
+    # /api/pillars: whether a local pillar runs and whether it reads the owner's messages (web/pillars_routes.py)
+    ("GET", "/api/pillars"),
+    ("PUT", "/api/pillars/{pillar_id}"),
     # /api/approvals
     ("GET", "/api/approvals/grants"),
     ("DELETE", "/api/approvals/grants/{grant_id}"),
