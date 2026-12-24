@@ -115,8 +115,9 @@ _MAX_SHADOW_DESC_CHARS = 180
 #: Free text (spaces, quotes, echoed user requests) is dropped to None so
 #: telemetry.db and daemon logs stay strictly content-free.
 _REASON_CODE_RE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
-#: Safe identifier shape for pillar-reported backend name / version metadata.
-_BACKEND_ID_RE = re.compile(r"^[A-Za-z0-9_.+:/-]{1,64}$")
+#: Safe identifier shape for pillar-reported backend name / version metadata. A model id may carry its pinned
+#: revision (``org/model@<hex commit>``), as Instinct's does; nothing else may contain an ``@``.
+_BACKEND_ID_RE = re.compile(r"^[A-Za-z0-9_.+:/-]{1,64}(?:@[0-9a-f]{7,64})?$")
 _MAX_SHADOW_HISTORY_ITEMS = 4
 #: Pre-redaction bound per half-end (matches ``argument_view._REDACT_CAP``) so
 #: huge strings never stall regex redaction.
@@ -514,7 +515,7 @@ class SubprocessTransport(Transport):
                 str(raw_net).strip() if isinstance(raw_net, str) and raw_net.strip() else None
             )
             self.hello_version = _backend_id(hello.get("version"))
-            self.hello_model = _backend_id(backend.get("name"))
+            self.hello_model = _hello_model(backend)
             self.hello_network = self.declared_network
             self.phase = "running"
             log.info(
@@ -755,6 +756,19 @@ def _backend_id(val: Any) -> str | None:
     if not isinstance(val, str):
         return None
     return val if _BACKEND_ID_RE.fullmatch(val) else None
+
+
+def _hello_model(backend: Mapping[str, Any]) -> str | None:
+    """The model a hello's ``backend`` names, for the settings view.
+
+    Instinct puts its decision backend in ``name`` and the model id in ``version``
+    (``instinct.nemotron.skill``, ``<org>/<model>@<revision>``): a ``version`` with a repo id's
+    slash is the model, shown without its revision. Otherwise the backend's own name is the best there is.
+    """
+    version = _backend_id(backend.get("version"))
+    if version is not None and "/" in version:
+        return version.partition("@")[0]
+    return _backend_id(backend.get("name"))
 
 
 def _allowed_choice_ids(request: Mapping[str, Any]) -> frozenset[str]:
