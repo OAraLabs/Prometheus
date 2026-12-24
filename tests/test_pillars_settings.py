@@ -11,7 +11,8 @@ THE RULES PINNED HERE
 * The pillar's command line is never returned and never accepted.
 * Stats are counts only, read-only, off the event loop, and ``null`` when nothing is recorded (or the table is
   missing).
-* ``modes_available`` is ``off`` and ``watch``; ``help`` is ``409 mode_unavailable``.
+* ``modes_available`` is ``off``, ``watch`` and ``help``; ``help`` saves ``apply: [skill_surface]`` and ``watch``
+  takes it back (what help does in a turn: ``test_pillars_help.py``).
 * With nothing in the slot a turn is byte-identical to ``shadow_seam=None``.
 """
 
@@ -401,6 +402,7 @@ class _App:
         self.app.state.shadow_slot = self.slot
         self.client = TestClient(self.app)
         self.builds: list[dict[str, Any]] = []
+        self.applies: list[tuple[str, ...]] = []
         self.built: list[shadow.ShadowSeam] = []
 
         def _fake_build(config, *, transport=None):
@@ -412,6 +414,7 @@ class _App:
                 on_loop = False
             cfg = shadow.load_shadow_config(config)
             self.builds.append({"on_loop": on_loop, "content": cfg.content, "enabled": cfg.enabled})
+            self.applies.append(cfg.apply)
             seam = _seam(content=cfg.content)
             self.built.append(seam)
             return seam
@@ -447,7 +450,7 @@ def test_get_lists_the_pillar_in_the_contract_shape_and_never_its_command(tmp_pa
     assert set(item) == CONTRACT_KEYS
     assert item["id"] == "instinct" and item["name"] == "Instinct"
     assert item["mode"] == "off" and item["state"] == "off" and item["state_detail"] is None
-    assert item["modes_available"] == ["off", "watch"]
+    assert item["modes_available"] == ["off", "watch", "help"]
     assert item["version"] is None and item["model"] is None and item["local_only"] is False
     assert item["reads_messages"] is False and item["applies"] == "next message"
     assert item["stats"] is None
@@ -459,7 +462,7 @@ def test_a_pillar_with_no_program_is_listed_as_not_set_up_and_cannot_be_turned_o
     w = _App(tmp_path, monkeypatch, text=text)
     item = w.get().json()["pillars"][0]
     assert item["state"] == "not_set_up"
-    for body in ({"mode": "watch"}, {"reads_messages": True}):
+    for body in ({"mode": "watch"}, {"mode": "help"}, {"reads_messages": True}):
         r = w.put(body)
         assert r.status_code == 409 and r.json()["error"] == "not_set_up", r.text
     assert w.path.read_text() == text
@@ -554,11 +557,44 @@ def test_an_unknown_pillar_is_404(tmp_path, monkeypatch):
     assert w.path.read_text() == CONFIG_TEXT
 
 
-def test_help_is_a_known_mode_this_daemon_does_not_offer(tmp_path, monkeypatch):
+def test_help_saves_skills_only_and_watch_takes_it_back(tmp_path, monkeypatch):
+    import yaml
+
     w = _App(tmp_path, monkeypatch)
-    r = w.put({"mode": "help"})
-    assert r.status_code == 409 and r.json()["error"] == "mode_unavailable"
-    assert w.path.read_text() == CONFIG_TEXT and w.slot.seam is None
+    r = w.put({"mode": "help", "reads_messages": True})
+    assert r.status_code == 200, r.text
+    item = r.json()
+    assert item["mode"] == "help" and item["reads_messages"] is True and item["state"] == "running"
+    assert w.applies[-1] == ("skill_surface",) and w.builds[-1]["on_loop"] is False
+    assert w.config["pillars"]["shadow"]["apply"] == ["skill_surface"]
+    text = w.path.read_text()
+    saved = yaml.safe_load(text)["pillars"]["shadow"]
+    assert saved["enabled"] is True and saved["content"] is True and saved["apply"] == ["skill_surface"]
+    assert saved["command"] == [SENTINEL_CMD, "serve"] and saved["points"] == yaml.safe_load(CONFIG_TEXT)["pillars"]["shadow"]["points"]
+    assert [ln for ln in CONFIG_TEXT.splitlines() if "#" in ln and "content:" not in ln] == \
+        [ln for ln in text.splitlines() if "#" in ln and "content:" not in ln], "every comment kept"
+    assert "sk-ant-runtime-secret" not in text
+    assert w.get().json()["pillars"][0]["mode"] == "help"
+
+    r = w.put({"mode": "watch"})
+    assert r.status_code == 200 and r.json()["mode"] == "watch"
+    assert w.applies[-1] == ()
+    saved = yaml.safe_load(w.path.read_text())["pillars"]["shadow"]
+    assert saved["apply"] == [] and saved["enabled"] is True
+    mtime = w.path.stat().st_mtime_ns
+    assert w.put({"mode": "watch"}).status_code == 200
+    assert w.path.stat().st_mtime_ns == mtime, "watch after watch writes nothing"
+
+
+def test_help_in_a_file_with_a_block_list_is_not_saved_and_not_applied(tmp_path, monkeypatch):
+    text = CONFIG_TEXT.replace("    timeout_s: 2.0\n", "    timeout_s: 2.0\n    apply:\n      - skill_surface\n")
+    text = text.replace("    enabled: false\n", "    enabled: true\n")
+    w = _App(tmp_path, monkeypatch, text=text)
+    assert w.get().json()["pillars"][0]["mode"] == "help"
+    r = w.put({"mode": "watch"})
+    assert r.status_code == 409 and r.json()["error"] == "not_saved"
+    assert w.path.read_text() == text
+    assert w.config["pillars"]["shadow"]["apply"] == ["skill_surface"] and w.builds == []
 
 
 def test_a_change_that_cannot_be_saved_is_not_applied(tmp_path, monkeypatch):
