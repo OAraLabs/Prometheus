@@ -112,7 +112,7 @@ _VAULT_TITLE_RE = re.compile(
     r"\b(?:"
     r"bitwarden(?:\s+web)?\s+vault|"
     r"vault\s*[|\-—–]\s*bitwarden|"
-    r"my\s+vault\b.*\b(?:bitwarden|1password|lastpass|nordpass|dashlane|roboform|zoho|keeper)|"
+    r"my\s+vault\b.{0,60}\b(?:bitwarden|1password|lastpass|nordpass|dashlane|roboform|zoho|keeper)|"
     r"vaultwarden(?:\s+web)?|"
     r"(?:google\s+)?password\s+manager|"
     r"logins\s*(?:&|and)\s*passwords|"

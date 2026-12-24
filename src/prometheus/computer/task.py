@@ -230,7 +230,7 @@ _FORBIDDEN_VERB_MAP: dict[str, str] = {
     "quit": "quit", "quitting": "quit",
 }
 _FORBIDDEN_CLAUSE_RE = re.compile(
-    r"\b(?:don['’]?t|do\s+not|never|without|not\s+to)\b([^.;\n!?]{1,80})",
+    r"\b(?:don['’]?t|do\s+not|never|without|not\s+to)\b([^,.;\n!?]{1,80})",
     re.IGNORECASE,
 )
 #: Boundary words inside a negation clause that start a new positive clause.
@@ -1070,10 +1070,10 @@ class ComputerTaskRunner:
 
     def _safe_options(self, options: list[str], apps: list[AppRecord], windows: list[WindowRecord]) -> list[str]:
         safe_apps, safe_wins = self._filter_private_discovery(apps, windows)
-        allowed = {a.name for a in safe_apps} | {w.app_name for w in safe_wins if w.app_name}
+        safe_names = set(resolve_app("", safe_apps, safe_wins, self.aliases).options)
         return [
             opt for opt in options
-            if opt in allowed and private_target_reason(opt, config=self.privacy) is None
+            if opt in safe_names and private_target_reason(opt, config=self.privacy) is None
         ]
 
     async def app_names(self) -> list[str]:

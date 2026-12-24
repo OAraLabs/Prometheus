@@ -328,6 +328,10 @@ def test_review1_negative_goal_quotes_compounds_and_keys():
     assert "save" in forbidden_verbs_for_goal("Edit draft, don't auto-save")
     assert set(forbidden_verbs_for_goal("Edit without saving or closing")) >= {"save", "clos"}
     assert "send" in forbidden_verbs_for_goal("Be sure not to send it")
+    # Comma-separated multiple negation clauses must all be captured
+    assert set(forbidden_verbs_for_goal("Fill out the form, don't save, don't send")) >= {"save", "send"}
+    assert set(forbidden_verbs_for_goal("Don't delete it, and never close the tab")) >= {"delete", "clos"}
+    assert set(forbidden_verbs_for_goal("Don't send it, without closing")) >= {"send", "clos"}
     # No false positives on "quite" / "closely"
     assert forbidden_verbs_for_goal("Work without quite finishing") == ()
     assert forbidden_verbs_for_goal("Inspect without closely editing") == ()
