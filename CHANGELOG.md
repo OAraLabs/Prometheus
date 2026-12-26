@@ -18,6 +18,9 @@ Entries for the next release are in [changelog.d/](changelog.d/), one file per p
 - Bots on local backends now run one background turn at a time and give way to your chats
   (`bots.max_concurrent_local_background`, 1–4, default 1). If you run several local bots at once, they now queue;
   raise the setting if your machine can serve more.
+- A local pillar you already run now also observes your Telegram, Slack, Discord and `POST /api/chat` turns, not only
+  Beacon's; with `pillars.shadow.content: true` it reads their message text too. Set it to `false`, or switch the
+  pillar Off, if you don't want that.
 - No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
   `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
   `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
