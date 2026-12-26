@@ -25,11 +25,14 @@ import re
 import socket
 import ssl
 import time
+from collections.abc import Awaitable, Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
+
+from prometheus.providers.registry import LOCAL_PROVIDERS
 
 #: The places looked at on a computer: the port each app listens on by default. A test or a recorder points these at
 #: stand-ins on other ports.
@@ -77,7 +80,7 @@ APP_NAMES = {
 }
 #: Providers setup may write for an app that answers only as OpenAI-compatible (every one of these is the same
 #: OpenAI-shaped client; the old wizard called every typed address llama_cpp).
-OPENAI_FAMILY = frozenset({"llama_cpp", "lm_studio", "vllm", "tensorfold", "openai_compatible"})
+OPENAI_FAMILY = LOCAL_PROVIDERS - {"ollama"}
 
 #: The smallest window Prometheus can hold a conversation in (``MIN_WINDOW``): the computed floor for round 0 of a
 #: fresh install's first turn (``min_window_for``: round 0, plus the local reply cap of 4,096, plus 4,096 of
@@ -247,9 +250,14 @@ def parse_target(text: str) -> tuple[str | None, str, int | None] | None:
 
 
 @dataclass
-class _Reply:
+class ProbeReply:
+    """Status code and size-bounded parsed JSON from one probe request."""
+
     status: int
-    json: Any  # None when the answer was not JSON, or too long
+    json: Any  # None when the answer was not JSON, or exceeded MAX_ANSWER_BYTES
+
+
+_Reply = ProbeReply
 
 
 class _Place:
@@ -378,37 +386,15 @@ def _model(mid: str, *, loaded: bool | None, chat: bool | None, window: int | No
                       usable=problem is None, problem=problem)
 
 
-def _ollama(place: _Place, version: str | None) -> Found | None:
-    tags = place.ask("/api/tags")
-    entries = _list_of_dicts((_dict(tags.json) or {}).get("models")) if tags else None
-    if entries is None:
-        return None
-    names = [str(e.get("name") or e.get("model") or "") for e in entries][:MAX_MODELS]
-    names = [n for n in names if n]
-    ps = place.ask("/api/ps")
-    loaded = {str(e.get("name") or e.get("model") or "") for e in (_list_of_dicts((_dict(ps.json) or {}).get("models")) or [])} if ps else set()
+def _lm_studio_found(
+    base_url: str,
+    entries: list[dict[str, Any]],
+    *,
+    max_models: int | None = MAX_MODELS,
+) -> Found:
+    sliced = entries[:max_models] if max_models is not None else entries
     models = []
-    for name in names:
-        reply = place.ask("/api/show", {"model": name})
-        show = (_dict(reply.json) if reply else None) or {}
-        caps = show.get("capabilities")
-        chat: bool | None = None
-        if isinstance(caps, list):
-            chat = "completion" in caps
-        window = None
-        info = _dict(show.get("model_info")) or {}
-        for key, value in info.items():
-            if isinstance(key, str) and key.endswith(".context_length") and _int(value):
-                window = value
-                break
-        models.append(_model(name, loaded=name in loaded, chat=chat, window=window, source="trained",
-                             needs_loading=False))
-    return Found("ollama", "ollama", place.base_url, version, place.first_ms or 0.0, models)
-
-
-def _lm_studio(place: _Place, entries: list[dict[str, Any]]) -> Found:
-    models = []
-    for e in entries[:MAX_MODELS]:
+    for e in sliced:
         mid = str(e.get("id") or "")
         if not mid:
             continue
@@ -418,20 +404,60 @@ def _lm_studio(place: _Place, entries: list[dict[str, Any]]) -> Found:
         loaded = None if not isinstance(state, str) else state == "loaded"
         window = _int(e.get("loaded_context_length")) if loaded else None
         models.append(_model(mid, loaded=loaded, chat=chat, window=window, source="loaded", needs_loading=True))
-    return Found("lm_studio", "lm_studio", place.base_url, None, place.first_ms or 0.0, models)
+    return Found("lm_studio", "lm_studio", base_url, None, 0.0, models)
 
 
-def _openai_models(place: _Place) -> list[dict[str, Any]] | None:
-    reply = place.ask("/v1/models")
-    return _list_of_dicts((_dict(reply.json) or {}).get("data")) if reply else None
+def _vllm_models(data: list[dict[str, Any]], *, max_models: int | None = MAX_MODELS) -> list[ProbeModel]:
+    """Build vLLM model rows; LoRA adapters carry no ``max_model_len`` and inherit their ``parent`` model's window."""
+    by_id: dict[str, dict[str, Any]] = {
+        str(d["id"]): d for d in data if d.get("id")
+    }
+
+    def window_for(entry: dict[str, Any]) -> int | None:
+        direct = _int(entry.get("max_model_len"))
+        if direct is not None:
+            return direct
+        seen: set[str] = set()
+        mid = entry.get("id")
+        if isinstance(mid, str) and mid:
+            seen.add(mid)
+        parent = entry.get("parent")
+        while isinstance(parent, str) and parent and parent not in seen:
+            seen.add(parent)
+            parent_entry = by_id.get(parent)
+            if parent_entry is None:
+                break
+            pw = _int(parent_entry.get("max_model_len"))
+            if pw is not None:
+                return pw
+            parent = parent_entry.get("parent")
+        return None
+
+    sliced = data[:max_models] if max_models is not None else data
+    return [
+        _model(
+            str(d["id"]),
+            loaded=True,
+            chat=None,
+            window=window_for(d),
+            source="served",
+            needs_loading=False,
+        )
+        for d in sliced
+        if d.get("id")
+    ]
 
 
-def _tensorfold(place: _Place, data: list[dict[str, Any]]) -> Found:
-    hv = place.ask("/health")
-    raw_version = (_dict(hv.json) or {}).get("version") if hv else None
-    version = raw_version[:40] if isinstance(raw_version, str) and raw_version else None
+def _tensorfold_found(
+    base_url: str,
+    data: list[dict[str, Any]],
+    version: str | None,
+    *,
+    max_models: int | None = MAX_MODELS,
+) -> Found:
+    sliced = data[:max_models] if max_models is not None else data
     models = []
-    for d in data[:MAX_MODELS]:
+    for d in sliced:
         mid = str(d.get("id") or "")
         if not mid:
             continue
@@ -440,49 +466,123 @@ def _tensorfold(place: _Place, data: list[dict[str, Any]]) -> Found:
         chat: bool | None = tg if isinstance(tg, bool) else None
         window = _int(d.get("context_length")) or _int(d.get("max_model_len"))
         models.append(_model(mid, loaded=True, chat=chat, window=window, source="served", needs_loading=False))
-    return Found("tensorfold", "tensorfold", place.base_url, version, place.first_ms or 0.0, models)
+    return Found("tensorfold", "tensorfold", base_url, version, 0.0, models)
 
 
-def identify(place: _Place) -> Found | None:
-    """What answers at *place*, by what it answers; None when nothing there is an app (``place.failure`` says why)."""
-    ov = place.ask("/api/version")
+def _identify_flow(
+    *,
+    base_url: str,
+    max_models: int | None = MAX_MODELS,
+) -> Generator[tuple[str, dict[str, Any] | None], ProbeReply | None, Found | None]:
+    """Single identification state machine shared by sync ``identify`` and async ``async_identify``."""
+    ov = yield ("/api/version", None)
     if ov is None:
         return None
     version = (_dict(ov.json) or {}).get("version")
     if isinstance(version, str):
-        found = _ollama(place, version[:40])
-        if found is not None:
-            return found
-    lm = place.ask("/api/v0/models")
+        tags = yield ("/api/tags", None)
+        entries = _list_of_dicts((_dict(tags.json) or {}).get("models")) if tags else None
+        if entries is not None:
+            sliced_tags = entries[:max_models] if max_models is not None else entries
+            names = [str(e.get("name") or e.get("model") or "") for e in sliced_tags]
+            names = [n for n in names if n]
+            ps = yield ("/api/ps", None)
+            loaded = (
+                {
+                    str(e.get("name") or e.get("model") or "")
+                    for e in (_list_of_dicts((_dict(ps.json) or {}).get("models")) or [])
+                }
+                if ps
+                else set()
+            )
+            models = []
+            for name in names:
+                reply = yield ("/api/show", {"model": name})
+                show = (_dict(reply.json) if reply else None) or {}
+                caps = show.get("capabilities")
+                chat: bool | None = None
+                if isinstance(caps, list):
+                    chat = "completion" in caps
+                window = None
+                info = _dict(show.get("model_info")) or {}
+                for key, value in info.items():
+                    if isinstance(key, str) and key.endswith(".context_length") and _int(value):
+                        window = value
+                        break
+                models.append(
+                    _model(name, loaded=name in loaded, chat=chat, window=window, source="trained", needs_loading=False)
+                )
+            return Found("ollama", "ollama", base_url, version[:40], 0.0, models)
+
+    lm = yield ("/api/v0/models", None)
     entries = _list_of_dicts((_dict(lm.json) or {}).get("data")) if lm else None
     if entries is not None and any("type" in e for e in entries):
-        return _lm_studio(place, entries)
-    props = place.ask("/props")
+        return _lm_studio_found(base_url, entries, max_models=max_models)
+
+    props = yield ("/props", None)
     settings = _dict((_dict(props.json) or {}).get("default_generation_settings")) if props else None
     if settings is not None and props is not None:
         top = _dict(props.json) or {}
         n_ctx = _int(settings.get("n_ctx")) or _int(top.get("n_ctx"))
-        listed = _openai_models(place) or []
-        ids = [str(d.get("id") or "") for d in listed if d.get("id")][:MAX_MODELS]
+        models_reply = yield ("/v1/models", None)
+        listed = (_list_of_dicts((_dict(models_reply.json) or {}).get("data")) if models_reply else None) or []
+        sliced_listed = listed[:max_models] if max_models is not None else listed
+        ids = [str(d.get("id") or "") for d in sliced_listed if d.get("id")]
         if not ids:
             path = top.get("model_path")
             ids = [path.rsplit("/", 1)[-1]] if isinstance(path, str) and path else []
         models = [_model(i, loaded=True, chat=None, window=n_ctx, source="served", needs_loading=False) for i in ids]
-        return Found("llama_cpp", "llama_cpp", place.base_url, None, place.first_ms or 0.0, models)
-    vv = place.ask("/version")
+        return Found("llama_cpp", "llama_cpp", base_url, None, 0.0, models)
+
+    vv = yield ("/version", None)
     vllm_version = (_dict(vv.json) or {}).get("version") if vv else None
-    data = _openai_models(place)
+    models_reply = yield ("/v1/models", None)
+    data = _list_of_dicts((_dict(models_reply.json) or {}).get("data")) if models_reply else None
     if data is None:
         return None
     if isinstance(vllm_version, str):
-        models = [_model(str(d["id"]), loaded=True, chat=None, window=_int(d.get("max_model_len")), source="served",
-                         needs_loading=False) for d in data[:MAX_MODELS] if d.get("id")]
-        return Found("vllm", "vllm", place.base_url, vllm_version[:40], place.first_ms or 0.0, models)
+        return Found("vllm", "vllm", base_url, vllm_version[:40], 0.0, _vllm_models(data, max_models=max_models))
     if any(d.get("owned_by") == "tensorfold" for d in data):
-        return _tensorfold(place, data)
-    models = [_model(str(d["id"]), loaded=None, chat=None, window=None, source=None, needs_loading=False)
-              for d in data[:MAX_MODELS] if d.get("id")]
-    return Found("openai_compatible", "openai_compatible", place.base_url, None, place.first_ms or 0.0, models)
+        hv = yield ("/health", None)
+        raw_version = (_dict(hv.json) or {}).get("version") if hv else None
+        tf_version = raw_version[:40] if isinstance(raw_version, str) and raw_version else None
+        return _tensorfold_found(base_url, data, tf_version, max_models=max_models)
+    sliced_oa = data[:max_models] if max_models is not None else data
+    models = [
+        _model(str(d["id"]), loaded=None, chat=None, window=None, source=None, needs_loading=False)
+        for d in sliced_oa
+        if d.get("id")
+    ]
+    return Found("openai_compatible", "openai_compatible", base_url, None, 0.0, models)
+
+
+def identify(place: _Place, *, max_models: int | None = MAX_MODELS) -> Found | None:
+    """What answers at *place*, by what it answers; None when nothing there is an app (``place.failure`` says why)."""
+    flow = _identify_flow(base_url=place.base_url, max_models=max_models)
+    try:
+        path, body = next(flow)
+        while True:
+            path, body = flow.send(place.ask(path, body))
+    except StopIteration as stop:
+        found: Found | None = stop.value
+        return replace(found, latency_ms=place.first_ms or 0.0) if found is not None else None
+
+
+async def async_identify(
+    ask: Callable[[str, dict[str, Any] | None], Awaitable[ProbeReply | None]],
+    *,
+    base_url: str,
+    max_models: int | None = None,
+) -> Found | None:
+    """Async driver over :func:`_identify_flow` so ``providers/backends.py`` probes with the exact same identification."""
+    flow = _identify_flow(base_url=base_url, max_models=max_models)
+    try:
+        path, body = next(flow)
+        while True:
+            path, body = flow.send(await ask(path, body))
+    except StopIteration as stop:
+        found: Found | None = stop.value
+        return found
 
 
 # ---------------------------------------------------------------------------

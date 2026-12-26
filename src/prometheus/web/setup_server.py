@@ -470,7 +470,6 @@ def _apply_configure(
     """
     from prometheus.cli.init import (
         _CLOUD_FAST_PROVIDERS,
-        KNOWN_LOCAL_SERVERS,
         _cloud_default_config,
         _default_config,
         apply_permission_mode_policy,
@@ -487,10 +486,10 @@ def _apply_configure(
     base_url = str(body.get("base_url") or "").strip().rstrip("/")
     model = str(body.get("model") or "").strip()
     api_key = str(body.get("api_key") or "").strip()
+    from prometheus.providers.registry import LOCAL_PROVIDERS
+
     is_cloud = provider in _CLOUD_FAST_PROVIDERS
-    local_providers = sorted(
-        {spec["provider"] for spec in KNOWN_LOCAL_SERVERS} | {"tensorfold", "openai_compatible"}
-    )
+    local_providers = sorted(LOCAL_PROVIDERS)
     if provider and not is_cloud and provider not in local_providers:
         return refuse(
             "unsupported_provider",

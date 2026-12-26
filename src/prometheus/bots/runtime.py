@@ -51,6 +51,7 @@ from prometheus.engine.tool_context import (
     is_bot_run_context,
 )
 from prometheus.memory.session_kind import is_bot_session
+from prometheus.providers.registry import LOCAL_PROVIDERS
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -118,8 +119,8 @@ CREATE TABLE IF NOT EXISTS bot_routine_watermarks (
 """
 
 
-_LOCAL_BACKENDS: frozenset[str] = frozenset(
-    {"local", "llama_cpp", "llama-cpp", "ollama", "mlx", "lmstudio", "vllm"}
+_LOCAL_BACKENDS: frozenset[str] = LOCAL_PROVIDERS | frozenset(
+    {"local", "llama-cpp", "llamacpp", "mlx", "lmstudio", "openai_compat", "openai-compatible"}
 )
 # Conservative fail-closed fallback USD/1M rate when a metered/cloud model is absent
 # from telemetry.cost.price_for so unpriced cloud models never silently bill $0.00.
@@ -368,6 +369,14 @@ class BotSpendLedger:
                 stamped_mode, _marker = billing_stamp_full(model, provider_obj)
         if stamped_mode is None:
             stamped_mode = billing_for(model or "")[0]
+        # A declared local backend/provider always bills as local ($0.00), even when
+        # provider_obj is absent and the served model id has no '/' or '.gguf'.
+        if (
+            stamped_mode in (None, "unknown")
+            and stamped_provider
+            and stamped_provider.strip().lower() in _LOCAL_BACKENDS
+        ):
+            stamped_mode = "local"
         # Never misclassify an explicitly remote/cloud backend (e.g. openrouter "vendor/model")
         # as "local" solely because the model string contains a slash.
         if (

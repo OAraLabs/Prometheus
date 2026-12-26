@@ -316,9 +316,9 @@ def billing_stamp_full(
         # provider that serves from a box you own is local whatever the model
         # is called. A blank config name or an Ollama name:tag is neither a
         # path nor a priced name, and came out `unknown` (WP-X.21 T9).
-        from prometheus.providers.registry import _LOCAL_PROVIDERS
+        from prometheus.providers.registry import LOCAL_PROVIDERS
 
-        if getattr(provider, "provider_name", None) in _LOCAL_PROVIDERS:
+        if getattr(provider, "provider_name", None) in LOCAL_PROVIDERS:
             return "local", None
         host = billing_host_of(provider)
         url = f"//{host}" if host else None
