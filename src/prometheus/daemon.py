@@ -1480,11 +1480,9 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     except Exception as exc:
         logger.warning("FileMutationVerifier not available: %s", exc)
 
-    # Multi-agent orchestration middleware pipeline (circuit breaker, read-before-edit,
-    # sleep-poll guard, capability tier gate, spawn dedup, handoff compactor, watchdog,
-    # sampler guard, shared read cache, mutation budget, resource leases, notifications).
-    # Opt-in via orchestration_middleware.enabled: true (default false — zero behavior
-    # change or replay drift until explicitly enabled in prometheus.yaml).
+    # Opt-in run-scoped orchestration guards (repeated-error hint, read-before-edit hint,
+    # sleep-polling hint, and bounded subagent handoff compaction). Strictly off unless
+    # ``orchestration_middleware.enabled: true`` is set in prometheus.yaml.
     orch_pipeline: object | None = None
     try:
         from prometheus.orchestration.pipeline import make_default_orchestration_pipeline
@@ -1493,7 +1491,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             config, workspace_root=_work_folder
         )
         if orch_pipeline is not None:
-            logger.info("OrchestrationMiddlewarePipeline: enabled (P0+P1 core guards active)")
+            logger.info("OrchestrationMiddlewarePipeline: enabled (run-scoped advisory guards active)")
     except Exception as exc:
         logger.warning("OrchestrationMiddlewarePipeline not available: %s", exc)
 

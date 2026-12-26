@@ -121,9 +121,6 @@ class SubagentSpawner:
         system_prompt: str | None = None,
         max_turns: int | None = None,
         parent_session_id: str | None = None,
-        write_intent: Any = None,
-        force_respawn: bool = False,
-        resource_locks: tuple[str, ...] = (),
     ) -> SubagentResult:
         """Spawn a subagent, run to completion, return result.
 
@@ -224,74 +221,6 @@ class SubagentSpawner:
         # session_id and record_session_id (which also resolves to 'system'
         # origin and keeps all bot isolation guards active).
         record_session_id = child_bot_session_id or f"subagent:{parent_session_id or 'none'}:{agent_id}"
-
-        # Optional pre_spawn orchestration middleware (dedup, capability tier gate,
-        # shared context manifest, resource leases). Off when pipeline is None/disabled.
-        _orch = self._orchestration_pipeline
-        _orch_decision = None
-        _spawn_parent_key = parent_session_id or "default"
-        if _orch is not None and getattr(_orch, "enabled", False):
-            from prometheus.orchestration.types import (
-                SpawnRequest as _OrchSpawnRequest,
-                WriteIntentContract as _OrchWriteIntent,
-            )
-
-            _parsed_intent = _OrchWriteIntent.from_raw(write_intent)
-            _orch_req = _OrchSpawnRequest(
-                parent_session_id=_spawn_parent_key,
-                task=task,
-                agent_type=agent_type,
-                tools_subset=list(tools_subset) if tools_subset is not None else None,
-                model=model,
-                system_prompt=system_prompt,
-                max_turns=max_turns,
-                write_intent=_parsed_intent,
-                force_respawn=force_respawn,
-                target_files=_parsed_intent.target_files if _parsed_intent else (),
-                metadata={"resource_locks": resource_locks},
-            )
-            _orch_decision = _orch.pre_spawn(_orch_req, candidate_task_id=agent_id)
-            if _orch_decision.deduplicated:
-                cached = _orch_decision.cached_result
-                if isinstance(cached, SubagentResult):
-                    return SubagentResult(
-                        agent_id=cached.agent_id,
-                        agent_type=cached.agent_type,
-                        text=cached.text,
-                        turns=cached.turns,
-                        success=cached.success,
-                        error=cached.error,
-                        metadata={**dict(cached.metadata), "deduplicated": True},
-                    )
-                return SubagentResult(
-                    agent_id=_orch_decision.existing_task_id or agent_id,
-                    agent_type=agent_type,
-                    text=_orch_decision.reason,
-                    turns=0,
-                    success=True,
-                    metadata={
-                        "deduplicated": True,
-                        "existing_task_id": _orch_decision.existing_task_id,
-                    },
-                )
-            if not _orch_decision.allowed:
-                return SubagentResult(
-                    agent_id=agent_id,
-                    agent_type=agent_type,
-                    text="",
-                    turns=0,
-                    success=False,
-                    error=_orch_decision.reason or "Subagent spawn blocked by orchestration middleware.",
-                    metadata=dict(_orch_decision.metadata),
-                )
-            agent_type = _orch_decision.effective_agent_type
-            if _orch_decision.effective_tools is not None:
-                tools_subset = list(_orch_decision.effective_tools)
-            if _orch_decision.effective_model is not None:
-                model = _orch_decision.effective_model
-            if _orch_decision.effective_max_turns is not None:
-                max_turns = _orch_decision.effective_max_turns
-
         defn = get_agent_definition(agent_type)
 
         # A subagent only ever gets tools something NAMED. An agent type with no definition and no explicit tool
@@ -369,18 +298,6 @@ class SubagentSpawner:
             effective_tools,
         )
 
-        if _orch is not None and getattr(_orch, "enabled", False):
-            _orch.task_watchdog.register(
-                agent_id,
-                parent_session_id=_spawn_parent_key,
-                worker_id=agent_id,
-            )
-            if getattr(_orch, "notification_router", None) is not None:
-                _orch.notification_router.register_task(
-                    agent_id,
-                    parent_session_id=_spawn_parent_key,
-                )
-
         try:
             if in_bot_run and child_bot_id is not None:
                 with bot_run_context(
@@ -422,45 +339,43 @@ class SubagentSpawner:
                     turns=result.turns,
                     success=True,
                 )
+
+            _orch = self._orchestration_pipeline
             if _orch is not None and getattr(_orch, "enabled", False):
-                envelope = _orch.post_subagent_complete(
-                    parent_session_id=_spawn_parent_key,
+                envelope = _orch.compact_subagent_report(
                     task_id=agent_id,
                     raw_output=sub_res.text,
                     status="completed",
                     workspace_root=child_cwd,
                 )
-                extra_meta = {
-                    **dict(sub_res.metadata),
-                    "handoff_envelope": envelope.to_dict(),
-                    "handoff_spilled": envelope.spilled,
-                }
-                if _orch_decision is not None:
-                    extra_meta["tier"] = _orch_decision.tier
-                    if _orch_decision.shared_context_manifest is not None:
-                        extra_meta["shared_context_manifest"] = _orch_decision.shared_context_manifest
-                sub_res = SubagentResult(
-                    agent_id=sub_res.agent_id,
-                    agent_type=sub_res.agent_type,
-                    text=envelope.inline_text,
-                    turns=sub_res.turns,
-                    success=True,
-                    metadata=extra_meta,
-                )
-                _orch.spawn_deduplicator.record_result(
-                    _spawn_parent_key, agent_id, sub_res, success=True
-                )
+                if envelope.spilled:
+                    sub_res = SubagentResult(
+                        agent_id=sub_res.agent_id,
+                        agent_type=sub_res.agent_type,
+                        text=envelope.inline_text,
+                        turns=sub_res.turns,
+                        success=True,
+                        metadata={
+                            **dict(sub_res.metadata),
+                            "handoff_envelope": envelope.to_dict(),
+                            "handoff_spilled": True,
+                        },
+                    )
+                    if self._telemetry is not None:
+                        try:
+                            self._telemetry.record(
+                                model=model or self._model,
+                                tool_name="agent",
+                                success=True,
+                                error_type="orchestration_handoff_compacted",
+                                error_detail=f"spilled {envelope.raw_chars} chars -> {envelope.artifact_path}",
+                                session_id=record_session_id,
+                            )
+                        except Exception:  # noqa: BLE001 - telemetry must not mask result
+                            logger.debug("subagent handoff telemetry.record failed", exc_info=True)
             return sub_res
         except Exception as exc:
             logger.error("Subagent %s failed: %s", agent_id, exc)
-            if _orch is not None and getattr(_orch, "enabled", False):
-                _orch.post_subagent_complete(
-                    parent_session_id=_spawn_parent_key,
-                    task_id=agent_id,
-                    raw_output=str(exc),
-                    status="failed",
-                    workspace_root=child_cwd,
-                )
             return SubagentResult(
                 agent_id=agent_id,
                 agent_type=agent_type,

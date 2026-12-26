@@ -744,11 +744,9 @@ class LoopContext:
     divergence_detector: object | None = None
     # Sprint 20: LSP post-result hooks (modify tool result after execution)
     post_result_hooks: list[object] | None = None
-    # Multi-agent orchestration middleware pipeline & System-1 P(__none__) sampler guard.
-    # Both default to None so existing loops and tests run unchanged when unconfigured.
+    # Opt-in run-scoped orchestration guards (read-before-edit hint, sleep-poll hint,
+    # repeated-error hint, and bounded subagent handoff compaction). None when off.
     orchestration_pipeline: object | None = None
-    sampler_guard: object | None = None
-    instinct_p_none: float | None = None
     # Tool Calling Middle Layer sprint
     tool_loader: object | None = None     # DynamicToolLoader for deferred loading
     compactor: object | None = None       # ContextCompactor (compaction.enabled)
@@ -1044,6 +1042,7 @@ def _turn_trust() -> tuple[bool, str | None]:
 # tasks that COPY the context, which is why the record is one mutable object
 # rather than values rebound per round.
 _RUN_TURN: contextvars.ContextVar = contextvars.ContextVar("prometheus_run_turn", default=None)
+_RUN_ORCH_KEY: contextvars.ContextVar[str | None] = contextvars.ContextVar("prometheus_run_orch_key", default=None)
 
 # The tool names the round in progress OFFERED the model (its payload, or the
 # prompt-listed tools at tier full), a frozenset; None outside a run. Set per
@@ -1936,6 +1935,11 @@ async def run_loop(
             writer=_v2_writer,
         )
     _turn_token = _RUN_TURN.set(turn_record)
+    _orch_outer = getattr(context, "orchestration_pipeline", None)
+    _orch_run_key: str | None = None
+    if _orch_outer is not None and getattr(_orch_outer, "enabled", False) and hasattr(_orch_outer, "new_run_key"):
+        _orch_run_key = _orch_outer.new_run_key()
+    _orch_key_token = _RUN_ORCH_KEY.set(_orch_run_key)
     # Pillars shadow seam, live switch (pillars/live.py): a ShadowSlot is
     # resolved HERE, once, to the seam that is current as the turn starts, and
     # that seam (or None) replaces the slot on this run's own copy. Every seam
@@ -2005,6 +2009,12 @@ async def run_loop(
             except Exception:
                 log.warning("telemetry v2: turn end not recorded", exc_info=True)
         _RUN_TURN.reset(_turn_token)
+        _RUN_ORCH_KEY.reset(_orch_key_token)
+        if _orch_run_key is not None and _orch_outer is not None:
+            try:
+                _orch_outer.end_run(_orch_run_key)
+            except Exception:  # noqa: BLE001 - teardown cleanup must not mask exit
+                log.debug("orchestration end_run failed", exc_info=True)
         if _shadow_calls_token is not None:
             from prometheus.pillars import shadow as _shadow_reset
 
@@ -3154,43 +3164,17 @@ async def _run_loop(
                     _help_marked[0] = True
                     for _rid in _help_rows:
                         _shadow_seam.mark_applied(_rid)
-            _req_tools = _payload_tools
-            _req_suppress_tools = not tools_enabled
-            _req_logit_bias: dict[str, float] | None = None
-            _req_explicit_empty_tools = False
-            _sg = getattr(context, "sampler_guard", None)
-            if _sg is None and getattr(context, "orchestration_pipeline", None) is not None:
-                _orch_p = context.orchestration_pipeline
-                if getattr(_orch_p, "enabled", False):
-                    _sg = getattr(_orch_p, "sampler_guard", None)
-            if _sg is not None:
-                _p_none = getattr(context, "instinct_p_none", None)
-                if _p_none is None and isinstance(context.tool_metadata, dict):
-                    _p_none = context.tool_metadata.get("instinct_p_none")
-                if _p_none is not None:
-                    _sg_dec = _sg.evaluate(
-                        model=_model,
-                        p_none=_p_none,
-                        tools=_req_tools,
-                    )
-                    if _sg_dec.triggered:
-                        _req_tools = _sg_dec.effective_tools
-                        _req_suppress_tools = True
-                        _req_logit_bias = _sg_dec.logit_bias
-                        _req_explicit_empty_tools = True
             return ApiMessageRequest(
                 model=_model,
                 messages=_rendered,
                 system_prompt=per_call_system_prompt,
                 max_tokens=round_max_tokens[0],
-                tools=_req_tools,
+                tools=_payload_tools,
                 suppress_thinking=context.suppress_thinking,
-                suppress_tools=_req_suppress_tools,
+                suppress_tools=not tools_enabled,
                 tool_choice=round_tool_choice,
                 # The window this round was budgeted for: Ollama loads exactly it.
                 context_window=_budgeted_window(context, _model),
-                logit_bias=_req_logit_bias,
-                explicit_empty_tools=_req_explicit_empty_tools,
             )
 
         def _window_for(_model: str) -> tuple[int, bool]:
@@ -4159,10 +4143,12 @@ async def _run_loop(
         # --- Circuit breaker ---
         all_errors = all(r.is_error for r in tool_results)
         if all_errors:
-            # Build composite key from all tool results in this dispatch
+            # Build composite key from all tool results in this dispatch (strip any
+            # trailing orchestration advisory hint so hints never alter breaker keys).
             trip_reasons = []
             for tc, r in zip(tool_calls, tool_results):
-                reason = circuit_breaker.record_error(tc.name, r.content)
+                _err_text = r.content.split("\n\n[hint] ", 1)[0] if "\n\n[hint] " in r.content else r.content
+                reason = circuit_breaker.record_error(tc.name, _err_text)
                 if reason:
                     trip_reasons.append(reason)
 
@@ -6198,40 +6184,6 @@ async def _execute_tool_call(
                 is_error=True,
             )
 
-    # Orchestration pre_tool_call middleware (opt-in; None/disabled = zero overhead)
-    _orch_pipeline = getattr(context, "orchestration_pipeline", None)
-    if _orch_pipeline is not None and getattr(_orch_pipeline, "enabled", False):
-        from prometheus.orchestration.types import ToolCallEvent as _OrchToolCallEvent
-
-        _orch_session = (
-            effective_session_id
-            if effective_session_id is not None
-            else (context.session_id or "__default__")
-        )
-        _orch_pre = _orch_pipeline.pre_tool_call(
-            _OrchToolCallEvent(
-                session_id=_orch_session,
-                tool_name=tool_name,
-                tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
-                cwd=str(context.cwd),
-            )
-        )
-        if not _orch_pre.allowed:
-            _msg = _orch_pre.reason
-            if _orch_pre.hint:
-                _msg = f"{_msg} Hint: {_orch_pre.hint}"
-            return ToolResultBlock(
-                tool_use_id=tool_use_id,
-                content=_msg or f"orchestration middleware blocked {tool_name}",
-                is_error=True,
-            )
-        if _orch_pre.short_circuit_output is not None:
-            return ToolResultBlock(
-                tool_use_id=tool_use_id,
-                content=_orch_pre.short_circuit_output,
-                is_error=False,
-            )
-
     if context.tool_registry is None:
         if context.telemetry is not None:
             context.telemetry.record(
@@ -7137,6 +7089,22 @@ async def _execute_tool_call(
                 session_id=_row_session,
             )
 
+    _orch_pipeline = getattr(context, "orchestration_pipeline", None)
+    _orch_run_key = _RUN_ORCH_KEY.get()
+    _orch_pre_hints: list[Any] = []
+    if _orch_pipeline is not None and _orch_run_key is not None and getattr(_orch_pipeline, "enabled", False):
+        try:
+            _orch_pre_hints = _orch_pipeline.inspect_before_execute(
+                _orch_run_key,
+                tool_name=tool_name,
+                tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
+                cwd=str(_run_paths(context)[0]),
+                decided_path=_decided_path,
+            )
+        except Exception:  # noqa: BLE001 - advisory guard must never break tool execution
+            log.debug("orchestration inspect_before_execute failed", exc_info=True)
+            _orch_pre_hints = []
+
     from prometheus.tools.base import ToolExecutionContext
     # M5: bound tool execution so a hung tool can't freeze the turn/session.
     # The timeout wraps ONLY tool.execute() — not the permission prompt above,
@@ -7233,7 +7201,7 @@ async def _execute_tool_call(
                 )
             except Exception:  # noqa: BLE001
                 log.debug("pillars.shadow: could not note a timeout", exc_info=True)
-        return ToolResultBlock(
+        _timeout_result = ToolResultBlock(
             tool_use_id=tool_use_id,
             content=(
                 f"Tool {tool_name} timed out after {_timeout:.0f}s and was "
@@ -7242,6 +7210,46 @@ async def _execute_tool_call(
             ),
             is_error=True,
         )
+        if _orch_pipeline is not None and _orch_run_key is not None and getattr(_orch_pipeline, "enabled", False):
+            _orch_to_post: list[Any] = []
+            try:
+                _orch_to_post = _orch_pipeline.observe_after_execute(
+                    _orch_run_key,
+                    tool_name=tool_name,
+                    tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
+                    output=_timeout_result.content,
+                    is_error=True,
+                    cwd=str(_run_paths(context)[0]),
+                    decided_path=_decided_path,
+                )
+            except Exception:  # noqa: BLE001 - advisory guard must never mask timeout
+                log.debug("orchestration observe_after_execute failed on timeout", exc_info=True)
+            _orch_to_hints = [*_orch_pre_hints, *_orch_to_post]
+            if _orch_to_hints:
+                _to_hint_lines = "\n".join(h.message for h in _orch_to_hints)
+                _to_hint_codes = ",".join(h.code for h in _orch_to_hints)
+                _timeout_result = ToolResultBlock(
+                    tool_use_id=tool_use_id,
+                    content=f"{_timeout_result.content}\n\n{_to_hint_lines}",
+                    is_error=True,
+                )
+                if context.telemetry is not None:
+                    try:
+                        context.telemetry.record(
+                            model=_serving_model(context),
+                            tool_name=tool_name,
+                            success=False,
+                            error_type=f"orchestration_hint:{_to_hint_codes}",
+                            error_detail=None if ephemeral else _to_hint_lines[:2000],
+                            served_model=served_model,
+                            parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                            session_id=_row_session,
+                            tool_use_id=tool_use_id,
+                            **_v2_pair_fields(),
+                        )
+                    except Exception:  # noqa: BLE001 - telemetry must not mask result
+                        log.debug("orchestration telemetry.record failed on timeout", exc_info=True)
+        return _timeout_result
     finally:
         _TOOL_EXECUTION.reset(_tool_ctx_token)
         _OWNER_APPROVED.reset(_owner_approved_token)
@@ -7427,35 +7435,48 @@ async def _execute_tool_call(
             },
         )
 
-    # Orchestration post_tool_call middleware (circuit breaker, mutation budget, read cache)
-    if _orch_pipeline is not None and getattr(_orch_pipeline, "enabled", False):
-        from prometheus.orchestration.types import ToolOutcomeEvent as _OrchToolOutcomeEvent
-
-        _orch_post = _orch_pipeline.post_tool_call(
-            _OrchToolOutcomeEvent(
-                session_id=_orch_session,
+    # Opt-in post-permission advisory orchestration guards (hint-only, never blocking).
+    if _orch_pipeline is not None and _orch_run_key is not None and getattr(_orch_pipeline, "enabled", False):
+        _orch_post_hints: list[Any] = []
+        try:
+            _orch_post_hints = _orch_pipeline.observe_after_execute(
+                _orch_run_key,
                 tool_name=tool_name,
                 tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
                 output=tool_result.content,
                 is_error=tool_result.is_error,
-                cwd=str(context.cwd),
+                cwd=str(_run_paths(context)[0]),
+                decided_path=_decided_path,
             )
-        )
-        if _orch_post.halt:
+        except Exception:  # noqa: BLE001 - advisory guard must never break tool execution
+            log.debug("orchestration observe_after_execute failed", exc_info=True)
+        _orch_hints = [*_orch_pre_hints, *_orch_post_hints]
+        if _orch_hints:
+            _hint_lines = "\n".join(h.message for h in _orch_hints)
+            _hint_codes = ",".join(h.code for h in _orch_hints)
             tool_result = ToolResultBlock(
                 tool_use_id=tool_result.tool_use_id,
-                content=(
-                    f"{tool_result.content}\n\n"
-                    f"[ORCHESTRATION_HALT status={_orch_post.status}] {_orch_post.reason}"
-                ),
-                is_error=True,
-            )
-        elif _orch_post.injected_note:
-            tool_result = ToolResultBlock(
-                tool_use_id=tool_result.tool_use_id,
-                content=f"{tool_result.content}\n\n{_orch_post.injected_note}",
+                content=f"{tool_result.content}\n\n{_hint_lines}" if tool_result.content else _hint_lines,
                 is_error=tool_result.is_error,
             )
+            if context.telemetry is not None:
+                try:
+                    context.telemetry.record(
+                        model=_serving_model(context),
+                        tool_name=tool_name,
+                        success=not tool_result.is_error,
+                        error_type=f"orchestration_hint:{_hint_codes}",
+                        error_detail=None if ephemeral else _hint_lines[:2000],
+                        served_model=served_model,
+                        parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                        session_id=_row_session,
+                        # Read-only turn/round linkage: never call _v2_call() a second
+                        # time for the same tool call (would double-advance _fail_streak).
+                        tool_use_id=tool_use_id,
+                        **_v2_pair_fields(),
+                    )
+                except Exception:  # noqa: BLE001 - telemetry must not mask result
+                    log.debug("orchestration telemetry.record failed", exc_info=True)
 
     # Sprint 20: Post-result hooks (e.g., LSP diagnostics — can modify result)
     if context.post_result_hooks:
@@ -7531,7 +7552,6 @@ class AgentLoop:
         acting_agent: str | None = None,
         delegated_by: str | None = None,
         orchestration_pipeline: object | None = None,
-        sampler_guard: object | None = None,
     ) -> None:
         self._provider = provider
         # SPRINT-provider-fallback: where a terminal provider failure degrades to.
@@ -7543,7 +7563,6 @@ class AgentLoop:
         self._acting_agent = acting_agent
         self._delegated_by = delegated_by
         self._orchestration_pipeline = orchestration_pipeline
-        self._sampler_guard = sampler_guard
         self._model = model
         self._tool_result_max = tool_result_max
         self._compactor = compactor
@@ -7737,7 +7756,6 @@ class AgentLoop:
             acting_agent=self._acting_agent,
             delegated_by=self._delegated_by,
             orchestration_pipeline=self._orchestration_pipeline,
-            sampler_guard=self._sampler_guard,
             session_id=session_id,
             session_state=session_state,
             file_mutation_verifier=self._file_mutation_verifier,

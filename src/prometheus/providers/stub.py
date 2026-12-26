@@ -384,12 +384,6 @@ class StubProvider(ModelProvider):
                 for t in request.tools
             ]
             payload["tool_choice"] = "auto"
-        elif getattr(request, "explicit_empty_tools", False):
-            payload["tools"] = []
-
-        logit_bias = getattr(request, "logit_bias", None)
-        if logit_bias:
-            payload["logit_bias"] = {str(k): float(v) for k, v in logit_bias.items()}
 
         url = f"{self._base_url}/v1/chat/completions"
         log.debug("POST %s model=%s messages=%d", url, request.model, len(messages))
