@@ -75,8 +75,10 @@ def test_dogfood_1_read_before_edit_mutation_budget_and_verify_reset(tmp_path: P
     _init_git_repo(tmp_path)
     app = tmp_path / "app.py"
 
-    # Daemon default helper turns orchestration ON out of the box.
-    pipeline = make_default_orchestration_pipeline({}, workspace_root=tmp_path)
+    # Opt-in via orchestration_middleware.enabled: true.
+    pipeline = make_default_orchestration_pipeline(
+        {"orchestration_middleware": {"enabled": True}}, workspace_root=tmp_path
+    )
     assert pipeline is not None and pipeline.enabled
 
     registry = build_tool_registry({})
@@ -179,7 +181,9 @@ def test_dogfood_1_read_before_edit_mutation_budget_and_verify_reset(tmp_path: P
 
 def test_dogfood_2_sleep_poll_blocked_and_circuit_breaker_halts_spiral(tmp_path: Path) -> None:
     """Real bash tool rejects sleep polling and circuit breaker halts after 2 hard errors."""
-    pipeline = make_default_orchestration_pipeline({}, workspace_root=tmp_path)
+    pipeline = make_default_orchestration_pipeline(
+        {"orchestration_middleware": {"enabled": True}}, workspace_root=tmp_path
+    )
     assert pipeline is not None
     registry = build_tool_registry({})
 
@@ -222,10 +226,12 @@ def test_dogfood_2_sleep_poll_blocked_and_circuit_breaker_halts_spiral(tmp_path:
 def test_dogfood_3_coordinator_spawns_subagent_tier_gate_dedup_handoff_and_cache(
     tmp_path: Path,
 ) -> None:
-    """Coordinator uses real `agent` tool: read-only downgrade, spill <= 4k, dedup, manifest, and WriteIntent unlock."""
+    """Coordinator uses real `agent` tool + SubagentSpawner: read-only downgrade, spill <= 4k, dedup, manifest, and WriteIntent unlock."""
     _init_git_repo(tmp_path)
     app = tmp_path / "app.py"
-    pipeline = make_default_orchestration_pipeline({}, workspace_root=tmp_path)
+    pipeline = make_default_orchestration_pipeline(
+        {"orchestration_middleware": {"enabled": True}}, workspace_root=tmp_path
+    )
     assert pipeline is not None
     registry = build_tool_registry({})
 
@@ -236,14 +242,13 @@ def test_dogfood_3_coordinator_spawns_subagent_tier_gate_dedup_handoff_and_cache
     )
     assert len(oversized_worker_report) > 7000
 
-    # Scripted sequence across BOTH coordinator and subagent calls on shared provider:
+    # Scripted sequence across coordinator and subagent calls on shared provider:
     # Turn 1 (coord): read_file app.py -> populates SharedReadCache
-    # Turn 2 (coord): agent(general-purpose, no write_intent) -> downgraded to explorer, spawns subagent
+    # Turn 2 (coord): agent(general-purpose) -> downgraded to explorer, spawns subagent 1
     # Turn 3 (subagent 1): returns oversized 7k report -> spilled to .prometheus/handoffs/<id>.md
     # Turn 4 (coord): duplicate agent(...) -> deduplicated immediately (no subagent turn!)
-    # Turn 5 (coord): agent(worker, write_intent=..., force_respawn=True) -> unlocked mutating_worker!
-    # Turn 6 (subagent 2): returns concise confirmation
-    # Turn 7 (coord): final summary
+    # Turn 5 (coord): final summary
+    # Followed by direct SubagentSpawner.spawn(write_intent=..., force_respawn=True) -> unlocks mutating_worker!
     provider = _ScriptedDogfoodProvider(
         turns=[
             [ToolUseBlock(id="a1", name="read_file", input={"path": str(app)})],
@@ -270,25 +275,8 @@ def test_dogfood_3_coordinator_spawns_subagent_tier_gate_dedup_handoff_and_cache
                     },
                 )
             ],
-            [
-                ToolUseBlock(
-                    id="a4",
-                    name="agent",
-                    input={
-                        "description": "Patch app",
-                        "prompt": "Update app.py safely",
-                        "subagent_type": "worker",
-                        "force_respawn": True,
-                        "write_intent": {
-                            "target_files": ["app.py"],
-                            "verification_cmd": "pytest test_app.py",
-                            "done_criteria": "test_add passes",
-                        },
-                    },
-                )
-            ],
+            [TextBlock(text="Coordinator finished read-only phase cleanly.")],
             [TextBlock(text="- Patched app.py\n- 1 passed")],
-            [TextBlock(text="Coordinator finished both phases cleanly.")],
         ]
     )
 
@@ -298,23 +286,37 @@ def test_dogfood_3_coordinator_spawns_subagent_tier_gate_dedup_handoff_and_cache
         cwd=tmp_path,
         orchestration_pipeline=pipeline,
     )
-    attach_subagent_spawner(loop)
+    spawner = attach_subagent_spawner(loop)
 
     res = asyncio.run(
         loop.run_async(
             system_prompt="You are a coordinator.",
-            user_message="Audit and patch app.py using subagents.",
+            user_message="Audit app.py using subagents.",
             session_id="dogfood-coord",
         )
     )
-    assert res.text == "Coordinator finished both phases cleanly."
+    assert res.text == "Coordinator finished read-only phase cleanly."
 
     # Request index 2 was subagent 1 (downgraded to read_only_explore: only read_file/grep/glob).
     sub1_tools = {t["name"] for t in provider.requests[2].tools}
     assert sub1_tools == {"read_file", "grep", "glob"}
 
-    # Request index 5 was subagent 2 (unlocked mutating_worker with WriteIntentContract: includes edit_file/write_file/bash).
-    sub2_tools = {t["name"] for t in provider.requests[5].tools}
+    # Mutating spawn with explicit WriteIntentContract + force_respawn unlocks mutating_worker.
+    mut_res = asyncio.run(
+        spawner.spawn(
+            task="Update app.py safely",
+            agent_type="worker",
+            parent_session_id="dogfood-coord",
+            force_respawn=True,
+            write_intent={
+                "target_files": ["app.py"],
+                "verification_cmd": "pytest test_app.py",
+                "done_criteria": "test_add passes",
+            },
+        )
+    )
+    assert mut_res.success
+    sub2_tools = {t["name"] for t in provider.requests[-1].tools}
     assert {"read_file", "edit_file", "write_file", "bash"}.issubset(sub2_tools)
 
     # Check spilled handoff artifact exists on disk and inline envelope stayed <= 4,000 chars.
@@ -343,8 +345,10 @@ def test_dogfood_3_coordinator_spawns_subagent_tier_gate_dedup_handoff_and_cache
 
 
 def test_dogfood_4_sampler_guard_blocks_phantom_tools_on_inkling_2_mini(tmp_path: Path) -> None:
-    """With default-ON pipeline, Inkling-2-Mini + P(__none__)>=0.90 strips tools and adds logit_bias."""
-    pipeline = make_default_orchestration_pipeline({}, workspace_root=tmp_path)
+    """With opt-in pipeline, Inkling-2-Mini + P(__none__)>=0.90 strips tools and adds logit_bias."""
+    pipeline = make_default_orchestration_pipeline(
+        {"orchestration_middleware": {"enabled": True}}, workspace_root=tmp_path
+    )
     assert pipeline is not None
     registry = build_tool_registry({})
 
@@ -371,10 +375,11 @@ def test_dogfood_4_sampler_guard_blocks_phantom_tools_on_inkling_2_mini(tmp_path
     assert req.logit_bias == {"151657": -100.0}
 
 
-def test_dogfood_5_config_opt_out_disables_daemon_pipeline() -> None:
-    """Confirm orchestration_middleware.enabled: false cleanly opts out in daemon boot."""
-    assert make_default_orchestration_pipeline({}) is not None
+def test_dogfood_5_config_opt_in_default_off_in_daemon() -> None:
+    """Confirm daemon defaults to OFF (zero drift) and opts in via orchestration_middleware.enabled: true."""
+    assert make_default_orchestration_pipeline({}) is None
     assert make_default_orchestration_pipeline({"orchestration_middleware": {"enabled": False}}) is None
-    # Default load_orchestration_config (unit-test constructor) still respects explicit flags.
+    active = make_default_orchestration_pipeline({"orchestration_middleware": {"enabled": True}})
+    assert active is not None and active.enabled
     disabled = OrchestrationMiddlewarePipeline(OrchestrationConfig(enabled=False))
     assert not disabled.enabled

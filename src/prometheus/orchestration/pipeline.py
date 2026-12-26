@@ -298,14 +298,14 @@ def make_default_orchestration_pipeline(
     *,
     workspace_root: Path | None = None,
 ) -> OrchestrationMiddlewarePipeline | None:
-    """Build the daemon's orchestration middleware pipeline (opt-out, ON by default).
+    """Build the daemon's orchestration middleware pipeline (opt-in, OFF by default).
 
-    Set ``orchestration_middleware.enabled: false`` in ``prometheus.yaml`` to disable.
+    Enable with ``orchestration_middleware.enabled: true`` in ``prometheus.yaml``.
     Individual middlewares remain independently togglable under ``orchestration_middleware``.
     """
     from prometheus.orchestration.config import load_orchestration_config
 
-    parsed = load_orchestration_config(config, default_enabled=True)
+    parsed = load_orchestration_config(config, default_enabled=False)
     if not parsed.enabled:
         return None
     return OrchestrationMiddlewarePipeline(parsed, workspace_root=workspace_root)

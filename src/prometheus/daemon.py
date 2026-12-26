@@ -1483,7 +1483,8 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # Multi-agent orchestration middleware pipeline (circuit breaker, read-before-edit,
     # sleep-poll guard, capability tier gate, spawn dedup, handoff compactor, watchdog,
     # sampler guard, shared read cache, mutation budget, resource leases, notifications).
-    # Opt-out via orchestration_middleware.enabled: false; on by default in the daemon.
+    # Opt-in via orchestration_middleware.enabled: true (default false — zero behavior
+    # change or replay drift until explicitly enabled in prometheus.yaml).
     orch_pipeline: object | None = None
     try:
         from prometheus.orchestration.pipeline import make_default_orchestration_pipeline
