@@ -1247,9 +1247,17 @@ def run_coding_task(args) -> int:
     # model ""). The name reaches the adapter, the session and every
     # telemetry row of the run. An unreachable server keeps the hint, as the
     # CLI does; Ollama serves the name it is asked for, so nothing to detect.
-    if model_cfg.get("provider", "llama_cpp") in ("llama_cpp", "tensorfold"):
+    _code_provider = model_cfg.get("provider", "llama_cpp")
+    if _code_provider in ("llama_cpp", "tensorfold"):
         model_name = _detect_model_or_fallback(model_cfg, model_name)
         model_cfg["model"] = model_name
+    elif _code_provider in ("vllm", "lm_studio", "openai_compatible") and not str(model_cfg.get("model") or "").strip():
+        served_code = _detect_served_model(model_cfg)
+        if served_code:
+            model_name = served_code
+            model_cfg["model"] = served_code
+            if hasattr(provider, "_model") and not getattr(provider, "_model", ""):
+                provider._model = served_code
     # And the served template's verdict, read the way the interactive CLI reads
     # it, so a model the registry does not list (Bonsai, Ornith) resolves its
     # tier here exactly as it does for a chat turn.
@@ -2306,6 +2314,16 @@ def main() -> None:
         else:
             log.info("Using model name from config: %s", model_name)
         model_cfg["model"] = model_name
+    elif (
+        local_single_provider in ("vllm", "lm_studio", "openai_compatible")
+        and not str(model_cfg.get("model") or "").strip()
+    ):
+        served = _detect_served_model(model_cfg)
+        if served:
+            model_name = served
+            model_cfg["model"] = served
+            if hasattr(provider, "_model") and not getattr(provider, "_model", ""):
+                provider._model = served
 
     security_gate = create_security_gate(security_cfg, getattr(args, "config", None))
     # The background-task manager vets every shell command a task_create call starts, with the same gate the

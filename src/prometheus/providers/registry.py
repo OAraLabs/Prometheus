@@ -189,9 +189,12 @@ LOCAL_OPENAI_COMPAT_DEFAULTS: dict[str, dict[str, Any]] = {
 # still configurable the normal way: set `api_key_env` and this is not used.
 LOCAL_PLACEHOLDER_BEARER = "local"
 
-# Providers that serve from a box you own. Both build their request body with the
-# shared OpenAI-shape builder, so both can carry an `image_url` part.
-_LOCAL_PROVIDERS = {"llama_cpp", "ollama"} | _LOCAL_OPENAI_COMPAT_PROVIDERS
+# Providers that serve from a box you own — the single shared list across the
+# backend registry, worker routing, bot queue/spend, fallback, and telemetry.
+# Both build their request body with the shared OpenAI-shape builder, so both
+# can carry an `image_url` part.
+LOCAL_PROVIDERS: frozenset[str] = frozenset({"llama_cpp", "ollama"}) | frozenset(_LOCAL_OPENAI_COMPAT_PROVIDERS)
+_LOCAL_PROVIDERS = LOCAL_PROVIDERS
 
 # Every key ProviderRegistry.create reads, per provider. A router rule or
 # fallback entry carrying any other key is refused at load: a key create()

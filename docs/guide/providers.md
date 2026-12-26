@@ -53,11 +53,11 @@ backend_probe:
   timeout_s: 5.0   # per backend
 ```
 
-What a probe records, per backend: the served model (llama.cpp `/props` + `/v1/models`; ollama `/api/tags`, `/api/ps`, `/api/show`; TensorFold `/v1/models`), the **reported** context window, **detected** vision, latency, and `changed_at` — set when a box starts serving a different model than it did last time, so a llama-server restarted onto another GGUF is known at the next read rather than the next daemon restart. A failed probe keeps the last good facts visible and flips `ok` with the error; a backend nothing has asked yet says `probed: false`, which is different from down.
+What a probe records, per backend: the served model (llama.cpp `/props` + `/v1/models`; ollama `/api/tags`, `/api/ps`, `/api/show`; TensorFold `/v1/models`; vLLM, LM Studio, and OpenAI-compatible servers via `local_probe` across `/api/v0/models`, `/version`, and `/v1/models`), the **reported** context window, **detected** vision, latency, and `changed_at` — set when a box starts serving a different model than it did last time, so a llama-server restarted onto another GGUF is known at the next read rather than the next daemon restart. A failed probe keeps the last good facts visible and flips `ok` with the error; a backend nothing has asked yet says `probed: false`, which is different from down.
 
 Where it shows: `/backends` on every chat surface and in Beacon (`refresh` forces a re-probe), `GET /api/backends` (`?refresh=1`), `POST /api/backends/{name}/probe`, and the `backends` block on `/api/status` — cache only there, so a status call never waits on a dead box.
 
-Names become slash commands, so they follow Telegram's grammar (`[a-z0-9_]{1,32}`) and may not collide with a cloud preset or a built-in command. A bad entry is refused with its reason — logged at boot and listed by `/backends` — and the rest still load. Only `llama_cpp`, `ollama`, and `tensorfold` are backends; cloud providers are slash-command presets.
+Names become slash commands, so they follow Telegram's grammar (`[a-z0-9_]{1,32}`) and may not collide with a cloud preset or a built-in command. A bad entry is refused with its reason — logged at boot and listed by `/backends` — and the rest still load. Local providers (`llama_cpp`, `ollama`, `vllm`, `lm_studio`, `tensorfold`, and `openai_compatible`) are backends; cloud providers are slash-command presets.
 
 One thing the registry deliberately does not do: it never changes what a box serves. llama-server is one model per process, and swapping it is a restart of that box's service, outside Prometheus. `/4090` points a chat at the box; what the box serves is the box's business, and the registry reports it.
 

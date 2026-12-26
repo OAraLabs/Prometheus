@@ -221,9 +221,9 @@ def is_hosted_provider(provider_name: str | None) -> bool:
     name included, is hosted: the safe answer when the machine's layout is at
     stake.
     """
-    from prometheus.providers.registry import _LOCAL_PROVIDERS
+    from prometheus.providers.registry import LOCAL_PROVIDERS
 
-    return str(provider_name or "").strip().lower() not in _LOCAL_PROVIDERS
+    return str(provider_name or "").strip().lower() not in LOCAL_PROVIDERS
 
 
 def include_infrastructure_in_hosted_prompt(config: dict | None) -> bool:

@@ -7094,7 +7094,7 @@ def create_app(
         primary_provider = config.get("model", {}).get("provider", "local")
         # The primary as the registry last saw it (list_models re-probes it first when stale). Reachability, the
         # model it serves and its path come from that probe, as for the backend rows; a primary the registry does not
-        # probe (no registry; LM Studio, vLLM or a cloud primary) has no health to go by and stays available.
+        # probe (no registry, or a cloud primary) has no health to go by and stays available.
         reg = _registry()
         st = reg.status(_LOCAL_MODEL_KEY) if reg is not None else None
         probed = st if st is not None and st.probed else None

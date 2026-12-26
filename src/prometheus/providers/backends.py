@@ -58,6 +58,11 @@ PROBES
   window a loaded model serves: ``context_length``), and
   ``POST /api/show`` for the spec's default model (``capabilities``, and the
   TRAINED ``*.context_length`` in ``model_info``, kept as ``trained_ctx``).
+* tensorfold: ``GET /v1/models`` (``context_length`` / ``max_model_len`` and
+  ``capabilities``).
+* vllm, lm_studio, openai_compatible: identified through
+  ``providers.local_probe`` (``/api/v0/models``, ``/version``, ``/v1/models``,
+  including parent-window inheritance for vLLM LoRA adapters).
 
 Results are cached per backend with a TTL. A probe that fails records the
 error and keeps the last good ``model``/``n_ctx`` visible as *stale*, so a
@@ -75,6 +80,7 @@ blocking boot beyond that) or when a reader asks with an expired TTL.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -82,6 +88,8 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
+
+from prometheus.providers.registry import LOCAL_PROVIDERS, resolve_model_base_url
 
 log = logging.getLogger(__name__)
 
@@ -95,12 +103,8 @@ NAME_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 #: What ``api_key_env`` must look like: the NAME of an environment variable, never the key itself.
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
-#: Providers whose server can be started with a key (llama.cpp and TensorFold's ``--api-key``). Ollama has none of its own.
-KEYED_PROVIDERS = frozenset({"llama_cpp", "tensorfold"})
-
-#: Provider names this registry knows how to probe. Anything else is refused
-#: at load: a "backend" the registry cannot ask is a URL, not a backend.
-LOCAL_PROVIDERS = frozenset({"llama_cpp", "ollama", "tensorfold"})
+#: Providers whose server can be started with a key (llama.cpp and the local OpenAI-compatible servers). Ollama has none of its own.
+KEYED_PROVIDERS = LOCAL_PROVIDERS - {"ollama"}
 
 #: Names a backend may not take even when the grammar allows them: the cloud
 #: preset commands, their aliases, and the routing commands whose meaning
@@ -332,21 +336,18 @@ class BackendRegistry:
         model_cfg = config.get("model") or {}
         primary_provider = str(model_cfg.get("provider") or "llama_cpp")
         if primary_provider in LOCAL_PROVIDERS:
-            default_url = (
-                "http://localhost:8080" if primary_provider == "llama_cpp"
-                else "http://localhost:8080/v1" if primary_provider == "tensorfold"
-                else "http://localhost:11434"
-            )
-            specs.append(BackendSpec(
-                name=PRIMARY_NAME,
-                provider=primary_provider,
-                base_url=str(model_cfg.get("base_url") or default_url).rstrip("/"),
-                model=(str(model_cfg.get("model")).strip() or None) if model_cfg.get("model") else None,
-                is_primary=True,
-                # The primary's key variable rides along, so switching a session back to `local` keeps it. A bad
-                # name here is the provider's to refuse at boot; the registry just does not carry it.
-                api_key_env=_primary_key_env(model_cfg, primary_provider),
-            ))
+            primary_url = resolve_model_base_url(model_cfg)
+            if primary_url:
+                specs.append(BackendSpec(
+                    name=PRIMARY_NAME,
+                    provider=primary_provider,
+                    base_url=primary_url,
+                    model=(str(model_cfg.get("model")).strip() or None) if model_cfg.get("model") else None,
+                    is_primary=True,
+                    # The primary's key variable rides along, so switching a session back to `local` keeps it. A bad
+                    # name here is the provider's to refuse at boot; the registry just does not carry it.
+                    api_key_env=_primary_key_env(model_cfg, primary_provider),
+                ))
         # A cloud primary has no local backend to probe; the registry then holds
         # only the configured backends. `local` stays reserved either way.
 
@@ -564,6 +565,7 @@ ENGINE_NAMES = {
     "lm_studio": "LM Studio",
     "vllm": "vLLM",
     "tensorfold": "TensorFold",
+    "openai_compatible": "OpenAI-compatible",
 }
 
 
@@ -599,13 +601,15 @@ async def probe_backend(spec: BackendSpec, timeout_s: float) -> BackendStatus:
             return st
         headers["Authorization"] = f"Bearer {key}"
     started = time.monotonic()
-    async with httpx.AsyncClient(timeout=timeout_s, headers=headers) as client:
+    async with httpx.AsyncClient(timeout=timeout_s, headers=headers, follow_redirects=False) as client:
         if spec.provider == "llama_cpp":
             await _probe_llama_cpp(client, spec, st)
         elif spec.provider == "ollama":
             await _probe_ollama(client, spec, st)
         elif spec.provider == "tensorfold":
             await _probe_tensorfold(client, spec, st)
+        elif spec.provider in ("vllm", "lm_studio", "openai_compatible"):
+            await _probe_local_identified(client, spec, st)
         else:  # pragma: no cover - refused at validation
             st.error = f"no probe for provider {spec.provider!r}"
             return st
@@ -753,4 +757,80 @@ async def _probe_tensorfold(client: Any, spec: BackendSpec, st: BackendStatus) -
                 st.vision = bool(caps.get("vision"))
             st.extra["capabilities"] = dict(caps)
 
+    st.ok = True
+
+
+async def _probe_local_identified(client: Any, spec: BackendSpec, st: BackendStatus) -> None:
+    """Probe ``vllm``, ``lm_studio``, and ``openai_compatible`` through :func:`local_probe.async_identify`."""
+    from prometheus.providers import local_probe
+    from prometheus.providers.openai_compat import models_url, server_root_url
+
+    root_url = server_root_url(spec.base_url)
+    auth_status: int | None = None
+
+    async def ask(path: str, body: dict[str, Any] | None = None) -> local_probe.ProbeReply | None:
+        nonlocal auth_status
+        url = models_url(spec.base_url) if path == "/v1/models" else f"{root_url}{path}"
+        method = "POST" if body is not None else "GET"
+        req_kw: dict[str, Any] = {"json": body} if body is not None else {}
+        async with client.stream(method, url, **req_kw) as resp:
+            status = resp.status_code
+            if status in (401, 403):
+                auth_status = status
+                return local_probe.ProbeReply(status=status, json=None)
+            chunks: list[bytes] = []
+            total = 0
+            limit = local_probe.MAX_ANSWER_BYTES
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total <= limit + 1:
+                    chunks.append(chunk)
+                if total > limit:
+                    break
+        parsed: Any = None
+        if status == 200 and total <= local_probe.MAX_ANSWER_BYTES:
+            try:
+                parsed = json.loads(b"".join(chunks).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = None
+        return local_probe.ProbeReply(status=status, json=parsed)
+
+    found = await local_probe.async_identify(ask, base_url=spec.base_url, max_models=None)
+    if found is None:
+        st.ok = False
+        if auth_status in (401, 403):
+            st.error = (
+                f"server rejected API key (HTTP {auth_status})"
+                if spec.api_key_env
+                else f"server requires an API key (HTTP {auth_status})"
+            )
+        else:
+            label = ENGINE_NAMES.get(spec.provider, spec.provider)
+            st.error = f"no {label} server answered at {spec.base_url}"
+        return
+
+    ids = tuple(m.id for m in found.models if m.id)
+    loaded = tuple(m.id for m in found.models if m.id and m.loaded is True)
+    st.available_models = ids
+    st.loaded_models = loaded
+    st.extra["detected_app"] = found.app
+    if found.version:
+        st.extra["version"] = found.version
+
+    if spec.model:
+        target: str | None = spec.model
+        if target not in ids:
+            label = ENGINE_NAMES.get(spec.provider, spec.provider)
+            st.error = f"configured model {target!r} is not served on this {label} server"
+    else:
+        target = (
+            next((m.id for m in found.models if m.usable and m.loaded is True), None)
+            or next((m.id for m in found.models if m.usable), None)
+            or (loaded[0] if loaded else None)
+            or (ids[0] if ids else None)
+        )
+
+    st.model = target
+    matched = next((m for m in found.models if m.id == target), None) if target else None
+    st.n_ctx = matched.window if matched is not None else None
     st.ok = True

@@ -83,17 +83,19 @@ def register_model_routes(app: Any, *, auth_on: Callable[[], bool]) -> None:
 
     def view(request: Request, *, warnings: list[Notice] | None = None, **extra: Any) -> dict[str, Any]:
         """The state both GET and PUT answer with."""
-        running = ms.describe(running_section(request))
+        running_sec = running_section(request)
+        running = ms.describe(running_sec)
         section = saved_section(request)
         saved = ms.after_restart(section) if section is not None else running
-        pending = saved != running or bool(getattr(request.app.state, _KEY_PENDING, False))
+        section_changed = ms.is_pending(running_sec, section)
+        pending = section_changed or bool(getattr(request.app.state, _KEY_PENDING, False))
         notices = list(warnings or [])
         if pending:
             notices.insert(0, Notice(
                 RESTART_REQUIRED,
                 "A saved change is waiting for a restart: "
                 + (f"the daemon will come back with {saved['provider']} ({saved['model'] or 'its default model'})."
-                   if saved != running else "the daemon will use the new key.")))
+                   if section_changed else "the daemon will use the new key.")))
         for variable, what in ((ms.PIN_PROVIDER, "provider"), (ms.PIN_MODEL, "model")):
             if what in ms.pins():
                 notices.append(Notice(
