@@ -744,7 +744,7 @@ class LoopContext:
     divergence_detector: object | None = None
     # Sprint 20: LSP post-result hooks (modify tool result after execution)
     post_result_hooks: list[object] | None = None
-    # Opt-in run-scoped orchestration guards (read-before-edit hint, sleep-poll hint,
+    # Opt-in run-scoped orchestration guards (read-before-edit hint,
     # repeated-error hint, and bounded subagent handoff compaction). None when off.
     orchestration_pipeline: object | None = None
     # Tool Calling Middle Layer sprint
@@ -4093,6 +4093,20 @@ async def _run_loop(
             else:
                 failed_call_signatures.pop(_sig, None)
 
+        # Strip trailing/leading orchestration hints before repeat & breaker
+        # checks ONLY when the orchestration pipeline is enabled.
+        _orch_enabled = bool(
+            getattr(context, "orchestration_pipeline", None) is not None
+            and getattr(context.orchestration_pipeline, "enabled", False)
+        )
+
+        def _strip_orch_hints(content: str) -> str:
+            if "\n\n[hint] " in content:
+                return content.split("\n\n[hint] ", 1)[0]
+            if content.startswith("[hint] "):
+                return ""
+            return content
+
         # LONGHAUL-1: feed the progress detector BEFORE _apply_cross_result_budget
         # crops anything -- truncation can make two different results identical
         # and manufacture a repeat that never happened. The verdict is held and
@@ -4118,8 +4132,9 @@ async def _run_loop(
 
                     _ro = declared_read_only(_tool_obj)
                 _ro_cache[_name] = _ro
+            _rep_content = _strip_orch_hints(_r.content) if _orch_enabled else _r.content
             repeat_trip = repeat_detector.record(
-                _tc, _r.content, blocked=(_i in _blocked),
+                _tc, _rep_content, blocked=(_i in _blocked),
                 read_only=_ro_cache[_name],
             )
             if repeat_trip is not None:
@@ -4143,11 +4158,11 @@ async def _run_loop(
         # --- Circuit breaker ---
         all_errors = all(r.is_error for r in tool_results)
         if all_errors:
-            # Build composite key from all tool results in this dispatch (strip any
-            # trailing orchestration advisory hint so hints never alter breaker keys).
+            # Build composite key from all tool results in this dispatch. Only
+            # strip orchestration hints when the pipeline is enabled.
             trip_reasons = []
             for tc, r in zip(tool_calls, tool_results):
-                _err_text = r.content.split("\n\n[hint] ", 1)[0] if "\n\n[hint] " in r.content else r.content
+                _err_text = _strip_orch_hints(r.content) if _orch_enabled else r.content
                 reason = circuit_breaker.record_error(tc.name, _err_text)
                 if reason:
                     trip_reasons.append(reason)
@@ -7091,10 +7106,10 @@ async def _execute_tool_call(
 
     _orch_pipeline = getattr(context, "orchestration_pipeline", None)
     _orch_run_key = _RUN_ORCH_KEY.get()
-    _orch_pre_hints: list[Any] = []
+    _orch_pre_note: Any = None
     if _orch_pipeline is not None and _orch_run_key is not None and getattr(_orch_pipeline, "enabled", False):
         try:
-            _orch_pre_hints = _orch_pipeline.inspect_before_execute(
+            _orch_pre_note = _orch_pipeline.inspect_before_execute(
                 _orch_run_key,
                 tool_name=tool_name,
                 tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
@@ -7103,7 +7118,7 @@ async def _execute_tool_call(
             )
         except Exception:  # noqa: BLE001 - advisory guard must never break tool execution
             log.debug("orchestration inspect_before_execute failed", exc_info=True)
-            _orch_pre_hints = []
+            _orch_pre_note = None
 
     from prometheus.tools.base import ToolExecutionContext
     # M5: bound tool execution so a hung tool can't freeze the turn/session.
@@ -7211,9 +7226,9 @@ async def _execute_tool_call(
             is_error=True,
         )
         if _orch_pipeline is not None and _orch_run_key is not None and getattr(_orch_pipeline, "enabled", False):
-            _orch_to_post: list[Any] = []
+            _orch_to_hints: list[Any] = []
             try:
-                _orch_to_post = _orch_pipeline.observe_after_execute(
+                _orch_to_hints = _orch_pipeline.observe_after_execute(
                     _orch_run_key,
                     tool_name=tool_name,
                     tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
@@ -7221,10 +7236,10 @@ async def _execute_tool_call(
                     is_error=True,
                     cwd=str(_run_paths(context)[0]),
                     decided_path=_decided_path,
+                    pre_note=_orch_pre_note,
                 )
             except Exception:  # noqa: BLE001 - advisory guard must never mask timeout
                 log.debug("orchestration observe_after_execute failed on timeout", exc_info=True)
-            _orch_to_hints = [*_orch_pre_hints, *_orch_to_post]
             if _orch_to_hints:
                 _to_hint_lines = "\n".join(h.message for h in _orch_to_hints)
                 _to_hint_codes = ",".join(h.code for h in _orch_to_hints)
@@ -7233,22 +7248,25 @@ async def _execute_tool_call(
                     content=f"{_timeout_result.content}\n\n{_to_hint_lines}",
                     is_error=True,
                 )
-                if context.telemetry is not None:
+                _rec_run = getattr(context.telemetry, "record_run", None) if context.telemetry is not None else None
+                if callable(_rec_run):
                     try:
-                        context.telemetry.record(
-                            model=_serving_model(context),
-                            tool_name=tool_name,
-                            success=False,
-                            error_type=f"orchestration_hint:{_to_hint_codes}",
-                            error_detail=None if ephemeral else _to_hint_lines[:2000],
-                            served_model=served_model,
-                            parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                        _turn_f = _v2_pair_fields()
+                        _rec_run(
+                            "orchestration",
+                            f"hint:{_to_hint_codes}",
+                            "success",
+                            summary={
+                                "tool_name": tool_name,
+                                "codes": [h.code for h in _orch_to_hints],
+                                "tool_use_id": tool_use_id,
+                            },
                             session_id=_row_session,
-                            tool_use_id=tool_use_id,
-                            **_v2_pair_fields(),
+                            model=_serving_model(context),
+                            round_index=_turn_f.get("round_index"),
                         )
                     except Exception:  # noqa: BLE001 - telemetry must not mask result
-                        log.debug("orchestration telemetry.record failed on timeout", exc_info=True)
+                        log.debug("orchestration record_run failed on timeout", exc_info=True)
         return _timeout_result
     finally:
         _TOOL_EXECUTION.reset(_tool_ctx_token)
@@ -7437,9 +7455,9 @@ async def _execute_tool_call(
 
     # Opt-in post-permission advisory orchestration guards (hint-only, never blocking).
     if _orch_pipeline is not None and _orch_run_key is not None and getattr(_orch_pipeline, "enabled", False):
-        _orch_post_hints: list[Any] = []
+        _orch_hints: list[Any] = []
         try:
-            _orch_post_hints = _orch_pipeline.observe_after_execute(
+            _orch_hints = _orch_pipeline.observe_after_execute(
                 _orch_run_key,
                 tool_name=tool_name,
                 tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
@@ -7447,10 +7465,10 @@ async def _execute_tool_call(
                 is_error=tool_result.is_error,
                 cwd=str(_run_paths(context)[0]),
                 decided_path=_decided_path,
+                pre_note=_orch_pre_note,
             )
         except Exception:  # noqa: BLE001 - advisory guard must never break tool execution
             log.debug("orchestration observe_after_execute failed", exc_info=True)
-        _orch_hints = [*_orch_pre_hints, *_orch_post_hints]
         if _orch_hints:
             _hint_lines = "\n".join(h.message for h in _orch_hints)
             _hint_codes = ",".join(h.code for h in _orch_hints)
@@ -7459,24 +7477,26 @@ async def _execute_tool_call(
                 content=f"{tool_result.content}\n\n{_hint_lines}" if tool_result.content else _hint_lines,
                 is_error=tool_result.is_error,
             )
-            if context.telemetry is not None:
+            # Record in subsystem_runs (never tool_calls) so one tool call is never counted twice.
+            _rec_run = getattr(context.telemetry, "record_run", None) if context.telemetry is not None else None
+            if callable(_rec_run):
                 try:
-                    context.telemetry.record(
-                        model=_serving_model(context),
-                        tool_name=tool_name,
-                        success=not tool_result.is_error,
-                        error_type=f"orchestration_hint:{_hint_codes}",
-                        error_detail=None if ephemeral else _hint_lines[:2000],
-                        served_model=served_model,
-                        parsed_tool_call=None if ephemeral else _call_json(tool_name, tool_input),
+                    _turn_f = _v2_pair_fields()
+                    _rec_run(
+                        "orchestration",
+                        f"hint:{_hint_codes}",
+                        "success",
+                        summary={
+                            "tool_name": tool_name,
+                            "codes": [h.code for h in _orch_hints],
+                            "tool_use_id": tool_use_id,
+                        },
                         session_id=_row_session,
-                        # Read-only turn/round linkage: never call _v2_call() a second
-                        # time for the same tool call (would double-advance _fail_streak).
-                        tool_use_id=tool_use_id,
-                        **_v2_pair_fields(),
+                        model=_serving_model(context),
+                        round_index=_turn_f.get("round_index"),
                     )
                 except Exception:  # noqa: BLE001 - telemetry must not mask result
-                    log.debug("orchestration telemetry.record failed", exc_info=True)
+                    log.debug("orchestration record_run failed", exc_info=True)
 
     # Sprint 20: Post-result hooks (e.g., LSP diagnostics — can modify result)
     if context.post_result_hooks:

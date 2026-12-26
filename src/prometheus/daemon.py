@@ -1480,16 +1480,14 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     except Exception as exc:
         logger.warning("FileMutationVerifier not available: %s", exc)
 
-    # Opt-in run-scoped orchestration guards (repeated-error hint, read-before-edit hint,
-    # sleep-polling hint, and bounded subagent handoff compaction). Strictly off unless
-    # ``orchestration_middleware.enabled: true`` is set in prometheus.yaml.
+    # Opt-in run-scoped orchestration guards (2nd-failure error-loop hint, failed
+    # read-before-edit hint, and fail-open subagent report spill over tool_result_max).
+    # Strictly off unless ``orchestration_middleware.enabled: true`` in prometheus.yaml.
     orch_pipeline: object | None = None
     try:
         from prometheus.orchestration.pipeline import make_default_orchestration_pipeline
 
-        orch_pipeline = make_default_orchestration_pipeline(
-            config, workspace_root=_work_folder
-        )
+        orch_pipeline = make_default_orchestration_pipeline(config)
         if orch_pipeline is not None:
             logger.info("OrchestrationMiddlewarePipeline: enabled (run-scoped advisory guards active)")
     except Exception as exc:

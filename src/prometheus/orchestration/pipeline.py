@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from prometheus.orchestration.config import OrchestrationConfig, load_orchestration_config
-from prometheus.orchestration.guards import RunGuards
+from prometheus.orchestration.guards import PreExecuteNote, RunGuards
 from prometheus.orchestration.handoff_compactor import HandoffEnvelopeCompactor
 from prometheus.orchestration.types import HandoffEnvelope, ToolHint
 
@@ -18,20 +18,18 @@ class OrchestrationMiddlewarePipeline:
         self,
         config: OrchestrationConfig | None = None,
         *,
-        workspace_root: Path | None = None,
+        spill_dir: Path | None = None,
         guards: RunGuards | None = None,
         handoff_compactor: HandoffEnvelopeCompactor | None = None,
     ) -> None:
         self.config = config or OrchestrationConfig(enabled=False)
-        self.workspace_root = workspace_root
         self.guards = guards or RunGuards(
             error_loop=self.config.error_loop,
             read_before_edit=self.config.read_before_edit,
-            sleep_polling=self.config.sleep_polling,
         )
         self.handoff_compactor = handoff_compactor or HandoffEnvelopeCompactor(
             self.config.handoff_compactor,
-            workspace_root=workspace_root,
+            spill_dir=spill_dir,
         )
 
     @property
@@ -54,10 +52,10 @@ class OrchestrationMiddlewarePipeline:
         tool_input: dict[str, Any],
         cwd: str = "",
         decided_path: str | None = None,
-    ) -> list[ToolHint]:
-        """Return pre-execution advisory hints (called AFTER permission check; never blocks)."""
+    ) -> PreExecuteNote:
+        """Inspect a tool call AFTER permission check (never blocks)."""
         if not self.config.enabled:
-            return []
+            return PreExecuteNote()
         return self.guards.inspect_before_execute(
             run_key,
             tool_name=tool_name,
@@ -76,8 +74,9 @@ class OrchestrationMiddlewarePipeline:
         is_error: bool,
         cwd: str = "",
         decided_path: str | None = None,
+        pre_note: PreExecuteNote | None = None,
     ) -> list[ToolHint]:
-        """Update run state and return post-execution advisory hints (never blocks)."""
+        """Update run state and return advisory hints (never blocks)."""
         if not self.config.enabled:
             return []
         return self.guards.observe_after_execute(
@@ -88,6 +87,7 @@ class OrchestrationMiddlewarePipeline:
             is_error=is_error,
             cwd=cwd,
             decided_path=decided_path,
+            pre_note=pre_note,
         )
 
     def compact_subagent_report(
@@ -95,34 +95,28 @@ class OrchestrationMiddlewarePipeline:
         *,
         task_id: str,
         raw_output: str,
-        status: str = "completed",
-        workspace_root: Path | None = None,
+        max_inline_tokens: int | None = None,
     ) -> HandoffEnvelope:
-        """Compact oversized subagent reports inside the workspace and clean up old files."""
+        """Spill oversized subagent reports (> tool_result_max), failing open on any error."""
         raw_text = raw_output or ""
         if not self.config.enabled:
             return HandoffEnvelope(
-                status=status,
-                files_changed=(),
-                test_result="not_reported",
-                key_findings=(),
-                artifact_path=None,
                 inline_text=raw_text,
+                artifact_path=None,
                 spilled=False,
                 raw_chars=len(raw_text),
             )
         return self.handoff_compactor.compact(
             task_id=task_id,
             raw_output=raw_text,
-            status=status,
-            workspace_root=workspace_root or self.workspace_root,
+            max_inline_tokens=max_inline_tokens,
         )
 
 
 def make_default_orchestration_pipeline(
     config: dict[str, Any] | None = None,
     *,
-    workspace_root: Path | None = None,
+    spill_dir: Path | None = None,
 ) -> OrchestrationMiddlewarePipeline | None:
     """Build the daemon's orchestration pipeline strictly from ``orchestration_middleware.enabled: true``.
 
@@ -131,4 +125,4 @@ def make_default_orchestration_pipeline(
     parsed = load_orchestration_config(config)
     if not parsed.enabled:
         return None
-    return OrchestrationMiddlewarePipeline(parsed, workspace_root=workspace_root)
+    return OrchestrationMiddlewarePipeline(parsed, spill_dir=spill_dir)

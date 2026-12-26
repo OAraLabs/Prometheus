@@ -5,10 +5,9 @@ from prometheus.orchestration.config import (
     HandoffCompactorConfig,
     OrchestrationConfig,
     ReadBeforeEditConfig,
-    SleepPollingConfig,
     load_orchestration_config,
 )
-from prometheus.orchestration.guards import RunGuards, detect_sleep_polling
+from prometheus.orchestration.guards import PreExecuteNote, RunGuards
 from prometheus.orchestration.handoff_compactor import HandoffEnvelopeCompactor
 from prometheus.orchestration.pipeline import (
     OrchestrationMiddlewarePipeline,
@@ -23,11 +22,10 @@ __all__ = [
     "HandoffEnvelopeCompactor",
     "OrchestrationConfig",
     "OrchestrationMiddlewarePipeline",
+    "PreExecuteNote",
     "ReadBeforeEditConfig",
     "RunGuards",
-    "SleepPollingConfig",
     "ToolHint",
-    "detect_sleep_polling",
     "load_orchestration_config",
     "make_default_orchestration_pipeline",
 ]
