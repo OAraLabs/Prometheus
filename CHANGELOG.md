@@ -6,6 +6,119 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.7 (2026-12-25)
+
+### Before you upgrade
+
+- Update Beacon to 0.6.9 first. A routine missed while the machine slept or the daemon was off now runs once when it
+  comes back, by default (`missed_policy: run_once`, within `missed_window_hours`, default 6); set
+  `missed_policy: skip` to wait for the next slot instead. Beacon 0.6.7 and 0.6.8 choose "skip" by leaving the field
+  out, so with 0.10.7 a "skip" chosen there would stay `run_once`; Beacon 0.6.9 sends it. The first start after
+  upgrading replays nothing.
+- Bots on local backends now run one background turn at a time and give way to your chats
+  (`bots.max_concurrent_local_background`, 1–4, default 1). If you run several local bots at once, they now queue;
+  raise the setting if your machine can serve more.
+- A local pillar you already run now also observes your Telegram, Slack, Discord and `POST /api/chat` turns, not only
+  Beacon's; with `pillars.shadow.content: true` it reads their message text too. Set it to `false`, or switch the
+  pillar Off, if you don't want that.
+- No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
+  `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
+  `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
+
+### Changes
+
+- Bots: unattended background turns on local backends (`local`, `ollama`, `llama_cpp`, `mlx`, `vllm` and the like)
+  now give way to your interactive chats. They run one at a time by default (`bots.max_concurrent_local_background`,
+  1–4) and yield between model calls while you are chatting. Cloud and API bots are not queued. A queued run does
+  not hold its bot, so you can chat with that bot or hand it work meanwhile. Time spent queued or yielding does not
+  count toward `bots.unattended_run_timeout_seconds`; `bots.local_queue_timeout_seconds` (default 2 hours) caps it,
+  and a run that hits the cap says it was waiting for the local model. Pause Everything, disable and delete drop
+  queued runs, and a run queued across a pause does not start after you resume.
+- Bots: work a bot hands off with `delegate_to_bot` during your chat with it is part of that chat, through the whole
+  chain: it never queues behind background runs and never yields (delegated bots still run unattended for
+  approvals). A chat with a bot on a cloud model no longer holds back local background bots. Other chats still do,
+  whatever model they use, because a chat can switch models between rounds.
+- Bots: a routine missed while the machine slept or the daemon was off runs once when it comes back, if the missed
+  slot is within `missed_window_hours` (1–72, default 6), as routines did before while the daemon stayed up. Set
+  `missed_policy: skip` to wait for the next slot instead; it is written to the bot's YAML, and each skipped run is
+  logged. Widening either setting asks you to confirm, and editing a routine without these fields keeps its
+  current values. Pause Everything and disabled bots or routines are never replayed, and the first start after
+  upgrading replays nothing.
+- Bots: `GET /api/bots` adds `local_queue` and `runs_summary` (the last 24 hours' runs counted by status, including
+  `max_turns`, plus catch-ups and cost), and `GET /api/bots/{id}` adds `recent_runs` and each routine's missed-run
+  settings. The server advertises the `bot_wake_catchup` and `bot_run_summaries` capabilities.
+- Bots: unattended bot runs (routines, triggers, handoffs, and unattended manual runs) now receive a request-only
+  wrap-up notice on each remaining round once remaining turns or tool calls drop to the low-budget threshold, with
+  updated counts each round and no saved-history pollution; attended bot chats are unchanged.
+- Bots: hitting `max_turns_per_run` or the tool-iteration cap now records a distinct `max_turns` status and
+  `stop_reason` across `BotRunner` history, `BotRoutineScheduler`, webhook/channel triggers, `GET /api/bots`, and
+  `GET /api/bots/{id}`, and `delegate_to_bot` warns when a peer bot stopped at its turn limit so the caller knows
+  the partial answer may be incomplete.
+- Bots: internal bots can watch local folders (`watch_folders`: path, glob, prompt, cooldown). A file dropped
+  there starts a run once two checks of the folder (about 10 seconds apart) find it unchanged, so a copy still
+  in progress waits; a file's own date is never used, so files copied with their old dates work. Bursts are
+  batched by `cooldown_seconds` (10–86400, default 60), and at most 16 folders per bot. Each folder has at
+  most one run at a time, even when several triggers or bots watch it: files that arrive meanwhile wait and go
+  together in the next run. If a bot keeps starting itself by saving into a folder it watches, each run
+  started only by files that appeared while the run before was going waits twice as long as the last, up to a
+  day; a file you drop in while no run is going still runs as usual, and nothing is dropped. Only files
+  directly in the folder are watched, not subfolders, and files dropped while Prometheus is stopped do not
+  start a run. A folder that cannot be read in full (missing, unreadable, or over 10,000 entries) is skipped
+  and logged once until it can be read again. Paths are refused if they are the filesystem root, your home
+  folder, Prometheus's own data or config folders, another bot's folder, a denied path, or a symlink. If a
+  saved folder becomes one of these later, only that trigger stops, with the reason shown on the bot; saving
+  the bot again asks you to fix or remove it, and disabling it always works. Internet-facing bots cannot use
+  them. Adding, enabling or widening a folder trigger asks you to confirm, and Pause Everything stops them:
+  files that appear while paused never start a run.
+- Bots: a folder trigger run that never starts (Pause Everything, the bot over its daily budget, or the local
+  model staying busy past `bots.local_queue_timeout_seconds`) keeps its files: they go with the next run, and
+  the run's history entry says how many (`kept_for_next_run`). While the reason lasts, each refusal in a row
+  doubles the wait, from the cooldown up to a day, so an over-budget bot does not retry every minute; once the
+  pause is lifted, the budget allows the run or the local model is free, the files go at the next check.
+  Meanwhile other triggers on the same folder go first. A run that already began is never retried, since it
+  may have acted.
+- Bots: known limit: two bots that save into each other's watched folders keep starting each other, as often
+  as their run time and cooldown allow (with quick runs and a 10-second cooldown, about 180 runs an hour). The
+  watcher cannot tell a file another bot saved from one you saved, so it does not slow this down. Do not point
+  two bots at each other's folders; turning off either trigger, or Pause Everything, stops it.
+- Bots: `GET /api/bots/{id}/files` lists a bot's workspace and `GET /api/bots/{id}/files/read` previews a file
+  (up to 500 entries, 256 KiB; symlinks and special files refused). Both are operator-only. The server
+  advertises the `bot_folder_triggers` and `bot_files` capabilities.
+- Pillars: a settings API for local pillars, for Beacon's Pillars page (capability `pillars`). `GET /api/pillars`
+  lists each configured pillar with its mode, state (not set up, off, idle, starting, running, stopped after
+  errors), the version and model it reported, whether it reads messages, and seven days of counts: suggestions
+  made and used, guard flags, median time and errors. Counts only, never message text or skill and tool names.
+  `PUT /api/pillars/{id}` switches it between Off and Watch only and sets whether it can read messages, with no
+  restart: the change applies from the next message, and a reply already running finishes as it started. Only
+  `pillars.shadow.enabled` and `pillars.shadow.content` are saved, with the config file's comments kept, and a
+  change that cannot be saved is not applied. The pillar's command line is never shown or accepted. Owner only:
+  a chat-only device is refused.
+- Pillars: a configured pillar now also observes Telegram, Slack, Discord and `POST /api/chat` turns, not only
+  Beacon's. With no pillar configured nothing changes.
+- Pillars: Help mode for a local pillar, skills only. With `pillars.shadow.apply: [skill_surface]` (Help on Beacon's
+  Pillars page), a turn you started waits at most 0.5 s for the pillar's skill pick; a pick at or above
+  `pillars.shadow.skill_min_confidence` (new, default 0.40) of a skill the run may already use is shown to the model
+  as a suggestion: the skill's name and description, on your message in that request only. Nothing is saved to the
+  conversation, the offered tools and system prompt do not change, and every tool call still goes through the gate
+  and approvals. When the pillar is at least as sure of a tool this run already has (say `message` for "Send 'running
+  late' to my Slack"), no skill is suggested. A bot's own runs (routines, webhooks, hand-offs) get no suggestion. Tool picks and the guard stay record-only: `apply` refuses
+  `tool_surface` and `pre_tool_guard`. A shown pick's `hook_calls` row is marked `applied = 1`. The settings API now
+  offers `help`; it writes `apply: [skill_surface]`, and Watch writes `apply: []`.
+- **Computer use hardening & privacy floor:** added multi-language high-consequence button labels (Latin + CJK/Cyrillic/Hebrew/Arabic), code-enforced negative goal constraints (`"don't send it"`, `"without closing"`), a hardcoded unlocked password-manager vault floor, and additive `computer_use.privacy.{private_apps,private_sites}` denylists enforced across binding, execution, and thumbnail capture.
+- **Passive read-only Window Watch (`computer/watch.py`):** added read-only `WatchManager` and person-only `/api/computer/watches` endpoints (`shows`, `gone`, or `progress` on a bound window) with 2-poll flicker debounce, password-oracle and vault floors, and `computer_watch_update` SignalBus events.
+- Tools (`web_fetch`): oversized responses now append an explicit truncation notice showing kept vs. total characters
+  and stating that omitted fields were not fetched and must not be inferred; HTML-to-text extraction and SSRF DNS
+  resolution (`check_url` and `guard_request_hop`) run off the asyncio event loop via `asyncio.to_thread`.
+- Tests: the unattended-approval tests wait for the approval request to appear (up to 5 s) instead of a fixed
+  20–30 ms sleep, which failed on slow CI runners. A sample path in the approval-prompt test is now generic.
+- Tests: the floor tests (`test_cron_floor.py`, `test_devices_db_floor.py`, `test_pause_floor.py`,
+  `test_startup_floor.py`, `test_state_floor_keys_launch.py`, `test_trusted_state_floor.py`) no longer write to the
+  audit store of whoever runs the suite. They unset `PROMETHEUS_DATA_DIR` and `PROMETHEUS_CONFIG_DIR` to test the
+  default layout, so the gates they built kept their audit store in the real `~/.prometheus/data/security/`, and
+  every local run added test decisions to the live `audit.db` and `permission_audit.jsonl`. Those gates now keep
+  their audit rows in a temporary folder and judge the same paths as before. Rows that earlier runs added are left
+  in place.
+
 ## 0.10.6 (2026-12-22)
 
 ### Before you upgrade
