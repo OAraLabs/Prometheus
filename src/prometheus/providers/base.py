@@ -44,6 +44,12 @@ class ApiMessageRequest:
     # (Ollama's ``options.num_ctx``) is asked for exactly this, so the window
     # served is the window budgeted. Every other provider ignores it.
     context_window: int | None = None
+    # Optional OpenAI/vLLM single-token or token-map logit bias (e.g. from the
+    # System-1 P(__none__) sampler guard). None = omitted from payload.
+    logit_bias: dict[str, float] | None = None
+    # When True and ``tools`` is empty, explicitly emit ``"tools": []`` in
+    # OpenAI/vLLM payloads instead of omitting the key.
+    explicit_empty_tools: bool = False
 
 
 @dataclass(frozen=True)

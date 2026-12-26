@@ -1480,6 +1480,22 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     except Exception as exc:
         logger.warning("FileMutationVerifier not available: %s", exc)
 
+    # Multi-agent orchestration middleware pipeline (circuit breaker, read-before-edit,
+    # sleep-poll guard, capability tier gate, spawn dedup, handoff compactor, watchdog,
+    # sampler guard, shared read cache, mutation budget, resource leases, notifications).
+    # Opt-out via orchestration_middleware.enabled: false; on by default in the daemon.
+    orch_pipeline: object | None = None
+    try:
+        from prometheus.orchestration.pipeline import make_default_orchestration_pipeline
+
+        orch_pipeline = make_default_orchestration_pipeline(
+            config, workspace_root=_work_folder
+        )
+        if orch_pipeline is not None:
+            logger.info("OrchestrationMiddlewarePipeline: enabled (P0+P1 core guards active)")
+    except Exception as exc:
+        logger.warning("OrchestrationMiddlewarePipeline not available: %s", exc)
+
     # SPRINT-CONTEXT-COMPACTOR: assembly-time span compaction, behind
     # compaction.enabled (default false → from_config returns None and the
     # loop is untouched). SignalBus late-wired in the SENTINEL block.
@@ -1643,6 +1659,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         tool_loader=tool_loader,
         nudge=nudge,
         file_mutation_verifier=fmv,
+        orchestration_pipeline=orch_pipeline,
         # Delegation chain (blackboard protocol §10, experimental): who acts
         # and who granted, on every tool_calls row. Off (the shipped default)
         # → None → NULL columns, exactly as before. The daemon's own turns
@@ -3205,6 +3222,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 # drops it in a `finally`). The same defect was already live
                 # on telegram-vs-cron, which share this instance too.
                 file_mutation_verifier=fmv,
+                orchestration_pipeline=orch_pipeline,
                 # ...and the SIXTH — the first that the field-level parity
                 # guard could NOT have caught: the nudge was never a
                 # LoopContext field at all, it was injected by

@@ -277,6 +277,12 @@ class OpenAICompatProvider(ModelProvider):
             payload["tool_choice"] = _native_tool_choice(
                 getattr(request, "tool_choice", "auto"), provider_name=self.provider_name
             )
+        elif getattr(request, "explicit_empty_tools", False):
+            payload["tools"] = []
+
+        logit_bias = getattr(request, "logit_bias", None)
+        if logit_bias:
+            payload["logit_bias"] = {str(k): float(v) for k, v in logit_bias.items()}
 
         # Build URL — version-suffixed bases (/v1, /v4, /v1beta) already name
         # the API root; everything else gets the /v1 prefix.

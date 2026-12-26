@@ -744,6 +744,11 @@ class LoopContext:
     divergence_detector: object | None = None
     # Sprint 20: LSP post-result hooks (modify tool result after execution)
     post_result_hooks: list[object] | None = None
+    # Multi-agent orchestration middleware pipeline & System-1 P(__none__) sampler guard.
+    # Both default to None so existing loops and tests run unchanged when unconfigured.
+    orchestration_pipeline: object | None = None
+    sampler_guard: object | None = None
+    instinct_p_none: float | None = None
     # Tool Calling Middle Layer sprint
     tool_loader: object | None = None     # DynamicToolLoader for deferred loading
     compactor: object | None = None       # ContextCompactor (compaction.enabled)
@@ -3149,17 +3154,43 @@ async def _run_loop(
                     _help_marked[0] = True
                     for _rid in _help_rows:
                         _shadow_seam.mark_applied(_rid)
+            _req_tools = _payload_tools
+            _req_suppress_tools = not tools_enabled
+            _req_logit_bias: dict[str, float] | None = None
+            _req_explicit_empty_tools = False
+            _sg = getattr(context, "sampler_guard", None)
+            if _sg is None and getattr(context, "orchestration_pipeline", None) is not None:
+                _orch_p = context.orchestration_pipeline
+                if getattr(_orch_p, "enabled", False):
+                    _sg = getattr(_orch_p, "sampler_guard", None)
+            if _sg is not None:
+                _p_none = getattr(context, "instinct_p_none", None)
+                if _p_none is None and isinstance(context.tool_metadata, dict):
+                    _p_none = context.tool_metadata.get("instinct_p_none")
+                if _p_none is not None:
+                    _sg_dec = _sg.evaluate(
+                        model=_model,
+                        p_none=_p_none,
+                        tools=_req_tools,
+                    )
+                    if _sg_dec.triggered:
+                        _req_tools = _sg_dec.effective_tools
+                        _req_suppress_tools = True
+                        _req_logit_bias = _sg_dec.logit_bias
+                        _req_explicit_empty_tools = True
             return ApiMessageRequest(
                 model=_model,
                 messages=_rendered,
                 system_prompt=per_call_system_prompt,
                 max_tokens=round_max_tokens[0],
-                tools=_payload_tools,
+                tools=_req_tools,
                 suppress_thinking=context.suppress_thinking,
-                suppress_tools=not tools_enabled,
+                suppress_tools=_req_suppress_tools,
                 tool_choice=round_tool_choice,
                 # The window this round was budgeted for: Ollama loads exactly it.
                 context_window=_budgeted_window(context, _model),
+                logit_bias=_req_logit_bias,
+                explicit_empty_tools=_req_explicit_empty_tools,
             )
 
         def _window_for(_model: str) -> tuple[int, bool]:
@@ -6167,6 +6198,40 @@ async def _execute_tool_call(
                 is_error=True,
             )
 
+    # Orchestration pre_tool_call middleware (opt-in; None/disabled = zero overhead)
+    _orch_pipeline = getattr(context, "orchestration_pipeline", None)
+    if _orch_pipeline is not None and getattr(_orch_pipeline, "enabled", False):
+        from prometheus.orchestration.types import ToolCallEvent as _OrchToolCallEvent
+
+        _orch_session = (
+            effective_session_id
+            if effective_session_id is not None
+            else (context.session_id or "__default__")
+        )
+        _orch_pre = _orch_pipeline.pre_tool_call(
+            _OrchToolCallEvent(
+                session_id=_orch_session,
+                tool_name=tool_name,
+                tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
+                cwd=str(context.cwd),
+            )
+        )
+        if not _orch_pre.allowed:
+            _msg = _orch_pre.reason
+            if _orch_pre.hint:
+                _msg = f"{_msg} Hint: {_orch_pre.hint}"
+            return ToolResultBlock(
+                tool_use_id=tool_use_id,
+                content=_msg or f"orchestration middleware blocked {tool_name}",
+                is_error=True,
+            )
+        if _orch_pre.short_circuit_output is not None:
+            return ToolResultBlock(
+                tool_use_id=tool_use_id,
+                content=_orch_pre.short_circuit_output,
+                is_error=False,
+            )
+
     if context.tool_registry is None:
         if context.telemetry is not None:
             context.telemetry.record(
@@ -7362,6 +7427,36 @@ async def _execute_tool_call(
             },
         )
 
+    # Orchestration post_tool_call middleware (circuit breaker, mutation budget, read cache)
+    if _orch_pipeline is not None and getattr(_orch_pipeline, "enabled", False):
+        from prometheus.orchestration.types import ToolOutcomeEvent as _OrchToolOutcomeEvent
+
+        _orch_post = _orch_pipeline.post_tool_call(
+            _OrchToolOutcomeEvent(
+                session_id=_orch_session,
+                tool_name=tool_name,
+                tool_input=dict(tool_input) if isinstance(tool_input, dict) else {},
+                output=tool_result.content,
+                is_error=tool_result.is_error,
+                cwd=str(context.cwd),
+            )
+        )
+        if _orch_post.halt:
+            tool_result = ToolResultBlock(
+                tool_use_id=tool_result.tool_use_id,
+                content=(
+                    f"{tool_result.content}\n\n"
+                    f"[ORCHESTRATION_HALT status={_orch_post.status}] {_orch_post.reason}"
+                ),
+                is_error=True,
+            )
+        elif _orch_post.injected_note:
+            tool_result = ToolResultBlock(
+                tool_use_id=tool_result.tool_use_id,
+                content=f"{tool_result.content}\n\n{_orch_post.injected_note}",
+                is_error=tool_result.is_error,
+            )
+
     # Sprint 20: Post-result hooks (e.g., LSP diagnostics — can modify result)
     if context.post_result_hooks:
         from prometheus.engine.tool_context import DECIDED_PATH as _DECIDED_PATH
@@ -7435,6 +7530,8 @@ class AgentLoop:
         output_caps: object | None = None,
         acting_agent: str | None = None,
         delegated_by: str | None = None,
+        orchestration_pipeline: object | None = None,
+        sampler_guard: object | None = None,
     ) -> None:
         self._provider = provider
         # SPRINT-provider-fallback: where a terminal provider failure degrades to.
@@ -7445,6 +7542,8 @@ class AgentLoop:
         # only when the feature is enabled; None otherwise.
         self._acting_agent = acting_agent
         self._delegated_by = delegated_by
+        self._orchestration_pipeline = orchestration_pipeline
+        self._sampler_guard = sampler_guard
         self._model = model
         self._tool_result_max = tool_result_max
         self._compactor = compactor
@@ -7637,6 +7736,8 @@ class AgentLoop:
             tool_metadata=self._tool_metadata,
             acting_agent=self._acting_agent,
             delegated_by=self._delegated_by,
+            orchestration_pipeline=self._orchestration_pipeline,
+            sampler_guard=self._sampler_guard,
             session_id=session_id,
             session_state=session_state,
             file_mutation_verifier=self._file_mutation_verifier,

@@ -7,13 +7,15 @@
 from __future__ import annotations
 
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
 
 
 class AgentToolInput(BaseModel):
     """Arguments for the Agent tool."""
+
+    model_config = ConfigDict(extra="allow")
 
     description: str = Field(description="Short description (3-5 words) of the subagent task.")
     prompt: str = Field(description="Full task prompt for the subagent.")
@@ -55,6 +57,8 @@ class AgentTool(BaseTool):
             # id is derived from (descriptive only) — none for an ephemeral turn.
             parent_session_id=None if context.metadata.get("ephemeral")
             else context.metadata.get("effective_session_id"),
+            write_intent=getattr(arguments, "write_intent", None),
+            force_respawn=bool(getattr(arguments, "force_respawn", False)),
         )
 
         if not result.success:
