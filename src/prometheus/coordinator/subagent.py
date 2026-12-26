@@ -54,6 +54,8 @@ class SubagentSpawner:
         adapter: Any | None = None,
         telemetry: Any | None = None,
         permission_checker: Any | None = None,
+        orchestration_pipeline: Any | None = None,
+        tool_result_max: int = 0,
     ) -> None:
         self._provider = provider
         self._parent_registry = parent_tool_registry
@@ -65,6 +67,8 @@ class SubagentSpawner:
         # The gate each subagent's loop runs under. None keeps the old behaviour (no gate at all); see
         # attach_subagent_spawner for why the daemon always passes one.
         self._permission_checker = permission_checker
+        self._orchestration_pipeline = orchestration_pipeline
+        self._tool_result_max = tool_result_max
         self._active: dict[str, asyncio.Task] = {}
 
     def _build_tool_registry(self, tool_names: list[str] | None) -> ToolRegistry | None:
@@ -286,6 +290,7 @@ class SubagentSpawner:
             permission_checker=self._permission_checker,
             acting_agent=child_acting,
             delegated_by=parent_acting,
+            orchestration_pipeline=self._orchestration_pipeline,
         )
 
         logger.info(
@@ -310,7 +315,7 @@ class SubagentSpawner:
                         record_summary={"parent_session": parent_session_id},
                         held_profile=held_profile,
                     )
-                return SubagentResult(
+                sub_res = SubagentResult(
                     agent_id=agent_id,
                     agent_type=agent_type,
                     text=result.text,
@@ -321,20 +326,67 @@ class SubagentSpawner:
                         "session_id": child_bot_session_id,
                     },
                 )
-            result = await loop.run_async(
-                system_prompt=effective_prompt,
-                user_message=task,
-                record_session_id=record_session_id,
-                record_summary={"parent_session": parent_session_id},
-                held_profile=held_profile,
-            )
-            return SubagentResult(
-                agent_id=agent_id,
-                agent_type=agent_type,
-                text=result.text,
-                turns=result.turns,
-                success=True,
-            )
+            else:
+                result = await loop.run_async(
+                    system_prompt=effective_prompt,
+                    user_message=task,
+                    record_session_id=record_session_id,
+                    record_summary={"parent_session": parent_session_id},
+                    held_profile=held_profile,
+                )
+                sub_res = SubagentResult(
+                    agent_id=agent_id,
+                    agent_type=agent_type,
+                    text=result.text,
+                    turns=result.turns,
+                    success=True,
+                )
+
+            _orch = self._orchestration_pipeline
+            # Skip handoff spilling for bot subagents to preserve owner/bot isolation,
+            # and wrap compaction in its own fail-open boundary so a compaction error
+            # can never turn a completed subagent into a failed one.
+            if not in_bot_run and _orch is not None and getattr(_orch, "enabled", False):
+                try:
+                    envelope = _orch.compact_subagent_report(
+                        task_id=agent_id,
+                        raw_output=sub_res.text,
+                        max_inline_tokens=self._tool_result_max if self._tool_result_max > 0 else None,
+                    )
+                    if envelope.spilled:
+                        sub_res = SubagentResult(
+                            agent_id=sub_res.agent_id,
+                            agent_type=sub_res.agent_type,
+                            text=envelope.inline_text,
+                            turns=sub_res.turns,
+                            success=True,
+                            metadata={
+                                **dict(sub_res.metadata),
+                                "handoff_artifact_path": envelope.artifact_path,
+                                "handoff_spilled": True,
+                            },
+                        )
+                        _rec_run = getattr(self._telemetry, "record_run", None) if self._telemetry is not None else None
+                        if callable(_rec_run):
+                            try:
+                                _rec_run(
+                                    "orchestration",
+                                    "handoff_compacted",
+                                    "success",
+                                    summary={
+                                        "agent_id": agent_id,
+                                        "raw_chars": envelope.raw_chars,
+                                        "raw_tokens": envelope.raw_tokens,
+                                        "artifact_path": envelope.artifact_path,
+                                    },
+                                    session_id=record_session_id,
+                                    model=model or self._model,
+                                )
+                            except Exception:  # noqa: BLE001 - telemetry must not mask result
+                                logger.debug("subagent handoff record_run failed", exc_info=True)
+                except Exception as comp_exc:  # noqa: BLE001 - fail open on compaction errors
+                    logger.warning("Subagent %s handoff compaction failed (failing open): %s", agent_id, comp_exc)
+            return sub_res
         except Exception as exc:
             logger.error("Subagent %s failed: %s", agent_id, exc)
             return SubagentResult(
@@ -388,6 +440,8 @@ def attach_subagent_spawner(agent_loop: AgentLoop) -> SubagentSpawner:
         adapter=agent_loop._adapter,
         telemetry=agent_loop._telemetry,
         permission_checker=agent_loop._permission_checker,
+        orchestration_pipeline=getattr(agent_loop, "_orchestration_pipeline", None),
+        tool_result_max=getattr(agent_loop, "_tool_result_max", 0),
     )
     if agent_loop._tool_metadata is None:
         agent_loop._tool_metadata = {}
