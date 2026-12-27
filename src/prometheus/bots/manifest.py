@@ -658,6 +658,8 @@ _BACKEND_ALIASES: dict[str, str] = {
     "llamacpp": "local",
     "local": "local",
     "ollama": "ollama",
+    "lmstudio": "lm_studio",
+    "lm_studio": "lm_studio",
     "anthropic": "anthropic",
     "claude": "anthropic",
     "openai": "openai",

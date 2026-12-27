@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from prometheus.providers.registry import LOCAL_PROVIDERS as _REGISTRY_LOCAL_PROVIDERS
 from prometheus.security.log_redaction import redact_capture as _redact
 from prometheus.security.log_redaction import redact_json_text, redact_secrets
 
@@ -68,9 +69,7 @@ _CLOUD_PROVIDERS: frozenset[str] = frozenset(
 # whichever bucket the default happens to be. Mislabelling a LOCAL provider
 # as cloud is the worse direction — it would file student output as teacher
 # exemplars and quietly poison the training corpus.
-_LOCAL_PROVIDERS: frozenset[str] = frozenset(
-    {"llama_cpp", "ollama", "lm_studio", "vllm", "tensorfold", "openai_compatible", "stub"}
-)
+_LOCAL_PROVIDERS: frozenset[str] = _REGISTRY_LOCAL_PROVIDERS | frozenset({"stub"})
 
 
 # D3 denominator honesty: these error types are POLICY outcomes — the

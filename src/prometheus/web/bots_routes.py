@@ -395,10 +395,14 @@ def register_bots_routes(
             # The owner's turn has priority on the local model only when this bot's model is local:
             # a bot chat on a cloud model does not hold back local background bots.
             from prometheus.bots import is_local_bot_backend
+            from prometheus.telemetry.cost import billing_host_of
 
             gate_cm: Any = (
                 runner.local_inference_gate.interactive()
-                if is_local_bot_backend(manifest.model.backend, manifest.model.plan)
+                if is_local_bot_backend(
+                    manifest.model.backend, manifest.model.plan,
+                    manifest.model.base_url or billing_host_of(partial_usage.get("provider_obj")),
+                )
                 else nullcontext()
             )
             with meter_cm:

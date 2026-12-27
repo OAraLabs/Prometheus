@@ -1599,9 +1599,9 @@ profiles:
 # Names must match [a-z0-9_]{1,32} (Telegram's command grammar) and may not
 # collide with a cloud preset (/claude, /qwen, …) or a built-in command. A bad
 # entry is refused with its reason (logged, and shown by /backends); the rest
-# still load. Providers: llama_cpp | ollama only — cloud providers are
-# slash-command presets, not backends. Values are machine-specific and belong
-# in the live config only.
+# still load. Providers: llama_cpp | ollama | vllm | lm_studio | tensorfold |
+# openai_compatible — cloud providers are slash-command presets, not backends.
+# Values are machine-specific and belong in the live config only.
 # Example:
 #   backends:
 #     4090:
@@ -1609,6 +1609,9 @@ profiles:
 #       base_url: http://gpu-box:8080
 #       api_key_env: GPU_BOX_LLAMA_KEY       # only for a server started with --api-key: the
 #                                            # variable's NAME; the key goes in the env file
+#     gpu_box:
+#       provider: vllm
+#       base_url: http://gpu-box:8000/v1
 #     mini:
 #       provider: ollama
 #       base_url: http://localhost:11434
@@ -1617,8 +1620,7 @@ profiles:
 #       context_limit: 32768                 # a HINT, used only when the probe cannot size it
 backends: {}
 
-# How the registry probes. A probe is HTTP only (llama.cpp /props + /v1/models;
-# ollama /api/tags, /api/ps, /api/show) — no SSH. A llama.cpp backend with
+# How the registry probes. A probe is HTTP only — no SSH. A backend with
 # api_key_env sends its key as a bearer token; nothing else is sent.
 backend_probe:
   ttl_s: 60          # a read older than this re-probes; /backends refresh forces it

@@ -230,7 +230,7 @@ def build_fallback_target(
     if not model:
         return None
     try:
-        from prometheus.providers.registry import ProviderRegistry
+        from prometheus.providers.registry import LOCAL_PROVIDERS, ProviderRegistry
 
         provider = ProviderRegistry.create(cfg)
     except Exception:  # noqa: BLE001 — an unbuildable fallback is "no fallback", not a crash
@@ -239,8 +239,8 @@ def build_fallback_target(
         model=model,
         provider_name=provider_name,
         provider=provider,
-        # llama_cpp and ollama serve from this box; everything else is a remote API.
-        is_local_backend=provider_name in ("llama_cpp", "ollama"),
+        # Every local provider serves from hardware you own; everything else is a remote API.
+        is_local_backend=provider_name in LOCAL_PROVIDERS,
         backend=str(cfg.get("backend")) if cfg.get("backend") else None,
     )
 

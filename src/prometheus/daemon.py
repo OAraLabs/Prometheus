@@ -1009,7 +1009,9 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             )
     else:
         model_name = config_model
-        logger.info("Cloud provider: %s, model: %s", model_config.get("provider"), model_name)
+        prov_str = str(model_config.get("provider") or "")
+        kind_label = "Cloud" if ProviderRegistry.is_cloud(prov_str) else "Local"
+        logger.info("%s provider: %s, model: %s", kind_label, model_config.get("provider"), model_name)
 
     # Thinking-suppression capability probe. MEASURED, never assumed.
     #
@@ -1119,7 +1121,7 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # and never blocks boot. From here on the catalog, /api/status, /backends
     # (and, in later PRs, the router and Anatomy) read THIS table; nothing else
     # probes a backend.
-    from prometheus.providers.backends import BackendRegistry, set_registry
+    from prometheus.providers.backends import PRIMARY_NAME, BackendRegistry, set_registry
     backend_registry = BackendRegistry.from_config(config)
     set_registry(backend_registry)
     try:
@@ -1130,16 +1132,31 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         logger.warning("Backend registry: boot probe did not finish cleanly: %s", exc)
     logger.info("%s", backend_registry.render_table())
 
+    # Adopt the primary local server's probed model (when model.model was left blank
+    # to mean "ask the server") and context window for engines like vllm / lm_studio /
+    # openai_compatible that are probed via BackendRegistry rather than provider methods.
+    local_st = backend_registry.status(PRIMARY_NAME)
+    if local_st is not None and local_st.ok:
+        if detected_ctx_size is None and local_st.n_ctx:
+            detected_ctx_size = local_st.n_ctx
+            logger.info("Server context size: %d tokens", detected_ctx_size)
+        if not str(model_config.get("model") or "").strip() and local_st.model:
+            model_name = local_st.model
+            model_config["model"] = local_st.model
+            if hasattr(provider, "_model") and not getattr(provider, "_model", ""):
+                provider._model = local_st.model
+
     # Where each context window came from, said once at boot: a WARNING for a
     # window that is a guess and for an override no served model matches
     # (audit 2026-10-16: both were silent). /api/status carries the result.
     from prometheus.context.window_report import report_at_startup
+    from prometheus.providers.registry import LOCAL_PROVIDERS
     try:
         report_at_startup(
             config, local_model=model_name, detected_limit=detected_ctx_size,
             registry=backend_registry,
-            # A local server (llama.cpp, Ollama, TensorFold) has a window to detect; a cloud primary has none.
-            local_server=(getattr(provider, "provider_name", "") in ("llama_cpp", "ollama", "tensorfold")
+            # Every local server has a window to detect; a cloud primary has none.
+            local_server=(getattr(provider, "provider_name", "") in LOCAL_PROVIDERS
                           or hasattr(provider, "detect_context_size")),
         )
     except Exception:  # noqa: BLE001 — a report must never stop a boot

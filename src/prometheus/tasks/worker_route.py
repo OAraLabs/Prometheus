@@ -34,12 +34,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from prometheus.providers.registry import LOCAL_PROVIDERS as _LOCAL_PROVIDERS
+
 #: The picker key of the configured primary (``model:``) — the catalog's
 #: ``local`` row and the backend registry's reserved name.
 PRIMARY_KEY = "local"
-
-#: Providers that serve from a box this install runs (no cloud credential).
-_LOCAL_PROVIDERS = frozenset({"llama_cpp", "ollama", "lm_studio", "vllm", "tensorfold", "openai_compatible"})
 
 #: Where the operator chooses a different route for every worker.
 SETTING_HINT = "Settings → Worker model (workers.model)"

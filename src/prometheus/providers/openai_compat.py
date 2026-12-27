@@ -14,6 +14,7 @@ import json
 import logging
 import re
 from typing import Any, AsyncIterator, Callable
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -44,11 +45,28 @@ log = logging.getLogger(__name__)
 _VERSIONED_BASE_RE = re.compile(r"/v\d+[a-z0-9]*$")
 
 
+def _has_versioned_path(base_url: str) -> bool:
+    """True when *base_url*'s URL path ends in a version segment (``/v1``, ``/v4``, ``/v1beta``).
+
+    Parsed via :func:`urlsplit` so a bare hostname starting with ``v<digits>``
+    (e.g. ``https://v100``) is never mistaken for a version path segment.
+    """
+    path = urlsplit(base_url).path.rstrip("/")
+    return bool(path and _VERSIONED_BASE_RE.search(path))
+
+
+def server_root_url(base_url: str) -> str:
+    """Strip a trailing API version path segment (``/v1``, ``/v4``) without touching scheme or host."""
+    parts = urlsplit(base_url.rstrip("/"))
+    path = _VERSIONED_BASE_RE.sub("", parts.path.rstrip("/"))
+    return urlunsplit((parts.scheme, parts.netloc, path, "", "")).rstrip("/")
+
+
 def models_url(base_url: str) -> str:
     """``/models`` under a base by the same rule as :func:`_chat_completions_url`: a base ending in a version segment
     is the API root (``…/v1`` → ``…/v1/models``), anything else gets ``/v1/models``."""
     base = base_url.rstrip("/")
-    if _VERSIONED_BASE_RE.search(base):
+    if _has_versioned_path(base):
         return f"{base}/models"
     return f"{base}/v1/models"
 
@@ -58,14 +76,14 @@ def _chat_completions_url(base_url: str) -> str:
 
     Rules (CLOUD EXPANSION — GLM's ``https://api.z.ai/api/paas/v4`` base):
 
-    * base ends with a version segment (``/v1``, ``/v4``, ``/v1beta``) →
+    * base path ends with a version segment (``/v1``, ``/v4``, ``/v1beta``) →
       append ``/chat/completions`` — the base already IS the API root.
     * anything else → append ``/v1/chat/completions`` (historical behavior,
-      unchanged for bare hosts like ``https://api.deepseek.com`` and for
-      Gemini's ``/v1beta/openai`` base).
+      unchanged for bare hosts like ``https://api.deepseek.com``, ``https://v100``,
+      and for Gemini's ``/v1beta/openai`` base).
     """
     base = base_url.rstrip("/")
-    if _VERSIONED_BASE_RE.search(base):
+    if _has_versioned_path(base):
         return f"{base}/chat/completions"
     return f"{base}/v1/chat/completions"
 

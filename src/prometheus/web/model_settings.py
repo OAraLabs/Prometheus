@@ -149,6 +149,55 @@ def after_restart(section: Mapping[str, Any] | None) -> dict[str, Any]:
     return describe(merged)
 
 
+def running_address(section: Mapping[str, Any] | None) -> str:
+    """The endpoint address a booted *section* is currently using."""
+    from prometheus.providers.registry import resolve_model_base_url
+
+    return resolve_model_base_url(section if isinstance(section, Mapping) else {})
+
+
+def after_restart_address(section: Mapping[str, Any] | None) -> str:
+    """The endpoint address *section* will resolve to after a restart (with environment overrides applied)."""
+    from prometheus.config.defaults import DEFAULT_MODEL_PROVIDER
+    from prometheus.config.env_override import MODEL_URL_VARS
+    from prometheus.providers.registry import resolve_model_base_url
+
+    merged = dict(section) if isinstance(section, Mapping) else {}
+    merged.update(pins())
+    active = str(merged.get("provider") or DEFAULT_MODEL_PROVIDER)
+    for env_var, provider in MODEL_URL_VARS.items():
+        if active == provider and (val := os.environ.get(env_var, "").strip()):
+            merged["base_url"] = val
+    return resolve_model_base_url(merged)
+
+
+#: One model per process: the daemon takes the server's answer at start and the file's name is only a hint, so a
+#: name that differs from what is running is not something a restart would change.
+_SERVER_NAMES_THE_MODEL = frozenset({"llama_cpp", "tensorfold"})
+
+
+def is_pending(running_section: Mapping[str, Any] | None, saved_section: Mapping[str, Any] | None) -> bool:
+    """True when restarting from *saved_section* (plus environment pins) would change what is running.
+
+    A blank saved ``model`` on a local provider means "ask the server", so nothing is pending when provider,
+    key variable and address are unchanged — even after boot detection populated the running model. The same goes
+    for any name saved for llama.cpp or TensorFold, where it is a hint.
+    """
+    if saved_section is None:
+        return False
+    running = describe(running_section)
+    saved = after_restart(saved_section)
+    if saved["provider"] != running["provider"]:
+        return True
+    if saved["api_key_env"] != running["api_key_env"]:
+        return True
+    if after_restart_address(saved_section) != running_address(running_section):
+        return True
+    if saved["kind"] == "local" and (not saved["model"].strip() or saved["provider"] in _SERVER_NAMES_THE_MODEL):
+        return False
+    return saved["model"] != running["model"]
+
+
 # ── keys ─────────────────────────────────────────────────────────────────────
 
 def key_env_for(provider: str, section: Mapping[str, Any] | None) -> str:
