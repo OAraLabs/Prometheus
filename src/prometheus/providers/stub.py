@@ -254,7 +254,10 @@ def _parse_assistant_message(
     # the anthropic request builder skips unsigned blocks on the way back.
     # Empty/whitespace bodies are omitted per #333: absent and empty must
     # be indistinguishable.
-    reasoning = message.get("reasoning_content") or ""
+    raw_reasoning = message.get("reasoning_content")
+    if not isinstance(raw_reasoning, str) or not raw_reasoning.strip():
+        raw_reasoning = message.get("reasoning")
+    reasoning = raw_reasoning if isinstance(raw_reasoning, str) else ""
     if reasoning.strip():
         from prometheus.engine.messages import ThinkingBlock
         content_blocks.append(ThinkingBlock(thinking=reasoning))
@@ -433,7 +436,10 @@ class StubProvider(ModelProvider):
                         # #333: llama.cpp/DeepSeek-style reasoning channel.
                         # Accumulated, never yielded as a text delta —
                         # thinking is not the reply.
-                        reasoning_delta = delta.get("reasoning_content") or ""
+                        raw_reasoning = delta.get("reasoning_content")
+                        if not isinstance(raw_reasoning, str) or not raw_reasoning:
+                            raw_reasoning = delta.get("reasoning")
+                        reasoning_delta = raw_reasoning if isinstance(raw_reasoning, str) else ""
                         if reasoning_delta:
                             accumulated_reasoning += reasoning_delta
 

@@ -226,6 +226,15 @@ def _sync_live_compactor_hints(app: Any, reg: BackendRegistry) -> None:
             comp._backend_hints = dict(fresh_hints)
 
 
+def get_config_mutation_lock(app: Any) -> asyncio.Lock:
+    """Shared per-app lock serializing ``prometheus.yaml`` / ``BackendRegistry`` mutations across routes."""
+    lock = getattr(app.state, "config_mutation_lock", None)
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        app.state.config_mutation_lock = lock
+    return lock
+
+
 def register_backends_routes(
     app: Any,
     *,
@@ -233,7 +242,7 @@ def register_backends_routes(
     get_registry: Callable[[], BackendRegistry | None],
 ) -> None:
     """Register ``/api/backends`` and its ``check``, ``PUT``, ``DELETE``, ``probe``, and ``test`` routes."""
-    mutation_lock = asyncio.Lock()
+    mutation_lock = get_config_mutation_lock(app)
 
     def _unavailable() -> JSONResponse:
         return JSONResponse(
@@ -300,6 +309,7 @@ def register_backends_routes(
                     body=body,
                     config_path=config_path,
                     registry=reg,
+                    live_config=config,
                 )
                 await asyncio.to_thread(bs.apply_plan, plan)
             except BackendSettingsRefused as exc:

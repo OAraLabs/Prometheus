@@ -1,27 +1,34 @@
-"""Change the main model's provider, model and API key AFTER setup (Beacon v0.4, P8 item 7).
+"""Change the main model's provider, model and API key AFTER setup (Beacon v0.4, P8 item 7; Home Machines PR 3).
 
 Setup picks a provider once. A person who picked wrong (the wrong vendor, a mistyped key, an account with no credit)
-has to be able to fix it without reinstalling. This module is the logic behind ``GET``/``PUT /api/model`` and
-``POST /api/model/check-key`` (``web/model_routes.py``); it knows nothing of HTTP.
+or who added a home machine in ``backends:`` has to be able to switch the main model without reinstalling or editing
+YAML by hand. This module is the logic behind ``GET``/``PUT /api/model`` and ``POST /api/model/check-key``
+(``web/model_routes.py``); it knows nothing of HTTP.
 
 What a change is, and what it is not:
 
-* **Saved, not applied.** The provider is built once, at start, so a change is written to the config file (and the
-  key to the env file) and takes effect when the daemon restarts (``POST /api/restart``). The routes say so.
-* **Cloud providers only** (the ones setup offers: ``cli/init._CLOUD_FAST_PROVIDERS``, so a provider added there is
-  choosable here with no second list). A local server needs an address and a probe of what it serves; that is
-  ``oara setup``'s job, and this route takes no ``base_url`` (see below).
-* **The file is edited as text**, comments and all (``web/network.py``), and the edit is verified before anything is
-  written: the document must read back as the old one plus exactly the intended keys.
-* **The key lives in the env file** (0600), never the yaml, an answer or a log line. It is checked first, with the
-  same check ``/api/setup/check-key`` runs (``providers/key_check.py``): a key the provider refuses is not saved.
+* **Saved, not applied.** The provider is built once, at start, so a change is written to the config file (and any
+  cloud key to the env file) and takes effect when the daemon restarts (``POST /api/restart``). The routes say so.
+* **Cloud providers OR a saved home machine.** ``PUT /api/model`` accepts either a cloud company from setup's table
+  (``{"provider", "model"?, "api_key"?, "check"?}``) or a saved machine from ``backends:``
+  (``{"backend": "<name>", "model"?}``), taking provider, address, key variable and model from that saved entry.
+* **Always a way back to own hardware.** Switching away from an own-hardware ``model:`` that is not already in
+  ``backends:`` first saves the current one under ``backends:`` as ``home`` (or ``home_2``, ``home_3``, …) before
+  overwriting ``model.base_url``.
+* **The file is edited as text**, comments and all (``web/network.py`` and ``providers/backend_settings.py``), and
+  the edit is verified before anything is written: the document must read back as the old one plus exactly the
+  intended keys.
+* **The key lives in the env file** (0600), never the yaml, an answer or a log line. A cloud key is checked first,
+  with the same check ``/api/setup/check-key`` runs (``providers/key_check.py``): a key the provider refuses is not
+  saved.
 
 What a provider switch must NOT carry over, because each is a way for "fix my setup" to make it worse. In ``model:``
 an inline ``api_key`` outranks the env var, ``base_url`` outranks the provider's own endpoint, and ``base_url_env``
 names an environment variable for the OLD vendor's endpoint. Left behind, they would send the old key to the new
-vendor, or the new vendor's requests to the old one's server. A switch blanks all three. A new key for the SAME
-provider blanks only the inline key (it would otherwise keep outranking the one just saved); the owner's own endpoint
-stays.
+vendor, or the new vendor's requests to the old one's server. A cloud switch blanks all three; a backend switch sets
+the saved machine's ``base_url`` and ``api_key_env`` (or clears ``api_key_env`` when the machine uses no key) and
+blanks ``api_key`` and ``base_url_env``. A new key for the SAME cloud provider blanks only the inline key (it would
+otherwise keep outranking the one just saved); the owner's own endpoint stays.
 
 Source: novel code for Prometheus, 2026-10-11.
 """
@@ -38,6 +45,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from prometheus.web.network import (
     PersistError,
     _edit_text,
@@ -48,7 +57,7 @@ from prometheus.web.network import (
 
 logger = logging.getLogger("prometheus.model")
 
-#: The environment variables that outrank the file for these two settings (``config/env_override.py``).
+#: The environment variables that outrank the file for these settings (``config/env_override.py``).
 PIN_PROVIDER = "PROMETHEUS_PROVIDER"
 PIN_MODEL = "PROMETHEUS_MODEL"
 
@@ -58,6 +67,7 @@ PIN_MODEL = "PROMETHEUS_MODEL"
 INVALID_REQUEST = "invalid_request"
 UNEXPECTED_BASE_URL = "unexpected_base_url"
 UNSUPPORTED_PROVIDER = "unsupported_provider"
+UNKNOWN_BACKEND = "unknown_backend"
 BAD_MODEL = "bad_model"
 INVALID_KEY = "invalid_key"
 CLOUD_KEY_MISSING = "cloud_key_missing"
@@ -68,9 +78,12 @@ PERSIST_FAILED = "persist_failed"
 KEY_NO_CREDIT = "key_no_credit"
 KEY_UNCHECKED = "key_unchecked"
 
-#: A model id as every provider here writes one: ``claude-sonnet-5``, ``anthropic/claude-sonnet-5``,
+#: A model id as every cloud provider here writes one: ``claude-sonnet-5``, ``anthropic/claude-sonnet-5``,
 #: ``qwen3.8-max``, ``llama-4:free``. No whitespace, quote, ``#`` or newline: it goes into a YAML scalar.
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}")
+#: Local servers (e.g. vLLM started from a local directory without ``--served-model-name``) may also serve a
+#: leading-slash path id such as ``/models/Qwen2.5-14B``, matching ``backend_settings._MODEL_ID_RE``.
+_BACKEND_MODEL_ID = re.compile(r"[A-Za-z0-9/][A-Za-z0-9._:/@+-]{0,199}")
 
 #: Sanity cap on a pasted key, as ``PUT /api/providers/keys`` has it; real keys are far shorter.
 KEY_MAX_CHARS = 4096
@@ -87,7 +100,7 @@ class ModelRefusal(Exception):
         return {"error": self.code, "detail": self.detail, **self.extra}
 
 
-# ── the providers a person can choose ────────────────────────────────────────
+# ── the providers and saved machines a person can choose ─────────────────────
 
 def cloud_table() -> dict[str, tuple[str, str, int]]:
     """provider → (key env var, default model, context budget): setup's table, the one source of truth."""
@@ -112,6 +125,129 @@ def _default_env(provider: str) -> str:
     from prometheus.providers.registry import CLOUD_DEFAULTS
 
     return str(CLOUD_DEFAULTS.get(provider, {}).get("default_env") or "")
+
+
+def saved_backends(document: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Valid saved home machines from ``document['backends']``, in config order (never ``local``)."""
+    from prometheus.providers.backends import (
+        PRIMARY_NAME,
+        BackendConfigError,
+        BackendSpec,
+        _validate_spec,
+        reserved_backend_names,
+    )
+
+    raw_backends = document.get("backends") if isinstance(document, Mapping) else None
+    if not isinstance(raw_backends, Mapping) or not raw_backends:
+        return {}
+    reserved = reserved_backend_names()
+    out: dict[str, BackendSpec] = {}
+    for raw_name, raw_entry in raw_backends.items():
+        if isinstance(raw_name, bool):
+            continue
+        try:
+            spec = _validate_spec(raw_name, raw_entry, reserved)
+        except BackendConfigError:
+            continue
+        if spec.name != PRIMARY_NAME:
+            out[spec.name] = spec
+    return out
+
+
+def _default_backend_model(spec: Any) -> str:
+    """The model id *spec* selects for ``model.model`` when none was explicitly overridden."""
+    if spec.provider in _SERVER_NAMES_THE_MODEL:
+        return spec.model or ""
+    if spec.model:
+        return str(spec.model)
+    if spec.saved_models:
+        return str(spec.saved_models[0])
+    return ""
+
+
+def backend_choices(specs: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Saved machines formatted for ``GET /api/model`` (names and capabilities only: no key, no env var, no URL)."""
+    from prometheus.providers.backends import ENGINE_NAMES
+
+    return [
+        {
+            "name": spec.name,
+            "provider": spec.provider,
+            "engine": ENGINE_NAMES.get(spec.provider, spec.provider),
+            "model": _default_backend_model(spec),
+            "models": list(spec.models),
+            "key_present": bool(spec.api_key_env and stored_key(spec.api_key_env)),
+        }
+        for spec in specs.values()
+    ]
+
+
+def _canonical_url(url: str) -> str:
+    from prometheus.providers.backend_settings import BackendSettingsRefused, normalize_backend_url
+
+    trimmed = url.strip().rstrip("/")
+    if not trimmed:
+        return ""
+    try:
+        return normalize_backend_url(trimmed).rstrip("/")
+    except BackendSettingsRefused:
+        return trimmed
+
+
+def matching_backend_name(
+    section: Mapping[str, Any] | None,
+    specs: Mapping[str, Any],
+    *,
+    after_restart_addr: bool = False,
+) -> str | None:
+    """The name of the saved machine in *specs* that *section* points to, or ``None``."""
+    if not specs or not isinstance(section, Mapping):
+        return None
+    desc = describe(section)
+    if desc["kind"] != "local":
+        return None
+    provider = desc["provider"]
+    raw_addr = after_restart_address(section) if after_restart_addr else running_address(section)
+    addr = _canonical_url(raw_addr)
+    if not addr:
+        return None
+    sec_env = desc["api_key_env"] or None
+    sec_model = desc["model"].strip()
+
+    # Pass 1: exact match on provider, address, key variable, and saved model.
+    for spec in specs.values():
+        if spec.provider != provider:
+            continue
+        if _canonical_url(spec.base_url) != addr:
+            continue
+        if (spec.api_key_env or None) != sec_env:
+            continue
+        if provider in _SERVER_NAMES_THE_MODEL:
+            return str(spec.name)
+        spec_default = _default_backend_model(spec)
+        if sec_model == spec_default or (sec_model and sec_model in spec.models):
+            return str(spec.name)
+
+    # Pass 2: a blank-model saved machine ("ask the server") matches after boot detection populated running.model.
+    for spec in specs.values():
+        if (
+            spec.provider == provider
+            and _canonical_url(spec.base_url) == addr
+            and (spec.api_key_env or None) == sec_env
+            and not _default_backend_model(spec)
+        ):
+            return str(spec.name)
+
+    # Pass 3: custom model override on a saved machine at the same provider, address, and key variable.
+    for spec in specs.values():
+        if (
+            spec.provider == provider
+            and _canonical_url(spec.base_url) == addr
+            and (spec.api_key_env or None) == sec_env
+        ):
+            return str(spec.name)
+
+    return None
 
 
 # ── describing a ``model:`` section ──────────────────────────────────────────
@@ -234,7 +370,8 @@ def held_key(provider: str, section: Mapping[str, Any] | None) -> str:
         inline = section.get("api_key")
         if isinstance(inline, str) and inline.strip():
             return inline.strip()
-    return stored_key(key_env_for(provider, section))
+    env = key_env_for(provider, section)
+    return stored_key(env) if env else ""
 
 
 def key_present(env: str) -> bool:
@@ -245,10 +382,11 @@ def key_present(env: str) -> bool:
 
 @dataclass(frozen=True)
 class ChangeRequest:
-    provider: str
+    provider: str | None
     model: str | None
     api_key: str | None
     check: bool
+    backend: str | None = None
 
 
 def clean_key(value: Any) -> str:
@@ -291,7 +429,37 @@ def _object(body: Any, allowed: set[str]) -> dict[str, Any]:
 
 
 def parse_change(body: Any) -> ChangeRequest:
-    """``{"provider", "model"?, "api_key"?, "check"?}``. Raises :class:`ModelRefusal`; touches nothing."""
+    """``{"provider", "model"?, "api_key"?, "check"?}`` or ``{"backend", "model"?}``.
+
+    Raises :class:`ModelRefusal`; touches nothing.
+    """
+    if not isinstance(body, dict):
+        raise ModelRefusal(400, INVALID_REQUEST, "expected a JSON object")
+    if "base_url" in body:
+        raise ModelRefusal(400, UNEXPECTED_BASE_URL,
+                           "each provider is called at its own address; this takes no base_url")
+    if "backend" in body and "provider" in body:
+        raise ModelRefusal(400, INVALID_REQUEST, "send either provider or backend, not both")
+
+    if "backend" in body:
+        body = _object(body, {"backend", "model"})
+        raw_backend = body.get("backend")
+        if not isinstance(raw_backend, str) or not raw_backend.strip():
+            raise ModelRefusal(400, INVALID_REQUEST, "backend is required (a string)")
+        backend = raw_backend.strip()
+        backend_model: str | None = None
+        if "model" in body:
+            raw_model = body.get("model")
+            if not isinstance(raw_model, str):
+                raise ModelRefusal(400, INVALID_REQUEST, "model must be a string")
+            backend_model = raw_model.strip()
+            if backend_model and (
+                not _BACKEND_MODEL_ID.fullmatch(backend_model) or ".." in backend_model.split("/")
+            ):
+                raise ModelRefusal(400, BAD_MODEL,
+                                   "a model id has letters, digits and . _ : / @ + - only, and no spaces")
+        return ChangeRequest(provider=None, model=backend_model, api_key=None, check=False, backend=backend)
+
     body = _object(body, {"provider", "model", "api_key", "check"})
     provider = _clean_provider(body.get("provider"), among=tuple(cloud_table()), what="this route")
     model = body.get("model")
@@ -306,7 +474,7 @@ def parse_change(body: Any) -> ChangeRequest:
     check = body.get("check", True)
     if not isinstance(check, bool):
         raise ModelRefusal(400, INVALID_REQUEST, "check must be true or false")
-    return ChangeRequest(provider, model if "model" in body else None, key, check)
+    return ChangeRequest(provider, model if "model" in body else None, key, check, backend=None)
 
 
 @dataclass(frozen=True)
@@ -337,6 +505,9 @@ class Plan:
     provider_changed: bool
     model_written: str | None         # the model id the edit sets, or None when it leaves the model alone
     custom_endpoint: bool             # the provider is kept at an address the owner set: a key for THAT, not the vendor's
+    target_address: str = ""          # target endpoint URL when switching to a saved home machine
+    selected_backend: str | None = None
+    auto_saved_backend: Any = None    # ``BackendSpec`` newly added to ``backends:`` before switching away, or None
 
     @property
     def changed(self) -> bool:
@@ -347,9 +518,118 @@ def _literal(value: Any) -> str:
     return str(value) if isinstance(value, int) and not isinstance(value, bool) else json.dumps(value)
 
 
-def plan_change(path: str | os.PathLike[str], asked: ChangeRequest) -> Plan:
+def _next_free_home_name(raw_backends: Any, *, avoid: str | None = None) -> str:
+    from prometheus.providers.backend_settings import _ROUTE_WORDS
+    from prometheus.providers.backends import reserved_backend_names
+
+    taken: set[str] = set(reserved_backend_names()) | set(_ROUTE_WORDS)
+    if avoid:
+        taken.add(avoid)
+    if isinstance(raw_backends, Mapping):
+        for k in raw_backends:
+            if not isinstance(k, bool):
+                taken.add(str(k))
+    if "home" not in taken:
+        return "home"
+    idx = 2
+    while f"home_{idx}" in taken:
+        idx += 1
+    return f"home_{idx}"
+
+
+def _static_local_address(section: Mapping[str, Any], provider: str) -> str:
+    """The non-env-derived local address for *section*, or ``""`` when an environment variable supplies it.
+
+    Environment variables (``base_url_env``, ``VLLM_BASE_URL``, ``PROMETHEUS_LLAMA_CPP_URL``, …) intentionally hold
+    addresses outside ``prometheus.yaml``; never copy an env-held URL into ``backends:``.
+    """
+    from prometheus.config.env_override import MODEL_URL_VARS
+    from prometheus.providers.registry import LOCAL_OPENAI_COMPAT_DEFAULTS
+
+    direct = str(section.get("base_url") or "").strip()
+    if direct:
+        return direct
+    if str(section.get("base_url_env") or "").strip():
+        return ""
+    for env_var, target_prov in MODEL_URL_VARS.items():
+        if target_prov == provider and os.environ.get(env_var, "").strip():
+            return ""
+    defaults = LOCAL_OPENAI_COMPAT_DEFAULTS.get(provider) or {}
+    default_url_env = str(defaults.get("default_base_url_env") or "")
+    if default_url_env and os.environ.get(default_url_env, "").strip():
+        return ""
+    if provider == "llama_cpp":
+        return "http://localhost:8080"
+    if provider == "ollama":
+        return "http://localhost:11434"
+    return str(defaults.get("base_url") or "")
+
+
+def _build_auto_save_entry(section: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Build a ``backends:`` entry from an own-hardware ``model:`` section, or ``None`` if not local/saveable."""
+    from prometheus.providers.backend_settings import (
+         SINGLE_MODEL_PROVIDERS,
+        BackendSettingsRefused,
+        normalize_backend_url,
+    )
+    from prometheus.providers.backends import ENV_NAME_RE, KEYED_PROVIDERS, LOCAL_PROVIDERS
+
+    provider = describe(section)["provider"]
+    if _is_cloud(provider) or provider not in LOCAL_PROVIDERS:
+        return None
+    raw_url = _static_local_address(section, provider)
+    if not raw_url:
+        return None
+    try:
+        base_url = normalize_backend_url(raw_url).rstrip("/")
+    except BackendSettingsRefused:
+        return None
+    entry: dict[str, Any] = {
+        "provider": provider,
+        "base_url": base_url,
+    }
+    raw_model = str(section.get("model") or "").strip()
+    if provider not in SINGLE_MODEL_PROVIDERS and raw_model and raw_model != "auto":
+        entry["model"] = raw_model
+    raw_env = str(section.get("api_key_env") or "").strip()
+    if provider in KEYED_PROVIDERS and raw_env and ENV_NAME_RE.match(raw_env):
+        entry["api_key_env"] = raw_env
+    return entry
+
+
+def _already_in_backends(entry: Mapping[str, Any], specs: Mapping[str, Any]) -> bool:
+    """True when *specs* already holds a saved machine matching *entry*."""
+    provider = str(entry["provider"])
+    canon_url = _canonical_url(str(entry["base_url"]))
+    key_env = entry.get("api_key_env") or None
+    wanted_model = str(entry.get("model") or "")
+    for spec in specs.values():
+        if spec.provider != provider:
+            continue
+        if _canonical_url(spec.base_url) != canon_url:
+            continue
+        if (spec.api_key_env or None) != key_env:
+            continue
+        if provider in _SERVER_NAMES_THE_MODEL:
+            return True
+        spec_default = _default_backend_model(spec)
+        if wanted_model == spec_default or (wanted_model and wanted_model in spec.models):
+            return True
+    return False
+
+
+def plan_change(
+    path: str | os.PathLike[str],
+    asked: ChangeRequest,
+    *,
+    running_section: Mapping[str, Any] | None = None,
+) -> Plan:
     """The edit *asked* needs, verified against the file. Raises :class:`~prometheus.web.network.PersistError`
     (and, for a missing file, its subclass ``NoConfigFile``); the file is not touched."""
+    from prometheus.context.budget import LEGACY_FALLBACK_LIMIT
+    from prometheus.providers.backend_settings import edit_backends_yaml
+    from prometheus.providers.backends import BackendSpec
+
     table = cloud_table()
     target, original, document = read_config_text(path)
     section = document.get("model")
@@ -358,11 +638,159 @@ def plan_change(path: str | os.PathLike[str], asked: ChangeRequest) -> Plan:
     if not isinstance(section, dict):
         raise PersistError(f"{target} has a model section that is not a mapping; not touching it")
 
+    raw_backends = document.get("backends")
+    if raw_backends is not None and not isinstance(raw_backends, Mapping):
+        raise PersistError(f"{target} has a backends section that is not a mapping; not touching it")
+
+    specs = saved_backends(document)
     current = describe(section)["provider"]
+
+    # First: if switching away from own hardware that is not yet in `backends:`, save it as `home` (or `home_2`, …)
+    # so there is always a way back.
+    working_text = original
+    working_doc: dict[str, Any] = copy.deepcopy(document)
+    auto_saved_spec: BackendSpec | None = None
+
+    candidate_source: Mapping[str, Any] | None = None
+    if not _is_cloud(current):
+        candidate_source = section
+    elif running_section is not None and not _is_cloud(describe(running_section)["provider"]):
+        candidate_source = running_section
+
+    if candidate_source is not None:
+        auto_entry = _build_auto_save_entry(candidate_source)
+        if auto_entry is not None and not _already_in_backends(auto_entry, specs):
+            # Only auto-save if this request actually switches away from that own-hardware endpoint.
+            switching_away = True
+            if asked.backend is not None:
+                target_spec = specs.get(asked.backend)
+                if (
+                    target_spec is not None
+                    and target_spec.provider == auto_entry["provider"]
+                    and _canonical_url(target_spec.base_url) == _canonical_url(str(auto_entry["base_url"]))
+                    and (target_spec.api_key_env or None) == (auto_entry.get("api_key_env") or None)
+                ):
+                    switching_away = False
+            if switching_away:
+                auto_name = _next_free_home_name(raw_backends, avoid=asked.backend)
+                working_text, _ = edit_backends_yaml(original, document, auto_name, auto_entry, target)
+                reparsed = yaml.safe_load(working_text)
+                if not isinstance(reparsed, dict):
+                    raise PersistError(f"{target}: backends edit did not reparse as a mapping")
+                working_doc = reparsed
+                auto_model = auto_entry.get("model")
+                auto_saved_spec = BackendSpec(
+                    name=auto_name,
+                    provider=str(auto_entry["provider"]),
+                    base_url=str(auto_entry["base_url"]),
+                    model=auto_model,
+                    models=(auto_model,) if auto_model else (),
+                    context_limit=None,
+                    is_primary=False,
+                    api_key_env=auto_entry.get("api_key_env"),
+                    saved_models=None,
+                )
+
+    edits: list[tuple[tuple[str, ...], Any]] = []
+
+    if asked.backend is not None:
+        spec = specs.get(asked.backend)
+        if spec is None:
+            raise ModelRefusal(
+                400,
+                UNKNOWN_BACKEND,
+                f"no saved machine is named {asked.backend!r}; check GET /api/backends",
+            )
+        target_provider = spec.provider
+        target_url = spec.base_url
+        target_key_env = spec.api_key_env or ""
+        if target_provider in _SERVER_NAMES_THE_MODEL:
+            target_model = asked.model if asked.model is not None else (spec.model or "")
+        else:
+            target_model = asked.model if asked.model is not None else _default_backend_model(spec)
+
+        switched = (
+            target_provider != current
+            or str(section.get("base_url") or "") != target_url
+            or str(section.get("api_key_env") or "") != target_key_env
+        )
+        if section.get("provider") != target_provider:
+            edits.append((("model", "provider"), target_provider))
+        if section.get("base_url") != target_url:
+            edits.append((("model", "base_url"), target_url))
+        if target_key_env:
+            if section.get("api_key_env") != target_key_env:
+                edits.append((("model", "api_key_env"), target_key_env))
+        elif section.get("api_key_env") not in (None, ""):
+            edits.append((("model", "api_key_env"), ""))
+
+        current_model_val = section.get("model")
+        if target_model:
+            if current_model_val != target_model:
+                edits.append((("model", "model"), target_model))
+        elif current_model_val not in (None, ""):
+            edits.append((("model", "model"), ""))
+
+        for stale_key in ("api_key", "base_url_env"):
+            if section.get(stale_key) not in (None, ""):
+                edits.append((("model", stale_key), ""))
+
+        # Context budget: use the machine's explicit `context_limit` when configured; otherwise reset a cloud
+        # provider's untouched default budget (or a previous machine's explicit `context_limit`) back to setup's
+        # local fallback hint so an unreachable/unsized server never inherits a 100k+ cloud budget.
+        raw_context = working_doc.get("context")
+        old_limit = (raw_context if isinstance(raw_context, dict) else {}).get("effective_limit")
+        if spec.context_limit is not None:
+            if old_limit != spec.context_limit:
+                edits.append((("context", "effective_limit"), spec.context_limit))
+        elif switched:
+            follows = False
+            if _is_cloud(current):
+                prior_cloud = table.get(current)
+                follows = prior_cloud is not None and old_limit == prior_cloud[2]
+            else:
+                cur_addr = _canonical_url(running_address(section))
+                follows = any(
+                    s.context_limit is not None
+                    and old_limit == s.context_limit
+                    and s.provider == current
+                    and _canonical_url(s.base_url) == cur_addr
+                    for s in specs.values()
+                )
+            if follows and old_limit != LEGACY_FALLBACK_LIMIT:
+                edits.append((("context", "effective_limit"), LEGACY_FALLBACK_LIMIT))
+
+        expected = copy.deepcopy(working_doc)
+        for keys, value in edits:
+            _set_nested(expected, list(keys), value)
+        updated = (
+            _edit_text(working_text, [(list(keys), _literal(value)) for keys, value in edits])
+            if edits
+            else working_text
+        )
+        verify_edit(original, updated, expected, target, "model settings")
+
+        after = expected.get("model") if isinstance(expected.get("model"), dict) else {}
+        model_written = target_model if target_model != (current_model_val or "") else None
+        return Plan(
+            target=target,
+            original=original,
+            updated=updated,
+            section=section,
+            saved=describe(after),
+            key_env=target_key_env,
+            provider_changed=switched,
+            model_written=model_written,
+            custom_endpoint=False,
+            target_address=target_url,
+            selected_backend=spec.name,
+            auto_saved_backend=auto_saved_spec,
+        )
+
+    assert asked.provider is not None
     switched = asked.provider != current
     standard_env, default_model, default_limit = table[asked.provider]
 
-    edits: list[tuple[tuple[str, ...], Any]] = []
     if switched:
         edits.append((("model", "provider"), asked.provider))
         edits.append((("model", "api_key_env"), standard_env))
@@ -377,7 +805,7 @@ def plan_change(path: str | os.PathLike[str], asked: ChangeRequest) -> Plan:
             edits.append((("model", name), ""))
 
     if switched:                                       # the budget follows the provider, unless the owner tuned it
-        raw_context = document.get("context")
+        raw_context = working_doc.get("context")
         old = (raw_context if isinstance(raw_context, dict) else {}).get("effective_limit")
         if _is_cloud(current):
             prior = table.get(current)
@@ -387,29 +815,46 @@ def plan_change(path: str | os.PathLike[str], asked: ChangeRequest) -> Plan:
         if follows and old != default_limit:
             edits.append((("context", "effective_limit"), default_limit))
 
-    expected = copy.deepcopy(document)
+    expected = copy.deepcopy(working_doc)
     for keys, value in edits:
         _set_nested(expected, list(keys), value)
-    updated = _edit_text(original, [(list(keys), _literal(value)) for keys, value in edits]) if edits else original
+    updated = (
+        _edit_text(working_text, [(list(keys), _literal(value)) for keys, value in edits])
+        if edits
+        else working_text
+    )
     verify_edit(original, updated, expected, target, "model settings")
 
     after = expected.get("model") if isinstance(expected.get("model"), dict) else {}
     return Plan(
-        target=target, original=original, updated=updated, section=section, saved=describe(after),
+        target=target,
+        original=original,
+        updated=updated,
+        section=section,
+        saved=describe(after),
         key_env=key_env_for(asked.provider, after) if not switched else standard_env,
         provider_changed=switched,
         model_written=model if (model is not None and model != section.get("model")) else None,
         custom_endpoint=not switched and bool(section.get("base_url") or section.get("base_url_env")),
+        auto_saved_backend=auto_saved_spec,
     )
 
 
 def pinned_refusal(asked: ChangeRequest, plan: Plan) -> ModelRefusal | None:
     """A refusal when saving this would be a lie because an environment variable outranks the file."""
+    from prometheus.config.env_override import MODEL_URL_VARS
+
     pinned = pins()
-    if "provider" in pinned and pinned["provider"] != asked.provider:
+    target_provider = plan.saved["provider"]
+    if "provider" in pinned and pinned["provider"] != target_provider:
         return _overridden(PIN_PROVIDER, "provider")
     if "model" in pinned and plan.model_written is not None and plan.model_written != pinned["model"]:
         return _overridden(PIN_MODEL, "model")
+    if asked.backend is not None and plan.target_address:
+        for env_var, prov in MODEL_URL_VARS.items():
+            if prov == target_provider and (env_url := os.environ.get(env_var, "").strip()):
+                if _canonical_url(env_url) != _canonical_url(plan.target_address):
+                    return _overridden(env_var, "address")
     return None
 
 

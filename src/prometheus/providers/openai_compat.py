@@ -405,8 +405,12 @@ class OpenAICompatProvider(ModelProvider):
                             yield ApiTextDeltaEvent(text=text)
 
                         # #333: reasoning channel — accumulated, never a
-                        # text delta; thinking is not the reply.
-                        reasoning_delta = delta.get("reasoning_content") or ""
+                        # text delta; thinking is not the reply. Newer vLLM
+                        # streams thinking in "reasoning" rather than "reasoning_content".
+                        raw_reasoning = delta.get("reasoning_content")
+                        if not isinstance(raw_reasoning, str) or not raw_reasoning:
+                            raw_reasoning = delta.get("reasoning")
+                        reasoning_delta = raw_reasoning if isinstance(raw_reasoning, str) else ""
                         if reasoning_delta:
                             accumulated_reasoning += reasoning_delta
 
