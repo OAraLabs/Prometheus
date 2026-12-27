@@ -330,6 +330,7 @@ def test_full_lifecycle_own_hardware_to_cloud_to_saved_machine_and_back(
         assert on_disk_1["backends"]["home"] == {
             "provider": "llama_cpp",
             "base_url": boot_srv.base_url,
+            "context_limit": 24000,  # what `context.effective_limit` was: the cloud model's number is there now
         }
 
         # Step 2: Add keyed vLLM `gpu_box` via PUT /api/backends/gpu_box
@@ -414,6 +415,7 @@ def test_full_lifecycle_own_hardware_to_cloud_to_saved_machine_and_back(
             "provider": "vllm",
             "base_url": gpu_srv.base_url,
             "model": "served-14b",
+            "context_limit": 65536,
             "api_key_env": "PROMETHEUS_BACKEND_KEY_GPU_BOX",
         }
 
@@ -799,13 +801,13 @@ def test_review1_shared_key_cross_host_guard_env_url_isolation_and_unset_key_ref
         assert client.get("/api/model", headers=headers).json()["running_backend"] == "gpu_box"
 
         # HIGH-2(1): Moving `gpu_box` to `srv_b` (different port/origin) with `key_b` while `model:` still uses
-        # `PROMETHEUS_BACKEND_KEY_GPU_BOX` at `srv_a` is refused with `409 key_for_other_host`!
+        # `PROMETHEUS_BACKEND_KEY_GPU_BOX` at `srv_a` is refused with `409 key_in_use`!
         r_cross = client.put(
             "/api/backends/gpu_box",
             headers=headers,
             json={"base_url": srv_b.base_url, "api_key": key_b},
         )
-        assert r_cross.status_code == 409 and r_cross.json()["error"] == "key_for_other_host"
+        assert r_cross.status_code == 409 and r_cross.json()["error"] == "key_in_use"
         assert parse_env_file().get("PROMETHEUS_BACKEND_KEY_GPU_BOX") == key_a
 
         # Rotating the key on `gpu_box` at the SAME origin while it is the main model succeeds!
@@ -856,3 +858,71 @@ def test_review1_shared_key_cross_host_guard_env_url_isolation_and_unset_key_ref
         True,
         False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Review #2: the way back is the same as before, with the owner's own window and key
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "backends", "saved_as"),
+    [
+        ({"provider": "ollama", "base_url": "http://localhost:11434", "model": "chat:14b"}, {}, "home"),
+        ({"provider": "llama_cpp", "base_url": "http://gpu-box:8080", "model": ""}, {}, "home"),
+        # Already saved by hand, without a window: it gets the one that was in force.
+        ({"provider": "llama_cpp", "base_url": "http://gpu-box:8080", "model": ""},
+         {"gpu_box": {"provider": "llama_cpp", "base_url": "http://gpu-box:8080"}}, "gpu_box"),
+    ],
+)
+def test_switching_to_a_cloud_model_and_back_keeps_the_window_the_owner_set(
+    model: dict[str, Any], backends: dict[str, Any], saved_as: str, tmp_path: Path
+) -> None:
+    from prometheus.web import model_settings as ms
+
+    path = tmp_path / "prometheus.yaml"
+    path.write_text(yaml.safe_dump({"model": model, "context": {"effective_limit": 65536}, "backends": backends}),
+                    encoding="utf-8")
+    out = ms.plan_change(path, ms.parse_change({"provider": "anthropic"}), running_section=model)
+    path.write_text(out.updated, encoding="utf-8")
+    away = yaml.safe_load(out.updated)
+    assert away["context"]["effective_limit"] != 65536 and away["backends"][saved_as]["context_limit"] == 65536
+    assert out.auto_saved_backend.name == saved_as and out.auto_saved_backend.context_limit == 65536
+
+    back = yaml.safe_load(ms.plan_change(path, ms.parse_change({"backend": saved_as})).updated)
+    assert back["context"]["effective_limit"] == 65536
+    assert {k: v for k, v in back["model"].items() if v} == {k: v for k, v in model.items() if v}
+
+
+def test_a_saved_machine_shared_through_a_yaml_anchor_never_stops_the_switch(tmp_path: Path) -> None:
+    from prometheus.web import model_settings as ms
+
+    path = tmp_path / "prometheus.yaml"
+    path.write_text(
+        "model:\n  provider: llama_cpp\n  base_url: http://gpu-box:8080\ncontext:\n  effective_limit: 65536\n"
+        "backends:\n  one: &box\n    provider: llama_cpp\n    base_url: http://gpu-box:8080\n  two: *box\n",
+        encoding="utf-8")
+    out = ms.plan_change(path, ms.parse_change({"provider": "anthropic"}))
+    after = yaml.safe_load(out.updated)
+    assert after["model"]["provider"] == "anthropic"
+    assert after["backends"]["one"] == after["backends"]["two"] and out.auto_saved_backend is None
+
+
+def test_a_key_written_in_the_file_moves_to_the_env_file_with_its_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from prometheus.config.env_file import parse_env_file
+
+    token = "owner-tok-" + secrets.token_hex(8)
+    box_key = "box-secret-" + secrets.token_hex(12)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-" + "Ab3x" * 12)
+    cfg_path = tmp_path / "prometheus.yaml"
+    cfg_path.write_text(yaml.safe_dump({"model": {
+        "provider": "vllm", "base_url": "http://gpu-box:8000/v1", "model": "served-7b", "api_key": box_key}}),
+        encoding="utf-8")
+    client, _reg, _ = _boot_daemon(cfg_path, token, DeviceStore(tmp_path / "devices.db"))
+    answer = client.put("/api/model", headers={"Authorization": f"Bearer {token}"},
+                        json={"provider": "anthropic", "check": False})
+    assert answer.status_code == 200 and answer.json()["saved_as_backend"] == "home", answer.text
+    text = cfg_path.read_text(encoding="utf-8")
+    assert box_key not in text and box_key not in answer.text
+    assert yaml.safe_load(text)["backends"]["home"]["api_key_env"] == "PROMETHEUS_BACKEND_KEY_HOME"
+    assert parse_env_file()["PROMETHEUS_BACKEND_KEY_HOME"] == box_key

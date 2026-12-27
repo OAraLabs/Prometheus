@@ -100,6 +100,10 @@ def register_model_routes(app: Any, *, auth_on: Callable[[], bool]) -> None:
         }
         if auto_spec.model:
             entry["model"] = auto_spec.model
+        if auto_spec.saved_models:
+            entry["models"] = list(auto_spec.saved_models)
+        if auto_spec.context_limit:
+            entry["context_limit"] = auto_spec.context_limit
         if auto_spec.api_key_env:
             entry["api_key_env"] = auto_spec.api_key_env
 
@@ -334,6 +338,9 @@ def register_model_routes(app: Any, *, auth_on: Callable[[], bool]) -> None:
                     key_saved = True
                     if prior != asked.api_key:
                         setattr(request.app.state, _KEY_PENDING, True)
+                if plan.carried_key is not None:
+                    set_env_value(*plan.carried_key)
+                    os.environ[plan.carried_key[0]] = plan.carried_key[1]
                 if plan.changed:
                     replace_config(plan.target, plan.updated)
                     if plan.auto_saved_backend is not None:

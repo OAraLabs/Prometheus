@@ -41,7 +41,8 @@ import logging
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any
 
@@ -507,7 +508,8 @@ class Plan:
     custom_endpoint: bool             # the provider is kept at an address the owner set: a key for THAT, not the vendor's
     target_address: str = ""          # target endpoint URL when switching to a saved home machine
     selected_backend: str | None = None
-    auto_saved_backend: Any = None    # ``BackendSpec`` newly added to ``backends:`` before switching away, or None
+    auto_saved_backend: Any = None    # ``BackendSpec`` added to ``backends:`` (or given its limit) on the way out, or None
+    carried_key: tuple[str, str] | None = dc_field(default=None, repr=False)  # an inline ``model.api_key`` moved to the env file
 
     @property
     def changed(self) -> bool:
@@ -597,8 +599,21 @@ def _build_auto_save_entry(section: Mapping[str, Any]) -> dict[str, Any] | None:
     return entry
 
 
-def _already_in_backends(entry: Mapping[str, Any], specs: Mapping[str, Any]) -> bool:
-    """True when *specs* already holds a saved machine matching *entry*."""
+def _own_limit(document: Mapping[str, Any]) -> int | None:
+    """``context.effective_limit`` as the file has it, when it is a usable number."""
+    context = document.get("context")
+    value = context.get("effective_limit") if isinstance(context, Mapping) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _raw_backend(raw_backends: Any, name: str) -> Mapping[str, Any]:
+    """The file's own entry for *name* (a bare number is a name too)."""
+    entries = raw_backends.items() if isinstance(raw_backends, Mapping) else ()
+    return next((v for k, v in entries if not isinstance(k, bool) and str(k) == name and isinstance(v, Mapping)), {})
+
+
+def _already_in_backends(entry: Mapping[str, Any], specs: Mapping[str, Any]) -> Any | None:
+    """The saved machine in *specs* that *entry* describes, or ``None``."""
     provider = str(entry["provider"])
     canon_url = _canonical_url(str(entry["base_url"]))
     key_env = entry.get("api_key_env") or None
@@ -611,11 +626,11 @@ def _already_in_backends(entry: Mapping[str, Any], specs: Mapping[str, Any]) -> 
         if (spec.api_key_env or None) != key_env:
             continue
         if provider in _SERVER_NAMES_THE_MODEL:
-            return True
+            return spec
         spec_default = _default_backend_model(spec)
         if wanted_model == spec_default or (wanted_model and wanted_model in spec.models):
-            return True
-    return False
+            return spec
+    return None
 
 
 def plan_change(
@@ -626,9 +641,10 @@ def plan_change(
 ) -> Plan:
     """The edit *asked* needs, verified against the file. Raises :class:`~prometheus.web.network.PersistError`
     (and, for a missing file, its subclass ``NoConfigFile``); the file is not touched."""
+    from prometheus.config.env_file import env_value_problem
     from prometheus.context.budget import LEGACY_FALLBACK_LIMIT
-    from prometheus.providers.backend_settings import edit_backends_yaml
-    from prometheus.providers.backends import BackendSpec
+    from prometheus.providers.backend_settings import daemon_key_env, edit_backends_yaml
+    from prometheus.providers.backends import KEYED_PROVIDERS, BackendSpec
 
     table = cloud_table()
     target, original, document = read_config_text(path)
@@ -650,6 +666,7 @@ def plan_change(
     working_text = original
     working_doc: dict[str, Any] = copy.deepcopy(document)
     auto_saved_spec: BackendSpec | None = None
+    carried_key: tuple[str, str] | None = None
 
     candidate_source: Mapping[str, Any] | None = None
     if not _is_cloud(current):
@@ -659,7 +676,28 @@ def plan_change(
 
     if candidate_source is not None:
         auto_entry = _build_auto_save_entry(candidate_source)
-        if auto_entry is not None and not _already_in_backends(auto_entry, specs):
+        inline_key = str(candidate_source.get("api_key") or "").strip()
+        if auto_entry is not None and inline_key and auto_entry["provider"] in KEYED_PROVIDERS:
+            # A key written into the file itself is blanked by the switch: it moves to the env file with the machine.
+            auto_entry["api_key_env"] = daemon_key_env(_next_free_home_name(raw_backends, avoid=asked.backend))
+            carried_key = (auto_entry["api_key_env"], inline_key) if not env_value_problem(inline_key) else None
+        # The window its owner set goes with it: ``context.effective_limit`` is about to hold the next model's.
+        limit = _own_limit(document) if not _is_cloud(current) else None
+        known = _already_in_backends(auto_entry, specs) if auto_entry is not None else None
+        if known is not None and limit and not known.context_limit and known.name != asked.backend:
+            entry = {k: v for k, v in _raw_backend(raw_backends, known.name).items() if v is not None}
+            try:
+                working_text, _ = edit_backends_yaml(
+                    original, document, known.name, {**entry, "context_limit": limit}, target)
+            except PersistError:
+                # An entry this editor cannot rewrite (one shared through a YAML anchor): the switch matters more.
+                logger.info("model: the window of saved machine %s was not written: its entry cannot be edited", known.name)
+            else:
+                working_doc = yaml.safe_load(working_text)
+                auto_saved_spec = replace(known, context_limit=limit)
+        if auto_entry is not None and known is None:
+            if limit:
+                auto_entry["context_limit"] = limit
             # Only auto-save if this request actually switches away from that own-hardware endpoint.
             switching_away = True
             if asked.backend is not None:
@@ -685,7 +723,7 @@ def plan_change(
                     base_url=str(auto_entry["base_url"]),
                     model=auto_model,
                     models=(auto_model,) if auto_model else (),
-                    context_limit=None,
+                    context_limit=auto_entry.get("context_limit"),
                     is_primary=False,
                     api_key_env=auto_entry.get("api_key_env"),
                     saved_models=None,
@@ -785,6 +823,7 @@ def plan_change(
             target_address=target_url,
             selected_backend=spec.name,
             auto_saved_backend=auto_saved_spec,
+            carried_key=carried_key if auto_saved_spec is not None else None,
         )
 
     assert asked.provider is not None
@@ -837,6 +876,7 @@ def plan_change(
         model_written=model if (model is not None and model != section.get("model")) else None,
         custom_endpoint=not switched and bool(section.get("base_url") or section.get("base_url_env")),
         auto_saved_backend=auto_saved_spec,
+        carried_key=carried_key if auto_saved_spec is not None else None,
     )
 
 

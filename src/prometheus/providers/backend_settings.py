@@ -1627,9 +1627,9 @@ def plan_put(
             if other_unparseable or any(orig != target_origin for orig in other_origins):
                 raise BackendSettingsRefused(
                     409,
-                    "key_for_other_host",
-                    "this machine's saved key variable is still used at another address (such as the main model); "
-                    "switch the main model first or pick another machine name",
+                    "key_in_use",
+                    "this machine's saved key is also used at another address (such as the main model); "
+                    "switch the main model first, or save this as a new machine",
                 )
             effective_key = submitted_key
             final_key_env = managed_env
