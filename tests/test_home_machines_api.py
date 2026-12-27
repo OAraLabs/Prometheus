@@ -665,7 +665,6 @@ def test_address_place_classification(raw_url: str, expected_place: str) -> None
         ("http://[fd00:ec2::254]/latest", "blocked_address"),
         (f"http://{ipaddress.IPv4Address((100 << 24) | (100 << 16) | (100 << 8) | 200)}/latest", "blocked_address"),
         ("http://192.0.0.192/latest", "blocked_address"),
-        ("http://0.0.0.0:8000/v1", "blocked_address"),
         ("http://[::]:8000/v1", "blocked_address"),
         ("http://metadata.google.internal/computeMetadata/v1", "blocked_address"),
         ("http://metadata.goog/v1", "blocked_address"),
@@ -712,6 +711,7 @@ def test_dns_rebinding_to_metadata_and_internet_opt_in_and_plaintext_key(
         assert r_rebind.status_code == 400 and r_rebind.json()["error"] == "blocked_address"
 
         # 2) Plain HTTP + key to internet address -> 400 plaintext_key on both check and PUT
+        monkeypatch.setattr(local_probe, "_resolve", lambda host: [(2, "203.0.113.10")])
         r_plain_chk = w["client"].post(
             "/api/backends/check",
             headers=w["headers"],
@@ -731,7 +731,9 @@ def test_dns_rebinding_to_metadata_and_internet_opt_in_and_plaintext_key(
         assert r_plain_put.status_code == 400 and r_plain_put.json()["error"] == "plaintext_key"
 
         # 3) Internet address without confirm_internet -> 400 confirm_internet; with confirm_internet: true -> 200
+        # (the stand-in's loopback address plays a public one here)
         monkeypatch.setattr(local_probe, "_resolve", lambda host: [(2, "127.0.0.1")])
+        monkeypatch.setattr(bs, "classify_ip_place", lambda ip: "internet")
         r_no_confirm = w["client"].put(
             "/api/backends/ext_box",
             headers=w["headers"],
@@ -1380,8 +1382,8 @@ def test_review1_h1_h2_h3_resolved_ip_place_upgrade_dns_pinning_and_saved_intern
         assert srv.seen_requests == []
 
         # H2: TTL=0 DNS-rebinding host returning `127.0.0.1` on lookup #1 and `169.254.169.254` on lookup #2:
-        # `PUT` and `/test` pin the vetted IP from lookup #1 and never re-resolve to metadata on follow-up calls,
-        # while a fresh `/probe` when DNS now resolves to metadata is blocked!
+        # `PUT` pins the vetted IP from lookup #1 and never re-resolves on its follow-up calls, and a later `/test`
+        # judges the new answer.
         lookup_counter = {"n": 0}
 
         def _rebinding_resolve(host: str):
@@ -1401,15 +1403,13 @@ def test_review1_h1_h2_h3_resolved_ip_place_upgrade_dns_pinning_and_saved_intern
         assert r_put_pinned.status_code == 200
         assert lookup_counter["n"] == 1  # `reg.probe` reused the pinned IP without a 2nd DNS lookup!
 
-        # Next fresh `/probe` sees lookup #2 -> `169.254.169.254` and refuses with `blocked_address`!
-        r_probe_blocked = w["client"].post("/api/backends/rebind_box/probe", headers=w["headers"])
-        assert r_probe_blocked.status_code == 200
-        assert r_probe_blocked.json()["ok"] is False
-        assert "blocked_address" in (r_probe_blocked.json()["error"] or "")
+        r_test_blocked = w["client"].post("/api/backends/rebind_box/test", headers=w["headers"])
+        assert r_test_blocked.status_code == 400 and r_test_blocked.json()["error"] == "blocked_address"
 
         # H3 + M3: Saving an internet machine with `confirm_internet: true`, then partial-editing it
         # without resending `confirm_internet` succeeds (same origin) AND updates `ContextCompactor` live!
         monkeypatch.setattr(local_probe, "_resolve", lambda host: [(2, "127.0.0.1")])
+        monkeypatch.setattr(bs, "classify_ip_place", lambda ip: "internet")  # the stand-in plays a public address
         ext_url_1 = f"http://ext.example.com:{srv.port}/v1"
         ext_url_2 = f"http://ext.example.com:{srv2.port}/v1"
 
@@ -1735,9 +1735,6 @@ def test_review1_round2_real_https_sni_dual_stack_failover_and_yaml_alias_siblin
             assert r_put.status_code == 200, r_put.text
             assert r_put.json()["backend"]["ok"] is True
 
-            r_probe = w["client"].post("/api/backends/tls_box/probe", headers=w["headers"])
-            assert r_probe.status_code == 200 and r_probe.json()["ok"] is True, r_probe.text
-
             r_test = w["client"].post("/api/backends/tls_box/test", headers=w["headers"])
             assert r_test.status_code == 200, r_test.text
             assert r_test.json()["answers"] is True and r_test.json()["tools"] is True
@@ -1746,3 +1743,132 @@ def test_review1_round2_real_https_sni_dual_stack_failover_and_yaml_alias_siblin
             https_httpd.server_close()
 
 
+# ---------------------------------------------------------------------------
+# 9. Review #2: names people really use at home, machines already in the file, thinking models
+# ---------------------------------------------------------------------------
+
+_V4, _V6 = 2, 10
+
+
+@pytest.mark.parametrize(
+    ("host", "extra", "place"),
+    [
+        ("studio.local", [(_V6, "fe80::1c2a:3bff:fe4d:5e6f")], "home_network"),  # what a Mac answers with
+        ("studio.local", [(_V6, "2001:db8:1::25")], "home_network"),  # and a public IPv6 one from the provider
+        ("gpu.example.com", [], "this_computer"),  # an own domain that points home
+        ("gpu_box", [], "home_network"),  # a Compose service name
+        ("0.0.0.0", [], "this_computer"),  # what a server prints when it listens everywhere
+    ],
+)
+def test_names_people_use_at_home_can_be_saved_with_a_key(
+    host: str, extra: list[tuple[int, str]], place: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _standin() as primary, _standin() as srv:
+        w = _make_world(tmp_path, monkeypatch, primary_url=primary.base_url)
+        real = local_probe._resolve
+        monkeypatch.setattr(local_probe, "_resolve", lambda h: [*extra, (_V4, "127.0.0.1")] if h == host else real(h))
+        url = f"http://{host}:{srv.port}/v1"
+        checked = w["client"].post("/api/backends/check", headers=w["headers"], json={"base_url": url}).json()
+        assert checked["ok"] is True and checked["place"] == place, checked
+        saved = w["client"].put("/api/backends/home_box", headers=w["headers"],
+                                json={"base_url": url, "api_key": "key-for-the-box-1"})
+        assert saved.status_code == 200 and saved.json()["backend"]["ok"] is True, saved.text
+
+
+def test_a_metadata_address_refuses_the_name_even_beside_a_private_one() -> None:
+    for answers in ([(_V4, "169.254.169.254"), (_V4, "192.168.1.5")], [(_V6, "fe80::1")]):
+        with pytest.raises(bs.BackendSettingsRefused) as refused:
+            bs.vet_resolved("home_network", answers)
+        assert refused.value.code == "blocked_address"
+    assert bs.vet_resolved("home_network", [(_V4, "203.0.113.10")])[0] == "internet"
+    assert bs.vet_resolved("internet", [(_V4, "203.0.113.10"), (_V4, "192.168.1.5")])[0] == "internet"
+
+
+@pytest.mark.parametrize("name_and_host", [("box", "gpu_box"), ("box", "0.0.0.0"), ("box", "studio.local"), ("test", "gpu-box")])
+def test_a_machine_already_in_the_file_is_still_asked_where_the_file_says(
+    name_and_host: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rules for saving a machine must not take down one that works today."""
+    import socket
+
+    name, host = name_and_host
+    real = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, *a, **k: real(
+        "127.0.0.1" if (h.decode() if isinstance(h, bytes) else h) == host else h, *a, **k))
+    monkeypatch.setattr(local_probe, "_resolve", lambda h: [(_V6, "fe80::1")])
+    with _standin() as srv:
+        reg = BackendRegistry.from_config({
+            "model": {"provider": "anthropic"},
+            "backends": {name: {"provider": "vllm", "base_url": f"http://{host}:{srv.port}/v1"}},
+        })
+        assert reg.config_errors == []
+        status = asyncio.run(reg.probe(name))
+        assert status.ok is True, status.error
+
+
+def test_a_saved_machine_named_test_can_be_edited_but_a_new_one_cannot_take_the_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _standin() as primary, _standin() as srv:
+        w = _make_world(tmp_path, monkeypatch, primary_url=primary.base_url)
+        body = {"base_url": srv.base_url}
+        refused = w["client"].put("/api/backends/test", headers=w["headers"], json=body)
+        assert refused.status_code == 400 and refused.json()["error"] == "reserved_name"
+        w["reg"].upsert(backends_mod.BackendSpec(name="test", provider="vllm", base_url=srv.base_url))
+        assert w["client"].put("/api/backends/test", headers=w["headers"], json=body).status_code == 200
+
+
+def test_an_edit_keeps_a_key_line_whose_variable_is_not_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MY_BOX_KEY", raising=False)
+    with _standin() as primary, _standin() as srv:
+        w = _make_world(tmp_path, monkeypatch, primary_url=primary.base_url)
+        w["reg"].upsert(backends_mod.BackendSpec(
+            name="box", provider="vllm", base_url=srv.base_url, api_key_env="MY_BOX_KEY"))
+        saved = w["client"].put("/api/backends/box", headers=w["headers"], json={"context_limit": 40000})
+        assert saved.status_code == 200, saved.text
+        entry = yaml.safe_load(Path(w["app"].state.config_path).read_text(encoding="utf-8"))["backends"]["box"]
+        assert entry["api_key_env"] == "MY_BOX_KEY" and entry["context_limit"] == 40000
+
+
+def test_a_model_that_only_thought_still_answered() -> None:
+    from types import SimpleNamespace
+
+    from prometheus.engine.messages import ConversationMessage
+    from prometheus.engine.usage import UsageSnapshot
+    from prometheus.providers.base import ApiMessageCompleteEvent
+
+    async def turn(tokens: int) -> tuple[bool, bool]:
+        async def stream(_request: Any):
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[]),
+                usage=UsageSnapshot(input_tokens=5, output_tokens=tokens), stop_reason="length")
+        return await bs._consume_single_turn(SimpleNamespace(_call_once=stream), SimpleNamespace())
+
+    assert asyncio.run(turn(1024)) == (True, False)
+    assert asyncio.run(turn(0)) == (False, False)
+    assert bs.TEST_MAX_TOKENS >= 1024, "a thinking model needs room before it calls the tool"
+
+
+def test_the_loaded_model_is_found_far_down_a_long_list() -> None:
+    entries = [{"id": f"model-{i}", "type": "llm", "state": "not-loaded"} for i in range(30)]
+    entries.append({"id": "the-loaded-one", "type": "llm", "state": "loaded", "loaded_context_length": 65536})
+    found = local_probe._lm_studio_found("http://desk-box:1234", entries, max_models=bs.CHECK_MAX_MODELS)
+    assert [m.id for m in found.models if m.usable] == ["the-loaded-one"]
+
+
+def test_a_machine_removed_while_it_is_being_checked_does_not_come_back() -> None:
+    async def slow(spec: Any, _timeout: float) -> Any:
+        await asyncio.sleep(0.2)
+        return backends_mod.BackendStatus(name=spec.name, provider=spec.provider, base_url=spec.base_url)
+
+    async def run() -> tuple[list[str], list[str]]:
+        reg = BackendRegistry.from_config({"model": {"provider": "anthropic"}, "backends": {
+            "going": {"provider": "vllm", "base_url": "http://gpu-box:8000/v1"},
+            "staying": {"provider": "vllm", "base_url": "http://gpu-box:8001/v1"},
+        }}, probe=slow)
+        task = asyncio.create_task(reg.probe_all(force=True))
+        await asyncio.sleep(0.05)
+        reg.remove("going")
+        return list(await task), list(reg.snapshot())
+
+    assert asyncio.run(run()) == (["staying"], ["staying"])

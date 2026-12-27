@@ -76,13 +76,20 @@ BODY_CAP_BYTES = 16 * 1024
 KEY_PREFIX = "PROMETHEUS_BACKEND_KEY_"
 KEY_MAX_CHARS = 4096
 TEST_TIMEOUT_S = 25.0
+#: Room for a model that thinks before it calls the tool.
+TEST_MAX_TOKENS = 1024
+#: The most models one check lists. LM Studio lists every downloaded model, so the loaded one can be far down.
+CHECK_MAX_MODELS = 100
+#: Names a new machine may not take besides the ones the settings file refuses: words of the routes themselves.
+_ROUTE_WORDS = frozenset({"check", "probe", "test"})
 
 #: Providers that serve one model per process and name it themselves (`model`/`models` are never saved).
 SINGLE_MODEL_PROVIDERS = frozenset({"llama_cpp", "tensorfold"})
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._~+/=:@%,!*^#-]{1,4096}$")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9/][A-Za-z0-9._:/@+-]{0,199}$")
-_DNS_LABEL_RE = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
+#: Underscores too: Docker Compose service names and Windows computer names have them, and they resolve.
+_DNS_LABEL_RE = re.compile(r"^(?!-)[a-z0-9_-]{1,63}(?<!-)$")
 _NUMERIC_OR_HEX_RE = re.compile(r"^(?:\d+|0x[0-9a-f]+)$", re.IGNORECASE)
 
 _CHECK_FIELDS = frozenset({"base_url", "api_key", "name"})
@@ -180,7 +187,7 @@ def validate_machine_name(
         raise BackendSettingsRefused(409, "not_editable", "the main local model cannot be edited or removed here")
     if not NAME_RE.fullmatch(name):
         raise BackendSettingsRefused(400, "bad_name", "use 1 to 32 lowercase letters, numbers, or underscores")
-    if check_reserved and name != PRIMARY_NAME and name in reserved_backend_names():
+    if check_reserved and name != PRIMARY_NAME and name in reserved_backend_names() | _ROUTE_WORDS:
         raise BackendSettingsRefused(400, "reserved_name", f"{name!r} is reserved by Prometheus; pick another name")
     return name
 
@@ -372,12 +379,41 @@ def classify_ip_place(ip_raw: ipaddress.IPv4Address | ipaddress.IPv6Address | st
     return "internet"
 
 
-def effective_place_for_addrs(syntactic_place: str, addrs: list[tuple[int, str]]) -> str:
-    """Validate every resolved IP and upgrade *syntactic_place* to ``"internet"`` if ANY IP is public."""
-    resolved_places = [classify_ip_place(ip_str) for _fam, ip_str in addrs]
-    if syntactic_place == "internet" or any(p == "internet" for p in resolved_places):
-        return "internet"
-    return syntactic_place
+def _is_metadata_ip(ip_raw: str) -> bool:
+    """True for a cloud metadata address, also inside an IPv6 wrapper."""
+    try:
+        ip = ipaddress.ip_address(ip_raw.split("%", 1)[0].strip().strip("[]"))
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        embedded = _unwrap_embedded_ipv4(ip)
+        return ip in _AWS_IMDS_V6 or (embedded is not None and embedded in _CLOUD_METADATA_V4)
+    return ip in _CLOUD_METADATA_V4
+
+
+def vet_resolved(syntactic_place: str, addrs: list[tuple[int, str]]) -> tuple[str, list[tuple[int, str]]]:
+    """Where a name's addresses really are, and the ones to connect to.
+
+    A computer at home usually answers to its name with several addresses: its private one, a link-local IPv6 one
+    (every ``.local`` name on a Mac) and often a public IPv6 one. So:
+
+    * a metadata address refuses the name; other link-local ones are left out, and refuse it only when nothing else is
+      left;
+    * a home or tailnet name with a private address is at home, and only its private addresses are used;
+    * a public-looking name whose addresses are all private (your own domain pointing home) is at home;
+    * anything else is on the internet.
+    """
+    if any(_is_metadata_ip(ip) for _family, ip in addrs):
+        raise BackendSettingsRefused(400, "blocked_address", "link-local and cloud metadata addresses are blocked")
+    usable = [(family, ip) for family, ip in addrs if not _is_blocked_ip(ip)]
+    if not usable:
+        raise BackendSettingsRefused(400, "blocked_address", "link-local and cloud metadata addresses are blocked")
+    private = [(family, ip) for family, ip in usable if classify_ip_place(ip) != "internet"]
+    if syntactic_place != "internet" and private:
+        return syntactic_place, private
+    if private and len(private) == len(usable):
+        return classify_ip_place(private[0][1]), private
+    return "internet", usable
 
 
 def normalize_backend_url(raw: Any) -> str:
@@ -416,6 +452,8 @@ def normalize_backend_url(raw: Any) -> str:
     host = raw_host.lower().rstrip(".")
     if not host:
         raise BackendSettingsRefused(400, "bad_url", "base_url must include a valid host name or IP address")
+    if host == "0.0.0.0":  # what a server prints when it listens everywhere: it means this computer
+        host = "127.0.0.1"
 
     if ":" in host:
         ip = _parse_ip_literal(host)
@@ -585,38 +623,6 @@ def maybe_pin_async_client(client: httpx.AsyncClient) -> None:
     bound = _PINNED_HOST_IPS.get()
     if bound is not None:
         pin_async_client_to_ips(client, bound[0], bound[1])
-
-
-def vet_backend_for_probe(raw_url: str, *, key_present: bool) -> tuple[str, tuple[str, ...]]:
-    """Validate URL, resolve DNS, enforce ``blocked_address`` & ``plaintext_key``, and return ``(host, vetted_ips)``."""
-    norm_url = normalize_backend_url(raw_url)
-    syntactic_place = classify_place(norm_url)
-    scheme, host, _port = url_origin(norm_url)
-    if key_present and syntactic_place == "internet" and scheme == "http":
-        raise BackendSettingsRefused(
-            400, "plaintext_key", "a key can only be sent over https:// to an internet address"
-        )
-    bound = _PINNED_HOST_IPS.get()
-    if bound is not None and bound[0] == host:
-        pinned_ips = bound[1]
-        eff_place = effective_place_for_addrs(syntactic_place, [(0, ip) for ip in pinned_ips])
-        if key_present and eff_place == "internet" and scheme == "http":
-            raise BackendSettingsRefused(
-                400, "plaintext_key", "a key can only be sent over https:// to an internet address"
-            )
-        return host, pinned_ips
-
-    addrs = local_probe._resolve(host)
-    if not addrs:
-        raise BackendSettingsRefused(
-            400, "name_not_found", "could not find a computer with that name on the network"
-        )
-    eff_place = effective_place_for_addrs(syntactic_place, addrs)
-    if key_present and eff_place == "internet" and scheme == "http":
-        raise BackendSettingsRefused(
-            400, "plaintext_key", "a key can only be sent over https:// to an internet address"
-        )
-    return host, tuple(ip for _, ip in addrs)
 
 
 # ---------------------------------------------------------------------------
@@ -811,7 +817,7 @@ def _resolve_saved_key_for_check(
             raise BackendSettingsRefused(400, "invalid_body", "name must be a string")
         trimmed = name_raw.strip()
         if trimmed:
-            checked_name = validate_machine_name(trimmed, allow_primary=False, check_reserved=True)
+            checked_name = validate_machine_name(trimmed, allow_primary=False, check_reserved=False)
             if registry is not None:
                 spec = registry.get(checked_name)
                 if spec is not None and spec.api_key_env:
@@ -834,11 +840,6 @@ def probe_resolved_address(
 ) -> BackendCheckOutcome:
     """Blocking check of an already-normalized *url* (runs in a worker thread)."""
     scheme, host, port = url_origin(url)
-    if api_key and place == "internet" and scheme == "http":
-        raise BackendSettingsRefused(
-            400, "plaintext_key", "a key can only be sent over https:// to an internet address"
-        )
-
     addrs = resolved_addrs if resolved_addrs is not None else local_probe._resolve(host)
     if not addrs:
         return BackendCheckOutcome(
@@ -852,7 +853,7 @@ def probe_resolved_address(
             detail="could not find a computer with that name on the network",
         )
 
-    effective_place = effective_place_for_addrs(place, addrs)
+    effective_place, addrs = vet_resolved(place, addrs)
     if api_key and effective_place == "internet" and scheme == "http":
         raise BackendSettingsRefused(
             400, "plaintext_key", "a key can only be sent over https:// to an internet address"
@@ -871,7 +872,7 @@ def probe_resolved_address(
         deadline=deadline,
     )
 
-    flow = local_probe._identify_flow(base_url=url, max_models=local_probe.MAX_MODELS)
+    flow = local_probe._identify_flow(base_url=url, max_models=CHECK_MAX_MODELS)
     found: local_probe.Found | None = None
     try:
         probe_path, probe_body = next(flow)
@@ -1459,12 +1460,13 @@ def fallback_backend_name(config: Mapping[str, Any] | None) -> str | None:
     if not isinstance(config, Mapping):
         return None
     model_cfg = config.get("model")
-    if not isinstance(model_cfg, Mapping):
+    if not isinstance(model_cfg, Mapping) or not isinstance(model_cfg.get("fallback"), Mapping):
         return None
-    fb = model_cfg.get("fallback")
-    if not isinstance(fb, Mapping) or fb.get("enabled") is False:
+    # A copy, read the way engine/fallback.py reads it: the template documents `backend` as a commented line.
+    cfg = dict(model_cfg.get("fallback") or {})
+    if cfg.get("enabled") is False:
         return None
-    bname = fb.get("backend")
+    bname = cfg.get("backend")
     return str(bname).strip() if isinstance(bname, (str, int)) and not isinstance(bname, bool) and str(bname).strip() else None
 
 
@@ -1518,7 +1520,9 @@ def plan_put(
     timeout_s: float | None = None,
 ) -> BackendMutationPlan:
     """Validate, probe, and plan ``PUT /api/backends/{name}`` without writing anything."""
-    name = validate_machine_name(name_raw, allow_primary=False, check_reserved=True)
+    name = validate_machine_name(name_raw, allow_primary=False, check_reserved=False)
+    if registry.get(name) is None:  # a machine that is already saved keeps its name
+        validate_machine_name(name, check_reserved=True)
     if not isinstance(body, dict):
         raise BackendSettingsRefused(400, "invalid_body", "send a JSON object")
     if any(k not in _PUT_FIELDS for k in body):
@@ -1562,13 +1566,6 @@ def plan_put(
         prior_url is not None and not origin_changed and body.get("confirm_internet") is not False
     )
     internet_approved = (body.get("confirm_internet") is True) or already_confirmed_same_origin
-
-    if syntactic_place == "internet" and not internet_approved:
-        raise BackendSettingsRefused(
-            400,
-            "confirm_internet",
-            "Your chats will be sent to this address. Confirm before saving.",
-        )
 
     # 3. Validate model, models, context_limit syntax up front (before DNS or probing).
     has_model_field = "model" in body
@@ -1624,26 +1621,19 @@ def plan_put(
             final_key_env = managed_env
             keys_set[managed_env] = submitted_key
     else:
-        if had_key and not origin_changed:
-            effective_key = prior_key_val
-            final_key_env = prior_key_env
-        else:
-            effective_key = ""
-            final_key_env = None
+        # The variable's name stays with its address, also while the variable itself is not set.
+        effective_key = "" if origin_changed else prior_key_val
+        final_key_env = None if origin_changed else prior_key_env
 
     scheme, host, _port = url_origin(base_url)
-    if effective_key and syntactic_place == "internet" and scheme == "http":
-        raise BackendSettingsRefused(
-            400, "plaintext_key", "a key can only be sent over https:// to an internet address"
-        )
 
-    # 5. Resolve DNS once, enforce blocked_address + resolved-IP internet upgrade BEFORE opening any socket!
+    # 5. Resolve DNS once and judge the addresses BEFORE opening any socket.
     addrs = local_probe._resolve(host)
     if not addrs:
         raise BackendSettingsRefused(
             400, "name_not_found", "could not find a computer with that name on the network"
         )
-    effective_place = effective_place_for_addrs(syntactic_place, addrs)
+    effective_place, addrs = vet_resolved(syntactic_place, addrs)
     if effective_key and effective_place == "internet" and scheme == "http":
         raise BackendSettingsRefused(
             400, "plaintext_key", "a key can only be sent over https:// to an internet address"
@@ -1956,8 +1946,10 @@ async def _consume_single_turn(provider: Any, request: ApiMessageRequest) -> tup
     for block in completed.message.content:
         if isinstance(block, ToolUseBlock) and block.name and block.id not in bad_ids:
             got_tool = True
-    has_text = got_text or bool(completed.message.text.strip())
-    return (got_tool or has_text), got_tool
+    # A model that spent the whole reply thinking still answered: some servers send that text in a field no provider
+    # reads, so the tokens it wrote count too.
+    wrote = got_text or bool(completed.message.text.strip()) or completed.usage.output_tokens > 0
+    return (got_tool or wrote), got_tool
 
 
 async def run_backend_tool_test(
@@ -1978,10 +1970,6 @@ async def run_backend_tool_test(
     norm_url = normalize_backend_url(spec.base_url)
     syntactic_place = classify_place(norm_url)
     scheme, host, _port = url_origin(norm_url)
-    if key_set and syntactic_place == "internet" and scheme == "http":
-        raise BackendSettingsRefused(
-            400, "plaintext_key", "a key can only be sent over https:// to an internet address"
-        )
 
     budget = TEST_TIMEOUT_S if timeout_s is None else float(timeout_s)
     started = time.monotonic()
@@ -1997,7 +1985,7 @@ async def run_backend_tool_test(
             "ms": elapsed_ms(),
             "reason": "name_not_found",
         }
-    eff_place = effective_place_for_addrs(syntactic_place, addrs)
+    eff_place, addrs = vet_resolved(syntactic_place, addrs)
     if key_set and eff_place == "internet" and scheme == "http":
         raise BackendSettingsRefused(
             400, "plaintext_key", "a key can only be sent over https:// to an internet address"
@@ -2040,7 +2028,7 @@ async def run_backend_tool_test(
                 model=model_id,
                 system_prompt='You are running a connection check. Call the echo_check tool with word="ok".',
                 messages=[ConversationMessage.from_user_text('Call the echo_check tool with word="ok".')],
-                max_tokens=128,
+                max_tokens=TEST_MAX_TOKENS,
                 tools=_SYNTHETIC_TOOLS,
                 suppress_thinking=True,
             )
@@ -2055,7 +2043,7 @@ async def run_backend_tool_test(
                         model=model_id,
                         system_prompt="Reply with the single word ok.",
                         messages=[ConversationMessage.from_user_text("Reply with ok.")],
-                        max_tokens=32,
+                        max_tokens=TEST_MAX_TOKENS,
                         tools=[],
                         suppress_tools=True,
                         suppress_thinking=True,

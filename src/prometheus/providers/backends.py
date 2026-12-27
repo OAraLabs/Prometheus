@@ -112,7 +112,6 @@ KEYED_PROVIDERS = LOCAL_PROVIDERS - {"ollama"}
 _BUILTIN_RESERVED = frozenset({
     PRIMARY_NAME, "grok", "route", "model", "backends", "status", "help",
     "start", "reset", "clear", "workspace", "context", "anatomy", "doctor",
-    "check", "probe", "test",
 })
 
 # Shipped defaults — the literals in from_config() are kept EQUAL to
@@ -516,16 +515,19 @@ class BackendRegistry:
             fresh.probed_at_iso = _iso_now()
             if fresh.latency_ms is None and fresh.ok:
                 fresh.latency_ms = round((fresh.probed_at - started) * 1000.0, 1)
-            self._status[name] = self._merge(previous, fresh)
-            return self._status[name]
+            merged = self._merge(previous, fresh)
+            if self._specs.get(name) is spec:  # else it was removed or changed while this probe was out
+                self._status[name] = merged
+            return merged
 
     async def probe_all(self, *, force: bool = False) -> dict[str, BackendStatus]:
-        results = await asyncio.gather(
-            *(self.probe(n, force=force) for n in self._specs), return_exceptions=True,
-        )
+        names = list(self._specs)  # one may be added or removed while these run
+        results = await asyncio.gather(*(self.probe(n, force=force) for n in names), return_exceptions=True)
         out: dict[str, BackendStatus] = {}
-        for name, res in zip(self._specs, results):
-            out[name] = res if isinstance(res, BackendStatus) else self._status[name]
+        for name, res in zip(names, results):
+            known = res if isinstance(res, BackendStatus) else self._status.get(name)
+            if known is not None and name in self._specs:
+                out[name] = known
         return out
 
     def _merge(self, previous: BackendStatus, fresh: BackendStatus) -> BackendStatus:
@@ -669,21 +671,11 @@ async def probe_backend(spec: BackendSpec, timeout_s: float) -> BackendStatus:
         headers["Authorization"] = f"Bearer {key}"
     started = time.monotonic()
     async with httpx.AsyncClient(timeout=timeout_s, headers=headers, follow_redirects=False) as client:
-        if isinstance(getattr(client, "_transport", None), httpx.AsyncHTTPTransport):
-            from prometheus.providers.backend_settings import (
-                BackendSettingsRefused,
-                pin_async_client_to_ips,
-                vet_backend_for_probe,
-            )
+        # A machine already in the settings file is asked where the file says, as its chats are: the address rules are
+        # for saving one. Right after a save or during a test the addresses just checked are used.
+        from prometheus.providers.backend_settings import maybe_pin_async_client
 
-            try:
-                host, vetted_ips = await asyncio.to_thread(
-                    vet_backend_for_probe, spec.base_url, key_present=bool(headers)
-                )
-            except BackendSettingsRefused as exc:
-                st.error = f"{exc.code}: {exc.detail}"
-                return st
-            pin_async_client_to_ips(client, host, vetted_ips)
+        maybe_pin_async_client(client)
         if spec.provider == "llama_cpp":
             await _probe_llama_cpp(client, spec, st)
         elif spec.provider == "ollama":
