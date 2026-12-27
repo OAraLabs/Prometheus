@@ -171,11 +171,17 @@ def after_restart_address(section: Mapping[str, Any] | None) -> str:
     return resolve_model_base_url(merged)
 
 
+#: One model per process: the daemon takes the server's answer at start and the file's name is only a hint, so a
+#: name that differs from what is running is not something a restart would change.
+_SERVER_NAMES_THE_MODEL = frozenset({"llama_cpp", "tensorfold"})
+
+
 def is_pending(running_section: Mapping[str, Any] | None, saved_section: Mapping[str, Any] | None) -> bool:
     """True when restarting from *saved_section* (plus environment pins) would change what is running.
 
     A blank saved ``model`` on a local provider means "ask the server", so nothing is pending when provider,
-    key variable and address are unchanged — even after boot detection populated the running model.
+    key variable and address are unchanged — even after boot detection populated the running model. The same goes
+    for any name saved for llama.cpp or TensorFold, where it is a hint.
     """
     if saved_section is None:
         return False
@@ -187,7 +193,7 @@ def is_pending(running_section: Mapping[str, Any] | None, saved_section: Mapping
         return True
     if after_restart_address(saved_section) != running_address(running_section):
         return True
-    if saved["kind"] == "local" and saved["model"].strip() == "":
+    if saved["kind"] == "local" and (not saved["model"].strip() or saved["provider"] in _SERVER_NAMES_THE_MODEL):
         return False
     return saved["model"] != running["model"]
 

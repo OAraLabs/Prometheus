@@ -497,7 +497,9 @@ def _identify_flow(
             )
             models = []
             for name in names:
-                reply = yield ("/api/show", {"model": name})
+                # The backend registry (max_models None) asks again every minute, so it lists the models without a
+                # request for each; the trained length /api/show gives is not the window Ollama serves anyway.
+                reply = (yield ("/api/show", {"model": name})) if max_models is not None else None
                 show = (_dict(reply.json) if reply else None) or {}
                 caps = show.get("capabilities")
                 chat: bool | None = None

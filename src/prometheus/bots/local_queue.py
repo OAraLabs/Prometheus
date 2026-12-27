@@ -41,7 +41,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from typing import Any, ContextManager
 
-from prometheus.bots.runtime import _LOCAL_BACKENDS
+from prometheus.bots.runtime import is_local_backend
 
 DEFAULT_MAX_CONCURRENT_LOCAL_BG: int = 1
 MAX_CONCURRENT_LOCAL_BG_CAP: int = 4
@@ -178,15 +178,9 @@ def _local_model_wait() -> ContextManager[None]:
     return clock.waiting_for_local_model() if clock is not None else nullcontext()
 
 
-def is_local_bot_backend(backend: str | None, plan: str | None = None) -> bool:
-    """Return True when a bot's declared backend/plan runs on local hardware."""
-    b = (backend or "").strip().lower()
-    p = (plan or "").strip().lower()
-    if p == "local":
-        return True
-    if b in _LOCAL_BACKENDS:
-        return True
-    return False
+def is_local_bot_backend(backend: str | None, plan: str | None = None, address: str | None = None) -> bool:
+    """Return True when a bot's declared backend/plan runs on local hardware (*address*: its server's URL)."""
+    return (plan or "").strip().lower() == "local" or is_local_backend(backend, address)
 
 
 class LocalInferenceGate:

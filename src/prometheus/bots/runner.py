@@ -62,6 +62,8 @@ from prometheus.bots.runtime import (
 )
 from prometheus.engine import pause as _pause
 from prometheus.memory.session_kind import BOT_ID_PATTERN
+from prometheus.providers.registry import resolve_model_base_url
+from prometheus.telemetry.cost import billing_host_of
 
 log = logging.getLogger(__name__)
 
@@ -836,7 +838,9 @@ def build_bot_loop_context(
         if (
             local_priority_gate is not None
             and unattended
-            and is_local_bot_backend(manifest.model.backend, manifest.model.plan)
+            and is_local_bot_backend(
+                manifest.model.backend, manifest.model.plan, manifest.model.base_url or billing_host_of(raw_provider)
+            )
         )
         else None
     )
@@ -1632,7 +1636,10 @@ class BotRunner:
         caller_slot_held = bool(delegation_chain and caller_holds_local_slot and not owner_chain)
         gate = (
             self._effective_local_gate(cfg)
-            if effective_unattended and is_local_bot_backend(manifest.model.backend, manifest.model.plan)
+            if effective_unattended and is_local_bot_backend(
+                manifest.model.backend, manifest.model.plan,
+                manifest.model.base_url or resolve_model_base_url(cfg.get("model") or {}),
+            )
             else None
         )
         bg_gate = gate if not owner_chain else None

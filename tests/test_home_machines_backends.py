@@ -14,8 +14,9 @@ Covers:
    `vllm`), `worker_route`, `fallback.is_local_backend`, `prompt_assembler`, and `telemetry`.
 4. `GET /api/model` treats a blank saved `model.model` on a local provider as
    "ask the server": nothing is pending when provider, key variable, and address
-   match what is running, while changing `base_url`, `provider`, `api_key_env`,
-   or a non-blank `model` marks `pending: True`.
+   match what is running, while changing `base_url`, `provider` or `api_key_env`
+   marks `pending: True`. So does a non-blank `model`, except for llama.cpp and
+   TensorFold, where the saved name is only a hint.
 5. `config/prometheus.yaml.default` documents all supported local backend providers.
 """
 
@@ -140,7 +141,7 @@ def test_single_shared_local_providers_list_across_subsystems() -> None:
     for prov in expected:
         assert not ProviderRegistry.is_cloud(prov)
         assert not is_hosted_provider(prov)
-        assert is_local_bot_backend(prov)
+        assert is_local_bot_backend(prov, address="http://gpu-box:8000/v1")
 
     # Legacy bot manifest spelling ("lmstudio") still normalizes and queues locally.
     assert is_local_bot_backend("lmstudio")
@@ -178,7 +179,8 @@ def test_bots_and_fallback_treat_all_local_openai_compat_engines_as_local(
         assert entries[0]["usd"] == 0.0
 
         # Also when provider_obj is None and the served model id has no '/' or '.gguf'
-        # (e.g. "chat-14b" or "adapter-01"), local providers still bill $0.00 ("local").
+        # (e.g. "chat-14b" or "adapter-01"), local providers still bill $0.00 ("local"). An
+        # `openai_compatible` server can be a paid one, so without its address it stays metered.
         cost_no_obj = ledger.record_usage_row(
             "helper-bot",
             model="chat-14b",
@@ -187,10 +189,13 @@ def test_bots_and_fallback_treat_all_local_openai_compat_engines_as_local(
             input_tokens=50_000,
             output_tokens=10_000,
         )
-        assert cost_no_obj == 0.0
         entries2 = ledger.recent_entries("helper-bot", limit=1)
-        assert entries2[0]["billing_mode"] == "local"
-        assert entries2[0]["usd"] == 0.0
+        if provider_name == "openai_compatible":
+            assert cost_no_obj > 0.0 and entries2[0]["billing_mode"] != "local"
+        else:
+            assert cost_no_obj == 0.0
+            assert entries2[0]["billing_mode"] == "local"
+            assert entries2[0]["usd"] == 0.0
     finally:
         ledger.close()
 
@@ -558,14 +563,14 @@ def test_get_api_model_blank_saved_local_model_is_not_pending_until_provider_or_
     assert [w["code"] for w in body_addr["warnings"]] == ["restart_required"]
     assert "new key" not in body_addr["warnings"][0]["message"]
 
-    # 3) Editing `model` on disk to a different explicit non-blank model IS pending.
+    # 3) A different name saved for llama.cpp is only a hint (the server's answer wins at start): NOT pending.
     cfg_path.write_text(
         'model:\n  provider: "llama_cpp"\n  base_url: "http://localhost:8080"\n  model: "pinned-other.gguf"\nweb:\n  enabled: true\n',
         encoding="utf-8",
     )
     body_model = client.get("/api/model", headers=headers).json()
-    assert body_model["pending"] is True
-    assert body_model["applied"] == "on_restart"
+    assert body_model["pending"] is False
+    assert body_model["applied"] == "live"
 
 
 def test_get_api_model_with_env_url_override_applied_at_boot_is_not_pending(
@@ -605,3 +610,75 @@ def test_default_config_template_documents_all_local_backend_providers() -> None
     assert "llama_cpp | ollama only" not in template
     for provider_name in LOCAL_PROVIDERS:
         assert provider_name in template
+
+
+# ---------------------------------------------------------------------------
+# 5. A paid service behind `openai_compatible`, an Ollama behind it, and a saved model name that is only a hint
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("address", "home"),
+    [
+        ("http://localhost:8000/v1", True),
+        ("http://gpu-box:8000/v1", True),
+        ("http://gpu-box.local:8000/v1", True),
+        ("https://gpu-box.example-net.ts.net/v1", True),
+        ("http://10.0.0.5:8000/v1", True),
+        ("http://[fd7a:115c:a1e0::5]:8000/v1", True),
+        ("https://api.example.com/v1", False),
+        ("https://localhost.example.com/v1", False),
+        ("https://8.8.8.8/v1", False),
+        ("https://[2606:4700:4700::1111]/v1", False),
+        ("", False),
+    ],
+)
+def test_a_bot_on_a_paid_compatible_service_still_counts_toward_its_limit(
+    address: str, home: bool, tmp_path: Path
+) -> None:
+    assert is_local_bot_backend("openai_compatible", None, address) is home
+    assert is_local_bot_backend("vllm", None, address), "only the generic name depends on the address"
+    if not address:
+        return
+    provider = ProviderRegistry.create({"provider": "openai_compatible", "base_url": address, "model": "chat-14b"})
+    ledger = BotSpendLedger(tmp_path / "spend.db")
+    try:
+        for model in ("chat-14b", "org/chat-14b"):
+            cost = ledger.record_usage_row(
+                "helper-bot", model=model, provider="openai_compatible", provider_obj=provider,
+                input_tokens=50_000, output_tokens=10_000,
+            )
+            assert (cost == 0.0) is home, (address, model)
+    finally:
+        ledger.close()
+
+
+def test_an_ollama_behind_openai_compatible_reports_no_trained_window_and_is_not_asked_per_model() -> None:
+    asked: list[str] = []
+
+    async def ask(path: str, body: dict[str, Any] | None = None) -> local_probe.ProbeReply | None:
+        asked.append(path)
+        answers = {
+            "/api/version": {"version": "0.9.0"},
+            "/api/tags": {"models": [{"name": f"model-{i}:7b"} for i in range(40)]},
+            "/api/ps": {"models": [{"name": "model-0:7b"}]},
+            "/api/show": {"capabilities": ["completion"], "model_info": {"x.context_length": 131072}},
+        }
+        return local_probe.ProbeReply(status=200, json=answers.get(path))
+
+    found = asyncio.run(local_probe.async_identify(ask, base_url="http://gpu-box:11434/v1"))
+    assert found is not None and found.app == "ollama" and len(found.models) == 40
+    assert "/api/show" not in asked
+    assert found.models[0].window is None, "the trained length is not the window Ollama serves"
+
+
+def test_a_saved_model_name_is_a_hint_for_servers_that_name_their_own_model() -> None:
+    from prometheus.web.model_settings import is_pending
+
+    def section(provider: str, model: str, url: str = "http://gpu-box:8080") -> dict[str, str]:
+        return {"provider": provider, "base_url": url, "model": model}
+
+    assert not is_pending(section("llama_cpp", "served"), section("llama_cpp", "older-name"))
+    assert is_pending(section("llama_cpp", "served"), section("llama_cpp", "older-name", "http://gpu-box:9090"))
+    assert is_pending(section("ollama", "a:7b"), section("ollama", "b:7b"))
+    assert is_pending(section("vllm", "base"), section("vllm", "adapter"))

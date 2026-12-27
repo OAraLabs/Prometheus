@@ -26,6 +26,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 from prometheus.bots.manifest import (
     BotManifest,
@@ -49,6 +50,7 @@ from prometheus.engine.tool_context import (
     BotGuardRefusalError,
     bot_run_context,
     is_bot_run_context,
+    is_private_or_local_host,
 )
 from prometheus.memory.session_kind import is_bot_session
 from prometheus.providers.registry import LOCAL_PROVIDERS
@@ -122,6 +124,37 @@ CREATE TABLE IF NOT EXISTS bot_routine_watermarks (
 _LOCAL_BACKENDS: frozenset[str] = LOCAL_PROVIDERS | frozenset(
     {"local", "llama-cpp", "llamacpp", "mlx", "lmstudio", "openai_compat", "openai-compatible"}
 )
+#: The one local provider name that can also point at a paid service on the internet: only its address tells.
+_COMPATIBLE_BACKENDS: frozenset[str] = frozenset({"openai_compatible", "openai_compat", "openai-compatible"})
+_HOME_SUFFIXES = (".lan", ".home", ".ts.net")
+
+
+def is_home_address(url: str | None) -> bool:
+    """True when *url* names this computer, a private or tailnet address, or a name only a home network has.
+
+    Nothing is resolved. An empty address, or any other name, is not a home address.
+    """
+    text = (url or "").strip()
+    try:
+        host = (urlsplit(text if "//" in text else f"//{text}").hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if "." not in host and ":" not in host:
+        return True
+    return host.endswith(_HOME_SUFFIXES) or is_private_or_local_host(host)
+
+
+def is_local_backend(backend: str | None, address: str | None = None) -> bool:
+    """True when *backend* serves from hardware you own. ``openai_compatible`` does only at a home *address*: a bot on
+    a paid service must keep counting toward its daily limit, so an unknown address is not local."""
+    name = (backend or "").strip().lower()
+    if name in _COMPATIBLE_BACKENDS:
+        return is_home_address(address)
+    return name in _LOCAL_BACKENDS
+
+
 # Conservative fail-closed fallback USD/1M rate when a metered/cloud model is absent
 # from telemetry.cost.price_for so unpriced cloud models never silently bill $0.00.
 _UNKNOWN_METERED_INPUT_USD_PER_M: float = 15.0
@@ -348,6 +381,7 @@ class BotSpendLedger:
         """Compute USD cost from real usage tokens + provider/plan (#987) and persist it."""
         from prometheus.telemetry.cost import (
             billing_for,
+            billing_host_of,
             billing_stamp_full,
             price_for,
             provider_plan_stamp,
@@ -371,19 +405,12 @@ class BotSpendLedger:
             stamped_mode = billing_for(model or "")[0]
         # A declared local backend/provider always bills as local ($0.00), even when
         # provider_obj is absent and the served model id has no '/' or '.gguf'.
-        if (
-            stamped_mode in (None, "unknown")
-            and stamped_provider
-            and stamped_provider.strip().lower() in _LOCAL_BACKENDS
-        ):
+        on_own_hardware = is_local_backend(stamped_provider, billing_host_of(provider_obj))
+        if stamped_mode in (None, "unknown") and on_own_hardware:
             stamped_mode = "local"
         # Never misclassify an explicitly remote/cloud backend (e.g. openrouter "vendor/model")
         # as "local" solely because the model string contains a slash.
-        if (
-            stamped_mode == "local"
-            and stamped_provider
-            and stamped_provider.strip().lower() not in _LOCAL_BACKENDS
-        ):
+        if stamped_mode == "local" and stamped_provider and not on_own_hardware:
             stamped_mode = "api"
 
         if stamped_mode in ("local", "subscription"):
