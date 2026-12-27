@@ -182,9 +182,13 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/artifacts/{artifact_id}/versions"),
     ("GET", "/api/artifacts/{artifact_id}/versions/{version_id}"),
     ("POST", "/api/artifacts/{artifact_id}/versions/{version_id}/restore"),
-    # /api/backends
+    # /api/backends — reading, checking, adding, editing, testing and removing home machines (owner only)
     ("GET", "/api/backends"),
+    ("POST", "/api/backends/check"),
+    ("PUT", "/api/backends/{name}"),
+    ("DELETE", "/api/backends/{name}"),
     ("POST", "/api/backends/{name}/probe"),
+    ("POST", "/api/backends/{name}/test"),
     # /api/benchmarks
     ("POST", "/api/benchmarks/run"),
     # /api/chat

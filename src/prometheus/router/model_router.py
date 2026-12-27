@@ -1105,6 +1105,116 @@ class ModelRouter:
             }
         return refreshed
 
+    @staticmethod
+    def _override_targets_backend(entry: ProviderOverride, name: str) -> bool:
+        if _backend_of(entry.provider_config) == name:
+            return True
+        return bool(entry.key) and split_model_key(entry.key)[0] == name
+
+    def backend_session_ids(self, name: str, store: Any | None = None) -> set[str]:
+        """Every non-reserved session bound to local backend *name* (live overrides + durable store)."""
+        if not name or name == "local":
+            return set()
+        bound: set[str] = {
+            sid
+            for sid, entry in self._overrides.items()
+            if sid not in _RESERVED_NO_OVERRIDE_SESSION_IDS
+            and self._override_targets_backend(entry, name)
+        }
+        if store is not None and hasattr(store, "all_session_backends"):
+            try:
+                stored = store.all_session_backends()
+            except Exception:  # noqa: BLE001
+                stored = {}
+            for sid, stored_key in (stored or {}).items():
+                if sid in _RESERVED_NO_OVERRIDE_SESSION_IDS or sid in self._overrides:
+                    continue
+                if stored_key and split_model_key(str(stored_key))[0] == name:
+                    bound.add(sid)
+        return bound
+
+    def count_backend_sessions(self, name: str, store: Any | None = None) -> int:
+        """How many sessions currently use local backend *name*."""
+        return len(self.backend_session_ids(name, store))
+
+    def refresh_backend(
+        self,
+        name: str,
+        prometheus_config: dict[str, Any] | None,
+        *,
+        store: Any | None = None,
+    ) -> int:
+        """Invalidate cached provider instances for sessions bound to *name* after an edit.
+
+        A turn already in flight keeps the ``ModelProvider`` instance ``route()`` handed it at the
+        start of that turn; the next message on any session bound to *name* lazily builds against
+        the updated address, model, and key variable. If a session's ``name:<model>`` sub-choice is
+        no longer in the backend's ``models`` list, it falls back to bare ``name``.
+        """
+        refreshed = 0
+        for session_id, entry in list(self._overrides.items()):
+            if not self._override_targets_backend(entry, name):
+                continue
+            lookup_key = entry.key or name
+            target = resolve_model_target(lookup_key, prometheus_config)
+            if target is None:
+                target = resolve_slash_command_target(name, prometheus_config)
+                if target is None:
+                    continue
+                entry.key = name
+                if entry.persisted and self.persist_override is not None:
+                    try:
+                        self.persist_override(session_id, name)
+                    except Exception:  # noqa: BLE001
+                        log.exception("model choice for %s could not be stored after backend edit", session_id)
+            entry.provider_config = dict(target)
+            entry.provider = None
+            entry.adapter = None
+            refreshed += 1
+
+        if store is not None and hasattr(store, "all_session_backends") and self.config.overrides_enabled:
+            reg = _backend_table(prometheus_config)
+            st = reg.status(name)
+            if st is not None and st.ok:
+                try:
+                    stored_map = store.all_session_backends()
+                except Exception:  # noqa: BLE001
+                    stored_map = {}
+                for sid, stored_key in (stored_map or {}).items():
+                    if sid in _RESERVED_NO_OVERRIDE_SESSION_IDS or sid in self._overrides:
+                        continue
+                    if not stored_key or split_model_key(str(stored_key))[0] != name:
+                        continue
+                    effective_key = str(stored_key)
+                    target = resolve_model_target(effective_key, prometheus_config)
+                    if target is None:
+                        target = resolve_slash_command_target(name, prometheus_config)
+                        if target is None:
+                            continue
+                        effective_key = name
+                        if hasattr(store, "set_session_backend"):
+                            try:
+                                store.set_session_backend(sid, name)
+                            except Exception:  # noqa: BLE001
+                                log.exception("model choice for %s could not be updated", sid)
+                    self._overrides[sid] = ProviderOverride(
+                        provider_config=dict(target), key=effective_key, persisted=True,
+                    )
+                    refreshed += 1
+        return refreshed
+
+    def drop_backend(self, name: str, store: Any | None = None) -> int:
+        """Move every session bound to *name* back to the main model; return how many moved."""
+        sids = self.backend_session_ids(name, store)
+        for sid in sids:
+            self.clear_override(sid, persist=True)
+            if store is not None and hasattr(store, "set_session_backend"):
+                try:
+                    store.set_session_backend(sid, None)
+                except Exception:  # noqa: BLE001
+                    log.exception("stored model choice for %s could not be deleted", sid)
+        return len(sids)
+
     def clear_override(self, session_id: str, *, persist: bool = True) -> None:
         """Clear the override for one session (called by /local).
 

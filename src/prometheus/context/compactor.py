@@ -321,7 +321,9 @@ class ContextCompactor:
         # callable, not a snapshot): a box that restarted onto another model is
         # re-sized on the next turn, not the next daemon restart.
         self._windows = windows
-        self._backend_hints: dict[str, int] = dict(backend_hints or {})
+        self._backend_hints: dict[str, int] | Callable[[], Mapping[str, int]] = (
+            backend_hints if callable(backend_hints) else dict(backend_hints or {})
+        )
         # Fallback for a model we have no entry for AND that is not the local
         # one. Never inherit the local GGUF's window here: cloud models are
         # far larger, and silently capping a 1M-token model at 28k wastes
@@ -472,11 +474,7 @@ class ContextCompactor:
             # The registry's per-backend windows (live) and operator hints — None
             # when the daemon booted without a registry (tests, web-only).
             windows=registry.detected_windows if registry is not None else None,
-            backend_hints={
-                spec.name: spec.context_limit
-                for spec in (registry.specs() if registry is not None else ())
-                if getattr(spec, "context_limit", None)
-            },
+            backend_hints=registry.context_hints if registry is not None else {},
             cloud_default_limit=int(
                 ctx.get("cloud_default_limit", DEFAULT_CLOUD_LIMIT)
             ),
@@ -671,6 +669,7 @@ class ContextCompactor:
             "effective_limit": self._effective_limit,
             "cloud_default_limit": self._cloud_default_limit,
         }
+        hints_map = self._backend_hints() if callable(self._backend_hints) else self._backend_hints
         resolved, source = resolve_effective_limit(
             ctx,
             model=name,
@@ -678,7 +677,7 @@ class ContextCompactor:
             detected_limit=self._detected_limit,
             backend=backend,
             detected=self._windows() if (backend and self._windows) else None,
-            backend_hint=self._backend_hints.get(backend) if backend else None,
+            backend_hint=hints_map.get(backend) if backend else None,
         )
         if resolved is None:
             return (int(self._detected_limit or self._effective_limit),

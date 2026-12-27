@@ -7218,37 +7218,10 @@ def create_app(
                     "auth": credential_status(prov or "", cfg.get("api_key_env", ""))["mode"]}
         return next(o for o in catalog if o["is_default"])
 
-    # ── Backends (the registry) ──────────────────────────────────────
-    #
-    # GET probes through the TTL (a fresh answer when the cache lapsed, the cache
-    # otherwise); ?refresh=1 forces every backend. POST /{name}/probe forces one.
-    # Both are bounded by the registry's probe timeout, so a dead box costs one
-    # timeout, not a hang. 503 when the daemon booted without a registry.
+    # ── Backends (the registry + owner-only backend_settings CRUD) ───
+    from prometheus.web.backends_routes import register_backends_routes
 
-    @app.get("/api/backends")
-    async def list_backends(refresh: int = 0):
-        reg = _registry()
-        if reg is None:
-            return JSONResponse(status_code=503, content={
-                "error": "backend registry unavailable — the daemon booted without one"})
-        await reg.probe_all(force=bool(refresh))
-        return {
-            "backends": list(reg.snapshot().values()),
-            "config_errors": list(reg.config_errors),
-            "ttl_s": reg.ttl_s,
-        }
-
-    @app.post("/api/backends/{name}/probe")
-    async def probe_backend_route(name: str):
-        reg = _registry()
-        if reg is None:
-            return JSONResponse(status_code=503, content={
-                "error": "backend registry unavailable — the daemon booted without one"})
-        if reg.get(name) is None:
-            return JSONResponse(status_code=404, content={
-                "error": f"unknown backend {name!r}; known: {list(reg.names())}"})
-        st = await reg.probe(name, force=True)
-        return st.as_dict(stale=reg.is_stale(name))
+    register_backends_routes(app, config=config, get_registry=_registry)
 
     # ── Integrations: the desktop driver ──────────────────────────────
     #

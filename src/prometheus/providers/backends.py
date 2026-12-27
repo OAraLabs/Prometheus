@@ -82,14 +82,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-from prometheus.providers.registry import LOCAL_PROVIDERS, resolve_model_base_url
+from prometheus.providers.registry import LOCAL_PROVIDERS, read_key_variable, resolve_model_base_url
 
 log = logging.getLogger(__name__)
 
@@ -137,6 +136,17 @@ class BackendSpec:
     context_limit: int | None = None   # operator HINT; a probe result outranks it
     is_primary: bool = False
     api_key_env: str | None = None     # the variable holding the server's key, never the key
+    saved_models: tuple[str, ...] | None = None  # what the file explicitly set under `models:`, or None
+
+    def saved_dict(self) -> dict[str, Any]:
+        """What ``prometheus.yaml`` explicitly sets for this machine (``null`` where omitted)."""
+        if self.is_primary:
+            return {"model": None, "models": None, "context_limit": None}
+        return {
+            "model": self.model,
+            "models": list(self.saved_models) if self.saved_models is not None else None,
+            "context_limit": self.context_limit,
+        }
 
     def provider_config(self, model: str | None = None) -> dict[str, Any]:
         """The provider-config tuple the router/registry build from — the same
@@ -230,6 +240,11 @@ def _reserved_names() -> frozenset[str]:
     return _BUILTIN_RESERVED | presets
 
 
+def reserved_backend_names() -> frozenset[str]:
+    """Every name a configured backend may not take (built-in commands, route nouns, and cloud presets)."""
+    return _reserved_names()
+
+
 def _validate_spec(name: object, raw: object, reserved: frozenset[str]) -> BackendSpec:
     sname = str(name)
     if not NAME_RE.match(sname):
@@ -255,10 +270,13 @@ def _validate_spec(name: object, raw: object, reserved: frozenset[str]) -> Backe
         raise BackendConfigError(f"backends.{sname}: base_url must be an http(s) URL, got {base_url!r}")
     model = raw.get("model")
     model = str(model).strip() if model else None
+    has_saved_models = "models" in raw and raw.get("models") is not None
     models_raw = raw.get("models") or ()
     if isinstance(models_raw, (str, bytes)):
         raise BackendConfigError(f"backends.{sname}: models must be a list, not a string")
-    models = tuple(str(m).strip() for m in models_raw if str(m).strip())
+    explicit_models = tuple(str(m).strip() for m in models_raw if str(m).strip())
+    saved_models: tuple[str, ...] | None = explicit_models if (has_saved_models and explicit_models) else None
+    models = explicit_models
     if model and model not in models:
         models = (model, *models)
     ctx_raw = raw.get("context_limit")
@@ -274,6 +292,7 @@ def _validate_spec(name: object, raw: object, reserved: frozenset[str]) -> Backe
     return BackendSpec(
         name=sname, provider=provider, base_url=base_url, model=model,
         models=models, context_limit=context_limit, api_key_env=api_key_env,
+        saved_models=saved_models,
     )
 
 
@@ -316,6 +335,9 @@ class BackendRegistry:
         self._probe: ProbeFn = probe or probe_backend
         self._clock = clock
         self._locks: dict[str, asyncio.Lock] = {}
+        self._boot_names: frozenset[str] = frozenset(
+            s.name for s in specs if not s.is_primary
+        )
 
     # ── construction ────────────────────────────────────────────────────
 
@@ -389,6 +411,39 @@ class BackendRegistry:
     def status(self, name: str) -> BackendStatus | None:
         return self._status.get(name)
 
+    def is_boot_backend(self, name: str) -> bool:
+        """True when *name* existed when this registry was constructed (chat gateways already wired ``/<name>``)."""
+        return name in self._boot_names
+
+    def upsert(self, spec: BackendSpec, status: BackendStatus | None = None) -> None:
+        """Add or replace one non-primary backend in place on this registry instance."""
+        if spec.is_primary or spec.name == PRIMARY_NAME:
+            raise ValueError("the primary backend cannot be replaced through upsert()")
+        prev = self._status.get(spec.name)
+        self._specs[spec.name] = spec
+        if status is not None:
+            self._status[spec.name] = status
+        elif prev is not None and (prev.provider, prev.base_url) == (spec.provider, spec.base_url):
+            self._status[spec.name] = prev
+        else:
+            self._status[spec.name] = BackendStatus(
+                name=spec.name, provider=spec.provider, base_url=spec.base_url,
+            )
+        prefix = f"backends.{spec.name}:"
+        self.config_errors = [e for e in self.config_errors if not e.startswith(prefix)]
+
+    def remove(self, name: str) -> BackendSpec | None:
+        """Remove one non-primary backend in place; returns the removed spec, or ``None`` if absent."""
+        existing = self._specs.get(name)
+        if existing is not None and existing.is_primary or name == PRIMARY_NAME:
+            raise ValueError("the primary backend cannot be removed")
+        removed = self._specs.pop(name, None)
+        self._status.pop(name, None)
+        self._locks.pop(name, None)
+        prefix = f"backends.{name}:"
+        self.config_errors = [e for e in self.config_errors if not e.startswith(prefix)]
+        return removed
+
     def is_stale(self, name: str) -> bool:
         st = self._status.get(name)
         if st is None or st.probed_at is None:
@@ -415,6 +470,14 @@ class BackendRegistry:
                     backend=name, model=st.model, n_ctx=int(st.n_ctx), probed_at=st.probed_at,
                 )
         return out
+
+    def context_hints(self) -> dict[str, int]:
+        """Configured ``context_limit`` hints across all backends, read live by ``ContextCompactor``."""
+        return {
+            s.name: int(s.context_limit)
+            for s in self._specs.values()
+            if s.context_limit
+        }
 
     # ── probes ──────────────────────────────────────────────────────────
 
@@ -452,16 +515,19 @@ class BackendRegistry:
             fresh.probed_at_iso = _iso_now()
             if fresh.latency_ms is None and fresh.ok:
                 fresh.latency_ms = round((fresh.probed_at - started) * 1000.0, 1)
-            self._status[name] = self._merge(previous, fresh)
-            return self._status[name]
+            merged = self._merge(previous, fresh)
+            if self._specs.get(name) is spec:  # else it was removed or changed while this probe was out
+                self._status[name] = merged
+            return merged
 
     async def probe_all(self, *, force: bool = False) -> dict[str, BackendStatus]:
-        results = await asyncio.gather(
-            *(self.probe(n, force=force) for n in self._specs), return_exceptions=True,
-        )
+        names = list(self._specs)  # one may be added or removed while these run
+        results = await asyncio.gather(*(self.probe(n, force=force) for n in names), return_exceptions=True)
         out: dict[str, BackendStatus] = {}
-        for name, res in zip(self._specs, results):
-            out[name] = res if isinstance(res, BackendStatus) else self._status[name]
+        for name, res in zip(names, results):
+            known = res if isinstance(res, BackendStatus) else self._status.get(name)
+            if known is not None and name in self._specs:
+                out[name] = known
         return out
 
     def _merge(self, previous: BackendStatus, fresh: BackendStatus) -> BackendStatus:
@@ -595,13 +661,21 @@ async def probe_backend(spec: BackendSpec, timeout_s: float) -> BackendStatus:
     st = BackendStatus(name=spec.name, provider=spec.provider, base_url=spec.base_url)
     headers: dict[str, str] = {}
     if spec.api_key_env:
-        key = os.environ.get(spec.api_key_env, "")
+        key = read_key_variable(spec.api_key_env).strip()
         if not key:
-            st.error = f"{spec.api_key_env} is not set (the key for this server)"
+            if spec.api_key_env.startswith("PROMETHEUS_BACKEND_KEY_"):
+                st.error = "the API key for this server is not set"
+            else:
+                st.error = f"{spec.api_key_env} is not set (the key for this server)"
             return st
         headers["Authorization"] = f"Bearer {key}"
     started = time.monotonic()
     async with httpx.AsyncClient(timeout=timeout_s, headers=headers, follow_redirects=False) as client:
+        # A machine already in the settings file is asked where the file says, as its chats are: the address rules are
+        # for saving one. Right after a save or during a test the addresses just checked are used.
+        from prometheus.providers.backend_settings import maybe_pin_async_client
+
+        maybe_pin_async_client(client)
         if spec.provider == "llama_cpp":
             await _probe_llama_cpp(client, spec, st)
         elif spec.provider == "ollama":

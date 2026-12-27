@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 209 paths
+## Daemon app — 212 paths
 
 | Path | Methods |
 |---|---|
@@ -29,7 +29,10 @@ one is the explanation.
 | `/api/artifacts/{artifact_id}/versions/{version_id}` | GET |
 | `/api/artifacts/{artifact_id}/versions/{version_id}/restore` | POST |
 | `/api/backends` | GET |
+| `/api/backends/check` | POST |
+| `/api/backends/{name}` | DELETE, PUT |
 | `/api/backends/{name}/probe` | POST |
+| `/api/backends/{name}/test` | POST |
 | `/api/benchmarks/run` | POST |
 | `/api/blackboard/board` | GET |
 | `/api/blackboard/escalate` | POST |
