@@ -321,6 +321,9 @@ class OpenAICompatProvider(ModelProvider):
         served_model: str | None = None
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
+            from prometheus.providers.backend_settings import maybe_pin_async_client, redact_bearer_preview
+
+            maybe_pin_async_client(client)
             async with client.stream(
                 "POST", url, json=payload, headers=headers
             ) as response:
@@ -359,11 +362,13 @@ class OpenAICompatProvider(ModelProvider):
                         redact_url as _redact_url,
                     )
 
+                    _sent_bearer = headers.get("Authorization", "").removeprefix("Bearer ").strip()
+                    _body_preview = redact_bearer_preview(response.text, _sent_bearer, limit=500)
                     log.error(
                         "HTTP %d from %s: %s | quota-headers: %s",
                         response.status_code,
                         _redact_url(url),
-                        response.text[:500],
+                        _body_preview,
                         _quota_headers(response) or "(none present)",
                     )
                 response.raise_for_status()

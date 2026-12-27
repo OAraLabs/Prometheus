@@ -257,6 +257,9 @@ class OllamaProvider(ModelProvider):
         url = f"{self._base_url}/api/show"
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
+                from prometheus.providers.backend_settings import maybe_pin_async_client
+
+                maybe_pin_async_client(client)
                 resp = await client.post(url, json={"model": model_name})
                 resp.raise_for_status()
                 show = resp.json()
@@ -511,6 +514,9 @@ class OllamaProvider(ModelProvider):
         loaded: int | None = None
         try:
             async with httpx.AsyncClient(timeout=_SHOW_TIMEOUT_S) as client:
+                from prometheus.providers.backend_settings import maybe_pin_async_client
+
+                maybe_pin_async_client(client)
                 resp = await client.get(f"{self._base_url}/api/ps")
             if resp.status_code == 200:
                 for row in (resp.json() or {}).get("models") or []:
@@ -529,6 +535,9 @@ class OllamaProvider(ModelProvider):
         """POST one streamed completion; text deltas are yielded as they come,
         everything else accumulates on ``attempt``. One JSON object per line."""
         async with httpx.AsyncClient(timeout=self._timeout) as client:
+            from prometheus.providers.backend_settings import maybe_pin_async_client
+
+            maybe_pin_async_client(client)
             async with client.stream("POST", url, json=payload) as response:
                 if response.status_code >= 400:
                     await response.aread()
@@ -599,6 +608,9 @@ class OllamaProvider(ModelProvider):
         url = f"{self._base_url}/api/show"
         try:
             async with httpx.AsyncClient(timeout=_SHOW_TIMEOUT_S) as client:
+                from prometheus.providers.backend_settings import maybe_pin_async_client
+
+                maybe_pin_async_client(client)
                 resp = await client.post(url, json={"model": model})
             if resp.status_code != 200:
                 log.debug("ollama /api/show %s for %s: HTTP %d", url, model, resp.status_code)

@@ -864,11 +864,16 @@ class LlamaCppProvider(ModelProvider):
         served_model: str | None = None
 
         async with httpx.AsyncClient(timeout=self._timeout, headers=self._auth) as client:
+            from prometheus.providers.backend_settings import maybe_pin_async_client, redact_bearer_preview
+
+            maybe_pin_async_client(client)
             async with client.stream("POST", url, json=payload) as response:
                 if response.status_code >= 400:
                     await response.aread()
+                    _sent_bearer = self._auth.get("Authorization", "").removeprefix("Bearer ").strip()
+                    _body_preview = redact_bearer_preview(response.text, _sent_bearer, limit=500)
                     log.error("HTTP %d from %s: %s",
-                              response.status_code, url, response.text[:500])
+                              response.status_code, url, _body_preview)
                     # TEMPORARY - Prometheus#355. The response body says "Failed to tokenize
                     # prompt" without saying what about the prompt was wrong; the request is the
                     # only place that answers it. Never allowed to mask the original failure.

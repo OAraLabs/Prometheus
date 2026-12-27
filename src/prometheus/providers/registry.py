@@ -333,7 +333,7 @@ def _resolve_optional_key(config: Mapping[str, Any]) -> str | None:
     if direct:
         return str(direct)
     if env_name:
-        key = os.environ.get(env_name, "")
+        key = read_key_variable(str(env_name))
         if key:
             return key
         raise ValueError(
@@ -390,7 +390,14 @@ def _resolve_local_bearer(config: dict[str, Any], provider_name: str) -> str:
     because "no key" is the normal state of a server on your own desk, not an
     error to refuse the boot over.
     """
-    if config.get("api_key") or config.get("api_key_env"):
+    direct = config.get("api_key")
+    if direct:
+        return str(direct)
+    env_name = config.get("api_key_env")
+    if env_name:
+        key = read_key_variable(str(env_name))
+        if key:
+            return key
         return _resolve_api_key(config, provider_name)
     return LOCAL_PLACEHOLDER_BEARER
 
