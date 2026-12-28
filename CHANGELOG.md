@@ -6,6 +6,47 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.8 (2026-12-27)
+
+### Before you upgrade
+
+- Update Beacon to 0.6.10 to add, edit, test and remove home machines and to choose one as your main model. Beacon
+  0.6.9 and earlier do not show these.
+- If your main model is a vLLM, LM Studio or OpenAI-compatible server, Prometheus now asks it at start for its context
+  window and, when `model.model` is blank, for the model it serves. When the server reports a window, chats are sized
+  to it instead of `context.effective_limit`; set `context.model_overrides.<model>.effective_limit` to keep your own
+  number.
+- Switching your main model away from your own machine, to a cloud model or another machine (in Beacon or with
+  `PUT /api/model`), now first saves that machine under `backends:` as `home` (or `home_2`, `home_3`, …) with its
+  address, key variable and any context window you set, so you can switch back. A key written in `model.api_key`
+  moves to the env file with it.
+- Bots on LM Studio, TensorFold or an OpenAI-compatible server at a home address (this computer, a private or
+  Tailscale address, or a local name) now count as running on your own hardware, like llama.cpp, Ollama and vLLM bots:
+  their background runs wait behind your chats (one at a time by default, `bots.max_concurrent_local_background`) and
+  do not count toward their daily spend limit. An OpenAI-compatible server on the internet still counts.
+- A fallback model on vLLM, LM Studio, TensorFold or an OpenAI-compatible server is now treated as local, like
+  llama.cpp and Ollama: a turn that falls back to it gets the local tool list, with some tools sent in short form.
+- A `vllm`, `lm_studio` or `openai_compatible` machine already listed under `backends:` was refused at start by 0.10.7
+  (with the reason logged); 0.10.8 loads it and checks it like the others.
+- No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
+  `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
+  `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
+
+### Changes
+
+- Providers: `backends:` now accepts `vllm`, `lm_studio` and `openai_compatible` alongside `llama_cpp`, `ollama`
+  and `tensorfold`, with an optional `api_key_env` on any backend other than `ollama`. They are probed with
+  setup's own server identification, every served model id is listed in `available_models`, and vLLM LoRA adapters
+  take their parent model's context window.
+- Providers: one shared list of local providers now drives the backend registry, bot local-queue and spend
+  accounting (including `lm_studio`, `tensorfold` and `openai_compatible`), worker routing, fallback and telemetry.
+  An `openai_compatible` server on the internet still counts toward a bot's daily limit; one at a home address does not.
+- Web: `GET /api/model` treats a blank saved `model.model` on a local server as "ask the server", so nothing is
+  marked pending for a restart when provider, key variable and address match what is running. A name saved for llama.cpp
+  or TensorFold is a hint and is not marked pending either.
+- **Added**: Owner-only home-machine management routes under `/api/backends` (capability `backend_settings`): live server checking (`POST /api/backends/check`), comment-preserving config and 0600 env-file saving (`PUT /api/backends/{name}`), fallback-aware removal with chat migration (`DELETE /api/backends/{name}`), and synthetic tool-call health verification (`POST /api/backends/{name}/test`), updating the live `BackendRegistry`, `ModelRouter`, and fallback target in place without a restart.
+- **Added**: `PUT /api/model` now accepts `{"backend": "<name>"}` to select a saved home machine from `backends:` as the main model (applying on restart), automatically saves an unregistered local `model:` entry under `backends:` as `home` (or the next free name) before switching away so there is always a way back, and `OpenAICompatProvider` now reads `"reasoning"` stream deltas alongside `"reasoning_content"` for newer vLLM releases. The saved machine keeps the context window you had set (`context_limit`), and a key written into `model.api_key` moves to the env file with it.
+
 ## 0.10.7 (2026-12-25)
 
 ### Before you upgrade
