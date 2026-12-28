@@ -54,7 +54,7 @@ from prometheus.config.env_file import (
     remove_env_value,
     set_env_values,
 )
-from prometheus.engine.messages import ConversationMessage, ToolUseBlock
+from prometheus.engine.messages import ConversationMessage, ThinkingBlock, ToolUseBlock
 from prometheus.providers import local_probe
 from prometheus.providers.backends import (
     ENGINE_NAMES,
@@ -1517,6 +1517,7 @@ def plan_put(
     body: Any,
     config_path: str | os.PathLike[str] | None,
     registry: BackendRegistry,
+    live_config: Mapping[str, Any] | None = None,
     timeout_s: float | None = None,
 ) -> BackendMutationPlan:
     """Validate, probe, and plan ``PUT /api/backends/{name}`` without writing anything."""
@@ -1609,14 +1610,27 @@ def plan_put(
     keys_set: dict[str, str] = {}
     keys_removed: list[str] = []
     managed_env = daemon_key_env(name)
+    other_in_use, other_origins, other_unparseable = _other_consumer_origins_for_key_env(
+        managed_env,
+        exclude_backend=name,
+        configs=(document, live_config),
+    )
 
     if submitted_key is not None:
         if submitted_key == "":
             effective_key = ""
             final_key_env: str | None = None
-            if is_daemon_key_env(name, prior_key_env):
+            if is_daemon_key_env(name, prior_key_env) and not other_in_use:
                 keys_removed.append(managed_env)
         else:
+            target_origin = url_origin(base_url)
+            if other_unparseable or any(orig != target_origin for orig in other_origins):
+                raise BackendSettingsRefused(
+                    409,
+                    "key_in_use",
+                    "this machine's saved key is also used at another address (such as the main model); "
+                    "switch the main model first, or save this as a new machine",
+                )
             effective_key = submitted_key
             final_key_env = managed_env
             keys_set[managed_env] = submitted_key
@@ -1756,6 +1770,51 @@ def plan_put(
     )
 
 
+def _other_consumer_origins_for_key_env(
+    var_name: str,
+    *,
+    exclude_backend: str,
+    configs: tuple[Mapping[str, Any] | None, ...],
+) -> tuple[bool, set[tuple[str, str, int]], bool]:
+    """Inspect ``model:`` (when local) and peer ``backends:`` entries across *configs* for *var_name*.
+
+    Returns ``(in_use, normalized_origins, has_unparseable_origin)``.
+    """
+    from prometheus.providers.registry import resolve_model_base_url
+
+    if not var_name:
+        return False, set(), False
+    in_use = False
+    origins: set[tuple[str, str, int]] = set()
+    unparseable = False
+    for cfg in configs:
+        if not isinstance(cfg, Mapping):
+            continue
+        model_sec = cfg.get("model")
+        if isinstance(model_sec, Mapping) and str(model_sec.get("api_key_env") or "").strip() == var_name:
+            prov = str(model_sec.get("provider") or "llama_cpp")
+            if not ProviderRegistry.is_cloud(prov):
+                in_use = True
+                raw_m_url = str(model_sec.get("base_url") or "").strip() or resolve_model_base_url(model_sec)
+                try:
+                    origins.add(url_origin(normalize_backend_url(raw_m_url)))
+                except BackendSettingsRefused:
+                    unparseable = True
+        raw_backends = cfg.get("backends")
+        if isinstance(raw_backends, Mapping):
+            for other_key, other_val in raw_backends.items():
+                if isinstance(other_key, bool) or str(other_key) == exclude_backend or not isinstance(other_val, Mapping):
+                    continue
+                if str(other_val.get("api_key_env") or "").strip() == var_name:
+                    in_use = True
+                    raw_b_url = str(other_val.get("base_url") or "").strip()
+                    try:
+                        origins.add(url_origin(normalize_backend_url(raw_b_url)))
+                    except BackendSettingsRefused:
+                        unparseable = True
+    return in_use, origins, unparseable
+
+
 def plan_delete(
     *,
     name_raw: Any,
@@ -1782,8 +1841,16 @@ def plan_delete(
         else None
     )
     active_key_env = prior_spec.api_key_env or raw_key_env
+    managed_del_env = daemon_key_env(name)
+    other_in_use, _, _ = _other_consumer_origins_for_key_env(
+        managed_del_env,
+        exclude_backend=name,
+        configs=(document, live_config),
+    )
     keys_removed: tuple[str, ...] = (
-        (daemon_key_env(name),) if is_daemon_key_env(name, active_key_env) else ()
+        (managed_del_env,)
+        if is_daemon_key_env(name, active_key_env) and not other_in_use
+        else ()
     )
 
     try:
@@ -1943,12 +2010,15 @@ async def _consume_single_turn(provider: Any, request: ApiMessageRequest) -> tup
     if completed is None:
         return got_text, False
     bad_ids = set(completed.unreadable_tool_calls or ())
+    got_thinking = False
     for block in completed.message.content:
         if isinstance(block, ToolUseBlock) and block.name and block.id not in bad_ids:
             got_tool = True
+        elif isinstance(block, ThinkingBlock) and block.thinking.strip():
+            got_thinking = True
     # A model that spent the whole reply thinking still answered: some servers send that text in a field no provider
     # reads, so the tokens it wrote count too.
-    wrote = got_text or bool(completed.message.text.strip()) or completed.usage.output_tokens > 0
+    wrote = got_text or got_thinking or bool(completed.message.text.strip()) or completed.usage.output_tokens > 0
     return (got_tool or wrote), got_tool
 
 

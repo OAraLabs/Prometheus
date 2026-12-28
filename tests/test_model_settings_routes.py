@@ -109,6 +109,8 @@ def clean_environment(monkeypatch, tmp_path):
     yield
     for env, _model, _limit in _CLOUD_FAST_PROVIDERS.values():
         os.environ.pop(env, None)  # the PUT route mirrors a saved key into this process
+    for env in [name for name in os.environ if name.startswith("PROMETHEUS_BACKEND_KEY_")]:
+        os.environ.pop(env, None)  # and a key that moved out of the file with its machine
 
 
 class Daemon:
