@@ -539,6 +539,37 @@ def _next_free_home_name(raw_backends: Any, *, avoid: str | None = None) -> str:
     return f"home_{idx}"
 
 
+def _carry_inline_key(
+    entry: dict[str, Any], inline_key: str, specs: Mapping[str, Any], raw_backends: Any, text: str, *, avoid: str | None,
+) -> tuple[str, tuple[str, str] | None]:
+    """Give *entry* a variable for a key that was written into the file: ``(machine name, (variable, key) or None)``.
+
+    A saved machine at the same address that already holds this key is reused. Otherwise the name is one whose variable
+    the file mentions nowhere, so another machine's saved key is never written over. A key the env file cannot hold
+    names no variable at all."""
+    from prometheus.config.env_file import env_value_problem
+    from prometheus.providers.backend_settings import daemon_key_env
+
+    for spec in specs.values():
+        if (
+            spec.api_key_env
+            and _already_in_backends({**entry, "api_key_env": spec.api_key_env}, {spec.name: spec}) is not None
+            and stored_key(spec.api_key_env) == inline_key
+        ):
+            entry["api_key_env"] = spec.api_key_env
+            return _next_free_home_name(raw_backends, avoid=avoid), None
+    if len(inline_key) > KEY_MAX_CHARS or env_value_problem(inline_key):
+        return _next_free_home_name(raw_backends, avoid=avoid), None
+    taken = dict(raw_backends) if isinstance(raw_backends, Mapping) else {}
+    while True:
+        name = _next_free_home_name(taken, avoid=avoid)
+        variable = daemon_key_env(name)
+        if re.search(rf"\b{variable}\b", text) is None:
+            entry["api_key_env"] = variable
+            return name, (variable, inline_key)
+        taken[name] = None
+
+
 def _static_local_address(section: Mapping[str, Any], provider: str) -> str:
     """The non-env-derived local address for *section*, or ``""`` when an environment variable supplies it.
 
@@ -641,9 +672,8 @@ def plan_change(
 ) -> Plan:
     """The edit *asked* needs, verified against the file. Raises :class:`~prometheus.web.network.PersistError`
     (and, for a missing file, its subclass ``NoConfigFile``); the file is not touched."""
-    from prometheus.config.env_file import env_value_problem
     from prometheus.context.budget import LEGACY_FALLBACK_LIMIT
-    from prometheus.providers.backend_settings import daemon_key_env, edit_backends_yaml
+    from prometheus.providers.backend_settings import edit_backends_yaml
     from prometheus.providers.backends import KEYED_PROVIDERS, BackendSpec
 
     table = cloud_table()
@@ -676,11 +706,12 @@ def plan_change(
 
     if candidate_source is not None:
         auto_entry = _build_auto_save_entry(candidate_source)
+        auto_name = _next_free_home_name(raw_backends, avoid=asked.backend)
         inline_key = str(candidate_source.get("api_key") or "").strip()
         if auto_entry is not None and inline_key and auto_entry["provider"] in KEYED_PROVIDERS:
             # A key written into the file itself is blanked by the switch: it moves to the env file with the machine.
-            auto_entry["api_key_env"] = daemon_key_env(_next_free_home_name(raw_backends, avoid=asked.backend))
-            carried_key = (auto_entry["api_key_env"], inline_key) if not env_value_problem(inline_key) else None
+            auto_name, carried_key = _carry_inline_key(
+                auto_entry, inline_key, specs, raw_backends, original, avoid=asked.backend)
         # The window its owner set goes with it: ``context.effective_limit`` is about to hold the next model's.
         limit = _own_limit(document) if not _is_cloud(current) else None
         known = _already_in_backends(auto_entry, specs) if auto_entry is not None else None
@@ -710,7 +741,6 @@ def plan_change(
                 ):
                     switching_away = False
             if switching_away:
-                auto_name = _next_free_home_name(raw_backends, avoid=asked.backend)
                 working_text, _ = edit_backends_yaml(original, document, auto_name, auto_entry, target)
                 reparsed = yaml.safe_load(working_text)
                 if not isinstance(reparsed, dict):

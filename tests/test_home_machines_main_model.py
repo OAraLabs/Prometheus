@@ -926,3 +926,52 @@ def test_a_key_written_in_the_file_moves_to_the_env_file_with_its_machine(tmp_pa
     assert box_key not in text and box_key not in answer.text
     assert yaml.safe_load(text)["backends"]["home"]["api_key_env"] == "PROMETHEUS_BACKEND_KEY_HOME"
     assert parse_env_file()["PROMETHEUS_BACKEND_KEY_HOME"] == box_key
+
+
+BOX = {"provider": "vllm", "base_url": "http://gpu-box:8000/v1", "model": "served-7b"}
+
+
+def _planned(tmp_path: Path, model: dict[str, Any], backends: dict[str, Any], ask: dict[str, Any],
+             running: dict[str, Any] | None = None) -> tuple[Any, dict[str, Any]]:
+    from prometheus.web import model_settings as ms
+
+    path = tmp_path / "prometheus.yaml"
+    path.write_text(yaml.safe_dump({"model": model, "backends": backends}), encoding="utf-8")
+    out = ms.plan_change(path, ms.parse_change(ask), running_section=running or model)
+    return out, yaml.safe_load(out.updated)
+
+
+def test_a_moved_key_never_overwrites_the_key_of_another_machine(tmp_path: Path) -> None:
+    other = {"provider": "vllm", "base_url": "http://other-box:8000/v1", "model": "m",
+             "api_key_env": "PROMETHEUS_BACKEND_KEY_HOME"}
+    out, after = _planned(tmp_path, {**BOX, "api_key": "box-key-1"}, {"spare": other}, {"provider": "anthropic"})
+    assert out.carried_key == ("PROMETHEUS_BACKEND_KEY_HOME_2", "box-key-1")
+    assert after["backends"]["spare"] == other
+    assert after["backends"]["home_2"]["api_key_env"] == "PROMETHEUS_BACKEND_KEY_HOME_2"
+
+
+def test_a_second_switch_before_the_restart_saves_the_machine_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    booted = {**BOX, "api_key": "box-key-1"}
+    first, after = _planned(tmp_path, booted, {}, {"provider": "anthropic"})
+    monkeypatch.setenv(*first.carried_key)
+    again, after = _planned(tmp_path, after["model"], after["backends"],
+                            {"provider": "anthropic", "model": "claude-other"}, running=booted)
+    assert list(after["backends"]) == ["home"] and again.carried_key is None and again.auto_saved_backend is None
+
+
+def test_a_machine_already_saved_with_the_same_key_is_not_saved_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BOX_KEY", "box-key-1")
+    saved = {"gpu_box": {**BOX, "api_key_env": "BOX_KEY"}}
+    out, after = _planned(tmp_path, {**BOX, "api_key": "box-key-1"}, saved, {"provider": "anthropic"})
+    assert after["backends"] == saved and out.carried_key is None
+    # Another key at the same address is another way in, so it is kept.
+    out, after = _planned(tmp_path, {**BOX, "api_key": "box-key-2"}, saved, {"provider": "anthropic"})
+    assert set(after["backends"]) == {"gpu_box", "home"} and out.carried_key[1] == "box-key-2"
+
+
+@pytest.mark.parametrize("bad", ["ends-in\\", "'quoted", "x" * 5000])
+def test_a_key_the_env_file_cannot_hold_names_no_variable(bad: str, tmp_path: Path) -> None:
+    out, after = _planned(tmp_path, {**BOX, "api_key": bad}, {}, {"provider": "anthropic"})
+    assert out.carried_key is None and after["backends"]["home"] == BOX
+    back, _ = _planned(tmp_path, after["model"], after["backends"], {"backend": "home"})
+    assert back.selected_backend == "home"

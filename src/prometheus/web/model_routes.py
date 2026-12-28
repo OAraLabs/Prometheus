@@ -33,7 +33,7 @@ from fastapi.responses import JSONResponse
 from prometheus.config.env_override import MODEL_URL_VARS
 from prometheus.providers.backends import get_registry
 from prometheus.web import model_settings as ms
-from prometheus.web.backends_routes import get_config_mutation_lock
+from prometheus.web.backends_routes import _sync_live_compactor_hints, get_config_mutation_lock
 from prometheus.web.network import NoConfigFile, Notice, PersistError, read_config_text, replace_config
 from prometheus.web.pairing_routes import operator_refusal
 
@@ -127,6 +127,7 @@ def register_model_routes(app: Any, *, auth_on: Callable[[], bool]) -> None:
         reg = getattr(request.app.state, "backend_registry", None) or get_registry()
         if reg is not None:
             reg.upsert(auto_spec)
+            _sync_live_compactor_hints(request.app, reg)
 
         router = getattr(request.app.state, "model_router", None)
         if router is None:
