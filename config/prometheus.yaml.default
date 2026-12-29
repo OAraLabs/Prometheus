@@ -1111,7 +1111,8 @@ learning:
   gepa_max_frequency_hours: 24
   # Variants are written by the primary model when it is LOCAL. A hosted
   # primary is used only when this is true (a YAML boolean): the prompt holds
-  # real requests and tool calls, redacted.
+  # real requests and tool calls, redacted. An openai_compatible server counts
+  # as local only at a home address.
   gepa_allow_hosted: false
   gepa_model: default
   # Live recorder — "record a skill" from browser demonstration traces.
