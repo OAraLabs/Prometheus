@@ -6,6 +6,41 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.9 (2026-12-29)
+
+### Before you upgrade
+
+- If your main model or a fallback model is an `openai_compatible` server at an internet address (anything but this
+  computer, a private or Tailscale address, or a local name), or one with no address, it now counts as hosted for what
+  Prometheus sends it, like a cloud provider. Its system prompt gets a pointer to the `anatomy` tool instead of this
+  machine's summary, with home paths written `~/…` (set `anatomy.include_in_hosted_prompt: true` to keep the
+  summary); idle wiki synthesis and GEPA no longer run on it unless `sentinel.wiki_synthesis_allow_hosted` or
+  `learning.gepa_allow_hosted` is `true`; and a turn that falls back to it gets every full tool schema instead of the
+  short local list. 0.10.7 and 0.10.8 treated every `openai_compatible` server as local for these. Bots already went
+  by the address in 0.10.8 and are unchanged.
+- A llama.cpp or Ollama address that ends in `/v1`, under `backends:` or as `model.base_url`, is now asked at the
+  server's root, so a machine that showed as down works without editing; a new save writes the address without
+  `/v1`. A llama.cpp or Ollama served under a path that itself ends in `/v1` can no longer be named. vLLM, LM Studio,
+  TensorFold and other OpenAI-compatible addresses keep their `/v1`.
+- No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
+  `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
+  `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
+
+### Changes
+
+- Providers: for what Prometheus sends it, an `openai_compatible` server counts as local by its address: local on this
+  computer, your home network or your tailnet, hosted at any other address or none. Bots, the fallback, the system
+  prompt, idle wiki synthesis and GEPA share this rule, so `anatomy.include_in_hosted_prompt`,
+  `sentinel.wiki_synthesis_allow_hosted` and `learning.gepa_allow_hosted` apply to a server on the internet.
+  llama.cpp, Ollama, LM Studio, vLLM and TensorFold are unchanged.
+- Home machines: a llama.cpp or Ollama address works with or without a trailing `/v1`. Copying the OpenAI-style address
+  (`http://gpu-box:8080/v1`) used to pass the check and then show the machine as down. Both forms now name the same
+  machine in the check, when it is saved, in chats and as the main model, and machines already saved with `/v1` work
+  without editing. vLLM, LM Studio, TensorFold and other OpenAI-compatible servers keep their `/v1`.
+- Tests: the live macOS mount-floor test tries `hdiutil create` up to three times, a short wait apart, and on failure
+  shows hdiutil's own message. On a GitHub macOS runner it can fail for a moment ("Resource busy") before the test
+  checks anything.
+
 ## 0.10.8 (2026-12-27)
 
 ### Before you upgrade
