@@ -74,4 +74,4 @@ During SENTINEL idle cycles, `WikiSynthesizer` upgrades raw fact dumps in `wiki_
 * **Configuration (`sentinel:` block):**
   * `wiki_synthesis_enabled`: `false` (default; set `true` to turn it on. It also respects `memory.extraction.enabled: false`)
   * `wiki_synthesis_max_pages`: `3` (default pages synthesized per idle cycle; aborts immediately on `idle_end`)
-  * `wiki_synthesis_allow_hosted`: `false` (default). Synthesis runs on the main provider and sends it the memory facts it rewrites. On a hosted main provider it does not start, and the daemon logs why, unless this is `true`.
+  * `wiki_synthesis_allow_hosted`: `false` (default). Synthesis runs on the main provider and sends it the memory facts it rewrites. On a hosted main provider it does not start, and the daemon logs why, unless this is `true`. An `openai_compatible` server is local at a home address and hosted anywhere else.

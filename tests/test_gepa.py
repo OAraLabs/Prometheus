@@ -941,6 +941,43 @@ class TestGenerator:
             provider=provider, provider_name="mystery").run_optimization_cycle())
         assert provider.requests == []
 
+    @pytest.mark.parametrize("address,local", [
+        ("http://gpu-box:8000/v1", True), ("http://100.64.0.9:8000/v1", True),
+        ("https://api.example.com/v1", False), (None, False),
+    ], ids=["home", "tailnet", "internet", "missing"])
+    def test_an_openai_compatible_generator_is_judged_by_its_address(self, ready_world, address, local):
+        provider = StubProvider([GOOD, BETTER])
+        if address:
+            provider._base_url = address
+        optimizer = ready_world.optimizer(provider=provider, provider_name="openai_compatible")
+        report = asyncio.run(optimizer.run_optimization_cycle())
+        assert bool(provider.requests) is local and (report.proposed == 1) is local
+        assert optimizer.generator_status()[1] == f"openai_compatible ({'local' if local else 'hosted'})"
+        if local:
+            [sidecar] = [json.loads(p.read_text()) for p in ready_world.proposals.rglob("*.json")]
+            assert sidecar["generator"]["hosted"] is False
+
+    def test_the_running_providers_address_wins_over_the_configured_one(self, ready_world):
+        provider = StubProvider([GOOD, BETTER])
+        provider._base_url = "https://api.example.com/v1"
+        optimizer = ready_world.optimizer(provider=provider, provider_name="openai_compatible",
+                                          provider_address="http://gpu-box:8000/v1")
+        assert optimizer.generator_status()[0] is False
+
+    def test_a_dry_run_reads_an_address_held_in_the_environment(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", "http://gpu-box:8000/v1")
+        optimizer = GEPAOptimizer.from_config_dict({"model": {"provider": "openai_compatible"}})
+        assert optimizer.generator_status()[0] is True
+
+    @pytest.mark.parametrize("address,local", [
+        ("http://gpu-box:8000/v1", True), ("https://api.example.com/v1", False), ("", False),
+    ], ids=["home", "internet", "missing"])
+    def test_a_dry_run_with_no_provider_reads_the_configured_address(self, monkeypatch, address, local):
+        monkeypatch.delenv("OPENAI_COMPATIBLE_BASE_URL", raising=False)
+        optimizer = GEPAOptimizer.from_config_dict(
+            {"model": {"provider": "openai_compatible", "base_url": address}})
+        assert optimizer.generator_status()[0] is local
+
     def test_everything_sent_is_redacted(self, world):
         world.write_skill(skill_text(f"1. Push with {TOKEN}.\n2. Tag."))
         for i in range(3):

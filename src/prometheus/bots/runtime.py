@@ -26,7 +26,6 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
-from urllib.parse import urlsplit
 
 from prometheus.bots.manifest import (
     BotManifest,
@@ -50,9 +49,9 @@ from prometheus.engine.tool_context import (
     BotGuardRefusalError,
     bot_run_context,
     is_bot_run_context,
-    is_private_or_local_host,
 )
 from prometheus.memory.session_kind import is_bot_session
+from prometheus.providers.locality import is_local_provider
 from prometheus.providers.registry import LOCAL_PROVIDERS
 
 log = logging.getLogger(__name__)
@@ -126,24 +125,6 @@ _LOCAL_BACKENDS: frozenset[str] = LOCAL_PROVIDERS | frozenset(
 )
 #: The one local provider name that can also point at a paid service on the internet: only its address tells.
 _COMPATIBLE_BACKENDS: frozenset[str] = frozenset({"openai_compatible", "openai_compat", "openai-compatible"})
-_HOME_SUFFIXES = (".lan", ".home", ".ts.net")
-
-
-def is_home_address(url: str | None) -> bool:
-    """True when *url* names this computer, a private or tailnet address, or a name only a home network has.
-
-    Nothing is resolved. An empty address, or any other name, is not a home address.
-    """
-    text = (url or "").strip()
-    try:
-        host = (urlsplit(text if "//" in text else f"//{text}").hostname or "").rstrip(".")
-    except ValueError:
-        return False
-    if not host:
-        return False
-    if "." not in host and ":" not in host:
-        return True
-    return host.endswith(_HOME_SUFFIXES) or is_private_or_local_host(host)
 
 
 def is_local_backend(backend: str | None, address: str | None = None) -> bool:
@@ -151,7 +132,7 @@ def is_local_backend(backend: str | None, address: str | None = None) -> bool:
     a paid service must keep counting toward its daily limit, so an unknown address is not local."""
     name = (backend or "").strip().lower()
     if name in _COMPATIBLE_BACKENDS:
-        return is_home_address(address)
+        return is_local_provider("openai_compatible", address)
     return name in _LOCAL_BACKENDS
 
 

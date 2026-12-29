@@ -2628,9 +2628,11 @@ async def run_daemon(args: argparse.Namespace) -> bool:
                 and sentinel_config.get("wiki_synthesis_enabled", False)
             ):
                 from prometheus.sentinel.wiki_synthesizer import wiki_synthesis_refusal
+                from prometheus.telemetry.cost import billing_host_of
 
                 _wiki_refusal = wiki_synthesis_refusal(
-                    (config.get("model") or {}).get("provider", "llama_cpp"), sentinel_config)
+                    (config.get("model") or {}).get("provider", "llama_cpp"), sentinel_config,
+                    address=billing_host_of(provider))
                 if _wiki_refusal is not None:
                     logger.warning("SENTINEL: %s", _wiki_refusal)
             if _wiki_refusal is None and (
