@@ -10,6 +10,7 @@ import logging
 import os
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from prometheus.providers.base import ModelProvider
 from prometheus.providers.anthropic_models import CLAUDE_RUNTIME_DEFAULT
@@ -229,6 +230,30 @@ def _provider_defaults(provider_name: str) -> dict[str, Any]:
     )
 
 
+#: Providers asked at the root of their server: every path is added here (llama.cpp's ``/props``, Ollama's
+#: ``/api/chat``, ``/v1/…`` for both). The others take the OpenAI base address, which ends in ``/v1``.
+ROOT_ADDRESS_PROVIDERS: frozenset[str] = frozenset({"llama_cpp", "ollama"})
+
+
+def provider_base_url(provider: str | None, url: str | None) -> str:
+    """*url* as *provider* is asked at it: no trailing slash and, for a provider asked at its server's root, without
+    one trailing ``/v1``.
+
+    People copy the address an OpenAI-style client takes, ``http://gpu-box:8080/v1``; it names the same server as
+    ``http://gpu-box:8080``. The one place that says so: the check, a saved machine, the provider and the main
+    model's address all read it here, some of them one after the other. So a llama.cpp or Ollama that is itself served
+    under a path ending in ``/v1`` (asked at ``…/v1/v1/models``) cannot be named.
+    """
+    base = str(url or "").rstrip("/")
+    if provider not in ROOT_ADDRESS_PROVIDERS or not base.endswith("/v1"):
+        return base
+    try:
+        path = urlsplit(base).path
+    except ValueError:
+        return base
+    return base[: -len("/v1")].rstrip("/") if path.endswith("/v1") else base
+
+
 def resolve_model_base_url(model_cfg: Mapping[str, Any] | None) -> str:
     """The address the configured provider is reached at, for a caller that probes it (doctor): ``model.base_url``,
     else the provider's base-URL variable, else its default (llama.cpp :8080, Ollama :11434, LM Studio :1234/v1,
@@ -237,9 +262,9 @@ def resolve_model_base_url(model_cfg: Mapping[str, Any] | None) -> str:
     cfg = dict(model_cfg or {})
     provider = str(cfg.get("provider") or "llama_cpp")
     if provider == "llama_cpp":
-        return str(cfg.get("base_url") or "http://localhost:8080").rstrip("/")
+        return provider_base_url(provider, cfg.get("base_url") or "http://localhost:8080")
     if provider == "ollama":
-        return str(cfg.get("base_url") or "http://localhost:11434").rstrip("/")
+        return provider_base_url(provider, cfg.get("base_url") or "http://localhost:11434")
     return _resolve_base_url(cfg, provider).rstrip("/")
 
 

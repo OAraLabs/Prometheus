@@ -27,6 +27,7 @@ from prometheus.providers.base import (
     ApiTextDeltaEvent,
     ModelProvider,
 )
+from prometheus.providers.registry import provider_base_url
 from prometheus.providers.stub import (
     MAX_RETRIES,
     RETRYABLE_STATUS_CODES,
@@ -168,7 +169,8 @@ class LlamaCppProvider(ModelProvider):
         suppress_thinking: bool = True,
         api_key: str | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
+        # .rstrip here too: an address that is not text (a blank or a list in the config) is refused, not guessed at.
+        self._base_url = provider_base_url("llama_cpp", base_url.rstrip("/"))
         # A server started with --api-key: the key goes out as a bearer token on every request this provider
         # makes (completions and every /props and /v1/models probe). None for an open server, which then gets no
         # Authorization header at all. Held only in this header map, never logged.

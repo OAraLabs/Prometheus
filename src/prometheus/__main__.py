@@ -803,12 +803,13 @@ def _detect_tool_template_or_none(model_cfg: dict[str, Any]) -> Any:
     import httpx as _httpx
 
     from prometheus.adapter.tier import ToolTemplate, classify_template
+    from prometheus.providers.registry import resolve_model_base_url
 
     provider = model_cfg.get("provider", "llama_cpp")
-    base_url = (model_cfg.get("base_url") or "").rstrip("/")
+    base_url = resolve_model_base_url(model_cfg)
     try:
         if provider == "llama_cpp":
-            resp = _httpx.get(f"{base_url or 'http://localhost:8080'}/props", timeout=10.0,
+            resp = _httpx.get(f"{base_url}/props", timeout=10.0,
                               headers=_llama_headers(model_cfg))
             resp.raise_for_status()
             props = resp.json()
@@ -824,7 +825,7 @@ def _detect_tool_template_or_none(model_cfg: dict[str, Any]) -> Any:
                     evidence="no model name to ask ollama /api/show about",
                 )
             resp = _httpx.post(
-                f"{base_url or 'http://localhost:11434'}/api/show", json={"model": model}, timeout=10.0,
+                f"{base_url}/api/show", json={"model": model}, timeout=10.0,
             )
             resp.raise_for_status()
             show = resp.json()

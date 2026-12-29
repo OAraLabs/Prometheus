@@ -45,6 +45,7 @@ from prometheus.providers.base import (
     ApiTextDeltaEvent,
     ModelProvider,
 )
+from prometheus.providers.registry import provider_base_url
 from prometheus.providers.stub import (
     MAX_RETRIES,
     RETRYABLE_STATUS_CODES,
@@ -213,7 +214,8 @@ class OllamaProvider(ModelProvider):
         force_json: bool = False,
         grammar: str | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
+        # .rstrip here too: an address that is not text (a blank or a list in the config) is refused, not guessed at.
+        self._base_url = provider_base_url("ollama", base_url.rstrip("/"))
         self._timeout = timeout
         self._force_json = force_json
         self._grammar = grammar

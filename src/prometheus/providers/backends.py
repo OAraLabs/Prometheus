@@ -88,7 +88,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-from prometheus.providers.registry import LOCAL_PROVIDERS, read_key_variable, resolve_model_base_url
+from prometheus.providers.registry import (
+    LOCAL_PROVIDERS,
+    provider_base_url,
+    read_key_variable,
+    resolve_model_base_url,
+)
 
 log = logging.getLogger(__name__)
 
@@ -137,6 +142,10 @@ class BackendSpec:
     is_primary: bool = False
     api_key_env: str | None = None     # the variable holding the server's key, never the key
     saved_models: tuple[str, ...] | None = None  # what the file explicitly set under `models:`, or None
+
+    def __post_init__(self) -> None:
+        # A machine saved with an address ending in /v1 is asked where its provider asks, whoever wrote the entry.
+        object.__setattr__(self, "base_url", provider_base_url(self.provider, self.base_url))
 
     def saved_dict(self) -> dict[str, Any]:
         """What ``prometheus.yaml`` explicitly sets for this machine (``null`` where omitted)."""

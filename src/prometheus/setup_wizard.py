@@ -27,7 +27,7 @@ import yaml
 
 from prometheus.config.paths import get_config_dir, get_wiki_root
 from prometheus.providers.anthropic_models import CLAUDE_SETUP_DEFAULT
-from prometheus.providers.registry import CLOUD_DEFAULTS, ProviderRegistry
+from prometheus.providers.registry import CLOUD_DEFAULTS, ProviderRegistry, provider_base_url
 from prometheus.web.bind import FRESH_INSTALL_BIND
 
 import logging
@@ -376,7 +376,7 @@ class SetupWizard:
 
         while True:
             url = _input("\nEnter the URL", default_url)
-            url = url.rstrip("/")
+            url = provider_base_url(self._provider, url)
             print(f"\n  Testing connection to {url}...")
 
             model = self._test_provider(url)
@@ -420,7 +420,7 @@ class SetupWizard:
                 default=3,
             )
             if choice == 1:
-                url = _input("\nRemote server URL (e.g. http://gpu-box:8080)").rstrip("/")
+                url = provider_base_url(self._provider, _input("\nRemote server URL (e.g. http://gpu-box:8080)"))
                 if not url:
                     continue
                 print(f"\n  Testing connection to {url}...")
@@ -1516,7 +1516,7 @@ Run this wizard again after you're ready:
         """Pre-fill wizard state from existing config."""
         model = cfg.get("model", {})
         self._provider = model.get("provider", "llama_cpp")
-        self._base_url = model.get("base_url", "http://localhost:8080")
+        self._base_url = provider_base_url(self._provider, model.get("base_url", "http://localhost:8080"))
         self._model_name = model.get("model", "")
         self._api_key_env = model.get("api_key_env", "")
 

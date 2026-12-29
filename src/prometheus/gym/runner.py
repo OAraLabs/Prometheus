@@ -92,6 +92,8 @@ def preflight_endpoint(config: dict) -> None:
     Raises RuntimeError on no-base_url / unreachable / non-200."""
     import httpx
 
+    from prometheus.providers.openai_compat import models_url
+
     model_cfg = config.get("model", {})
     base_url = (model_cfg.get("base_url") or "").rstrip("/")
     provider = model_cfg.get("provider", "?")
@@ -102,7 +104,7 @@ def preflight_endpoint(config: dict) -> None:
             "copy the real config/prometheus.yaml in (it is gitignored and does "
             "not travel into `git worktree`s)."
         )
-    url = f"{base_url}/v1/models"
+    url = models_url(base_url)
     try:
         resp = httpx.get(url, timeout=5.0)
     except Exception as exc:  # noqa: BLE001 — any connect/timeout error refuses the run
