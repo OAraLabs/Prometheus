@@ -26,7 +26,7 @@ from prometheus.engine.fallback import FallbackTarget, build_fallback_target
 from prometheus.engine.messages import ConversationMessage, TextBlock
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.base import ApiMessageCompleteEvent, ModelProvider
-from prometheus.providers.locality import is_home_address, is_local_provider
+from prometheus.providers.locality import host_of, is_home_address, is_local_provider
 from prometheus.providers.registry import LOCAL_PROVIDERS, ProviderRegistry
 from prometheus.sentinel.wiki_synthesizer import wiki_synthesis_refusal
 from prometheus.telemetry.cost import billing_host_of
@@ -43,10 +43,20 @@ HOME = [
     "http://gpu-box.local:8000/v1",
     "http://gpu-box.lan:8000/v1",
     "http://GPU-BOX.home:8000/v1",
+    "::1",
+    "fd00::20",
+    "fe80::1%en0",
+    "http://fd00::20/v1",
+    "http://user:word@fd00::20/v1",
+    "http://user:word@gpu-box:8000/v1",
+    "http://127.1:8000/v1",
+    "http://0x7f.1:8000/v1",
+    "http://0xbox.local:8000/v1",
 ]
 TAILNET = [
     "http://100.64.0.9:8000/v1",
     "https://gpu-box.example.ts.net/v1",
+    "fd7a:115c:a1e0::9",
 ]
 INTERNET = [
     "https://api.example.com/v1",
@@ -58,8 +68,18 @@ INTERNET = [
     "https://localhost@api.example.com/v1",
     "https://api\u3002example\u3002com/v1",
     "https://api\uff0eexample\uff0ecom/v1",
+    "http://[2606:4700:4700::1111]:8000/v1",
+    "2606:4700:4700::1111",
+    "2606:4700:4700::1111/v1",
+    "http://2606:4700:4700::1111/v1",
+    "user@2606:4700:4700::1111",
+    "http://[::ffff:8.8.8.8]:8000/v1",
+    "http://[64:ff9b::808:808]:8000/v1",
+    "http://[::8.8.8.8]:8000/v1",
+    "https://0xhost.example.com/v1",
+    "http://0x8.0x8.0x8.0x8/v1",
 ]
-MISSING = ["", None, "   ", "http://", "http://["]
+MISSING = ["", None, "   ", "http://", "http://[", "gpu-box:8000:1", "http://api.example.com:443:x.lan/v1", "8.8.8.8:80:80.5"]
 
 PLACES = (
     [pytest.param(a, True, id=f"home-{a}") for a in HOME]
@@ -90,6 +110,20 @@ def test_an_openai_compatible_server_is_local_only_at_a_home_address(address, lo
     # Bots ask the same rule, and keep their older spellings of the name.
     for spelling in ("openai_compatible", "openai_compat", "openai-compatible"):
         assert is_local_backend(spelling, address) is local
+
+
+@pytest.mark.parametrize("address,host", [
+    ("https://user:word@API.example.com.:443/v1?x=1", "api.example.com"),
+    ("api.example.com:443/v1", "api.example.com"),
+    ("http://[FD00::20]:8000/v1", "fd00::20"),
+    ("FD00::20", "fd00::20"),
+    ("http://user:word@FD00::20/v1", "fd00::20"),
+    # Not readable as an address, so nothing of it is repeated: here a "/" in the password ends the host early.
+    ("http://user:w:or/d@api.example.com/v1", ""),
+    ("http://[", ""), ("", ""), (None, ""),
+])
+def test_the_host_an_address_names(address, host):
+    assert host_of(address) == host
 
 
 @pytest.mark.parametrize("name", ALWAYS_LOCAL)
@@ -197,7 +231,7 @@ def test_every_caller_that_asks_if_a_provider_is_hosted_gives_an_address():
             if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "is_hosted_provider":
                 assert len(n.args) + len(n.keywords) == 2, f"{path.name}:{n.lineno}"
                 seen += 1
-    assert seen == 3, "both in agent_loop.py and the one in wiki_synthesizer.py"
+    assert seen == 4, "the three in agent_loop.py and the one in wiki_synthesizer.py"
 
 
 # ── the fallback ────────────────────────────────────────────────────────────

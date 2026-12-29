@@ -180,7 +180,8 @@ def check_video_ingest(config: dict | None) -> DiagnosticCheck | None:
     """Video ingestion: where its keyframes go. None when it is off (nothing to say).
 
     A keyframe is a picture of the recorded screen, so a HOSTED vision model is a warning, not a note: the same
-    text the boot WARNING carries (``learning/video_ingest/destination.py``), so the two cannot disagree.
+    text the boot WARNING carries (``learning/video_ingest/destination.py``), so the two cannot disagree. An address
+    variable is read from the env file too: the daemon loads that file, ``oara doctor`` does not.
     """
     from prometheus.learning.video_ingest.destination import (
         frames_destination,
@@ -188,17 +189,18 @@ def check_video_ingest(config: dict | None) -> DiagnosticCheck | None:
         resolve_vision_model,
         video_ingest_enabled,
     )
+    from prometheus.providers.registry import read_key_variable
 
     if not video_ingest_enabled(config):
         return None
-    warning = hosted_warning(config)
+    warning = hosted_warning(config, read_variable=read_key_variable)
     if warning is not None:
         return DiagnosticCheck(
             name="Video ingest", category="platform", status="warning", message=warning,
             fix="Set learning.video_ingest.vision_model to a local server (provider llama_cpp, ollama, ...), "
                 "or set learning.video_ingest.enabled to false.",
         )
-    dest = frames_destination(resolve_vision_model(config))
+    dest = frames_destination(resolve_vision_model(config), read_variable=read_key_variable)
     return DiagnosticCheck(
         name="Video ingest", category="platform", status="ok",
         message=f"keyframes stay local: {dest.describe()}",
