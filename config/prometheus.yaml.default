@@ -1284,6 +1284,7 @@ sentinel:
   wiki_synthesis_max_pages: 3
   # Synthesis runs on the main provider and sends it the memory facts it
   # rewrites. On a hosted main provider it does not start unless this is true.
+  # An openai_compatible server counts as local only at a home address.
   wiki_synthesis_allow_hosted: false
 
 # Passive memory recall (MEMORY-3 follow-up). At the start of every agent
@@ -1725,8 +1726,9 @@ anatomy:
   include_in_system_prompt: true
   # The machine-and-network section (hardware, services, network, tailnet
   # peers) goes into every prompt sent to a LOCAL model. To a HOSTED model
-  # (a cloud provider, or a /claude, /qwen, … session) it is replaced by a
-  # pointer to the anatomy tool, which the model calls when a task needs it.
+  # (a cloud provider, a /claude, /qwen, … session, or an openai_compatible
+  # server that is not at a home address) it is replaced by a pointer to the
+  # anatomy tool, which the model calls when a task needs it.
   # true sends the full layout to hosted models on every turn too.
   include_in_hosted_prompt: false
   # What the model is told about the machines, on any route and from the

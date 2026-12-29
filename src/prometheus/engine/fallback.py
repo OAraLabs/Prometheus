@@ -230,17 +230,20 @@ def build_fallback_target(
     if not model:
         return None
     try:
-        from prometheus.providers.registry import LOCAL_PROVIDERS, ProviderRegistry
+        from prometheus.providers.registry import ProviderRegistry
 
         provider = ProviderRegistry.create(cfg)
     except Exception:  # noqa: BLE001 — an unbuildable fallback is "no fallback", not a crash
         return None
+    from prometheus.providers.locality import is_local_provider
+    from prometheus.telemetry.cost import billing_host_of
+
     return FallbackTarget(
         model=model,
         provider_name=provider_name,
         provider=provider,
-        # Every local provider serves from hardware you own; everything else is a remote API.
-        is_local_backend=provider_name in LOCAL_PROVIDERS,
+        # Hardware you own, or a remote API. The address is the built provider's own: where its requests go.
+        is_local_backend=is_local_provider(provider_name, billing_host_of(provider)),
         backend=str(cfg.get("backend")) if cfg.get("backend") else None,
     )
 

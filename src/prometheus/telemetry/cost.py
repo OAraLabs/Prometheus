@@ -254,7 +254,8 @@ def billing_for(model: str, base_url: str | None = None) -> tuple[BillingMode, s
 def billing_host_of(provider: object) -> str | None:
     """The bare HOST a provider talks to, or None if it does not expose one.
 
-    TRANSIENT. The return value is classified into a billing mode and then
+    TRANSIENT. The return value is classified (a billing mode, or a home address
+    or not: ``providers/locality.py``) and then
     dropped — it is never stored on a row, never returned by ``/api/usage``,
     and must not become either. The conventions do not allow a real
     infrastructure identifier in anything that persists, and a telemetry

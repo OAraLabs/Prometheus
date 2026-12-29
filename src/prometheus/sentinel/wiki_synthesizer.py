@@ -104,16 +104,19 @@ class SynthCycleResult:
     aborted_early: bool = False
 
 
-def wiki_synthesis_refusal(provider_name: str | None, sentinel_config: dict | None) -> str | None:
+def wiki_synthesis_refusal(
+    provider_name: str | None, sentinel_config: dict | None, *, address: str | None = None,
+) -> str | None:
     """Why wiki synthesis may not start on this provider, or None.
 
     Synthesis sends memory facts (people, clients, projects) to the daemon's main provider. A hosted provider
     takes them off the owner's hardware, so it needs ``sentinel.wiki_synthesis_allow_hosted: true``; only a
-    literal ``true`` counts.
+    literal ``true`` counts. *address* is where the provider's server is: an ``openai_compatible`` one is hosted
+    unless that is a home address.
     """
     from prometheus.context.prompt_assembler import is_hosted_provider
 
-    if not is_hosted_provider(provider_name):
+    if not is_hosted_provider(provider_name, address):
         return None
     if (sentinel_config or {}).get("wiki_synthesis_allow_hosted", False) is True:
         return None
