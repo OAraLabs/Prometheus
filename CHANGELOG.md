@@ -22,6 +22,11 @@ Entries for the next release are in [changelog.d/](changelog.d/), one file per p
   server's root, so a machine that showed as down works without editing; a new save writes the address without
   `/v1`. A llama.cpp or Ollama served under a path that itself ends in `/v1` can no longer be named. vLLM, LM Studio,
   TensorFold and other OpenAI-compatible addresses keep their `/v1`.
+- If `router.fallback` lists a hosted model, a run that moves to it after repeated tool-format errors now sends it
+  the hosted prompt: a pointer to the `anatomy` tool instead of this machine's summary, with home paths written
+  `~/…`, unless `anatomy.include_in_hosted_prompt` is `true`. With `learning.video_ingest` on, a vision model with no
+  `base_url` whose address variable points outside your network now gets the hosted warning, at start and in
+  `oara doctor`.
 - No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
   `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
   `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
@@ -40,6 +45,14 @@ Entries for the next release are in [changelog.d/](changelog.d/), one file per p
 - Tests: the live macOS mount-floor test tries `hdiutil create` up to three times, a short wait apart, and on failure
   shows hdiutil's own message. On a GitHub macOS runner it can fail for a moment ("Resource busy") before the test
   checks anything.
+- Privacy: a run that moves to a `router.fallback` model after repeated tool-format errors shapes its system prompt
+  again for that model, in both directions, and the prompt's model line names that model. A hosted one no longer gets
+  this machine's summary or full home paths unless `anatomy.include_in_hosted_prompt` is `true`. The video keyframe
+  check judges the address the vision model is built with, including one set by its address variable
+  (`OPENAI_COMPATIBLE_BASE_URL`, `VLLM_BASE_URL`, `LM_STUDIO_BASE_URL`, `TENSORFOLD_BASE_URL` or the one named in
+  `base_url_env`), by the same rule as the rest, so a server on the internet is warned about; `oara doctor` reads that
+  variable from the env file, as the daemon does. An IPv6 address written without brackets, and a host name that
+  starts with `0x`, are now read correctly.
 
 ## 0.10.8 (2026-12-27)
 
