@@ -2436,6 +2436,9 @@ async def _run_loop(
     # name (~/…). A local route is sent the prompt unchanged.
     from prometheus.telemetry.cost import billing_host_of
 
+    # Kept as it is here: a run that moves to another model (the model
+    # fallback, below) shapes it again for that model's route.
+    unshaped_system_prompt = active_system_prompt
     active_system_prompt = prompt_for_route(
         active_system_prompt,
         hosted=is_hosted_provider(
@@ -4172,6 +4175,23 @@ async def _run_loop(
                                 tool_schema = _swap[0]
                                 _RUN_CATALOG.set(_CatalogState(_swap[1]) if _swap[1] else None)
                         circuit_breaker.record_success()
+                        # The rest of the run is on another route, so the prompt is
+                        # shaped again, by the rules of _on_degrade above: the model
+                        # it names, then what a request to this route may carry.
+                        _now_hosted = is_hosted_provider(
+                            fallback.provider_name or _provider_name_for_telemetry(fallback.provider),
+                            billing_host_of(fallback.provider))
+                        run_system_prompt = prompt_for_route(
+                            rewrite_model_identity(
+                                unshaped_system_prompt,
+                                model_name=fallback.model_name or "unknown",
+                                provider_name=fallback.provider_name or "unknown",
+                                serving_is_local_backend=not _now_hosted,
+                            ),
+                            hosted=_now_hosted,
+                            include_infrastructure=context.infrastructure_in_hosted_prompt,
+                        )
+                        active_system_prompt = run_system_prompt
                         # Re-format for the new model's adapter if needed
                         if context.adapter is not None and hasattr(context.adapter, "format_request"):
                             active_system_prompt, active_tools = context.adapter.format_request(

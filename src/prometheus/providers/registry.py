@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -254,21 +254,26 @@ def provider_base_url(provider: str | None, url: str | None) -> str:
     return base[: -len("/v1")].rstrip("/") if path.endswith("/v1") else base
 
 
-def resolve_model_base_url(model_cfg: Mapping[str, Any] | None) -> str:
+def resolve_model_base_url(
+    model_cfg: Mapping[str, Any] | None, *, read_variable: Callable[[str], str] | None = None,
+) -> str:
     """The address the configured provider is reached at, for a caller that probes it (doctor): ``model.base_url``,
     else the provider's base-URL variable, else its default (llama.cpp :8080, Ollama :11434, LM Studio :1234/v1,
     vLLM :8000/v1). The same answers ``create()`` and the backend registry reach it at. Empty for a cloud provider
-    with none configured."""
+    with none configured. *read_variable* reads the variable for a caller that runs without the env file loaded
+    (``read_key_variable``); by default it comes from the environment, as in ``create()``."""
     cfg = dict(model_cfg or {})
     provider = str(cfg.get("provider") or "llama_cpp")
     if provider == "llama_cpp":
         return provider_base_url(provider, cfg.get("base_url") or "http://localhost:8080")
     if provider == "ollama":
         return provider_base_url(provider, cfg.get("base_url") or "http://localhost:11434")
-    return _resolve_base_url(cfg, provider).rstrip("/")
+    return _resolve_base_url(cfg, provider, read_variable).rstrip("/")
 
 
-def _resolve_base_url(config: dict[str, Any], provider_name: str) -> str:
+def _resolve_base_url(
+    config: dict[str, Any], provider_name: str, read_variable: Callable[[str], str] | None = None,
+) -> str:
     """Resolve the API base URL from config, environment, or the built-in default.
 
     Mirrors :func:`_resolve_api_key`'s shape on purpose, because a base URL can
@@ -296,7 +301,7 @@ def _resolve_base_url(config: dict[str, Any], provider_name: str) -> str:
     defaults = _provider_defaults(provider_name)
     env_name = config.get("base_url_env", "") or defaults.get("default_base_url_env", "")
     if env_name:
-        from_env = os.environ.get(env_name, "").strip()
+        from_env = (read_variable(env_name) if read_variable else os.environ.get(env_name, "")).strip()
         if from_env:
             log.info(
                 "Provider %s: base URL from %s (overriding the default endpoint)",
