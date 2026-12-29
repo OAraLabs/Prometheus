@@ -39,6 +39,7 @@ from prometheus.providers.plans import (
     plans_for,
     service_for_provider,
 )
+from prometheus.providers.registry import ROOT_ADDRESS_PROVIDERS, provider_base_url
 
 MemoryMode = Literal["isolated", "read_main"]
 ExposureMode = Literal["internal", "internet-facing"]
@@ -550,6 +551,18 @@ def _normalize_endpoint_url(raw_url: str) -> str:
     return f"{scheme}://{netloc}{path}"
 
 
+def _same_endpoint(backend: str, declared: str, live: str) -> bool:
+    """Whether a bot's declared address is the live provider's. A llama.cpp or Ollama address names the same server
+    with or without a trailing ``/v1`` (``providers.registry.provider_base_url``)."""
+    if _normalize_endpoint_url(declared) == _normalize_endpoint_url(live):
+        return True
+    for provider in ROOT_ADDRESS_PROVIDERS:
+        if backend == normalize_backend_name(provider):
+            return _normalize_endpoint_url(provider_base_url(provider, declared.strip())) == _normalize_endpoint_url(
+                provider_base_url(provider, live.strip()))
+    return False
+
+
 def _interactive_plan_for_url(raw_url: str) -> tuple[str, Plan] | None:
     """Return ``(service_id, plan)`` if *raw_url* matches ANY interactive-only plan endpoint."""
     norm = _normalize_endpoint_url(raw_url)
@@ -838,7 +851,7 @@ def assert_provider_matches_manifest(
                     f"but active provider has no verified plan; refusing to run unverified"
                 )
     if manifest.model.base_url and live_url:
-        if _normalize_endpoint_url(manifest.model.base_url) != _normalize_endpoint_url(live_url):
+        if not _same_endpoint(live_backend, manifest.model.base_url, live_url):
             raise BotPlanNotAllowedError(
                 f"bot {manifest.id!r} declares base_url={manifest.model.base_url!r}, "
                 f"but active provider endpoint is {live_url!r}; refusing to run on mismatched endpoint"

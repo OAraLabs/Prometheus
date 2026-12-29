@@ -67,7 +67,7 @@ from prometheus.providers.backends import (
 )
 from prometheus.providers.base import ApiMessageCompleteEvent, ApiMessageRequest
 from prometheus.providers.openai_compat import models_url, server_root_url
-from prometheus.providers.registry import ProviderRegistry, read_key_variable
+from prometheus.providers.registry import ProviderRegistry, provider_base_url, read_key_variable
 from prometheus.web.network import NoConfigFile, PersistError, read_config_text, replace_config
 
 log = logging.getLogger(__name__)
@@ -900,6 +900,7 @@ def probe_resolved_address(
         )
 
     provider = found.provider
+    url = provider_base_url(provider, url)  # the address this server is saved and asked at
     engine = ENGINE_NAMES.get(provider, provider)
     checked_models = tuple(
         CheckedModelItem(id=m.id, window=m.window, usable=m.usable, reason=m.problem)
@@ -1672,6 +1673,7 @@ def plan_put(
         raise BackendSettingsRefused(400, reason, outcome.detail or f"server check failed ({reason})")
 
     provider = outcome.provider
+    base_url = outcome.base_url
     if final_key_env and provider not in KEYED_PROVIDERS:
         raise BackendSettingsRefused(
             400, "bad_key", f"{ENGINE_NAMES.get(provider, provider)} does not accept an API key; leave api_key blank"

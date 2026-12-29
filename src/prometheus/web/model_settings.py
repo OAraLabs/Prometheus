@@ -606,6 +606,7 @@ def _build_auto_save_entry(section: Mapping[str, Any]) -> dict[str, Any] | None:
         normalize_backend_url,
     )
     from prometheus.providers.backends import ENV_NAME_RE, KEYED_PROVIDERS, LOCAL_PROVIDERS
+    from prometheus.providers.registry import provider_base_url
 
     provider = describe(section)["provider"]
     if _is_cloud(provider) or provider not in LOCAL_PROVIDERS:
@@ -614,7 +615,7 @@ def _build_auto_save_entry(section: Mapping[str, Any]) -> dict[str, Any] | None:
     if not raw_url:
         return None
     try:
-        base_url = normalize_backend_url(raw_url).rstrip("/")
+        base_url = provider_base_url(provider, normalize_backend_url(raw_url))
     except BackendSettingsRefused:
         return None
     entry: dict[str, Any] = {
@@ -675,6 +676,7 @@ def plan_change(
     from prometheus.context.budget import LEGACY_FALLBACK_LIMIT
     from prometheus.providers.backend_settings import edit_backends_yaml
     from prometheus.providers.backends import KEYED_PROVIDERS, BackendSpec
+    from prometheus.providers.registry import provider_base_url
 
     table = cloud_table()
     target, original, document = read_config_text(path)
@@ -779,7 +781,7 @@ def plan_change(
 
         switched = (
             target_provider != current
-            or str(section.get("base_url") or "") != target_url
+            or provider_base_url(current, section.get("base_url")) != target_url
             or str(section.get("api_key_env") or "") != target_key_env
         )
         if section.get("provider") != target_provider:

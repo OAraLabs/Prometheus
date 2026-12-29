@@ -324,12 +324,14 @@ def test_full_lifecycle_own_hardware_to_cloud_to_saved_machine_and_back(
         assert b_cloud["backends"][0]["model"] == ""  # single-model rule: never saves a model name for llama_cpp
 
         # Live BackendRegistry was updated in place too (visible immediately before restart!)
-        assert reg.get("home") is not None and reg.get("home").base_url == boot_srv.base_url
+        # Without the /v1 the file had: a llama.cpp server is asked at its root.
+        boot_root = boot_srv.base_url.removesuffix("/v1")
+        assert reg.get("home") is not None and reg.get("home").base_url == boot_root
         on_disk_1 = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
         assert not on_disk_1["model"].get("base_url")
         assert on_disk_1["backends"]["home"] == {
             "provider": "llama_cpp",
-            "base_url": boot_srv.base_url,
+            "base_url": boot_root,
             "context_limit": 24000,  # what `context.effective_limit` was: the cloud model's number is there now
         }
 
@@ -425,7 +427,7 @@ def test_full_lifecycle_own_hardware_to_cloud_to_saved_machine_and_back(
         assert r_back_home.status_code == 200, r_back_home.text
         on_disk_4 = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
         assert on_disk_4["model"]["provider"] == "llama_cpp"
-        assert on_disk_4["model"]["base_url"] == boot_srv.base_url
+        assert on_disk_4["model"]["base_url"] == boot_root
         assert not on_disk_4["model"].get("api_key_env")
         assert on_disk_4["model"]["model"] == ""
         assert on_disk_4["context"]["effective_limit"] == LEGACY_FALLBACK_LIMIT
