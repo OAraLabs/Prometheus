@@ -39,6 +39,7 @@ from prometheus.providers.plans import (
     plans_for,
     service_for_provider,
 )
+from prometheus.providers.locality import is_local_provider
 from prometheus.providers.registry import ROOT_ADDRESS_PROVIDERS, provider_base_url
 
 MemoryMode = Literal["isolated", "read_main"]
@@ -738,6 +739,17 @@ def _live_provider_identity(provider_obj: object) -> tuple[str, str | None, str 
     return normalize_backend_name(p_id), p_plan, live_url
 
 
+#: The one manifest word that means "any of my own servers", not one engine. llama.cpp's spellings share its canonical
+#: name, so the check reads what the manifest wrote: ``backend: llama_cpp`` stays a pin to llama.cpp.
+_ANY_LOCAL_BACKEND = "local"
+
+
+def _is_own_server(live_backend: str, live_url: str | None) -> bool:
+    """Whether the live provider is one of the owner's own servers, by the shared rule (``providers.locality``)."""
+    # normalize_backend_name folds llama.cpp's spellings into "local"; the shared rule knows it by its registry name.
+    return is_local_provider("llama_cpp" if live_backend == "local" else live_backend, live_url)
+
+
 def assert_provider_unattended_eligible(provider_obj: object | None) -> None:
     """Refuse live provider objects whose endpoint, plan, or billing mode is interactive-only (B-5)."""
     if provider_obj is None:
@@ -792,6 +804,10 @@ def assert_provider_matches_manifest(
 ) -> None:
     """Verify the live provider actually serves ``manifest.model`` (backend, plan, base_url); refuse on mismatch.
 
+    ``backend: local`` matches any live provider the shared rule calls the owner's own (``providers.locality``:
+    llama.cpp, Ollama, LM Studio, vLLM, TensorFold, and ``openai_compatible`` at a home address). Every other name,
+    llama.cpp's own spellings included, must match the live provider's engine.
+
     In unattended runs (``unattended=True`` or active ``RUN_UNATTENDED`` context), a live provider
     whose backend cannot be positively identified is refused rather than silently passed.
     """
@@ -832,7 +848,12 @@ def assert_provider_matches_manifest(
             and bool(live_url)
             and _normalize_endpoint_url(manifest.model.base_url) == _normalize_endpoint_url(live_url)
         )
-        if not compat_match:
+        # ``backend: local`` runs on whichever of the owner's own servers is live; a named engine stays pinned.
+        any_own_server = (
+            manifest.model.backend.strip().lower() == _ANY_LOCAL_BACKEND
+            and _is_own_server(live_backend, live_url)
+        )
+        if not (compat_match or any_own_server):
             raise BotPlanNotAllowedError(
                 f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, "
                 f"but active provider is {live_backend!r}; refusing to run on mismatched backend"
