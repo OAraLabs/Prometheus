@@ -12,6 +12,7 @@ Covers:
 3. One shared `LOCAL_PROVIDERS` set drives `backends`, `bots` (`is_local_bot_backend`
    and `$0` local spend accounting for `lm_studio`, `tensorfold`, `openai_compatible`,
    `vllm`), `worker_route`, `fallback.is_local_backend`, `prompt_assembler`, and `telemetry`.
+   `openai_compatible` is local only at a home address (test_local_by_address.py).
 4. `GET /api/model` treats a blank saved `model.model` on a local provider as
    "ask the server": nothing is pending when provider, key variable, and address
    match what is running, while changing `base_url`, `provider` or `api_key_env`
@@ -140,7 +141,7 @@ def test_single_shared_local_providers_list_across_subsystems() -> None:
 
     for prov in expected:
         assert not ProviderRegistry.is_cloud(prov)
-        assert not is_hosted_provider(prov)
+        assert not is_hosted_provider(prov, "http://gpu-box:8000/v1")
         assert is_local_bot_backend(prov, address="http://gpu-box:8000/v1")
 
     # Legacy bot manifest spelling ("lmstudio") still normalizes and queues locally.

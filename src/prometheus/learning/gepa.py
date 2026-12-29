@@ -140,13 +140,18 @@ def parsed_score(verdict: object) -> float | None:
     return value if math.isfinite(value) and 0.0 <= value <= 1.0 else None
 
 
-def _is_local_provider(name: str | None) -> bool:
+def _is_local_provider(name: str | None, address: str | None = None) -> bool:
     """A provider Prometheus knows and does not class as a cloud API.
 
-    An unknown name is NOT local: the gate below fails closed.
+    An unknown name is NOT local: the gate below fails closed. An
+    ``openai_compatible`` one is local only at a home *address*.
     """
     if not name:
         return False
+    if name == "openai_compatible":
+        from prometheus.providers.locality import is_local_provider
+
+        return is_local_provider(name, address)
     from prometheus.providers.registry import ProviderRegistry
 
     return name in ProviderRegistry.list_providers() and not ProviderRegistry.is_cloud(name)
@@ -357,6 +362,8 @@ class GEPAOptimizer:
         provider: ModelProvider that generates variants.
         provider_name: its registry name (``model.provider``). Decides whether
             the generator is local; an unknown name is treated as not local.
+        provider_address: where its server is, for a dry run with no *provider*
+            to ask. An ``openai_compatible`` one is local only at a home address.
         judge: Optional PrometheusJudge-like object with an ``evaluate`` method.
             If None, a default ``PrometheusJudge`` is created lazily from
             ``judge_base_url`` / ``judge_model``.
@@ -379,6 +386,7 @@ class GEPAOptimizer:
         provider: ModelProvider | None,
         *,
         provider_name: str | None = None,
+        provider_address: str | None = None,
         judge: object | None = None,
         judge_base_url: str | None = None,
         judge_model: str | None = None,
@@ -391,6 +399,9 @@ class GEPAOptimizer:
     ) -> None:
         self._provider = provider
         self._provider_name = provider_name
+        from prometheus.telemetry.cost import billing_host_of
+
+        self._provider_address = billing_host_of(provider) or provider_address
         self._judge = judge
         self._judge_base_url = judge_base_url
         self._judge_model = judge_model
@@ -470,6 +481,8 @@ class GEPAOptimizer:
         lcm_db: Path | None = None,
     ) -> GEPAOptimizer:
         """Build from a loaded config dict, enabled or not (the dry run needs both)."""
+        from prometheus.providers.registry import resolve_model_base_url
+
         learning = data.get("learning", {}) or {}
         evals_cfg = data.get("evals", {}) or {}
         model_cfg = data.get("model", {}) or {}
@@ -487,6 +500,7 @@ class GEPAOptimizer:
             # ProviderRegistry.create's own default, so a config without the
             # key names the provider the daemon would actually build.
             provider_name=model_cfg.get("provider", "llama_cpp"),
+            provider_address=resolve_model_base_url(model_cfg),
             telemetry=telemetry,
             judge_base_url=judge_base_url,
             judge_model=judge_model,
@@ -509,7 +523,7 @@ class GEPAOptimizer:
         is explicitly true. An unknown provider name counts as hosted.
         """
         name = self._provider_name
-        local = _is_local_provider(name)
+        local = _is_local_provider(name, self._provider_address)
         label = f"{name or 'unknown'} ({'local' if local else 'hosted'})"
         if local or self._allow_hosted:
             return True, label, ""
@@ -759,7 +773,7 @@ class GEPAOptimizer:
             judge=judge_record,
             generator={
                 "provider": self._provider_name,
-                "hosted": not _is_local_provider(self._provider_name),
+                "hosted": not _is_local_provider(self._provider_name, self._provider_address),
                 "model": self._model,
                 # The K/V cache quantisation of the backend that produced the
                 # variants — recorded, never set and never inferred.

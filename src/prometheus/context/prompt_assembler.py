@@ -213,17 +213,18 @@ def _infrastructure_block(body: str, config: dict | None) -> str:
     return f"{INFRASTRUCTURE_START}\n{for_model(body, config)}\n{INFRASTRUCTURE_END}"
 
 
-def is_hosted_provider(provider_name: str | None) -> bool:
+def is_hosted_provider(provider_name: str | None, address: str | None = None) -> bool:
     """Does a request to this provider leave the owner's hardware?
 
     Local means one of the providers that serve from a machine the owner runs
-    (llama.cpp, Ollama, LM Studio, vLLM). Anything else, an unknown or missing
-    name included, is hosted: the safe answer when the machine's layout is at
-    stake.
+    (llama.cpp, Ollama, LM Studio, vLLM, TensorFold), or an OpenAI-compatible
+    server at a home *address* (``providers/locality.py``). Anything else, an
+    unknown or missing name or address included, is hosted: the safe answer
+    when the machine's layout is at stake.
     """
-    from prometheus.providers.registry import LOCAL_PROVIDERS
+    from prometheus.providers.locality import is_local_provider
 
-    return str(provider_name or "").strip().lower() not in LOCAL_PROVIDERS
+    return not is_local_provider(provider_name, address)
 
 
 def include_infrastructure_in_hosted_prompt(config: dict | None) -> bool:

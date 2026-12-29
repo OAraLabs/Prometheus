@@ -2434,10 +2434,13 @@ async def _run_loop(
     # A hosted model gets this machine's layout only on demand (the anatomy
     # tool) unless the owner asked otherwise, and paths without the account
     # name (~/…). A local route is sent the prompt unchanged.
+    from prometheus.telemetry.cost import billing_host_of
+
     active_system_prompt = prompt_for_route(
         active_system_prompt,
         hosted=is_hosted_provider(
-            context.route_provider or _provider_name_for_telemetry(context.provider)),
+            context.route_provider or _provider_name_for_telemetry(context.provider),
+            billing_host_of(context.provider)),
         include_infrastructure=context.infrastructure_in_hosted_prompt,
     )
     # The base prompt for THIS run — workspace-swapped when the session has
@@ -3238,7 +3241,9 @@ async def _run_loop(
             active_system_prompt = rewritten
             # A hosted fallback must not receive what a local primary carried
             # (the same rule as the run's own route, above).
-            _fallback_hosted = is_hosted_provider(_decision.provider_name)
+            _fallback_hosted = is_hosted_provider(
+                _decision.provider_name,
+                billing_host_of(getattr(context.fallback, "provider", None)))
             active_system_prompt = prompt_for_route(
                 active_system_prompt, hosted=_fallback_hosted,
                 include_infrastructure=context.infrastructure_in_hosted_prompt)
