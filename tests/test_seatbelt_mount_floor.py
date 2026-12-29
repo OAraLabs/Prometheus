@@ -14,6 +14,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,23 @@ def _home_with_denied_folders(tmp_path: Path) -> Path:
     return home
 
 
+def _make_image(src: Path, image: Path, attempts: int = 3) -> None:
+    """Make the test's disk image, outside any profile. ``hdiutil create`` can fail for a moment on a GitHub macOS
+    runner ("Resource busy"); main 031b6414 failed here once with the same tree green on its PR. Try again after a
+    short wait, and fail with hdiutil's own message (``-quiet`` would hide it) if it never succeeds."""
+    out = ""
+    for attempt in range(attempts):
+        image.unlink(missing_ok=True)
+        made = subprocess.run(["/usr/bin/hdiutil", "create", "-srcfolder", str(src), "-format", "UDRW", "-fs",
+                               "HFS+", str(image)], capture_output=True, text=True, timeout=60)
+        if made.returncode == 0 and image.exists():
+            return
+        out = (made.stderr or made.stdout).strip()
+        if attempt + 1 < attempts:
+            time.sleep(2 * (attempt + 1))
+    pytest.fail(f"hdiutil create failed {attempts} times; last output: {out or '(none)'}")
+
+
 def test_mount_watch_lists_the_denied_folders_below_home_and_never_home(tmp_path):
     home = _home_with_denied_folders(tmp_path)
     paths = C.mount_watch_paths(home)
@@ -237,8 +255,7 @@ def test_live_a_real_mount_over_a_watched_folder_is_found(tmp_path):
     src.mkdir()
     (src / "x").write_text("x\n")
     image = tmp_path / "t.dmg"
-    subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-srcfolder", str(src), "-format", "UDRW", "-fs",
-                    "HFS+", str(image)], check=True, timeout=60)
+    _make_image(src, image)
     C._mount_baseline.clear()
     C.record_mount_baseline(home)
     try:
