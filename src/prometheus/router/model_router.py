@@ -280,7 +280,7 @@ class ProviderOverride:
     provider_config: dict           # source config (for diagnostics + lazy rebuild)
     provider: Any | None = None     # ModelProvider instance (lazy)
     adapter: Any | None = None      # ModelAdapter instance (lazy)
-    adapter_built_on: Any = None    # what was known about tool calls there when ``adapter`` was built
+    adapter_built_on: Any = None    # the router's adapter that ``adapter`` is a copy of
     # The picker key the surface was given (`claude`, `qwen:qwen3.8-flash`,
     # `4090`) — what is stored, and what a boot resolves again. None when the
     # caller set a raw config without one.
@@ -933,8 +933,8 @@ class ModelRouter:
         # directly) leaves local routes on ``_build_adapter_for``.
         self._make_adapter = make_adapter
         self._route_tool_calls = RouteToolCalls()
-        # The adapter each rule, cheap-model, escalation and fallback route uses, and what it was built on.
-        self._route_adapters: dict[tuple[str, ...], tuple[Any, Any]] = {}
+        # One adapter per decision (provider, model, what is known about tool calls); turns get copies.
+        self._route_adapters: dict[tuple[str, str, Any], Any] = {}
         self.primary_provider = primary_provider
         self.primary_adapter = primary_adapter
         self.primary_model = primary_model
@@ -980,28 +980,27 @@ class ModelRouter:
             adapter.retry.router = self
         self.primary_adapter = adapter
 
-    def _adapter_for(self, cfg: dict[str, Any], provider: Any, held: tuple[Any, Any] | None) -> tuple[Any, Any]:
-        """The adapter for a turn routed to *cfg*, and what it was built on: *held* again, unless the server has
-        said something new since. Handed out at the start of a turn, so a turn under way keeps the one it has."""
+    def _adapter_for(self, cfg: dict[str, Any], provider: Any, held: tuple[Any, Any] | None = None) -> tuple[Any, Any]:
+        """The adapter for a turn routed to *cfg*, and the one it is a copy of. *held* is a chat's own from its last
+        turn, kept unless the decision has changed since. Handed out at the start of a turn, so a turn under way keeps
+        the one it has. A route no single chat owns gets a new copy each turn: retry counts stay with one turn."""
         from prometheus.providers.registry import LOCAL_PROVIDERS
 
         name = str(cfg.get("provider", ""))
         if name not in LOCAL_PROVIDERS or self._make_adapter is None:
             return held or (_build_adapter_for(name), None)
-        known = self._route_tool_calls.known(cfg, provider)
-        if held is not None and held[1] == known:
+        try:
+            known, model = self._route_tool_calls.known(cfg, provider)
+            key = (name, model, known)
+            if key not in self._route_adapters:
+                self._route_adapters[key] = self._make_adapter({**cfg, "model": model}, known)
+            decided = self._route_adapters[key]
+        except Exception as exc:  # noqa: BLE001 - e.g. a `model` no name can be made of: route as before, never raise
+            log.warning("the adapter tier of a %s route could not be decided (%s)", name, type(exc).__name__)
+            return held or (_build_adapter_for(name), None)
+        if held is not None and held[1] is decided:
             return held
-        return self._make_adapter(cfg, known), known
-
-    def _shared_adapter_for(self, cfg: dict[str, Any], provider: Any) -> Any:
-        """``_adapter_for`` for a route no single chat owns: one adapter per local server and model."""
-        from prometheus.providers.registry import LOCAL_PROVIDERS
-
-        if cfg.get("provider") not in LOCAL_PROVIDERS:
-            return self._adapter_for(cfg, provider, None)[0]
-        key = tuple(str(cfg.get(k) or "") for k in ("provider", "base_url", "base_url_env", "model"))
-        self._route_adapters[key] = self._adapter_for(cfg, provider, self._route_adapters.get(key))
-        return self._route_adapters[key][0]
+        return decided.fresh_copy(), decided
 
     # ── Main entry point ──────────────────────────────────────────
 
@@ -1413,7 +1412,7 @@ class ModelRouter:
         pname = self.config.simple_provider.get("provider", "")
         return RouteDecision(
             provider=self._simple_provider,
-            adapter=self._shared_adapter_for(self.config.simple_provider, self._simple_provider),
+            adapter=self._adapter_for(self.config.simple_provider, self._simple_provider)[0],
             reason=RouteReason.SMART_SIMPLE,
             model_name=self.config.simple_provider.get("model", "unknown"),
             provider_name=pname,
@@ -1447,7 +1446,7 @@ class ModelRouter:
         model = self.config.escalation_provider.get("model", "unknown")
         return RouteDecision(
             provider=self._escalation_provider,
-            adapter=self._shared_adapter_for(self.config.escalation_provider, self._escalation_provider),
+            adapter=self._adapter_for(self.config.escalation_provider, self._escalation_provider)[0],
             reason=RouteReason.ESCALATION,
             use_subagent=self.config.escalation_as_subagent,
             model_name=model,
@@ -1516,7 +1515,7 @@ class ModelRouter:
 
             return RouteDecision(
                 provider=self._task_rule_providers[cache_key],
-                adapter=self._shared_adapter_for(provider_cfg, self._task_rule_providers[cache_key]),
+                adapter=self._adapter_for(provider_cfg, self._task_rule_providers[cache_key])[0],
                 reason=RouteReason.TASK_RULE,
                 model_name=rule.model,
                 provider_name=rule.provider,
@@ -1586,7 +1585,7 @@ class ModelRouter:
             pname = cfg.get("provider", "unknown")
             return RouteDecision(
                 provider=cached,
-                adapter=self._shared_adapter_for(cfg, cached),
+                adapter=self._adapter_for(cfg, cached)[0],
                 reason=RouteReason.FALLBACK,
                 model_name=cfg.get("model", "unknown"),
                 provider_name=pname,

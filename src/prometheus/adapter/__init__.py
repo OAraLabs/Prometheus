@@ -14,6 +14,7 @@ Usage:
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from prometheus.adapter.enforcer import StructuredOutputEnforcer
@@ -128,6 +129,15 @@ class ModelAdapter:
         # Config: adapter.unwrap_dict_args — per-(model,tool) because each
         # model gets its own adapter instance. DEFAULT OFF (empty set).
         self.unwrap_tools: frozenset[str] = frozenset(unwrap_tools or ())
+
+    def fresh_copy(self) -> ModelAdapter:
+        """The same decision and settings with nothing remembered: no retry counts, no per-tool strictness."""
+        fresh = copy.copy(self)
+        fresh.validator = ToolCallValidator(strictness=self._base_strictness)
+        fresh.retry = RetryEngine(max_retries=self.retry.max_retries, router=self.retry.router)
+        fresh._tool_strictness = {}
+        fresh._tool_call_history = {}
+        return fresh
 
     # ------------------------------------------------------------------
     # Formatting

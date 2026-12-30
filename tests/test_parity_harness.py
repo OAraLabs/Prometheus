@@ -346,6 +346,24 @@ def test_only_a_scenario_that_names_the_hosted_url_gets_the_third_listener():
     assert hosted == {"hosted_route"}
 
 
+def test_the_second_backend_runs_at_the_tier_its_traces_were_recorded_at():
+    """The replay takes its config from the TRACE, so a pin in the scenario alone would not reach it. Without it the
+    registry makes this model light: other requests, and no repair to exercise."""
+    import yaml
+    from parity.runner import build_config
+
+    from prometheus.__main__ import create_adapter, create_model_router
+    from prometheus.router.model_router import resolve_model_target
+
+    for name in ("repaired_tool_call", "model_switch"):
+        scenario = next(s for s in SCENARIOS if s.name == name)
+        for text in (traces.load_trace(REPO, name)["config"], build_config(REPO, scenario)):
+            cfg = yaml.safe_load(text.replace("{{ALT_URL}}", "http://127.0.0.1:9"))
+            router = create_model_router(cfg, object(), create_adapter({"provider": "stub", "model": "p"}), "p")
+            router.set_override("s", resolve_model_target("alt", cfg), key="alt", persist=False)
+            assert router.route("hi", {"session_id": "s"}).adapter.tier == "full", name
+
+
 # ── the differ ──────────────────────────────────────────────────────────────
 
 def _run(steps: list, stores: dict) -> RunOutput:

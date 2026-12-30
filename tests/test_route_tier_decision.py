@@ -90,7 +90,9 @@ async def test_an_unlisted_model_is_asked_about_in_the_background(way):
         assert take().tier == "full", "the first turn does not wait"
         adapter = await settle(take, "light")
         assert adapter.tier_decision.detail == "a test tool call worked"
-        assert take() is adapter, "the adapter is kept while the answer stands"
+        again = take()
+        assert again.tier_decision is adapter.tier_decision, "decided once while the answer stands"
+        assert (again is adapter) == (way == "pick"), "a pick keeps its chat's adapter; other routes share none"
         assert len(server.chats) == 2
 
 
@@ -105,7 +107,8 @@ def template_server():
 
         def _answer(self) -> None:
             asked.append(self.path)
-            body = json.dumps({"/props": NATIVE_PROPS, "/api/show": {"capabilities": ["tools"]}}[self.path]).encode()
+            body = json.dumps({"/props": NATIVE_PROPS, "/api/show": {"capabilities": ["tools"]},
+                               "/v1/models": {"data": [{"id": server.model}]}}[self.path]).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -120,8 +123,9 @@ def template_server():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
+    server.model = UNLISTED
     Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}", asked
+    yield f"http://127.0.0.1:{server.server_address[1]}", asked, server
     server.shutdown()
     server.server_close()
 
@@ -129,11 +133,104 @@ def template_server():
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("provider, path", [("llama_cpp", "/props"), ("ollama", "/api/show")])
 async def test_an_unlisted_model_follows_its_template(way, provider, path, template_server):
-    url, asked = template_server
+    url, asked, _ = template_server
     take = router_to(way, {"provider": provider, "model": UNLISTED, "base_url": url})
     adapter = await settle(take, "light")
     assert adapter.tier_decision.source == "template"
-    assert asked == [path]
+    assert asked.count(path) == 1
+
+
+async def test_a_model_with_no_name_is_decided_by_the_name_its_server_gives(template_server):
+    """As for the main model, whose name comes from the server too: a Gemma gets Gemma's formatter, and an
+    adapter.model_tiers key finds it."""
+    url, _, server = template_server
+    server.model = "gemma-4-26b"
+    take = router_to("fallback", {"provider": "llama_cpp", "base_url": url})
+    adapter = await settle(take, "light")
+    assert (adapter.tier_decision.source, type(adapter.formatter).__name__) == ("registry", "GemmaFormatter")
+    pinned = router_to("fallback", {"provider": "llama_cpp", "base_url": url}, {"model_tiers": {"gemma-4": "full"}})
+    for _ in range(100):
+        if pinned().tier_decision.source == "override":
+            break
+        await asyncio.sleep(0.01)
+    assert pinned().tier_decision.source == "override"
+    with FakeToolServer("talks", models=[{"id": "qwen3.8-27b"}]) as vllm:
+        adapter = await settle(router_to("simple", {"provider": "vllm", "base_url": vllm.base_url}), "light")
+        assert adapter.tier_decision.source == "registry"
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("model", [None, 42, True, ["a"]], ids=repr)
+def test_a_model_that_is_not_text_never_makes_a_route_raise(way, model):
+    adapter = router_to(way, {"provider": "llama_cpp", "model": model, "base_url": "http://127.0.0.1:9"})()
+    assert adapter is not None and adapter.tier == "full"
+
+
+@pytest.mark.parametrize("way", [w for w in WAYS if w != "pick"])
+def test_two_turns_on_a_shared_route_share_no_retry_count_or_strictness(way):
+    take = router_to(way, {"provider": "ollama", "model": LISTED, "base_url": "http://127.0.0.1:9"})
+    one = take()
+    for _ in range(12):
+        one.retry.handle_failure("bash", "bad", None)
+        one.record_tool_call("bash", success=False)
+    two = take()
+    assert two.retry._state == {} and two._tool_call_history == {} and two._tool_strictness == {}
+    assert one.retry._state and one._tool_call_history
+
+
+def test_a_number_too_long_to_print_as_the_model_never_makes_a_route_raise():
+    adapter = router_to("simple", {"provider": "vllm", "model": 1 << 20_000, "base_url": "http://127.0.0.1:9"})()
+    assert adapter.tier == "full"
+
+
+async def test_a_corrected_key_is_used_for_the_question_too():
+    with FakeToolServer("http_401") as server:
+        cfg = {"provider": "vllm", "model": UNLISTED, "base_url": server.base_url, "api_key": "wrong"}
+        router = create_model_router({}, Primary(), create_adapter({"provider": "stub", "model": "p"}), "p")
+        router.set_override("s1", cfg, persist=False)
+        take = lambda: router.route("hi", {"session_id": "s1"}).adapter  # noqa: E731
+        take()
+        for _ in range(100):
+            if server.chats:
+                break
+            await asyncio.sleep(0.01)
+        server.mode = "works"
+        router.set_override("s1", {**cfg, "api_key": "right"}, persist=False)
+        await settle(take, "light")
+        assert server.requests[-1][2]["Authorization"] == "Bearer right"
+
+
+async def test_the_question_is_answered_while_the_loop_stands_still():
+    """A terminal chat waits for the person's next line in the middle of its event loop."""
+    import time
+
+    with FakeToolServer() as server:
+        take = router_to("pick", {"provider": "vllm", "model": UNLISTED, "base_url": server.base_url})
+        assert take().tier == "full"
+        for _ in range(200):
+            time.sleep(0.01)   # noqa: ASYNC251 - on purpose: nothing else on this loop runs
+            if take().tier == "light":
+                return
+    raise AssertionError("the question waited for the loop")
+
+
+async def test_an_old_reading_of_the_backend_table_is_used_but_asked_about_again(monkeypatch, template_server):
+    from prometheus.providers import backends
+
+    url, asked, _ = template_server
+    table = backends.BackendRegistry.from_config(
+        {"backends": {"box": {"provider": "llama_cpp", "base_url": url, "model": UNLISTED}}})
+    status = table.status("box")
+    status.ok, status.model, status.probed_at = True, UNLISTED, table._clock()
+    status.extra["tool_template"] = {"native": False, "call_format": None, "evidence": "from the table"}
+    monkeypatch.setattr(backends, "_REGISTRY", table)
+    take = router_to("pick", {"provider": "llama_cpp", "model": UNLISTED, "base_url": url})
+    assert take().tier == "full"
+    await asyncio.sleep(0.05)
+    assert asked == [], "a fresh reading answers"
+    status.probed_at -= table.ttl_s + 1
+    adapter = await settle(take, "light")
+    assert adapter.tier_decision.source == "template"
 
 
 def test_what_the_backend_table_already_knows_is_used_at_once(monkeypatch):

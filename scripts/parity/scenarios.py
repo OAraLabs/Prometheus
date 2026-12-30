@@ -18,6 +18,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+#: The second backend's model at tier full, as every trace that uses it was recorded.
+ALT_AT_FULL = {"adapter": {"model_tiers": {"qwen2.5:7b-instruct": "full"}}}
+
 INVENTORY = "widgets: 7\ngears: 3\nsprockets: 11\n"
 
 ATLAS_INSTRUCTIONS = """# Project Atlas
@@ -421,13 +424,14 @@ SCENARIOS: list[Scenario] = [
         # tool grammar pins names and argument shapes, and text-extracted
         # calls with an unknown name are filtered out before repair runs.
         # (The live telemetry agrees: zero tool_calls rows with repairs > 0.)
-        # The second backend is pinned to tier FULL (adapter.model_tiers in
-        # runner.py's HARNESS_OVERRIDES), with MEDIUM strictness, where the
+        # The second backend is pinned to tier FULL (ALT_AT_FULL: the
+        # registry would make it light), with MEDIUM strictness, where the
         # validator's type-coercion repair is live — so the call below, with
         # an integer where read_file wants a string, is repaired, not refused.
         covers="a malformed call the adapter repairs before execution (repairs > 0): "
                "int path coerced to str at tier full / MEDIUM on the second backend",
         files={"cwd": {"42": "the answer file says: forty-two\n"}},
+        config=ALT_AT_FULL,
         steps=[
             {"op": "model", "session": "desktop:parity-repair", "key": "alt"},
             {"op": "chat", "session": "desktop:parity-repair",
@@ -514,6 +518,7 @@ SCENARIOS: list[Scenario] = [
     Scenario(
         name="model_switch",
         covers="per-session model override to a second backend and back (router swap)",
+        config=ALT_AT_FULL,   # as recorded
         steps=[
             {"op": "chat", "session": "desktop:parity-switch",
              "message": "Reply with exactly the word: one"},
