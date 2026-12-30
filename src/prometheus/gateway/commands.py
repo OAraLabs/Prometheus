@@ -313,8 +313,8 @@ def cmd_context(
 ) -> str:
     """Return context window usage text for the model SERVING this session.
 
-    The "Reply room" line is the ``max_tokens`` the session's requests ask
-    for, the number the compactor counts (providers/output_caps.reply_room).
+    The "Reply room" line is the most ``max_tokens`` the session's requests
+    ask for (providers/output_caps.reply_room).
     *reply_room* is that figure from the loop itself, when the caller has it
     (the web bridge); without it, it is resolved from *config*.
 

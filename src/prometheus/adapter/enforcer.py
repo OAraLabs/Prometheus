@@ -455,6 +455,90 @@ def _xml_tool_call_spans(
     return results
 
 
+# How a JSON call starts, as ``_try_parse_tool_call`` names it. The name must be
+# complete: a reply cut inside the name does not say which tool it meant.
+_JSON_CALL_START_RE = re.compile(
+    r'\{\s*"(?:name|function|tool_name|tool)"\s*:\s*"([A-Za-z0-9_.\-]+)"'
+)
+_XML_ENVELOPE_OPEN = "<tool_call>"
+_OPEN_FENCE_RE = re.compile(r"```\w*\s*\Z")
+
+
+def find_unfinished_call(text: str, tool_registry: Any = None) -> tuple[int, str] | None:
+    """Where a call the reply never finished writing starts, and its tool's name.
+
+    For a reply the output limit cut. The readers above forgive a missing
+    closing tag, which there means a value cut anywhere: a ``write_file`` call
+    in Qwen's XML ran with half a page. JSON they cannot read, so the call was
+    shown as the answer. None when every call is closed, or when the open one
+    names no tool this run has.
+    """
+    found = _open_envelope(text) or _open_function(text) or _open_json(text)
+    if found is None:
+        return None
+    start, name = found
+    if tool_registry is not None and tool_registry.get(name) is None:
+        return None
+    fence = _OPEN_FENCE_RE.search(text[:start])
+    return (fence.start() if fence else start), name
+
+
+def _open_envelope(text: str) -> tuple[int, str] | None:
+    pos = text.find(_XML_ENVELOPE_OPEN)
+    while pos != -1:
+        body = pos + len(_XML_ENVELOPE_OPEN)
+        close = text.find(_XML_ENVELOPE_CLOSE, body)
+        if close == -1:
+            # Only the envelope's own tag can be missing: the call inside may be whole.
+            inside = _open_function(text[body:]) or _open_json(text[body:])
+            return (pos, inside[1]) if inside else None
+        pos = text.find(_XML_ENVELOPE_OPEN, close)
+    return None
+
+
+def _open_function(text: str) -> tuple[int, str] | None:
+    match = _XML_FUNCTION_RE.search(text)
+    while match:
+        close = text.find(_XML_FUNCTION_CLOSE, match.end())
+        if close == -1:
+            return match.start(), match.group(1)
+        match = _XML_FUNCTION_RE.search(text, close)
+    return None
+
+
+def _open_json(text: str) -> tuple[int, str] | None:
+    match = _JSON_CALL_START_RE.search(text)
+    while match:
+        end = _json_object_end(text, match.start())
+        if end is None:
+            return match.start(), match.group(1)
+        match = _JSON_CALL_START_RE.search(text, end)
+    return None
+
+
+def _json_object_end(text: str, start: int) -> int | None:
+    """The offset after the object that opens at ``start``, or None when it never closes."""
+    depth, in_string, escaped = 0, False, False
+    for offset in range(start, len(text)):
+        char = text[offset]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return offset + 1
+    return None
+
+
 def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
     """``text`` with each span replaced by spaces of the same length, so
     offsets in the result are offsets in the original."""

@@ -259,6 +259,17 @@ class ModelAdapter:
         # JSON in response text — the enforcer extracts them
         return self.enforcer.extract_tool_calls(text, tool_registry)
 
+    def find_unfinished_call(self, text: str, tool_registry: Any = None) -> tuple[int, str] | None:
+        """Where a call the output limit cut starts in the reply's text, and its tool's name.
+
+        For a reply that ended at the limit (:func:`prometheus.adapter.enforcer.find_unfinished_call`).
+        """
+        if self.tier == self.TIER_OFF:
+            return None
+        from prometheus.adapter.enforcer import find_unfinished_call
+
+        return find_unfinished_call(text, tool_registry)
+
     # ------------------------------------------------------------------
     # Retry
     # ------------------------------------------------------------------

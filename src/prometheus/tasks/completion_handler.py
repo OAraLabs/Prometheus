@@ -167,6 +167,7 @@ _REASON_WORDS = {
     "empty_brief": "it was given an empty brief",
     "daemon_restart": "the daemon restarted while it ran, and its process was stopped",
     "degenerate_output": "its model's output became unreadable twice in a row",
+    "output_limit": "its last reply, or a tool call it was writing, was cut off at the output limit",
 }
 
 
