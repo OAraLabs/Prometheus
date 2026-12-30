@@ -2569,6 +2569,11 @@ async def _run_loop(
     from prometheus.engine.cut_calls import CutCalls, call_target
 
     cut_calls = CutCalls()
+
+    def _ending(text: str) -> ConversationMessage:
+        """The message that ends the turn for another reason: it says what was cut, too."""
+        return _make_assistant_msg(text + cut_calls.notice())
+
     # The server refused a request that asked for the higher cap: the rest of the
     # run asks for what it always asked for (_smaller_reply_if_refused).
     reply_room_refused = False
@@ -3381,7 +3386,7 @@ async def _run_loop(
                     except Exception:
                         log.debug("context pre-flight telemetry write failed",
                                   exc_info=True)
-                error_msg = _make_assistant_msg(
+                error_msg = _ending(
                     f"This conversation is too long for the local model — "
                     f"~{_needed_now:,} estimated tokens against its "
                     f"{_window_now:,}-token window (over by ~{_overshoot:,}), "
@@ -3566,7 +3571,7 @@ async def _run_loop(
                     )
                 except Exception:
                     log.debug("context overflow telemetry write failed", exc_info=True)
-            overflow_msg = _make_assistant_msg(
+            overflow_msg = _ending(
                 _context_overflow_text(context.model, overflow_info))
             messages.append(overflow_msg)
             yield AssistantTurnComplete(
@@ -3635,7 +3640,7 @@ async def _run_loop(
                 degenerate_retried = True
                 pending_degenerate_nudge = True  # rides the retry REQUEST only
                 continue
-            error_msg = _make_assistant_msg(_degenerate_output_text(
+            error_msg = _ending(_degenerate_output_text(
                 context.model,
                 _provider_name_for_telemetry(context.provider),
                 usage.input_tokens if usage is not None else 0,
@@ -3812,7 +3817,7 @@ async def _run_loop(
                 context, _IterationReason.CIRCUIT_BREAKER_TRIP, turn, tool_iteration,
                 f"strip_disagreement: {trip_reason}",
             )
-            error_msg = _make_assistant_msg(
+            error_msg = _ending(
                 "I emitted a tool call that could not be parsed, and the "
                 "cleanup step removed it. This is a parsing fault on my side, "
                 "not a problem with your message — no need to rephrase. The "
@@ -3856,7 +3861,9 @@ async def _run_loop(
             _log_iteration(
                 context, _IterationReason.EMPTY_RESPONSE, turn, tool_iteration
             )
-            error_msg = _make_assistant_msg(
+            if _reply_cut:
+                cut_calls.forget_empty_reply()  # the text below says it
+            error_msg = _ending(
                 "The model returned an empty response twice — unable to complete "
                 "this turn. "
                 + (f"The last reply was cut off at the output limit ({round_max_tokens[0]} tokens) "
@@ -4023,9 +4030,9 @@ async def _run_loop(
                     tool_iteration,
                     trip_reason,
                 )
-                error_msg = _make_assistant_msg(
+                error_msg = _ending(
                     f"Circuit breaker tripped: {trip_reason}. "
-                    f"The model cannot produce valid tool calls for this request." + cut_calls.notice()
+                    f"The model cannot produce valid tool calls for this request."
                 )
                 messages.append(error_msg)
                 if turn_record is not None:
@@ -4084,7 +4091,7 @@ async def _run_loop(
                     "BOUNDARY ESCAPE: %d file(s) changed outside the permitted "
                     "area this turn: %s", len(escapes), ", ".join(escapes),
                 )
-                error_msg = _make_assistant_msg(_boundary_escape_text(escapes))
+                error_msg = _ending(_boundary_escape_text(escapes))
                 messages.append(error_msg)
                 if turn_record is not None:
                     turn_record.stop(_StopReason.BOUNDARY_ESCAPE)
@@ -4106,9 +4113,9 @@ async def _run_loop(
             # next message on this session is a hard 400 (see
             # _unanswered_tool_results).
             messages.append(_unanswered_tool_results(tool_calls))
-            error_msg = _make_assistant_msg(
+            error_msg = _ending(
                 f"Tool iteration limit reached ({tool_iteration}/{effective_iter_limit}). "
-                f"Stopping to prevent runaway loops." + cut_calls.notice()
+                f"Stopping to prevent runaway loops."
             )
             messages.append(error_msg)
             if turn_record is not None:
@@ -4382,7 +4389,7 @@ async def _run_loop(
                     # refers to. The `continue` paths above append the same
                     # message; only these two exits used to drop it.
                     messages.append(ConversationMessage(role="user", content=tool_results))
-                    error_msg = _make_assistant_msg(recovery.diagnostic_message)
+                    error_msg = _ending(recovery.diagnostic_message)
                     messages.append(error_msg)
                     if turn_record is not None:
                         turn_record.stop(_StopReason.CIRCUIT_BREAKER)
@@ -4474,7 +4481,7 @@ async def _run_loop(
                 except Exception:
                     # Telemetry must never be why a halt fails to happen.
                     log.debug("repeat_detector: record_run failed", exc_info=True)
-            error_msg = _make_assistant_msg(_repeat_trip_text(repeat_trip) + cut_calls.notice())
+            error_msg = _ending(_repeat_trip_text(repeat_trip))
             messages.append(error_msg)
             if turn_record is not None:
                 turn_record.stop(_StopReason.REPEAT_DETECTOR)
@@ -4577,9 +4584,9 @@ async def _run_loop(
                         )
                     except Exception:
                         log.debug("divergence halt: record_run failed", exc_info=True)
-                _halt_msg = _make_assistant_msg(_divergence_halt_text(
+                _halt_msg = _ending(_divergence_halt_text(
                     consecutive_divergence_repetition,
-                ) + cut_calls.notice())
+                ))
                 messages.append(_halt_msg)
                 if turn_record is not None:
                     turn_record.stop(_StopReason.DIVERGENCE_HALT)

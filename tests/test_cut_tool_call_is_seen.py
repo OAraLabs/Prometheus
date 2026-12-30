@@ -261,12 +261,48 @@ def test_the_turns_other_endings_say_it_too(monkeypatch):
     capped = _Turn(monkeypatch, [CUT["partial JSON"], _write("style.css")], max_turns=2)
     assert capped.stopped is not None
     assert "A write_file call for a.html was cut off" in capped.messages[-1].text
+    assert capped.stopped.notice == capped.messages[-1].text, "the caller shows the exception's own copy"
 
 
 def test_the_tool_limit_ending_says_it_too(monkeypatch):
     limited = _Turn(monkeypatch, [CUT["partial JSON"], _write("style.css")], max_tool_iterations=1)
     assert limited.last.stop_reason == "max_iterations_hit"
     assert "A write_file call for a.html was cut off" in limited.last.message.text
+
+
+def test_two_empty_replies_after_a_cut_call_say_both(monkeypatch):
+    turn = _Turn(monkeypatch, [CUT["partial JSON"], EMPTY])
+    assert turn.last.stop_reason == "empty_response"
+    assert "The last reply was cut off" in turn.last.message.text
+    assert "A write_file call for a.html was cut off" in turn.last.message.text
+    assert "An earlier reply" not in turn.last.message.text
+
+
+@pytest.mark.parametrize("tier", ["light", "full"])
+def test_the_file_is_the_calls_own_not_a_key_in_its_content(monkeypatch, tier):
+    cut = XML_CUT.replace("a.html", "routes.json").replace("<html>", '{"routes": [{"path": "/api", "filename": "x"}')
+    turn = _Turn(monkeypatch, [_reply(_text(cut), finish="length", tokens=LIMIT), _write("routes.json"), DONE],
+                 tier=tier)
+    assert (turn.last.stop_reason, turn.last.message.text) == (None, "All done, the page is written.")
+
+
+@pytest.mark.parametrize("arguments,target", [
+    ({"path": " a.html "}, "a.html"), ({"content": "x"}, None), (None, None), ("", None),
+    (HALF, "a.html"), (JSON_CUT, "a.html"), (XML_CUT, "a.html"), ("<tool_call>\n" + XML_CUT, "a.html"),
+    ('{"content": "<function=x><parameter=path>b.html</parameter>', None),
+    ('{"path": "a.ht', None), ("<function=write_file><parameter=path>a.ht", None),
+])
+def test_call_target(arguments, target):
+    from prometheus.engine.cut_calls import call_target
+
+    assert call_target(arguments) == target
+
+
+def test_the_same_name_in_another_folder_is_another_file(monkeypatch):
+    cut = _reply(_call(HALF.replace("a.html", "docs/a.html")), finish="length", tokens=LIMIT)
+    turn = _Turn(monkeypatch, [cut, _write("a.html"), DONE])
+    assert turn.last.stop_reason == "output_limit"
+    assert "for docs/a.html was cut off" in turn.last.message.text
 
 
 def test_a_reply_that_was_not_streamed_is_not_streamed_a_notice(monkeypatch):

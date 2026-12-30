@@ -228,6 +228,25 @@ def test_a_refusal_for_another_reason_is_asked_once_more_and_then_raised(monkeyp
     assert seen == [16384, 4096]
 
 
+def test_a_round_that_already_sent_text_is_not_asked_again():
+    """A second request would answer over what the person has already read."""
+    started, asked = [], []
+
+    async def round_():
+        started.append(1)
+        yield "text"
+        request = httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions")
+        raise httpx.HTTPStatusError("400", request=request, response=httpx.Response(400, request=request))
+
+    async def drain() -> None:
+        async for _ in agent_loop._smaller_reply_if_refused(round_, lambda: asked.append(1) or True):
+            pass
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(drain())
+    assert (started, asked) == ([1], [])
+
+
 @pytest.mark.parametrize("window,status", [(None, 400), (131072, 401)])
 def test_no_second_request_without_the_higher_cap_or_for_another_status(monkeypatch, window, status):
     seen = _serve(monkeypatch, None, 0, status=status)
