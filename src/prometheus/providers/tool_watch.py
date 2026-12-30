@@ -4,7 +4,7 @@ The test call (``providers.tool_check``) takes as long as two short answers, and
 longer than Prometheus. So nobody waits for it: boot goes on without the answer, and this asks
 
 * once the server answers its model list;
-* again when there was no usable answer, less and less often, and not for ever;
+* again when there was no usable answer, or a bad one, less and less often, and not for ever;
 * again when the server serves another model, or was away and came back (a restart may have changed its settings).
 
 ``on_answer`` is told when the answer changes. What it does with it takes effect from the next turn: a turn under way
@@ -29,14 +29,18 @@ log = logging.getLogger(__name__)
 #: How often the model list is read: soon while the answer is missing or bad, seldom once it is good.
 SOON_S = 15.0
 SELDOM_S = 60.0
-#: How long to wait after an answer that said nothing, one entry per further try. After the last, only a change asks.
+#: How long to wait after an answer that was not good, one entry per further try. After the last, only a change asks.
 ASK_AGAIN_S = (60.0, 120.0, 240.0, 480.0)
+#: Looks in a row without a model list before the server counts as away: one missed look is a busy moment.
+MISSES_BEFORE_AWAY = 2
+#: The least time between two questions about the same model, for a server that keeps coming and going.
+SAME_MODEL_S = 120.0
 
 
 class ToolCallWatch:
     """One local server, one model.
 
-    *provider* answers ``served_models()`` and ``detect_tool_template(model)``. *on_answer* gets the verdict and the
+    *provider* answers ``served_models()``, ``model_in_use()`` and ``detect_tool_template(model)``. *on_answer* gets the verdict and the
     name the server gives the model when *model* is blank (blank means "whatever is served").
     """
 
@@ -49,6 +53,8 @@ class ToolCallWatch:
         self._on_answer = on_answer
         self._clock = clock
         self._up = False
+        self._misses = 0
+        self._asked_at: float | None = None
         self._serving: Any = None        # what the server served when last looked at
         self._answered_for: Any = None   # what it served when it gave ``answer``
         self._tries = 0
@@ -62,26 +68,35 @@ class ToolCallWatch:
                 await self.look()
             except Exception:  # noqa: BLE001 - a missed look is looked at again
                 log.warning("the tool-call check could not run", exc_info=True)
-            good = self.answer is not None and self.answer.native is True and self._next_ask is None and self._up
+            good = (self.answer is not None and self.answer.native is True and self._next_ask is None
+                    and self._up and not self._misses)
             await asyncio.sleep(SELDOM_S if good else SOON_S)
 
     async def look(self) -> None:
         """Read what is served, and ask if there is a reason to."""
         models = await self._provider.served_models()
         if not models:
-            self._up = False   # down, or up with nothing loaded yet
+            self._misses += 1   # down, or up with nothing loaded yet
+            self._up = self._up and self._misses < MISSES_BEFORE_AWAY
             return
+        self._misses = 0
         # The entry for our model, or everything when it is not listed: another model being added is no change.
         serving = [m for m in models if m[0] == self._model] or sorted(models)
-        if not self._up or serving != self._serving:
+        if serving != self._serving:
             self._tries, self._next_ask = 0, self._clock()
+        elif not self._up:
+            soonest = self._clock() if self._asked_at is None else self._asked_at + SAME_MODEL_S
+            self._tries, self._next_ask = 0, max(self._clock(), soonest)
         self._up, self._serving = True, serving
         if self._next_ask is None or self._clock() < self._next_ask:
             return
 
-        name = self._model or models[0][0]
+        name = self._model or await self._provider.model_in_use()
+        if not name:
+            return   # nothing loaded: a test call would make the server load something nobody chose
+        self._asked_at = self._clock()
         answer: ToolTemplate = await self._provider.detect_tool_template(name)
-        if answer.native is None and self._tries < len(ASK_AGAIN_S):
+        if answer.native is not True and self._tries < len(ASK_AGAIN_S):
             self._next_ask = self._clock() + ASK_AGAIN_S[self._tries]
             self._tries += 1
         else:

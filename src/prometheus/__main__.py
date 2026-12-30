@@ -826,15 +826,20 @@ def watch_tool_calls(
     return ToolCallWatch(provider, model_name, on_answer=_use)
 
 
-def _try_tool_call_or_none(provider: Any, model_name: str) -> Any:
+def _try_tool_call_or_none(provider: Any, model_cfg: dict[str, Any], adapter_cfg: dict[str, Any] | None) -> Any:
     """The test call's verdict for a run nobody is waiting at (a coding run, a worker), else None.
 
-    These runs are long and built once, so they ask first instead of starting on a tier that may be wrong.
+    These runs are long and built once, so they ask first instead of starting on a tier that may be wrong. None too
+    when ``adapter.model_tiers`` or the registry already decides: the answer would change nothing.
     """
     from prometheus.providers.openai_compat import OpenAICompatProvider
     from prometheus.providers.tool_check import warn_tool_calls_fail
 
     if not isinstance(provider, OpenAICompatProvider) or not provider.is_own_server():
+        return None
+    provider_name, model_name = str(model_cfg.get("provider") or ""), str(model_cfg.get("model") or "")
+    override, _ = _model_tier_override(model_name, adapter_cfg or {})
+    if _resolve_adapter_tier(provider_name, model_name, None, override, warn=False).source != "fallback":
         return None
     answer = asyncio.run(provider.detect_tool_template(model_name, timeout_s=30.0))
     if answer.native is False:
@@ -1316,7 +1321,10 @@ def run_coding_task(args) -> int:
     # tier here exactly as it does for a chat turn.
     adapter = create_adapter(
         model_cfg, config.get("adapter"),
-        template=_detect_tool_template_or_none(model_cfg) or _try_tool_call_or_none(provider, model_name),
+        template=(
+            _detect_tool_template_or_none(model_cfg)
+            or _try_tool_call_or_none(provider, model_cfg, config.get("adapter"))
+        ),
     )
 
     from prometheus.telemetry.tracker import telemetry_enabled
@@ -2397,7 +2405,7 @@ def main() -> None:
     adapter = create_adapter(
         model_cfg, config.get("adapter"),
         template=_detect_tool_template_or_none(model_cfg) or (
-            _try_tool_call_or_none(provider, model_name) if args.worker else None
+            _try_tool_call_or_none(provider, model_cfg, config.get("adapter")) if args.worker else None
         ),
     )
     lcm_engine = create_lcm_engine(provider)

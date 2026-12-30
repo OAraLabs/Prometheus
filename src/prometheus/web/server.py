@@ -5000,7 +5000,9 @@ def create_app(
     def _tool_loader():
         bridge = getattr(app.state, "ws_bridge", None)
         lc = getattr(bridge, "loop_context", None)
-        return getattr(lc, "tool_loader", None), getattr(lc, "adapter", None)
+        # The router's: the context keeps the adapter of the boot, and a server's answer about tool calls can replace it.
+        current = getattr(getattr(lc, "model_router", None), "primary_adapter", None)
+        return getattr(lc, "tool_loader", None), current or getattr(lc, "adapter", None)
 
     def _deferred_status() -> dict:
         from prometheus.context.dynamic_tools import _normalize_enabled

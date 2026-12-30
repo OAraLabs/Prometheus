@@ -6,10 +6,11 @@ the server turns the model's own way of writing a call into ``tool_calls`` (vLLM
 ``--tool-call-parser``), and no name list can say that about a fine-tune. So one made-up tool is offered with one
 question that needs it, once plain and once streamed (as every chat is), and the answer is read:
 
-* both come back as a proper call: ``native=True``;
+* both come back as a proper call: ``native=True``, whatever else the model wrote around it;
 * the server refuses a request that offers a tool, leaves the raw call in the answer or the thinking, or damages the
   arguments: ``native=False``, and the evidence says which;
-* no answer, a timeout, or a model that just talked: ``native=None``, which proves nothing.
+* no answer, a timeout, a server error, an answer cut off, or a model that just talked: ``native=None``, which proves
+  nothing.
 
 The tool does not exist and is never run. The text is fixed: nothing of the owner's is in it. One try, no retries.
 Whether a server may be asked at all is the caller's to decide (``OpenAICompatProvider.detect_tool_template`` asks
@@ -66,16 +67,20 @@ FAILS_FIX = (
 
 #: Markup models write calls in. With the tool's name beside it, it is a call the server did not read.
 _MARKUP = (
-    "<tool_call>", "</tool_call>", "<function=", "<parameter=", "<function_call", "<atem:", "<|tool", "<|python_tag|>",
-    "[TOOL_CALLS]", "[ARGS]", "<invoke",
+    "<tool_call>", "</tool_call>", "<function=", "<parameter=", "<function_call", "<start_function_call", "<atem:",
+    "<|tool", "<\uff5ctool", "<|python_tag|>", "[TOOL_CALLS]", "[ARGS]", "<invoke",
 )
-#: The same call written with no markup: JSON, or ``name(...)`` / ``name{...}``. Looked for in the answer only: a model
+#: The same call written with no markup: JSON, or ``name(...)`` / ``name{...}`` / ``name:0{...}``. Looked for in the answer only: a model
 #: may well plan in such words while it thinks.
 _BARE_JSON = re.compile(r'"name"\s*:\s*"' + TOOL_NAME + r'".*"(?:arguments|parameters)"\s*:', re.S)
-_BARE_CALL = re.compile(TOOL_NAME + r"\s*(?:\(\s*(?:city\s*=|[\"'{])|\{\s*[\"'])")
+_BARE_CALL = re.compile(TOOL_NAME + r"(?::\d+)?\s*(?:\(\s*(?:city\s*=|[\"'{])|\{\s*(?:city\s*:|[\"']))")
+#: Thinking a server left in the answer (no reasoning parser). The end can be missing (cut off), and so can the start
+#: (some templates open the thinking themselves).
+_THINK = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.S)
 
-#: Statuses that say nothing about tools: a key, an unknown address or model, a busy or still-loading server.
-_NOT_ABOUT_TOOLS = frozenset({401, 403, 404, 408, 425, 429, 502, 503, 504})
+#: 4xx statuses that say nothing about tools: a key, an unknown address or model, a busy server. A 5xx never does: it
+#: can pass, so it is asked again.
+_NOT_ABOUT_TOOLS = frozenset({401, 403, 404, 408, 425, 429})
 
 
 def warn_tool_calls_fail(answer: ToolTemplate, model: str) -> None:
@@ -103,9 +108,9 @@ async def check_tool_calls(
             async with asyncio.timeout(timeout_s):
                 reply = await _ask(url, headers, _body(model, stream=stream), timeout_s)
                 refused = (
-                    reply.status >= 400 and reply.status not in _NOT_ABOUT_TOOLS
+                    400 <= reply.status < 500 and reply.status not in _NOT_ABOUT_TOOLS
                     # The same question without the tool: only a server that answers it was refusing the tool.
-                    and (await _ask(url, headers, _body(model, tools=False), timeout_s)).status == 200
+                    and await _answers_without_the_tool(url, headers, model, timeout_s)
                 )
         except (TimeoutError, httpx.TimeoutException):
             return _verdict(None, "the test tool call got no answer in time")
@@ -125,21 +130,34 @@ def _verdict(native: bool | None, evidence: str) -> ToolTemplate:
     return ToolTemplate(native=native, call_format=None, evidence=evidence)
 
 
+async def _answers_without_the_tool(url: str, headers: dict[str, str], model: str, timeout_s: float) -> bool:
+    """The same request with the tool left out, streamed so that only its status is waited for, not its answer."""
+    async with _client(headers, timeout_s) as client:
+        async with client.stream("POST", url, json=_body(model, stream=True, tools=False)) as resp:
+            return resp.status_code == 200
+
+
 def _body(model: str, *, stream: bool = False, tools: bool = True) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model, "messages": [{"role": "user", "content": QUESTION}],
-        "temperature": 0, "max_tokens": MAX_TOKENS if tools else 1, "stream": stream,
+        "temperature": 0, "max_tokens": MAX_TOKENS, "stream": stream,
     }
     if tools:
         body |= {"tools": [TOOL], "tool_choice": "auto"}
     return body
 
 
-async def _ask(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s: float) -> _Reply:
+def _client(headers: dict[str, str], timeout_s: float) -> httpx.AsyncClient:
+    """Never follows a redirect: it could lead off the owner's own server."""
     from prometheus.providers.backend_settings import maybe_pin_async_client
 
-    async with httpx.AsyncClient(timeout=timeout_s, headers=headers, follow_redirects=False) as client:
-        maybe_pin_async_client(client)
+    client = httpx.AsyncClient(timeout=timeout_s, headers=headers, follow_redirects=False)
+    maybe_pin_async_client(client)
+    return client
+
+
+async def _ask(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s: float) -> _Reply:
+    async with _client(headers, timeout_s) as client:
         async with client.stream("POST", url, json=body) as resp:
             if resp.status_code != 200:
                 return _Reply(status=resp.status_code)
@@ -203,18 +221,26 @@ def _raw_call(text: str, *, answer: bool) -> bool:
     return answer and bool(_BARE_JSON.search(text) or _BARE_CALL.search(text))
 
 
+def _split_thinking(text: str) -> tuple[str, str]:
+    """(answer, thinking) of an answer that still has its thinking in it."""
+    if "</think>" in text and "<think>" not in text.partition("</think>")[0]:
+        text = "<think>" + text
+    return _THINK.sub("", text), "\n".join(_THINK.findall(text))
+
+
 def _read(reply: _Reply) -> tuple[bool | None, str]:
     """(native, why) for one reply."""
     if not reply.readable:
         return None, "the server's answer could not be read"
-    if _raw_call(reply.text, answer=True):
-        return False, "the raw tool call was left in the answer"
     if not reply.calls:
-        if _raw_call(reply.thinking, answer=False):
-            return False, "the raw tool call was left in the thinking"
         if reply.finish == "length":
             return None, "the answer was cut off before a tool call"
-        return None, "the model answered without calling the tool" if reply.text.strip() else "the answer was empty"
+        answer, thinking = _split_thinking(reply.text)
+        if _raw_call(answer, answer=True):
+            return False, "the raw tool call was left in the answer"
+        if _raw_call(reply.thinking + thinking, answer=False):
+            return False, "the raw tool call was left in the thinking"
+        return None, "the model answered without calling the tool" if answer.strip() else "the answer was empty"
     name, raw = reply.calls[0]
     try:
         arguments = raw if isinstance(raw, dict) else json.loads(raw or "")
