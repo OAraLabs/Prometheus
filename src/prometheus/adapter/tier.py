@@ -15,7 +15,9 @@ The server can say what its template does. llama.cpp publishes the chat
 template and its own analysis of it (``chat_template_caps``) at ``/props``;
 Ollama lists ``tools`` under ``capabilities`` at ``/api/show`` and returns the
 Go template. :func:`classify_template` turns either payload into a
-:class:`ToolTemplate`; :func:`resolve_tier` decides the tier from every source
+:class:`ToolTemplate`. vLLM, LM Studio, TensorFold and other OpenAI-compatible
+servers publish neither, so ``providers.tool_check`` tries one made-up tool call
+and answers with the same :class:`ToolTemplate`; :func:`resolve_tier` decides the tier from every source
 there is, in a fixed order, and records which one decided:
 
     override > provider_class > registry > template > fallback
@@ -51,8 +53,8 @@ TIER_SOURCE_TEXT = {
     "override": "config — adapter.model_tiers names this model",
     "provider_class": "the API enforces structure (cloud provider)",
     "registry": "config/model_registry.yaml lists this model family",
-    "template": "the backend's chat template reports native tool calls",
-    "fallback": "nothing decided it: no registry entry and the template could not be read",
+    "template": "the server's chat template, or a test tool call, decided it",
+    "fallback": "nothing decided it: no registry entry, and the server did not say",
     "forced": "forced — the tier decision was replaced (a tier sweep)",
 }
 
@@ -64,10 +66,11 @@ CALL_FORMATS = ("qwen-xml", "qwen-json", "unknown")
 
 @dataclass(frozen=True)
 class ToolTemplate:
-    """What a backend's chat template says about tool calling.
+    """What a backend's chat template, or a test tool call, says about tool calling.
 
-    ``native`` is True when the template renders a tools list and tool calls,
-    False when the server says it does not, and None when nothing readable was
+    ``native`` is True when the template renders a tools list and tool calls (or
+    the test call worked), False when the server says it does not (or the test
+    call was refused or came back broken), and None when nothing readable was
     there — the three are different facts and the resolver treats them
     differently.
     """
@@ -253,7 +256,7 @@ def resolve_tier(
         disagreement = None
         if template is not None and template.native is not None and template.native != native:
             disagreement = (
-                f"the chat template disagrees with the registry for {shown}: "
+                f"the server disagrees with the registry for {shown}: "
                 f"{template.evidence}; the registry decides"
             )
         return TierDecision(

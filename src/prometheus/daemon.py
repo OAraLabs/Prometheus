@@ -56,6 +56,7 @@ from prometheus.__main__ import (
     create_model_router,
     create_security_gate,
     create_tool_registry,
+    watch_tool_calls,
 )
 from prometheus.telemetry.tracker import TELEMETRY_OFF_NOTE, ToolCallTelemetry
 from prometheus.tools.base import ToolRegistry
@@ -1107,7 +1108,16 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # and the context size above: the backend is asked, and its answer is
     # recorded as what it is (native / not native / unknown).
     tool_template: Any = None
-    if hasattr(provider, "detect_tool_template"):
+    from prometheus.providers.openai_compat import OpenAICompatProvider
+    if isinstance(provider, OpenAICompatProvider):
+        # vLLM, LM Studio, TensorFold and the like publish no template: they
+        # are asked by trying a call, in the background (watch_tool_calls,
+        # below), because boot never waits for a model to answer. A cloud
+        # service is never asked.
+        if provider.is_own_server():
+            from prometheus.providers.tool_check import NOT_ASKED_YET
+            tool_template = NOT_ASKED_YET
+    elif hasattr(provider, "detect_tool_template"):
         tool_template = await provider.detect_tool_template(model_name)
         logger.info(
             "Chat template tool calling: %s (%s)",
@@ -1800,6 +1810,15 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # Collect async tasks to run
     tasks: list[asyncio.Task] = []
     shutdown_event = asyncio.Event()
+
+    # Whether tool calls work on the main model's server, asked by trying one,
+    # and asked again after a late start, a restart or a model swap.
+    _tool_watch = watch_tool_calls(
+        provider, model_name, model_config, config.get("adapter"), model_router, agent_loop)
+    if _tool_watch is not None:
+        from prometheus.providers.tool_watch import set_main_watch
+        set_main_watch(_tool_watch)
+        tasks.append(asyncio.create_task(_tool_watch.run_forever()))
 
     def _signal_handler() -> None:
         logger.info("Shutdown signal received")

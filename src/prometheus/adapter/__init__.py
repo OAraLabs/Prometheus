@@ -82,6 +82,11 @@ class ModelAdapter:
     # built directly, which decides nothing and has nothing to explain.
     tier_decision: Any = None
 
+    # At tier light, leave the system prompt as it is for every formatter. True for an OpenAI-compatible server:
+    # it writes the tools into the model's own template itself, so a formatter's list and JSON example would only
+    # contradict that. ``create_adapter`` sets it. Tier full is unaffected.
+    server_describes_tools: bool = False
+
     def __init__(
         self,
         formatter: ModelPromptFormatter | None = None,
@@ -143,7 +148,9 @@ class ModelAdapter:
             formatted_tools = self.formatter.format_tools(tools)
         else:
             formatted_tools = tools
-        if self.tier == self.TIER_LIGHT and isinstance(self.formatter, QwenFormatter):
+        if self.tier == self.TIER_LIGHT and (
+            self.server_describes_tools or isinstance(self.formatter, QwenFormatter)
+        ):
             # The tools ride the request natively and the served template
             # renders them (Qwen's XML format). The formatter's prose list
             # repeated every tool (~1,400 tokens with all of them offered) and

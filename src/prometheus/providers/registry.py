@@ -183,6 +183,12 @@ LOCAL_OPENAI_COMPAT_DEFAULTS: dict[str, dict[str, Any]] = {
     },
 }
 
+
+def speaks_openai_wire(provider_name: str) -> bool:
+    """Is *provider_name* served by ``OpenAICompatProvider`` (or its TensorFold subclass)?"""
+    return provider_name in _OPENAI_COMPAT_PROVIDERS | _LOCAL_OPENAI_COMPAT_PROVIDERS
+
+
 # The bearer sent to a local OpenAI-compatible server that was started without
 # authentication. OpenAI-shaped clients must send *something* — an empty
 # Authorization header is what `_resolve_bearer` refuses — and both LM Studio

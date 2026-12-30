@@ -7540,6 +7540,13 @@ class AgentLoop:
         # the attribute per call.
         self.lcm_engine = lcm_engine
 
+    def use_adapter(self, adapter: Any) -> None:
+        """Build later runs, and the subagents they start, on *adapter*. A run under way keeps the one it has."""
+        previous, self._adapter = self._adapter, adapter
+        spawner = (self._tool_metadata or {}).get("subagent_spawner")
+        if spawner is not None and getattr(spawner, "_adapter", None) is previous:
+            spawner._adapter = adapter  # type: ignore[attr-defined]
+
     def add_post_task_hook(self, hook: Callable) -> None:
         """Append a callback invoked after each completed task.
 

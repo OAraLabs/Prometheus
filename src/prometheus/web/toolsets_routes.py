@@ -61,7 +61,8 @@ def next_run_context(bridge: Any, session_id: str, devices: Any | None) -> Any:
     # decision reads its tier. Only an override already built is used; building one here would open a provider.
     router = getattr(ctx, "model_router", None)
     override = router.get_override_for_session(session_id) if router is not None else None
-    adapter = getattr(override, "adapter", None)
+    # Without an override: the primary's adapter as the router has it now, which is what route() will hand the turn.
+    adapter = getattr(override, "adapter", None) if override is not None else getattr(router, "primary_adapter", None)
     if adapter is not None:
         ctx = dataclasses.replace(ctx, adapter=adapter)
     return ctx

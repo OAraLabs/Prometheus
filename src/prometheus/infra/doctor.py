@@ -10,6 +10,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 import yaml
@@ -276,6 +277,26 @@ def check_always_loaded(config: dict | None) -> DiagnosticCheck:
 # Doctor
 # ---------------------------------------------------------------------------
 
+def tool_calls_row(answer: Any) -> DiagnosticCheck:
+    """What a test tool call showed (``providers.tool_check``), as a row. *answer* is a ``ToolTemplate``."""
+    from prometheus.providers.tool_check import FAILS_FIX, FAILS_MESSAGE
+
+    if answer.native is False:
+        return DiagnosticCheck(name="Tool calls", category="model", status="warning",
+                               message=f"{FAILS_MESSAGE}: {answer.evidence}", fix=FAILS_FIX)
+    return DiagnosticCheck(name="Tool calls", category="model", status="ok" if answer.native else "info",
+                           message=answer.evidence if answer.native else f"not known: {answer.evidence}")
+
+
+def check_known_tool_calls() -> DiagnosticCheck | None:
+    """The daemon's latest answer about the main model's server. Asks nothing; None where there is none to report
+    (another process, a cloud model, a server whose chat template is read instead)."""
+    from prometheus.providers.tool_watch import main_answer
+
+    answer = main_answer()
+    return tool_calls_row(answer) if answer is not None else None
+
+
 def check_pause() -> DiagnosticCheck:
     """Is everything paused (engine/pause.py)? Since when, never who or why (those are on ``/api/status``). An
     unreadable pause file counts as paused, so it is an error with what to do."""
@@ -382,6 +403,7 @@ class Doctor:
         if model_family:
             checks.append(self._check_vision(state, model_family))
             checks.append(self._check_function_calling(state, model_family))
+        checks.append(check_known_tool_calls())
 
         # ── Resources ──
         checks.append(self._check_gpu(state))

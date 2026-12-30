@@ -244,6 +244,60 @@ class OpenAICompatProvider(ModelProvider):
             )
         return key
 
+    def is_own_server(self) -> bool:
+        """Is this one of the owner's own servers (``providers.locality``)? Only those are ever sent a test."""
+        from prometheus.providers.locality import is_local_provider
+
+        return is_local_provider(self.provider_name, self._base_url)
+
+    async def detect_tool_template(self, model_name: str | None = None, *, timeout_s: float | None = None) -> Any:
+        """Do tool calls work on this server? Found out by trying one (``providers.tool_check``).
+
+        These servers do not publish their chat template, so the question llama.cpp and Ollama answer by showing it is
+        answered here by one test call with a made-up tool. The verdict, an ``adapter.tier.ToolTemplate``, decides the
+        adapter tier for a model ``config/model_registry.yaml`` does not list, and is kept as ``tool_template``.
+
+        A cloud service, or an ``openai_compatible`` address that is not at home, is sent nothing. The test takes as
+        long as two short answers, so nothing that somebody waits for may await it (``providers.tool_watch``).
+        """
+        from prometheus.adapter.tier import ToolTemplate
+        from prometheus.providers.tool_check import TIMEOUT_S, check_tool_calls
+
+        if not self.is_own_server():
+            return ToolTemplate(native=None, call_format=None, evidence="not asked: not one of your own servers")
+        try:
+            headers = {"Authorization": f"Bearer {self._resolve_bearer()}"}
+            self.tool_template = await check_tool_calls(
+                _chat_completions_url(self._base_url), headers, model_name or self._model,
+                timeout_s=timeout_s or TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001 - a question that could not be asked is recorded, never fatal
+            self.tool_template = ToolTemplate(
+                native=None, call_format=None, evidence=f"the server could not be asked ({type(exc).__name__})",
+            )
+        return self.tool_template
+
+    async def served_models(self) -> list[tuple[str, str]] | None:
+        """``(id, root)`` of every model this server lists, or None when it does not answer (or is not the owner's).
+
+        ``root`` is the folder vLLM loaded: it changes when another model is served under the same name.
+        """
+        if not self.is_own_server():
+            return None
+        try:
+            headers = {"Authorization": f"Bearer {self._resolve_bearer()}"}
+            async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=False) as client:
+                from prometheus.providers.backend_settings import maybe_pin_async_client
+
+                maybe_pin_async_client(client)
+                resp = await client.get(models_url(self._base_url))
+                resp.raise_for_status()
+                data = resp.json().get("data") or []
+                return [(str(m.get("id") or ""), str(m.get("root") or "")) for m in data if isinstance(m, dict)]
+        except Exception as exc:  # noqa: BLE001 - down, still loading, or not an answer: all "not now"
+            log.debug("the model list could not be read (%s)", type(exc).__name__)
+            return None
+
     async def stream_message(
         self, request: ApiMessageRequest
     ) -> AsyncIterator[ApiStreamEvent]:

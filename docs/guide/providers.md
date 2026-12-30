@@ -13,6 +13,22 @@ Prometheus talks to any inference server over HTTP; localhost or remote, it does
 - **TensorFold** (`provider: tensorfold`, default port 8080) — native Zig inference engine for Apple Silicon (Metal) and NVIDIA CUDA. Speaks the OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`), reports `owned_by: "tensorfold"` plus its served `context_length` and `capabilities` so setup and `backends:` disambiguate it cleanly from `llama-server` on `:8080`. Supports optional `--api-key` / `TENSORFOLD_API_KEY` via `api_key_env` and `TENSORFOLD_BASE_URL` overrides.
 - **LM Studio, vLLM, LiteLLM, Together, …** — anything that serves the OpenAI-compatible chat API works: use `provider: lm_studio`, `provider: vllm`, or `provider: openai_compatible` with a `base_url` pointing at it. For what Prometheus sends it, an `openai_compatible` server counts as local when that address is on this computer, your home network or your tailnet, and as a hosted provider anywhere else. The address is read as written, without looking it up: a home server under your own domain name counts as hosted. `oara setup` probes the standard ports for local servers (llama.cpp or TensorFold :8080, Ollama :11434, LM Studio :1234, vLLM :8000) and writes the config for whichever it finds.
 
+### Tool calls on vLLM, LM Studio and other OpenAI-compatible servers
+
+Every model family writes tool calls in its own style, and the server has to turn that style into a proper call. Ollama and llama.cpp read the style from the model itself. **vLLM has to be told**, when you start it:
+
+```bash
+vllm serve <model> --enable-auto-tool-choice --tool-call-parser <style>
+```
+
+The names after `--tool-call-parser` are styles, not models; vLLM's [tool calling page](https://docs.vllm.ai/en/stable/features/tool_calling/) lists which model family uses which. A fine-tune uses its parent's.
+
+Prometheus checks this by trying it. In the background, it offers the main model's server one made-up tool with a fixed question, once plain and once streamed; the tool is never run, and nothing of yours is in the request. If the call comes back properly, a model that `config/model_registry.yaml` doesn't list gets adapter tier `light`: its tools go in the request and the system prompt is left alone. The check never holds up the start or a chat, so the first turns after a start may still run on tier `full`. It is made again when the server comes up later than Prometheus, restarts, or serves another model (a restart that is over within a minute can go unnoticed). Only your own servers are asked: an `openai_compatible` server only at a home address, a cloud service never. `adapter.model_tiers` and the registry still decide first.
+
+**"Tool calls don't work on this server"**, in the log or in `oara doctor`, means the server refused a request that offered a tool, or the model's call came back as plain text or with broken arguments. On vLLM, check that both settings above are there and that the style matches the model. Until then Prometheus describes the tools in the system prompt and reads the calls from the text, unless `adapter.model_tiers` or the registry says otherwise.
+
+`oara doctor` makes the same test call each time you run it.
+
 ### Multi-machine setups
 
 The daemon and the GPU don't have to share a box. Point `base_url` at the inference machine — over your LAN, Tailscale, WireGuard, whatever:
