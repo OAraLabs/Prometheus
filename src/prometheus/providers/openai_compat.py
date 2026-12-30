@@ -300,7 +300,8 @@ class OpenAICompatProvider(ModelProvider):
 
     async def model_in_use(self) -> str:
         """The model a chat with no model name reaches: the only one listed, else the loaded one, as at boot. "" when
-        there is none, or the server lists several and has none loaded."""
+        there is none, or when an LM Studio or Ollama lists several and has none loaded. Where a server doesn't say
+        what is loaded, it is the first one listed."""
         served = await self.served_models()
         if not served or len(served) == 1:
             return served[0][0] if served else ""
@@ -317,7 +318,7 @@ class OpenAICompatProvider(ModelProvider):
         except Exception as exc:  # noqa: BLE001 - not known now; asked again at the next look
             log.debug("the loaded model could not be read (%s)", type(exc).__name__)
             return ""
-        if found.extra.get("detected_app") == "lm_studio" and not found.loaded_models:
+        if found.extra.get("detected_app") in ("lm_studio", "ollama") and not found.loaded_models:
             return ""
         return found.model or ""
 

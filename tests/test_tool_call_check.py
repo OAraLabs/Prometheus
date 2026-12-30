@@ -212,6 +212,7 @@ async def test_no_usable_answer_is_asked_again_less_often_and_not_for_ever(serve
         main.now += 15
     assert len(server.chats) == 5
     server.mode = "works"
+    main.now += 120
     server.models = [{"id": UNLISTED, "root": "/models/other"}]
     await main.watch.look()
     assert main.tier == "light"
@@ -221,7 +222,7 @@ async def test_another_model_under_the_same_name_is_asked_about(server):
     main = Main(provider_for(server))
     await main.watch.look()
     assert main.tier == "light"
-    server.models, server.mode = [{"id": UNLISTED, "root": "/models/another"}], "raw_answer"
+    server.models, server.mode, main.now = [{"id": UNLISTED, "root": "/models/another"}], "raw_answer", 120.0
     await main.watch.look()
     assert main.tier == "full"
     assert main.router.primary_adapter.tier_decision.source == "template"
@@ -260,7 +261,7 @@ async def test_a_bad_answer_is_asked_about_again(server):
     assert len(server.chats) == 5, "less often, and not for ever"
 
 
-@pytest.mark.parametrize("pattern, most", [("up up up down", 5), ("up down down", 31)])
+@pytest.mark.parametrize("pattern, most", [("up up up down", 5), ("up down down", 31), ("a b", 31)])
 async def test_a_server_that_comes_and_goes_is_not_flooded(pattern, most):
     """An hour of looks. One missed look is no restart; a real coming and going is asked every two minutes at most."""
     from prometheus.adapter.tier import ToolTemplate
@@ -271,7 +272,8 @@ async def test_a_server_that_comes_and_goes_is_not_flooded(pattern, most):
 
         async def served_models(self):   # noqa: ANN202
             self.looks += 1
-            return [("m", "")] if pattern.split()[self.looks % len(pattern.split())] == "up" else None
+            now = pattern.split()[self.looks % len(pattern.split())]
+            return None if now == "down" else [("m", now)]
 
         async def detect_tool_template(self, name):   # noqa: ANN001, ANN202
             self.asked += 1
@@ -370,6 +372,9 @@ async def test_a_blank_model_name_means_the_loaded_one_never_a_model_that_would_
     server.loaded = "small-loaded"
     await main.watch.look()
     assert main.tier == "light" and {c["model"] for c in server.chats} == {"small-loaded"}
+    server.loaded, server.mode, main.now = "huge-not-loaded", "raw_answer", 120.0
+    await main.watch.look()
+    assert main.tier == "full", "another model was loaded; the list is the same"
 
 
 async def test_a_bot_and_the_web_pages_follow_the_new_adapter(server, tmp_path):
@@ -403,7 +408,7 @@ async def test_the_warning_is_said_once_and_carries_no_secret(caplog):
         main = Main(provider)
         with caplog.at_level(logging.DEBUG, logger="prometheus"):
             await main.watch.look()
-            s.models = [{"id": UNLISTED, "root": "/models/another"}]
+            s.models, main.now = [{"id": UNLISTED, "root": "/models/another"}], 120.0
             await main.watch.look()
     said = [r for r in caplog.records if "Tool calls don't work on this server" in r.getMessage()]
     assert len(said) == 1 and said[0].levelno == logging.WARNING
@@ -566,11 +571,30 @@ def test_both_doctors_and_every_long_run_are_wired():
     from prometheus.cli import doctor as cli_doctor
     from prometheus.infra.doctor import Doctor
 
-    assert "check_tool_calls(config) if reach.status == \"ok\"" in inspect.getsource(cli_doctor.run_extended_checks)
+    extended = inspect.getsource(cli_doctor.run_extended_checks)
+    assert "check_tool_calls(config) if reach.status == \"ok\"" in extended
+    assert "*([tool_row] if tool_row is not None else [])" in extended
     assert "check_known_tool_calls()" in inspect.getsource(Doctor)
     assert "_try_tool_call_or_none(provider, model_cfg" in inspect.getsource(main_module.run_coding_task)
     chat = inspect.getsource(main_module.main)
-    assert "_try_tool_call_or_none(provider, model_cfg" in chat and "target=lambda: asyncio.run(tool_watch" in chat
+    assert "_try_tool_call_or_none(provider, model_cfg" in chat
+    assert "if model_router is not None:\n                    _watch_tool_calls_in_a_thread(" in chat
+
+
+def test_a_terminal_chat_is_watched_from_a_thread(server):
+    import time
+
+    from prometheus.__main__ import _watch_tool_calls_in_a_thread
+
+    cfg = {"provider": "vllm", "model": UNLISTED}
+    provider = provider_for(server)
+    router = create_model_router({"model": cfg}, provider, create_adapter(cfg), UNLISTED)
+    assert _watch_tool_calls_in_a_thread(provider, UNLISTED, cfg, {}, router).daemon
+    for _ in range(200):
+        if router.primary_adapter.tier == "light":
+            break
+        time.sleep(0.01)
+    assert router.primary_adapter.tier == "light"
 
 
 def test_a_worker_or_coding_run_asks_first_unless_the_tier_is_decided(server):
