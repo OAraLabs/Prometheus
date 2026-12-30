@@ -954,6 +954,7 @@ def create_model_router(
         primary_provider=primary_provider,
         primary_adapter=primary_adapter,
         primary_model=primary_model,
+        make_adapter=lambda cfg, known: create_adapter(cfg, config.get("adapter"), template=known),
     )
 
 

@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from prometheus.providers.anthropic_models import CLAUDE_HAIKU, CLAUDE_OPUS, CLAUDE_RUNTIME_DEFAULT, CLAUDE_SONNET
+from prometheus.router.route_tool_calls import RouteToolCalls
 
 log = logging.getLogger(__name__)
 
@@ -274,11 +275,12 @@ class ProviderOverride:
 
     Built lazily — the provider + adapter are None until first route() call
     for that session, which populates them via ProviderRegistry.create() and
-    _build_adapter_for().
+    ModelRouter._adapter_for().
     """
     provider_config: dict           # source config (for diagnostics + lazy rebuild)
     provider: Any | None = None     # ModelProvider instance (lazy)
     adapter: Any | None = None      # ModelAdapter instance (lazy)
+    adapter_built_on: Any = None    # the router's adapter that ``adapter`` is a copy of
     # The picker key the surface was given (`claude`, `qwen:qwen3.8-flash`,
     # `4090`) — what is stored, and what a boot resolves again. None when the
     # caller set a raw config without one.
@@ -923,8 +925,16 @@ class ModelRouter:
         primary_adapter: Any,
         primary_model: str = "local",
         persist_override: Callable[[str, str | None], None] | None = None,
+        make_adapter: Callable[[dict[str, Any], Any], Any] | None = None,
     ) -> None:
         self.config = config
+        # (provider config, what is known about tool calls there) -> adapter: ``create_adapter``, so every local
+        # route gets the decision the main model gets. ``create_model_router`` sets it. None (a router built
+        # directly) leaves local routes on ``_build_adapter_for``.
+        self._make_adapter = make_adapter
+        self._route_tool_calls = RouteToolCalls()
+        # One adapter per decision (provider, model, what is known about tool calls); turns get copies.
+        self._route_adapters: dict[tuple[str, str, Any], Any] = {}
         self.primary_provider = primary_provider
         self.primary_adapter = primary_adapter
         self.primary_model = primary_model
@@ -969,6 +979,28 @@ class ModelRouter:
         if hasattr(adapter, "retry"):
             adapter.retry.router = self
         self.primary_adapter = adapter
+
+    def _adapter_for(self, cfg: dict[str, Any], provider: Any, held: tuple[Any, Any] | None = None) -> tuple[Any, Any]:
+        """The adapter for a turn routed to *cfg*, and the one it is a copy of. *held* is a chat's own from its last
+        turn, kept unless the decision has changed since. Handed out at the start of a turn, so a turn under way keeps
+        the one it has. A route no single chat owns gets a new copy each turn: retry counts stay with one turn."""
+        from prometheus.providers.registry import LOCAL_PROVIDERS
+
+        name = str(cfg.get("provider", ""))
+        if name not in LOCAL_PROVIDERS or self._make_adapter is None:
+            return held or (_build_adapter_for(name), None)
+        try:
+            known, model = self._route_tool_calls.known(cfg, provider)
+            key = (name, model, known)
+            if key not in self._route_adapters:
+                self._route_adapters[key] = self._make_adapter({**cfg, "model": model}, known)
+            decided = self._route_adapters[key]
+        except Exception as exc:  # noqa: BLE001 - e.g. a `model` no name can be made of: route as before, never raise
+            log.warning("the adapter tier of a %s route could not be decided (%s)", name, type(exc).__name__)
+            return held or (_build_adapter_for(name), None)
+        if held is not None and held[1] is decided:
+            return held
+        return decided.fresh_copy(), decided
 
     # ── Main entry point ──────────────────────────────────────────
 
@@ -1332,8 +1364,8 @@ class ModelRouter:
                             session_id,
                         )
                 return None
-            pname = entry.provider_config.get("provider", "")
-            entry.adapter = _build_adapter_for(pname)
+        held = (entry.adapter, entry.adapter_built_on) if entry.adapter is not None else None
+        entry.adapter, entry.adapter_built_on = self._adapter_for(entry.provider_config, entry.provider, held)
         decision = RouteDecision(
             provider=entry.provider,
             adapter=entry.adapter,
@@ -1380,7 +1412,7 @@ class ModelRouter:
         pname = self.config.simple_provider.get("provider", "")
         return RouteDecision(
             provider=self._simple_provider,
-            adapter=_build_adapter_for(pname),
+            adapter=self._adapter_for(self.config.simple_provider, self._simple_provider)[0],
             reason=RouteReason.SMART_SIMPLE,
             model_name=self.config.simple_provider.get("model", "unknown"),
             provider_name=pname,
@@ -1414,7 +1446,7 @@ class ModelRouter:
         model = self.config.escalation_provider.get("model", "unknown")
         return RouteDecision(
             provider=self._escalation_provider,
-            adapter=_build_adapter_for(pname),
+            adapter=self._adapter_for(self.config.escalation_provider, self._escalation_provider)[0],
             reason=RouteReason.ESCALATION,
             use_subagent=self.config.escalation_as_subagent,
             model_name=model,
@@ -1483,7 +1515,7 @@ class ModelRouter:
 
             return RouteDecision(
                 provider=self._task_rule_providers[cache_key],
-                adapter=_build_adapter_for(rule.provider),
+                adapter=self._adapter_for(provider_cfg, self._task_rule_providers[cache_key])[0],
                 reason=RouteReason.TASK_RULE,
                 model_name=rule.model,
                 provider_name=rule.provider,
@@ -1553,7 +1585,7 @@ class ModelRouter:
             pname = cfg.get("provider", "unknown")
             return RouteDecision(
                 provider=cached,
-                adapter=_build_adapter_for(pname),
+                adapter=self._adapter_for(cfg, cached)[0],
                 reason=RouteReason.FALLBACK,
                 model_name=cfg.get("model", "unknown"),
                 provider_name=pname,
@@ -1599,7 +1631,11 @@ class ModelRouter:
 # ── Adapter factory (Prometheus novel) ────────────────────────────
 
 def _build_adapter_for(provider_name: str) -> Any:
-    """Build the right ModelAdapter for a given provider name.
+    """Build the right ModelAdapter for a given cloud provider.
+
+    A local provider gets ``ModelRouter._adapter_for`` instead: the decision the
+    main model gets. The local default below serves a router built without
+    ``make_adapter``, and a provider that is neither.
 
     Cloud providers (anthropic, openai, gemini, xai) all have native tool
     calling at the API layer — Anthropic returns structured ``tool_use``
@@ -1612,9 +1648,7 @@ def _build_adapter_for(provider_name: str) -> Any:
     See ``ModelAdapter`` class docstring: '"off" — API enforces structure
     (Anthropic, OpenAI). Skip everything.'
 
-    Local providers (llama_cpp, ollama) stay on the full adapter pipeline
-    with QwenFormatter — those models need prompt-injected tool scaffolding
-    and text-based extraction because the server can't guarantee structure.
+    The local default is the full adapter pipeline with QwenFormatter.
     """
     from prometheus.adapter import ModelAdapter
     from prometheus.adapter.formatter import (
@@ -1644,7 +1678,6 @@ def _build_adapter_for(provider_name: str) -> Any:
             formatter=PassthroughFormatter(),
             tier=ModelAdapter.TIER_OFF,
         )
-    # Local providers default to QwenFormatter (daemon overrides for gemma)
     return ModelAdapter(formatter=QwenFormatter(), strictness="MEDIUM")
 
 
