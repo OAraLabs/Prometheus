@@ -28,6 +28,7 @@ import yaml
 from prometheus.engine.tool_context import BotGuardRefusalError
 from prometheus.memory.session_kind import BOT_ID_PATTERN, bot_session_id
 from prometheus.permissions.critical import CriticalRules
+from prometheus.providers.locality import is_home_address, is_local_provider
 from prometheus.providers.plans import (
     PROVIDER_PLANS,
     TERMS_INTERACTIVE,
@@ -39,8 +40,7 @@ from prometheus.providers.plans import (
     plans_for,
     service_for_provider,
 )
-from prometheus.providers.locality import is_local_provider
-from prometheus.providers.registry import ROOT_ADDRESS_PROVIDERS, provider_base_url
+from prometheus.providers.registry import LOCAL_PROVIDERS, ROOT_ADDRESS_PROVIDERS, provider_base_url
 
 MemoryMode = Literal["isolated", "read_main"]
 ExposureMode = Literal["internal", "internet-facing"]
@@ -745,15 +745,11 @@ def _live_provider_identity(provider_obj: object) -> tuple[str, str | None, str 
     return normalize_backend_name(p_id), p_plan, live_url
 
 
-#: The one manifest word that means "any of my own servers", not one engine. llama.cpp's spellings share its canonical
-#: name, so the check reads what the manifest wrote: ``backend: llama_cpp`` stays a pin to llama.cpp.
+#: The one manifest word that means "my own machine", not one engine. llama.cpp keeps running at any address, as
+#: before: its spellings share this canonical name. Ollama, LM Studio, vLLM, TensorFold and ``openai_compatible`` run
+#: only at a home address (``providers.locality.is_home_address``); to run one of them elsewhere, name the engine. The
+#: check reads what the manifest wrote, so ``backend: llama_cpp`` stays a pin to llama.cpp.
 _ANY_LOCAL_BACKEND = "local"
-
-
-def _is_own_server(live_backend: str, live_url: str | None) -> bool:
-    """Whether the live provider is one of the owner's own servers, by the shared rule (``providers.locality``)."""
-    # normalize_backend_name folds llama.cpp's spellings into "local"; the shared rule knows it by its registry name.
-    return is_local_provider("llama_cpp" if live_backend == "local" else live_backend, live_url)
 
 
 def assert_provider_unattended_eligible(provider_obj: object | None) -> None:
@@ -810,9 +806,11 @@ def assert_provider_matches_manifest(
 ) -> None:
     """Verify the live provider actually serves ``manifest.model`` (backend, plan, base_url); refuse on mismatch.
 
-    ``backend: local`` matches any live provider the shared rule calls the owner's own (``providers.locality``:
-    llama.cpp, Ollama, LM Studio, vLLM, TensorFold, and ``openai_compatible`` at a home address). Every other name,
-    llama.cpp's own spellings included, must match the live provider's engine.
+    ``backend: local`` means the owner's own machine. llama.cpp keeps running at any address, as before. Ollama,
+    LM Studio, vLLM, TensorFold and ``openai_compatible`` run only at a home address (``providers.locality``: this
+    computer, the home network or the tailnet); a server with no known address is refused. To run on one of them
+    elsewhere, name the engine (``backend: vllm``). Every other name, llama.cpp's own spellings included, must match
+    the live provider's engine.
 
     In unattended runs (``unattended=True`` or active ``RUN_UNATTENDED`` context), a live provider
     whose backend cannot be positively identified is refused rather than silently passed.
@@ -856,11 +854,21 @@ def assert_provider_matches_manifest(
             and bool(live_url)
             and _normalize_endpoint_url(manifest.model.base_url) == _normalize_endpoint_url(live_url)
         )
-        # ``backend: local`` runs on whichever of the owner's own servers is live; a named engine stays pinned.
+        # ``backend: local`` runs on whichever of the owner's own servers is live, at a home address; a named engine
+        # stays pinned. (llama.cpp with ``local`` never gets here: both normalize to "local".)
+        wrote_local = manifest.model.backend.strip().lower() == _ANY_LOCAL_BACKEND
         any_own_server = (
-            manifest.model.backend.strip().lower() == _ANY_LOCAL_BACKEND
-            and _is_own_server(live_backend, live_url)
+            wrote_local
+            and is_local_provider(live_backend, live_url)
+            and is_home_address(live_url)
         )
+        if wrote_local and live_backend in LOCAL_PROVIDERS and not any_own_server:
+            where = "is not at a home address" if live_url else "has no known address"
+            raise BotPlanNotAllowedError(
+                f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, but active provider "
+                f"{live_backend!r} {where}; refusing to run on mismatched backend. `backend: local` runs only on a "
+                f"server at a home address; to run on this one, name its engine: `backend: {live_backend}`"
+            )
         if not (compat_match or any_own_server):
             raise BotPlanNotAllowedError(
                 f"bot {manifest.id!r} declares model.backend={manifest.model.backend!r}, "
