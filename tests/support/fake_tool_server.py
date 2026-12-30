@@ -21,6 +21,7 @@ class FakeToolServer:
         self.mode = mode
         self.models = models if models is not None else [{"id": "my-tune", "root": "/models/my-tune"}]
         self.loaded: str | None = None        # with a name: an LM Studio that lists `models` and has this one loaded
+        self.ollama = False                   # an Ollama that lists `models` and has none loaded
         self.redirect_to: str | None = None   # every request is sent on to this address
         self.requests: list[tuple[str, dict[str, Any], dict[str, str]]] = []
         outer = self
@@ -53,6 +54,10 @@ class FakeToolServer:
                     entries = [{"id": m["id"], "type": "llm", "loaded_context_length": 32768,
                                 "state": "loaded" if m["id"] == outer.loaded else "not-loaded"} for m in outer.models]
                     self._send(200, json.dumps({"object": "list", "data": entries}).encode())
+                    return
+                if outer.ollama and self.path in ("/api/version", "/api/tags", "/api/ps"):
+                    names = [] if self.path == "/api/ps" else [{"name": m["id"], "model": m["id"]} for m in outer.models]
+                    self._send(200, json.dumps({"version": "0.23.0", "models": names}).encode())
                     return
                 if self.path != "/v1/models":
                     self._send(404, b"{}")
