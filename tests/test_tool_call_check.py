@@ -377,6 +377,19 @@ async def test_a_blank_model_name_means_the_loaded_one_never_a_model_that_would_
     assert main.tier == "full", "another model was loaded; the list is the same"
 
 
+async def test_one_bad_reply_about_what_is_loaded_names_no_model(server):
+    server.models = [{"id": "huge-not-loaded"}, {"id": "small-loaded"}]
+    provider = provider_for(server, "lm_studio", model="")
+    assert await provider.model_in_use() == ""   # /api/v0/models answers 404 here
+    server.loaded = "small-loaded"
+    assert await provider.model_in_use() == "small-loaded"
+
+
+async def test_an_ollama_with_nothing_loaded_is_not_made_to_load(server):
+    server.models, server.ollama = [{"id": "huge:70b"}, {"id": "small:7b"}], True
+    assert await provider_for(server, "openai_compatible", model="").model_in_use() == ""
+
+
 async def test_a_bot_and_the_web_pages_follow_the_new_adapter(server, tmp_path):
     """Their shared context keeps the adapter from boot."""
     from types import SimpleNamespace
@@ -581,19 +594,18 @@ def test_both_doctors_and_every_long_run_are_wired():
     assert "if model_router is not None:\n                    _watch_tool_calls_in_a_thread(" in chat
 
 
-def test_a_terminal_chat_is_watched_from_a_thread(server):
-    import time
-
+def test_a_terminal_chat_is_watched_from_a_thread(server, monkeypatch):
     from prometheus.__main__ import _watch_tool_calls_in_a_thread
+    from prometheus.providers.tool_watch import ToolCallWatch
+
+    monkeypatch.setattr(ToolCallWatch, "run_forever", ToolCallWatch.look)   # one look, so the thread ends
 
     cfg = {"provider": "vllm", "model": UNLISTED}
     provider = provider_for(server)
     router = create_model_router({"model": cfg}, provider, create_adapter(cfg), UNLISTED)
-    assert _watch_tool_calls_in_a_thread(provider, UNLISTED, cfg, {}, router).daemon
-    for _ in range(200):
-        if router.primary_adapter.tier == "light":
-            break
-        time.sleep(0.01)
+    thread = _watch_tool_calls_in_a_thread(provider, UNLISTED, cfg, {}, router)
+    thread.join(10)
+    assert thread.daemon and not thread.is_alive()
     assert router.primary_adapter.tier == "light"
 
 

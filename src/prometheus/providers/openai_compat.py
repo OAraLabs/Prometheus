@@ -318,8 +318,11 @@ class OpenAICompatProvider(ModelProvider):
         except Exception as exc:  # noqa: BLE001 - not known now; asked again at the next look
             log.debug("the loaded model could not be read (%s)", type(exc).__name__)
             return ""
-        if found.extra.get("detected_app") in ("lm_studio", "ollama") and not found.loaded_models:
+        app = found.extra.get("detected_app")
+        if app in ("lm_studio", "ollama") and not found.loaded_models:
             return ""
+        if self.provider_name == "lm_studio" and app != "lm_studio":
+            return ""   # its list of loaded models failed this once
         return found.model or ""
 
     async def stream_message(
