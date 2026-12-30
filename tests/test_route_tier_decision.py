@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from typing import Any
@@ -108,7 +109,9 @@ def template_server():
         def _answer(self) -> None:
             asked.append(self.path)
             body = json.dumps({"/props": NATIVE_PROPS, "/api/show": {"capabilities": ["tools"]},
-                               "/v1/models": {"data": [{"id": server.model}]}}[self.path]).encode()
+                               "/v1/models": {"data": [{"id": m} for m in server.model.split()]}}[self.path]).encode()
+            if self.path == "/props":
+                time.sleep(server.slow)
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -123,7 +126,7 @@ def template_server():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
-    server.model = UNLISTED
+    server.model, server.slow = UNLISTED, 0.0
     Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}", asked, server
     server.shutdown()
@@ -157,6 +160,66 @@ async def test_a_model_with_no_name_is_decided_by_the_name_its_server_gives(temp
     with FakeToolServer("talks", models=[{"id": "qwen3.8-27b"}]) as vllm:
         adapter = await settle(router_to("simple", {"provider": "vllm", "base_url": vllm.base_url}), "light")
         assert adapter.tier_decision.source == "registry"
+
+
+async def test_a_picked_model_beside_another_is_decided_by_its_own_name(template_server, monkeypatch):
+    """The chat asks for the picked model, so its name decides, not the first one listed."""
+    from prometheus.providers import backends
+
+    url, _, server = template_server
+    server.model = f"gemma-4-26b {UNLISTED}"
+    pins = {"model_tiers": {UNLISTED: "off"}}
+    llama = {"provider": "llama_cpp", "model": UNLISTED, "base_url": url}
+    adapter = await settle(router_to("pick", llama), "light")
+    assert (adapter.tier_decision.decided_for, type(adapter.formatter).__name__) == (UNLISTED, "QwenFormatter")
+    with FakeToolServer(models=[{"id": "gemma-4-26b"}, {"id": UNLISTED}]) as fold:
+        cfg = {"provider": "tensorfold", "model": UNLISTED, "base_url": fold.base_url}
+        table = backends.BackendRegistry.from_config({"backends": {
+            "one": {**cfg, "model": "gemma-4-26b"}, "two": cfg}})
+        for name, model in (("one", "gemma-4-26b"), ("two", UNLISTED)):
+            table.status(name).ok, table.status(name).model = True, model
+        monkeypatch.setattr(backends, "_REGISTRY", table)
+        adapter = await settle(router_to("pick", cfg), "light")
+        assert adapter.tier_decision.decided_for == UNLISTED
+        assert {c["model"] for c in fold.chats} == {UNLISTED}
+        assert router_to("pick", cfg, pins)().tier == "off"
+
+
+async def test_a_swapped_model_is_never_paired_with_the_old_answer(template_server, monkeypatch):
+    from prometheus.router import route_tool_calls
+
+    monkeypatch.setattr(route_tool_calls, "SELDOM_S", 0.0)
+    url, _, server = template_server
+    server.model = "tune-a"
+    take = router_to("pick", {"provider": "llama_cpp", "base_url": url})
+    await settle(take, "light")
+    server.model, server.slow = "tune-b", 0.1
+    monkeypatch.setitem(NATIVE_PROPS, "chat_template_caps", {"supports_tools": False, "supports_tool_calls": False})
+    seen = set()
+    for _ in range(100):
+        adapter = take()
+        seen.add((adapter.tier_decision.decided_for, adapter.tier))
+        if adapter.tier == "full":
+            break
+        await asyncio.sleep(0.01)
+    assert seen == {("tune-a", "light"), ("tune-b", "full")}
+
+
+async def test_the_question_leaves_the_chats_provider_as_it_is():
+    from prometheus.providers.registry import ProviderRegistry
+    from prometheus.router.route_tool_calls import RouteToolCalls
+
+    with FakeToolServer(models=[{"id": "other"}]) as fold:
+        cfg = {"provider": "tensorfold", "model": "", "base_url": fold.base_url}
+        provider = ProviderRegistry.create(cfg)
+        before = (provider._model, provider.detected_model)
+        calls = RouteToolCalls()
+        for _ in range(100):
+            if calls.known(cfg, provider)[1] == "other":
+                break
+            await asyncio.sleep(0.01)
+        assert calls.known(cfg, provider)[1] == "other"
+        assert (provider._model, provider.detected_model) == before
 
 
 @pytest.mark.parametrize("way", WAYS)
@@ -202,8 +265,6 @@ async def test_a_corrected_key_is_used_for_the_question_too():
 
 async def test_the_question_is_answered_while_the_loop_stands_still():
     """A terminal chat waits for the person's next line in the middle of its event loop."""
-    import time
-
     with FakeToolServer() as server:
         take = router_to("pick", {"provider": "vllm", "model": UNLISTED, "base_url": server.base_url})
         assert take().tier == "full"

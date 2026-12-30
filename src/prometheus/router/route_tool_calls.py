@@ -23,6 +23,8 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+import httpx
+
 from prometheus.adapter.tier import ToolTemplate
 
 log = logging.getLogger(__name__)
@@ -34,11 +36,11 @@ SELDOM_S = 300.0
 
 class _Route:
     def __init__(self) -> None:
-        self.answer: ToolTemplate | None = None
-        self.served = ""                 # the name the server gives its model, where that decides (see ``known``)
+        #: What the server said, and the name of the model it said it about: always replaced together.
+        self.known: tuple[ToolTemplate | None, str] | None = None
         self.table_read_at: Any = self   # which reading of the backend table was taken last; nothing equals this yet
         self.watch: Any = None
-        self.watched = ""
+        self.watched: str | None = None
         self.asking: threading.Thread | None = None
         self.next_look = 0.0
 
@@ -52,8 +54,8 @@ class RouteToolCalls:
     def known(self, cfg: Mapping[str, Any], provider: Any) -> tuple[ToolTemplate | None, str]:
         """What is known now about *cfg*'s server, and the model name to decide by. Never waits; may start a question.
 
-        The name is the server's own where the main model's would be: on an engine that says what it has loaded
-        (llama.cpp, TensorFold), and wherever *cfg* names none.
+        The name is *cfg*'s, unless it names none, or a llama.cpp or TensorFold serves something else: those answer
+        with what they have loaded, and the main model goes by the server's name there too.
         """
         from prometheus.providers.registry import resolve_model_base_url
 
@@ -63,13 +65,14 @@ class RouteToolCalls:
         # With another key the server may answer otherwise, and the old provider would go on asking with the old one.
         key = hash(getattr(provider, "_api_key", None))
         route = self._routes.setdefault((name, address, model, key), _Route())
-        if not self._read_table(route, name, address, model, provider):
+        if not self._read_table(route, name, address, model):
             self._ask_soon(route, provider, model)
-        return route.answer, route.served or model
+        return route.known or (None, model)
 
     @staticmethod
-    def _read_table(route: _Route, name: str, address: str, model: str, provider: Any) -> bool:
-        """Take over the backend table's last reading of this server, once. True while it still answers the question."""
+    def _read_table(route: _Route, name: str, address: str, model: str) -> bool:
+        """Take over the backend table's last reading of this server and model, once. True while it still answers the
+        question."""
         from prometheus.providers.backends import get_registry
         from prometheus.providers.registry import provider_base_url
 
@@ -80,16 +83,15 @@ class RouteToolCalls:
             if spec.provider != name or provider_base_url(name, spec.base_url) != address:
                 continue
             status = table.status(spec.name)
-            # An Ollama was asked about one of its models; the others serve one.
-            if status is None or not status.ok or (name == "ollama" and status.model != model):
+            if status is None or not status.ok or not status.model or (model and status.model != model):
                 continue
             read = (status.extra or {}).get("tool_template")
             if status.probed_at != route.table_read_at:
                 route.table_read_at = status.probed_at
-                if status.model and (not model or hasattr(provider, "detect_loaded_model")):
-                    route.served = status.model
                 if read:
-                    route.answer = ToolTemplate(**read)
+                    route.known = (ToolTemplate(**read), status.model)
+                elif route.known is None:
+                    route.known = (None, status.model)
             return bool(read) and not table.is_stale(spec.name)
         return False
 
@@ -113,32 +115,45 @@ class RouteToolCalls:
         from prometheus.providers.tool_watch import ToolCallWatch
 
         try:
-            tried = isinstance(provider, OpenAICompatProvider)
-            if tried and not provider.is_own_server():
-                return
-            if hasattr(provider, "detect_loaded_model"):
-                route.served = await provider.detect_loaded_model() or route.served
-            name = route.served or model
-            if tried:
+            name = await _name_to_ask(provider, model)
+            if isinstance(provider, OpenAICompatProvider):
+                if not provider.is_own_server():
+                    return
                 if route.watch is None or route.watched != name:
                     def _keep(answer: ToolTemplate, served: str) -> None:
-                        route.answer = answer
-                        if not model:
-                            route.served = served
+                        route.known = (answer, served)
 
-                    # A blank name stays blank here: the watch asks what is loaded.
-                    route.watch, route.watched = ToolCallWatch(
-                        provider, name if model or hasattr(provider, "detect_loaded_model") else "",
-                        on_answer=_keep), name
+                    route.watch, route.watched = ToolCallWatch(provider, name, on_answer=_keep), name
                 await route.watch.look()
-                if not model:
-                    route.watched = route.served
             else:
                 answer = await provider.detect_tool_template(name)
-                if answer.native is not None or route.answer is None:
-                    route.answer = answer
+                if answer.native is not None or route.known is None or route.known[1] != name:
+                    route.known = (answer, name)
         except Exception:  # noqa: BLE001 - a question that failed is asked again by a later turn
             log.warning("the tool-call check of a route could not run", exc_info=True)
         finally:
-            good = route.answer is not None and route.answer.native is True
+            answered = route.known[0] if route.known is not None else None
+            good = answered is not None and answered.native is True
             route.next_look = time.monotonic() + (SELDOM_S if good else SOON_S)
+
+
+async def _name_to_ask(provider: Any, model: str) -> str:
+    """*model* where the server lists it, else what a llama.cpp or TensorFold has loaded. Reads the list only: the
+    provider is one that chats use, and its own ``detect_loaded_model`` changes it."""
+    from prometheus.providers.llama_cpp import LlamaCppProvider
+    from prometheus.providers.tensorfold import TensorFoldProvider
+
+    if isinstance(provider, TensorFoldProvider):
+        listed = [m for m, _ in await provider.served_models() or []]
+    elif isinstance(provider, LlamaCppProvider):
+        try:
+            async with httpx.AsyncClient(timeout=10.0, headers=provider._auth) as client:
+                resp = await client.get(f"{provider._base_url}/v1/models")
+                resp.raise_for_status()
+                listed = [str(m.get("id") or "") for m in resp.json().get("data") or []]
+        except Exception as exc:  # noqa: BLE001 - down: the question itself will say so
+            log.debug("the model list could not be read (%s)", type(exc).__name__)
+            listed = []
+    else:
+        listed = []
+    return model if model in listed or not listed else listed[0]
