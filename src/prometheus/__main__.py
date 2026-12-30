@@ -18,6 +18,7 @@ import logging
 import logging.handlers
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -787,8 +788,74 @@ def create_adapter(
         else:
             formatter = QwenFormatter()
         adapter = ModelAdapter(formatter=formatter, strictness="MEDIUM", tier="full", **adaptive_kwargs)
+    from prometheus.providers.registry import speaks_openai_wire
+
+    adapter.server_describes_tools = speaks_openai_wire(provider_name)
     adapter.tier_decision = decision
     return adapter
+
+
+def watch_tool_calls(
+    provider: Any, model_name: str, model_cfg: dict[str, Any], adapter_cfg: dict[str, Any] | None,
+    model_router: Any, agent_loop: Any = None,
+) -> Any:
+    """A ``ToolCallWatch`` over the main model's server that keeps the main adapter's tier right, or None.
+
+    None for a provider whose template is read instead (llama.cpp, Ollama) and for anything but the owner's own
+    server: those are never sent a test call. The caller runs it in the background; a new tier is used from the next
+    turn on.
+    """
+    from prometheus.providers.openai_compat import OpenAICompatProvider
+    from prometheus.providers.tool_watch import ToolCallWatch
+
+    if not isinstance(provider, OpenAICompatProvider) or not provider.is_own_server():
+        return None
+
+    def _use(answer: Any, served_name: str) -> None:
+        # A blank model name means "whatever is served": the served name then finds the registry entry or the
+        # adapter.model_tiers key, as it does when the server is up at boot.
+        fresh = create_adapter({**model_cfg, "model": served_name}, adapter_cfg, template=answer)
+        current = model_router.primary_adapter
+        if fresh.tier == current.tier and type(fresh.formatter) is type(current.formatter):
+            current.tier_decision = fresh.tier_decision   # same behaviour, better reason
+            return
+        model_router.use_primary_adapter(fresh)
+        if agent_loop is not None:
+            agent_loop.use_adapter(fresh)
+
+    return ToolCallWatch(provider, model_name, on_answer=_use)
+
+
+def _watch_tool_calls_in_a_thread(*args: Any) -> threading.Thread | None:
+    """``watch_tool_calls`` for a terminal chat: a thread of its own, because the prompt blocks the chat's loop while
+    a person types. None when there is nothing to watch."""
+    watch = watch_tool_calls(*args)
+    if watch is None:
+        return None
+    thread = threading.Thread(target=lambda: asyncio.run(watch.run_forever()), name="tool-call-check", daemon=True)
+    thread.start()
+    return thread
+
+
+def _try_tool_call_or_none(provider: Any, model_cfg: dict[str, Any], adapter_cfg: dict[str, Any] | None) -> Any:
+    """The test call's verdict for a run nobody is waiting at (a coding run, a worker), else None.
+
+    These runs are long and built once, so they ask first instead of starting on a tier that may be wrong. None too
+    when ``adapter.model_tiers`` or the registry already decides: the answer would change nothing.
+    """
+    from prometheus.providers.openai_compat import OpenAICompatProvider
+    from prometheus.providers.tool_check import warn_tool_calls_fail
+
+    if not isinstance(provider, OpenAICompatProvider) or not provider.is_own_server():
+        return None
+    provider_name, model_name = str(model_cfg.get("provider") or ""), str(model_cfg.get("model") or "")
+    override, _ = _model_tier_override(model_name, adapter_cfg or {})
+    if _resolve_adapter_tier(provider_name, model_name, None, override, warn=False).source != "fallback":
+        return None
+    answer = asyncio.run(provider.detect_tool_template(model_name, timeout_s=30.0))
+    if answer.native is False:
+        warn_tool_calls_fail(answer, model_name)
+    return answer
 
 
 def _detect_tool_template_or_none(model_cfg: dict[str, Any]) -> Any:
@@ -1263,7 +1330,11 @@ def run_coding_task(args) -> int:
     # it, so a model the registry does not list (Bonsai, Ornith) resolves its
     # tier here exactly as it does for a chat turn.
     adapter = create_adapter(
-        model_cfg, config.get("adapter"), template=_detect_tool_template_or_none(model_cfg),
+        model_cfg, config.get("adapter"),
+        template=(
+            _detect_tool_template_or_none(model_cfg)
+            or _try_tool_call_or_none(provider, model_cfg, config.get("adapter"))
+        ),
     )
 
     from prometheus.telemetry.tracker import telemetry_enabled
@@ -2338,9 +2409,14 @@ def main() -> None:
         memory_extraction=extraction_enabled(config),
     )
     # The served chat template decides the tier for a model the registry does
-    # not list (WP-X.28); read the same way the daemon reads it at boot.
+    # not list (WP-X.28); read the same way the daemon reads it at boot. A
+    # server that can only be asked by trying a call is asked first for a
+    # worker, and in the background for a chat (below): a chat never waits.
     adapter = create_adapter(
-        model_cfg, config.get("adapter"), template=_detect_tool_template_or_none(model_cfg),
+        model_cfg, config.get("adapter"),
+        template=_detect_tool_template_or_none(model_cfg) or (
+            _try_tool_call_or_none(provider, model_cfg, config.get("adapter")) if args.worker else None
+        ),
     )
     lcm_engine = create_lcm_engine(provider)
     # File memory is re-read every turn (LoopContext.memory_prompt_builder);
@@ -2572,6 +2648,10 @@ def main() -> None:
                 # being present and is asked y/N. --once and --worker above,
                 # and a chat whose input or output is piped, do not.
                 from prometheus.cli.terminal_approval import with_owner_at_terminal
+
+                if model_router is not None:
+                    _watch_tool_calls_in_a_thread(
+                        provider, model_name, model_cfg, config.get("adapter"), model_router)
                 await run_interactive(
                     with_owner_at_terminal(context), lcm_engine, session_id,
                     voice_mode=bool(getattr(args, "voice", False)),

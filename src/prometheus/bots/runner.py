@@ -870,6 +870,12 @@ def build_bot_loop_context(
     }
     if hasattr(base_ctx, "provider") and effective_provider is not None:
         updates["provider"] = effective_provider
+    if raw_provider is not None and raw_provider is getattr(base_ctx, "provider", None):
+        # On the main model: its adapter as the router has it now. The shared context keeps the one from boot, and
+        # what the server is found to say about tool calls can replace that (__main__.watch_tool_calls).
+        current = getattr(getattr(base_ctx, "model_router", None), "primary_adapter", None)
+        if current is not None and hasattr(base_ctx, "adapter"):
+            updates["adapter"] = current
     if hasattr(base_ctx, "tool_metadata"):
         updates["tool_metadata"] = merged_meta
     if (

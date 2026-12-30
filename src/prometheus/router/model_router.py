@@ -961,6 +961,15 @@ class ModelRouter:
         # guarantee they always see the primary provider.
         self._overrides: dict[str, ProviderOverride] = {}
 
+    def use_primary_adapter(self, adapter: Any) -> None:
+        """Run the primary on *adapter* from its next turn on.
+
+        ``route()`` hands the adapter out once, at the start of a turn, so a turn under way keeps the one it has.
+        """
+        if hasattr(adapter, "retry"):
+            adapter.retry.router = self
+        self.primary_adapter = adapter
+
     # ── Main entry point ──────────────────────────────────────────
 
     def route(self, message: str, context: dict | None = None) -> RouteDecision:

@@ -1886,6 +1886,35 @@ def tailscale_doctor_rows(config: dict[str, Any], timeout: float = 5.0) -> list[
     return doctor_rows(config, timeout=timeout)
 
 
+def check_tool_calls(config: dict[str, Any], timeout: float = 20.0) -> DiagnosticCheck | None:
+    """Try one test tool call on the main model's server, for the servers that can only be asked that way (vLLM,
+    LM Studio, TensorFold, ``openai_compatible`` at home). None for every other provider: nothing is sent to it."""
+    from prometheus.adapter.tier import ToolTemplate
+    from prometheus.infra.doctor import tool_calls_row
+    from prometheus.providers.openai_compat import OpenAICompatProvider
+    from prometheus.providers.registry import LOCAL_OPENAI_COMPAT_DEFAULTS, ProviderRegistry
+
+    model_cfg = config.get("model", {}) or {}
+    if model_cfg.get("provider") not in LOCAL_OPENAI_COMPAT_DEFAULTS:
+        return None
+
+    async def _ask() -> Any:
+        provider = ProviderRegistry.create(model_cfg)
+        if not isinstance(provider, OpenAICompatProvider) or not provider.is_own_server():
+            return None
+        name = str(model_cfg.get("model") or "") or await provider.model_in_use()
+        if not name:
+            return ToolTemplate(native=None, call_format=None, evidence="the server has no model loaded")
+        return await provider.detect_tool_template(name, timeout_s=timeout)
+
+    try:
+        answer = asyncio.run(_ask())
+    except Exception as exc:  # noqa: BLE001 - a doctor row must not take the report down
+        return DiagnosticCheck(name="Tool calls", category="model", status="info",
+                               message=f"not known: the test could not run ({type(exc).__name__})")
+    return tool_calls_row(answer) if answer is not None else None
+
+
 def run_extended_checks(
     config: dict[str, Any],
     *,
@@ -1894,6 +1923,8 @@ def run_extended_checks(
 ) -> list[DiagnosticCheck]:
     """The Phase 0 onboarding checks (config check computed by the caller)."""
     reach, model = check_inference(config, timeout=timeout)
+    # Only a server that answered is worth a test call.
+    tool_row = check_tool_calls(config) if reach.status == "ok" else None
     router = check_router(config)
     video_row = check_video_ingest(config)
     bind_row = check_web_bind(config)
@@ -1906,6 +1937,7 @@ def run_extended_checks(
         check_dirs_writable(),
         reach,
         model,
+        *([tool_row] if tool_row is not None else []),
         check_web_port(config),
         *([bind_row] if bind_row is not None else []),
         *([pairing_row] if pairing_row is not None else []),
