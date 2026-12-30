@@ -23,11 +23,15 @@ vllm serve <model> --enable-auto-tool-choice --tool-call-parser <style>
 
 The names after `--tool-call-parser` are styles, not models; vLLM's [tool calling page](https://docs.vllm.ai/en/stable/features/tool_calling/) lists which model family uses which. A fine-tune uses its parent's.
 
-Prometheus checks this by trying it. In the background, it offers the main model's server one made-up tool with a fixed question, once plain and once streamed; the tool is never run, and nothing of yours is in the request. If the call comes back properly, a model that `config/model_registry.yaml` doesn't list gets adapter tier `light`: its tools go in the request and the system prompt is left alone. The check never holds up the start or a chat, so the first turns after a start may still run on tier `full`. It is made again when the server comes up later than Prometheus, restarts, or serves another model (a restart that is over within a minute can go unnoticed). Only your own servers are asked: an `openai_compatible` server only at a home address, a cloud service never. `adapter.model_tiers` and the registry still decide first.
+Prometheus checks this by trying it. In the background, it offers the main model's server one made-up tool with a fixed question, once plain and once streamed; the tool is never run, and nothing of yours is in the request. If the call comes back properly, a model that `config/model_registry.yaml` doesn't list gets adapter tier `light`: its tools go in the request and the system prompt is left alone. Neither the start nor a chat waits for the check, so the first turns after a start may still run on tier `full`. It is made again when the server comes up later than Prometheus, restarts, or serves another model (a restart that is over within a minute or two can go unnoticed). `adapter.model_tiers` and the registry still decide first.
+
+Who is asked: `vllm`, `lm_studio` and `tensorfold` servers wherever `base_url` points, so also a GPU box you rent; an `openai_compatible` server only at a home address; the cloud providers never.
+
+A coding run and a worker (`--worker`) make the test before they start, unless `adapter.model_tiers` or the registry already decides. A `--once` run and a chat started with `--route` don't make it and stay on `full` for a model that isn't listed; name the model in `adapter.model_tiers` for those.
 
 **"Tool calls don't work on this server"**, in the log or in `oara doctor`, means the server refused a request that offered a tool, or the model's call came back as plain text or with broken arguments. On vLLM, check that both settings above are there and that the style matches the model. Until then Prometheus describes the tools in the system prompt and reads the calls from the text, unless `adapter.model_tiers` or the registry says otherwise.
 
-`oara doctor` makes the same test call each time you run it.
+`oara doctor` makes the same test call each time you run it. LM Studio may load the model named in `model.model` for it, as it does for a chat.
 
 ### Multi-machine setups
 

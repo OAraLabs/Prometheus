@@ -298,6 +298,29 @@ class OpenAICompatProvider(ModelProvider):
             log.debug("the model list could not be read (%s)", type(exc).__name__)
             return None
 
+    async def model_in_use(self) -> str:
+        """The model a chat with no model name reaches: the only one listed, else the loaded one, as at boot. "" when
+        there is none, or the server lists several and has none loaded."""
+        served = await self.served_models()
+        if not served or len(served) == 1:
+            return served[0][0] if served else ""
+        from prometheus.providers.backend_settings import maybe_pin_async_client
+        from prometheus.providers.backends import BackendSpec, BackendStatus, _probe_local_identified
+
+        spec = BackendSpec(name="main", provider=self.provider_name, base_url=self._base_url)
+        found = BackendStatus(name=spec.name, provider=spec.provider, base_url=spec.base_url)
+        try:
+            headers = {"Authorization": f"Bearer {self._resolve_bearer()}"}
+            async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=False) as client:
+                maybe_pin_async_client(client)
+                await _probe_local_identified(client, spec, found)
+        except Exception as exc:  # noqa: BLE001 - not known now; asked again at the next look
+            log.debug("the loaded model could not be read (%s)", type(exc).__name__)
+            return ""
+        if found.extra.get("detected_app") == "lm_studio" and not found.loaded_models:
+            return ""
+        return found.model or ""
+
     async def stream_message(
         self, request: ApiMessageRequest
     ) -> AsyncIterator[ApiStreamEvent]:

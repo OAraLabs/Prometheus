@@ -20,6 +20,8 @@ class FakeToolServer:
     def __init__(self, mode: str = "works", *, models: list[dict[str, Any]] | None = None, port: int = 0) -> None:
         self.mode = mode
         self.models = models if models is not None else [{"id": "my-tune", "root": "/models/my-tune"}]
+        self.loaded: str | None = None        # with a name: an LM Studio that lists `models` and has this one loaded
+        self.redirect_to: str | None = None   # every request is sent on to this address
         self.requests: list[tuple[str, dict[str, Any], dict[str, str]]] = []
         outer = self
 
@@ -34,13 +36,34 @@ class FakeToolServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _redirected(self) -> bool:
+                if outer.redirect_to is None:
+                    return False
+                self.send_response(307)
+                self.send_header("Location", outer.redirect_to + self.path)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return True
+
             def do_GET(self) -> None:
                 outer.requests.append((self.path, {}, dict(self.headers)))
+                if self._redirected():
+                    return
+                if outer.loaded is not None and self.path == "/api/v0/models":
+                    entries = [{"id": m["id"], "type": "llm", "loaded_context_length": 32768,
+                                "state": "loaded" if m["id"] == outer.loaded else "not-loaded"} for m in outer.models]
+                    self._send(200, json.dumps({"object": "list", "data": entries}).encode())
+                    return
+                if self.path != "/v1/models":
+                    self._send(404, b"{}")
+                    return
                 self._send(200, json.dumps({"object": "list", "data": outer.models}).encode())
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests.append((self.path, body, dict(self.headers)))
+                if self._redirected():
+                    return
                 status, message, finish = outer.answer(body)
                 try:
                     if status != 200:
@@ -81,6 +104,8 @@ class FakeToolServer:
         mode, stream = self.mode, bool(body.get("stream"))
         if mode.startswith("http_"):          # the same status for every request: not about tools
             return int(mode[5:]), {}, ""
+        if mode == "small_window" and body["max_tokens"] > 512:
+            return 400, {}, ""
         if not body.get("tools"):
             return 200, {"content": "Hello."}, "stop"
         if mode.startswith("refuses_"):       # only for a request that offers a tool
@@ -98,6 +123,16 @@ class FakeToolServer:
             "works": (ok, "tool_calls"),
             "hangs": (ok, "tool_calls"),
             "works_after_planning_in_markup": ({**ok, "reasoning": f"I will write {RAW}"}, "tool_calls"),
+            "works_after_planning_in_the_answer": (
+                {**ok, "content": f'<think>I will send {{"name": "{NAME}", "arguments": {ARGS}}}</think>'}, "tool_calls"),
+            "works_and_says_so": ({**ok, "content": f"Calling {NAME}({ARGS}) now."}, "tool_calls"),
+            "raw_thinking_in_the_answer": ({"content": f"<think>{RAW}</think>"}, "stop"),
+            "raw_deepseek": ({"content": f"<\uff5ctool\u2581call\u2581begin\uff5c>function {NAME}"}, "stop"),
+            "raw_gemma": ({"content": f"<start_function_call>call:{NAME}{{city:Paris}}<end_function_call>"}, "stop"),
+            "raw_kimi": ({"content": f"functions.{NAME}:0{ARGS}"}, "stop"),
+            "plans_in_the_answer": ({"content": f'plan: {NAME}(city="Paris")</think>I cannot do that.'}, "stop"),
+            "cut_off_thinking": ({"content": None, "reasoning": f"I will write {RAW}"}, "length"),
+            "cut_off_thinking_in_the_answer": ({"content": f"<think>I will write {RAW}"}, "length"),
             "raw_answer": ({"content": RAW}, "stop"),
             "raw_json_answer": ({"content": f'{{"name": "{NAME}", "arguments": {ARGS}}}'}, "stop"),
             "raw_call_answer": ({"content": f'[{NAME}(city="Paris")]'}, "stop"),

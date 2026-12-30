@@ -1889,6 +1889,7 @@ def tailscale_doctor_rows(config: dict[str, Any], timeout: float = 5.0) -> list[
 def check_tool_calls(config: dict[str, Any], timeout: float = 20.0) -> DiagnosticCheck | None:
     """Try one test tool call on the main model's server, for the servers that can only be asked that way (vLLM,
     LM Studio, TensorFold, ``openai_compatible`` at home). None for every other provider: nothing is sent to it."""
+    from prometheus.adapter.tier import ToolTemplate
     from prometheus.infra.doctor import tool_calls_row
     from prometheus.providers.openai_compat import OpenAICompatProvider
     from prometheus.providers.registry import LOCAL_OPENAI_COMPAT_DEFAULTS, ProviderRegistry
@@ -1901,10 +1902,9 @@ def check_tool_calls(config: dict[str, Any], timeout: float = 20.0) -> Diagnosti
         provider = ProviderRegistry.create(model_cfg)
         if not isinstance(provider, OpenAICompatProvider) or not provider.is_own_server():
             return None
-        name = str(model_cfg.get("model") or "")
+        name = str(model_cfg.get("model") or "") or await provider.model_in_use()
         if not name:
-            served = await provider.served_models()
-            name = served[0][0] if served else ""
+            return ToolTemplate(native=None, call_format=None, evidence="the server has no model loaded")
         return await provider.detect_tool_template(name, timeout_s=timeout)
 
     try:

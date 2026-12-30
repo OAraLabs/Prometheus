@@ -6,6 +6,7 @@ tests, so on main each test is collected and fails on its own.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -48,7 +49,11 @@ async def test_a_proper_call_plain_and_streamed_is_native(server, name):
 
 @pytest.mark.parametrize("mode, says", [
     ("refuses_400", "refuses a request that offers a tool (HTTP 400)"),
-    ("refuses_500", "refuses a request that offers a tool (HTTP 500)"),
+    ("refuses_422", "refuses a request that offers a tool (HTTP 422)"),
+    ("raw_deepseek", "left in the answer"),
+    ("raw_gemma", "left in the answer"),
+    ("raw_kimi", "left in the answer"),
+    ("raw_thinking_in_the_answer", "left in the thinking"),
     ("raw_answer", "left in the answer"),
     ("raw_json_answer", "left in the answer"),
     ("raw_call_answer", "left in the answer"),
@@ -70,9 +75,10 @@ async def test_a_call_the_server_loses_is_not_native_and_says_which(server, mode
 
 
 @pytest.mark.parametrize("mode", [
-    "talks", "empty", "cut_off", "http_400", "http_401", "http_404", "http_500", "http_503"])
+    "talks", "empty", "cut_off", "cut_off_thinking", "cut_off_thinking_in_the_answer", "plans_in_the_answer",
+    "small_window", "refuses_500", "http_400", "http_401", "http_404", "http_500", "http_503"])
 async def test_what_proves_nothing_is_unknown(server, mode):
-    """http_400 refuses every request, tool or not: that is not about tools."""
+    """http_400 refuses every request, tool or not, and small_window our answer's length: neither is about tools."""
     server.mode = mode
     verdict = await provider_for(server).detect_tool_template(UNLISTED)
     assert verdict.native is None
@@ -92,8 +98,10 @@ async def test_a_server_that_is_down_is_unknown():
     assert verdict.native is None
 
 
-async def test_a_model_that_plans_in_markup_and_then_calls_properly_works(server):
-    server.mode = "works_after_planning_in_markup"
+@pytest.mark.parametrize("mode", [
+    "works_after_planning_in_markup", "works_after_planning_in_the_answer", "works_and_says_so"])
+async def test_a_proper_call_counts_whatever_is_written_around_it(server, mode):
+    server.mode = mode
     assert (await provider_for(server).detect_tool_template(UNLISTED)).native is True
 
 
@@ -105,6 +113,15 @@ async def test_the_test_carries_fixed_text_only(server):
         assert body.pop("stream") in (True, False)
         assert body == {"model": UNLISTED, "messages": [{"role": "user", "content": QUESTION}], "temperature": 0,
                         "max_tokens": 1024, "tools": [TOOL], "tool_choice": "auto"}
+
+
+async def test_a_redirect_is_never_followed(server):
+    with FakeToolServer() as elsewhere:
+        server.redirect_to = f"http://127.0.0.1:{elsewhere.port}"
+        provider = provider_for(server)
+        assert (await provider.detect_tool_template(UNLISTED)).native is None
+        assert await provider.served_models() is None
+        assert elsewhere.requests == []
 
 
 @pytest.mark.parametrize("cfg", [
@@ -129,7 +146,6 @@ async def test_a_paid_or_internet_service_is_never_asked(monkeypatch, cfg):
     assert (await provider.detect_tool_template(cfg["model"])).native is None
     assert await provider.served_models() is None
     assert watch_tool_calls(provider, cfg["model"], cfg, {}, None) is None
-    import asyncio
     assert await asyncio.to_thread(check_tool_calls, {"model": cfg}) is None
     assert asked == []
 
@@ -218,9 +234,79 @@ async def test_a_restart_with_the_right_parser_is_noticed():
         port = s.port
         assert main.tier == "full"
     await main.watch.look()
+    await main.watch.look()
+    main.now += 120
     with FakeToolServer(port=port):
         await main.watch.look()
         assert main.tier == "light"
+
+
+async def test_a_server_error_that_passes_does_not_stick(server):
+    server.mode = "refuses_500"
+    main = Main(provider_for(server))
+    await main.watch.look()
+    assert main.tier == "full"
+    server.mode, main.now = "works", 60.0
+    await main.watch.look()
+    assert main.tier == "light"
+
+
+async def test_a_bad_answer_is_asked_about_again(server):
+    server.mode = "raw_answer"
+    main = Main(provider_for(server))
+    for _ in range(100):
+        await main.watch.look()
+        main.now += 15
+    assert len(server.chats) == 5, "less often, and not for ever"
+
+
+@pytest.mark.parametrize("pattern, most", [("up up up down", 5), ("up down down", 31)])
+async def test_a_server_that_comes_and_goes_is_not_flooded(pattern, most):
+    """An hour of looks. One missed look is no restart; a real coming and going is asked every two minutes at most."""
+    from prometheus.adapter.tier import ToolTemplate
+    from prometheus.providers.tool_watch import ToolCallWatch
+
+    class Flaky:
+        looks = asked = 0
+
+        async def served_models(self):   # noqa: ANN202
+            self.looks += 1
+            return [("m", "")] if pattern.split()[self.looks % len(pattern.split())] == "up" else None
+
+        async def detect_tool_template(self, name):   # noqa: ANN001, ANN202
+            self.asked += 1
+            return ToolTemplate(native=None, call_format=None, evidence="the model just talked")
+
+    flaky, now = Flaky(), [0.0]
+    watch = ToolCallWatch(flaky, "m", on_answer=lambda *a: None, clock=lambda: now[0])
+    for _ in range(240):
+        await watch.look()
+        now[0] += 15
+    assert 0 < flaky.asked <= most
+
+
+async def test_the_watch_pauses_between_looks_and_outlives_an_error(monkeypatch):
+    from prometheus.providers import tool_watch
+
+    class Broken:
+        looks = 0
+
+        async def served_models(self):   # noqa: ANN202
+            self.looks += 1
+            raise RuntimeError("boom")
+
+    pauses: list[float] = []
+
+    async def pause(seconds):   # noqa: ANN001, ANN202
+        pauses.append(seconds)
+        if len(pauses) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(tool_watch.asyncio, "sleep", pause)
+    broken = Broken()
+    with pytest.raises(asyncio.CancelledError):
+        await tool_watch.ToolCallWatch(broken, "m", on_answer=lambda *a: None).run_forever()
+    assert broken.looks == 3 and pauses == [tool_watch.SOON_S] * 3
 
 
 async def test_a_known_answer_survives_a_busy_moment():
@@ -269,6 +355,44 @@ async def test_a_blank_model_name_is_decided_by_what_is_served(server):
     assert server.chats[0]["model"] == LISTED
     assert main.tier == "light"
     assert main.router.primary_adapter.tier_decision.source == "registry"
+
+
+async def test_a_blank_model_name_means_the_loaded_one_never_a_model_that_would_have_to_load(server):
+    from prometheus.cli.doctor import check_tool_calls
+
+    server.models = [{"id": "huge-not-loaded"}, {"id": "small-loaded"}]
+    server.loaded = ""   # an LM Studio with nothing loaded
+    main = Main(provider_for(server, "lm_studio", model=""), model="", name="lm_studio")
+    await main.watch.look()
+    row = await asyncio.to_thread(
+        check_tool_calls, {"model": {"provider": "lm_studio", "base_url": server.base_url, "model": ""}})
+    assert row.status == "info" and server.chats == []
+    server.loaded = "small-loaded"
+    await main.watch.look()
+    assert main.tier == "light" and {c["model"] for c in server.chats} == {"small-loaded"}
+
+
+async def test_a_bot_and_the_web_pages_follow_the_new_adapter(server, tmp_path):
+    """Their shared context keeps the adapter from boot."""
+    from types import SimpleNamespace
+
+    from prometheus.bots.runner import build_bot_loop_context
+    from prometheus.engine.agent_loop import LoopContext
+    from prometheus.web.toolsets_routes import next_run_context
+    from tests.test_local_bot_on_any_home_engine import _manifest
+
+    provider = provider_for(server)
+    main = Main(provider)
+    shared = LoopContext(provider=provider, model=UNLISTED, system_prompt="S", max_tokens=1024, cwd=tmp_path,
+                         adapter=main.first, model_router=main.router)
+    await main.watch.look()
+    now = main.router.primary_adapter
+    manifest = _manifest(tmp_path)
+    bot = build_bot_loop_context(shared, manifest, session_id=manifest.session_id("main"), effective_max_turns=4,
+                                 soul_text="hi", unattended=True)
+    assert now.tier == "light" and bot.adapter is now
+    assert next_run_context(SimpleNamespace(_turn_context=lambda *a: shared), "web:1", None).adapter is now
+    assert shared.adapter is main.first
 
 
 async def test_the_warning_is_said_once_and_carries_no_secret(caplog):
@@ -434,10 +558,48 @@ def test_the_daemon_asks_in_the_background_and_never_waits():
         'elif hasattr(provider, "detect_tool_template")', 0, waits), "the only wait is in the other branch"
 
 
-def test_a_worker_or_coding_run_asks_first(server):
+def test_both_doctors_and_every_long_run_are_wired():
+    """These callers need a whole install to run, so the wiring is pinned on its source."""
+    import inspect
+
+    import prometheus.__main__ as main_module
+    from prometheus.cli import doctor as cli_doctor
+    from prometheus.infra.doctor import Doctor
+
+    assert "check_tool_calls(config) if reach.status == \"ok\"" in inspect.getsource(cli_doctor.run_extended_checks)
+    assert "check_known_tool_calls()" in inspect.getsource(Doctor)
+    assert "_try_tool_call_or_none(provider, model_cfg" in inspect.getsource(main_module.run_coding_task)
+    chat = inspect.getsource(main_module.main)
+    assert "_try_tool_call_or_none(provider, model_cfg" in chat and "target=lambda: asyncio.run(tool_watch" in chat
+
+
+def test_a_worker_or_coding_run_asks_first_unless_the_tier_is_decided(server):
     from prometheus.__main__ import _try_tool_call_or_none
 
-    assert _try_tool_call_or_none(provider_for(server), UNLISTED).native is True
+    cfg = {"provider": "vllm", "model": UNLISTED}
+    assert _try_tool_call_or_none(provider_for(server), {**cfg, "model": LISTED}, None) is None
+    assert _try_tool_call_or_none(provider_for(server), cfg, {"model_tiers": {UNLISTED: "full"}}) is None
+    assert server.requests == []
+    assert _try_tool_call_or_none(provider_for(server), cfg, None).native is True
     llama = ProviderRegistry.create({"provider": "llama_cpp", "base_url": server.base_url})
     asked = len(server.requests)
-    assert _try_tool_call_or_none(llama, "x") is None and len(server.requests) == asked
+    assert _try_tool_call_or_none(llama, {"provider": "llama_cpp", "model": "x"}, None) is None and len(server.requests) == asked
+
+
+def test_the_deferred_tools_page_reads_the_new_adapter():
+    pytest.importorskip("fastapi")
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from prometheus.web.server import create_app
+
+    seen: list[Any] = []
+    loader = SimpleNamespace(resolve_deferred=lambda adapter: (seen.append(adapter), (False, "x"))[1],
+                             schemas_for_run=lambda deferred: [], catalog_mode=None)
+    boot, now = SimpleNamespace(tier="full"), SimpleNamespace(tier="light")
+    app = create_app({})
+    app.state.ws_bridge = SimpleNamespace(loop_context=SimpleNamespace(
+        tool_loader=loader, adapter=boot, model_router=SimpleNamespace(primary_adapter=now)))
+    assert TestClient(app).get("/api/tools/deferred").status_code == 200
+    assert seen == [now]
