@@ -826,6 +826,17 @@ def watch_tool_calls(
     return ToolCallWatch(provider, model_name, on_answer=_use)
 
 
+def _watch_tool_calls_in_a_thread(*args: Any) -> threading.Thread | None:
+    """``watch_tool_calls`` for a terminal chat: a thread of its own, because the prompt blocks the chat's loop while
+    a person types. None when there is nothing to watch."""
+    watch = watch_tool_calls(*args)
+    if watch is None:
+        return None
+    thread = threading.Thread(target=lambda: asyncio.run(watch.run_forever()), name="tool-call-check", daemon=True)
+    thread.start()
+    return thread
+
+
 def _try_tool_call_or_none(provider: Any, model_cfg: dict[str, Any], adapter_cfg: dict[str, Any] | None) -> Any:
     """The test call's verdict for a run nobody is waiting at (a coding run, a worker), else None.
 
@@ -2639,12 +2650,8 @@ def main() -> None:
                 from prometheus.cli.terminal_approval import with_owner_at_terminal
 
                 if model_router is not None:
-                    tool_watch = watch_tool_calls(
+                    _watch_tool_calls_in_a_thread(
                         provider, model_name, model_cfg, config.get("adapter"), model_router)
-                    if tool_watch is not None:
-                        # A thread of its own: the prompt below blocks this loop while a person types.
-                        threading.Thread(target=lambda: asyncio.run(tool_watch.run_forever()),
-                                         name="tool-call-check", daemon=True).start()
                 await run_interactive(
                     with_owner_at_terminal(context), lcm_engine, session_id,
                     voice_mode=bool(getattr(args, "voice", False)),

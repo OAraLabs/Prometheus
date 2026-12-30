@@ -33,8 +33,8 @@ SELDOM_S = 60.0
 ASK_AGAIN_S = (60.0, 120.0, 240.0, 480.0)
 #: Looks in a row without a model list before the server counts as away: one missed look is a busy moment.
 MISSES_BEFORE_AWAY = 2
-#: The least time between two questions about the same model, for a server that keeps coming and going.
-SAME_MODEL_S = 120.0
+#: The least time from one question to one that a change asks for, so a server that keeps changing is not flooded.
+CHANGE_S = 120.0
 
 
 class ToolCallWatch:
@@ -80,20 +80,18 @@ class ToolCallWatch:
             self._up = self._up and self._misses < MISSES_BEFORE_AWAY
             return
         self._misses = 0
+        name = self._model or (models[0][0] if len(models) == 1 else await self._provider.model_in_use())
+        if not name:
+            return   # nothing loaded: a test call would make the server load something nobody chose
         # The entry for our model, or everything when it is not listed: another model being added is no change.
-        serving = [m for m in models if m[0] == self._model] or sorted(models)
-        if serving != self._serving:
-            self._tries, self._next_ask = 0, self._clock()
-        elif not self._up:
-            soonest = self._clock() if self._asked_at is None else self._asked_at + SAME_MODEL_S
+        serving = [m for m in models if m[0] == name] or sorted(models)
+        if not self._up or serving != self._serving:
+            soonest = self._clock() if self._asked_at is None else self._asked_at + CHANGE_S
             self._tries, self._next_ask = 0, max(self._clock(), soonest)
         self._up, self._serving = True, serving
         if self._next_ask is None or self._clock() < self._next_ask:
             return
 
-        name = self._model or await self._provider.model_in_use()
-        if not name:
-            return   # nothing loaded: a test call would make the server load something nobody chose
         self._asked_at = self._clock()
         answer: ToolTemplate = await self._provider.detect_tool_template(name)
         if answer.native is not True and self._tries < len(ASK_AGAIN_S):
