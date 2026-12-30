@@ -1,0 +1,1 @@
+- CLI & Engine: `oara --once` (`run_once`) now exits non-zero (`1`) with a stderr notice whenever `run_loop` ends with an abnormal `stop_reason` or `MaxTurnsExhausted`, matching `oara --worker`'s exit contract. `run_loop` also triggers structured malformed-tool-call retry feedback when `dropped_malformed > 0` accompanies partial prose instead of silently ending the turn.

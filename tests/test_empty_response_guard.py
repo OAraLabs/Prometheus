@@ -187,9 +187,10 @@ def test_malformed_empty_turn_never_enters_history():
 
 
 def test_malformed_with_residual_prose_still_commits():
-    """The non-empty malformed case must be untouched: a turn that dropped
-    garbage calls but produced prose is a valid, non-empty assistant turn —
-    it commits and ends the turn (no synthetic feedback, no retry)."""
+    """#65 invariant: a non-empty malformed turn (prose + dropped_malformed > 0)
+    still commits its non-empty assistant prose without leaving an empty
+    assistant message in history, AND now receives structured malformed-tool
+    feedback to retry instead of silently ending the turn."""
 
     class _DroppedButProse(ModelProvider):
         def __init__(self) -> None:
@@ -197,18 +198,32 @@ def test_malformed_with_residual_prose_still_commits():
 
         async def stream_message(self, request):  # noqa: ANN001
             self.calls += 1
-            yield ApiMessageCompleteEvent(
-                message=_text_msg("here is my answer"),
-                usage=UsageSnapshot(input_tokens=1, output_tokens=1),
-                stop_reason="stop",
-                dropped_malformed=2,
-            )
+            if self.calls == 1:
+                yield ApiMessageCompleteEvent(
+                    message=_text_msg("here is my partial answer"),
+                    usage=UsageSnapshot(input_tokens=1, output_tokens=1),
+                    stop_reason="stop",
+                    dropped_malformed=2,
+                )
+            else:
+                yield ApiMessageCompleteEvent(
+                    message=_text_msg("here is my final answer"),
+                    usage=UsageSnapshot(input_tokens=1, output_tokens=1),
+                    stop_reason="stop",
+                    dropped_malformed=0,
+                )
 
     p = _DroppedButProse()
     messages = _drive(p)
-    assert p.calls == 1, "prose turn ends normally — no retry"
+    assert p.calls == 2, "prose+malformed turn retries with feedback"
+    assert any(
+        m.role == "assistant" and m.text == "here is my partial answer"
+        for m in messages
+    )
+    assert any(m.provenance == "orchestrator" for m in messages)
     assert messages[-1].role == "assistant"
-    assert messages[-1].text == "here is my answer"
-    assert not any(m.provenance == "orchestrator" for m in messages), (
-        "non-empty malformed turn must not trigger feedback"
+    assert messages[-1].text == "here is my final answer"
+    assert not any(
+        m.role == "assistant" and not m.text.strip() and not m.tool_uses
+        for m in messages
     )
