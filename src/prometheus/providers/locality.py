@@ -33,29 +33,43 @@ def host_of(url: str | None) -> str:
         return ""
 
 
+#: IPv6 ranges that carry an IPv4 address to wherever it is (6to4, Teredo, local-use NAT64): never a home address.
+#: Listed here because which of them ``ipaddress`` calls private differs between Python releases.
+_NOT_HOME_V6 = tuple(ipaddress.IPv6Network(net) for net in ("2002::/16", "2001::/32", "64:ff9b:1::/48"))
+
+
+def _numeric_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The IP address *host* stands for, in any form a connection reads (``127.0.0.1``, ``127.1``, ``2130706433``,
+    ``0x7f000001``, ``::1``), or None for a name."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
+
+
 def is_home_address(url: str | None) -> bool:
     """True when *url* names this computer, a private or tailnet address, or a name only a home network has.
 
-    Judged as written: nothing is looked up. An empty address, or any other name, is not a home address.
+    Judged as written: nothing is looked up. A numeric address is judged by the address it stands for, however it is
+    written (``2130706433`` is 127.0.0.1). An empty address, or any other name, is not a home address.
     """
     host = host_of(url)
     if not host:
         return False
+    address = _numeric_address(host)
+    if address is not None:
+        if isinstance(address, ipaddress.IPv6Address) and any(address in net for net in _NOT_HOME_V6):
+            return False
+        # ``is_private_or_local_host`` is there to refuse, so it answers True when unsure. Here True grants something:
+        # it is asked only about an address, and never about one the whole internet can reach.
+        return not address.is_global and is_private_or_local_host(str(address))
     if "." not in host and ":" not in host:
         return True
-    if host.endswith(_HOME_SUFFIXES + _LOCAL_SUFFIXES):
-        return True
-    # ``is_private_or_local_host`` is there to refuse, so it answers True when unsure. Here True grants something:
-    # it is asked only about an address, and never about one the whole internet can reach.
-    try:
-        return not ipaddress.ip_address(host).is_global and is_private_or_local_host(host)
-    except ValueError:
-        pass
-    try:
-        # 127.1, 0x7f.1: older ways to write an IPv4 address.
-        return is_private_or_local_host(socket.inet_ntoa(socket.inet_aton(host)))
-    except (OSError, ValueError):
-        return False
+    return host.endswith(_HOME_SUFFIXES + _LOCAL_SUFFIXES)
 
 
 def is_local_provider(provider_name: str | None, address: str | None = None) -> bool:
