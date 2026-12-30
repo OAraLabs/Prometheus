@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import httpx
 
+from prometheus.engine.cut_calls import call_target
 from prometheus.engine.messages import (
     ConversationMessage,
     ImageBlock,
@@ -425,6 +426,7 @@ class AnthropicProvider(ModelProvider):
         # Build final ConversationMessage from collected blocks
         msg_content: list[Any] = []
         unreadable: list[str] = []
+        unreadable_targets: dict[str, str] = {}
         last_tool_use = max(
             (i for i, b in enumerate(content_blocks) if b.get("type") == "tool_use"), default=-1)
         for position, block in enumerate(content_blocks):
@@ -484,6 +486,9 @@ class AnthropicProvider(ModelProvider):
                     and stop_reason in OUTPUT_LIMIT_STOPS and not block.get("input")
                 ):
                     unreadable.append(tool_use_id)
+                    target = call_target(partial)
+                    if target:
+                        unreadable_targets[tool_use_id] = target
                 msg_content.append(
                     ToolUseBlock(
                         id=tool_use_id,
@@ -504,6 +509,7 @@ class AnthropicProvider(ModelProvider):
             stop_reason=stop_reason,
             served_model=served_model,
             unreadable_tool_calls=tuple(unreadable),
+            unreadable_targets=unreadable_targets,
         )
 
 

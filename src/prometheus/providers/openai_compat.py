@@ -36,6 +36,7 @@ from prometheus.providers.stub import (
     _build_openai_messages,
     _parse_assistant_message,
     _unreadable_call_ids,
+    _unreadable_targets,
 )
 
 log = logging.getLogger(__name__)
@@ -481,7 +482,7 @@ class OpenAICompatProvider(ModelProvider):
                         cached_input, cache_write = _parse_cache_usage(u)
 
                     for choice in chunk.get("choices", []):
-                        if choice.get("finish_reason") and accumulated_tool_calls:
+                        if choice.get("finish_reason") and finish_reason is None and accumulated_tool_calls:
                             _last = accumulated_tool_calls[max(accumulated_tool_calls)]
                             call_before_finish = (str(_last["id"]), _last["function"]["arguments"])
                         finish_reason = choice.get("finish_reason") or finish_reason
@@ -553,5 +554,6 @@ class OpenAICompatProvider(ModelProvider):
             stop_reason=finish_reason,
             dropped_malformed=dropped_malformed,
             unreadable_tool_calls=unreadable,
+            unreadable_targets=_unreadable_targets(final_choice, unreadable),
             served_model=served_model,
         )

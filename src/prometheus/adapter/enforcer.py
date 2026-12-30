@@ -457,10 +457,11 @@ def _xml_tool_call_spans(
 
 # How a JSON call starts, as ``_try_parse_tool_call`` names it. The name must be
 # complete: a reply cut inside the name does not say which tool it meant.
-_JSON_CALL_START_RE = re.compile(
-    r'\{\s*"(?:name|function|tool_name|tool)"\s*:\s*"([A-Za-z0-9_.\-]+)"'
+_CALL_START_RE = re.compile(
+    r"(?P<envelope><tool_call>)"
+    r"|<function=(?P<xml>[A-Za-z0-9_.\-]+)>"
+    r'|\{\s*"(?:name|function|tool_name|tool)"\s*:\s*"(?P<json>[A-Za-z0-9_.\-]+)"'
 )
-_XML_ENVELOPE_OPEN = "<tool_call>"
 _OPEN_FENCE_RE = re.compile(r"```\w*\s*\Z")
 
 
@@ -470,50 +471,46 @@ def find_unfinished_call(text: str, tool_registry: Any = None) -> tuple[int, str
     For a reply the output limit cut. The readers above forgive a missing
     closing tag, which there means a value cut anywhere: a ``write_file`` call
     in Qwen's XML ran with half a page. JSON they cannot read, so the call was
-    shown as the answer. None when every call is closed, or when the open one
-    names no tool this run has.
+    shown as the answer. Read left to right, and a closed call is stepped over
+    whole, so what its content looks like does not count. None when every call
+    is closed (a missing ``</tool_call>`` alone is no matter), or when the open
+    one names no tool this run has.
     """
-    found = _open_envelope(text) or _open_function(text) or _open_json(text)
-    if found is None:
-        return None
-    start, name = found
-    if tool_registry is not None and tool_registry.get(name) is None:
-        return None
-    fence = _OPEN_FENCE_RE.search(text[:start])
-    return (fence.start() if fence else start), name
+    position, envelope = 0, None
+    while (match := _CALL_START_RE.search(text, position)) is not None:
+        position = match.end()
+        if match["envelope"]:
+            envelope = match
+            continue
+        name = match["xml"] or match["json"]
+        if tool_registry is not None and tool_registry.get(name) is None:
+            continue
+        end = _xml_function_end(text, match.end()) if match["xml"] else _json_object_end(text, match.start())
+        if end is not None:
+            position, envelope = end, None
+            continue
+        start = match.start()
+        if envelope is not None and _XML_ENVELOPE_CLOSE not in text[envelope.end():start]:
+            start = envelope.start()
+        fence = _OPEN_FENCE_RE.search(text[:start])
+        return (fence.start() if fence else start), name
+    return None
 
 
-def _open_envelope(text: str) -> tuple[int, str] | None:
-    pos = text.find(_XML_ENVELOPE_OPEN)
-    while pos != -1:
-        body = pos + len(_XML_ENVELOPE_OPEN)
-        close = text.find(_XML_ENVELOPE_CLOSE, body)
+def _xml_function_end(text: str, position: int) -> int | None:
+    """The offset after the ``</function>`` that closes a call whose opening tag ends at
+    ``position``, or None. One inside a parameter that is still open is that value's text."""
+    while True:
+        close = text.find(_XML_FUNCTION_CLOSE, position)
         if close == -1:
-            # Only the envelope's own tag can be missing: the call inside may be whole.
-            inside = _open_function(text[body:]) or _open_json(text[body:])
-            return (pos, inside[1]) if inside else None
-        pos = text.find(_XML_ENVELOPE_OPEN, close)
-    return None
-
-
-def _open_function(text: str) -> tuple[int, str] | None:
-    match = _XML_FUNCTION_RE.search(text)
-    while match:
-        close = text.find(_XML_FUNCTION_CLOSE, match.end())
-        if close == -1:
-            return match.start(), match.group(1)
-        match = _XML_FUNCTION_RE.search(text, close)
-    return None
-
-
-def _open_json(text: str) -> tuple[int, str] | None:
-    match = _JSON_CALL_START_RE.search(text)
-    while match:
-        end = _json_object_end(text, match.start())
-        if end is None:
-            return match.start(), match.group(1)
-        match = _JSON_CALL_START_RE.search(text, end)
-    return None
+            return None
+        parameter = _XML_PARAMETER_RE.search(text, position, close)
+        if parameter is None:
+            return close + len(_XML_FUNCTION_CLOSE)
+        value_end = text.find(_XML_PARAMETER_CLOSE, parameter.end())
+        if value_end == -1:
+            return None
+        position = value_end + len(_XML_PARAMETER_CLOSE)
 
 
 def _json_object_end(text: str, start: int) -> int | None:

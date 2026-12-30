@@ -6,6 +6,8 @@
   `max_output_tokens` and a route's `max_tokens` are as before.
 - Agent: when a reply is cut off at the output limit while it writes a tool call, you now see that. The turn used to end
   as if it had finished, with the model's own "done" or with half a call shown as the answer. The model is still asked to
-  send the call in smaller pieces first; the note appears when nothing made up for it.
-- Agent: a tool call that was cut off no longer runs with half its content. Two kinds did, so a file could be written
-  half and reported as done: calls in Qwen's XML style, and calls whose JSON the server had completed itself.
+  send the call in smaller pieces first; the note appears when nothing made up for it. The `/v1` API answers such a turn
+  with `finish_reason: length`.
+- Agent: two kinds of cut-off tool call ran with half their content, so a file could be written half and reported as
+  done: calls in Qwen's XML style, and calls whose JSON the server had completed itself. They are now recognised and not
+  run.

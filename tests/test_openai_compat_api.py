@@ -30,8 +30,9 @@ TOKEN = "compat-test-token"
 class _Scripted(ModelProvider):
     """Answers with one text turn; records every request it saw."""
 
-    def __init__(self, reply: str = "hello from the loop") -> None:
+    def __init__(self, reply: str = "hello from the loop", stop_reason: str = "stop") -> None:
         self.reply = reply
+        self.stop_reason = stop_reason
         self.requests: list = []
 
     async def stream_message(self, request):  # noqa: ANN001
@@ -39,7 +40,7 @@ class _Scripted(ModelProvider):
         yield ApiMessageCompleteEvent(
             message=ConversationMessage(role="assistant", content=[TextBlock(text=self.reply)]),
             usage=UsageSnapshot(input_tokens=7, output_tokens=3),
-            stop_reason="stop",
+            stop_reason=self.stop_reason,
         )
 
 
@@ -153,6 +154,17 @@ class TestChatCompletions:
         assert text == "streamed reply"
         assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
         assert chunks[-1]["usage"]["total_tokens"] == 10
+
+    @pytest.mark.parametrize("stop_reason", ["stop", "length"])
+    def test_a_reply_cut_at_the_output_limit_says_length(self, stop_reason) -> None:
+        client, _ = _rig(_Scripted("half an ans", stop_reason))
+        body = {"model": "local", "messages": [{"role": "user", "content": "hi"}]}
+        whole = client.post("/v1/chat/completions", headers=_auth(), json=body).json()["choices"][0]
+        assert whole["finish_reason"] == stop_reason
+        assert ("cut off at the output limit" in whole["message"]["content"]) is (stop_reason == "length")
+        chunks = _sse(client.post("/v1/chat/completions", headers=_auth(), json={**body, "stream": True}).text)
+        ends = [c["choices"][0]["finish_reason"] for c in chunks if isinstance(c, dict)]
+        assert [e for e in ends if e] == [stop_reason]
 
     def test_each_call_is_its_own_session(self) -> None:
         """Stateless like OpenAI: two calls, two sessions, nothing shared."""

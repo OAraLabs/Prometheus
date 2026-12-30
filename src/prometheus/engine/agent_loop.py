@@ -2106,6 +2106,33 @@ class _ContextOverflowEvent:
     info: dict
 
 
+async def _smaller_reply_if_refused(
+    start: Callable[[], AsyncIterator], ask_for_less: Callable[[], bool],
+) -> AsyncIterator:
+    """Stream a round; when the server refuses its request (400), try once with less reply room.
+
+    A server can refuse a prompt and ``max_tokens`` that together pass its window
+    (vLLM 0.11 does). ``fit_to_window`` allows for an estimate that reads low, but
+    a prompt can still be denser than it allows, and asking for the higher cap
+    must not lose a turn that the old one served. *ask_for_less* answers whether
+    this round asked for more than that, and makes the next request ask for less.
+    """
+    emitted = False
+    try:
+        async for event in start():
+            emitted = True
+            yield event
+        return
+    except Exception as exc:
+        from prometheus.api.turn_errors import classify_turn_error
+
+        if emitted or classify_turn_error(exc).get("status") != 400 or not ask_for_less():
+            raise
+        log.warning("the server refused a request with the higher output cap; asking for less")
+    async for event in start():
+        yield event
+
+
 async def _overflow_guard(stream: AsyncIterator) -> AsyncIterator:
     """Pass a round's stream through; turn an over-window refusal into an event.
 
@@ -2536,13 +2563,15 @@ async def _run_loop(
     empty_retried = False
     pending_empty_nudge = False
     empty_was_cut = False  # the output limit ended that empty reply
-    # Calls the output limit cut, which never ran: tool name -> that limit. One
-    # leaves when the same tool succeeds ("" is a call the server kept back, its
-    # tool unknown: any success clears it). What is left when the turn ends is
-    # told to the person: the model was told, and may still say it is done.
-    # ``cut_worked_around``: another tool changed something since.
-    cut_calls: dict[str, int] = {}
-    cut_worked_around = False
+    # Calls the output limit cut, which never ran. What nothing makes good by the
+    # end of the turn is told to the person: the model was told, and may still
+    # say it is done (engine/cut_calls.py).
+    from prometheus.engine.cut_calls import CutCalls, call_target
+
+    cut_calls = CutCalls()
+    # The server refused a request that asked for the higher cap: the rest of the
+    # run asks for what it always asked for (_smaller_reply_if_refused).
+    reply_room_refused = False
     # Degenerate-output guard (#772): a dropped round is retried ONCE; a second
     # consecutive drop ends the turn. Reset by a clean round, so one recovery
     # does not use up the guard for the rest of a long turn. The retry's nudge
@@ -2906,6 +2935,7 @@ async def _run_loop(
         # the reply, and the max_tokens its request carried (set by
         # _build_request; a list because that closure rebinds it). Never run.
         unreadable_calls: frozenset[str] = frozenset()
+        cut_targets: dict[str, str] = {}  # unreadable call id -> the file it was for
         round_stop_reason: str | None = None
         round_max_tokens: list[int] = [context.max_tokens]
         round_streamed = False  # some of this round's text went out as deltas
@@ -3154,7 +3184,9 @@ async def _run_loop(
             # cap follows the model the same way, and the one sent is kept for the round.
             round_max_tokens[0] = _output_cap(context, _model)
             _planned = _planned_output(context, _model)
-            if round_max_tokens[0] > _planned:
+            if reply_room_refused:
+                round_max_tokens[0] = min(round_max_tokens[0], _planned)
+            elif round_max_tokens[0] > _planned:
                 from prometheus.providers.output_caps import fit_to_window
 
                 _ratio_for = getattr(context.compactor, "calibration_for", None)
@@ -3371,21 +3403,32 @@ async def _run_loop(
             if turn_record is not None:
                 turn_record.stop(_StopReason.PROVIDER_ERROR)
 
+        def _start_round() -> AsyncIterator:
+            return stream_round_with_fallback(
+                envelope=loop_envelope,
+                provider=context.provider,
+                model=context.model,
+                build_request=_build_request,
+                target=context.fallback,
+                enabled=context.fallback is not None,
+                window_for=_window_for,
+                estimate_tokens=_estimate_tokens,
+                on_degrade=_on_degrade,
+                operation="loop_round",
+                round_index=turn,
+                session_id=rec_sid,
+            )
+
+        def _ask_for_less() -> bool:
+            nonlocal reply_room_refused
+            if reply_room_refused or round_max_tokens[0] <= _planned_output(context, context.model):
+                return False
+            reply_room_refused = True
+            return True
+
         overflow_info: dict | None = None
-        async for event in _on_stream_error(_overflow_guard(stream_round_with_fallback(
-            envelope=loop_envelope,
-            provider=context.provider,
-            model=context.model,
-            build_request=_build_request,
-            target=context.fallback,
-            enabled=context.fallback is not None,
-            window_for=_window_for,
-            estimate_tokens=_estimate_tokens,
-            on_degrade=_on_degrade,
-            operation="loop_round",
-            round_index=turn,
-            session_id=rec_sid,
-        )), _v2_provider_error):
+        async for event in _on_stream_error(_overflow_guard(
+            _smaller_reply_if_refused(_start_round, _ask_for_less)), _v2_provider_error):
             if isinstance(event, _ContextOverflowEvent):
                 # The last event of the round: the guard yields it and ends.
                 overflow_info = event.info
@@ -3421,6 +3464,7 @@ async def _run_loop(
                 # getattr for providers predating the field.
                 dropped_malformed = getattr(event, "dropped_malformed", 0)
                 unreadable_calls = frozenset(getattr(event, "unreadable_tool_calls", ()))
+                cut_targets = dict(getattr(event, "unreadable_targets", None) or {})
                 round_stop_reason = event.stop_reason
                 # Per-TURN, never stored on the shared LoopContext: concurrent
                 # turns would cross-talk (the per-message `mode` precedent).
@@ -3641,6 +3685,9 @@ async def _run_loop(
                 # not run, and the model is told why.
                 _cut_call = ToolUseBlock(name=_unfinished[1], input={})
                 extracted.append(_cut_call)
+                _cut_target = call_target(final_message.text[_unfinished[0]:])
+                if _cut_target:
+                    cut_targets[_cut_call.id] = _cut_target
                 unreadable_calls = unreadable_calls | {_cut_call.id}
             if extracted:
                 from prometheus.engine.messages import TextBlock
@@ -3796,11 +3843,11 @@ async def _run_loop(
             if not empty_retried:
                 empty_retried = True
                 empty_was_cut = _reply_cut
-                if _reply_cut and not _thinking.strip() and tools_enabled and tool_schema:
-                    # A whole reply's worth of tokens and nothing of it on the
-                    # wire: the server kept a call back. Which tool is unknown.
-                    cut_calls[""] = round_max_tokens[0]
-                    cut_worked_around = False
+                # Own servers only: many clouds think without sending it, and
+                # that alone empties a cut reply.
+                if (_reply_cut and not _thinking.strip() and tools_enabled and tool_schema
+                        and not degrade_notice_this_turn and _is_own_server(context.provider)):
+                    cut_calls.empty_reply(round_max_tokens[0])
                 pending_empty_nudge = True  # rides the retry REQUEST only (above)
                 _log_iteration(
                     context, _IterationReason.EMPTY_RESPONSE, turn, tool_iteration
@@ -3901,11 +3948,10 @@ async def _run_loop(
             # surface that got no delta shows the whole final message). Only the
             # server's own word counts for a reply without a call: a token count
             # can include thinking the cap leaves out.
-            _cut_notice = None
+            _cut_notice = ""
             if not final_message.tool_uses:
-                _cut_notice = _output_limit_notice(
-                    cut_calls,
-                    round_max_tokens[0] if round_stop_reason in OUTPUT_LIMIT_STOPS else None,
+                _cut_notice = cut_calls.notice(
+                    reply_limit=round_max_tokens[0] if round_stop_reason in OUTPUT_LIMIT_STOPS else None,
                     tools_offered=bool(tools_enabled and tool_schema),
                 )
             if _cut_notice:
@@ -3915,7 +3961,7 @@ async def _run_loop(
                     update={"content": [*final_message.content, TextBlock(text=_cut_notice)]})
                 if round_streamed:
                     yield AssistantTextDelta(text=_cut_notice), None
-                if round_stop_reason in OUTPUT_LIMIT_STOPS or not cut_worked_around:
+                if round_stop_reason in OUTPUT_LIMIT_STOPS or cut_calls.unanswered:
                     _cut_stop = _StopReason.OUTPUT_LIMIT
             messages.append(final_message)
             # What the server said it ran, else the fallback that took the round, else the
@@ -3979,7 +4025,7 @@ async def _run_loop(
                 )
                 error_msg = _make_assistant_msg(
                     f"Circuit breaker tripped: {trip_reason}. "
-                    f"The model cannot produce valid tool calls for this request."
+                    f"The model cannot produce valid tool calls for this request." + cut_calls.notice()
                 )
                 messages.append(error_msg)
                 if turn_record is not None:
@@ -4062,7 +4108,7 @@ async def _run_loop(
             messages.append(_unanswered_tool_results(tool_calls))
             error_msg = _make_assistant_msg(
                 f"Tool iteration limit reached ({tool_iteration}/{effective_iter_limit}). "
-                f"Stopping to prevent runaway loops."
+                f"Stopping to prevent runaway loops." + cut_calls.notice()
             )
             messages.append(error_msg)
             if turn_record is not None:
@@ -4163,17 +4209,13 @@ async def _run_loop(
                 failed_call_signatures[_sig] = failed_call_signatures.get(_sig, 0) + 1
             else:
                 failed_call_signatures.pop(_sig, None)
-                cut_calls.pop(_tc.name, None)
-                cut_calls.pop("", None)
-                if cut_calls and not _is_read_only_tool(context, _tc.name):
-                    cut_worked_around = True
+                cut_calls.succeeded(_tc.name, _tc.input, read_only=_is_read_only_tool(context, _tc.name))
         if _reply_cut:
-            # After the successes above: a whole call beside a cut one of the
-            # same tool does not make the cut one good.
+            # After the successes above: a whole call beside a cut one does not
+            # make the cut one good.
             for _tc in tool_calls:
                 if _tc.id in unreadable_calls:
-                    cut_calls[_tc.name] = round_max_tokens[0]
-                    cut_worked_around = False
+                    cut_calls.cut(_tc.name, cut_targets.get(_tc.id), round_max_tokens[0])
 
         # LONGHAUL-1: feed the progress detector BEFORE _apply_cross_result_budget
         # crops anything -- truncation can make two different results identical
@@ -4354,7 +4396,7 @@ async def _run_loop(
                     f"parts, or raise max_output_tokens for this model."
                     if _only_cut else
                     f"Circuit breaker tripped: {trip_msg}. "
-                    f"The model cannot produce valid tool calls for this request."
+                    f"The model cannot produce valid tool calls for this request." + cut_calls.notice()
                 )
                 messages.append(error_msg)
                 if turn_record is not None:
@@ -4432,7 +4474,7 @@ async def _run_loop(
                 except Exception:
                     # Telemetry must never be why a halt fails to happen.
                     log.debug("repeat_detector: record_run failed", exc_info=True)
-            error_msg = _make_assistant_msg(_repeat_trip_text(repeat_trip))
+            error_msg = _make_assistant_msg(_repeat_trip_text(repeat_trip) + cut_calls.notice())
             messages.append(error_msg)
             if turn_record is not None:
                 turn_record.stop(_StopReason.REPEAT_DETECTOR)
@@ -4537,7 +4579,7 @@ async def _run_loop(
                         log.debug("divergence halt: record_run failed", exc_info=True)
                 _halt_msg = _make_assistant_msg(_divergence_halt_text(
                     consecutive_divergence_repetition,
-                ))
+                ) + cut_calls.notice())
                 messages.append(_halt_msg)
                 if turn_record is not None:
                     turn_record.stop(_StopReason.DIVERGENCE_HALT)
@@ -4552,7 +4594,7 @@ async def _run_loop(
     # run_async a COPY can still save it. Callers keep and persist the turn; a
     # generic ``except Exception`` would roll it back as if it had failed.
     _answer_unanswered_tool_uses(messages)
-    notice = _round_cap_notice(context.max_turns)
+    notice = _round_cap_notice(context.max_turns) + cut_calls.notice()
     messages.append(_make_assistant_msg(notice))
     if turn_record is not None:
         turn_record.stop(_StopReason.MAX_TURNS)
@@ -4998,25 +5040,10 @@ _CUT_EMPTY_NUDGE = (
 )
 
 
-def _output_limit_notice(cut_calls: dict[str, int], reply_limit: int | None, *, tools_offered: bool) -> str | None:
-    """What the person reads when a turn ends on something the output limit cut, or None.
-
-    *cut_calls* are the calls cut earlier in the turn that no later call made
-    good. *reply_limit* is the limit that cut the last reply itself. Such a
-    reply may have been writing a call its server kept back (nothing on the
-    wire says so), so when tools were offered it says what did not happen.
-    """
-    parts = [
-        f"A {name or 'tool'} call was cut off at the output limit ({limit} tokens) and was not run."
-        for name, limit in cut_calls.items()
-    ]
-    if reply_limit is not None:
-        parts.append(f"This reply was cut off at the output limit ({reply_limit} tokens).")
-        if tools_offered:
-            parts.append("If it was about to write a file or use a tool, that did not happen.")
-    if not parts:
-        return None
-    return "\n\n⚠ " + " ".join(parts) + " Ask for it in smaller parts, or raise max_output_tokens for this model."
+def _is_own_server(provider: object) -> bool:
+    """Is *provider* an OpenAI-compatible server of the owner's (``OpenAICompatProvider.is_own_server``)?"""
+    own = getattr(provider, "is_own_server", None)
+    return callable(own) and own() is True
 
 
 def _is_read_only_tool(context: LoopContext, name: str) -> bool:

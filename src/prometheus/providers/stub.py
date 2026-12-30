@@ -323,6 +323,18 @@ def _unreadable_call_ids(choice: dict[str, Any], finish_reason: str | None) -> t
     return tuple(out)
 
 
+def _unreadable_targets(choice: dict[str, Any], unreadable: tuple[str, ...]) -> dict[str, str]:
+    """``ApiMessageCompleteEvent.unreadable_targets``: the file each *unreadable* call names."""
+    from prometheus.engine.cut_calls import call_target
+
+    found = {
+        str(tc.get("id", "")): call_target((tc.get("function") or {}).get("arguments"))
+        for tc in (choice.get("message") or {}).get("tool_calls") or []
+        if str(tc.get("id", "")) in unreadable
+    }
+    return {call_id: target for call_id, target in found.items() if target}
+
+
 class StubProvider(ModelProvider):
     """OpenAI-compatible provider for llama.cpp / Ollama.
 
@@ -469,6 +481,7 @@ class StubProvider(ModelProvider):
             final_choice, model=request.model
         )
 
+        unreadable = _unreadable_call_ids(final_choice, finish_reason)
         yield ApiMessageCompleteEvent(
             message=final_message,
             usage=UsageSnapshot(
@@ -477,5 +490,6 @@ class StubProvider(ModelProvider):
             ),
             stop_reason=finish_reason,
             dropped_malformed=dropped_malformed,
-            unreadable_tool_calls=_unreadable_call_ids(final_choice, finish_reason),
+            unreadable_tool_calls=unreadable,
+            unreadable_targets=_unreadable_targets(final_choice, unreadable),
         )

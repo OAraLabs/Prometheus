@@ -35,7 +35,7 @@ A coding run and a worker (`--worker`) make the test before they start, unless `
 
 ### How long a reply can be
 
-Each request says how many tokens the reply may use. On a vLLM, LM Studio or TensorFold server that reports its context window, that is up to 16,384 for a model Prometheus has no own figure for, but never more than a quarter of the window (8,192 on a 32k window), and less, down to 4,096, when a long conversation leaves less room. Without a reported window it is 4,096, as it is on llama.cpp and Ollama. Coding runs, and the terminal chat and workers on vLLM or LM Studio, don't read the window, so they stay at 4,096.
+Each request says how many tokens the reply may use. On a vLLM, LM Studio or TensorFold server that reports its context window, that is up to 16,384 for a model Prometheus has no own figure for, but never more than a quarter of the window (8,192 on a 32k window), and less when a long conversation leaves less room. Without a reported window, or when you set the model's `effective_limit` in `context.model_overrides`, it is 4,096, as it is on llama.cpp and Ollama. Coding runs, and the terminal chat and workers on vLLM or LM Studio, don't read the window, so they stay at 4,096.
 
 To set it yourself, for any model:
 
@@ -46,7 +46,7 @@ context:
       max_output_tokens: 16384
 ```
 
-When a reply reaches the limit in the middle of a tool call, the call is not run and the model is asked to send it in smaller pieces. If it doesn't, the turn ends with a ⚠ line that says what was cut off.
+When a reply reaches the limit in the middle of a tool call, the call is not run and the model is asked to send it in smaller pieces. If nothing makes up for it, the turn's last message says what was cut off.
 
 ### Multi-machine setups
 

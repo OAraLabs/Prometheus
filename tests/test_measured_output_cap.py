@@ -181,6 +181,61 @@ def test_what_the_session_measured_counts_when_it_is_worse(monkeypatch, reported
     assert _sent(monkeypatch, ctx) == pytest.approx(sent, abs=400)
 
 
+# ── a server that refuses prompt + max_tokens over its window ────────────────
+
+def _serve(monkeypatch, window: int | None, prompt: int, *, status: int = 400) -> list[int]:
+    """A server whose own count of the prompt is *prompt*; returns the max_tokens it was asked for."""
+    seen: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked = json.loads(request.content)["max_tokens"]
+        seen.append(asked)
+        if window is None or prompt + asked > window:
+            return httpx.Response(status, json={"error": {"message": "max_tokens is too large", "type": "x"}})
+        body = ('data: {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}\n\n'
+                "data: [DONE]\n\n")
+        return httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handler)}))
+    return seen
+
+
+def _run(context: LoopContext) -> str:
+    async def drain() -> str:
+        text = ""
+        async for event, _ in run_loop(context, [ConversationMessage.from_user_text("hi")]):
+            text = getattr(getattr(event, "message", None), "text", "") or text
+        return text
+
+    return asyncio.run(drain())
+
+
+@pytest.mark.parametrize("window,prompt,first", [(32768, 26_000, 8192), (65536, 52_000, 16384),
+                                                 (131072, 118_000, 16384)])
+def test_a_prompt_denser_than_the_estimate_is_still_served(monkeypatch, window, prompt, first):
+    """2.4 characters a token: the estimate is far short, the higher cap does not fit, the old one does."""
+    seen = _serve(monkeypatch, window, prompt)
+    assert _run(_context(window, system_prompt="x" * int(prompt * 2.4))) == "ok"
+    assert seen[0] > 4096 and seen[1:] == [4096], (first, seen)
+
+
+def test_a_refusal_for_another_reason_is_asked_once_more_and_then_raised(monkeypatch):
+    seen = _serve(monkeypatch, None, 0)
+    with pytest.raises(httpx.HTTPStatusError):
+        _run(_context(131072))
+    assert seen == [16384, 4096]
+
+
+@pytest.mark.parametrize("window,status", [(None, 400), (131072, 401)])
+def test_no_second_request_without_the_higher_cap_or_for_another_status(monkeypatch, window, status):
+    seen = _serve(monkeypatch, None, 0, status=status)
+    with pytest.raises(httpx.HTTPStatusError):
+        _run(_context(window))
+    assert len(seen) == 1
+
+
 # ── what /context reports ────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("provider,room", [("vllm", 16384), ("lm_studio", 16384), ("llama_cpp", 4096),

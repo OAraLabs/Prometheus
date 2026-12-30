@@ -234,6 +234,8 @@ def register_openai_routes(
         # The model that ANSWERED, in the `prometheus` object: `model` stays the key the client
         # asked for, which an OpenAI client matches on. A fallback makes the two differ.
         answered: dict[str, str] = {}
+        # OpenAI's word for how the reply ended: "length" when the output limit cut it.
+        ended = {"finish_reason": "stop"}
 
         async def events() -> AsyncIterator[tuple[str, dict[str, int]]]:
             """Yield ("delta", text) as the reply grows; the final item is
@@ -258,6 +260,7 @@ def register_openai_routes(
                             if full.startswith(round_acc) and len(full) > len(round_acc):
                                 yield ("delta", {"text": full[len(round_acc):]})
                             round_acc = ""
+                            ended["finish_reason"] = "length" if event.stop_reason == "output_limit" else "stop"
                             if event.served_model:
                                 answered["served_by"] = event.served_model
                             if event.usage is not None:
@@ -292,7 +295,7 @@ def register_openai_routes(
                 "choices": [{
                     "index": 0,
                     "message": {"role": "assistant", "content": text},
-                    "finish_reason": "stop",
+                    "finish_reason": ended["finish_reason"],
                 }],
                 "usage": usage,
                 "prometheus": {"session_id": session_id, "mode": mode, **answered},
@@ -319,7 +322,7 @@ def register_openai_routes(
                     if kind == "delta":
                         yield chunk({"content": payload["text"]})
                     else:
-                        yield chunk({}, finish="stop", usage=payload)
+                        yield chunk({}, finish=ended["finish_reason"], usage=payload)
             except Exception as exc:
                 err = classify_turn_error(exc)
                 logger.error("openai-compat stream failed (%s): %s", session_id, err.get("message"), exc_info=True)

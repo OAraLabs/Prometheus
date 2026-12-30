@@ -267,8 +267,8 @@ def fit_to_window(cap: int, *, floor: int, window: int, prompt_estimate: int, ra
 
     A server can refuse a request whose prompt and ``max_tokens`` together pass
     its window (vLLM 0.11 does), and that loses the turn. *floor* is what the
-    request asked for before the higher cap, so no request that fitted then
-    fails now. *ratio* is what this session's estimates have been off by; at
+    request asked for before the higher cap. A prompt denser than the margin
+    can still be refused; the loop then asks again for *floor*. *ratio* is what this session's estimates have been off by; at
     least :data:`ESTIMATE_MARGIN` is assumed.
     """
     left = window - int(prompt_estimate * max(ratio, ESTIMATE_MARGIN))

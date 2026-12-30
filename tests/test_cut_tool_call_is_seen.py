@@ -18,9 +18,10 @@ import pytest
 from pydantic import BaseModel
 
 from prometheus.adapter import ModelAdapter, enforcer
-from prometheus.engine.agent_loop import LoopContext, run_loop
+from prometheus.engine.agent_loop import LoopContext, MaxTurnsExhausted, run_loop
 from prometheus.engine.messages import ConversationMessage, ToolResultBlock
 from prometheus.engine.stream_events import AssistantTextDelta, AssistantTurnComplete
+from prometheus.providers.base import ApiTextDeltaEvent
 from prometheus.providers.openai_compat import OpenAICompatProvider
 from prometheus.providers.output_caps import OutputCaps
 from prometheus.tools.base import BaseTool, ToolRegistry, ToolResult
@@ -94,7 +95,7 @@ CUT = {
 
 class _Turn:
     def __init__(self, monkeypatch, bodies: list[str], *, tier: str = "light", provider_name: str = "vllm",
-                 tools: bool = True) -> None:
+                 tools: bool = True, **limits) -> None:
         self.requests: list[dict] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -113,7 +114,7 @@ class _Turn:
             provider=OpenAICompatProvider(base_url="http://127.0.0.1:9/v1", api_key="x", model="m",
                                           provider_name=provider_name),
             model="m", system_prompt="You are a test.", max_tokens=LIMIT, tool_registry=registry,
-            output_caps=OutputCaps(), adapter=ModelAdapter(tier=tier))
+            output_caps=OutputCaps(), adapter=ModelAdapter(tier=tier), **limits)
         self.messages = [ConversationMessage.from_user_text("write a page")]
         self.ends: list[AssistantTurnComplete] = []
         self.streamed = ""
@@ -125,7 +126,11 @@ class _Turn:
                 elif isinstance(event, AssistantTurnComplete):
                     self.ends.append(event)
 
-        asyncio.run(drain())
+        self.stopped: MaxTurnsExhausted | None = None
+        try:
+            asyncio.run(drain())
+        except MaxTurnsExhausted as exc:
+            self.stopped = exc
 
     @property
     def last(self) -> AssistantTurnComplete:
@@ -143,7 +148,7 @@ def test_a_cut_call_does_not_run_and_the_person_is_told(monkeypatch, shape, tier
     turn = _Turn(monkeypatch, [CUT[shape], DONE], tier=tier)
     assert turn.write.ran == [], "half a file must not be written"
     assert "cut off" in turn.results()[0] and "smaller" in turn.results()[0], "the model is told"
-    notice = f"A write_file call was cut off at the output limit ({LIMIT} tokens) and was not run."
+    notice = f"A write_file call for a.html was cut off at the output limit ({LIMIT} tokens) and was not run."
     assert turn.last.stop_reason == "output_limit"
     assert notice in turn.last.message.text, "Telegram, Slack and history show the final message"
     assert notice in turn.streamed, "Beacon and the terminal show what was streamed"
@@ -184,11 +189,27 @@ def test_without_tools_the_notice_does_not_mention_them(monkeypatch):
     assert "This reply was cut off" in turn.last.message.text and "tool" not in turn.last.message.text
 
 
-def test_a_reply_kept_back_whole_is_a_cut_call(monkeypatch):
-    turn = _Turn(monkeypatch, [_reply(finish="length", tokens=LIMIT), DONE])
+EMPTY = _reply(finish="length", tokens=LIMIT)
+
+
+def test_a_cut_reply_with_nothing_in_it_is_told_for_what_it_is(monkeypatch):
+    """The server kept a call back, or hid its thinking: the note claims neither, and the turn is not marked."""
+    turn = _Turn(monkeypatch, [EMPTY, DONE])
     assert "reached the output limit" in turn.requests[1]["messages"][0]["content"]
-    assert turn.last.stop_reason == "output_limit"
-    assert "A tool call was cut off" in turn.last.message.text
+    assert turn.last.stop_reason is None
+    assert f"An earlier reply reached the output limit ({LIMIT} tokens) before any of it" in turn.last.message.text
+    assert "call was cut" not in turn.last.message.text
+
+
+def test_a_call_that_works_afterwards_settles_an_empty_reply(monkeypatch):
+    turn = _Turn(monkeypatch, [EMPTY, _reply(_call(WHOLE), finish="tool_calls"), DONE])
+    assert (turn.last.stop_reason, turn.last.message.text) == (None, "All done, the page is written.")
+
+
+@pytest.mark.parametrize("provider_name", ["openai", "gemini", "openrouter", "qwen"])
+def test_a_cloud_that_hides_its_thinking_leaves_no_note(monkeypatch, provider_name):
+    turn = _Turn(monkeypatch, [EMPTY, _reply(_text("Paris."))], tier="off", provider_name=provider_name)
+    assert (turn.last.stop_reason, turn.last.message.text) == (None, "Paris.")
 
 
 def test_thinking_that_used_the_whole_reply_is_not_a_cut_call(monkeypatch):
@@ -211,10 +232,74 @@ def test_reading_afterwards_makes_nothing_good(monkeypatch):
     assert turn.last.stop_reason == "output_limit"
 
 
+def _write(path: str) -> str:
+    return _reply(_call(json.dumps({"path": path, "content": "x"})), finish="tool_calls")
+
+
+@pytest.mark.parametrize("shape", list(CUT))
+def test_writing_another_file_does_not_make_it_good(monkeypatch, shape):
+    turn = _Turn(monkeypatch, [CUT[shape], _write("style.css"), DONE])
+    assert turn.last.stop_reason == "output_limit"
+    assert "A write_file call for a.html was cut off" in turn.last.message.text
+
+
+@pytest.mark.parametrize("path", ["a.html", "./a.html", "/work/a.html"])
+def test_the_same_file_by_another_spelling_makes_it_good(monkeypatch, path):
+    turn = _Turn(monkeypatch, [CUT["partial JSON"], _write(path), DONE])
+    assert (turn.last.stop_reason, turn.last.message.text) == (None, "All done, the page is written.")
+
+
+def test_a_call_that_names_no_file_is_told_but_the_turn_is_not_marked(monkeypatch):
+    """A cut bash call and a later `ls`: whether that did the work cannot be known."""
+    cut = _reply(_call('{"content": "cat > a.html <<EOF', "bash"), finish="length", tokens=LIMIT)
+    turn = _Turn(monkeypatch, [cut, _reply(_call('{"content": "ls"}', "bash"), finish="tool_calls"), DONE])
+    assert turn.last.stop_reason is None
+    assert "A bash call was cut off" in turn.last.message.text and "check the result" in turn.last.message.text
+
+
+def test_the_turns_other_endings_say_it_too(monkeypatch):
+    capped = _Turn(monkeypatch, [CUT["partial JSON"], _write("style.css")], max_turns=2)
+    assert capped.stopped is not None
+    assert "A write_file call for a.html was cut off" in capped.messages[-1].text
+
+
+def test_the_tool_limit_ending_says_it_too(monkeypatch):
+    limited = _Turn(monkeypatch, [CUT["partial JSON"], _write("style.css")], max_tool_iterations=1)
+    assert limited.last.stop_reason == "max_iterations_hit"
+    assert "A write_file call for a.html was cut off" in limited.last.message.text
+
+
+def test_a_reply_that_was_not_streamed_is_not_streamed_a_notice(monkeypatch):
+    """A surface that got no delta shows the final message whole; a lone notice would replace it."""
+    real = OpenAICompatProvider.stream_message
+
+    async def silent(self, request):  # noqa: ANN001
+        async for event in real(self, request):
+            if not isinstance(event, ApiTextDeltaEvent):
+                yield event
+
+    monkeypatch.setattr(OpenAICompatProvider, "stream_message", silent)
+    turn = _Turn(monkeypatch, [CUT["partial JSON"], DONE])
+    assert turn.streamed == "" and "was cut off" in turn.last.message.text
+
+
+def test_the_turns_record_carries_the_reason(monkeypatch, tmp_path):
+    from prometheus.engine import agent_loop
+    from prometheus.telemetry.tracker import ToolCallTelemetry
+
+    stops: list[str] = []
+    real = agent_loop._TurnRecord.stop
+    monkeypatch.setattr(agent_loop._TurnRecord, "stop",
+                        lambda self, reason, *a, **k: (stops.append(reason), real(self, reason, *a, **k))[1])
+    _Turn(monkeypatch, [CUT["partial JSON"], DONE], telemetry=ToolCallTelemetry(db_path=tmp_path / "t.db"))
+    assert stops == ["output_limit"]
+
+
 def test_another_tool_may_have_done_it_so_the_turn_is_not_marked_but_the_person_is_told(monkeypatch):
     turn = _Turn(monkeypatch, [CUT["partial JSON"], _reply(_call("{}", "bash"), finish="tool_calls"), DONE])
     assert turn.last.stop_reason is None
-    assert "A write_file call was cut off" in turn.last.message.text
+    assert "A write_file call for a.html was cut off" in turn.last.message.text
+    assert "check the result" in turn.last.message.text
 
 
 @pytest.mark.parametrize("bodies", [
@@ -249,6 +334,20 @@ def test_a_call_that_was_whole_before_the_limit_runs(monkeypatch):
     assert turn.write.ran == ["<html></html>"]
 
 
+def test_content_that_looks_like_a_closing_tag_does_not_close_the_call(monkeypatch):
+    about_calls = XML_CUT + " a call ends with </function>, and then"
+    turn = _Turn(monkeypatch, [_reply(_text(about_calls), finish="length", tokens=LIMIT), DONE])
+    assert turn.write.ran == [] and turn.last.stop_reason == "output_limit"
+
+
+def test_a_second_finishing_chunk_does_not_hide_the_cut(monkeypatch):
+    cut = _reply(_call(HALF), {}, finish="length", tokens=LIMIT, last=_more('"}'))
+    again = 'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}\n\n'
+    turn = _Turn(monkeypatch, [cut.replace('data: {"choices": [], "usage"', again + 'data: {"choices": [], "usage"'),
+                               DONE])
+    assert turn.write.ran == [] and turn.last.stop_reason == "output_limit"
+
+
 def test_a_cloud_count_over_the_limit_is_not_a_cut(monkeypatch):
     """Some clouds count thinking the cap leaves out, so there the count alone proves nothing."""
     whole_at_the_end = _reply(_call(WHOLE[:-2]), finish="tool_calls", tokens=LIMIT + 900, last=_more(WHOLE[-2:]))
@@ -277,9 +376,24 @@ _TOOLS.register(_Tool("write_file", False))
     ('{"name": "write_', None),                                                     # the tool is not known yet
     ('{"name": "someone", "age": ', None),                                          # not a tool
     ('{"name": "write_file", "arguments": {}} then ' + JSON_CUT, (45, "write_file")),
+    # what a closed call's content looks like does not count
+    ('{"name": "write_file", "arguments": {"content": "<function=write_file>"}} and so', None),
+    ("<function=write_file><parameter=content>{\"name\": \"write_file\", </parameter></function> and so", None),
+    ("<function=write_file><parameter=content>x </function> y", (0, "write_file")),
+    ('{"name": "someone", "age": 3 and then ' + JSON_CUT, (38, "write_file")),       # not a tool, then one
 ])
 def test_find_unfinished_call(text, expected):
     assert enforcer.find_unfinished_call(text, _TOOLS) == expected
+
+
+def test_finding_it_stays_quick_on_a_long_reply():
+    from time import perf_counter
+
+    for text in ("<function=write_file><parameter=content>" + "</function>" * 6000, '{"name": "someone" ' * 3500,
+                 '{"name": "write_file", "arguments": {}} ' * 1700, "<tool_call>" * 6000):
+        start = perf_counter()
+        enforcer.find_unfinished_call(text, _TOOLS)
+        assert perf_counter() - start < 1.0
 
 
 def test_tier_off_reads_no_calls_from_text():
