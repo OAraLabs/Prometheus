@@ -701,6 +701,12 @@ def normalize_backend_name(name: str | None) -> str:
     return _BACKEND_ALIASES.get(raw, raw)
 
 
+#: ``(manifest name, live name)`` pairs that are one service. ``telemetry.cost.provider_id_of`` names an ``openai``
+#: provider at OpenAI's own hosts by its key card, ``gpt``; a bot that says ``backend: openai`` means that service. Not an
+#: alias in ``_BACKEND_ALIASES``: only this pair is accepted, and every other name compares as before.
+_SAME_SERVICE: frozenset[tuple[str, str]] = frozenset({("openai", "gpt")})
+
+
 def _live_provider_identity(provider_obj: object) -> tuple[str, str | None, str | None]:
     """Return ``(normalized_backend, plan_id, base_url)`` for a live provider object."""
     from prometheus.telemetry.cost import provider_plan_stamp
@@ -808,6 +814,8 @@ def assert_provider_matches_manifest(
         return
     declared_backend = normalize_backend_name(manifest.model.backend)
     live_backend, live_plan, live_url = _live_provider_identity(provider_obj)
+    if (declared_backend, live_backend) in _SAME_SERVICE:
+        declared_backend = live_backend
     if effective_unattended and not live_backend:
         raw_obj = (
             getattr(provider_obj, "_provider", provider_obj)
