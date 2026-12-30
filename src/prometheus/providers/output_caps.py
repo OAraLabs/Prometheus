@@ -15,7 +15,8 @@ resolved per model, for each request:
    operator said so for this route. It reached the provider and was then
    ignored, because every request already carried 4096.
 3. :data:`MODEL_OUTPUT_LIMITS`: the cap chosen for a model we know.
-4. :data:`LOCAL_OUTPUT_CAP` for a llama.cpp backend.
+4. :data:`LOCAL_OUTPUT_CAP` for a llama.cpp backend, :data:`MEASURED_OUTPUT_CAP`
+   for a vLLM, LM Studio or TensorFold server that reported its window.
 5. The default: the loop's own ``max_tokens``.
 
 Whatever wins is clamped to the model's documented maximum when one is known,
@@ -23,6 +24,10 @@ so no setting can ask a vendor for more than it serves. Last, on a window the
 server MEASURED (a local box reports n_ctx), the cap never takes more than
 :data:`LOCAL_ROOM_FRACTION` of it, so a small local window keeps most of its
 room for the conversation. A 16384 window allows 4096; an 8192 one, 2048.
+
+:data:`MEASURED_OUTPUT_CAP` is the most such a reply may use, not room set aside
+for it: the compactor plans with what these servers were sent before it (4096),
+and a request asks for less when its prompt leaves less (:func:`fit_to_window`).
 """
 
 from __future__ import annotations
@@ -47,6 +52,20 @@ log = logging.getLogger(__name__)
 #: runtime ``num_ctx``, so the room a reply has there is not known and it keeps
 #: the default.
 LOCAL_OUTPUT_CAP = 4096
+
+#: The servers :data:`MEASURED_OUTPUT_CAP` is for, by provider name.
+MEASURED_CAP_PROVIDERS = frozenset({"vllm", "lm_studio", "tensorfold"})
+
+#: The cap on those servers for a model the table does not list, when the server
+#: REPORTED its window. They got the 4096 default whatever their window: on a
+#: vLLM server with a 131072 window, a write_file call for a whole HTML page was
+#: cut at 4096 and lost, and the same request finished at 7129 tokens when it
+#: was allowed 16384. No reported window: still the default.
+MEASURED_OUTPUT_CAP = 16384
+
+#: How far a prompt's chars/4 estimate can be under the server's own count
+#: (compactor.py, "Calibration": up to 1.32 was measured).
+ESTIMATE_MARGIN = 1.3
 
 #: The most of a MEASURED window one reply may ask for. The compactor's
 #: projected-overflow rule (#773) counts the request's ``max_tokens`` as room
@@ -158,11 +177,17 @@ class OutputCaps:
         default: int,
         window: int = 0,
         window_measured: bool = False,
+        window_reported: bool = False,
     ) -> tuple[int, str]:
         """The cap for a request to ``model`` served by ``provider``, and
         where it came from (``model_override``, ``route``, ``table``,
-        ``local`` or ``default``, with ``+clamped`` when the model's maximum
-        lowered it and ``+room`` when a measured window did)."""
+        ``local``, ``measured`` or ``default``, with ``+clamped`` when the
+        model's maximum lowered it and ``+room`` when a measured window did).
+
+        *window_reported* says ``window`` is the number this model's own server
+        gave. *window_measured* is wider (the loop sets it for any run with a
+        local fallback or a named backend), so it can lower a cap, never raise
+        one."""
         known = MODEL_OUTPUT_LIMITS.get(model)
         route = _positive_int(getattr(provider, "route_max_tokens", None))
         key = override_key(model, self.model_overrides)
@@ -174,6 +199,9 @@ class OutputCaps:
             cap, source = known.cap, "table"
         elif getattr(provider, "provider_name", "") == "llama_cpp":
             cap, source = LOCAL_OUTPUT_CAP, "local"
+        elif (window_reported and window > 0
+              and getattr(provider, "provider_name", "") in MEASURED_CAP_PROVIDERS):
+            cap, source = max(default, MEASURED_OUTPUT_CAP), "measured"
         else:
             cap, source = default, "default"
         if known is not None and known.maximum is not None and cap > known.maximum:
@@ -182,7 +210,7 @@ class OutputCaps:
                 cap, model, source, known.maximum, known.maximum,
             )
             cap, source = known.maximum, f"{source}+clamped"
-        room = room_for_window(window) if window_measured else None
+        room = room_for_window(window) if window_measured or window_reported else None
         if room is not None and cap > room:
             cap, source = room, f"{source}+room"
         return cap, source
@@ -217,14 +245,34 @@ def reply_room(
     projected rule counts, while ``/context`` and document sizing subtracted
     ``context.reserved_output`` (2,000) and a call with no cap
     ``compaction.reserve_tokens``. ``context.reserved_output`` is no longer
-    read. *local* says the model is served by llama.cpp (step 4). A caller
+    read. *local* says the model is the configured primary's (step 4), served
+    by ``model.provider``, or by llama.cpp when *config* names none. A caller
     with the serving *provider* passes it, which also brings a route's own
     ``max_tokens`` (step 2); without it that step is skipped.
+    *window_measured* here is always the server's own report.
     """
-    served = provider if provider is not None else _ServedBy(provider_name="llama_cpp" if local else "")
+    if provider is None:
+        section = (config or {}).get("model")
+        named = str((section.get("provider") if isinstance(section, Mapping) else "") or "llama_cpp")
+        provider = _ServedBy(provider_name=named if local else "")
     return OutputCaps.from_config(config).resolve(
-        model, provider=served, default=default, window=window, window_measured=window_measured,
+        model, provider=provider, default=default, window=window,
+        window_measured=window_measured, window_reported=window_measured,
     )
+
+
+def fit_to_window(cap: int, *, floor: int, window: int, prompt_estimate: int, ratio: float = 1.0) -> int:
+    """*cap*, lowered to what a prompt of about *prompt_estimate* tokens leaves
+    of *window*, but never under *floor*.
+
+    A server can refuse a request whose prompt and ``max_tokens`` together pass
+    its window (vLLM 0.11 does), and that loses the turn. *floor* is what the
+    request asked for before the higher cap. A prompt denser than the margin
+    can still be refused; the loop then asks again for *floor*. *ratio* is what this session's estimates have been off by; at
+    least :data:`ESTIMATE_MARGIN` is assumed.
+    """
+    left = window - int(prompt_estimate * max(ratio, ESTIMATE_MARGIN))
+    return min(cap, max(floor, left))
 
 
 def room_for_window(window: int) -> int | None:

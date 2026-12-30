@@ -126,7 +126,7 @@ def _map_stop_reason(raw: str | None) -> str:
     low = str(raw).strip().lower()
     if low in ("end_turn", "stop", "complete", "completed"):
         return "end_turn"
-    if low in ("max_tokens", "context_limit", "context_preflight"):
+    if low in ("max_tokens", "output_limit", "context_limit", "context_preflight"):
         return "max_tokens"
     if low in ("max_iterations", "max_turn_requests", "iteration_cap", "max_rounds"):
         return "max_turn_requests"

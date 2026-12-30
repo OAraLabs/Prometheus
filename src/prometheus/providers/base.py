@@ -81,6 +81,9 @@ class ApiMessageCompleteEvent:
     # required", and the model, never told it had run out of room, sent the
     # same oversized call again.
     unreadable_tool_calls: tuple[str, ...] = ()
+    # Of those, the file each was for, by id, where the arguments got that far:
+    # a later call for the same file makes a cut one good, another file's does not.
+    unreadable_targets: dict[str, str] = field(default_factory=dict)
 
 
 ApiStreamEvent = ApiTextDeltaEvent | ApiMessageCompleteEvent

@@ -290,9 +290,8 @@ class TokenBudget:
     ) -> TokenBudget:
         """Same resolution as :meth:`from_config`, from an ALREADY-LOADED dict.
 
-        ``reserved_output`` is the reply room: the ``max_tokens`` a request to
-        *model* asks for (providers/output_caps.reply_room), the same number
-        the compactor counts. A caller that knows the exact figure (the web
+        ``reserved_output`` is the reply room: the most ``max_tokens`` a request
+        to *model* asks for (providers/output_caps.reply_room). A caller that knows the exact figure (the web
         bridge asks the loop) passes *reply_room*. ``context.reserved_output``
         is no longer read (audit 2026-10-16).
 

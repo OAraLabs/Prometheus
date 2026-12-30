@@ -52,6 +52,7 @@ from prometheus.providers.stub import (
     _build_openai_messages,
     _parse_assistant_message,
     _unreadable_call_ids,
+    _unreadable_targets,
 )
 
 log = logging.getLogger(__name__)
@@ -475,6 +476,7 @@ class OllamaProvider(ModelProvider):
             final_choice, model=request.model
         )
 
+        unreadable = _unreadable_call_ids(final_choice, attempt.finish_reason)
         yield ApiMessageCompleteEvent(
             message=final_message,
             usage=UsageSnapshot(
@@ -483,7 +485,8 @@ class OllamaProvider(ModelProvider):
             ),
             stop_reason=attempt.finish_reason,
             dropped_malformed=dropped_malformed,
-            unreadable_tool_calls=_unreadable_call_ids(final_choice, attempt.finish_reason),
+            unreadable_tool_calls=unreadable,
+            unreadable_targets=_unreadable_targets(final_choice, unreadable),
             served_model=attempt.served_model,
         )
 

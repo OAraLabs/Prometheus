@@ -27,6 +27,8 @@ from prometheus.providers.base import (
     ApiStreamEvent,
     ApiTextDeltaEvent,
     ModelProvider,
+    OUTPUT_LIMIT_STOPS,
+    reads_as_object,
 )
 from prometheus.providers.stub import (
     MAX_RETRIES,
@@ -34,6 +36,7 @@ from prometheus.providers.stub import (
     _build_openai_messages,
     _parse_assistant_message,
     _unreadable_call_ids,
+    _unreadable_targets,
 )
 
 log = logging.getLogger(__name__)
@@ -395,6 +398,8 @@ class OpenAICompatProvider(ModelProvider):
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
         accumulated_reasoning = ""  # #333: the reasoning channel, kept apart
         finish_reason: str | None = None
+        # The last call as it stood before the chunk that ended the reply.
+        call_before_finish: tuple[str, str] | None = None  # (id, arguments)
         cached_input: int | None = None
         cache_write: int | None = None
         input_tokens = 0
@@ -477,6 +482,9 @@ class OpenAICompatProvider(ModelProvider):
                         cached_input, cache_write = _parse_cache_usage(u)
 
                     for choice in chunk.get("choices", []):
+                        if choice.get("finish_reason") and finish_reason is None and accumulated_tool_calls:
+                            _last = accumulated_tool_calls[max(accumulated_tool_calls)]
+                            call_before_finish = (str(_last["id"]), _last["function"]["arguments"])
                         finish_reason = choice.get("finish_reason") or finish_reason
                         delta = choice.get("delta", {})
 
@@ -520,6 +528,21 @@ class OpenAICompatProvider(ModelProvider):
             final_choice, model=request.model
         )
 
+        unreadable = _unreadable_call_ids(final_choice, finish_reason)
+        # A cut call whose JSON the SERVER closed. vLLM ends a stream by adding
+        # what its partial-JSON parser is missing, so a write_file call cut in
+        # the middle of a file arrives as valid JSON holding half of it, and
+        # 0.11 reports it as "tool_calls". It is one when the reply hit the
+        # limit and the arguments only became readable in the chunk that ended
+        # it. A cloud's token count can include thinking its cap leaves out, so
+        # the count is believed on the owner's own servers only.
+        at_limit = finish_reason in OUTPUT_LIMIT_STOPS or (
+            output_tokens >= payload["max_tokens"] and self.is_own_server())
+        if at_limit and call_before_finish is not None:
+            cut_id, cut_arguments = call_before_finish
+            if not reads_as_object(cut_arguments) and cut_id not in unreadable:
+                unreadable = (*unreadable, cut_id)
+
         yield ApiMessageCompleteEvent(
             message=final_message,
             usage=UsageSnapshot(
@@ -530,6 +553,7 @@ class OpenAICompatProvider(ModelProvider):
             ),
             stop_reason=finish_reason,
             dropped_malformed=dropped_malformed,
-            unreadable_tool_calls=_unreadable_call_ids(final_choice, finish_reason),
+            unreadable_tool_calls=unreadable,
+            unreadable_targets=_unreadable_targets(final_choice, unreadable),
             served_model=served_model,
         )

@@ -72,6 +72,8 @@ _NOT_CONVERSATIONS = frozenset({"", "system"})
 FORCED_STOP_REASONS = frozenset({
     "circuit_breaker_trip", "max_iterations_hit", "unproductive_repeat", "divergence_halt",
     "max_turns_exhausted", "forced_tool_not_honored", "boundary_escape", "cancelled",
+    # The output limit cut the last reply, or a tool call nothing made good.
+    "output_limit",
 })
 #: The turn ended in an error: no usable model response.
 ERROR_TERMINAL_REASONS = frozenset({
