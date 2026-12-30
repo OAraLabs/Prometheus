@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -193,6 +194,10 @@ async def test_a_swapped_model_is_never_paired_with_the_old_answer(template_serv
     server.model = "tune-a"
     take = router_to("pick", {"provider": "llama_cpp", "base_url": url})
     await settle(take, "light")
+    # A question still running would read the old name before the swap and the new template after it.
+    for thread in threading.enumerate():
+        if thread.name == "route-tool-call-check":
+            thread.join(10)
     server.model, server.slow = "tune-b", 0.1
     monkeypatch.setitem(NATIVE_PROPS, "chat_template_caps", {"supports_tools": False, "supports_tool_calls": False})
     seen = set()
