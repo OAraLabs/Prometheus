@@ -5,7 +5,8 @@ lead to any other local server, and ``route()`` cannot wait for one. So a route 
 is what starts the next question, in the background: nothing is asked of a server no turn goes to (a test call can make
 LM Studio load a model).
 
-* llama.cpp and Ollama: the backend table's last reading while it is fresh, else the provider's own probe.
+* llama.cpp and Ollama: the backend table's last reading while it is fresh and about the same model name, else
+  the provider's own probe.
 * vLLM, LM Studio, TensorFold, ``openai_compatible`` at home: a ``ToolCallWatch``, as for the main model.
 
 A question runs in a thread of its own: in a terminal chat the turn's event loop stands still while the person types.
@@ -115,7 +116,7 @@ class RouteToolCalls:
         from prometheus.providers.tool_watch import ToolCallWatch
 
         try:
-            name = await _name_to_ask(provider, model)
+            name = await _name_to_ask(provider, model, route.known[1] if route.known is not None else model)
             if isinstance(provider, OpenAICompatProvider):
                 if not provider.is_own_server():
                     return
@@ -137,8 +138,9 @@ class RouteToolCalls:
             route.next_look = time.monotonic() + (SELDOM_S if good else SOON_S)
 
 
-async def _name_to_ask(provider: Any, model: str) -> str:
-    """*model* where the server lists it, else what a llama.cpp or TensorFold has loaded. Reads the list only: the
+async def _name_to_ask(provider: Any, model: str, known: str) -> str:
+    """*model* where the server lists it, else what a llama.cpp or TensorFold has loaded; *known*, the name of the last
+    answer, while the list cannot be read (being down is no other model). Reads the list only: the
     provider is one that chats use, and its own ``detect_loaded_model`` changes it."""
     from prometheus.providers.llama_cpp import LlamaCppProvider
     from prometheus.providers.tensorfold import TensorFoldProvider
@@ -155,5 +157,7 @@ async def _name_to_ask(provider: Any, model: str) -> str:
             log.debug("the model list could not be read (%s)", type(exc).__name__)
             listed = []
     else:
-        listed = []
-    return model if model in listed or not listed else listed[0]
+        return model
+    if not listed:
+        return known
+    return model if model in listed else listed[0]

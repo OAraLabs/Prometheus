@@ -205,6 +205,41 @@ async def test_a_swapped_model_is_never_paired_with_the_old_answer(template_serv
     assert seen == {("tune-a", "light"), ("tune-b", "full")}
 
 
+@pytest.mark.parametrize("name", ["", "my-hint"])
+async def test_a_short_outage_keeps_the_answer_and_asks_nothing_more(name):
+    """The model list cannot be read then, and the configured name is not the server's: that is no other model."""
+    from prometheus.providers.registry import ProviderRegistry
+    from prometheus.router.route_tool_calls import RouteToolCalls, _Route
+
+    with FakeToolServer(models=[{"id": UNLISTED}]) as fold:
+        provider = ProviderRegistry.create({"provider": "tensorfold", "model": name, "base_url": fold.base_url})
+        calls, route = RouteToolCalls(), _Route()
+        await calls._ask(route, provider, name)
+        assert route.known[0].native is True and route.known[1] == UNLISTED
+        asked, models = len(fold.chats), fold.models
+        for _ in range(3):
+            fold.models = []
+            await calls._ask(route, provider, name)
+            fold.models = models
+            await calls._ask(route, provider, name)
+        assert route.known[0].native is True and route.known[1] == UNLISTED
+        assert len(fold.chats) == asked
+
+
+async def test_a_llama_cpp_that_goes_down_keeps_its_answer(template_server):
+    from prometheus.providers.registry import ProviderRegistry
+    from prometheus.router.route_tool_calls import RouteToolCalls, _Route
+
+    url, _, _ = template_server
+    provider = ProviderRegistry.create({"provider": "llama_cpp", "base_url": url})
+    calls, route = RouteToolCalls(), _Route()
+    await calls._ask(route, provider, "")
+    before = route.known
+    provider._base_url = "http://127.0.0.1:9"
+    await calls._ask(route, provider, "")
+    assert before[1] == UNLISTED and route.known == before
+
+
 async def test_the_question_leaves_the_chats_provider_as_it_is():
     from prometheus.providers.registry import ProviderRegistry
     from prometheus.router.route_tool_calls import RouteToolCalls
