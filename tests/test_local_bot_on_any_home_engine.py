@@ -133,6 +133,33 @@ def test_a_local_bot_is_refused_on_an_openai_compatible_server_with_no_known_add
             assert_provider_matches_manifest(_bot("local"), running, unattended=unattended)
 
 
+# ── a numeric address is judged by the address it stands for ──────────────
+
+NUMERIC_HOME = ["http://2130706433:8000/v1", "http://0x7f000001:8000/v1", "http://3232235796:8000/v1"]
+NUMERIC_NOT_HOME = [
+    "http://134744072:8000/v1",
+    "http://0x08080808:8000/v1",
+    "http://[2002:808:808::1]:8000/v1",
+    "http://[2001:0:4136:e378:8000:63bf:f7f7:f7f7]:8000/v1",
+    "http://[64:ff9b:1::808:808]:8000/v1",
+]
+
+
+@ATTENDED
+@pytest.mark.parametrize("engine", ["vllm", "openai_compatible"])
+@pytest.mark.parametrize("url", NUMERIC_HOME)
+def test_a_local_bot_runs_at_a_numeric_home_address(engine: str, url: str, unattended: bool) -> None:
+    assert_provider_matches_manifest(_bot("local"), _running(engine, url), unattended=unattended)
+
+
+@ATTENDED
+@pytest.mark.parametrize("engine", ["vllm", "openai_compatible"])
+@pytest.mark.parametrize("url", NUMERIC_NOT_HOME)
+def test_a_local_bot_is_refused_at_a_numeric_address_that_is_not_home(engine: str, url: str, unattended: bool) -> None:
+    with pytest.raises(BotPlanNotAllowedError, match=f"{NAME_THE_ENGINE}: `backend: {engine}`"):
+        assert_provider_matches_manifest(_bot("local"), _running(engine, url), unattended=unattended)
+
+
 # ── where the address comes from ───────────────────────────────────────────
 
 

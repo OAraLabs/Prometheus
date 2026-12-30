@@ -52,6 +52,10 @@ HOME = [
     "http://127.1:8000/v1",
     "http://0x7f.1:8000/v1",
     "http://0xbox.local:8000/v1",
+    # A numeric address is judged by the address it stands for: 127.0.0.1, 127.0.0.1, 192.168.1.20.
+    "http://2130706433:8000/v1",
+    "http://0x7f000001:8000/v1",
+    "http://3232235796:8000/v1",
 ]
 TAILNET = [
     "http://100.64.0.9:8000/v1",
@@ -78,6 +82,14 @@ INTERNET = [
     "http://[::8.8.8.8]:8000/v1",
     "https://0xhost.example.com/v1",
     "http://0x8.0x8.0x8.0x8/v1",
+    # A numeric address is judged by the address it stands for: 8.8.8.8, written as one number.
+    "http://134744072:8000/v1",
+    "http://0x08080808:8000/v1",
+    # 6to4 (for 8.8.8.8 and for 192.168.1.20), Teredo and local-use NAT64 carry an IPv4 address to wherever it is.
+    "http://[2002:808:808::1]:8000/v1",
+    "http://[2002:c0a8:114::1]:8000/v1",
+    "http://[2001:0:4136:e378:8000:63bf:f7f7:f7f7]:8000/v1",
+    "http://[64:ff9b:1::808:808]:8000/v1",
 ]
 MISSING = ["", None, "   ", "http://", "http://[", "gpu-box:8000:1", "http://api.example.com:443:x.lan/v1", "8.8.8.8:80:80.5"]
 
@@ -110,6 +122,21 @@ def test_an_openai_compatible_server_is_local_only_at_a_home_address(address, lo
     # Bots ask the same rule, and keep their older spellings of the name.
     for spelling in ("openai_compatible", "openai_compat", "openai-compatible"):
         assert is_local_backend(spelling, address) is local
+
+
+@pytest.mark.parametrize("written,stands_for", [
+    ("134744072", "8.8.8.8"), ("0x08080808", "8.8.8.8"), ("0x8.0x8.0x8.0x8", "8.8.8.8"),
+    ("2130706433", "127.0.0.1"), ("0x7f000001", "127.0.0.1"), ("017700000001", "127.0.0.1"), ("127.1", "127.0.0.1"),
+    ("0x7f.1", "127.0.0.1"), ("3232235796", "192.168.1.20"), ("1681915913", "100.64.0.9"),
+])
+def test_a_numeric_address_is_judged_by_the_address_it_stands_for(written, stands_for):
+    assert is_home_address(f"http://{written}:8000/v1") is is_home_address(f"http://{stands_for}:8000/v1")
+    assert is_home_address(written) is is_home_address(stands_for)
+
+
+@pytest.mark.parametrize("address", ["gpu-box", "http://gpu-box:8000/v1", "GPU-BOX", "08", "box-2130706433"])
+def test_a_one_word_name_is_still_a_home_name(address):
+    assert is_home_address(address) is True
 
 
 @pytest.mark.parametrize("address,host", [
