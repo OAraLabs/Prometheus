@@ -6,6 +6,42 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.10 (2026-12-30)
+
+### Before you upgrade
+
+- A bot with `model.backend: local` now runs on Ollama, LM Studio, vLLM, TensorFold or an `openai_compatible` server
+  at a home address (this computer, your home network or your tailnet), and on llama.cpp at any address, as before. On
+  one of those servers at any other address, or with no known address, it is still refused; name the engine
+  (`backend: vllm`) to run it there. A bot you changed to name its engine to get past the refusal in 0.10.8 or 0.10.9
+  keeps working, and can go back to `local` if its server is at a home address.
+- A server address written as one number (`http://134744072:8000`) or in hex is now judged by the IPv4 address it
+  stands for, and 6to4, Teredo and local-use NAT64 (`64:ff9b:1::/48`) IPv6 addresses no longer count as home
+  addresses. If your main model, a fallback or the video-ingest vision model is an `openai_compatible` server written
+  that way at an internet address, it now counts as hosted for what Prometheus sends it, and a `local` bot is refused
+  on it.
+- No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
+  `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
+  `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
+
+### Changes
+
+- Bots: a bot with `model.backend: local` runs when the main model is Ollama, LM Studio, vLLM, TensorFold or an
+  `openai_compatible` server at a home address: this computer, your home network or your tailnet. Before, `local`
+  matched llama.cpp only, so switching the main model to another of your own servers made every such bot fail with
+  "refusing to run on mismatched backend". llama.cpp keeps running at any address, as before. On one of the others at
+  any other address, or with no known address, a `local` bot is refused and the message says what to do: name the
+  engine (`backend: vllm`) to run there. A bot that names one engine (`backend: vllm`, `backend: llama_cpp`) or one
+  address (`model.base_url`) still runs only there. `local` still refuses cloud providers.
+- Providers: a numeric address is judged by the address it stands for, however it is written: `http://2130706433:8000`
+  is 127.0.0.1 and counts as this computer, and `http://134744072:8000` is 8.8.8.8 and does not count as a home
+  address. 6to4 (`2002::/16`), Teredo (`2001::/32`) and local-use NAT64 (`64:ff9b:1::/48`) addresses are not home
+  addresses. This applies everywhere Prometheus asks whether a server is at a home address: bots, the fallback, the
+  system prompt, billing, idle wiki synthesis, GEPA and where video-ingest keyframes go.
+- Bots: a bot with `model.backend: openai` runs on OpenAI. The live OpenAI provider calls itself `gpt`, so the check
+  refused every such bot with "refusing to run on mismatched backend", while `backend: gpt` worked. Nothing else about
+  which backend a bot may run on changes.
+
 ## 0.10.9 (2026-12-29)
 
 ### Before you upgrade
