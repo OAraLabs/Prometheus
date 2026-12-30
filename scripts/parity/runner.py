@@ -50,6 +50,10 @@ HARNESS_OVERRIDES: dict[str, Any] = {
     # server stands in for both.
     "backends": {"alt": {"provider": "ollama", "base_url": "{{ALT_URL}}",
                          "model": "qwen2.5:7b-instruct"}},
+    # The second backend at tier full, by name: repaired_tool_call needs the
+    # validator's type-coercion repair, which is live at full only, and the
+    # registry would make this model light (as the main model it always was).
+    "adapter": {"model_tiers": {"qwen2.5:7b-instruct": "full"}},
     # Machine identity (GPU, hosts, addresses) scanned into the system prompt:
     # it differs per host by design and could carry real identifiers.
     "anatomy": {"enabled": False, "scan_on_startup": False, "include_in_system_prompt": False},

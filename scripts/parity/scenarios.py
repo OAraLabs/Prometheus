@@ -421,8 +421,8 @@ SCENARIOS: list[Scenario] = [
         # tool grammar pins names and argument shapes, and text-extracted
         # calls with an unknown name are filtered out before repair runs.
         # (The live telemetry agrees: zero tool_calls rows with repairs > 0.)
-        # A backend override builds its adapter at tier FULL with MEDIUM
-        # strictness (router/model_router.py::_build_adapter_for), where the
+        # The second backend is pinned to tier FULL (adapter.model_tiers in
+        # runner.py's HARNESS_OVERRIDES), with MEDIUM strictness, where the
         # validator's type-coercion repair is live — so the call below, with
         # an integer where read_file wants a string, is repaired, not refused.
         covers="a malformed call the adapter repairs before execution (repairs > 0): "
