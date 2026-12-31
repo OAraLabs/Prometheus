@@ -58,6 +58,7 @@ class ModelServer:
     def __init__(self, kind: str, *, sees: bool = False, says: bool = True, broken: bool = False,
                  reply: str = SEEN) -> None:
         self.kind, self.sees, self.says, self.broken, self.reply = kind, sees, says, broken, reply
+        self.closed = False
         self.pictures: list[str] = []  # the picture in each request that carried one, as base64
         outer = self
 
@@ -110,6 +111,9 @@ class ModelServer:
         threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
     def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
         self._httpd.shutdown()
         self._httpd.server_close()
 
@@ -249,7 +253,7 @@ surface = pytest.mark.parametrize("send", DESCRIBED.values(), ids=DESCRIBED.keys
 
 
 def assert_model_told(text: str) -> None:
-    assert "you have not seen" in text and "Do not guess" in text, text
+    assert "not seen" in text and "Do not guess" in text and "Say you could not see" in text, text
     assert "[Image:" not in text, text  # nothing that reads as a description
 
 
@@ -327,7 +331,7 @@ def test_a_picture_that_could_not_be_saved_is_said_to_both(send, serve, tmp_path
 
 @pytest.mark.parametrize("runs", [True, False], ids=["asked", "refused"])
 def test_a_picture_sent_to_a_bot(runs, serve, tmp_path):
-    """A bot's picture goes to the bot's own model, inside its budget. The bridge's main model is never asked."""
+    """A bot's picture is described inside the bot's own budget, by the provider its run is given."""
     main, own = serve("vllm", sees=True), serve("vllm")
     world = World(tmp_path)
     provider = own.provider()
@@ -393,7 +397,7 @@ def test_a_telegram_album_is_said_once(serve, tmp_path):
 
 def test_several_discord_pictures_are_one_message(serve, tmp_path):
     told = discord(tmp_path, serve().provider(), files=("a.png", "b.png"), caption="Compare these")
-    assert len(told.model) == 1 and told.model[0].count("you have not seen") == 2
+    assert len(told.model) == 1 and told.model[0].count("It was not seen") == 2
     assert "a.png" in told.model[0] and "b.png" in told.model[0] and "Compare these" in told.model[0]
     assert told.person == ["I couldn't see the 2 pictures you sent (a.png, b.png): the model here can't read pictures."]
 
@@ -450,6 +454,7 @@ def test_a_model_that_sees_is_unchanged(send, kind, caption, serve, tmp_path):
 @surface
 @pytest.mark.parametrize("kind", ["vllm", "ollama"])
 def test_a_model_nobody_asked_about_that_sees_still_describes(send, kind, serve, tmp_path):
+    # Ollama is asked with no model name, as before. This server takes that; a real one is expected to refuse it.
     server = serve(kind, sees=True, says=False)
     told = send(tmp_path, server.provider(), caption="What is this?")
     assert len(server.pictures) == 1
@@ -466,6 +471,40 @@ def test_a_server_restarted_with_a_model_that_sees_is_tried(send, kind, serve, t
     told = send(tmp_path, provider, caption="What is this?")
     assert len(server.pictures) == 1
     assert told.person == [] and SEEN in told.model[0]
+
+
+@pytest.mark.parametrize("answer", ["silent", "down", "nonsense"])
+@pytest.mark.parametrize("kind", ["llama_cpp", "tensorfold"])
+def test_a_known_no_outlives_a_check_that_says_nothing(kind, answer, serve, tmp_path, monkeypatch):
+    """The re-check can only turn a no into a yes. One that fails left the model unknown for good, so every later
+    picture was sent to it."""
+    server = serve(kind)
+    provider = server.provider()
+    if answer == "silent":
+        server.says = False
+    elif answer == "down":
+        server.close()
+    else:
+        monkeypatch.setattr(type(provider), "_ask_vision", AsyncMock(side_effect=AttributeError("a list")))
+    for n in ("1", "2"):
+        told = telegram(tmp_path / n, provider, caption="What is this?")
+        assert_model_told(told.model[0])
+        assert_person_told(told.person)
+    assert server.pictures == [] and provider.can_see is False
+
+
+@pytest.mark.parametrize("said,blind", [
+    ("this model does not support images", True), ("model does not support image input", True),
+    ("does not support image/heic", False), ("does not support image URLs", False), ("no slot available", False)])
+def test_only_a_refusal_of_pictures_is_read_as_one(said, blind):
+    from prometheus.tools.builtin.vision import _refused_the_picture
+
+    assert _refused_the_picture(RuntimeError(said)) is blind
+
+
+def test_a_long_file_name_is_shortened(serve, tmp_path):
+    told = discord(tmp_path, serve().provider(), files=tuple(f"{i}{'x' * 250}.png" for i in range(10)))
+    assert len(told.person) == 1 and len(told.person[0]) < 2000
 
 
 def test_claude_is_handed_the_picture(tmp_path):
@@ -515,7 +554,7 @@ def test_slack_says_it_does_not_read_pictures(mention, text, count):
     told, said = slack(event, mention=mention)
     assert len(told.model) == 1
     assert_model_told(told.model[0])
-    assert told.model[0].endswith(text or "]")
+    assert told.model[0].startswith(text or "[")  # the text first: a bot's trigger can match how it starts
     assert said[0] == told.person[0] and len(told.person) == 1 and "sent in Slack" in said[0]
     assert ("2 pictures" in said[0]) is (count == 2)
 

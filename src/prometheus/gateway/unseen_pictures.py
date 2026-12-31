@@ -37,17 +37,19 @@ API_CHAT = Unseen("pictures sent this way are not read", "POST /api/chat takes t
 
 
 def unseen_note(why: Unseen, *, names: Sequence[str] = (), count: int = 1) -> str:
-    """The bracketed note that stands in for *count* pictures in the message the model reads."""
+    """The bracketed note that stands in for *count* pictures in the message the model reads.
+
+    The apps show that message to the person as well, in their own bubble, so it is worded to be read by both. The
+    file names come before the instruction: they are the sender's words, and the last ones are ours.
+    """
     count = max(count, len(names))
-    many = count > 1
-    it, they = ("them", "they show") if many else ("it", "it shows")
-    text = (
-        f"The user sent {f'{count} pictures' if many else 'a picture'}, and you have not seen {it}: {why.to_model}. "
-        f"Do not guess or describe what {they}, from a file name or anything else. Say that you could not see {it}."
-    )
-    if names:
-        text += f" File name{'s' if many else ''}: {', '.join(names)}"
-    return attachment_note(text)
+    if count > 1:
+        return attachment_note(
+            f"The user sent {count} pictures{_listed(names)}. They were not seen: {why.to_model}. "
+            "Do not guess what they show, from a file name or anything else. Say you could not see them.")
+    return attachment_note(
+        f"The user sent a picture{_listed(names)}. It was not seen: {why.to_model}. "
+        "Do not guess what it shows, from a file name or anything else. Say you could not see it.")
 
 
 def unseen_notice(why: Unseen, *, names: Sequence[str] = (), count: int | None = 1) -> str:
@@ -57,8 +59,13 @@ def unseen_notice(why: Unseen, *, names: Sequence[str] = (), count: int | None =
     else:
         count = max(count, len(names))
         what = f"the {count} pictures" if count > 1 else "the picture"
-    listed = f" ({', '.join(' '.join(n.split()) for n in names)})" if names else ""
-    return f"I couldn't see {what} you sent{listed}: {why.to_person}"
+    return f"I couldn't see {what} you sent{_listed(names)}: {why.to_person}"
+
+
+def _listed(names: Sequence[str]) -> str:
+    """`` (a.png, b.png)``, each on one line and no longer than a file name needs to be recognised."""
+    short = [n if len(n) <= 60 else f"{n[:40]}…{n[-16:]}" for n in (" ".join(n.split()) for n in names)]
+    return f" ({', '.join(short)})" if short else ""
 
 
 #: How the picture parts of a chat message are spelled (OpenAI's two forms, Anthropic's).

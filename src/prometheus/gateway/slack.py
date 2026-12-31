@@ -88,12 +88,12 @@ def _with_pictures(event: dict[str, Any], text: str) -> tuple[str, str | None]:
     """*text* with a note for the pictures in *event*, and the line for the person who sent them.
 
     Slack messages bring in text only. Without the note a question about a picture reached the model with no sign
-    that there was one, and it answered anyway.
+    that there was one, and it answered anyway. The note goes last: a bot's trigger can match how the text starts.
     """
     count = _picture_count(event)
     if not count:
         return text, None
-    return f"{unseen_note(SLACK, count=count)}\n{text}".strip(), unseen_notice(SLACK, count=count)
+    return f"{text}\n{unseen_note(SLACK, count=count)}".strip(), unseen_notice(SLACK, count=count)
 
 
 def _picture_count(event: dict[str, Any]) -> int:

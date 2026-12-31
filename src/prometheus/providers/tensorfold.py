@@ -128,8 +128,8 @@ class TensorFoldProvider(OpenAICompatProvider):
     async def can_see_now(self) -> bool | None:
         if self.can_see is False:
             try:
-                self.can_see = await self._ask_vision()
+                said = await self._ask_vision()
+                self.can_see = False if said is None else said
             except Exception as exc:
                 log.debug("Could not check TensorFold vision again (%s)", exc)
-                self.can_see = None
         return self.can_see

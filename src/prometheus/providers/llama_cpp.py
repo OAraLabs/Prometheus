@@ -475,10 +475,10 @@ class LlamaCppProvider(ModelProvider):
     async def can_see_now(self) -> bool | None:
         if self.can_see is False:
             try:
-                self.can_see = await self._ask_vision()
-            except (httpx.HTTPError, KeyError, ValueError) as exc:
+                said = await self._ask_vision()
+                self.can_see = False if said is None else said
+            except Exception as exc:  # noqa: BLE001 - whatever /props answered, the last answer stands
                 log.info("Vision could not be checked again (%s)", exc)
-                self.can_see = None
         return self.can_see
 
     async def detect_tool_template(self, model_name: str | None = None) -> Any:

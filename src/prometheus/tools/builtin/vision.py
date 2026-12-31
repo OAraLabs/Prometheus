@@ -73,7 +73,8 @@ _TAKES_NO_PICTURES = (
     "at most 0 image",
     "image input is not supported",
     "missing data required for image input",
-    "does not support image",
+    "does not support images",
+    "does not support image input",
     "image_url is only supported by",
     "unknown variant `image_url`",
 )

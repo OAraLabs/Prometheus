@@ -152,7 +152,7 @@ class ModelProvider(ABC):
 
     async def can_see_now(self) -> bool | None:
         """:attr:`can_see`, where a provider that DETECTED a no asks its server again first: it may have been
-        restarted with a model that sees since then. Changes nothing but ``can_see``."""
+        restarted with a model that sees since then. No answer leaves the no. Changes nothing but ``can_see``."""
         return self.can_see
 
     @abstractmethod

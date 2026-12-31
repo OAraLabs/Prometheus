@@ -185,7 +185,7 @@ The standouts: `/steer` injects a course-correction into a turn that is already 
 
 ### Pictures in a chat
 
-A photo from Beacon, the phone, Telegram or Discord is read by your main model (in a bot's chat, by the bot's model). When it can't be read, Prometheus says so in the chat and tells the model that it has not seen the picture and must not guess. Prometheus asks a llama.cpp or TensorFold server whether its model takes pictures, and does not send one to a model that doesn't. For another OpenAI-compatible server, such as vLLM, set `vision: true` or `vision: false` on the model in `prometheus.yaml`. With neither, and always with Ollama, the picture is tried and a refusal is handled the same way. A picture never goes to another model or another machine because the first one couldn't read it.
+In Beacon and on the phone, a chat whose model sees gets the photo itself. Everywhere else, and for a model that doesn't see, your main model describes it and the chat's model reads the description. When a photo can't be read, Prometheus says so in the chat and tells the model that it has not seen the picture and must not guess. Prometheus asks a llama.cpp or TensorFold server whether its model takes pictures, and does not send one to a model that doesn't. For another OpenAI-compatible server, such as vLLM, set `vision: true` or `vision: false` on the model in `prometheus.yaml`. With neither, the picture is tried and a refusal is handled the same way. Ollama is always tried: it has no such setting. A picture never goes to another model or another machine because the first one couldn't read it.
 
 Pictures sent in Slack are not read. Prometheus answers the text of the message and says it did not see the picture.
 
