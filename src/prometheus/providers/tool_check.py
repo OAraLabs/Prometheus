@@ -31,6 +31,7 @@ from typing import Any
 import httpx
 
 from prometheus.adapter.tier import ToolTemplate
+from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 
 log = logging.getLogger(__name__)
 
@@ -132,7 +133,7 @@ def _verdict(native: bool | None, evidence: str) -> ToolTemplate:
 
 async def _answers_without_the_tool(url: str, headers: dict[str, str], model: str, timeout_s: float) -> bool:
     """The same request with the tool left out, streamed so that only its status is waited for, not its answer."""
-    async with _client(headers, timeout_s) as client:
+    async with _client(with_openrouter_attribution(url, headers), timeout_s) as client:
         async with client.stream("POST", url, json=_body(model, stream=True, tools=False)) as resp:
             return resp.status_code == 200
 
@@ -157,7 +158,7 @@ def _client(headers: dict[str, str], timeout_s: float) -> httpx.AsyncClient:
 
 
 async def _ask(url: str, headers: dict[str, str], body: dict[str, Any], timeout_s: float) -> _Reply:
-    async with _client(headers, timeout_s) as client:
+    async with _client(with_openrouter_attribution(url, headers), timeout_s) as client:
         async with client.stream("POST", url, json=body) as resp:
             if resp.status_code != 200:
                 return _Reply(status=resp.status_code)

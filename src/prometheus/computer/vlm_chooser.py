@@ -340,7 +340,9 @@ class VLMGrounderConfig:
             key = os.environ.get(self.api_key_env, "").strip()
             if key:
                 headers["Authorization"] = f"Bearer {key}"
-        return headers
+        from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+        return with_openrouter_attribution(self.base_url, headers)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):

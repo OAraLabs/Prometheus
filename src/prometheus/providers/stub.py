@@ -411,7 +411,9 @@ class StubProvider(ModelProvider):
         output_tokens = 0
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
-            async with client.stream("POST", url, json=payload) as response:
+            from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
+            async with client.stream("POST", url, json=payload, **openrouter_attribution_kwargs(url)) as response:
                 if response.status_code >= 400:
                     await response.aread()
                     log.error("HTTP %d from %s: %s",

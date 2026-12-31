@@ -596,7 +596,9 @@ class Doctor:
         from prometheus.providers.registry import local_server_headers
         try:
             # A server started with a key (llama.cpp's --api-key) answers only with it.
-            headers = local_server_headers(self.config.get("model") or {})
+            from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+            headers = with_openrouter_attribution(url, local_server_headers(self.config.get("model") or {}))
         except ValueError as exc:
             return DiagnosticCheck(
                 name="Inference", category="connectivity", status="error",

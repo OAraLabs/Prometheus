@@ -310,6 +310,9 @@ class AnthropicProvider(ModelProvider):
             headers["anthropic-beta"] = "prompt-caching-2024-07-31"
 
         url = f"{self._base_url}/messages" if not self._base_url.endswith("/messages") else self._base_url
+        from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+        headers = with_openrouter_attribution(url, headers)
 
         log.debug("POST %s model=%s messages=%d", url, payload["model"], len(messages))
 

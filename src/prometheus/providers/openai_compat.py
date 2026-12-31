@@ -20,6 +20,7 @@ from uuid import uuid4
 import httpx
 
 from prometheus.engine.usage import UsageSnapshot
+from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 from prometheus.providers.retry import stream_with_retry
 from prometheus.providers.base import (
     ApiMessageCompleteEvent,
@@ -269,7 +270,7 @@ class OpenAICompatProvider(ModelProvider):
         if not self.is_own_server():
             return ToolTemplate(native=None, call_format=None, evidence="not asked: not one of your own servers")
         try:
-            headers = {"Authorization": f"Bearer {self._resolve_bearer()}"}
+            headers = with_openrouter_attribution(self._base_url, {"Authorization": f"Bearer {self._resolve_bearer()}"})
             self.tool_template = await check_tool_calls(
                 _chat_completions_url(self._base_url), headers, model_name or self._model,
                 timeout_s=timeout_s or TIMEOUT_S,
@@ -288,7 +289,7 @@ class OpenAICompatProvider(ModelProvider):
         if not self.is_own_server():
             return None
         try:
-            headers = {"Authorization": f"Bearer {self._resolve_bearer()}"}
+            headers = with_openrouter_attribution(self._base_url, {"Authorization": f"Bearer {self._resolve_bearer()}"})
             async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=False) as client:
                 from prometheus.providers.backend_settings import maybe_pin_async_client
 
@@ -314,7 +315,7 @@ class OpenAICompatProvider(ModelProvider):
         spec = BackendSpec(name="main", provider=self.provider_name, base_url=self._base_url)
         found = BackendStatus(name=spec.name, provider=spec.provider, base_url=spec.base_url)
         try:
-            headers = {"Authorization": f"Bearer {self._resolve_bearer()}"}
+            headers = with_openrouter_attribution(self._base_url, {"Authorization": f"Bearer {self._resolve_bearer()}"})
             async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=False) as client:
                 maybe_pin_async_client(client)
                 await _probe_local_identified(client, spec, found)
@@ -388,6 +389,7 @@ class OpenAICompatProvider(ModelProvider):
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._resolve_bearer()}",
         }
+        headers = with_openrouter_attribution(url, headers)
 
         log.debug(
             "POST %s model=%s messages=%d",

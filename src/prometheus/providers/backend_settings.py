@@ -772,6 +772,9 @@ class _PinnedRequester:
                 headers["Authorization"] = f"Bearer {self._api_key}"
             if payload is not None:
                 headers["Content-Type"] = "application/json"
+            from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+            headers = with_openrouter_attribution(self.base_url, headers)
             conn.request("POST" if payload is not None else "GET", self._full_path(probe_path), body=payload, headers=headers)
             resp = conn.getresponse()
             raw = resp.read(local_probe.MAX_ANSWER_BYTES + 1)

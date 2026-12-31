@@ -112,7 +112,9 @@ def _result(verdict: str, status: int) -> KeyCheck:
 def _check_openrouter(client: httpx.Client, key: str) -> KeyCheck:
     from prometheus.providers.registry import CLOUD_DEFAULTS
 
-    auth = {"Authorization": f"Bearer {key}"}
+    from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+    auth = with_openrouter_attribution(_OPENROUTER, {"Authorization": f"Bearer {key}"})
     # 1. Free. A refused key stops here and nothing is spent.
     first = client.get(f"{_OPENROUTER}/key", headers=auth)
     verdict = _verdict(first.status_code)

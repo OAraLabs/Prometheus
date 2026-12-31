@@ -144,7 +144,9 @@ async def endpoint_alive(pipeline: dict[str, Any], timeout_s: float = 45.0) -> t
                "messages": [{"role": "user", "content": "ok"}]}
     try:
         async with httpx.AsyncClient(timeout=timeout_s) as client:
-            r = await client.post(url, json=payload)
+            from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
+            r = await client.post(url, json=payload, **openrouter_attribution_kwargs(url))
         return (r.status_code < 500, f"HTTP {r.status_code}")
     except Exception as exc:  # noqa: BLE001
         return (False, type(exc).__name__)
@@ -211,7 +213,9 @@ async def probe_identity(provider: str, base_url: str, model: str) -> dict[str, 
                 out["quantization"] = str(details["quantization_level"]).upper()
                 out["quantization_source"] = "ollama:/api/show"
             return out
-        r = await client.get(f"{base}/v1/models")
+        from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
+        r = await client.get(f"{base}/v1/models", **openrouter_attribution_kwargs(base))
         r.raise_for_status()
         ids = [m.get("id", "") for m in r.json().get("data", [])]
         if provider == "llama_cpp":
@@ -240,7 +244,9 @@ async def served_ids(base_url: str) -> list[str]:
     import httpx
 
     async with httpx.AsyncClient(timeout=10.0) as client:
-        r = await client.get(f"{base_url.rstrip('/')}/v1/models")
+        from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
+        r = await client.get(f"{base_url.rstrip('/')}/v1/models", **openrouter_attribution_kwargs(base_url))
         r.raise_for_status()
         return [m.get("id", "") for m in r.json().get("data", [])]
 

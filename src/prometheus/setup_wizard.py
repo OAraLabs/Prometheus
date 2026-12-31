@@ -27,6 +27,7 @@ import yaml
 
 from prometheus.config.paths import get_config_dir, get_wiki_root
 from prometheus.providers.anthropic_models import CLAUDE_SETUP_DEFAULT
+from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 from prometheus.providers.registry import CLOUD_DEFAULTS, ProviderRegistry, provider_base_url
 from prometheus.web.bind import FRESH_INSTALL_BIND
 
@@ -1144,6 +1145,7 @@ Run this wizard again after you're ready:
                 else:
                     url = f"{base}/v1/chat/completions"
                 headers["Authorization"] = f"Bearer {api_key}"
+                headers = with_openrouter_attribution(url, headers)
                 resp = httpx.post(url, json=payload, headers=headers, timeout=60.0)
                 resp.raise_for_status()
                 elapsed = time.monotonic() - t0
@@ -1153,7 +1155,7 @@ Run this wizard again after you're ready:
             else:
                 # Local provider
                 url = f"{self._base_url.rstrip('/')}/v1/chat/completions"
-                resp = httpx.post(url, json=payload, headers=headers, timeout=60.0)
+                resp = httpx.post(url, json=payload, headers=with_openrouter_attribution(url, headers), timeout=60.0)
                 resp.raise_for_status()
                 elapsed = time.monotonic() - t0
                 data = resp.json()

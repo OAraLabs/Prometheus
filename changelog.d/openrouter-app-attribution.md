@@ -1,0 +1,1 @@
+- Providers: OpenRouter requests identify the app as OAra Prometheus (https://oara.ai) with OpenRouter's app attribution headers.

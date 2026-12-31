@@ -678,6 +678,9 @@ async def probe_backend(spec: BackendSpec, timeout_s: float) -> BackendStatus:
                 st.error = f"{spec.api_key_env} is not set (the key for this server)"
             return st
         headers["Authorization"] = f"Bearer {key}"
+    from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+    headers = with_openrouter_attribution(spec.base_url, headers)
     started = time.monotonic()
     async with httpx.AsyncClient(timeout=timeout_s, headers=headers, follow_redirects=False) as client:
         # A machine already in the settings file is asked where the file says, as its chats are: the address rules are

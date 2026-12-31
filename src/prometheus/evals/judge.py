@@ -257,7 +257,9 @@ class PrometheusJudge:
             return self._resolved_model
         try:
             async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(f"{self._base_url}/v1/models")
+                from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
+                resp = await client.get(f"{self._base_url}/v1/models", **openrouter_attribution_kwargs(self._base_url))
                 resp.raise_for_status()
                 models = resp.json().get("data", [])
                 if models:
@@ -308,10 +310,13 @@ class PrometheusJudge:
             if chat_template_kwargs is not None:
                 payload["chat_template_kwargs"] = chat_template_kwargs
 
+            from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.post(
                     f"{self._base_url}/v1/chat/completions",
                     json=payload,
+                    **openrouter_attribution_kwargs(self._base_url),
                 )
                 resp.raise_for_status()
                 data = resp.json()

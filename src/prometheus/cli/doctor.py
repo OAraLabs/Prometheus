@@ -319,7 +319,9 @@ def check_inference(config: dict[str, Any], timeout: float = 5.0) -> tuple[Diagn
     detected: list[str] = []
     error: str | None = None
     try:
-        resp = httpx.get(models_url(base_url), timeout=timeout, headers=headers)
+        from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+        resp = httpx.get(models_url(base_url), timeout=timeout, headers=with_openrouter_attribution(base_url, headers))
         resp.raise_for_status()
         detected = [str(m.get("id", "")) for m in resp.json().get("data", [])]
     except Exception as exc:
