@@ -113,7 +113,7 @@ class TestLCMTypes:
         cfg = CompactionConfig()
         assert cfg.context_threshold == 18_000
         assert cfg.fresh_tail_count == 32
-        assert cfg.summary_model == "default"
+        assert cfg.summary_model == ""  # the main model
         assert cfg.max_summary_depth == 5
         assert cfg.compaction_batch_size == 10
 
