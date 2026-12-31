@@ -2,9 +2,13 @@
 
 LCM summaries and GEPA variants go to the main provider. Their config keys (``context.summary_model``,
 ``learning.gepa_model``) defaulted to ``default``, and that word was sent as the model's name. llama.cpp ignores the
-name, so nobody noticed; vLLM looks it up and answers 404 for a model it does not serve, and so do Ollama, LM Studio
-and the cloud APIs. Such a call is now sent the model a primary chat turn is sent, read at each call so that it
-follows the main model when that changes. A key that names a model still wins.
+name, so nobody noticed; vLLM looks it up and answers 404 for a model it does not serve, and so do Ollama and the
+cloud APIs. Such a call is now sent the model a primary chat turn is sent, read at each call, so it is the
+name the chat sends at that moment. A key that names a model still wins.
+
+Nothing in the daemon changes that name while it runs: a new main model applies at the next start, and a server that
+starts serving another model is reported, not followed (``daemon._model_identity_loop``). If that changes, side calls
+follow without another change here.
 
 Source: novel code for Prometheus, 2026-12-31.
 """
@@ -37,9 +41,9 @@ def model_now(source: ModelSource | None) -> str:
 def live_main_model(router: Any, fallback: str) -> Callable[[], str]:
     """The model a primary chat turn is sent with, read at each call.
 
-    That is the router's ``primary_model`` (``ModelRouter._route_primary``). A session moved to another model
-    (``/claude``, ``/4090``) keeps the router's primary as it is, and side calls stay on the main provider, so they
-    keep its model. *fallback* is the loop's own model, for a process with no router.
+    That is the router's ``primary_model`` (``ModelRouter._route_primary``), set when the router is built. A session
+    moved to another model (``/claude``, ``/4090``) keeps the router's primary as it is, and side calls stay on the
+    main provider, so they keep its model. *fallback* is the loop's own model, for a process with no router.
     """
 
     def _now() -> str:

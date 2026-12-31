@@ -152,8 +152,8 @@ class LCMEngine:
         self._sum_store = LCMSummaryStore(self._db_path)
 
         # Summarizer and sub-engines. The summary model is the configured one
-        # when it names a model, else the main one, asked at each call so it
-        # follows the main model when that changes.
+        # when it names a model, else the main one, asked at each call: the
+        # name the chat sends at that moment (providers.main_model).
         self._summarizer = LCMSummarizer(
             provider,
             model=named_model(self._config.summary_model) or main_model or "",

@@ -169,9 +169,10 @@ async def test_compaction_sends_the_main_model(vllm: VllmStandIn, tmp_path: Path
     engine.close()
 
 
-async def test_the_summary_follows_the_main_model_after_a_switch(vllm: VllmStandIn, tmp_path: Path) -> None:
-    """The main model changes while the daemon runs: the next summary is sent the new one, not the name it was
-    built with. A session moved to another model does not move the summaries: they stay on the main provider."""
+async def test_the_summary_reads_the_main_model_at_each_call(vllm: VllmStandIn, tmp_path: Path) -> None:
+    """The name is the router's primary at the time of the call, not the one the engine was built with. Nothing in
+    the daemon changes the primary while it runs today (a new main model applies at the next start), so the test sets
+    it by hand. A session moved to another model does not move the summaries: they stay on the main provider."""
     provider = _provider(vllm)
     router = _router(provider)
     engine = _engine(tmp_path, provider, live_main_model(router, MAIN))
@@ -179,7 +180,7 @@ async def test_the_summary_follows_the_main_model_after_a_switch(vllm: VllmStand
     assert (await engine.compact("s1")).summaries_created == 1
 
     vllm.served = ["served-35b"]          # the server now serves another model; the old name is refused
-    router.primary_model = "served-35b"   # and the main model is the new one
+    router.primary_model = "served-35b"   # set by hand: what a primary turn would now be sent
     router.set_override("s1", {"provider": "anthropic", "model": "claude-sonnet-5"}, persist=False)
     _talk(engine, "s1", 2, start=4)
     result = await engine.compact("s1")
@@ -389,6 +390,17 @@ def test_a_gepa_cycle_on_vllm_records_the_model_that_wrote_the_variants(ready_wo
 # ---------------------------------------------------------------------------
 # Wiring: the daemon hands both the live main model; the teacher never carries the literal
 # ---------------------------------------------------------------------------
+
+
+def test_the_terminal_chat_passes_its_model() -> None:
+    """``prometheus`` (the CLI chat) builds its engine with the model it chats with."""
+    tree = ast.parse((REPO / "src" / "prometheus" / "__main__.py").read_text(encoding="utf-8"))
+    calls = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "create_lcm_engine"]
+    assert calls and all([getattr(a, "id", None) for a in c.args] == ["provider", "model_name"] for c in calls)
+    [engine] = [n for n in ast.walk(tree)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "LCMEngine"]
+    assert [(k.arg, getattr(k.value, "id", None)) for k in engine.keywords] == [("main_model", "main_model")]
 
 
 @pytest.mark.parametrize("callee", ["LCMEngine", "GEPAOptimizer"])

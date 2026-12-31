@@ -1352,7 +1352,7 @@ class SummaryNode:
 @dataclass
 class CompactionConfig:
     context_threshold: int = 18_000; fresh_tail_count: int = 32
-    summary_model: str = ""  # blank or "default": the main model; max_summary_depth: int = 5
+    summary_model: str = ""; max_summary_depth: int = 5  # summary_model "" or "default": the main model
     compaction_batch_size: int = 10
 
 @dataclass
