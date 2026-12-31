@@ -72,8 +72,11 @@ class CompactionConfig:
     fresh_tail_count: int = 32
     """Number of most-recent messages to keep uncompacted."""
 
-    summary_model: str = "default"
-    """Model identifier used for summarisation calls."""
+    summary_model: str = ""
+    """Model for summarisation calls (``context.summary_model``). Blank, or
+    ``default``, means the main model, asked at each call. ``default`` used to
+    be sent as the model's name, and vLLM answers 404 for a name it does not
+    serve."""
 
     max_summary_depth: int = 5
     """Maximum DAG depth before refusing further compaction."""

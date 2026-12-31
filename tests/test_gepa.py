@@ -1079,6 +1079,7 @@ def test_gepa_code_defaults_equal_the_template():
     """test_config_defaults_equality cannot see these reads (the section is passed in), so pin them."""
     import yaml
 
+    from prometheus.providers.main_model import named_model
     from prometheus.sentinel.gepa_engine import GEPAEngine
 
     template = yaml.safe_load(
@@ -1091,7 +1092,8 @@ def test_gepa_code_defaults_equal_the_template():
     assert opt._margin == template["gepa_min_margin"]
     assert opt._threshold == template["gepa_judge_threshold"]
     assert opt._allow_hosted is template["gepa_allow_hosted"] is False
-    assert opt._model == template["gepa_model"]
+    # The template's `default` means the main model, as an unset key does.
+    assert opt._model == named_model(template["gepa_model"]) == ""
     assert "gepa_min_traces_required" not in template  # read by nothing since WP-X.33
     engine = GEPAEngine(optimizer=opt, signal_bus=None, config={})  # type: ignore[arg-type]
     assert engine._min_idle_s == template["gepa_min_idle_minutes"] * 60

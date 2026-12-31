@@ -29,6 +29,7 @@ from prometheus.memory.lcm_types import (
     MessagePart,
 )
 from prometheus.providers.base import ModelProvider
+from prometheus.providers.main_model import ModelSource, named_model
 
 if TYPE_CHECKING:
     pass
@@ -96,7 +97,7 @@ def _load_config_from_yaml() -> CompactionConfig:
         if "max_summary_depth" in ctx:
             cfg.max_summary_depth = int(ctx["max_summary_depth"])
         if "summary_model" in ctx:
-            cfg.summary_model = str(ctx["summary_model"])
+            cfg.summary_model = str(ctx["summary_model"] or "")
     except Exception:
         logger.warning("Failed to parse prometheus.yaml -- using default CompactionConfig", exc_info=True)
     else:
@@ -118,7 +119,7 @@ class LCMEngine:
 
     Usage::
 
-        engine = LCMEngine(provider)
+        engine = LCMEngine(provider, main_model=model_name)
         msg_id = await engine.ingest(session, "user", "Hello!")
         ctx = engine.assemble(session, token_budget=16000)
         result = await engine.maybe_compact(session)
@@ -136,7 +137,13 @@ class LCMEngine:
         *,
         config: CompactionConfig | None = None,
         db_path: Path | None = None,
+        main_model: ModelSource | None = None,
     ) -> None:
+        """*main_model* is the model a primary chat turn is sent with, or a
+        callable that gives it (``providers.main_model.live_main_model``): the
+        summaries go to the same provider. ``context.summary_model`` wins when
+        it names a model. With neither, no name is sent and the provider uses
+        its own."""
         self._config = config or _load_config_from_yaml()
         self._db_path = db_path or get_lcm_db_path()
 
@@ -144,10 +151,12 @@ class LCMEngine:
         self._conv_store = LCMConversationStore(self._db_path)
         self._sum_store = LCMSummaryStore(self._db_path)
 
-        # Summarizer and sub-engines.
+        # Summarizer and sub-engines. The summary model is the configured one
+        # when it names a model, else the main one, asked at each call so it
+        # follows the main model when that changes.
         self._summarizer = LCMSummarizer(
             provider,
-            model=self._config.summary_model,
+            model=named_model(self._config.summary_model) or main_model or "",
         )
         self._compactor = LCMCompactor(
             self._conv_store,
