@@ -149,7 +149,7 @@ Prometheus isn't a wrapper around `ollama.chat()`. These are the systems built a
 
 Prometheus is built for local inference. That's the whole point — sovereignty, privacy, no subscriptions. But it's not religious about it. If you want to use cloud models, the same daemon works with:
 
-- OpenAI (GPT-4o, o3-mini)
+- OpenAI — via API key **or** [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) (`oara chatgpt-login`; use your ChatGPT Plus/Pro plan via Responses API, no API key needed)
 - Anthropic (Claude)
 - Google Gemini (Flash, Pro)
 - xAI (Grok) — via API key **or** by signing in with a SuperGrok subscription (OAuth device flow; no key needed)
@@ -506,7 +506,7 @@ Connect via Tailscale, WireGuard, or any network — Beacon pairs over the same 
 │                 MODEL PROVIDER LAYER                      │
 │  llama.cpp │ Ollama │ OpenAI │ Anthropic │ Gemini │ xAI   │
 │  DeepSeek │ Kimi (Moonshot) │ GLM (Z.ai) │ MiMo (Xiaomi)  │
-│  (xAI: API key or SuperGrok subscription OAuth)           │
+│  (OpenAI: API key or Sign in with ChatGPT; xAI: SuperGrok)│
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -641,7 +641,7 @@ prometheus/
 ├── src/prometheus/
 │   ├── engine/          # Agent loop, sessions, streaming, honesty check
 │   ├── adapter/         # Model Adapter Layer (validator, formatter, enforcer, retry)
-│   ├── providers/       # llama_cpp, ollama, openai_compat, anthropic, xai_oauth, registry
+│   ├── providers/       # llama_cpp, ollama, openai_compat, openai_responses, anthropic, chatgpt_oauth, xai_oauth, registry
 │   ├── tools/builtin/   # 50+ builtin tools
 │   ├── coding/          # Sandboxed iterate-to-green runs + supervision + livestream + opt-in worktrees
 │   ├── acp/             # ACP editor gateway (/acp) + confined outside-agent client (experimental, off by default)

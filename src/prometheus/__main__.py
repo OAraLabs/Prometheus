@@ -1769,6 +1769,7 @@ def main() -> None:
 
     # Onboarding Phase 0: the canonical setup/diagnostics surface.
     from prometheus.cli.acp import add_acp_subparser
+    from prometheus.cli.chatgpt_login import add_chatgpt_login_subparser
     from prometheus.cli.doctor import add_doctor_subparser
     from prometheus.cli.gepa import add_gepa_subparser
     from prometheus.cli.memory_repair import add_memory_repair_subparser
@@ -1790,6 +1791,7 @@ def main() -> None:
     add_scrub_subparser(subparsers)
     add_memory_repair_subparser(subparsers)
     add_tailscale_subparser(subparsers)
+    add_chatgpt_login_subparser(subparsers)
 
     daemon_parser = subparsers.add_parser("daemon", help="Start always-on daemon")
     daemon_parser.add_argument(
@@ -2121,6 +2123,10 @@ def main() -> None:
     if args.command == "acp":
         from prometheus.cli.acp import run_acp_command
         sys.exit(run_acp_command(args, load_config(args.config)))
+
+    if args.command == "chatgpt-login":
+        from prometheus.cli.chatgpt_login import run_chatgpt_login
+        sys.exit(run_chatgpt_login(args))
 
     # `oara doctor` — install diagnostics (exit nonzero on errors).
     if args.command == "doctor":

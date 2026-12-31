@@ -541,6 +541,22 @@ class ProviderRegistry:
         provider_name = config.get("provider", "llama_cpp")
         defaults = _provider_defaults(provider_name)
 
+        if provider_name == "openai" and not config.get("api_key"):
+            from prometheus.providers import chatgpt_oauth
+
+            if chatgpt_oauth.is_logged_in():
+                from prometheus.providers.openai_responses import OpenAIResponsesProvider
+
+                return OpenAIResponsesProvider(
+                    vision=bool(config.get("vision", False)),
+                    base_url=_resolve_base_url(config, "openai"),
+                    api_key=chatgpt_oauth.get_access_token,
+                    model=config.get("model", defaults.get("model", "")),
+                    route_max_tokens=config.get("max_tokens"),
+                    timeout=config.get("timeout", 120.0),
+                    provider_name="openai",
+                )
+
         if provider_name in _OPENAI_COMPAT_PROVIDERS | _LOCAL_OPENAI_COMPAT_PROVIDERS:
             if provider_name == "tensorfold":
                 from prometheus.providers.tensorfold import TensorFoldProvider as compat_cls

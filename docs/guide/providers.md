@@ -323,6 +323,31 @@ For scripting, the daemon exposes the same flow over REST:
 - `POST /api/providers/xai/oauth/login` — starts a device login; returns the `verification_uri` + `user_code` immediately and polls to completion in the background
 - `DELETE /api/providers/xai/oauth` — sign out
 
+## Sign in with ChatGPT — use your ChatGPT Plus/Pro plan
+
+If you have an eligible ChatGPT Plus or Pro plan, OAra Prometheus supports OpenAI's open-source [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) flow — no OpenAI API key, client secret, or partner key needed.
+
+**From the CLI:**
+
+```bash
+oara chatgpt-login
+# or:
+uv run python scripts/chatgpt_oauth_login.py
+```
+
+This starts a local loopback callback on `http://127.0.0.1:1455/auth/callback`, opens your browser to OpenAI's authorization page with PKCE + dynamic client registration (`agent_name_hint=OAra Prometheus`), verifies the returned ID token against OpenAI's JWKS, and stores credentials in `~/.prometheus/chatgpt_oauth.json` (mode `0600`) with a persistent per-host `ext_agent_host_id`.
+
+Useful flags:
+
+- `oara chatgpt-login --status` — show the active ChatGPT account, host ID, granted scopes, and saved registrations
+- `oara chatgpt-login --models` — list models available to your signed-in ChatGPT account (`GET /v1/models`)
+- `oara chatgpt-login --new-account` / `--switch <client_id>` — manage multiple ChatGPT accounts or workspaces
+- `oara chatgpt-login --reconsent` — re-request consent if ChatGPT plan usage (`chatgpt.tokens.use.direct`) was previously declined
+- `oara chatgpt-login --logout` — revoke the renewable session remotely and clear local tokens (while retaining the client registration and host ID)
+- `oara chatgpt-login --import-credentials <path>` — import credentials on a self-hosted VM while preserving the VM's own `ext_agent_host_id`
+
+When signed in with ChatGPT plan usage enabled, the `openai` provider (`/gpt`, `model.provider: openai`) prefers the ChatGPT subscription and routes requests through OpenAI's **Responses API** (`POST https://api.openai.com/v1/responses`) with `store: false` and `stream: true`, enforcing OpenAI's SIWC preview constraints (no `role: "system"` message items, disallowed parameters omitted, unsupported hosted tools rejected). ChatGPT plan errors never silently fall back to another billing path. You can review and manage app usage limits in [ChatGPT Settings → Usage](https://chatgpt.com/#settings/Usage).
+
 ## Key management
 
 ![Beacon's Models tab — per-provider keys, auth-mode badges, and SuperGrok subscription sign-in](../assets/shots/extra-models-tab.png)

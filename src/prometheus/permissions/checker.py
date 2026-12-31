@@ -208,6 +208,8 @@ _ALWAYS_DENIED_PATHS: tuple[str, ...] = (
     "/*/.prometheus/data/mcp_oauth.json*",
     # The xAI OAuth tokens (providers/xai_oauth.py), and their .tmp side file.
     "/*/.prometheus/xai_oauth.json*",
+    # The ChatGPT SIWC OAuth tokens (providers/chatgpt_oauth.py), and their .tmp side file.
+    "/*/.prometheus/chatgpt_oauth.json*",
     # The security gate's own audit store (audit.db with its -wal/-shm/-journal, permission_audit.jsonl), whole: it
     # holds the full reason of every safety-check refusal, which the model is shown only as "Blocked by a safety
     # check." (agent_loop, task/cron records, audit_query). The daemon writes and reads it itself, unconfined.
@@ -269,6 +271,7 @@ def _this_process_state(*, writes: bool) -> list[str]:
         JOB_SHIM_DIR_NAME,
         MCP_OAUTH_NAME,
         MCP_STORE_NAME,
+        CHATGPT_OAUTH_NAME,
         NODE_DIR_NAME,
         XAI_OAUTH_NAME,
     )
@@ -280,7 +283,7 @@ def _this_process_state(*, writes: bool) -> list[str]:
                 str((Path.home() / ".prometheus" / ACP_CLIENT_DIR_NAME).resolve()),
                 str(cfg / ACP_CLIENT_DIR_NAME),
                 str(data / MCP_STORE_NAME) + "*", str(data / MCP_OAUTH_NAME) + "*",
-                str(cfg / XAI_OAUTH_NAME) + "*", str(data / AUDIT_DIR_NAME),
+                str(cfg / XAI_OAUTH_NAME) + "*", str(cfg / CHATGPT_OAUTH_NAME) + "*", str(data / AUDIT_DIR_NAME),
                 str(cfg / "bots" / "*" / BOT_BROWSER_PROFILE_DIRNAME)]
     return [str(data / JOB_SHIM_DIR_NAME), str(lcm_db_path().expanduser().resolve()) + "*",
             str(data / "bot_spend_ledger.db") + "*",

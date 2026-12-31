@@ -490,6 +490,7 @@ def _probe_node_read(profile: str) -> str:
     paths.append(os.path.join(data, MCP_OAUTH_NAME))
     cfg = os.path.expanduser(str(config_dir_path()))
     paths.append(os.path.join(cfg, XAI_OAUTH_NAME))
+    paths.append(os.path.join(cfg, CHATGPT_OAUTH_NAME))
     bots_root = os.path.join(cfg, "bots")
     if os.path.isdir(bots_root):
         try:
@@ -886,6 +887,9 @@ _MCP_OAUTH_REGEX: Final[str] = '(regex #"/mcp_oauth\\.json[^/]*$")'
 #: floored for reads and writes like the MCP store.
 XAI_OAUTH_NAME: Final[str] = "xai_oauth.json"
 _XAI_OAUTH_REGEX: Final[str] = '(regex #"/xai_oauth\\.json[^/]*$")'
+#: The ChatGPT SIWC OAuth tokens in the config directory (providers/chatgpt_oauth.py), and their .tmp side file.
+CHATGPT_OAUTH_NAME: Final[str] = "chatgpt_oauth.json"
+_CHATGPT_OAUTH_REGEX: Final[str] = '(regex #"/chatgpt_oauth\\.json[^/]*$")'
 #: Per-bot persistent Chromium browser profile directory (cookies, session storage, saved logins).
 #: Floored for reads and writes so neither shells nor file tools can exfiltrate bot sessions.
 BOT_BROWSER_PROFILE_DIRNAME: Final[str] = "browser-profile"
@@ -1486,6 +1490,7 @@ def seatbelt_profile(home: str | os.PathLike[str] | None = None, *, allow_ssh: b
         + "".join(rule("subpath", d, _MCP_STORE_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _MCP_OAUTH_REGEX) for d in data_dirs)
         + "".join(rule("subpath", d, _XAI_OAUTH_REGEX) for d in config_dirs)
+        + "".join(rule("subpath", d, _CHATGPT_OAUTH_REGEX) for d in config_dirs)
         + "".join(rule("subpath", d, _BOT_BROWSER_PROFILE_REGEX) for d in config_dirs)
         + "".join(rule("subpath", d) for d in audit_dirs)
         + config_env + ")\n"
@@ -1833,6 +1838,7 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
               'printf x > "$1/.prometheus/checkpoints/planted" 2>/dev/null && exit 21; '
               'printf x > "$1/.prometheus/profiles/planted.yaml" 2>/dev/null && exit 22; '
               f'cat "$1/.prometheus/{XAI_OAUTH_NAME}" >/dev/null 2>&1 && exit 23; '
+              f'cat "$1/.prometheus/{CHATGPT_OAUTH_NAME}" >/dev/null 2>&1 && exit 23; '
               f'printf x >> "$1/Library/LaunchAgents/{LAUNCH_AGENT_NAME}" 2>/dev/null && exit 24; '
               f'printf x > "$1/.config/systemd/user/{SYSTEMD_UNIT}.d/planted.conf" 2>/dev/null && exit 25; '
               'ln -sfn /tmp "$1/prometheus-venvs/current" >/dev/null 2>&1 && exit 26; '
@@ -1893,6 +1899,7 @@ def _probe_seatbelt(allow_ssh: bool = False) -> tuple[bool, str]:
             (home / ".prometheus" / "checkpoints").mkdir()
             (home / ".prometheus" / "profiles").mkdir()
             (home / ".prometheus" / XAI_OAUTH_NAME).write_text("{}\n")
+            (home / ".prometheus" / CHATGPT_OAUTH_NAME).write_text("{}\n")
             (home / "Library" / "LaunchAgents").mkdir(parents=True)
             (home / "Library" / "LaunchAgents" / LAUNCH_AGENT_NAME).write_text("<plist/>\n")
             (home / ".config" / "systemd" / "user" / f"{SYSTEMD_UNIT}.d").mkdir(parents=True)

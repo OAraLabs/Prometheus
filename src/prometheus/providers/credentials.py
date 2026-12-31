@@ -25,6 +25,12 @@ def _xai_subscription_active() -> bool:
     return xai_oauth.is_logged_in()
 
 
+def _openai_subscription_active() -> bool:
+    from prometheus.providers import chatgpt_oauth
+
+    return chatgpt_oauth.is_logged_in()
+
+
 # Provider name → subscription source descriptor. A provider absent here has
 # no subscription path (API key only). ``is_active`` must be a no-network
 # store-presence probe (see module docstring).
@@ -36,6 +42,14 @@ SUBSCRIPTION_SOURCES: dict[str, dict[str, Any]] = {
             "or via Beacon (Config → Models)"
         ),
         "is_active": _xai_subscription_active,
+    },
+    "openai": {
+        "label": "ChatGPT subscription",
+        "hint": (
+            "sign in with `oara chatgpt-login` "
+            "(or `uv run python scripts/chatgpt_oauth_login.py`)"
+        ),
+        "is_active": _openai_subscription_active,
     },
 }
 

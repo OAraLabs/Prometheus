@@ -184,6 +184,8 @@ def _outside_agent_hidden_targets(
         str(data_dir / "mcp_oauth.json*"),
         str(home / ".prometheus" / "xai_oauth.json*"),
         str(cfg_dir / "xai_oauth.json*"),
+        str(home / ".prometheus" / "chatgpt_oauth.json*"),
+        str(cfg_dir / "chatgpt_oauth.json*"),
     )
     hidden_files: list[Path] = []
     for pattern in file_patterns:
