@@ -6,6 +6,73 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.11 (2026-12-31)
+
+### Before you upgrade
+
+- If your main model is a vLLM, LM Studio or TensorFold server (at any address) or an `openai_compatible` server at a
+  home address, Prometheus now sends it a test request in the background: fixed text and one made-up tool that is never
+  run, once plain and once streamed, and once more without the tool if the server refuses it. Nothing of yours is in it
+  beyond the model name and the server's own key, sent as for a chat, and the cloud providers are never asked. It is
+  sent after a start, up to four more times over about a quarter of an hour if the answer is missing or bad, and again
+  when the server restarts or serves another model. To notice that, Prometheus reads the server's model list once a
+  minute, so a restart that is over within a minute or two can go unnoticed. Such a server that a chat is routed to is
+  asked the same way once a turn goes there. On LM Studio the test can load the configured model, as a chat would. `oara
+  doctor` sends the same test each time it runs.
+- A model that `config/model_registry.yaml` doesn't list (any fine-tune) on such a server moves from adapter tier `full`
+  to `light` once the test call works: its tools go in the request and the system prompt no longer asks for JSON. To
+  keep `full`, name the model in `adapter.model_tiers` (`my-finetune: full`). On vLLM, tool calls need
+  `--enable-auto-tool-choice --tool-call-parser <style>`; without them the model stays on `full` and `oara doctor`
+  says so.
+- A local model reached by a per-chat pick, a routing rule, the cheap model, the escalation or a `router.fallback`
+  entry now gets its tier the way the main model does. One the registry lists as `light`, on llama.cpp and Ollama too,
+  now runs at `light` there; before, a route always ran at `full`.
+- On a vLLM, LM Studio or TensorFold server that reports its context window, a reply can now use up to 16,384 tokens,
+  never more than a quarter of the window, for a model Prometheus has no figure of its own for; a long conversation
+  lowers it, and conversations are not summarised any sooner. Before, it was 4,096 whatever the window.
+  `context.model_overrides.<model>.max_output_tokens` (or a route's `max_tokens`) sets it instead, within the same
+  quarter of the window as before. Coding runs stay at 4,096 on all three, and the terminal chat and workers stay at
+  4,096 on vLLM and LM Studio, unless `max_output_tokens` is set.
+- A tool call cut off at the output limit is no longer run. The model is asked to send it in smaller pieces; if nothing
+  makes up for it by the end of the turn, the reply says so (on the `/v1` API, with `finish_reason: length`).
+- No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
+  `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
+  `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
+
+### Changes
+
+- Providers: Prometheus now finds out whether tool calls work on your own vLLM, LM Studio, TensorFold or
+  `openai_compatible` server by trying one with a made-up tool, in the background (a coding run or a worker
+  tries before it starts; `--once` and `--route` chats don't try). A model the registry doesn't list
+  (any fine-tune) then gets adapter tier `light` when the call works. Before, it always got `full`, which adds "respond
+  ONLY with a JSON object" to the system prompt although the server already reads the model's own calls. It asks again
+  when the server comes up late, restarts or serves another model, and a new answer is used from the next turn. The
+  cloud providers and `openai_compatible` servers outside your home network are never asked. `adapter.model_tiers` and the
+  registry still decide first.
+- Providers: when tool calls don't work on such a server, the log says so once, and `oara doctor` says so with what to
+  check (on vLLM: `--tool-call-parser`).
+- Adapter: tier `light` leaves the system prompt unchanged for every model on an OpenAI-compatible server. Before, a
+  model with "gemma" in its name still got a list of the tools and a JSON example. Gemma on llama.cpp and Ollama is as
+  before.
+- Router: a local model reached by a per-chat pick, a routing rule, the cheap model, the escalation or a
+  `router.fallback` entry now gets its adapter tier the way the main model does: `adapter.model_tiers`, then the
+  registry, then what its server says about tool calls, then `full`. Before, it always got `full`, also on llama.cpp and
+  Ollama and for models the registry lists as `light`. A server is asked in the background when a route to it is used, so
+  the first turn or two there can still run at `full`. Cloud routes are as before.
+- Providers: a reply on your vLLM, LM Studio or TensorFold server can now use up to 16,384 tokens when the server reports
+  its context window, for a model Prometheus has no own figure for. It was 4,096 whatever the window, so a tool call that
+  writes a long file was cut off and lost. The limit is never more than a quarter of the window, a long conversation
+  lowers it, and conversations are not summarised any sooner than before. Without a reported window it stays at 4,096;
+  that includes coding runs, and the terminal chat and workers on vLLM and LM Studio. llama.cpp, Ollama, cloud models,
+  `max_output_tokens` and a route's `max_tokens` are as before.
+- Agent: when a reply is cut off at the output limit while it writes a tool call, you now see that. The turn used to end
+  as if it had finished, with the model's own "done" or with half a call shown as the answer. The model is still asked to
+  send the call in smaller pieces first; the note appears when nothing made up for it. A turn that ends on such a note
+  answers `finish_reason: length` on the `/v1` API.
+- Agent: two kinds of cut-off tool call ran with half their content, so a file could be written half and reported as
+  done: calls in Qwen's XML style, and calls whose JSON the server had completed itself. They are now recognised and not
+  run.
+
 ## 0.10.10 (2026-12-30)
 
 ### Before you upgrade
