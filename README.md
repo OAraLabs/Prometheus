@@ -179,7 +179,7 @@ Three commitments run through everything below:
 - Runs any model llama.cpp or Ollama can serve — Qwen, Gemma, Llama, Mistral, Phi, DeepSeek, Command-R
 - Optimized formatters for Qwen and Gemma, default formatter works with everything else
 - Auto-detects whatever model is loaded — swap the GGUF, restart, done
-- 10+ providers: llama.cpp, Ollama, OpenAI-compatible (OpenAI/Gemini/xAI/DeepSeek/Kimi/GLM/MiMo), Anthropic
+- 10+ providers: llama.cpp, Ollama, OpenAI-compatible (OpenAI/Gemini/xAI/DeepSeek/Kimi/GLM/MiMo/OpenRouter/Hugging Face), Anthropic
 - Configurable adapter strictness: STRICT (small models), MEDIUM (Qwen/Gemma), NONE (cloud APIs)
 - Per-session model override via slash command, REST, or Beacon's model switcher
 - Deferred tool loading (tri-state, default `auto`): cloud models get the full tool catalog; local models get a compact deferred catalog that hands back roughly 8K tokens of context on a 32K window

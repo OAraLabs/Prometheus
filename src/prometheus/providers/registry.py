@@ -136,11 +136,22 @@ CLOUD_DEFAULTS: dict[str, dict[str, Any]] = {
         "default_env": "QWEN_API_KEY",
         "default_base_url_env": "QWEN_BASE_URL",
     },
+    "huggingface": {
+        # Hugging Face Inference Providers, OpenAI-compatible router
+        # (huggingface.co/docs/inference-providers/tasks/chat-completion).
+        # Model ids are Hub ids, optionally suffixed :fastest, :cheapest or
+        # a provider name. The default was live on 33 providers, all with tool
+        # support (GET /v1/models, read 2026-12-31).
+        "base_url": "https://router.huggingface.co/v1",
+        "model": "zai-org/GLM-5.3-Flash",
+        "default_env": "HF_TOKEN",
+        "default_base_url_env": "HUGGINGFACE_BASE_URL",
+    },
 }
 
 # Providers that use the OpenAI-compatible wire format
 _OPENAI_COMPAT_PROVIDERS = {
-    "openai", "gemini", "xai", "deepseek", "kimi", "glm", "mimo", "qwen", "openrouter",
+    "openai", "gemini", "xai", "deepseek", "kimi", "glm", "mimo", "qwen", "openrouter", "huggingface",
 }
 
 # Local servers that speak the OpenAI wire but are NOT cloud services: LM Studio
@@ -644,5 +655,5 @@ class ProviderRegistry:
         return [
             "llama_cpp", "ollama", "lm_studio", "vllm", "tensorfold", "openai_compatible", "stub", "openai",
             "anthropic", "gemini", "xai", "deepseek", "kimi", "glm", "mimo",
-            "qwen", "openrouter",
+            "qwen", "openrouter", "huggingface",
         ]

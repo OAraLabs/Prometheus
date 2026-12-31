@@ -42,7 +42,7 @@ model:
   api_key: ""
   provider: "llama_cpp"             # llama_cpp, ollama, lm_studio, vllm, openai,
                                     # anthropic, gemini, xai, deepseek, kimi,
-                                    # glm, mimo, qwen
+                                    # glm, mimo, qwen, openrouter, huggingface
   base_url: "http://localhost:8080" # Inference server URL
   model: ""                         # A HINT, not an assertion. The BACKEND is authoritative:
                                     # whatever llama-server reports from /v1/models wins, and this

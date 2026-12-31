@@ -144,7 +144,7 @@ class TestTheEnvTemplate:
 
     def test_every_cloud_provider_setup_offers_has_its_variable_in_the_template(self):
         """The next provider added to the table cannot be forgotten here: OpenRouter already had been."""
-        listed = set(re.findall(r"^#\s+([A-Z][A-Z0-9_]+_API_KEY)=", _ENV_TEMPLATE, flags=re.MULTILINE))
+        listed = set(re.findall(r"^#\s+([A-Z][A-Z0-9_]+_(?:API_KEY|TOKEN))=", _ENV_TEMPLATE, flags=re.MULTILINE))
         missing = sorted({env for env, _model, _limit in init_mod._CLOUD_FAST_PROVIDERS.values()} - listed)
         assert missing == [], f"{missing} are offered by setup but absent from the env file template"
 
