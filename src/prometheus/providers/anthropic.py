@@ -198,6 +198,7 @@ class AnthropicProvider(ModelProvider):
     # this is a constant rather than a probe — unlike llama.cpp, where vision depends
     # on whether an mmproj was loaded and is read from /props.modalities.
     supports_vision: bool = True
+    can_see: bool | None = True
 
     api_enforced_structure: bool = True
 

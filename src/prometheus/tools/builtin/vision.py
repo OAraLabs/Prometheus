@@ -66,6 +66,30 @@ def _image_to_base64_data_url(path: str) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+#: What a server says when the model it serves takes no pictures: vLLM (a text-only model; pictures switched off),
+#: llama.cpp without an mmproj, Ollama, and hosted OpenAI-compatible APIs.
+_TAKES_NO_PICTURES = (
+    "not a multimodal model",
+    "at most 0 image",
+    "image input is not supported",
+    "missing data required for image input",
+    "does not support image",
+    "image_url is only supported by",
+    "unknown variant `image_url`",
+)
+
+
+def _refused_the_picture(exc: BaseException) -> bool:
+    """Did the server refuse because its model takes no pictures (and not for some other reason)?"""
+    said = str(exc)
+    try:
+        said += exc.response.text  # type: ignore[attr-defined]  # httpx.HTTPStatusError: the body says why
+    except Exception:  # noqa: BLE001 - no response, or a body nobody read
+        pass
+    said = said.lower()
+    return any(phrase in said for phrase in _TAKES_NO_PICTURES)
+
+
 class VisionInput(BaseModel):
     image_path: str = Field(description="Local file path to the image")
     question: str = Field(
@@ -172,7 +196,8 @@ class VisionTool(BaseTool):
                 return ToolResult(
                     output=f"Image received ({path.name}, {path.stat().st_size} bytes) "
                     f"but model returned no description. The model may not support vision.",
-                    is_error=False,
+                    # An error: as a result it was handed on as the picture's description.
+                    is_error=True,
                 )
             return ToolResult(output=description)
 
@@ -182,6 +207,7 @@ class VisionTool(BaseTool):
                 output=f"Image at {path.name} ({path.stat().st_size} bytes). "
                 f"Vision analysis unavailable: {exc}",
                 is_error=True,
+                metadata={"takes_no_pictures": _refused_the_picture(exc)},
             )
 
     def is_read_only(self, arguments: BaseModel) -> bool:

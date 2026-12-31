@@ -6827,6 +6827,10 @@ def create_app(
         FastAPI holds its own reference from the decorator, but the module-level
         name resolved to whichever came last. Renamed while wiring the lint
         gate (ruff F811).
+
+        ``content`` is text. It may also be a list of text and picture parts;
+        no picture is read here, so the model gets a note that it did not see
+        one and the reply says so in ``notices``.
         """
         # Paused (engine/pause.py): nothing new runs, and the message is not kept to run on resume.
         if (refusal := paused_response(request)) is not None:
@@ -6834,6 +6838,19 @@ def create_app(
         session_id = body.get("session_id", "")
         content = body.get("content", "")
         if not session_id or not content:
+            return JSONResponse(status_code=400, content={"error": "session_id and content required"})
+        from prometheus.gateway.unseen_pictures import API_CHAT, text_and_pictures, unseen_note, unseen_notice
+
+        parsed = text_and_pictures(content)
+        if parsed is None:
+            return JSONResponse(status_code=400, content={
+                "error": "content must be a string, or a list of text and picture parts"})
+        content, pictures = parsed
+        notices: dict[str, list[str]] = {}
+        if pictures:
+            content = f"{unseen_note(API_CHAT, count=pictures)}\n{content}".strip()
+            notices = {"notices": [unseen_notice(API_CHAT, count=pictures)]}
+        elif not content:
             return JSONResponse(status_code=400, content={"error": "session_id and content required"})
         from prometheus.memory.session_kind import is_bot_session as _is_bot_session
 
@@ -6975,6 +6992,7 @@ def create_app(
                     "input_tokens": result.usage.input_tokens,
                     "output_tokens": result.usage.output_tokens,
                 },
+                **notices,
             }
             # The model that answered, which a fallback makes differ from the configured one.
             # Omitted, not null, when no model answered (an ending the loop wrote itself).
@@ -6993,6 +7011,7 @@ def create_app(
                 "text": cap.notice,
                 "stop_reason": "max_turns_exhausted",
                 "max_turns": cap.max_turns,
+                **notices,
             }
         except Exception as exc:
             from prometheus.api.turn_errors import (
