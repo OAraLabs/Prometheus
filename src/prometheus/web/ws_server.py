@@ -2130,13 +2130,14 @@ class WebSocketBridge:
             return 0
         busy = self._turn_busy(session_id)
         pending = self._pending_for(session_id)
-        for i, p in enumerate(turns):
-            p.held = False
-            p.heartbeat = None
-            p.queued = busy or i > 0
-            pending.append(p)
+        # A NEW PendingTurn for each, never the held one un-held: the turn that was waiting when Stop held it may
+        # still be waiting for the session (a send-on tapped before the stopped turn has let go). It holds the old
+        # object, which stays held for good, so it leaves without running, and only the new turn runs the message.
+        fresh = [dataclasses.replace(p, held=False, heartbeat=None, queued=busy or i > 0)
+                 for i, p in enumerate(turns)]
+        pending.extend(fresh)
         await self._broadcast_waiting(session_id)
-        for p in turns:
+        for p in fresh:
             asyncio.create_task(self._run_agent(
                 session_id, session, mode=p.mode, tool_choice=p.tool_choice,
                 **({} if p.operator else {"operator": False}),

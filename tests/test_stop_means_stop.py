@@ -63,11 +63,14 @@ class _Model(ModelProvider):
     ending on a person's message gets an answer.
     """
 
-    def __init__(self, script=None, *, local: bool, llama: bool = False) -> None:
+    def __init__(self, script=None, *, local: bool, llama: bool = False, slow_stop: bool = False) -> None:
         if local:
             self.provider_name = "llama_cpp"
         self.script = list(script or [])
         self.llama = llama
+        # A slow stop: a Stop landing while a call is parked does not end the call until its gate opens, so the
+        # stopped turn keeps the session for a while after Stop (a server slow to abort a request).
+        self.slow_stop = slow_stop
         self.requests: list = []
         self.gates: dict[int, asyncio.Event] = {}
         self.entered: dict[int, asyncio.Event] = {}
@@ -83,7 +86,13 @@ class _Model(ModelProvider):
         if n in self.entered:
             self.entered[n].set()
         if n in self.gates:
-            await self.gates[n].wait()
+            try:
+                await self.gates[n].wait()
+            except asyncio.CancelledError:
+                if not self.slow_stop:
+                    raise
+                await self.gates[n].wait()
+                raise
         if self.llama and not self.script:
             last = request.messages[-1] if request.messages else None
             if last is not None and last.role == "assistant":
@@ -309,6 +318,105 @@ def test_rest_interrupt_reports_held_and_send_on_and_waiting_routes():
     bare = create_app({})
     assert TestClient(bare).post("/api/chat/send-on", json={"session_id": "s"}).status_code == 503
     assert TestClient(bare).get("/api/sessions/s/waiting").status_code == 503
+
+
+async def _running_with_one_waiting(local: bool, *, slow_stop: bool = False):
+    """A turn is running (round 2 parked) and a second message waits behind it. Nothing is stopped yet.
+
+    Round 2 is stopped before it takes a scripted step, so a turn that answers the question is one call ("ok")."""
+    model = _Model([("tool", "read_note", {"path": "notes/c.md"})], local=local, slow_stop=slow_stop)
+    model.gate(2)
+    bridge, mgr, frames = _world(model)
+    sid = f"desktop:tap-{local}-{slow_stop}"
+    _unfinished_history(mgr.get_or_create(sid))
+    await bridge._handle_send_message(sid, "continue")
+    await model.entered[2].wait()
+    await bridge._handle_send_message(sid, "what model is this?", client_msg_id="c-2")
+    return model, bridge, mgr, frames, sid
+
+
+def _answers_to_the_question(model, start: int) -> int:
+    """How many calls, from call *start* on, were a turn answering the held question: its request carries it."""
+    return sum(1 for r in model.requests[start:] if "what model is this?" in _texts(r))
+
+
+async def _settled(model, frames, sid, idles: int) -> None:
+    await _until(lambda: _idles(frames, sid) >= idles)
+    await asyncio.sleep(0.1)   # a second run, if there were one, has had time to call the model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [True, False], ids=["local", "cloud"])
+async def test_a_fast_tap_sends_on_once(local):
+    """Send-on at once after Stop, before the stopped turn has let go of the session: the message runs once.
+
+    The waiting turn still holds its own PendingTurn; send-on must not wake that one as well as starting a new
+    turn (Review #2 reproduced two model calls here, 3 of 3, before the fix)."""
+    model, bridge, mgr, frames, sid = await _running_with_one_waiting(local)
+    before = len(model.requests)
+    assert bridge.interrupt_turn(sid) is True
+    assert await bridge.send_on(sid) == 1
+    model.gates[2].set()
+    await _settled(model, frames, sid, idles=3)   # the stopped turn, the old waiting task leaving, the send-on turn
+    assert _answers_to_the_question(model, before) == 1
+    assert len(model.requests) == before + 1
+    stored = [m.text for m in mgr.get(sid).messages]
+    assert stored.count("what model is this?") == 1 and stored.count("ok") == 1
+    assert bridge.waiting_state(sid) == {"session_id": sid, "running": False, "waiting": 0, "held": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [True, False], ids=["local", "cloud"])
+async def test_a_slow_stop_sends_on_once(local):
+    """The stopped turn keeps the session for a while after Stop; a send-on in that time runs the message once,
+    and only after the stopped turn has ended."""
+    model, bridge, mgr, frames, sid = await _running_with_one_waiting(local, slow_stop=True)
+    before = len(model.requests)
+    assert bridge.interrupt_turn(sid) is True
+    await asyncio.sleep(0.05)                       # Stop pressed; the stopped turn is still on the session
+    assert await bridge.send_on(sid) == 1
+    await asyncio.sleep(0.05)
+    assert len(model.requests) == before            # nothing runs while the stopped turn holds the session
+    assert bridge.waiting_state(sid)["waiting"] == 1
+    model.gates[2].set()
+    await _settled(model, frames, sid, idles=3)
+    assert _answers_to_the_question(model, before) == 1
+    assert len(model.requests) == before + 1
+    assert [m.text for m in mgr.get(sid).messages].count("ok") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow_stop", [False, True], ids=["fast-stop", "slow-stop"])
+async def test_two_quick_send_ons_send_it_on_once(slow_stop):
+    model, bridge, mgr, frames, sid = await _running_with_one_waiting(True, slow_stop=slow_stop)
+    before = len(model.requests)
+    assert bridge.interrupt_turn(sid) is True
+    assert await bridge.send_on(sid) == 1
+    assert await bridge.send_on(sid) == 0           # nothing held any more: the second tap sends nothing
+    model.gates[2].set()
+    await _settled(model, frames, sid, idles=3)
+    assert await bridge.send_on(sid) == 0
+    assert _answers_to_the_question(model, before) == 1
+    assert len(model.requests) == before + 1
+
+
+@pytest.mark.asyncio
+async def test_stop_again_before_a_sent_on_turn_starts_holds_it_again():
+    """Stop, send-on, Stop again while the stopped turn still holds the session: the message is held again and
+    does not run; a later send-on runs it once."""
+    model, bridge, mgr, frames, sid = await _running_with_one_waiting(True, slow_stop=True)
+    before = len(model.requests)
+    assert bridge.interrupt_turn(sid) is True
+    assert await bridge.send_on(sid) == 1
+    bridge.interrupt_turn(sid)
+    assert len(bridge.waiting_state(sid)["held"]) == 1
+    model.gates[2].set()
+    await _until(lambda: _idles(frames, sid) >= 3)
+    await asyncio.sleep(0.1)
+    assert _answers_to_the_question(model, before) == 0
+    assert await bridge.send_on(sid) == 1
+    await _settled(model, frames, sid, idles=4)
+    assert _answers_to_the_question(model, before) == 1
 
 
 @pytest.mark.asyncio
