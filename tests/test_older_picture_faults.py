@@ -165,11 +165,13 @@ def test_the_gateways_read_the_model_off_the_real_loop():
 
 
 @describing
-def test_a_server_in_openais_form_is_asked_exactly_as_before(send, serve, tmp_path):  # noqa: F811
+def test_a_server_in_openais_form_is_asked_as_before_and_not_to_think(send, serve, tmp_path):  # noqa: F811
+    """A picture's description is a side call, so a local server is asked not to think (``providers/thinking.py``)."""
     server = serve("vllm", sees=True)
     send(tmp_path, server.provider(vision=True), caption="What is this?")
     assert server.asked == [{
         "model": MODEL, "max_tokens": 2000, "stream": True, "stream_options": {"include_usage": True},
+        "chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none",
         "messages": [
             {"role": "system", "content": ANALYZE},
             {"role": "user", "content": [

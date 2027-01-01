@@ -216,6 +216,7 @@ class LLMCallEnvelope:
         operation: str = "_call_model",
         context: dict[str, Any] | None = None,
         session_id: str | None = None,
+        side_call: bool = True,
     ) -> Any:
         """Invoke the model and return concatenated text on success.
 
@@ -234,6 +235,10 @@ class LLMCallEnvelope:
         ``session_id`` is the conversation the call serves, for the row's
         column (WP-X.21 T10); None for a call that serves none. Descriptive
         only, like every telemetry session id.
+
+        ``side_call=False`` is for a caller whose model is there to think (the
+        escalation teacher); every other call is a short one that asks the
+        model not to (``ApiMessageRequest.side_call``).
         """
         from prometheus.engine.messages import ConversationMessage, TextBlock
         from prometheus.providers.base import (
@@ -267,6 +272,7 @@ class LLMCallEnvelope:
             max_tokens=max_tokens,
             suppress_tools=True,
             tool_choice="none",
+            side_call=side_call,
         )
 
         # PAUSE EVERYTHING (engine/pause.py): no side model call while paused (titles, compaction, extraction, the
@@ -381,7 +387,8 @@ class LLMCallEnvelope:
         - On completion, one ``subsystem_runs`` row records the
           ``UsageSnapshot`` tokens, duration, round index, session id,
           model id, and the EFFECTIVE thinking flag for the call
-          (``request.suppress_thinking`` when set, else the provider's
+          (what the client says it asked for, when it says; else
+          ``request.suppress_thinking`` when set, else the provider's
           configured default; NULL when the provider has no such knob).
         - While paused (engine/pause.py) the provider is never asked: ``Paused`` is raised before anything is
           recorded. Session titles and conversation summaries stream through here from background tasks a pause
@@ -434,6 +441,8 @@ class LLMCallEnvelope:
                     stop_reason = event.stop_reason
                     dropped_malformed = getattr(event, "dropped_malformed", 0)
                     served_model = getattr(event, "served_model", None)
+                    if getattr(event, "thinking_asked", None) is not None:
+                        thinking = event.thinking_asked
                     msg = event.message
                     empty_content = not (
                         (msg.text or "").strip() or msg.tool_uses

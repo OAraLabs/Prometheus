@@ -371,6 +371,7 @@ async def _call_vision(
         max_tokens=max_tokens,
         suppress_tools=True,
         tool_choice="none",
+        side_call=True,
     )
     text_parts: list[str] = []
     async for event in provider.stream_message(request):

@@ -44,6 +44,13 @@ class ApiMessageRequest:
     # (Ollama's ``options.num_ctx``) is asked for exactly this, so the window
     # served is the window budgeted. Every other provider ignores it.
     context_window: int | None = None
+    # A short call Prometheus makes for itself (a title, a summary, memory, a
+    # picture's description) rather than a turn somebody waits on. Its answer
+    # limit is small, so a model that thinks first can spend all of it and
+    # answer nothing: vLLM, LM Studio, TensorFold and a plain OpenAI-style
+    # server are asked not to think (``providers.thinking``). llama.cpp and
+    # Ollama already are, by ``suppress_thinking``, and ignore this.
+    side_call: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,9 @@ class ApiMessageCompleteEvent:
     # Of those, the file each was for, by id, where the arguments got that far:
     # a later call for the same file makes a cut one good, another file's does not.
     unreadable_targets: dict[str, str] = field(default_factory=dict)
+    # False when this call asked the server not to think and the server took the
+    # request; None when nothing was asked, or the client does not say.
+    thinking_asked: bool | None = None
 
 
 ApiStreamEvent = ApiTextDeltaEvent | ApiMessageCompleteEvent

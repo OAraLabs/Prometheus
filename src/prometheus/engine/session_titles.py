@@ -94,6 +94,7 @@ async def generate_title(provider, model: str, user: str, assistant: str,
         max_tokens=24,
         suppress_tools=True,
         tool_choice="none",
+        side_call=True,
     )
     try:
         # Through the envelope (WP-X.21 T11): the request passes unchanged,
