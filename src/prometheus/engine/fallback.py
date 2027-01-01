@@ -382,6 +382,8 @@ async def stream_round_with_fallback(
     # the fallback attempt is reported as itself rather than as "during handling of the above".
     assert decision is not None and target is not None
     on_degrade(decision)
+    if pictures is not None:
+        pictures.fell_back()
 
     # The degrade goes into the REPLY, ahead of the fallback's answer. A notice the reader has to
     # go looking for is a silent degrade, and a log line is exactly that.

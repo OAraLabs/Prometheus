@@ -363,6 +363,24 @@ def test_a_fallback_that_takes_no_pictures_answers(config, sent, serve, tmp_path
     assert_put_in_words(other.asked[-1])
 
 
+def test_a_fallback_is_not_shown_what_the_chats_own_model_could_not_see(serve, tmp_path):  # noqa: F811
+    """A picture goes to the fallback only where the chat's model was sent it too. Here that model takes none, and its
+    key has stopped working; the fallback does see, and has never been sent this picture."""
+    claude, text_only, other = serve("anthropic", sees=True), serve("vllm"), serve("vllm", sees=True)
+    target = FallbackTarget(model="other", provider_name="vllm", provider=other.provider(vision=True),
+                            is_local_backend=False)
+    chat = Chat(tmp_path, text_only, fallback=target)
+    chat.move_to(claude, vision=True)
+    assert_answered(chat.picture("What is this?"))
+    chat.move_back()
+    text_only.refuse_key = True
+    turn = chat.say("And what colour is it?")
+    assert turn.errors == [] and turn.reply.endswith(SEEN)
+    assert turn.person == []
+    assert text_only.pictures == other.pictures == [] and claude.pictures == [PICTURE]
+    assert_put_in_words(other.asked[-1])
+
+
 def test_a_bot_whose_model_takes_no_pictures_answers(serve, tmp_path):  # noqa: F811
     """The main model sees, so the bridge attaches the picture; the bot's own model is another one."""
     from dataclasses import replace

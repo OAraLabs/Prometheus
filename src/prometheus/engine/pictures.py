@@ -29,6 +29,7 @@ class Pictures:
         self._why: Unseen | None = None  # the last request's pictures went in words, and why
         self._new: list[tuple[int, str]] = []  # those nobody had answered yet: the block's id, its file name
         self._sent = False  # it carried a picture
+        self._held_back = False  # the fallback answers for a model that was not sent them
 
     def for_model(self, messages: list[ConversationMessage], provider: Any) -> list[ConversationMessage]:
         """*messages* as *provider* can take them: the same ones, or with each picture in words."""
@@ -39,7 +40,7 @@ class Pictures:
             return messages
         refused = any(p is provider for p in self._refused)
         cannot = refused or getattr(provider, "can_see", None) is False
-        if not cannot and getattr(provider, "supports_vision", False):
+        if not cannot and not self._held_back and getattr(provider, "supports_vision", False):
             self._sent = True
             return messages
         from prometheus.gateway.unseen_pictures import CANNOT_SEE, NOT_READ
@@ -57,7 +58,7 @@ class Pictures:
         """Does *provider*'s server take pictures again? Asked when the last request put them in words only because
         that server had refused one in an earlier run: it may have been restarted with vision since."""
         if (
-            self._why is None or not getattr(provider, "supports_vision", False)
+            self._why is None or self._held_back or not getattr(provider, "supports_vision", False)
             or any(p is provider for p in self._refused)
         ):
             return False
@@ -76,6 +77,12 @@ class Pictures:
         self._refused.append(provider)
         provider.picture_refused()
         return True
+
+    def fell_back(self) -> None:
+        """The fallback answers instead. It is sent the pictures only where the model it stands in for was: that one
+        not seeing them is no reason to show them to another."""
+        self._held_back = self._why is not None
+        self._why, self._new = None, []
 
     def notice(self) -> str | None:
         """What to tell the person about the request just answered: the new pictures that went in words, once each.
