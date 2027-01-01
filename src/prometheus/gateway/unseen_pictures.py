@@ -52,6 +52,17 @@ def unseen_note(why: Unseen, *, names: Sequence[str] = (), count: int = 1) -> st
         "Do not guess what it shows, from a file name or anything else. Say you could not see it.")
 
 
+def unseen_in_chat(why: Unseen, *, names: Sequence[str] = (), count: int = 1) -> str:
+    """The note that stands in for *count* pictures a chat holds, in a request to a model that can't see them
+    (``engine/pictures.py``). The chat may already say what they show: a model that saw them can have answered."""
+    count = max(count, len(names))
+    what, it, they = (f"{count} pictures", "them", "they show") if count > 1 else ("a picture", "it", "it shows")
+    return attachment_note(
+        f"The user sent {what}{_listed(names)}. You have not seen {it}: {why.to_model}. "
+        f"Do not guess what {they}, from a file name or anything else. What this chat already says about {it} still "
+        f"stands. When it matters, say you could not see {it}.")
+
+
 def unseen_notice(why: Unseen, *, names: Sequence[str] = (), count: int | None = 1) -> str:
     """The sentence for the person who sent *count* pictures. ``None``: an album, whose size is not known."""
     if count is None:

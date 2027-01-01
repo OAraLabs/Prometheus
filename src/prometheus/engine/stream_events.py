@@ -58,6 +58,17 @@ class ProviderDegraded:
 
 
 @dataclass(frozen=True)
+class PicturesUnseen:
+    """The person's new pictures went to the model in words, because it can't see them (``engine/pictures.py``).
+
+    Yielded ahead of the reply, once per picture, for a surface that shows the chat: *notice* is the sentence for the
+    person. The model was told in its own message.
+    """
+
+    notice: str
+
+
+@dataclass(frozen=True)
 class RoundDiscarded:
     """The round whose text was just streamed is DISCARDED (#772).
 
