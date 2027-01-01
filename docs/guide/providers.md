@@ -116,7 +116,7 @@ Many models think before they answer. That can help with hard work, and it makes
 | `on` | On | On | Off |
 | `off` | Off | Off | Off |
 
-Change it in the app, with `PUT /api/model/thinking` or `PUT /api/backends/{name}/thinking`, or in the file. Through the app or the API it counts from the next message, without a restart. Cloud models are not affected.
+Change it in the app, with `PUT /api/model/thinking` or `PUT /api/backends/{name}/thinking`, or in the file. Through the app or the API it counts from the next message, without a restart. Cloud models are not affected. An `openai_compatible` server at a public address counts as one: it is sent nothing about thinking, titles and memory included, until you choose `on` or `off` for it. The older `suppress_thinking` line does nothing there.
 
 Not every model can be switched, and a server can ignore the request without saying so. So Prometheus asks each model three short questions (at most 64 tokens each) and looks at the answers: `works`, `always_on`, `always_off`, or `refused` when the server refuses the request. This never loads a model or wakes a machine: a main model on llama.cpp, vLLM or TensorFold is asked after the start, and any other model, or one on a saved machine, after its first real answer. Where thinking can't be turned off, titles and memory get more room, so they still get an answer.
 

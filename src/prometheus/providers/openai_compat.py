@@ -26,6 +26,8 @@ from prometheus.providers.retry import stream_with_retry
 from prometheus.providers.thinking import (
     ASK_OFF,
     ASK_ON,
+    NEVER,
+    ON,
     note_use,
     refusal_kind,
     room_for,
@@ -348,7 +350,7 @@ class OpenAICompatProvider(ModelProvider):
     ) -> AsyncIterator[ApiStreamEvent]:
         """Stream a response with exponential-backoff retry."""
         server = self.thinking_server
-        think = wanted(self.configured_thinking, request) if server else None
+        think = wanted(self.configured_thinking, request) if server and self._may_be_asked() else None
         if server:
             note_use(server, request.model or self._model)
 
@@ -367,6 +369,11 @@ class OpenAICompatProvider(ModelProvider):
 
         local = self.provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS
         return server_key(self.provider_name, self._base_url) if local else ""
+
+    def _may_be_asked(self) -> bool:
+        """An ``openai_compatible`` server at a public address is a cloud service: it is sent nothing it was not sent
+        before, side calls included, until the owner chooses on or off for it."""
+        return self.configured_thinking in (ON, NEVER) or self.is_own_server()
 
     async def _call_asking(self, request: ApiMessageRequest, think: bool) -> AsyncIterator[ApiStreamEvent]:
         """One attempt that asks the model to think, or not to, sent again without a field the server refuses.

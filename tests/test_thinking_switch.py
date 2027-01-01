@@ -236,6 +236,55 @@ def test_the_word_in_the_file(word: Any, caplog: pytest.LogCaptureFixture) -> No
     assert bool(caplog.records) is (word in ("sometimes", 3) and word is not True)
 
 
+# ── an openai_compatible server at a public address is a cloud service ───────
+
+ANY_CALL = [CHAT, SIDE, CODING, {"suppress_thinking": True}]
+
+
+@pytest.fixture
+def far(start: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A plain server whose address counts as public."""
+    monkeypatch.setattr("prometheus.providers.locality.is_home_address", lambda _url: False)
+    return start("openai_compatible")
+
+
+@pytest.mark.parametrize("call", ANY_CALL)
+@pytest.mark.parametrize("line", [{}, {"thinking": "auto"}, {"suppress_thinking": True}, {"suppress_thinking": False}])
+async def test_a_public_address_is_sent_nothing_about_thinking(far: Any, line: dict[str, Any], call: dict[str, Any]) -> None:
+    await ask(ProviderRegistry.create(far.config(**line)), **call)
+    assert len(far.asked) == 1 and not far.asked[0].keys() & {TEMPLATE, EFFORT}
+
+
+@pytest.mark.parametrize("call", ANY_CALL)
+@pytest.mark.parametrize("word", ["on", "off"])
+async def test_until_the_owner_chooses(far: Any, word: str, call: dict[str, Any]) -> None:
+    await ask(ProviderRegistry.create(far.config(thinking=word)), **call)
+    assert asks(far.asked[0]) is (word == "on" and call in (CHAT, CODING))
+
+
+@pytest.mark.parametrize(("provider", "address", "own"), [
+    ("openai_compatible", "https://models.example.com/v1", False), ("openai_compatible", "http://8.8.8.8:8000/v1", False),
+    ("openai_compatible", "http://192.168.1.9:8000/v1", True), ("openai_compatible", "http://box.lan:8000/v1", True),
+    ("vllm", "https://models.example.com/v1", True),        # local by name, as everywhere (providers/locality.py)
+])
+def test_the_address_decides(provider: str, address: str, own: bool) -> None:
+    old = {"provider": provider, "base_url": address, "model": "m", "suppress_thinking": True}
+    client = ProviderRegistry.create(old)
+    assert client._may_be_asked() is own and client.configured_thinking == (th.CHATS_OFF if own else None)
+
+
+async def test_the_app_can_choose_for_a_public_address_and_undo_it(
+    far: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    d = Daemon(tmp_path, yaml.safe_dump({"model": far.config(suppress_thinking=True)}), monkeypatch)
+    now = d.call("GET", "/api/model/thinking")
+    assert (now["available"], now["thinking"], now["source"], now["reason"]) == (True, "auto", "default", "not_home")
+    for word, said in (("off", False), ("auto", None)):
+        d.call("PUT", "/api/model/thinking", {"thinking": word})
+        await ask(d.main, **SIDE)
+        assert asks(far.asked[-1]) is said
+
+
 # ── a server that refuses a field ────────────────────────────────────────────
 
 
@@ -648,3 +697,7 @@ def test_doctor_says_when_a_line_is_not_read() -> None:
     assert both is not None and "delete that line" in both.message and "thinking is off" in both.message
     bad = check_thinking({"model": {"thinking": "sometimes"}})
     assert bad is not None and "'sometimes'" in bad.message and bad.status == "warning"
+    away = {"provider": "openai_compatible", "base_url": "https://models.example.com/v1", "suppress_thinking": True}
+    unread = check_thinking({"model": away})
+    assert unread is not None and "public address" in unread.message and unread.status == "warning"
+    assert check_thinking({"model": {**away, "base_url": "http://192.168.1.9:8000/v1"}}) is None

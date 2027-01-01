@@ -140,7 +140,7 @@ def _chats_think(it: _Model, switch: th.Switch) -> bool | None:
 def _source(it: _Model) -> str:
     if th.written_setting(it.section) is not None or (it.client is None and it.setting is not None):
         return "config"
-    return "default" if it.section.get("suppress_thinking") is None else "suppress_thinking"
+    return "default" if it.section.get("suppress_thinking") is None or not _at_home(it) else "suppress_thinking"
 
 
 def block(it: _Model, *, why_not: str = "") -> dict[str, Any]:
@@ -151,7 +151,7 @@ def block(it: _Model, *, why_not: str = "") -> dict[str, Any]:
                 "chats_think": None, "checked_at": None, "reason": "cloud", "detail": DETAILS["cloud"]}
     switch = th.switch_of(it.server, it.model)
     setting = {None: th.AUTO, th.CHATS_OFF: th.NEVER}.get(it.setting, it.setting)
-    if it.setting is None and it.section.get("suppress_thinking") is False:
+    if it.setting is None and it.section.get("suppress_thinking") is False and _at_home(it):
         setting = th.ON       # llama.cpp keeps that line's own meaning, which is this one in all but side calls
     reason = why_not or switch.reason
     if not why_not and switch.result == th.UNKNOWN and not _at_home(it):

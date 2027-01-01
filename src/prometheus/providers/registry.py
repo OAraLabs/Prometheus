@@ -615,7 +615,9 @@ class ProviderRegistry:
                 provider_name=provider_name,
             )
             if provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS:
-                client.configured_thinking = setting_from_config(config)
+                setting = setting_from_config(config)
+                # The old line never did anything here. At a public address it still doesn't (_may_be_asked; doctor says so).
+                client.configured_thinking = setting if client.is_own_server() else written_setting(config)
             return client
 
         if provider_name == "anthropic":
