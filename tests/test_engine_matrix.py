@@ -663,7 +663,8 @@ def long_chat_in_a_smaller_window(d: Daemon) -> None:
         since = time.time()
         said = d.say("grown", "Hello again.")
         assert "[error" not in said and "Hello" in said, said
-        assert not d.chats(since)[-1].get("_dropped"), f"the server dropped {d.chats(since)[-1]['_dropped']} messages, and nobody was told"
+        dropped = d.chats(since)[-1].get("_dropped")
+        assert not dropped or "left out" in said, f"the server dropped {dropped} messages, and nobody was told"
     finally:
         d.server.restart(window=WINDOW)
 
@@ -697,7 +698,6 @@ GAPS: dict[str, set[str]] = {
     "sees_a_picture": {"vllm", "ollama", "lm_studio", "openai_compatible"},
     "server_is_not_asked_for_props": {"vllm", "openai_compatible"},
     "renamed_model": {"vllm", "ollama", "openai_compatible"},
-    "long_chat_in_a_smaller_window": {"lm_studio"},
     "window_is_back": {"openai_compatible"},  # it publishes no window, so nothing says that it grew
 }
 

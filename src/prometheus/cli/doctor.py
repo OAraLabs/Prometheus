@@ -1916,6 +1916,21 @@ def check_tool_calls(config: dict[str, Any], timeout: float = 20.0) -> Diagnosti
     return tool_calls_row(answer) if answer is not None else None
 
 
+def check_context_windows(config: dict[str, Any], timeout: float = 5.0) -> list[DiagnosticCheck]:
+    """Is the window each of the owner's model servers gave its model big enough? One row per server that answers and
+    says. Only reads."""
+    from prometheus.providers.backends import PRIMARY_NAME
+    from prometheus.providers.loaded_window import rows
+
+    try:
+        found = rows(config, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 - a doctor row must not take the report down
+        return [DiagnosticCheck(name="Context window", category="model", status="info",
+                                message=f"not known: {type(exc).__name__}")]
+    return [DiagnosticCheck(name="Context window" + ("" if name == PRIMARY_NAME else f" ({name})"), category="model",
+                            status="ok" if good else "warning", message=text) for name, good, text in found]
+
+
 def run_extended_checks(
     config: dict[str, Any],
     *,
@@ -1939,6 +1954,7 @@ def run_extended_checks(
         reach,
         model,
         *([tool_row] if tool_row is not None else []),
+        *check_context_windows(config, timeout=timeout),
         check_web_port(config),
         *([bind_row] if bind_row is not None else []),
         *([pairing_row] if pairing_row is not None else []),

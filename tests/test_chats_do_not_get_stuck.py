@@ -183,10 +183,14 @@ class Server:
     def __init__(self, publishes: int | None) -> None:
         self.publishes, self.up, self.asked = publishes, True, 0
 
+    def status(self, name: str) -> Any:
+        """What the last answer said; None for a server this is not."""
+        return SimpleNamespace(provider="vllm", ok=self.up, model="m", n_ctx=self.publishes) if name == PRIMARY_NAME else None
+
     async def probe(self, name: str, *, force: bool) -> Any:
         assert (name, force) == (PRIMARY_NAME, True)
         self.asked += 1
-        return SimpleNamespace(ok=self.up, model="m", n_ctx=self.publishes)
+        return self.status(name)
 
 
 def compactor(server: Server) -> ContextCompactor:
