@@ -49,8 +49,8 @@ TITLE_SYSTEM = "You name conversations. Respond with only the title."
 THINKING_QUESTION = "What is 17 plus 4? Answer with the number only."
 #: It asks with nothing said about thinking, with thinking off, and with it on.
 CHECK_LIMIT = 3
-#: The answer of a model that doesn't think, which changes no later request. By the address of the local engines only:
-#: the check never goes to a hosted service, so there it is an extra request like any other.
+#: The answer of a model that doesn't think, which changes no later request, in the two formats the local engines speak.
+#: The check never goes to a hosted service, so there it is an extra request like any other, whatever the format.
 CHECK_ANSWER = {
     "/api/chat": ("application/x-ndjson", json.dumps(
         {"message": {"role": "assistant", "content": "21"}, "done": True, "done_reason": "stop",

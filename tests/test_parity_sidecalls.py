@@ -112,7 +112,8 @@ def test_the_thinking_check_gets_an_answer_of_its_own_and_three_at_most():
     assert request_kind(_main(QUESTION)) == MAIN                 # the same words from a person are a turn
     st = _state(_main("one"))
     server = ModelServer(st)
-    url = f"http://127.0.0.1:{server.start(['primary'])['primary']}"
+    ports = server.start(["primary", "hosted"])
+    url, hosted = (f"http://127.0.0.1:{ports[label]}" for label in ("primary", "hosted"))
     try:
         for _ in range(3):
             assert _post(url + PATH, _summary(QUESTION)) == (200, CHECK_ANSWER[PATH][1])     # not turn one's reply
@@ -121,8 +122,9 @@ def test_the_thinking_check_gets_an_answer_of_its_own_and_three_at_most():
         assert _post(url + PATH, _summary("What is 17 plus 5? Answer with the number only."))[0] == 400
         assert _post(url + PATH, _summary(QUESTION))[0] == 400                    # a fourth
         assert _post(url + PATH, _summary(QUESTION) | {"model": "other"})[0] == 200   # another model's first
-        assert _post(url + "/v1/messages", _summary(QUESTION) | {"model": "hosted"})[0] == 400
-        assert [s.recorded_index for s in st.served] == [0, None, None, None]
+        for path in (PATH, "/v1/messages"):                      # a hosted service, in either format
+            assert _post(hosted + path, _summary(QUESTION))[0] == 400
+        assert [s.recorded_index for s in st.served] == [0, None, None, None, None]
     finally:
         server.stop()
 

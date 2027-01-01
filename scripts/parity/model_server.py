@@ -206,7 +206,7 @@ class ServerState:
         key = (upstream, str(norm.get("model")))
         with self.lock:
             self.checks[key] = self.checks.get(key, 0) + 1
-            if self.checks[key] > CHECK_LIMIT or path not in CHECK_ANSWER:
+            if self.checks[key] > CHECK_LIMIT or upstream == "hosted" or path not in CHECK_ANSWER:
                 return None
         fp = fingerprint(norm)
         own = [ex for ex in self.recorded if ex.path == path and ex.upstream == upstream and ex.fp == fp]
