@@ -41,6 +41,7 @@ from prometheus.providers.stub import (
     _unreadable_call_ids,
     _unreadable_targets,
 )
+from prometheus.providers.stream_errors import raise_stream_error
 
 log = logging.getLogger(__name__)
 
@@ -513,6 +514,7 @@ class OpenAICompatProvider(ModelProvider):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    raise_stream_error(chunk, response)
 
                     # What served this call, as the service names it on every
                     # chunk (WP-X.21 T12a). A cloud alias can resolve to a
