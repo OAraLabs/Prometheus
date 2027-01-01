@@ -12,13 +12,17 @@ here, against the harness's own matcher and comparer:
 * a side call whose content changed still fails;
 * a side call's telemetry row may move or repeat, and any one of a repeated
   call's recorded answers satisfies it; a turn row may not change, and a side
-  row the recording never wrote, or a side call never made, still fails.
+  row the recording never wrote, or a side call never made, still fails;
+* the daemon's own thinking check is answered like a probe and never counted,
+  while any other question the recording does not have still fails.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -28,10 +32,19 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 
 from parity import compare as cmp  # noqa: E402
-from parity.model_server import Exchange, ServerState  # noqa: E402
+from parity.model_server import Exchange, ModelServer, ServerState  # noqa: E402
 from parity.runner import RunOutput  # noqa: E402
 from parity.scenarios import Evidence, _req_switch  # noqa: E402
-from parity.sidecalls import MAIN, SUMMARY, TITLE, TITLE_SYSTEM, request_kind, split_stores  # noqa: E402
+from parity.sidecalls import (  # noqa: E402
+    CHECK,
+    MAIN,
+    SUMMARY,
+    THINKING_QUESTION,
+    TITLE,
+    TITLE_SYSTEM,
+    request_kind,
+    split_stores,
+)
 
 PATH = "/v1/chat/completions"
 TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
@@ -78,6 +91,36 @@ def test_the_kinds():
 def test_the_titlers_prompt_is_still_the_one_matched():
     src = (REPO / "src" / "prometheus" / "engine" / "session_titles.py").read_text(encoding="utf-8")
     assert f'"{TITLE_SYSTEM}"' in src, "session_titles.py changed its system prompt: update parity/sidecalls.py"
+
+
+def test_the_thinking_check_is_answered_and_never_counted():
+    from prometheus.providers.thinking_check import QUESTION
+
+    assert QUESTION == THINKING_QUESTION, "thinking_check.py changed its question: update parity/sidecalls.py"
+    assert request_kind(_summary(QUESTION)) == CHECK
+    assert request_kind(_main(QUESTION)) == MAIN                 # the same words from a person are a turn
+    st = _state(_main("one"), _summary(QUESTION))
+    server = ModelServer(st)
+    url = f"http://127.0.0.1:{server.start(['primary'])['primary']}{PATH}"
+
+    def post(body: dict) -> int:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(),
+                                                               {"content-type": "application/json"}), timeout=10) as resp:
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    try:
+        assert st.owed() == [0]                                  # the turn is owed, a recorded check is not
+        for _ in range(3):
+            assert post(_summary(QUESTION)) == 200
+        assert st.served == [] and st.owed() == [0]
+        assert post(_main("one")) == 200 and st.owed() == []
+        assert post(_summary("What is 17 plus 5? Answer with the number only.")) == 400
+        assert [s.recorded_index for s in st.served] == [0, None]
+    finally:
+        server.stop()
 
 
 @pytest.mark.parametrize("order", [

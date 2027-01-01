@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from parity.normalize import bind_response, fingerprint, normalize_request
-from parity.sidecalls import MAIN, request_kind
+from parity.sidecalls import CHECK, MAIN, request_kind
 
 # Model calls: matched, consumed, timed and DIFFED. Everything else is a probe.
 # "/v1/messages" is Anthropic's Messages API — a turn routed to the hosted
@@ -208,15 +208,16 @@ class ServerState:
         for i, ex in enumerate(self.recorded):
             if ex.method != "POST" or ex.path not in COMPLETIONS_PATHS or i in self.consumed:
                 continue
-            if self.kind_of(i) != MAIN and (ex.upstream, ex.fp) in asked:
+            if self.kind_of(i) == CHECK or (self.kind_of(i) != MAIN and (ex.upstream, ex.fp) in asked):
                 continue
             out.append(i)
         return out
 
     def probe(self, method: str, path: str, upstream: str, fp: str = "") -> Exchange | None:
-        """Probes (every GET, and POSTs that are not completions) are answered
-        from the latest recording of that request and never consumed: how often
-        the daemon probes a backend is a timer, not a turn."""
+        """Probes (every GET, POSTs that are not completions, and the thinking
+        check) are answered from the latest recording of that request, else of
+        that path, and never consumed: how often the daemon probes a backend is
+        a timer, not a turn."""
         hits = [ex for ex in self.recorded if ex.method == method and ex.path == path]
         for pool in ([ex for ex in hits if ex.upstream == upstream and (not fp or ex.fp == fp)],
                      [ex for ex in hits if ex.upstream == upstream], hits):
@@ -317,7 +318,7 @@ def _make_handler(state: ServerState):
                 norm = normalize_request(json.loads(raw or b"{}"))
             except json.JSONDecodeError:
                 norm = {"__unparseable__": True}
-            if path not in COMPLETIONS_PATHS:
+            if path not in COMPLETIONS_PATHS or request_kind(norm) == CHECK:
                 self._replay_probe("POST", norm)
                 return
             idx, exact = state.match(path, norm, self.upstream_label)
