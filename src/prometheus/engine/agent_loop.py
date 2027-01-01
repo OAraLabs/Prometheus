@@ -37,6 +37,7 @@ from prometheus.engine.stream_events import (
     AssistantTextDelta,
     ProviderDegraded,
     AssistantTurnComplete,
+    PicturesUnseen,
     RoundDiscarded,
     StreamEvent,
     ToolExecutionCompleted,
@@ -63,6 +64,7 @@ from prometheus.context.system_prompt import (
 )
 from prometheus.engine import pause as _pause  # pause everything (engine/pause.py)
 from prometheus.engine.fallback import stream_round_with_fallback
+from prometheus.engine.pictures import Pictures
 from prometheus.engine.stages.routing import route_turn
 
 from typing import TYPE_CHECKING
@@ -2577,6 +2579,8 @@ async def _run_loop(
     # The server refused a request that asked for the higher cap: the rest of the
     # run asks for what it always asked for (_smaller_reply_if_refused).
     reply_room_refused = False
+    # What this run knows of the chat's pictures: who refused them, and which the person was told about.
+    pictures = Pictures()
     # Degenerate-output guard (#772): a dropped round is retried ONCE; a second
     # consecutive drop ends the turn. Reset by a clean round, so one recovery
     # does not use up the guard for the rest of a long turn. The retry's nudge
@@ -3215,6 +3219,7 @@ async def _run_loop(
                     _help_marked[0] = True
                     for _rid in _help_rows:
                         _shadow_seam.mark_applied(_rid)
+            _rendered = pictures.for_model(_rendered, _serving_provider(context, _model))
             return ApiMessageRequest(
                 model=_model,
                 messages=_rendered,
@@ -3422,6 +3427,7 @@ async def _run_loop(
                 operation="loop_round",
                 round_index=turn,
                 session_id=rec_sid,
+                pictures=pictures,
             )
 
         def _ask_for_less() -> bool:
@@ -3449,6 +3455,8 @@ async def _run_loop(
                     provider_name=_d.provider_name or "unknown",
                     reason=_d.message,
                 ), None
+            if _unseen := pictures.notice():
+                yield PicturesUnseen(notice=_unseen), None
 
             if isinstance(event, ApiTextDeltaEvent):
                 if _markup_filter is not None:
@@ -4300,6 +4308,7 @@ async def _run_loop(
                         )
                         context.provider = fallback.provider
                         context.model = fallback.model_name
+                        pictures.fell_back()  # shown only what the model it replaces was
                         # The run is no longer on the route it was given.
                         context.route_key = None
                         context.route_provider = fallback.provider_name or None
@@ -4908,6 +4917,15 @@ def _budgeted_window(context: LoopContext, model: str) -> int | None:
         return None
 
 
+def _serving_provider(context: LoopContext, model: str) -> Any:
+    """The provider that serves *model* in this run: the fallback target's for the fallback's model, else the
+    context's own."""
+    target = getattr(context, "fallback", None)
+    if target is not None and model != context.model and model == getattr(target, "model", None):
+        return getattr(target, "provider", context.provider)
+    return context.provider
+
+
 def _output_cap(context: LoopContext, model: str, *, planned: bool = False) -> int:
     """The most ``max_tokens`` a request to ``model`` asks for.
 
@@ -4922,10 +4940,7 @@ def _output_cap(context: LoopContext, model: str, *, planned: bool = False) -> i
     caps = getattr(context, "output_caps", None)
     if caps is None:
         return context.max_tokens
-    provider = context.provider
-    target = getattr(context, "fallback", None)
-    if target is not None and model != context.model and model == getattr(target, "model", None):
-        provider = getattr(target, "provider", provider)
+    provider = _serving_provider(context, model)
     reported = False
     try:
         window, measured = _serving_window(context, model)

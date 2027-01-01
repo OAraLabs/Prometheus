@@ -393,6 +393,11 @@ class DiscordAdapter(BasePlatformAdapter):
         except AttributeError:
             return None
 
+    def _get_model(self) -> str:
+        """The model that provider serves this chat with; "" when there is none to name."""
+        model = getattr(getattr(self, "agent_loop", None), "_model", None)
+        return model if isinstance(model, str) else ""
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -871,7 +876,7 @@ class DiscordAdapter(BasePlatformAdapter):
                     continue
                 why: list[Unseen] = []
                 description = await media_services.describe_image(
-                    cached, provider=self._get_provider(), unseen=why,
+                    cached, provider=self._get_provider(), model=self._get_model(), unseen=why,
                 )
                 if description:
                     parts.append(image_block(description))
