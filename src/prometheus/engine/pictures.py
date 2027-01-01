@@ -79,7 +79,7 @@ class Pictures:
         return True
 
     def fell_back(self) -> None:
-        """The fallback answers instead. It is sent the pictures only where the model it stands in for was: that one
+        """Another model answers from here on. It is sent the pictures only where the model it stands in for was: that one
         not seeing them is no reason to show them to another."""
         self._held_back = self._why is not None
         self._why, self._new = None, []

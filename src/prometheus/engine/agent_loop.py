@@ -4308,6 +4308,7 @@ async def _run_loop(
                         )
                         context.provider = fallback.provider
                         context.model = fallback.model_name
+                        pictures.fell_back()  # shown only what the model it replaces was
                         # The run is no longer on the route it was given.
                         context.route_key = None
                         context.route_provider = fallback.provider_name or None

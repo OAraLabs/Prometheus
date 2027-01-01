@@ -61,6 +61,7 @@ class ModelServer:
         self.kind, self.sees, self.says, self.broken, self.reply = kind, sees, says, broken, reply
         self.closed = False
         self.calls = 0  # how many requests it will answer with a tool call
+        self.tool = "look"  # the tool it calls; there is none
         self.refuse_key = False
         self.pictures: list[str] = []  # the picture in each request that carried one, as base64
         self.asked: list[dict[str, Any]] = []  # every chat request's body
@@ -132,7 +133,8 @@ class ModelServer:
                 if outer.calls:
                     outer.calls -= 1
                     answer = {"tool_calls": [{"index": 0, "id": "c1", "type": "function",
-                                              "function": {"name": "look", "arguments": "{}"}}]}
+                                              "function": {"name": outer.tool,
+                                                           "arguments": json.dumps({"n": outer.calls})}}]}
                 for delta, why in (({"role": "assistant", **answer}, None), ({}, "stop")):
                     chunk = {"id": "c", "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": why}]}
                     self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())

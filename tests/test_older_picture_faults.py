@@ -187,11 +187,11 @@ class Chat:
     """One Beacon chat over the real bridge, router and agent loop. ``main`` is the daemon's own model."""
 
     def __init__(self, tmp_path: Any, main: ModelServer, *, fallback: FallbackTarget | None = None,
-                 **config: Any) -> None:
+                 chain: tuple[dict, ...] = (), **config: Any) -> None:
         world = World(tmp_path)
         self.bridge, self.frames = world.bridge, []
         self.main = main.provider(**config)
-        self.router = ModelRouter(RouterConfig(), self.main, None, primary_model=MODEL)
+        self.router = ModelRouter(RouterConfig(fallback_chain=list(chain)), self.main, None, primary_model=MODEL)
         self.bridge.loop_context = LoopContext(
             provider=self.main, model=MODEL, system_prompt="sys", max_tokens=100, model_router=self.router,
             fallback=fallback)
@@ -379,6 +379,27 @@ def test_a_fallback_is_not_shown_what_the_chats_own_model_could_not_see(serve, t
     assert turn.person == []
     assert text_only.pictures == other.pictures == [] and claude.pictures == [PICTURE]
     assert_put_in_words(other.asked[-1])
+
+
+@pytest.mark.parametrize("main_sees", [False, True], ids=["main-blind", "main-sees"])
+def test_a_model_swapped_in_is_shown_only_what_the_chats_own_was(main_sees, serve, tmp_path):  # noqa: F811
+    """The loop has a second way to another model: three malformed tool calls in a row, then ``router.fallback``.
+    The same rule holds there."""
+    first, main, other = serve("vllm", sees=True), serve("vllm", sees=main_sees), serve("anthropic", sees=True)
+    chat = Chat(tmp_path, main, chain=(other.config(),), **({"vision": True} if main_sees else {}))
+    chat.move_to(first, vision=True)
+    assert_answered(chat.picture("What is this?"))
+    chat.move_back()
+    main.calls, main.tool = 3, "malformed"
+    turn = chat.say("And what colour is it?")
+    assert turn.errors == [] and turn.reply.endswith(SEEN)
+    assert turn.person == []
+    assert len(main.asked) == 3 and other.asked, "the other model was not swapped in"
+    if main_sees:
+        assert other.pictures == [PICTURE]
+    else:
+        assert main.pictures == other.pictures == []
+        assert_put_in_words(other.asked[-1])
 
 
 def test_a_bot_whose_model_takes_no_pictures_answers(serve, tmp_path):  # noqa: F811
