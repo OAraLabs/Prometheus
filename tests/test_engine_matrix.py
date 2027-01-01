@@ -523,10 +523,26 @@ def reads_a_file(d: Daemon) -> None:
 
 @check
 def thinking_is_off(d: Daemon) -> None:
-    """`model.suppress_thinking` is on as shipped."""
-    since = time.time()
-    d.say("think", "Hello there.")
-    assert d.chats(since) and not any(r.get("_thought") for r in d.chats(since)), "the model was left thinking"
+    """The owner turns thinking off in the app and writes: no restart. Set back to automatic, it is as it was."""
+    try:
+        now = d.call("PUT", "/api/model/thinking", {"thinking": "off"})
+        assert (now["thinking"], now["restart_needed"]) == ("off", False), now
+        since = time.time()
+        d.say("think", "Hello there.")
+        assert d.chats(since) and not any(r.get("_thought") for r in d.chats(since)), "the model was left thinking"
+    finally:
+        d.call("PUT", "/api/model/thinking", {"thinking": "auto"})
+
+
+@check
+def says_whether_thinking_can_be_switched(d: Daemon) -> None:
+    """After the first replies the app can show the switch, or say why it has none."""
+    for _ in range(60):
+        now = d.call("GET", "/api/model/thinking")
+        if now["switch"] != "unknown":
+            break
+        time.sleep(1)
+    assert (now["switch"], now["default"]) == ("works", "on"), now
 
 
 @check
@@ -673,7 +689,6 @@ def window_is_back(d: Daemon) -> None:
 OPENAI_STYLE = {"vllm", "tensorfold", "lm_studio", "openai_compatible"}
 GAPS: dict[str, set[str]] = {
     "first_message_after_a_start": OPENAI_STYLE,
-    "thinking_is_off": OPENAI_STYLE,
     "knows_its_window": {"openai_compatible"},
     "long_file_in_chat": {"llama_cpp", "ollama", "openai_compatible"},
     "long_file_in_the_terminal": {"llama_cpp", "vllm", "ollama", "lm_studio", "openai_compatible"},

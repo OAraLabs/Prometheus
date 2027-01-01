@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 212 paths
+## Daemon app — 216 paths
 
 | Path | Methods |
 |---|---|
@@ -33,6 +33,8 @@ one is the explanation.
 | `/api/backends/{name}` | DELETE, PUT |
 | `/api/backends/{name}/probe` | POST |
 | `/api/backends/{name}/test` | POST |
+| `/api/backends/{name}/thinking` | GET, PUT |
+| `/api/backends/{name}/thinking/check` | POST |
 | `/api/benchmarks/run` | POST |
 | `/api/blackboard/board` | GET |
 | `/api/blackboard/escalate` | POST |
@@ -135,6 +137,8 @@ one is the explanation.
 | `/api/memory/current` | GET, PUT |
 | `/api/model` | GET, PUT |
 | `/api/model/check-key` | POST |
+| `/api/model/thinking` | GET, PUT |
+| `/api/model/thinking/check` | POST |
 | `/api/models` | GET |
 | `/api/models/{preset}/choices` | POST |
 | `/api/models/{preset}/choices/{model:path}` | DELETE |

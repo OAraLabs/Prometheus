@@ -1055,6 +1055,11 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             logger.warning(line, status.upper(), detail, model_name)
         else:
             logger.info(line, status, detail, model_name)
+        if status in ("supported", "unsupported") and (_server := getattr(provider, "thinking_server", "")):
+            # It answers what the app asks about the switch as well (providers/thinking_check.py).
+            from prometheus.providers import thinking
+            thinking.record(_server, model_name, thinking.Switch(
+                thinking.WORKS if status == "supported" else thinking.ALWAYS_ON, True, reason=""))
 
     # Context size detection. The value is CONSUMED (passed to the compactor
     # below), not just logged — it used to be logged only, so a config
@@ -1822,6 +1827,15 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         from prometheus.providers.tool_watch import set_main_watch
         set_main_watch(_tool_watch)
         tasks.append(asyncio.create_task(_tool_watch.run_forever()))
+
+    # Whether the thinking switch works on each model. Loads nothing and wakes
+    # nothing: the main model is asked at start only on a server that has just
+    # the one and is not a saved machine.
+    from prometheus.providers import thinking_check
+    from prometheus.providers.thinking import server_key
+    _saved = {server_key(s.provider, s.base_url) for s in backend_registry.specs() if not s.is_primary}
+    if (_thinking_look := thinking_check.start(provider, model_name, _saved)) is not None:
+        tasks.append(_thinking_look)
 
     def _signal_handler() -> None:
         logger.info("Shutdown signal received")

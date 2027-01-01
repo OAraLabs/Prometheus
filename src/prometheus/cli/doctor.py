@@ -1931,6 +1931,22 @@ def check_context_windows(config: dict[str, Any], timeout: float = 5.0) -> list[
                             status="ok" if good else "warning", message=text) for name, good, text in found]
 
 
+def check_thinking(config: dict[str, Any]) -> DiagnosticCheck | None:
+    """A word nobody reads, or two lines that say the same thing in two ways. None when there is nothing to say."""
+    from prometheus.providers.thinking import parse_setting
+
+    model = config.get("model") if isinstance(config.get("model"), dict) else {}
+    try:
+        new = parse_setting(model.get("thinking"))
+    except ValueError as exc:
+        return DiagnosticCheck(name="Thinking", category="model", status="warning", message=f"model.{exc}; auto is used")
+    if new is None or model.get("suppress_thinking") is None:
+        return None
+    return DiagnosticCheck(
+        name="Thinking", category="model", status="warning",
+        message=f"model.thinking is {new}, so model.suppress_thinking does nothing any more: delete that line")
+
+
 def run_extended_checks(
     config: dict[str, Any],
     *,
@@ -1945,6 +1961,7 @@ def run_extended_checks(
     video_row = check_video_ingest(config)
     bind_row = check_web_bind(config)
     pairing_row = check_pairing_telegram(config)
+    thinking_row = check_thinking(config)
     network_row = check_network_discovery(config)
     return [
         config_check,
@@ -1955,6 +1972,7 @@ def run_extended_checks(
         model,
         *([tool_row] if tool_row is not None else []),
         *check_context_windows(config, timeout=timeout),
+        *([thinking_row] if thinking_row is not None else []),
         check_web_port(config),
         *([bind_row] if bind_row is not None else []),
         *([pairing_row] if pairing_row is not None else []),

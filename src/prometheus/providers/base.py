@@ -49,8 +49,12 @@ class ApiMessageRequest:
     # limit is small, so a model that thinks first can spend all of it and
     # answer nothing: vLLM, LM Studio, TensorFold and a plain OpenAI-style
     # server are asked not to think (``providers.thinking``). llama.cpp and
-    # Ollama already are, by ``suppress_thinking``, and ignore this.
+    # Ollama already are, by ``suppress_thinking``.
     side_call: bool = False
+    # Only for the questions that find out what a model does with the switch
+    # (``providers.thinking_check``): "on", "off", or "default" to send nothing
+    # about it. Wins over the setting and every flag above.
+    thinking: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,9 +95,11 @@ class ApiMessageCompleteEvent:
     # Of those, the file each was for, by id, where the arguments got that far:
     # a later call for the same file makes a cut one good, another file's does not.
     unreadable_targets: dict[str, str] = field(default_factory=dict)
-    # False when this call asked the server not to think and the server took the
-    # request; None when nothing was asked, or the client does not say.
+    # What this call asked about thinking and the server took: False for none,
+    # True for some; None when nothing was asked, or the client does not say.
     thinking_asked: bool | None = None
+    # The server sent thinking that this client keeps off the message (llama.cpp).
+    thought_apart: bool = False
 
 
 ApiStreamEvent = ApiTextDeltaEvent | ApiMessageCompleteEvent
@@ -155,6 +161,15 @@ class ModelProvider(ABC):
     # loop's output-cap resolver ranks it below a per-model override and clamps
     # it to the model's maximum (providers/output_caps.py).
     route_max_tokens: int | None = None
+    # ``thinking:`` from the client's own config entry, None when it sets none
+    # (``providers.thinking``). Read for every request, so a change the owner
+    # makes in the app counts from the next message on.
+    configured_thinking: str | None = None
+
+    @property
+    def thinking_server(self) -> str:
+        """The name the thinking switch knows this client's server by; "" where there is no such switch (a cloud)."""
+        return ""
 
     async def detect_vision(self) -> bool:
         """Probe whether the provider supports vision. Override in subclasses."""
