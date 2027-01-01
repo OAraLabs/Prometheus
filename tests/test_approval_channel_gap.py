@@ -40,10 +40,15 @@ def _config(mode="default", *, enabled=False, telegram=False, web=False):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_approval_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep tests independent of runner XDG_CONFIG_HOME and earlier tests' launch-env snapshot."""
+def _isolate_approval_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep tests independent of runner XDG_CONFIG_HOME and earlier tests' launch-env snapshot.
+
+    With ``PROMETHEUS_ENV_FILE`` and ``XDG_CONFIG_HOME`` gone the env file is ``~/.config/prometheus/env``, so ``HOME``
+    is a per-test folder: the runner's real env file is never read. A test that sets its own ``HOME`` still wins.
+    """
     from prometheus.security import env_scrub as _scrub
 
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for var in (
         "XDG_CONFIG_HOME",
         "PROMETHEUS_ENV_FILE",
