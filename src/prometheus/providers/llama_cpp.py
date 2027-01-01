@@ -481,6 +481,9 @@ class LlamaCppProvider(ModelProvider):
                 log.info("Vision could not be checked again (%s)", exc)
         return self.can_see
 
+    def picture_refused(self) -> None:
+        self.can_see = False
+
     async def detect_tool_template(self, model_name: str | None = None) -> Any:
         """What the served chat template does with tools, from ``/props``.
 
