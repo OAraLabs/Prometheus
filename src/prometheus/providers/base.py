@@ -138,6 +138,9 @@ class ModelProvider(ABC):
     # False for both of the last two (it is permission to SEND an image block); this one tells a model that
     # cannot see from one that was never asked, so only the first is not tried.
     can_see: bool | None = None
+    # Whether a message already in OpenAI's form (a dict) can be handed over as it is. False: this provider writes
+    # its own form, and takes ``ConversationMessage`` only.
+    takes_openai_messages: bool = True
     api_enforced_structure: bool = False
     # The registry key that builds this provider ("anthropic", "ollama", ...).
     # The loop reads it to tell the router which provider just failed, so every
@@ -164,6 +167,11 @@ class ModelProvider(ABC):
         """:attr:`can_see`, where a provider that DETECTED a no asks its server again first: it may have been
         restarted with a model that sees since then. No answer leaves the no. Changes nothing but ``can_see``."""
         return self.can_see
+
+    def picture_refused(self) -> None:
+        """The server refused a picture, though :attr:`supports_vision` says to send them. A provider that can ask
+        its server again (:meth:`can_see_now`) keeps that as a no until the server says otherwise. Any other is sent
+        the next message's pictures again: nothing would tell it that they are welcome."""
 
     @abstractmethod
     async def stream_message(
