@@ -6,7 +6,7 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
-## 0.10.12 (2026-12-31)
+## 0.10.12 (2027-01-01)
 
 ### Before you upgrade
 
