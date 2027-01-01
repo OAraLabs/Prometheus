@@ -11,8 +11,8 @@ These drive the REAL web path (``_handle_send_message`` -> ``_run_agent`` -> ``r
 * after Stop, a waiting message stays in the chat, is held (not answered) and does not start; one send-on runs it;
   the count of waiting messages reaches clients (frame, echo, REST); another chat is untouched;
 * on a LOCAL route, a message that arrived mid-turn waits for its own turn (the running turn does not see it) and
-  its turn reads it last; the turn's newest message carries a note (reply to what it asks) when the turn before
-  used tools; "continue" still resumes;
+  its turn reads it last; nothing is added to any message, so a new question after unfinished work, and
+  "continue", are sent as before;
 * on a local route, several "diverged" checks in a row put one plain line in the chat and never stop the turn;
 * a CLOUD route is sent exactly what it was sent before and gets no drift line.
 """
@@ -210,9 +210,8 @@ async def test_send_on_runs_the_held_message_once_and_it_reads_it_last():
     assert await bridge.send_on(sid) == 1
     await _until(lambda: len(model.requests) == before + 1 and _idles(frames, sid) >= 3)
     request = model.requests[-1]
-    # The held question is the last message the model reads, with the note; it was not added again.
-    assert request.messages[-1].content[0].text == "what model is this?"
-    assert request.messages[-1].content[-1].text == newest_first.NOTE
+    # The held question is the last message the model reads, as it was typed; it was not added again.
+    assert request.messages[-1].text == "what model is this?" and len(request.messages[-1].content) == 1
     assert [m.text for m in mgr.get(sid).messages].count("what model is this?") == 1
     assert bridge.waiting_state(sid)["held"] == []
     # Nothing left to send on.
@@ -328,20 +327,20 @@ async def test_send_on_while_paused_runs_nothing_and_keeps_them_held(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_local_a_new_question_after_unfinished_work_is_last_and_carries_the_note():
-    model = _Model([("text", "I'm a local model.")], local=True)
+@pytest.mark.parametrize("local", [True, False], ids=["local", "cloud"])
+async def test_a_new_question_after_unfinished_work_is_sent_as_before(local):
+    """Nothing moves and nothing is added: the question is already last. A note on it was tried on a real local
+    9B and did not earn its place (see engine/newest_first.py), so local and cloud are sent the same list."""
+    model = _Model([("text", "I'm a model.")], local=local)
     bridge, mgr, frames = _world(model)
-    sid = "desktop:newest"
+    sid = f"desktop:newest-{local}"
     _unfinished_history(mgr.get_or_create(sid))
     await bridge._handle_send_message(sid, "what model is this?")
     await _until(lambda: _idles(frames, sid) >= 1)
     request = model.requests[0]
-    last = request.messages[-1]
-    assert last.content[0].text == "what model is this?" and last.content[-1].text == newest_first.NOTE
-    # Only the request's copy: the stored message has no note.
-    assert mgr.get(sid).messages[6].text == "what model is this?"
-    assert all(newest_first.NOTE not in m.text for m in mgr.get(sid).messages)
-    # One model call, no tool: the question was answered, the old task was not resumed.
+    assert request.messages[-1].text == "what model is this?"
+    assert [m.model_dump() for m in request.messages] == [
+        m.model_dump() for m in render_messages_for_model(mgr.get(sid).messages[:7])]
     assert len(model.requests) == 1
 
 
@@ -354,11 +353,9 @@ async def test_local_continue_still_resumes_with_the_whole_history():
     await bridge._handle_send_message(sid, "continue")
     await _until(lambda: _idles(frames, sid) >= 1)
     first = model.requests[0]
-    # Every earlier row is there, in order, and "continue" carries the same note as any other message.
+    # Every earlier row is there, in order, and "continue" is last, as typed.
     assert [m.text for m in first.messages[:-1]] == [m.text for m in mgr.get(sid).messages[:6]]
-    assert first.messages[-1].content[-1].text == newest_first.NOTE
-    # The note never names picking earlier work up: on a real 9B, a wording that did was read as the request to.
-    assert not any(w in newest_first.NOTE.lower() for w in ("continue", "pick", "resume", "unfinished", "did not finish"))
+    assert first.messages[-1].text == "continue" and len(first.messages[-1].content) == 1
     # It resumed: a tool call on the old task, then the reply.
     assert any(isinstance(b, ToolUseBlock) for m in mgr.get(sid).messages[7:8] for b in m.content)
     assert len(model.requests) == 2
@@ -366,7 +363,8 @@ async def test_local_continue_still_resumes_with_the_whole_history():
 
 @pytest.mark.asyncio
 async def test_local_a_message_sent_mid_turn_waits_for_its_own_turn_and_is_answered_not_continued():
-    """The queued turn used to end on the running turn's reply, which llama.cpp continues: the old task again."""
+    """The queued turn used to end on the running turn's reply, with the question buried above it; on main a real
+    local 9B then went back to the old task. The stand-in continues a trailing assistant row the same way."""
     model = _Model([("tool", "read_note", {"path": "notes/c.md"}),
                     ("tool", "read_note", {"path": "notes/d.md"}),
                     ("text", "Done: summary.md has 4 lines.")], local=True, llama=True)
@@ -414,25 +412,11 @@ async def test_cloud_a_message_sent_mid_turn_is_sent_as_before():
         n = len(request.messages)
         assert [m.model_dump() for m in request.messages] == [
             m.model_dump() for m in render_messages_for_model(session.messages[:n])]
-        assert all(newest_first.NOTE not in m.text for m in request.messages)
 
 
 @pytest.mark.asyncio
-async def test_cloud_a_new_question_gets_no_note():
-    model = _Model([("text", "I'm a cloud model.")], local=False)
-    bridge, mgr, frames = _world(model)
-    sid = "desktop:cloud-newest"
-    _unfinished_history(mgr.get_or_create(sid))
-    await bridge._handle_send_message(sid, "what model is this?")
-    await _until(lambda: _idles(frames, sid) >= 1)
-    request = model.requests[0]
-    assert [m.model_dump() for m in request.messages] == [
-        m.model_dump() for m in render_messages_for_model(mgr.get(sid).messages[:7])]
-
-
-@pytest.mark.asyncio
-async def test_local_no_note_when_the_turn_before_used_no_tools():
-    """An ordinary chat reads as it always did: the note is for a chat where earlier work may pull the model back."""
+async def test_local_an_ordinary_chat_is_sent_as_before():
+    """An ordinary chat, with no message arriving mid-turn, reads exactly as it always did on a local route."""
     model = _Model([("text", "Hello."), ("text", "Fine, thanks.")], local=True)
     bridge, mgr, frames = _world(model)
     sid = "desktop:plain"
@@ -441,7 +425,6 @@ async def test_local_no_note_when_the_turn_before_used_no_tools():
     await bridge._handle_send_message(sid, "how are you?")
     await _until(lambda: _idles(frames, sid) >= 2)
     for request in model.requests:
-        assert all(newest_first.NOTE not in m.text for m in request.messages)
         assert [m.model_dump() for m in request.messages] == [
             m.model_dump() for m in render_messages_for_model(mgr.get(sid).messages[:len(request.messages)])]
 

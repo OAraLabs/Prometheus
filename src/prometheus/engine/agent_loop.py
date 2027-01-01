@@ -2797,21 +2797,15 @@ async def _run_loop(
             log.warning("pillars.help: could not read the turn's message", exc_info=True)
             _help_anchor = None
 
-    # NEWEST MESSAGE FIRST (engine/newest_first.py). What this turn answers, what waits for a later turn, and
-    # whether the turn before it used tools (the note). Read once, here; applied in _build_request on local
-    # routes only, to the request's copy, never to ``messages``. An unattended run (a bot's routine) gets no note:
-    # nobody typed its prompt. A failure leaves the turn exactly as it was.
+    # NEWEST MESSAGE FIRST (engine/newest_first.py). What this turn answers and what waits for a later turn.
+    # Read once, here; applied in _build_request on local routes only, to the request's copy, never to
+    # ``messages``. A failure leaves the turn exactly as it was.
     _nf_view: Any = None
-    _nf_note = False
     try:
-        from prometheus.engine.tool_context import is_unattended_run as _nf_unattended
-
         _nf_view = _newest_first.turn_for_run(messages)
-        _nf_note = (not _nf_unattended()) and _newest_first.note_applies(
-            _newest_first.request_view(messages, _nf_view), _nf_view)
     except Exception:  # noqa: BLE001 - never the reason a turn fails
         log.warning("newest_first: could not read the turn's messages", exc_info=True)
-        _nf_view, _nf_note = None, False
+        _nf_view = None
 
     # PILLARS SHADOW SEAM (turn_start skill_surface): consult the pillar once per
     # turn across the skill catalog and RECORD what it picks. In watch mode it
@@ -3245,15 +3239,11 @@ async def _run_loop(
             # banner before the provider serializes them. The session/LCM
             # copies stay clean — this projection is per-call only.
             # NEWEST MESSAGE FIRST, local routes only: this request's order (what waits for a later turn left
-            # out, a message that arrived mid-turn read after the rows below it) and, when the turn before used
-            # tools, the note on a copy of the newest message. A cloud route takes render_source as it was.
+            # out, a message that arrived mid-turn read after the rows below it). Nothing is added to any
+            # message. A cloud route takes render_source as it was.
             _nf_local = _nf_view is not None and _route_is_local(context)
             _nf_source = _newest_first.request_view(render_source, _nf_view) if _nf_local else render_source
             _rendered = render_messages_for_model(_nf_source)
-            _nf_at: int | None = None
-            if _nf_local and _nf_note and _nf_view.own:
-                _nf_at = next((i for i in range(len(_rendered) - 1, -1, -1)
-                               if _rendered[i] is _nf_view.own[-1]), None)
             if _help_text:
                 # Help mode: the suggestion rides on a copy of the turn's own
                 # message, every round of this turn; a row is applied once shown.
@@ -3264,10 +3254,6 @@ async def _run_loop(
                     _help_marked[0] = True
                     for _rid in _help_rows:
                         _shadow_seam.mark_applied(_rid)
-            if _nf_at is not None:
-                # After the help tail, by position: with_tail keeps positions, so the note lands on the same
-                # message (its copy) whether or not help added to it.
-                _rendered = _newest_first.with_note(_rendered, _nf_at)
             return ApiMessageRequest(
                 model=_model,
                 messages=_rendered,

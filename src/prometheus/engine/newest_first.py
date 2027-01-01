@@ -7,8 +7,8 @@ held an old task that had not finished, and "what model is this?" was answered b
 minutes and 41 tool calls. A second message sent meanwhile fared worse. The web bridge adds a message the moment
 it arrives, so it lands in the RUNNING turn's list, between that turn's rounds, directly before a tool call the
 model made without having seen it. The turn that later answers it is then sent a conversation whose last row is
-the running turn's final reply, with the question buried above it. llama.cpp reads a trailing assistant row as a
-reply to continue, so the model carried on the old task.
+the running turn's final reply, with the question buried above it; measured on main with a real local 9B, that
+turn went back to the old task instead of answering.
 
 WHAT IT DOES, LOCAL ROUTES ONLY
 -------------------------------
@@ -23,10 +23,10 @@ sent before.
 * A turn that answers a message which arrived mid-turn is shown that message after the rows that landed below it
   (a *placement*), so the conversation the model reads ends on the question it is answering. The web bridge
   computes the placement when the turn starts and keeps it for the session, so later turns read the same order.
-* When the turn before the newest message used tools, a short note rides on a copy of that message: reply to what
-  it asks; earlier turns are background. "continue" still resumes, because that is what it asks. The note never
-  names picking old work up: on a real local 9B (vLLM, 2027-01-01) a first wording that did ("pick
-  earlier work up again only if this message asks you to") was read as the request to do it.
+* Nothing is added to any message. A note on the newest message ("reply to what it asks; earlier turns are
+  background") was tried and measured on a real local 9B (2027-01-01): it did not help a question answered after
+  Stop or after a running turn, and with it a short question after unfinished work went back to the old task in
+  3 runs of 11, against none of 6 without it. The order alone is the change.
 
 Source: novel code for Prometheus, 2026-12-31.
 """
@@ -37,13 +37,6 @@ from collections.abc import Callable, Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
-
-#: The line added, on local routes, to a copy of the turn's newest message when the turn before it used tools.
-NOTE = (
-    "[Note from Prometheus, not from the person: the message above is the person's newest message. Reply to what "
-    "it asks. Earlier turns are background.]"
-)
-
 
 @dataclass
 class TurnView:
@@ -116,40 +109,6 @@ def request_view(messages: list[Any], view: TurnView) -> list[Any]:
         out.insert(j + 1, moved)
     if len(out) == len(messages) and all(a is b for a, b in zip(out, messages)):
         return messages
-    return out
-
-
-def note_applies(messages: Sequence[Any], view: TurnView) -> bool:
-    """True when the turn before this turn's first message used tools (work a model may be pulled back into).
-
-    Read on the order the request shows. The turn before is everything between the previous person message and
-    this turn's first one; with no previous person message, everything before it.
-    """
-    if not view.own:
-        return False
-    first = _index_of(messages, view.own[0])
-    if first is None:
-        return False
-    start = 0
-    for i in range(first - 1, -1, -1):
-        if is_person_message(messages[i]) and all(messages[i] is not m for m in view.own):
-            start = i + 1
-            break
-    return any(
-        getattr(m, "role", None) == "assistant" and getattr(m, "tool_uses", None)
-        for m in messages[start:first]
-    )
-
-
-def with_note(rendered: list[Any], index: int | None) -> list[Any]:
-    """*rendered* with :data:`NOTE` added to a copy of the message at *index*. The list passed in is not changed."""
-    if index is None or not 0 <= index < len(rendered):
-        return rendered
-    from prometheus.engine.messages import TextBlock
-
-    target = rendered[index]
-    out = list(rendered)
-    out[index] = target.model_copy(update={"content": [*target.content, TextBlock(text=NOTE)]})
     return out
 
 
