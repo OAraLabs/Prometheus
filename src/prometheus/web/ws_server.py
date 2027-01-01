@@ -267,6 +267,8 @@ def _final_text(event: Any) -> str:
 #: How many held turns a session keeps (Stop means stop). The oldest goes first past it: it stays in the chat as
 #: an unanswered message, it only loses its one-tap send-on.
 HELD_TURNS_MAX = 50
+#: Stopped turns whose last row is remembered per session (the line after it is for the latest few).
+STOPS_KEPT = 20
 
 
 @dataclasses.dataclass(eq=False)
@@ -424,6 +426,9 @@ class WebSocketBridge:
         # engine/newest_first.py placements per session: where a message that arrived mid-turn is read by the
         # model (local routes). Kept so every later turn reads the same order; pruned to rows still in the chat.
         self._placements: dict[str, list[tuple[Any, Any]]] = {}
+        # The last row each turn the person stopped left, per session (engine/newest_first.py STOP_MARK): a local
+        # model reads "[The person stopped this task here.]" after it. In memory, pruned like the placements.
+        self._stops: dict[str, list[Any]] = {}
         # Per-session turn serialization (fix: duplicate LCM rows, 2026-08-11
         # survey). The REAL lock lives on the shared SessionManager
         # (turn_lock_for) so bridge turns and telegram turns (inject_turn
@@ -2023,6 +2028,27 @@ class WebSocketBridge:
             held = self._held = {}
         return held.setdefault(session_id, [])
 
+    def _stops_for(self, session_id: str) -> list[Any]:
+        stops = getattr(self, "_stops", None)
+        if stops is None:
+            stops = self._stops = {}
+        return stops.setdefault(session_id, [])
+
+    def _record_stop(self, session_id: str, session: Any) -> None:
+        """A person's Stop ended this session's turn: keep the last row it left, for the line after it."""
+        from prometheus.engine import newest_first as _nf
+
+        try:
+            messages = session.get_messages() if hasattr(session, "get_messages") else session.messages
+            row = _nf.stop_row(messages, self._hidden_messages(session_id))
+        except Exception:  # noqa: BLE001 - the line is a help; a Stop must end cleanly without it
+            logger.warning("newest_first: could not record a stop for session=%s", session_id, exc_info=True)
+            return
+        stops = self._stops_for(session_id)
+        if row is not None and all(row is not s for s in stops):
+            stops.append(row)
+            del stops[:-STOPS_KEPT]
+
     def _placements_for(self, session_id: str) -> list[tuple[Any, Any]]:
         placements = getattr(self, "_placements", None)
         if placements is None:
@@ -3002,6 +3028,9 @@ class WebSocketBridge:
                     from prometheus.engine.agent_loop import _make_assistant_msg
                     session.messages.append(_make_assistant_msg(accumulated))
                 interrupted_row_id = session.persist_loop_result(original_len)
+            # The rows it left are kept: a local model reads, right after the last one, that the person stopped
+            # here (engine/newest_first.py STOP_MARK).
+            self._record_stop(session_id, session)
             done_payload = {
                 "session_id": session_id,
                 "message_id": msg_id,
@@ -3182,6 +3211,8 @@ class WebSocketBridge:
         present = {id(m) for m in messages}
         placements = self._placements_for(session_id)
         placements[:] = [(m, a) for m, a in placements if id(m) in present and id(a) in present]
+        stops = self._stops_for(session_id)
+        stops[:] = [m for m in stops if id(m) in present]
         try:
             placements.extend(_nf.placement_for(messages, own, self._hidden_messages(session_id)))
         except Exception:  # noqa: BLE001 - the order is a help, never the reason a turn fails
@@ -3190,6 +3221,7 @@ class WebSocketBridge:
             own=own,
             hidden=lambda: self._hidden_messages(session_id),
             placements=tuple(placements),
+            stops=tuple(stops),
         )
 
     def _compaction_reporter(

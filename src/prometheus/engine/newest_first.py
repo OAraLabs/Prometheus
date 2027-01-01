@@ -23,7 +23,10 @@ sent before.
 * A turn that answers a message which arrived mid-turn is shown that message after the rows that landed below it
   (a *placement*), so the conversation the model reads ends on the question it is answering. The web bridge
   computes the placement when the turn starts and keeps it for the session, so later turns read the same order.
-* Nothing is added to any message. A note on the newest message ("reply to what it asks; earlier turns are
+* A turn the person STOPPED is followed, in the request, by one short line saying so (:data:`STOP_MARK`), right
+  after the last row it left. Without it the model reads a task cut off mid-work, and on a real local 9B it went
+  back to the stopped task after a send-on in 3 runs of 7. The line is its own message, never stored.
+* Nothing else is added to any message. A note on the newest message ("reply to what it asks; earlier turns are
   background") was tried and measured on a real local 9B (2027-01-01): it did not help a question answered after
   Stop or after a running turn, and with it a short question after unfinished work went back to the old task in
   3 runs of 11, against none of 6 without it. The order alone is the change.
@@ -52,6 +55,12 @@ class TurnView:
     own: tuple[Any, ...] = ()
     hidden: Callable[[], Iterable[Any]] = field(default=lambda: ())
     placements: Sequence[tuple[Any, Any]] = ()
+    #: The last row each turn the person stopped left in the chat, oldest first (kept by the web bridge).
+    stops: Sequence[Any] = ()
+
+
+#: What a local model reads right after the rows of a turn the person stopped.
+STOP_MARK = "[The person stopped this task here.]"
 
 
 #: Set by the web bridge around ``run_loop`` for the turn it runs. None elsewhere (Telegram, the CLI, cron): those
@@ -110,6 +119,33 @@ def request_view(messages: list[Any], view: TurnView) -> list[Any]:
     if len(out) == len(messages) and all(a is b for a, b in zip(out, messages)):
         return messages
     return out
+
+
+def with_stop_marks(messages: list[Any], stops: Sequence[Any]) -> list[Any]:
+    """*messages* with a :data:`STOP_MARK` message after each row in *stops* (found by identity).
+
+    Returns *messages* itself when no stop row is in it. The mark is a message of its own, so it is never taken
+    for the model's words or stored with the person's: only this request carries it.
+    """
+    if not stops:
+        return messages
+    stop_ids = {id(m) for m in stops}
+    if not any(id(m) in stop_ids for m in messages):
+        return messages
+    from prometheus.engine.messages import ConversationMessage, TextBlock
+
+    out: list[Any] = []
+    for m in messages:
+        out.append(m)
+        if id(m) in stop_ids:
+            out.append(ConversationMessage(role="user", content=[TextBlock(text=STOP_MARK)]))
+    return out
+
+
+def stop_row(messages: Sequence[Any], hidden: Iterable[Any]) -> Any:
+    """The last row a stopped turn left: the last message that is not one waiting for a later turn, or None."""
+    hidden_ids = {id(m) for m in hidden}
+    return next((m for m in reversed(messages) if id(m) not in hidden_ids), None)
 
 
 def placement_for(messages: Sequence[Any], own: Sequence[Any], hidden: Iterable[Any]) -> list[tuple[Any, Any]]:
