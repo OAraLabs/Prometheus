@@ -697,10 +697,8 @@ GAPS: dict[str, set[str]] = {
     "sees_a_picture": {"vllm", "ollama", "lm_studio", "openai_compatible"},
     "server_is_not_asked_for_props": {"vllm", "openai_compatible"},
     "renamed_model": {"vllm", "ollama", "openai_compatible"},
-    "error_in_stream": {"llama_cpp"} | OPENAI_STYLE,
-    "too_long": {"vllm", "tensorfold"},
-    "long_chat_in_a_smaller_window": {"vllm", "tensorfold", "lm_studio"},
-    "window_is_back": {"llama_cpp", "lm_studio", "openai_compatible"},
+    "long_chat_in_a_smaller_window": {"lm_studio"},
+    "window_is_back": {"openai_compatible"},  # it publishes no window, so nothing says that it grew
 }
 
 

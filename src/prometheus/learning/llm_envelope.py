@@ -212,6 +212,7 @@ class LLMCallEnvelope:
         provider: "ModelProvider",
         model: str,
         prompt: str,
+        cut_before_answer: str | None = None,
         max_tokens: int = 2048,
         operation: str = "_call_model",
         context: dict[str, Any] | None = None,
@@ -227,6 +228,11 @@ class LLMCallEnvelope:
 
         A Stop (``CancelledError``, ``KeyboardInterrupt``) is not a failure and
         always propagates, under every mode, after its ``partial`` run row.
+
+        ``cut_before_answer`` is returned in place of ``""`` when the output
+        limit stopped the reply before its first word (a model that thinks
+        first can spend all of it): no answer, which a caller that reads an
+        empty reply as an answer has to tell apart.
 
         ``operation`` is recorded on both success and failure telemetry
         so a subsystem can distinguish "generate_skill" from "refine_skill"
@@ -304,12 +310,14 @@ class LLMCallEnvelope:
         started = time.time()
         text_parts: list[str] = []
         usage = None
+        stop_reason: str | None = None
         try:
             async for event in provider.stream_message(request):
                 if isinstance(event, ApiTextDeltaEvent):
                     text_parts.append(event.text)
                 elif isinstance(event, ApiMessageCompleteEvent):
                     usage = event.usage
+                    stop_reason = event.stop_reason
         except BaseException as exc:  # noqa: BLE001 — we re-raise per policy
             duration_ms = (time.time() - started) * 1000.0
             if isinstance(exc, _CANCELLATION):
@@ -341,6 +349,12 @@ class LLMCallEnvelope:
         duration_ms = (time.time() - started) * 1000.0
         self._record_success(operation, text, duration_ms, context, model, provider,
                              usage=usage, session_id=session_id)
+        if cut_before_answer is not None and not text.strip():
+            from prometheus.providers.base import OUTPUT_LIMIT_STOPS
+
+            spent = getattr(usage, "output_tokens", 0) or 0
+            if stop_reason in OUTPUT_LIMIT_STOPS or spent >= max_tokens:
+                text = cut_before_answer
         if self._on_failure == "log_only":
             return LLMCallResult(text=text, error=None, duration_ms=duration_ms)
         return text

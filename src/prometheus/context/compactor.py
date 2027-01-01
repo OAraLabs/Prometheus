@@ -299,6 +299,7 @@ class ContextCompactor:
         windows: Callable[[], Mapping[str, Any]] | None = None,
         backend_hints: Mapping[str, int] | None = None,
         threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        servers: Any | None = None,
     ) -> None:
         from prometheus.learning.llm_envelope import LLMCallEnvelope
 
@@ -321,6 +322,9 @@ class ContextCompactor:
         # callable, not a snapshot): a box that restarted onto another model is
         # re-sized on the next turn, not the next daemon restart.
         self._windows = windows
+        # The owner's own servers (``BackendRegistry``), to ask one for its
+        # window again. That only reads, and never loads a model.
+        self._servers = servers
         self._backend_hints: dict[str, int] | Callable[[], Mapping[str, int]] = (
             backend_hints if callable(backend_hints) else dict(backend_hints or {})
         )
@@ -358,6 +362,9 @@ class ContextCompactor:
         self._model_calibration: dict[str, float] = {}
         # model -> the window its provider stated in an over-window refusal.
         self._learned_windows: dict[str, int] = {}
+        # model -> does the server publish the window it refuses at? Asked right
+        # after the refusal. Only then is a bigger number from it believed later.
+        self._publishes_what_it_serves: dict[str, bool] = {}
         # return_none: failures are already loud (silent_failures + failed
         # subsystem_runs); apply() then falls back explicitly. Not redacted:
         # the summary replaces turns of the live conversation, and a token
@@ -474,6 +481,7 @@ class ContextCompactor:
             # The registry's per-backend windows (live) and operator hints — None
             # when the daemon booted without a registry (tests, web-only).
             windows=registry.detected_windows if registry is not None else None,
+            servers=registry,
             backend_hints=registry.context_hints if registry is not None else {},
             cloud_default_limit=int(
                 ctx.get("cloud_default_limit", DEFAULT_CLOUD_LIMIT)
@@ -625,7 +633,8 @@ class ContextCompactor:
         budgeted at ``cloud_default_limit`` and never compacts before the
         provider refuses. The refusal names the real limit; from then on it
         caps the budget for that model (for this process: it is not written
-        anywhere). Only ever lowers a window. True when it did.
+        anywhere). Only ever lowers a window; :meth:`_has_more_room_now` raises
+        it again. True when it did.
         """
         try:
             stated = int(window)
@@ -637,11 +646,52 @@ class ContextCompactor:
         if stated >= self._resolve_limit(name, None)[0]:
             return False
         self._learned_windows[name] = stated
+        self._publishes_what_it_serves.pop(name, None)
         log.warning(
             "ContextCompactor: %s refused a prompt as over a %d-token window; "
             "budgeting it at that from now on (was %d)",
             name, stated, self._resolve_configured_limit(name, None)[0],
         )
+        return True
+
+    async def _has_more_room_now(self, model: str | None) -> bool:
+        """Ask the server again before a learned window shortens or refuses a chat. True when it has a bigger one now.
+
+        A server that came back for a minute with a small window used to keep every chat at that size until Prometheus
+        was restarted. The first time, right after the refusal, this only notes whether the server publishes the window
+        it refused at. One that publishes more than it serves is not believed later either, or each long turn would be
+        refused, learned and forgotten again. A cloud model, and a server that publishes nothing, are never asked.
+        """
+        name = model or self._model or ""
+        learned = self._learned_windows.get(name)
+        trusted = self._publishes_what_it_serves.get(name)
+        if learned is None or trusted is False or self._servers is None:
+            return False
+        from prometheus.providers.backends import PRIMARY_NAME
+
+        box = PRIMARY_NAME if name == self._model else next(
+            (box for box, seen in (self._windows() if self._windows else {}).items() if seen.model == name), None)
+        if box is None:
+            return False
+        try:
+            status = await self._servers.probe(box, force=True)
+        except Exception:  # noqa: BLE001 - a cloud main model has no such entry; nothing is known then
+            log.debug("learned window: %s could not be asked again", name, exc_info=True)
+            return False
+        if not status.ok or (box != PRIMARY_NAME and status.model != name):
+            return False
+        published = int(status.n_ctx or 0)
+        if trusted is None:
+            self._publishes_what_it_serves[name] = 0 < published <= learned
+            return False
+        if published <= learned:
+            return False
+        if published < self._resolve_configured_limit(name, None)[0]:
+            self._learned_windows[name] = published
+        else:
+            del self._learned_windows[name]
+        log.warning("ContextCompactor: %s has a %d-token window again (it refused a prompt at %d); budgeting it at that",
+                    name, published, learned)
         return True
 
     def _resolve_limit(self, model: str | None, backend: str | None) -> tuple[int, str]:
@@ -1182,6 +1232,10 @@ class ContextCompactor:
         projected_fits = tokens_before + out_room + largest <= limit
         if tokens_before <= threshold and projected_fits:
             return messages
+        if await self._has_more_room_now(model):
+            return await self.apply(
+                messages, session_id=session_id, system_prompt=system_prompt, tools_chars=tools_chars, model=model,
+                max_tokens=max_tokens)
         trigger = "threshold" if tokens_before > threshold else "projected"
         # The line this pass must get under, and the lower point it aims at.
         ceiling = max(1, min(threshold, limit - out_room - largest))
