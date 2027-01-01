@@ -35,6 +35,8 @@ import json
 import re
 from typing import Any
 
+from prometheus.security.log_redaction import AQ_KEY_SHAPE
+
 # Stable tokens for the wire. Clients branch on these; add, never repurpose.
 KIND_BILLING = "billing"
 KIND_AUTH = "auth"
@@ -136,6 +138,8 @@ _SECRET_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{8,}"
     r"|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
     r"|AIza[A-Za-z0-9_-]{8,}"
+    # Google's newer keys, the redactor's own shape: a long mixed-case tail, because "AQ." alone is ordinary text.
+    r"|" + AQ_KEY_SHAPE +
     r"|xai-[A-Za-z0-9_-]{8,})"
 )
 

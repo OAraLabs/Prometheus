@@ -460,7 +460,7 @@ check_pattern "Infrastructure hostname (OAra-*)" \
 #    whole tracked tree: no new matches, so this widens coverage without
 #    training anyone to reach for --no-verify.
 check_pattern "Provider API key (Anthropic/OpenAI/Alibaba/GitHub/Google/xAI/Slack/AWS)" \
-    'sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{32,}|o1_[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[A-Za-z0-9_-]{30,}|xai-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AKIA[0-9A-Z]{16}' \
+    'sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{32,}|o1_[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[A-Za-z0-9_-]{30,}|AQ\.[A-Za-z0-9_-]{30,}|xai-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AKIA[0-9A-Z]{16}' \
     1
 
 # 7b. Account-identifying provider endpoints. Not a credential, but a hostname

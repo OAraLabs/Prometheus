@@ -672,10 +672,15 @@ async def probe_backend(spec: BackendSpec, timeout_s: float) -> BackendStatus:
     if spec.api_key_env:
         key = read_key_variable(spec.api_key_env).strip()
         if not key:
+            from prometheus.providers.registry import HIDDEN_KEY_VARIABLE, key_variable_name
+
+            name = key_variable_name(spec.api_key_env)
             if spec.api_key_env.startswith("PROMETHEUS_BACKEND_KEY_"):
                 st.error = "the API key for this server is not set"
+            elif name is None:
+                st.error = f"the API key for this server is not set ({HIDDEN_KEY_VARIABLE})"
             else:
-                st.error = f"{spec.api_key_env} is not set (the key for this server)"
+                st.error = f"{name} is not set (the key for this server)"
             return st
         headers["Authorization"] = f"Bearer {key}"
     started = time.monotonic()
