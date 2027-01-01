@@ -18,6 +18,9 @@ anything unrecognised, is still ``unreachable``, never ``ok`` and never ``bad_ke
 read, in either direction. A valid key was not recorded (no real credential is ever used here): the ``200`` answers
 are synthetic and labelled so.
 
+A Gemini key the model list accepts is then sent one one-token chat through the address the daemon uses for chats,
+and is ``ok`` only when that answers (``tests/test_gemini_key_check.py``).
+
 Pinned: the two recorded 400s; message-independence both ways; a 400 that does not name the key stays
 ``unreachable``; the key travels only in the auth header, never the URL or a log; both routes and ``PUT /api/model``.
 """
@@ -40,14 +43,24 @@ from tests.test_setup_check_key import Upstream, check, reply  # noqa: E402
 GEMINI_KEY = "AIza" + "Sy" * 17 + "x"
 XAI_KEY = "xai-" + "Qw3r" * 20
 GEM = ("GET", "generativelanguage.googleapis.com/v1beta/models")
+#: The second Gemini call: one token through the OpenAI-compatible address the daemon sends chats to, which its
+#: provider builds as ``…/v1beta/openai/v1/chat/completions`` (tests/test_gemini_key_check.py pins it).
+GEM_CHAT = ("POST", "generativelanguage.googleapis.com/v1beta/openai/v1/chat/completions")
 XAI = ("GET", "api.x.ai/v1/models")
 
 #: SYNTHETIC answers (no valid key was ever used to record them): the documented success shapes.
 GEMINI_OK = httpx.Response(200, json={"models": [{"name": "models/gemini-2.5-flash"}]})
 XAI_OK = httpx.Response(200, json={"object": "list", "data": [{"id": "grok-4.5", "object": "model"}]})
+GEMINI_CHAT_OK = httpx.Response(200, json={"id": "c-1", "object": "chat.completion",
+                                           "choices": [{"index": 0, "message": {"role": "assistant", "content": "h"}}]})
 
 PROVIDERS = [("gemini", GEM, GEMINI_KEY, GEMINI_OK, "gemini_models_bad"),
              ("xai", XAI, XAI_KEY, XAI_OK, "xai_models_bad")]
+
+
+def accepted(call: tuple[str, str], ok: httpx.Response) -> dict:
+    """The answers for a key the provider accepts: for Gemini that is the model list AND the chat."""
+    return {call: ok, GEM_CHAT: GEMINI_CHAT_OK} if call == GEM else {call: ok}
 
 
 def recorded(name: str) -> dict:
@@ -81,7 +94,7 @@ class TestTheRecordedAnswers:
 @pytest.mark.parametrize("provider,call,key,ok,fixture", PROVIDERS)
 class TestClassification:
     def test_a_success_is_ok(self, provider, call, key, ok, fixture):
-        assert check(provider, key, Upstream({call: ok})).result == "ok"
+        assert check(provider, key, Upstream(accepted(call, ok))).result == "ok"
 
     @pytest.mark.parametrize("status,expected", [(401, "bad_key"), (403, "bad_key"), (404, "unreachable"),
                                                   (429, "unreachable"), (500, "unreachable"), (503, "unreachable")])
@@ -130,7 +143,7 @@ class TestClassification:
 
 class TestTheRequest:
     def test_gemini_sends_the_key_in_its_own_header_and_nowhere_else(self):
-        up = Upstream({GEM: GEMINI_OK})
+        up = Upstream(accepted(GEM, GEMINI_OK))
         check("gemini", GEMINI_KEY, up)
         req = up.requests[0]
         assert req.headers["x-goog-api-key"] == GEMINI_KEY and "authorization" not in req.headers
@@ -146,11 +159,15 @@ class TestTheRequest:
         assert req.headers["authorization"] == f"Bearer {XAI_KEY}" and XAI_KEY not in str(req.url)
         assert (req.url.host, req.url.path) == ("api.x.ai", "/v1/models") and req.method == "GET" and req.content == b""
 
-    @pytest.mark.parametrize("provider,call,key,ok,fixture", PROVIDERS)
-    def test_one_free_call_and_nothing_spent(self, provider, call, key, ok, fixture):
-        up = Upstream({call: ok})
-        check(provider, key, up)
+    def test_xai_makes_one_free_call_and_spends_nothing(self):
+        up = Upstream({XAI: XAI_OK})
+        check("xai", XAI_KEY, up)
         assert len(up.requests) == 1 and up.requests[0].method == "GET"
+
+    def test_gemini_makes_the_free_call_first_then_one_chat(self):
+        up = Upstream(accepted(GEM, GEMINI_OK))
+        check("gemini", GEMINI_KEY, up)
+        assert up.paths == [" ".join(GEM), " ".join(GEM_CHAT)]
 
     @pytest.mark.parametrize("provider,call,key,ok,fixture", PROVIDERS)
     def test_a_key_that_cannot_be_a_header_value_calls_nobody(self, provider, call, key, ok, fixture):
@@ -173,7 +190,7 @@ class TestTheRequest:
 
 @pytest.fixture
 def routed(env_file, config_dir, monkeypatch):  # noqa: F811
-    holder = {"up": Upstream({GEM: GEMINI_OK, XAI: XAI_OK})}
+    holder = {"up": Upstream({GEM: GEMINI_OK, GEM_CHAT: GEMINI_CHAT_OK, XAI: XAI_OK})}
     monkeypatch.setattr(key_check, "_make_client", lambda: holder["up"].client())
     client, _state = make_client()
     return client, pair(client), holder
@@ -205,7 +222,7 @@ class TestAfterSetup:
         assert resp.status_code == 200 and resp.json()["result"] == "bad_key"
         env = {"gemini": "GEMINI_API_KEY", "xai": "XAI_API_KEY"}[provider]
         daemon.env_file.write_text(f"{env}={key}\n", encoding="utf-8")
-        daemon.upstream = Upstream({call: ok})
+        daemon.upstream = Upstream(accepted(call, ok))
         assert daemon.call("POST", "/api/model/check-key", json={"provider": provider}).json()["result"] == "ok"
 
     def test_a_refused_key_is_not_saved_by_the_put_route(self, daemon, provider, call, key, ok, fixture):
@@ -216,7 +233,7 @@ class TestAfterSetup:
         assert resp.json()["key_check"]["result"] == "bad_key" and daemon.text == before and daemon.env() == {}
 
     def test_a_good_key_is_saved_and_the_answer_says_it_was_confirmed(self, daemon, provider, call, key, ok, fixture):
-        daemon.upstream = Upstream({call: ok})
+        daemon.upstream = Upstream(accepted(call, ok))
         resp = daemon.put(provider=provider, api_key=key)
         assert resp.status_code == 200 and resp.json()["key_check"]["result"] == "ok"
         assert "key_unchecked" not in [w["code"] for w in resp.json()["warnings"]], "it was checked now"

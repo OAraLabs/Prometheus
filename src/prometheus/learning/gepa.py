@@ -59,6 +59,7 @@ from prometheus.learning.gepa_proposals import (
     sha256_text,
     skill_identity,
 )
+from prometheus.providers.main_model import ModelSource, model_now, named_model
 from prometheus.security.log_redaction import redact_secrets
 
 if TYPE_CHECKING:
@@ -377,9 +378,18 @@ class GEPAOptimizer:
             ``gepa_min_margin`` (float, default 0.15)
             ``gepa_judge_threshold`` (float, default 0.7)
             ``gepa_allow_hosted`` (bool, default False)
-            ``gepa_model`` (str, default ``default`` — the provider's model)
+            ``gepa_model`` (str, default ``default``: the main model; a name
+            here is sent as it is)
+        main_model: the model a primary chat turn is sent with, or a callable
+            that gives it, asked at each cycle
+            (``providers.main_model.live_main_model``). Used when
+            ``gepa_model`` names no model; with neither, no name is sent and
+            the provider uses its own.
         skills_auto_dir / proposals_dir / telemetry_db / lcm_db: overrides.
     """
+
+    #: The main model, or a callable that gives it (``main_model``). None: send no name.
+    _main_model: ModelSource | None = None
 
     def __init__(
         self,
@@ -396,6 +406,7 @@ class GEPAOptimizer:
         proposals_dir: Path | None = None,
         telemetry_db: Path | None = None,
         lcm_db: Path | None = None,
+        main_model: ModelSource | None = None,
     ) -> None:
         self._provider = provider
         self._provider_name = provider_name
@@ -415,7 +426,10 @@ class GEPAOptimizer:
         self._threshold = float(cfg.get("gepa_judge_threshold", 0.7))
         # Only a real YAML true opts in: the string "false" is truthy.
         self._allow_hosted = cfg.get("gepa_allow_hosted", False) is True
-        self._model = cfg.get("gepa_model") or "default"
+        # A model gepa_model names, or "" for the main one. "default" used to be
+        # sent as the model's name, and vLLM answers 404 for a name it does not serve.
+        self._model = named_model(cfg.get("gepa_model"))
+        self._main_model = main_model
 
         base = config_dir_path()
         self._skills_auto_dir = Path(skills_auto_dir) if skills_auto_dir else base / "skills" / "auto"
@@ -509,6 +523,8 @@ class GEPAOptimizer:
             proposals_dir=proposals_dir,
             telemetry_db=telemetry_db,
             lcm_db=lcm_db,
+            # The model the main provider is built with; the daemon passes the live one.
+            main_model=str(model_cfg.get("model") or ""),
         )
 
     # ------------------------------------------------------------------
@@ -711,7 +727,9 @@ class GEPAOptimizer:
                 return
             live_scores.append(score)
 
-        variants = await self._generate_variants(cand, live_doc, report)
+        # One name for the whole skill, so the record below says what wrote every variant.
+        model = self._generator_model()
+        variants = await self._generate_variants(cand, live_doc, report, model=model)
         report.variants += len(variants)
 
         best: tuple[str, list[float]] | None = None
@@ -774,7 +792,9 @@ class GEPAOptimizer:
             generator={
                 "provider": self._provider_name,
                 "hosted": not _is_local_provider(self._provider_name, self._provider_address),
-                "model": self._model,
+                # The name the variants were sent with; "" when none was sent
+                # and the provider used its own.
+                "model": model,
                 # The K/V cache quantisation of the backend that produced the
                 # variants — recorded, never set and never inferred.
                 "kv_cache": self._kv_cache_provenance(),
@@ -829,6 +849,8 @@ class GEPAOptimizer:
         cand: Candidate,
         live_doc: str,
         report: GEPAReport,
+        *,
+        model: str | None = None,
     ) -> list[str]:
         """Ask the generator for ``gepa_variants_per_skill`` variants; keep the valid, distinct ones."""
         prompt = _VARIANT_PROMPT.format(
@@ -840,7 +862,7 @@ class GEPAOptimizer:
         out: list[str] = []
         for _ in range(self._variants):
             try:
-                text = await self._call_provider(prompt)
+                text = await self._call_provider(prompt, model=model)
             except Exception:
                 log.debug("GEPA: variant generation failed", exc_info=True)
                 report.variants_rejected += 1
@@ -957,7 +979,11 @@ class GEPAOptimizer:
             return None
         return self._judge
 
-    async def _call_provider(self, prompt: str) -> str:
+    def _generator_model(self) -> str:
+        """The model variants are sent with: ``gepa_model`` when it names one, else the main model now."""
+        return self._model or model_now(self._main_model)
+
+    async def _call_provider(self, prompt: str, *, model: str | None = None) -> str:
         """Stream a single completion and return concatenated text.
 
         The prompt is built from skills and the runs they were used in, so
@@ -973,7 +999,7 @@ class GEPAOptimizer:
         if provider is None:
             raise RuntimeError("GEPA has no provider to generate variants")
         request = ApiMessageRequest(
-            model=self._model,
+            model=self._generator_model() if model is None else model,
             messages=[ConversationMessage.from_user_text(redact_secrets(prompt))],
             max_tokens=2048,
             suppress_tools=True,
