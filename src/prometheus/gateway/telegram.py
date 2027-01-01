@@ -3400,7 +3400,8 @@ class TelegramAdapter(BasePlatformAdapter):
         """
         from prometheus.gateway.media_services import describe_image
 
-        return await describe_image(image_path, provider=self._get_provider(), unseen=unseen)
+        return await describe_image(
+            image_path, provider=self._get_provider(), model=self._get_model(), unseen=unseen)
 
     async def _transcribe_audio(self, audio_path: str, notices: list[str] | None = None) -> str | None:
         """Run audio through WhisperSTT for transcription. Returns None on failure.
@@ -3422,6 +3423,11 @@ class TelegramAdapter(BasePlatformAdapter):
             return self.agent_loop._provider
         except AttributeError:
             return None
+
+    def _get_model(self) -> str:
+        """The model that provider serves this chat with; "" when there is none to name."""
+        model = getattr(getattr(self, "agent_loop", None), "_model", None)
+        return model if isinstance(model, str) else ""
 
     # ------------------------------------------------------------------
     # Voice mode (TTS-out for Telegram) — added 2026-05

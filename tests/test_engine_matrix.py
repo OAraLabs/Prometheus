@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import struct
@@ -200,9 +201,10 @@ class Server:
         self.space = Path()
         self.gets: list[str] = []
         self.requests: list[dict[str, Any]] = []
-        self.start(0)
+        self.owner_wrote = threading.Event()
+        self.start()
 
-    def start(self, port: int) -> None:
+    def start(self) -> None:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -228,8 +230,7 @@ class Server:
                 else:
                     outer.answer(self, body)
 
-        ThreadingHTTPServer.allow_reuse_address = True
-        self.http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.http.daemon_threads = True
         self.port = self.http.server_address[1]
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
@@ -239,10 +240,10 @@ class Server:
         self.http.server_close()
 
     def restart(self, **changes: Any) -> None:
-        self.stop()
+        """The server is back with another model or window. It keeps its socket: a port given up for a moment can be taken
+        by any other server or connection, and every request here has a connection of its own anyway."""
         for key, value in changes.items():
             setattr(self, key, value)
-        self.start(self.port)
 
     # -- answers --
 
@@ -311,7 +312,10 @@ class Server:
                 return self.send(h, 400, {"error": "model is required"})
         want = script(body["messages"], bool(body.get("tools")), self.space)
         if want.call and want.call[0] == "get_city_weather":
+            self.owner_wrote.wait(40)  # on a slow machine the owner writes later; "before the test call is over" stays true
             time.sleep(TEST_CALL_SECONDS)
+        elif DOOR in sent:
+            self.owner_wrote.set()
         thinks = 0 if told_not_to_think(self.engine, body, native) else THINKS
         spent, cut = min(cap, thinks + want.tokens), thinks + want.tokens > cap
         said = cap > thinks and want
@@ -370,10 +374,23 @@ class Server:
 # ── the daemon ───────────────────────────────────────────────────────────────
 
 
+_given: set[int] = set()
+
+
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    """A port for the daemon, which takes it a moment later. Below the ports that systems hand out by themselves (from
+    32768 on), so no other server or connection gets it in between, and never the same one twice."""
+    while True:
+        port = 20_000 + secrets.randbelow(12_000)  # not ``random``: a seed would give two runs the same ports
+        if port in _given:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        _given.add(port)
+        return port
 
 
 class Daemon:

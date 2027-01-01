@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import logging
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -124,8 +125,6 @@ class VisionTool(BaseTool):
         except Exception as exc:
             return ToolResult(output=f"Failed to read image: {exc}", is_error=True)
 
-        # Build multimodal message for the provider
-        # The provider must support OpenAI-style multimodal content blocks
         from prometheus.engine.tool_context import (
             BotBudgetMeterUnavailableError,
             is_bot_run_context,
@@ -154,16 +153,29 @@ class VisionTool(BaseTool):
         try:
             from prometheus.providers.base import ApiMessageRequest, ApiMessageCompleteEvent
 
-            messages_payload = [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": arguments.question},
-                    {"type": "image_url", "image_url": {"url": data_url}},
-                ],
-            }]
+            messages_payload: list[Any]
+            if getattr(provider, "takes_openai_messages", True) is False:
+                # Claude: the block the apps' pictures arrive in, which its provider writes in Anthropic's form.
+                from prometheus.engine.messages import ConversationMessage, TextBlock
+                from prometheus.gateway.image_prep import prepare_image_block
+
+                block = prepare_image_block(path)
+                if block is None:
+                    return ToolResult(output=f"Image at {path.name} is not a PNG, JPEG, GIF or WebP.", is_error=True)
+                messages_payload = [ConversationMessage(
+                    role="user", content=[TextBlock(text=arguments.question), block])]
+            else:
+                messages_payload = [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": arguments.question},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }]
 
             request = ApiMessageRequest(
-                model="",  # use default
+                # The chat's own model. Empty is the provider's default, and Ollama has none: it refuses the request.
+                model=context.metadata.get("model") or "",
                 messages=messages_payload,
                 system_prompt="You are analyzing an image. Be detailed and accurate.",
                 max_tokens=2000,

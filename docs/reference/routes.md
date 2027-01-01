@@ -9,7 +9,7 @@ app. For what each one is *for*, see the curated
 [API guide](../guide/api.md) — this file is the complete list, that
 one is the explanation.
 
-## Daemon app — 216 paths
+## Daemon app — 218 paths
 
 | Path | Methods |
 |---|---|
@@ -70,6 +70,7 @@ one is the explanation.
 | `/api/chat-projects/{project_id}/instructions` | GET, PUT |
 | `/api/chat/interrupt` | POST |
 | `/api/chat/send` | POST |
+| `/api/chat/send-on` | POST |
 | `/api/code` | POST |
 | `/api/code/{task_id}` | GET |
 | `/api/code/{task_id}/diff` | GET |
@@ -194,6 +195,7 @@ one is the explanation.
 | `/api/sessions/{session_id}/speech` | GET |
 | `/api/sessions/{session_id}/title` | PUT |
 | `/api/sessions/{session_id}/toolsets` | GET |
+| `/api/sessions/{session_id}/waiting` | GET |
 | `/api/sessions/{session_id}/workspace` | DELETE, GET, PUT |
 | `/api/skills` | GET |
 | `/api/skills/list` | GET |
