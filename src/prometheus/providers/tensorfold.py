@@ -113,11 +113,23 @@ class TensorFoldProvider(OpenAICompatProvider):
     async def detect_vision(self) -> bool:
         """Query ``GET /v1/models`` for ``capabilities.vision`` on the served model."""
         try:
-            entry = self._select_entry(await self._fetch_models())
-            if entry is not None:
-                caps = entry.get("capabilities")
-                if isinstance(caps, dict) and "vision" in caps:
-                    self.supports_vision = bool(caps.get("vision"))
+            said = await self._ask_vision()
+            if said is not None:
+                self.supports_vision = self.can_see = said
         except Exception as exc:
             log.debug("Could not detect TensorFold vision from %s: %s", self._base_url, exc)
         return self.supports_vision
+
+    async def _ask_vision(self) -> bool | None:
+        entry = self._select_entry(await self._fetch_models())
+        caps = entry.get("capabilities") if entry is not None else None
+        return bool(caps.get("vision")) if isinstance(caps, dict) and "vision" in caps else None
+
+    async def can_see_now(self) -> bool | None:
+        if self.can_see is False:
+            try:
+                said = await self._ask_vision()
+                self.can_see = False if said is None else said
+            except Exception as exc:
+                log.debug("Could not check TensorFold vision again (%s)", exc)
+        return self.can_see

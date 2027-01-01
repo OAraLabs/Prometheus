@@ -524,6 +524,13 @@ def provider_supports_vision(provider: object | None) -> bool:
     return bool(getattr(provider, "supports_vision", False))
 
 
+async def provider_cannot_see(provider: object | None) -> bool:
+    """Is it KNOWN that this provider's model takes no pictures? False when nobody has said."""
+    if getattr(provider, "can_see", None) is not False or provider_supports_vision(provider):
+        return False
+    return (await provider.can_see_now()) is False  # type: ignore[union-attr]
+
+
 class ProviderRegistry:
     """Create providers from prometheus.yaml config."""
 
@@ -556,8 +563,9 @@ class ProviderRegistry:
             return compat_cls(
                 # The preset's DECLARED vision flag, carried from the catalog. Absent
                 # means False — a preset that says nothing is text-only until proven
-                # otherwise, the same posture /api/models serves to clients.
-                vision=bool(config.get("vision", False)),
+                # otherwise, the same posture /api/models serves to clients. Passed as absent,
+                # not as False: `vision: false` is the owner saying the model cannot see.
+                vision=config.get("vision"),
                 base_url=_resolve_base_url(config, provider_name),
                 api_key=api_key,
                 model=config.get("model", defaults.get("model", "")),

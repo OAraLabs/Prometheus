@@ -124,6 +124,10 @@ class ModelProvider(ABC):
     """
 
     supports_vision: bool = False
+    # Whether the served model takes pictures: True, False, or None when nobody has said. ``supports_vision`` is
+    # False for both of the last two (it is permission to SEND an image block); this one tells a model that
+    # cannot see from one that was never asked, so only the first is not tried.
+    can_see: bool | None = None
     api_enforced_structure: bool = False
     # The registry key that builds this provider ("anthropic", "ollama", ...).
     # The loop reads it to tell the router which provider just failed, so every
@@ -145,6 +149,11 @@ class ModelProvider(ABC):
     async def detect_vision(self) -> bool:
         """Probe whether the provider supports vision. Override in subclasses."""
         return False
+
+    async def can_see_now(self) -> bool | None:
+        """:attr:`can_see`, where a provider that DETECTED a no asks its server again first: it may have been
+        restarted with a model that sees since then. No answer leaves the no. Changes nothing but ``can_see``."""
+        return self.can_see
 
     @abstractmethod
     async def stream_message(

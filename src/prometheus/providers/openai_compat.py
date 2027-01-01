@@ -204,13 +204,15 @@ class OpenAICompatProvider(ModelProvider):
         route_max_tokens: int | None = None,
         timeout: float = 120.0,
         provider_name: str = "",
-        vision: bool = False,
+        vision: bool | None = None,
     ) -> None:
         # DECLARED by the catalog for the configured MODEL, never inferred here. One
         # class serves openai, gemini, xai, deepseek, kimi, glm, mimo and qwen, and
         # whether a given model takes pictures is a fact about that model, not about
-        # the wire format they share. Default False: absence is not permission.
+        # the wire format they share. Absence is not permission, and it is not a no either:
+        # an undeclared model gets no image block, and is still asked to describe a picture.
         self.supports_vision = bool(vision)
+        self.can_see = None if vision is None else bool(vision)
         # WHICH OpenAI-compatible service this instance talks to — openai,
         # gemini, xai, deepseek, kimi, glm, mimo, qwen. One class serves all
         # of them, so without this the only signal left is the class name,

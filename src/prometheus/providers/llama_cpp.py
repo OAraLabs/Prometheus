@@ -439,34 +439,47 @@ class LlamaCppProvider(ModelProvider):
         report disabled, and the restart would look like it simply failed.
         Verified against the live /props payload on 2026-08-15.
         """
-        url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=self._auth) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                props = resp.json()
-
-            modalities = props.get("modalities") or {}
-            multimodal = bool(modalities.get("vision", False))
-            if not multimodal:
-                multimodal = props.get("multimodal", False)
-            if not multimodal:
-                dgs = props.get("default_generation_settings", {})
-                multimodal = dgs.get("multimodal", False)
-
-            self.supports_vision = bool(multimodal)
+            self.can_see = await self._ask_vision()
+            self.supports_vision = bool(self.can_see)
             log.info("Vision detection: multimodal=%s (endpoint=%s)",
                      self.supports_vision, self._base_url)
             return self.supports_vision
 
         except (httpx.HTTPError, httpx.ConnectError) as exc:
             log.warning("Vision detection failed (server unreachable): %s", exc)
-            self.supports_vision = False
+            self.supports_vision, self.can_see = False, None
             return False
         except (KeyError, ValueError) as exc:
             log.warning("Vision detection failed (bad response): %s", exc)
-            self.supports_vision = False
+            self.supports_vision, self.can_see = False, None
             return False
+
+    async def _ask_vision(self) -> bool | None:
+        """What ``/props`` says about vision, in any of the three shapes; None when it says nothing."""
+        async with httpx.AsyncClient(timeout=10.0, headers=self._auth) as client:
+            resp = await client.get(f"{self._base_url}/props")
+            resp.raise_for_status()
+            props = resp.json()
+        said = [
+            shape[key]
+            for shape, key in (
+                (props.get("modalities") or {}, "vision"),
+                (props, "multimodal"),
+                (props.get("default_generation_settings") or {}, "multimodal"),
+            )
+            if key in shape
+        ]
+        return any(said) if said else None
+
+    async def can_see_now(self) -> bool | None:
+        if self.can_see is False:
+            try:
+                said = await self._ask_vision()
+                self.can_see = False if said is None else said
+            except Exception as exc:  # noqa: BLE001 - whatever /props answered, the last answer stands
+                log.info("Vision could not be checked again (%s)", exc)
+        return self.can_see
 
     async def detect_tool_template(self, model_name: str | None = None) -> Any:
         """What the served chat template does with tools, from ``/props``.

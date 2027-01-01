@@ -39,6 +39,7 @@ from prometheus.web.session_scope import (
     scope_for,
     session_exists,
 )
+from prometheus.gateway.unseen_pictures import NOT_READ, NOT_STORED, Unseen, unseen_note, unseen_notice
 from prometheus.utils.file_extract import attachment_note, image_block, upload_block
 
 logger = logging.getLogger(__name__)
@@ -1450,6 +1451,7 @@ class WebSocketBridge:
 
         from pathlib import Path as _Path
         ext = _Path(filename).suffix.lower()
+        notice: str | None = None  # what the person is told, when the model did not see their picture
 
         if mime_type.startswith("image/"):
             # Image upload → cache + vision
@@ -1465,16 +1467,17 @@ class WebSocketBridge:
                     "upload: %s was not cached — carrying it as a note only",
                     filename,
                 )
-                note = attachment_note(f"The user uploaded an image, {filename}; it could not be stored for analysis")
+                note = unseen_note(NOT_STORED, names=[filename])
                 if caption:
                     note = f"{note}\n{caption}"
-                await self._handle_send_message(session_id, note, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
+                await self._handle_send_message(session_id, note, notice=unseen_notice(NOT_STORED, names=[filename]),
+                                                **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
                 return
 
             # THE GATE. Ask the provider this turn will actually use — see
             # _turn_supports_vision for why that is the override and not the
             # primary. A model that can see gets the picture; one that cannot
-            # gets today's description, byte-identical.
+            # gets the main model's description of it, or is told it was not seen.
             if self._turn_supports_vision(session_id):
                 from prometheus.gateway.image_prep import prepare_image_block
 
@@ -1509,14 +1512,17 @@ class WebSocketBridge:
 
             from prometheus.memory.session_kind import is_bot_session as _is_bot_session
 
+            unseen: list[Unseen] = []
             if _is_bot_session(session_id):
-                desc = await self._describe_image_for_bot(session_id, cached_path)
+                desc = await self._describe_image_for_bot(session_id, cached_path, unseen)
             else:
-                desc = await self._describe_image(cached_path)
+                desc = await self._describe_image(cached_path, unseen)
             if desc:
                 user_text = image_block(desc)
             else:
-                user_text = attachment_note(f"The user sent an image: {filename}")
+                why = unseen[0] if unseen else NOT_READ
+                user_text = unseen_note(why, names=[filename])
+                notice = unseen_notice(why, names=[filename])
             if caption:
                 user_text = f"{user_text}\n{caption}"
         else:
@@ -1559,7 +1565,7 @@ class WebSocketBridge:
                 user_text = caption or attachment_note(f"The user sent a document: {filename}")
 
         # Dispatch as a user message (same as _handle_send_message)
-        await self._handle_send_message(session_id, user_text, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
+        await self._handle_send_message(session_id, user_text, **({"notice": notice} if notice else {}), **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
 
     def _server_capabilities(self) -> list[str]:
         """What the ``subscribed`` ack tells a client this daemon can do (see the ack)."""
@@ -1673,7 +1679,7 @@ class WebSocketBridge:
             text = f"{text}\n{caption}"
         await self._handle_send_message(session_id, text, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
 
-    async def _describe_image(self, image_path: str) -> str | None:
+    async def _describe_image(self, image_path: str, unseen: list[Unseen] | None = None) -> str | None:
         """Run vision analysis on a cached image file.
 
         DELEGATES to ``gateway.media_services.describe_image`` — the same
@@ -1706,6 +1712,7 @@ class WebSocketBridge:
 
         No try/except here on purpose: ``describe_image`` owns the failure
         policy for all three surfaces, so a bug fixed there is fixed once.
+        *unseen* receives why there is no description.
         """
         from prometheus.gateway.media_cache import cached_image
         from prometheus.gateway.media_services import describe_image
@@ -1716,9 +1723,11 @@ class WebSocketBridge:
         if resolved is None:
             logger.warning("upload: refused to describe %r, which is outside the media cache", image_path)
             return None
-        return await describe_image(str(resolved), provider=self._get_provider())
+        return await describe_image(str(resolved), provider=self._get_provider(), unseen=unseen)
 
-    async def _describe_image_for_bot(self, session_id: str, image_path: str) -> str | None:
+    async def _describe_image_for_bot(
+        self, session_id: str, image_path: str, unseen: list[Unseen] | None = None,
+    ) -> str | None:
         """Describe an uploaded image inside a bot session's budget proxy (never unmetered)."""
         runner = getattr(self, "bot_session_runner", None)
         if not callable(runner):
@@ -1732,7 +1741,7 @@ class WebSocketBridge:
 
         async def _inner(bot_ctx: Any, _partial_usage: dict[str, Any]) -> tuple[str, Any]:
             prov = getattr(bot_ctx, "provider", None) if bot_ctx is not None else None
-            text = await describe_image(str(resolved), provider=prov)
+            text = await describe_image(str(resolved), provider=prov, unseen=unseen)
             return text or "", None
 
         try:
@@ -1981,9 +1990,12 @@ class WebSocketBridge:
     async def _handle_send_message(
         self, session_id: str, content: str, client_msg_id: str | None = None, mode: str = "agent",
         tool_choice: object | None = None, blocks: list[Any] | None = None, operator: bool = True,
-        origin: str | None = None,
+        origin: str | None = None, notice: str | None = None,
     ) -> None:
         """Process a user message — add to session and run agent loop if context available.
+
+        *notice* is a line for the person about this message (a picture nobody saw). It goes to the chat after the
+        message and before the reply, and only if the message was taken.
 
         *operator* is False when a SCOPED device typed it: a slash command then runs only if it is one a scoped
         device may use (``web/route_access.SCOPED_SLASH_COMMANDS``). It defaults to True so every internal
@@ -2161,6 +2173,9 @@ class WebSocketBridge:
                 "created_at": ts,
             },
         })
+
+        if notice:
+            await self._system_note(session_id, notice)
 
         # If we have a loop context, run the agent
         if self.loop_context:

@@ -45,11 +45,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from prometheus.gateway.config import Platform, PlatformConfig
+from prometheus.gateway.unseen_pictures import (
+    NOT_READ,
+    NOT_RECEIVED,
+    NOT_STORED,
+    Unseen,
+    unseen_note,
+    unseen_notice,
+)
 from prometheus.utils.file_extract import attachment_note, image_block, upload_block
 from prometheus.gateway.platform_base import (
     BasePlatformAdapter,
@@ -86,6 +95,10 @@ PROVIDER_PREFIX = "/prometheus provider "
 # Processing-feedback reactions (Slack's eyes → white_check_mark, natively)
 REACTION_PROCESSING = "\N{EYES}"          # 👀
 REACTION_DONE = "\N{WHITE HEAVY CHECK MARK}"  # ✅
+
+
+def _is_picture(filename: str, content_type: str) -> bool:
+    return (content_type or mimetypes.guess_type(filename)[0] or "").startswith("image/")
 
 
 def _join_media_parts(parts: list[str]) -> str:
@@ -813,6 +826,10 @@ class DiscordAdapter(BasePlatformAdapter):
         media_types: list[str] = []
         message_type = MessageType.TEXT
         max_bytes = self.config.max_file_size_mb * 1024 * 1024
+        # Pictures the model did not see, and why: the person is told once, after the loop.
+        unseen: list[tuple[str, Unseen]] = []
+        # Pictures that never arrived. The person has been told; the model is too, if the message goes to it.
+        missing: list[str] = []
 
         for att in attachments:
             filename = getattr(att, "filename", "") or "unknown"
@@ -827,6 +844,8 @@ class DiscordAdapter(BasePlatformAdapter):
                     f"Attachment too large "
                     f"(max {self.config.max_file_size_mb} MB): {filename}",
                 )
+                if _is_picture(filename, content_type):
+                    missing.append(filename)
                 continue
 
             ext = Path(filename).suffix.lower()
@@ -834,6 +853,7 @@ class DiscordAdapter(BasePlatformAdapter):
             if content_type.startswith("image/"):
                 data = await self._read_attachment(att, chat_id, filename)
                 if data is None:
+                    missing.append(filename)
                     continue
                 cached = cache_image_from_bytes(data, ext=ext or ".jpg")
                 if cached is None:
@@ -846,17 +866,19 @@ class DiscordAdapter(BasePlatformAdapter):
                         "attachment %s was not cached — forwarding without analysis",
                         filename,
                     )
-                    parts.append(attachment_note(
-                        f"The user sent an image: {filename}; it could not be stored for analysis"
-                    ))
+                    parts.append(unseen_note(NOT_STORED, names=[filename]))
+                    unseen.append((filename, NOT_STORED))
                     continue
+                why: list[Unseen] = []
                 description = await media_services.describe_image(
-                    cached, provider=self._get_provider(),
+                    cached, provider=self._get_provider(), unseen=why,
                 )
                 if description:
                     parts.append(image_block(description))
                 else:
-                    parts.append(attachment_note(f"The user sent an image: {filename}"))
+                    reason = why[0] if why else NOT_READ
+                    parts.append(unseen_note(reason, names=[filename]))
+                    unseen.append((filename, reason))
                 media_urls.append(cached)
                 media_types.append(content_type or "image/unknown")
                 message_type = MessageType.PHOTO
@@ -900,6 +922,8 @@ class DiscordAdapter(BasePlatformAdapter):
                 # Document path — same validation set as Telegram's handler.
                 if ext not in SUPPORTED_DOCUMENT_TYPES and not is_extractable(filename):
                     await self.send(chat_id, unsupported_message(filename))
+                    if _is_picture(filename, content_type):
+                        missing.append(filename)
                     continue
                 data = await self._read_attachment(att, chat_id, filename)
                 if data is None:
@@ -938,6 +962,11 @@ class DiscordAdapter(BasePlatformAdapter):
                     )
                 )
                 message_type = MessageType.DOCUMENT
+
+        for reason in dict.fromkeys(r for _, r in unseen):
+            await self.send(chat_id, unseen_notice(reason, names=[n for n, r in unseen if r is reason]))
+        if missing and (caption or parts):
+            parts.append(unseen_note(NOT_RECEIVED, names=missing))
 
         media_text = _join_media_parts(parts)
         if caption and media_text:
