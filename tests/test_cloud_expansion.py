@@ -88,9 +88,9 @@ class TestRegistryCreate:
         assert p._api_key == "test-key"
 
     @pytest.mark.parametrize("provider", NEW_PROVIDERS)
-    def test_missing_key_raises_with_env_name(self, provider: str) -> None:
+    def test_missing_key_raises_with_env_name(self, cleared_env, provider: str) -> None:
         env_var, _ = EXPECTED[provider]
-        with patch.dict(os.environ, {}, clear=True):
+        with cleared_env():
             with pytest.raises(ValueError, match=env_var):
                 ProviderRegistry.create({"provider": provider})
 
@@ -258,7 +258,7 @@ class TestProviderOverrideCommand:
         return agent_loop
 
     @pytest.mark.parametrize("name", NEW_PROVIDERS)
-    def test_missing_key_message_is_actionable(self, name: str) -> None:
+    def test_missing_key_message_is_actionable(self, cleared_env, name: str) -> None:
         from prometheus.gateway.commands import (
             PROVIDER_PRESET_DISPLAY_NAMES,
             cmd_provider_override,
@@ -266,7 +266,7 @@ class TestProviderOverrideCommand:
 
         env_var, _ = EXPECTED[name]
         agent_loop = self._agent_loop_with_router()
-        with patch.dict(os.environ, {}, clear=True):
+        with cleared_env():
             text, applied = cmd_provider_override(
                 agent_loop, {}, "telegram:1", name,
             )
@@ -561,7 +561,7 @@ class TestAdapterTierAndSecondarySurfaces:
 
 
 class TestDoctorCloudKeys:
-    def test_lists_all_six_services_without_values(self) -> None:
+    def test_lists_all_six_services_without_values(self, cleared_env) -> None:
         from prometheus.infra.doctor import Doctor
 
         secret = "sk-super-secret-value-000"
@@ -570,7 +570,7 @@ class TestDoctorCloudKeys:
             "KLING_ACCESS_KEY": secret,
             # KLING_SECRET_KEY deliberately absent → pair reads not set
         }
-        with patch.dict(os.environ, env, clear=True):
+        with cleared_env(env):
             check = Doctor({})._check_cloud_keys()
         assert check.status == "info"
         assert check.category == "connectivity"
@@ -585,10 +585,10 @@ class TestDoctorCloudKeys:
         assert secret not in check.message
         assert secret[:6] not in check.message
 
-    def test_kling_pair_set_when_both_present(self) -> None:
+    def test_kling_pair_set_when_both_present(self, cleared_env) -> None:
         from prometheus.infra.doctor import Doctor
 
         env = {"KLING_ACCESS_KEY": "a", "KLING_SECRET_KEY": "b"}
-        with patch.dict(os.environ, env, clear=True):
+        with cleared_env(env):
             check = Doctor({})._check_cloud_keys()
         assert "Kling AK+SK set" in check.message

@@ -347,11 +347,10 @@ class TestGatewaySlashGate:
         agent_loop._model_router = router
         return agent_loop
 
-    def test_xai_passes_gate_via_oauth_and_reports_subscription(self):
-        import os
+    def test_xai_passes_gate_via_oauth_and_reports_subscription(self, cleared_env):
         from prometheus.gateway.commands import cmd_provider_override
         agent_loop = self._agent_loop_with_router()
-        with patch.dict(os.environ, {}, clear=True), \
+        with cleared_env(), \
              patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True):
             text, applied = cmd_provider_override(agent_loop, {}, "telegram:1", "xai")
         assert applied is True
@@ -359,11 +358,10 @@ class TestGatewaySlashGate:
         assert "Auth: SuperGrok subscription" in text
         agent_loop._model_router.set_override.assert_called_once()
 
-    def test_xai_blocked_when_no_key_and_logged_out(self):
-        import os
+    def test_xai_blocked_when_no_key_and_logged_out(self, cleared_env):
         from prometheus.gateway.commands import cmd_provider_override
         agent_loop = self._agent_loop_with_router()
-        with patch.dict(os.environ, {}, clear=True), \
+        with cleared_env(), \
              patch("prometheus.providers.xai_oauth.is_logged_in", return_value=False):
             text, applied = cmd_provider_override(agent_loop, {}, "telegram:1", "xai")
         assert applied is False
@@ -372,49 +370,44 @@ class TestGatewaySlashGate:
         assert "SuperGrok subscription" in text
         agent_loop._model_router.set_override.assert_not_called()
 
-    def test_non_xai_provider_does_not_probe_oauth(self):
-        import os
+    def test_non_xai_provider_does_not_probe_oauth(self, cleared_env):
         from prometheus.gateway.commands import cmd_provider_override
         agent_loop = self._agent_loop_with_router()
-        with patch.dict(os.environ, {}, clear=True), \
+        with cleared_env(), \
              patch("prometheus.providers.xai_oauth.is_logged_in") as probe:
             text, applied = cmd_provider_override(agent_loop, {}, "telegram:1", "deepseek")
         assert applied is False  # key missing, and no subscription source
         assert "SuperGrok" not in text  # xai's subscription isn't offered for deepseek
         probe.assert_not_called()
 
-    def test_xai_api_key_only_reports_api_key(self):
-        import os
+    def test_xai_api_key_only_reports_api_key(self, cleared_env):
         from prometheus.gateway.commands import cmd_provider_override
         agent_loop = self._agent_loop_with_router()
-        with patch.dict(os.environ, {"XAI_API_KEY": "sk-x"}, clear=True), \
+        with cleared_env({"XAI_API_KEY": "sk-x"}), \
              patch("prometheus.providers.xai_oauth.is_logged_in", return_value=False):
             text, applied = cmd_provider_override(agent_loop, {}, "telegram:1", "xai")
         assert applied is True
         assert "Auth: API key (XAI_API_KEY)" in text
 
-    def test_xai_subscription_wins_over_api_key_in_reply(self):
-        import os
+    def test_xai_subscription_wins_over_api_key_in_reply(self, cleared_env):
         from prometheus.gateway.commands import cmd_provider_override
         agent_loop = self._agent_loop_with_router()
-        with patch.dict(os.environ, {"XAI_API_KEY": "sk-x"}, clear=True), \
+        with cleared_env({"XAI_API_KEY": "sk-x"}), \
              patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True):
             text, applied = cmd_provider_override(agent_loop, {}, "telegram:1", "xai")
         assert applied is True
         assert "Auth: SuperGrok subscription" in text  # sub preferred over key
 
-    def test_other_provider_reports_api_key_auth(self):
-        import os
+    def test_other_provider_reports_api_key_auth(self, cleared_env):
         from prometheus.gateway.commands import cmd_provider_override
         agent_loop = self._agent_loop_with_router()
-        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-d"}, clear=True):
+        with cleared_env({"DEEPSEEK_API_KEY": "sk-d"}):
             text, applied = cmd_provider_override(
                 agent_loop, {}, "telegram:1", "deepseek")
         assert applied is True
         assert "Auth: API key (DEEPSEEK_API_KEY)" in text
 
-    def test_route_reports_auth_for_active_override(self):
-        import os
+    def test_route_reports_auth_for_active_override(self, cleared_env):
         from prometheus.gateway.commands import cmd_route
         agent_loop = MagicMock()
         router = MagicMock()
@@ -424,7 +417,7 @@ class TestGatewaySlashGate:
         }
         router.get_override_for_session.return_value = override
         agent_loop._model_router = router
-        with patch.dict(os.environ, {}, clear=True), \
+        with cleared_env(), \
              patch("prometheus.providers.xai_oauth.is_logged_in", return_value=True):
             text = cmd_route(agent_loop, "telegram:1", "m", "local")
         assert "Auth: SuperGrok subscription" in text

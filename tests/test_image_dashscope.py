@@ -285,7 +285,7 @@ class TestDashscopeErrors:
         assert "prompt rejected by moderation" in result.output
 
     async def test_missing_key_is_actionable_and_makes_no_request(
-        self, monkeypatch, tmp_path,
+        self, cleared_env, monkeypatch, tmp_path,
     ) -> None:
         script = _Script(
             lambda u, k: pytest.fail("no HTTP call may happen without a key"),
@@ -293,7 +293,7 @@ class TestDashscopeErrors:
         )
         _patch_client(monkeypatch, script)
         tool = ImageGenerateTool()
-        with patch.dict(os.environ, {}, clear=True):
+        with cleared_env():
             result = await tool.execute(
                 ImageGenerateInput(prompt="p", backend="dashscope"),
                 ToolExecutionContext(

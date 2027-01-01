@@ -60,9 +60,9 @@ class TestAnthropicProvider:
         assert p._model == "claude-sonnet-4-6"
         assert p._api_key == "sk-ant-test"
 
-    def test_init_missing_key_raises(self):
+    def test_init_missing_key_raises(self, cleared_env):
         from prometheus.providers.anthropic import AnthropicProvider
-        with patch.dict(os.environ, {}, clear=True):
+        with cleared_env():
             # Remove any ANTHROPIC_API_KEY that might be set
             os.environ.pop("ANTHROPIC_API_KEY", None)
             with pytest.raises(ValueError, match="API key"):
@@ -133,9 +133,9 @@ class TestProviderRegistry:
             })
             assert p._api_key == "sk-custom"
 
-    def test_missing_api_key_raises(self):
+    def test_missing_api_key_raises(self, cleared_env):
         from prometheus.providers.registry import ProviderRegistry
-        with patch.dict(os.environ, {}, clear=True):
+        with cleared_env():
             os.environ.pop("OPENAI_API_KEY", None)
             with pytest.raises(ValueError, match="API key"):
                 ProviderRegistry.create({"provider": "openai"})
