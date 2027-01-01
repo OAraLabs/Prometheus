@@ -426,3 +426,52 @@ def test_keeping_a_stopped_reply_before_saved_rows_collides_with_no_saved_index(
     start = len(session.messages)
     session.messages.append(_asst("a completed round"))
     assert session.keep_stopped_reply(start, _asst("more")) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("then_send", [False, True], ids=["reset", "reset-then-send"])
+async def test_a_stop_after_a_reset_mid_turn_keeps_nothing_of_the_old_turn_in_the_cleared_chat(tmp_path, then_send):
+    """/reset while a turn writes gives the session a new, empty list; the running turn still holds the old one. The
+    stopped turn's words belong to the chat that was cleared, so the new one does not get them."""
+    model = _Model([("stream", PARTIAL)], local=False)
+    model.gate(1)
+    bridge, mgr, engine, frames = _world(tmp_path, model, store=True)
+    sid = "desktop:reset-stop"
+    await bridge._handle_send_message(sid, FIRST)
+    await model.entered[1].wait()
+    await bridge._handle_send_message(sid, "/reset")
+    if then_send:
+        await bridge._handle_send_message(sid, "fresh start")
+    assert bridge.interrupt_turn(sid) is True
+    await _until(lambda: _idles(frames, sid) >= (2 if then_send else 1))
+    await asyncio.sleep(0.05)
+    assert _texts(mgr.get(sid).messages) == (["fresh start"] if then_send else [])
+    assert PARTIAL not in _stored(tmp_path, sid)
+
+
+def test_a_kept_waiting_message_whose_write_did_not_land_is_written_by_the_rollback(tmp_path):
+    """A failed turn is the last save that starts below a waiting message: after it, every save starts past it (and a
+    turn's end seals over it). So the rollback writes a kept row the store does not have yet."""
+    mgr = SessionManager()
+    engine = LCMEngine(MagicMock(), db_path=tmp_path / "lcm.db")
+    mgr.lcm_engine = engine
+    sid = "desktop:unsaved"
+    session = mgr.get_or_create(sid)
+    session.add_user_message(FIRST)
+    start = len(session.messages)
+    session.messages.append(_asst("", tool=True))                  # the failed turn's own round, in place
+    real = engine.ingest_sync
+
+    def _write_fails(**kwargs):
+        raise RuntimeError("database is locked")
+
+    engine.ingest_sync = _write_fails                              # the waiting message's write does not land
+    session.add_user_message(WAITING[0])
+    engine.ingest_sync = real
+    session.rollback_to(start)                                     # the turn fails
+    assert _texts(session.messages) == [FIRST, WAITING[0]]
+    start = len(session.messages)                                  # the waiting message's turn ends normally
+    session.messages.append(_asst("answer 2"))
+    session.persist_loop_result(start)
+    session.add_user_message(WAITING[1])
+    assert _stored(tmp_path, sid) == [FIRST, WAITING[0], "answer 2", WAITING[1]] == _texts(session.messages)

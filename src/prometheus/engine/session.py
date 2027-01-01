@@ -886,8 +886,9 @@ class ChatSession:
         watermark retreats for each freed position, so the NEXT message
         written there persists instead of being skipped as already-written,
         and the numbering re-anchors so new rows land above every saved one.
-        A kept row keeps its saved mark; a kept row not yet saved is written
-        by the next persist.
+        A kept row keeps its saved mark. A kept row the store does not have
+        yet (its write did not land) is written here: every later save starts
+        past it, and a turn's end seals over it, so this is its last chance.
         """
         length = max(0, length)
         if len(self.messages) <= length:
@@ -910,6 +911,9 @@ class ChatSession:
             watermark += 1
         self._lcm_persisted_len = watermark
         self._lcm_persisted_ahead = ahead
+        if not all(saved for _, saved in kept):
+            # seal=False: write only the kept rows still missing; settle nothing else.
+            self._persist_to_lcm(length, seal=False)
         return len(tail) - len(kept)
 
     def turn_rows(self, length: int) -> list[int]:
@@ -937,8 +941,7 @@ class ChatSession:
         holds the stopped reply after it. The new row is numbered above every
         saved one, so no saved index is reused.
         """
-        length = max(0, min(length, len(self.messages)))
-        if self.turn_rows(length):
+        if not 0 <= length <= len(self.messages) or self.turn_rows(length):
             return False
         later_saved = any(self._is_saved(i) for i in range(length, len(self.messages)))
         self.messages.insert(length, message)

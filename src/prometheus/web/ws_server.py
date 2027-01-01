@@ -3015,7 +3015,11 @@ class WebSocketBridge:
                     from prometheus.engine.agent_loop import _make_assistant_msg
                     keep_stopped_reply = getattr(session, "keep_stopped_reply", None)
                     if keep_stopped_reply is not None:
-                        keep_stopped_reply(original_len, _make_assistant_msg(accumulated))
+                        # Only into the chat this turn ran on: a /reset while it
+                        # wrote gave the session a new list, and the old turn's
+                        # words are not that chat's.
+                        if session.get_messages() is messages:
+                            keep_stopped_reply(original_len, _make_assistant_msg(accumulated))
                     elif len(session.messages) == original_len:
                         session.messages.append(_make_assistant_msg(accumulated))
                 interrupted_row_id = session.persist_loop_result(original_len)
