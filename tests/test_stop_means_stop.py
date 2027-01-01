@@ -11,8 +11,8 @@ These drive the REAL web path (``_handle_send_message`` -> ``_run_agent`` -> ``r
 * after Stop, a waiting message stays in the chat, is held (not answered) and does not start; one send-on runs it;
   the count of waiting messages reaches clients (frame, echo, REST); another chat is untouched;
 * on a LOCAL route, a message that arrived mid-turn waits for its own turn (the running turn does not see it) and
-  its turn reads it last; the turn's newest message carries a note to answer it first when the turn before used
-  tools; "continue" still resumes;
+  its turn reads it last; the turn's newest message carries a note (reply to what it asks) when the turn before
+  used tools; "continue" still resumes;
 * on a local route, several "diverged" checks in a row put one plain line in the chat and never stop the turn;
 * a CLOUD route is sent exactly what it was sent before and gets no drift line.
 """
@@ -354,9 +354,11 @@ async def test_local_continue_still_resumes_with_the_whole_history():
     await bridge._handle_send_message(sid, "continue")
     await _until(lambda: _idles(frames, sid) >= 1)
     first = model.requests[0]
-    # Every earlier row is there, in order; the note says "continue" is the ask to pick the work up.
+    # Every earlier row is there, in order, and "continue" carries the same note as any other message.
     assert [m.text for m in first.messages[:-1]] == [m.text for m in mgr.get(sid).messages[:6]]
-    assert first.messages[-1].content[-1].text == newest_first.NOTE and "continue" in newest_first.NOTE
+    assert first.messages[-1].content[-1].text == newest_first.NOTE
+    # The note never names picking earlier work up: on a real 9B, a wording that did was read as the request to.
+    assert not any(w in newest_first.NOTE.lower() for w in ("continue", "pick", "resume", "unfinished", "did not finish"))
     # It resumed: a tool call on the old task, then the reply.
     assert any(isinstance(b, ToolUseBlock) for m in mgr.get(sid).messages[7:8] for b in m.content)
     assert len(model.requests) == 2

@@ -6,9 +6,9 @@
   frame, `waiting: true` on the message's echo, and `GET /api/sessions/{id}/waiting`. `POST /api/chat/interrupt` and
   `interrupt_ack` say how many messages Stop held (`held`).
 - Local models: the newest message comes first. A message sent mid-turn is no longer shown to the turn running ahead
-  of it, and its own turn reads it last instead of buried above the other turn's work (llama.cpp then continued that
-  work). When the turn before used tools, the newest message carries a short note to answer it first and to pick
-  earlier work up only when asked; "continue" still resumes. Only what a request carries changes, never the stored
+  of it, and its own turn reads it last instead of buried above the other turn's work (a local model then carried on
+  with that work). When the turn before used tools, the newest message carries a short note: reply to what it asks,
+  earlier turns are background. "continue" still resumes. Only what a request carries changes, never the stored
   chat. Cloud models are sent exactly what they were sent before.
 - Local models: when the divergence check says "diverged" three times in a row, the chat shows one line, "This may
   have gone off track. Stop it, or let it carry on." It stops nothing. Before, it only wrote to the log. Cloud models

@@ -23,8 +23,10 @@ sent before.
 * A turn that answers a message which arrived mid-turn is shown that message after the rows that landed below it
   (a *placement*), so the conversation the model reads ends on the question it is answering. The web bridge
   computes the placement when the turn starts and keeps it for the session, so later turns read the same order.
-* When the turn before the newest message used tools, a short note rides on a copy of that message: answer this
-  first, and pick earlier work up only when asked. "continue" still resumes, because it asks.
+* When the turn before the newest message used tools, a short note rides on a copy of that message: reply to what
+  it asks; earlier turns are background. "continue" still resumes, because that is what it asks. The note never
+  names picking old work up: on a real local 9B (vLLM, 2027-01-01) a first wording that did ("pick
+  earlier work up again only if this message asks you to") was read as the request to do it.
 
 Source: novel code for Prometheus, 2026-12-31.
 """
@@ -38,9 +40,8 @@ from typing import Any
 
 #: The line added, on local routes, to a copy of the turn's newest message when the turn before it used tools.
 NOTE = (
-    "[Note from Prometheus, not from the person: the message above is the person's newest message. Answer it "
-    "first. Earlier turns, and any work in them that did not finish, are background: pick earlier work up again "
-    "only if this message asks you to, for example \"continue\".]"
+    "[Note from Prometheus, not from the person: the message above is the person's newest message. Reply to what "
+    "it asks. Earlier turns are background.]"
 )
 
 
