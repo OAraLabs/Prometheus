@@ -199,6 +199,7 @@ class AnthropicProvider(ModelProvider):
     # on whether an mmproj was loaded and is read from /props.modalities.
     supports_vision: bool = True
     can_see: bool | None = True
+    takes_openai_messages: bool = False
 
     api_enforced_structure: bool = True
 
