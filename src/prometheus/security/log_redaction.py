@@ -44,6 +44,10 @@ from typing import Any
 
 REDACTED = "<redacted>"
 
+#: Google's newer API keys, ``AQ.`` and a long mixed-case tail. Shared with ``api/turn_errors.py`` and
+#: ``permissions/audit.py`` so the three hide the same thing. No leading boundary: each caller adds its own.
+AQ_KEY_SHAPE = r"AQ\.(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{30,}"
+
 # Ordered; each is applied in turn.
 #
 # 1. Telegram token behind a "bot" prefix. Anchored on the prefix rather
@@ -77,6 +81,14 @@ REDACTED = "<redacted>"
 #      sk-… / sk-ant-…        OpenAI / Anthropic / DeepSeek / Moonshot / Alibaba
 #      xai-…, AIza…           xAI, Google (an xAI key is one flat run: kebab-case
 #                             names such as model ids are not keys)
+#      AQ.…                   Google's newer keys (AI Studio makes these now). The
+#                             prefix is short and ordinary text has it ("AQ." at the
+#                             end of a sentence), so the tail must be 30+ key
+#                             characters with no break, with both an upper- and a
+#                             lower-case letter (a random tail has both; a constant
+#                             like AQ.MAX_CONNECTIONS or a file name has not). Run
+#                             first of all the rules, so a tail that happens to hold
+#                             "-sk-" or "-xoxb-" is hidden whole, not in pieces
 #      gh?_… / github_pat_…   GitHub
 #      Discord bot tokens     <base64 id>.<6 chars>.<27+ chars>
 #      Slack                  adds xoxc/xoxd (browser) and xoxe (refresh)
@@ -147,6 +159,8 @@ _PEM_HEAD = r"-----BEGIN[A-Z0-9 ]* PRIVATE KEY(?: BLOCK)?-{5}"
 _PEM_TAIL = r"-{5}END[A-Z0-9 ]* PRIVATE KEY(?: BLOCK)?-{5}"
 
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # First, so no other rule cuts a piece out of an AQ. key's tail ("-sk-…", "-xoxb-…") and leaves the rest.
+    (re.compile(r"\b" + AQ_KEY_SHAPE), REDACTED),
     (re.compile(r"(bot)(\d{5,}:[^/\s\"'\\]+)"), r"\1" + REDACTED),
     (re.compile(r"\b\d{5,}:(?![0-9a-f]{30,}\b)[A-Za-z0-9_-]{30,}\b"), REDACTED),
     (re.compile(r"\b(?:xox[abcdeprs]|xapp)-[A-Za-z0-9-]{10,}"), REDACTED),

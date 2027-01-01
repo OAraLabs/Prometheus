@@ -141,7 +141,8 @@ def check_config(explicit: str | None = None) -> tuple[DiagnosticCheck, dict[str
 #: (``PROMETHEUS_TELEGRAM_TOKEN_FILE``), so 31 accepts every one of them — while
 #: rejecting the credential shapes it exists to catch. Most are separated by a
 #: length gap or by a character the class does not allow at all (``AIza…`` 39,
-#: ``ghp_…`` 40, ``sk-…`` 51, a JWT's dots), but a 32-character alphanumeric key
+#: ``ghp_…`` 40, ``sk-…`` 51, the dot in Google's newer ``AQ.…`` keys, a JWT's
+#: dots), but a 32-character alphanumeric key
 #: — Mistral's shape, no prefix, no separator — is made ENTIRELY of characters
 #: that are legal in a variable name, so length is the only thing standing
 #: between it and the output. That is why the cap is 31 and not 32.
