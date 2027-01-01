@@ -264,6 +264,12 @@ def _final_text(event: Any) -> str:
     return text if isinstance(text, str) else ""
 
 
+def _model_of(context: Any) -> str:
+    """The model *context*'s provider serves the chat with; "" when there is none to name."""
+    model = getattr(context, "model", None)
+    return model if isinstance(model, str) else ""
+
+
 class WebSocketBridge:
     """Bridges SignalBus events to WebSocket clients."""
 
@@ -1723,7 +1729,8 @@ class WebSocketBridge:
         if resolved is None:
             logger.warning("upload: refused to describe %r, which is outside the media cache", image_path)
             return None
-        return await describe_image(str(resolved), provider=self._get_provider(), unseen=unseen)
+        return await describe_image(
+            str(resolved), provider=self._get_provider(), model=_model_of(self.loop_context), unseen=unseen)
 
     async def _describe_image_for_bot(
         self, session_id: str, image_path: str, unseen: list[Unseen] | None = None,
@@ -1741,7 +1748,7 @@ class WebSocketBridge:
 
         async def _inner(bot_ctx: Any, _partial_usage: dict[str, Any]) -> tuple[str, Any]:
             prov = getattr(bot_ctx, "provider", None) if bot_ctx is not None else None
-            text = await describe_image(str(resolved), provider=prov, unseen=unseen)
+            text = await describe_image(str(resolved), provider=prov, model=_model_of(bot_ctx), unseen=unseen)
             return text or "", None
 
         try:
@@ -2637,6 +2644,9 @@ class WebSocketBridge:
                             "reason": event.reason,
                         },
                     })
+
+                elif event_type == "PicturesUnseen":
+                    await self._system_note(session_id, event.notice)
 
                 elif event_type == "ToolExecutionStarted":
                     progress["phase"] = "tool"

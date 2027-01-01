@@ -133,3 +133,6 @@ class TensorFoldProvider(OpenAICompatProvider):
             except Exception as exc:
                 log.debug("Could not check TensorFold vision again (%s)", exc)
         return self.can_see
+
+    def picture_refused(self) -> None:
+        self.can_see = False

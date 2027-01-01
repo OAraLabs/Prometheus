@@ -22,9 +22,12 @@ logger = logging.getLogger(__name__)
 
 
 async def describe_image(
-    image_path: str, *, provider: Any = None, unseen: list[Unseen] | None = None,
+    image_path: str, *, provider: Any = None, model: str = "", unseen: list[Unseen] | None = None,
 ) -> str | None:
     """Run an image through VisionTool for a text description.
+
+    *model* is the model *provider* serves the chat with. Ollama has no default
+    and refuses a request that names none.
 
     Returns None on any failure (missing multimodal model, tool error), and
     appends why to *unseen*. Callers then say so, to the model and to the person
@@ -71,7 +74,7 @@ async def describe_image(
     arguments = VisionInput(
         image_path=str(resolved), question="Describe this image in detail."
     )
-    context = ToolExecutionContext(cwd=Path.cwd(), metadata={"provider": provider})
+    context = ToolExecutionContext(cwd=Path.cwd(), metadata={"provider": provider, "model": model})
 
     try:
         result = await tool.execute(arguments, context)

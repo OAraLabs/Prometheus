@@ -29,6 +29,7 @@ from dataclasses import dataclass
 
 from prometheus.api.turn_errors import KIND_AUTH, KIND_BILLING
 from prometheus.engine import pause as _pause
+from prometheus.engine.pictures import Pictures
 
 # Kinds where trying again with this credential cannot help. Deliberately NOT including
 # KIND_RATE_LIMIT (retried with backoff already), KIND_TIMEOUT or KIND_UNREACHABLE (transient by
@@ -270,6 +271,7 @@ async def stream_round_with_fallback(
     operation: str,
     round_index: int | None,
     session_id: str | None,
+    pictures: Pictures | None = None,
 ):
     """Stream one round; on a TERMINAL failure, serve it from the fallback instead.
 
@@ -284,18 +286,38 @@ async def stream_round_with_fallback(
     `build_request(model)` rebuilds the request for whichever model serves, because the model
     name is part of the payload and reusing the failed request would ask the local backend to
     serve `qwen3.8-max`.
+
+    *pictures* is what `build_request` puts the chat's pictures in words with. Given, a server that refuses them is
+    asked once more without.
     """
     decision: FallbackDecision | None = None
     emitted = False
 
-    try:
+    async def _ask(provider, model: str):
+        """One provider's answer."""
+        request = build_request(model)
+        if pictures is not None and await pictures.sees_again(provider):
+            request = build_request(model)
+        answering = False
+        try:
+            async for event in envelope.stream(
+                provider=provider, request=request, operation=operation,
+                round_index=round_index, session_id=session_id,
+            ):
+                answering = True
+                yield event
+            return
+        except Exception as exc:  # noqa: BLE001 - re-raised unless it is the pictures
+            if answering or pictures is None or not pictures.refused(provider, exc):
+                raise
         async for event in envelope.stream(
-            provider=provider,
-            request=build_request(model),
-            operation=operation,
-            round_index=round_index,
-            session_id=session_id,
+            provider=provider, request=build_request(model), operation=operation,
+            round_index=round_index, session_id=session_id,
         ):
+            yield event
+
+    try:
+        async for event in _ask(provider, model):
             emitted = True
             yield event
         return
@@ -373,11 +395,5 @@ async def stream_round_with_fallback(
 
     yield ApiTextDeltaEvent(text=f"⚠ {decision.message}\n\n")
 
-    async for event in envelope.stream(
-        provider=target.provider,
-        request=build_request(target.model),
-        operation=operation,
-        round_index=round_index,
-        session_id=session_id,
-    ):
+    async for event in _ask(target.provider, target.model):
         yield event

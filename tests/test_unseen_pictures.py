@@ -53,13 +53,18 @@ REFUSALS: dict[str, tuple[int, dict[str, Any]]] = {
 
 class ModelServer:
     """A server for one model. ``sees`` can change while it runs (restarted on another model); ``says`` is whether
-    it answers questions about vision at all; ``broken`` answers a picture with an unrelated 503."""
+    it answers questions about vision at all; ``broken`` answers a picture with an unrelated 503. Kind "anthropic" is
+    the Messages API, which takes a picture in its own form only."""
 
     def __init__(self, kind: str, *, sees: bool = False, says: bool = True, broken: bool = False,
                  reply: str = SEEN) -> None:
         self.kind, self.sees, self.says, self.broken, self.reply = kind, sees, says, broken, reply
         self.closed = False
+        self.calls = 0  # how many requests it will answer with a tool call
+        self.refuse_key = False
         self.pictures: list[str] = []  # the picture in each request that carried one, as base64
+        self.asked: list[dict[str, Any]] = []  # every chat request's body
+        self.looked_up: list[str] = []  # every GET, by path
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -75,6 +80,7 @@ class ModelServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:  # noqa: N802
+                outer.looked_up.append(self.path)
                 if self.path == "/props" and outer.kind == "llama_cpp":
                     props: dict[str, Any] = {"default_generation_settings": {"n_ctx": 8192}}
                     return self._json(200, {**props, "modalities": {"vision": outer.sees}} if outer.says else props)
@@ -87,6 +93,16 @@ class ModelServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                if self.path == "/api/show":
+                    return self._json(404, {"error": "model not found"})
+                outer.asked.append(body)
+                if self.path == "/api/chat" and body.get("model") != MODEL:  # server/routes.go, ChatHandler
+                    name = body.get("model")
+                    return self._json(*((404, {"error": f"model '{name}' not found"}) if name
+                                        else (400, {"error": "model is required"})))
+                if outer.refuse_key:
+                    return self._json(401, {"type": "error", "error": {"type": "authentication_error",
+                                                                       "message": "invalid x-api-key"}})
                 sent = _pictures_in(body)
                 outer.pictures += sent
                 if sent and outer.broken:
@@ -95,12 +111,29 @@ class ModelServer:
                     return self._json(*REFUSALS.get(outer.kind, REFUSALS["vllm"]))
                 self.send_response(200)
                 self.end_headers()
+                if self.path.endswith("/messages"):
+                    for event in (
+                        {"type": "message_start", "message": {"model": body["model"], "usage": {"input_tokens": 9}}},
+                        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                        {"type": "content_block_delta", "index": 0,
+                         "delta": {"type": "text_delta", "text": outer.reply}},
+                        {"type": "content_block_stop", "index": 0},
+                        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+                        {"type": "message_stop"},
+                    ):
+                        self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+                    return
                 if self.path == "/api/chat":
                     line = {"model": MODEL, "message": {"role": "assistant", "content": outer.reply}, "done": True,
                             "done_reason": "stop"}
                     self.wfile.write(json.dumps(line).encode() + b"\n")
                     return
-                for delta, why in (({"role": "assistant", "content": outer.reply}, None), ({}, "stop")):
+                answer: dict[str, Any] = {"content": outer.reply}
+                if outer.calls:
+                    outer.calls -= 1
+                    answer = {"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                                              "function": {"name": "look", "arguments": "{}"}}]}
+                for delta, why in (({"role": "assistant", **answer}, None), ({}, "stop")):
                     chunk = {"id": "c", "model": MODEL, "choices": [{"index": 0, "delta": delta, "finish_reason": why}]}
                     self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -119,21 +152,26 @@ class ModelServer:
 
     def provider(self, **config: Any) -> Any:
         """The provider the daemon builds for this server, asked about vision as at boot."""
-        root = self.kind in ("llama_cpp", "ollama")
-        provider = ProviderRegistry.create({"provider": self.kind, "model": MODEL,
-                                            "base_url": self.url if root else f"{self.url}/v1", **config})
+        provider = ProviderRegistry.create({**self.config(), **config})
         asyncio.run(provider.detect_vision())
         return provider
 
+    def config(self) -> dict[str, Any]:
+        root = self.kind in ("llama_cpp", "ollama")
+        return {"provider": self.kind, "model": MODEL, "base_url": self.url if root else f"{self.url}/v1",
+                **({"api_key": "test"} if self.kind == "anthropic" else {})}
+
 
 def _pictures_in(body: Any) -> list[str]:
-    """Every picture in a chat request, in OpenAI's form or Ollama's."""
+    """Every picture in a chat request, in OpenAI's form, Ollama's or Anthropic's."""
     found: list[str] = []
     for message in body.get("messages", []):
         found += message.get("images") or []
         for part in message["content"] if isinstance(message.get("content"), list) else []:
             if part.get("type") == "image_url":
                 found.append(part["image_url"]["url"].split(",", 1)[1])
+            elif part.get("type") == "image":
+                found.append(part["source"]["data"])
     return found
 
 
@@ -174,7 +212,7 @@ def beacon(tmp_path, provider: Any, *, caption: str = "", files: tuple[str, ...]
     sid = world.call("op", "POST", "/api/sessions").json()["session_id"]
     ran: list[Any] = []
     world.bridge.loop_context = SimpleNamespace(
-        provider=provider, model_router=SimpleNamespace(get_override_for_session=lambda _sid: None))
+        provider=provider, model=MODEL, model_router=SimpleNamespace(get_override_for_session=lambda _sid: None))
 
     async def run_agent(session_id, session, **kw):
         ran.append(session.get_messages()[-1])
@@ -203,8 +241,7 @@ def beacon(tmp_path, provider: Any, *, caption: str = "", files: tuple[str, ...]
 def telegram(_tmp, provider: Any, *, caption: str = "", files: tuple[str, ...] = ("photo.png",),
              album: str | None = None) -> Told:
     adapter = _telegram()
-    adapter.agent_loop._provider = provider
-    adapter._get_provider = lambda: provider
+    adapter.agent_loop._provider, adapter.agent_loop._model = provider, MODEL
     got: list[Any] = []
 
     async def on_message(event):
@@ -234,7 +271,7 @@ def telegram(_tmp, provider: Any, *, caption: str = "", files: tuple[str, ...] =
 def discord(_tmp, provider: Any, *, caption: str = "", files: tuple[str, ...] = ("photo.png",),
             attachments: list[Any] | None = None) -> Told:
     adapter = _discord()
-    adapter._get_provider = lambda: provider
+    adapter.agent_loop._provider, adapter.agent_loop._model = provider, MODEL
     adapter.send = AsyncMock()
     if attachments is None:
         attachments = [_fake_attachment(filename=n, content_type="image/png", data=PNG) for n in files]
@@ -359,8 +396,7 @@ def test_a_still_sticker(sees, serve, tmp_path):
     """The model was told a still sticker was an animated one. It says nothing extra to the sender: a sticker is a
     reaction, and a line for each would be noise."""
     adapter = _telegram()
-    provider = serve("vllm", sees=sees).provider()
-    adapter._get_provider = lambda: provider
+    adapter.agent_loop._provider, adapter.agent_loop._model = serve("vllm", sees=sees).provider(), MODEL
     adapter.on_message, adapter._admit = AsyncMock(), AsyncMock(return_value=True)
     adapter._guarded_download = AsyncMock(return_value=bytearray(PNG))
     sticker = SimpleNamespace(emoji="🦊", set_name="Foxes", file_unique_id=f"s{sees}", is_animated=False,
@@ -454,7 +490,6 @@ def test_a_model_that_sees_is_unchanged(send, kind, caption, serve, tmp_path):
 @surface
 @pytest.mark.parametrize("kind", ["vllm", "ollama"])
 def test_a_model_nobody_asked_about_that_sees_still_describes(send, kind, serve, tmp_path):
-    # Ollama is asked with no model name, as before. This server takes that; a real one is expected to refuse it.
     server = serve(kind, sees=True, says=False)
     told = send(tmp_path, server.provider(), caption="What is this?")
     assert len(server.pictures) == 1
