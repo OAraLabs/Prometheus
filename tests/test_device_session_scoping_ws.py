@@ -286,12 +286,31 @@ async def test_a_device_cannot_interrupt_another_devices_turn_over_ws(world):
 
     await cmd(world, ws_b, "interrupt", session_id=sid_a)
     ack = next(f for f in ws_b.frames if f["type"] == "interrupt_ack")["payload"]
-    assert ack == {"session_id": sid_a, "stopped": False}
+    assert ack == {"session_id": sid_a, "stopped": False, "held": 0}
     assert stopped == []
 
     await cmd(world, ws_a, "interrupt", session_id=sid_a)
     assert next(f for f in ws_a.frames if f["type"] == "interrupt_ack")["payload"]["stopped"] is True
     assert stopped == [sid_a]
+
+
+@pytest.mark.asyncio
+async def test_a_device_cannot_send_on_another_devices_held_messages_over_ws(world):
+    sid_a = world.device_session("a")
+    sent: list[str] = []
+
+    async def _send_on(sid):
+        sent.append(sid)
+        return 1
+
+    world.bridge.send_on = _send_on
+    ws_b, ws_a = attach(world, "b"), attach(world, "a")
+    await cmd(world, ws_b, "send_on", session_id=sid_a)
+    assert next(f for f in ws_b.frames if f["type"] == "send_on_ack")["payload"] == {"session_id": sid_a, "sent": 0}
+    assert sent == []
+    await cmd(world, ws_a, "send_on", session_id=sid_a)
+    assert next(f for f in ws_a.frames if f["type"] == "send_on_ack")["payload"] == {"session_id": sid_a, "sent": 1}
+    assert sent == [sid_a]
 
 
 @pytest.mark.asyncio

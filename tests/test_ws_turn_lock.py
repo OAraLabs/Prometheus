@@ -12,8 +12,11 @@ since audit M6; these tests hold the WS bridge to the same contract:
   * turns on ONE session run strictly one-after-another (``original_len``
     captured only once the previous turn fully finished, persist included);
   * turns on DIFFERENT sessions never wait on each other;
-  * the Stop button targets the turn that is actually RUNNING — a queued
-    turn is untouched by the interrupt and runs (serialized) afterwards.
+  * the Stop button targets the turn that is actually RUNNING. A queued turn
+    nobody typed into the chat (an awaited or injected one, started without a
+    ``pending`` message) is untouched by the interrupt and runs (serialized)
+    afterwards. A person's waiting MESSAGE is held by Stop instead and does
+    not start by itself: tests/test_stop_means_stop.py.
 """
 
 from __future__ import annotations
@@ -125,7 +128,10 @@ async def test_different_sessions_do_not_block_each_other(monkeypatch):
 @pytest.mark.asyncio
 async def test_interrupt_targets_running_turn_and_queued_turn_proceeds(monkeypatch):
     """With turn A running and turn B queued on the lock, Stop must cancel A
-    (the only registered turn) and B must then run to completion."""
+    (the only registered turn) and B must then run to completion. B here is a
+    turn no person's chat message started (no ``pending``): an awaited or
+    injected turn. A person's waiting message is held instead
+    (tests/test_stop_means_stop.py)."""
     import prometheus.engine.agent_loop as agent_loop_mod
 
     entered: list[int] = []

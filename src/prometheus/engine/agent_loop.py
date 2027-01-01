@@ -33,8 +33,10 @@ from prometheus.engine.messages import (
     ToolUseBlock,
     render_messages_for_model,
 )
+from prometheus.engine import newest_first as _newest_first
 from prometheus.engine.stream_events import (
     AssistantTextDelta,
+    DriftNotice,
     ProviderDegraded,
     AssistantTurnComplete,
     RoundDiscarded,
@@ -1668,6 +1670,24 @@ def _serving_model(context: "LoopContext") -> str:
     return serving[0] if serving is not None else context.model
 
 
+def _route_is_local(context: "LoopContext") -> bool:
+    """Does this run's model serve from the owner's own hardware (``providers/locality.py``)?
+
+    The same question, asked the same way, as the one that shapes the system prompt for its route (hosted or
+    not) at the start of the run. What only local routes get (engine/newest_first.py, the drift line) keys on it,
+    so a cloud route is sent what it was sent before. Unknown is not local.
+    """
+    from prometheus.telemetry.cost import billing_host_of
+
+    try:
+        return not is_hosted_provider(
+            context.route_provider or _provider_name_for_telemetry(context.provider),
+            billing_host_of(context.provider),
+        )
+    except Exception:  # noqa: BLE001 - a question, never a reason to fail the round
+        return False
+
+
 def _serving_provider_name(context: "LoopContext") -> str:
     """The provider name to RECORD (it decides ``is_golden``) for the round in progress."""
     serving = _ROUND_SERVING.get()
@@ -2554,6 +2574,10 @@ async def _run_loop(
     # calibration showed healthy turns blip the floor for exactly one
     # evaluation; only the stuck shape sustains it.
     consecutive_divergence_repetition = 0
+    # SAY WHEN IT DRIFTS: consecutive evaluations that said "diverged", for any reason (the repetition floor or
+    # not), and whether this turn has already said so. Local routes only; it stops nothing.
+    consecutive_diverged = 0
+    drift_noticed = False
     tool_iteration = 0
     # Empty-response guard: at most one model-call retry per run_loop on a
     # genuinely empty assistant reply (no text, no tool calls) before surfacing.
@@ -2772,6 +2796,22 @@ async def _run_loop(
         except Exception:  # noqa: BLE001 - a help bug must never touch the turn
             log.warning("pillars.help: could not read the turn's message", exc_info=True)
             _help_anchor = None
+
+    # NEWEST MESSAGE FIRST (engine/newest_first.py). What this turn answers, what waits for a later turn, and
+    # whether the turn before it used tools (the note). Read once, here; applied in _build_request on local
+    # routes only, to the request's copy, never to ``messages``. An unattended run (a bot's routine) gets no note:
+    # nobody typed its prompt. A failure leaves the turn exactly as it was.
+    _nf_view: Any = None
+    _nf_note = False
+    try:
+        from prometheus.engine.tool_context import is_unattended_run as _nf_unattended
+
+        _nf_view = _newest_first.turn_for_run(messages)
+        _nf_note = (not _nf_unattended()) and _newest_first.note_applies(
+            _newest_first.request_view(messages, _nf_view), _nf_view)
+    except Exception:  # noqa: BLE001 - never the reason a turn fails
+        log.warning("newest_first: could not read the turn's messages", exc_info=True)
+        _nf_view, _nf_note = None, False
 
     # PILLARS SHADOW SEAM (turn_start skill_surface): consult the pillar once per
     # turn across the skill catalog and RECORD what it picks. In watch mode it
@@ -3204,7 +3244,16 @@ async def _run_loop(
             # output, watched-file contents, cron data) with the derived
             # banner before the provider serializes them. The session/LCM
             # copies stay clean — this projection is per-call only.
-            _rendered = render_messages_for_model(render_source)
+            # NEWEST MESSAGE FIRST, local routes only: this request's order (what waits for a later turn left
+            # out, a message that arrived mid-turn read after the rows below it) and, when the turn before used
+            # tools, the note on a copy of the newest message. A cloud route takes render_source as it was.
+            _nf_local = _nf_view is not None and _route_is_local(context)
+            _nf_source = _newest_first.request_view(render_source, _nf_view) if _nf_local else render_source
+            _rendered = render_messages_for_model(_nf_source)
+            _nf_at: int | None = None
+            if _nf_local and _nf_note and _nf_view.own:
+                _nf_at = next((i for i in range(len(_rendered) - 1, -1, -1)
+                               if _rendered[i] is _nf_view.own[-1]), None)
             if _help_text:
                 # Help mode: the suggestion rides on a copy of the turn's own
                 # message, every round of this turn; a row is applied once shown.
@@ -3215,6 +3264,10 @@ async def _run_loop(
                     _help_marked[0] = True
                     for _rid in _help_rows:
                         _shadow_seam.mark_applied(_rid)
+            if _nf_at is not None:
+                # After the help tail, by position: with_tail keeps positions, so the note lands on the same
+                # message (its copy) whether or not help added to it.
+                _rendered = _newest_first.with_note(_rendered, _nf_at)
             return ApiMessageRequest(
                 model=_model,
                 messages=_rendered,
@@ -4503,6 +4556,8 @@ async def _run_loop(
         # turn); the halt decision is computed inside the guard and acted
         # on outside it, so a raise can only ever mean "no halt".
         _div_repetition_fired = False
+        _div_evaluated = False
+        _div_diverged = False
         if context.divergence_detector is not None and div_task_id is not None:
             dd = context.divergence_detector
             try:
@@ -4522,6 +4577,8 @@ async def _run_loop(
                     div_result = dd.evaluate(
                         msg_dicts, tool_result_dicts, task_id=div_task_id,
                     )
+                    _div_evaluated = True
+                    _div_diverged = bool(div_result.diverged)
                     if div_result.diverged:
                         # WARNING because the point of the feature is that
                         # someone reading the journal can see the agent
@@ -4592,6 +4649,24 @@ async def _run_loop(
                     turn_record.stop(_StopReason.DIVERGENCE_HALT)
                 yield AssistantTurnComplete(message=_halt_msg, usage=usage, stop_reason=_StopReason.DIVERGENCE_HALT), usage
                 return
+
+            # SAY WHEN IT DRIFTS. The check used to say "diverged" only to the journal (nine times in one turn on
+            # the report that asked for this). After _DRIFT_NOTICE_AFTER in a row the person is told, once per
+            # turn, in one plain line; nothing is stopped and nothing is added to what the model reads. A round
+            # that was not evaluated leaves the count as it is. Local routes only: a cloud route behaves as it did.
+            if _div_evaluated:
+                consecutive_diverged = consecutive_diverged + 1 if _div_diverged else 0
+            if (
+                not drift_noticed
+                and consecutive_diverged >= _DRIFT_NOTICE_AFTER
+                and _route_is_local(context)
+            ):
+                drift_noticed = True
+                log.info(
+                    "Divergence notice: task=%s diverged on %d consecutive checks; told the person.",
+                    div_task_id, consecutive_diverged,
+                )
+                yield DriftNotice(text=DRIFT_LINE, consecutive=consecutive_diverged), None
 
     # #774: the round cap is a BUDGET stop, not a failure. Every round above
     # completed normally, so the history is valid and is KEPT: answer any call
@@ -5822,6 +5897,12 @@ _VARIED_REPEAT_TRIP = 6
 # what healthy live traffic produces (4 in the calibration week, every one
 # exactly one evaluation long); the incident diverged on every iteration.
 _DIVERGENCE_HALT_AFTER = 3
+
+# SAY WHEN IT DRIFTS: how many "diverged" evaluations in a row before the person is told (DriftNotice), and the
+# line they see. The same three as the halt above, so one blip is never mentioned (healthy traffic produced only
+# one-evaluation blips in the calibration week); unlike the halt, any divergence counts, and nothing stops.
+_DRIFT_NOTICE_AFTER = 3
+DRIFT_LINE = "This may have gone off track. Stop it, or let it carry on."
 
 
 def _result_fingerprint(content: object) -> str:

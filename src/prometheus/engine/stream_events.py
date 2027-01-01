@@ -73,6 +73,20 @@ class RoundDiscarded:
 
 
 @dataclass(frozen=True)
+class DriftNotice:
+    """The divergence check said "diverged" on several evaluations in a row: tell the person, once per turn.
+
+    Only on a local route. It stops nothing: the turn carries on, and the person decides (the chat's Stop, or
+    nothing). ``text`` is the one plain line to show; ``consecutive`` is how many evaluations in a row diverged
+    when it was sent. Never added to the conversation: the model does not read it. Consumers that do not know it
+    ignore it.
+    """
+
+    text: str
+    consecutive: int
+
+
+@dataclass(frozen=True)
 class ToolExecutionStarted:
     """The engine is about to execute a tool."""
 
