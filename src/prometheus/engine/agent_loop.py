@@ -3243,8 +3243,9 @@ async def _run_loop(
             # banner before the provider serializes them. The session/LCM
             # copies stay clean — this projection is per-call only.
             # NEWEST MESSAGE FIRST, local routes only: this request's order (what waits for a later turn left
-            # out, a message that arrived mid-turn read after the rows below it), and one line after the rows of
-            # each turn the person stopped. A cloud route takes render_source as it was.
+            # out, a message that arrived mid-turn read after the rows below it), and after the rows of each turn the
+            # person stopped, one line saying so at the top of their next message (a copy). A cloud route takes
+            # render_source as it was.
             _nf_local = _nf_view is not None and _route_is_local(context)
             _nf_source = _newest_first.request_view(render_source, _nf_view) if _nf_local else render_source
             if _nf_local:

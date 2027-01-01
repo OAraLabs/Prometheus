@@ -433,7 +433,8 @@ class WebSocketBridge:
         # model (local routes). Kept so every later turn reads the same order; pruned to rows still in the chat.
         self._placements: dict[str, list[tuple[Any, Any]]] = {}
         # The last row each turn the person stopped left, per session (engine/newest_first.py STOP_MARK): a local
-        # model reads "[The person stopped this task here.]" after it. In memory, pruned like the placements.
+        # model reads "[The person stopped this task here.]" after it, at the top of the person's next message.
+        # In memory, pruned like the placements.
         self._stops: dict[str, list[Any]] = {}
         # Per-session turn serialization (fix: duplicate LCM rows, 2026-08-11
         # survey). The REAL lock lives on the shared SessionManager

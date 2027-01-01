@@ -160,8 +160,13 @@ def _idles(frames, sid) -> int:
                and f["payload"] == {"state": "idle", "session_id": sid})
 
 
+#: How the stop line tops the person's next message on a local route after a Stop (section 2b).
+MARK = newest_first.STOP_MARK + "\n\n"
+
+
 def _texts(request) -> list[str]:
-    return [m.text for m in request.messages]
+    """Each message's text, the person's words only: the stop line on top of one is left off (2b tests it)."""
+    return [m.text.removeprefix(MARK) for m in request.messages]
 
 
 def _waiting_frames(frames, sid) -> list[dict]:
@@ -219,8 +224,9 @@ async def test_send_on_runs_the_held_message_once_and_it_reads_it_last():
     assert await bridge.send_on(sid) == 1
     await _until(lambda: len(model.requests) == before + 1 and _idles(frames, sid) >= 3)
     request = model.requests[-1]
-    # The held question is the last message the model reads, as it was typed; it was not added again.
-    assert request.messages[-1].text == "what model is this?" and len(request.messages[-1].content) == 1
+    # The held question is the last message the model reads, as it was typed (with the stop line on top, 2b);
+    # it was not added again.
+    assert request.messages[-1].text == MARK + "what model is this?" and len(request.messages[-1].content) == 1
     assert [m.text for m in mgr.get(sid).messages].count("what model is this?") == 1
     assert bridge.waiting_state(sid)["held"] == []
     # Nothing left to send on.
@@ -563,7 +569,17 @@ def test_placement_chains_two_held_messages_in_order():
 
 
 def _stop_mark_at(request) -> list[int]:
-    return [i for i, m in enumerate(request.messages) if m.text == newest_first.STOP_MARK]
+    """Where the line is: the messages that start with it (it is never a message of its own)."""
+    assert all(m.text != newest_first.STOP_MARK for m in request.messages)
+    return [i for i, m in enumerate(request.messages) if m.text.startswith(newest_first.STOP_MARK)]
+
+
+def _no_two_person_turns_in_a_row(request) -> None:
+    """The line adds no message: two user messages with no tool result between them would be two user turns in
+    a row, which some local chat templates refuse."""
+    for a, b in zip(request.messages, request.messages[1:]):
+        if a.role == b.role == "user":
+            assert any(isinstance(x, ToolResultBlock) for x in a.content), (a.text, b.text)
 
 
 async def _stopped_alone(local: bool):
@@ -593,12 +609,17 @@ async def test_local_after_stop_and_send_on_the_line_follows_the_stopped_rows():
     assert await bridge.send_on(sid) == 1
     await _until(lambda: len(model.requests) == before + 1 and _idles(frames, sid) >= 3)
     request = model.requests[-1]
-    # ... tool result, the line, then the question it answers: the model reads that the task was stopped.
-    assert request.messages[-3] is last_stopped_row
-    assert request.messages[-2].text == newest_first.STOP_MARK and request.messages[-2].role == "user"
-    assert request.messages[-1].text == "what model is this?"
-    assert _stop_mark_at(request) == [len(request.messages) - 2]
-    # Only the request carries it: nothing stored says it.
+    # ... the tool result, then the question it answers with the line on top: the model reads that the task
+    # was stopped, and the question is still the last message, the person's, with nothing added after it.
+    assert request.messages[-2] is last_stopped_row
+    asked = request.messages[-1]
+    assert asked.role == "user" and asked.provenance == "user"
+    assert asked.text == MARK + "what model is this?"
+    assert _stop_mark_at(request) == [len(request.messages) - 1]
+    _no_two_person_turns_in_a_row(request)
+    # Only the request carries it: the stored message is not that copy, and nothing stored says it.
+    stored_q = next(m for m in mgr.get(sid).messages if m.text == "what model is this?")
+    assert asked is not stored_q
     assert all(newest_first.STOP_MARK not in m.text for m in mgr.get(sid).messages)
 
 
@@ -610,8 +631,9 @@ async def test_local_a_message_typed_after_a_stop_reads_the_line_first():
     await bridge._handle_send_message(sid, "what model is this?")
     await _until(lambda: _idles(frames, sid) >= 2)
     request = model.requests[-1]
-    assert request.messages[-3] is last_stopped_row
-    assert [m.text for m in request.messages[-2:]] == [newest_first.STOP_MARK, "what model is this?"]
+    assert request.messages[-2] is last_stopped_row
+    assert request.messages[-1].text == MARK + "what model is this?"
+    _no_two_person_turns_in_a_row(request)
 
 
 @pytest.mark.asyncio
@@ -621,7 +643,7 @@ async def test_local_continue_after_a_stop_reads_the_line_and_still_resumes():
     await bridge._handle_send_message(sid, "continue")
     await _until(lambda: _idles(frames, sid) >= 2)
     first = model.requests[2]
-    assert [m.text for m in first.messages[-2:]] == [newest_first.STOP_MARK, "continue"]
+    assert first.messages[-1].text == MARK + "continue"
     # It resumed: a tool call on the old task, then the reply.
     assert mgr.get(sid).messages[-1].text == "Summary written."
     assert len(model.requests) == 4
@@ -639,7 +661,9 @@ async def test_local_the_line_stays_where_it_was_for_later_turns():
     later = model.requests[-1]
     at = _stop_mark_at(later)
     assert len(at) == 1 and later.messages[at[0] - 1] is last_stopped_row
-    assert [m.text for m in later.messages[at[0] + 1:]] == ["what model is this?", "I'm a local model.", "how are you?"]
+    assert [m.text for m in later.messages[at[0]:]] == [
+        MARK + "what model is this?", "I'm a local model.", "how are you?"]
+    _no_two_person_turns_in_a_row(later)
 
 
 @pytest.mark.asyncio
@@ -690,7 +714,7 @@ class _Streaming(_Model):
 
 
 @pytest.mark.asyncio
-async def test_local_a_stop_mid_reply_puts_the_line_after_the_kept_part_as_its_own_message():
+async def test_local_a_stop_mid_reply_puts_the_line_on_the_next_message_not_the_kept_part():
     model = _Streaming([("text", "I'm a local model.")], local=True)
     model.gate(1)
     bridge, mgr, frames = _world(model)
@@ -706,10 +730,10 @@ async def test_local_a_stop_mid_reply_puts_the_line_after_the_kept_part_as_its_o
     await bridge._handle_send_message(sid, "what model is this?")
     await _until(lambda: _idles(frames, sid) >= 2)
     request = model.requests[-1]
-    # The kept part is the model's; the line is not added to it, it follows it.
-    assert request.messages[-3].text == "Reading the notes, starting with"
-    assert request.messages[-2].role == "user" and request.messages[-2].text == newest_first.STOP_MARK
-    assert request.messages[-1].text == "what model is this?"
+    # The kept part is the model's; the line is not added to it, it tops the person's next message.
+    assert request.messages[-2].role == "assistant" and request.messages[-2].text == "Reading the notes, starting with"
+    assert request.messages[-1].text == MARK + "what model is this?"
+    _no_two_person_turns_in_a_row(request)
 
 
 def test_with_stop_marks_is_the_same_list_without_a_stop_row():
@@ -717,8 +741,42 @@ def test_with_stop_marks_is_the_same_list_without_a_stop_row():
     assert newest_first.with_stop_marks(msgs, ()) is msgs
     assert newest_first.with_stop_marks(msgs, (ConversationMessage.from_user_text("gone"),)) is msgs
     marked = newest_first.with_stop_marks(msgs, (msgs[0],))
-    assert [m.text for m in marked] == ["a", newest_first.STOP_MARK, "b"] and marked[0] is msgs[0]
+    assert [m.text for m in marked] == ["a", MARK + "b"] and marked[0] is msgs[0]
+    assert marked[1] is not msgs[1] and msgs[1].text == "b"            # a copy; the original is untouched
+    assert marked[1].provenance == msgs[1].provenance and marked[1].is_trusted == msgs[1].is_trusted
     assert newest_first.stop_row(msgs, (msgs[1],)) is msgs[0]
+
+
+def test_with_stop_marks_adds_nothing_where_the_next_message_is_not_the_owners():
+    """A stop row that ends the list, or is followed by a tool result or a member's message, gets no line: a
+    message of its own would be two user turns in a row, and a member's would seem to say it."""
+    stop = ConversationMessage(role="assistant", content=[ToolUseBlock(id="t1", name="read_note", input={})])
+    result = ConversationMessage(role="user", content=[ToolResultBlock(tool_use_id="t1", content="x")],
+                                 is_trusted=True)
+    member = ConversationMessage.from_member_text("what model is this?", author="telegram:2")
+    assert newest_first.with_stop_marks([stop], (stop,)) == [stop]
+    assert newest_first.with_stop_marks([stop, result], (stop,)) == [stop, result]
+    msgs = [result, member]
+    assert newest_first.with_stop_marks(msgs, (result,)) is msgs
+
+
+def test_with_stop_marks_tops_the_first_text_block_and_the_wire_reads_it_as_its_own_line():
+    """On a picture message the line goes on the first text block; the OpenAI wire joins text blocks with a
+    space, so the line and the person's words stay apart only because the blank line is inside the block."""
+    from prometheus.engine.messages import ImageBlock
+    from prometheus.providers.base import ApiMessageRequest
+    from prometheus.providers.stub import _build_openai_messages
+
+    stop = ConversationMessage(role="assistant", content=[TextBlock(text="Reading")])
+    pic = ConversationMessage(role="user", content=[
+        ImageBlock(media_type="image/png", data="iVBORw0KGgo="), TextBlock(text="what is this?")])
+    marked = newest_first.with_stop_marks([stop, pic], (stop,))
+    assert isinstance(marked[1].content[0], ImageBlock) and marked[1].content[1].text == MARK + "what is this?"
+    wire = _build_openai_messages(ApiMessageRequest(model="m", messages=marked), allow_images=True)
+    users = [w for w in wire if w["role"] == "user"]
+    assert len(users) == 1
+    text_parts = [p for p in users[0]["content"] if p["type"] == "text"]
+    assert [p["text"] for p in text_parts] == [MARK + "what is this?"]
 
 
 # ---------------------------------------------------------------------------
