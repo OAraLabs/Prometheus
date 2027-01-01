@@ -155,6 +155,7 @@ async def _summarize(provider: Any, model: str, search_text: str) -> str:
         max_tokens=600,
         suppress_tools=True,
         tool_choice="none",
+        side_call=True,
     )
     deltas: list[str] = []
     final_text = ""

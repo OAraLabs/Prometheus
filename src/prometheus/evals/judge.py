@@ -32,6 +32,8 @@ from typing import Any
 
 import httpx
 
+from prometheus.providers.thinking import STEPS, off_fields, refusal_kind
+
 log = logging.getLogger(__name__)
 
 # JSON Schema for judge scoring responses.
@@ -223,6 +225,10 @@ class PrometheusJudge:
         # What _detect_model() actually resolved to, so provenance() can report
         # the judge that graded rather than the judge that was requested.
         self._resolved_model: str | None = model
+        # What turns thinking off here (``providers.thinking``). It starts as
+        # the one field the judge has always sent, and llama.cpp is never sent
+        # another; a server that doesn't read that field gets both.
+        self._off: tuple[str, ...] = STEPS[1]
 
     def provenance(self) -> dict[str, object]:
         """Who graded this — recorded ALONGSIDE every score.
@@ -278,15 +284,18 @@ class PrometheusJudge:
         max_tokens: int = 1024,
         retries: int = 2,
         response_format: dict[str, Any] | None = None,
-        chat_template_kwargs: dict[str, Any] | None = None,
+        no_thinking: bool = False,
     ) -> str:
         """Send a chat completion request and return the response text.
 
         Args:
             response_format: If provided, passed to llama.cpp to constrain
                 output via GBNF grammar (e.g. json_schema mode).
-            chat_template_kwargs: If provided, passed to llama.cpp to control
-                template behavior (e.g. {"enable_thinking": False}).
+            no_thinking: Ask the model to answer without thinking first. LM
+                Studio and Ollama ignore the field llama.cpp and vLLM read, so
+                a judge that thinks can spend every token before its verdict:
+                when the first reply is only thinking, it is asked again with
+                the field those two read.
 
         Retries up to `retries` times if the model returns an empty response.
         With constrained decoding, retries should rarely trigger.
@@ -305,16 +314,13 @@ class PrometheusJudge:
             }
             if response_format is not None:
                 payload["response_format"] = response_format
-            if chat_template_kwargs is not None:
-                payload["chat_template_kwargs"] = chat_template_kwargs
 
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                resp = await client.post(
-                    f"{self._base_url}/v1/chat/completions",
-                    json=payload,
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            data = await self._post(payload, no_thinking)
+            if (no_thinking and self._off == STEPS[1] and self._only_thought(data)
+                    and not await self._is_llama_cpp()):
+                log.info("The judge's server ignored the request not to think; asking in the other way too")
+                self._off = STEPS[0]
+                data = await self._post(payload, no_thinking)
             content = data["choices"][0]["message"].get("content", "")
 
             # Qwen3.5 bug: thinking leaks into reasoning_content, content empty
@@ -335,6 +341,43 @@ class PrometheusJudge:
                 )
         log.warning("Empty LLM response after %d attempts", retries + 1)
         return ""
+
+    async def _post(self, payload: dict[str, Any], no_thinking: bool) -> dict[str, Any]:
+        """One reply. A field the server refuses is dropped and the other one tried, then neither."""
+        left = [self._off, *(s for s in STEPS[1:] if s != self._off)] if no_thinking else [()]
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            for names in left:
+                resp = await client.post(
+                    f"{self._base_url}/v1/chat/completions",
+                    json={**payload, **off_fields(names)},
+                )
+                try:
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    if names == left[-1] or refusal_kind(exc) != "field":
+                        raise
+                    continue
+                if no_thinking:
+                    self._off = names
+                break
+        return resp.json()
+
+    @staticmethod
+    def _only_thought(data: dict[str, Any]) -> bool:
+        message = data["choices"][0]["message"]
+        return not (message.get("content") or "").strip() and bool(
+            message.get("reasoning_content") or message.get("reasoning"))
+
+    async def _is_llama_cpp(self) -> bool:
+        """True when the server says so, or can't be asked: then its requests stay as they are."""
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.get(f"{self._base_url}/v1/models")
+                resp.raise_for_status()
+                return any(m.get("owned_by") == "llamacpp" for m in resp.json().get("data", []))
+        except Exception as exc:  # noqa: BLE001 - not known is treated as yes
+            log.debug("The judge's server could not be identified: %s", exc)
+            return True
 
     def _extract_json_from_reasoning(self, reasoning: str) -> str:
         """Extract JSON from reasoning_content when content field is empty."""
@@ -390,7 +433,7 @@ class PrometheusJudge:
                     "schema": JUDGE_SCORE_SCHEMA,
                 },
             },
-            chat_template_kwargs={"enable_thinking": False},
+            no_thinking=True,
         )
         return self._parse_verdict(raw)
 
