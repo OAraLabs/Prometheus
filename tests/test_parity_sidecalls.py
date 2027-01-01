@@ -13,8 +13,9 @@ here, against the harness's own matcher and comparer:
 * a side call's telemetry row may move or repeat, and any one of a repeated
   call's recorded answers satisfies it; a turn row may not change, and a side
   row the recording never wrote, or a side call never made, still fails;
-* the daemon's own thinking check is answered like a probe and never counted,
-  while any other question the recording does not have still fails.
+* the daemon's own thinking check gets a fixed answer and isn't counted, up to
+  three times a model; a fourth one, and any other question the recording does
+  not have, still fails.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from parity.runner import RunOutput  # noqa: E402
 from parity.scenarios import Evidence, _req_switch  # noqa: E402
 from parity.sidecalls import (  # noqa: E402
     CHECK,
+    CHECK_ANSWER,
     MAIN,
     SUMMARY,
     THINKING_QUESTION,
@@ -93,33 +95,65 @@ def test_the_titlers_prompt_is_still_the_one_matched():
     assert f'"{TITLE_SYSTEM}"' in src, "session_titles.py changed its system prompt: update parity/sidecalls.py"
 
 
-def test_the_thinking_check_is_answered_and_never_counted():
+def _post(url: str, body: dict) -> tuple[int, str]:
+    asked = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(asked, timeout=10) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        return exc.code, ""
+
+
+def test_the_thinking_check_gets_an_answer_of_its_own_and_three_at_most():
     from prometheus.providers.thinking_check import QUESTION
 
     assert QUESTION == THINKING_QUESTION, "thinking_check.py changed its question: update parity/sidecalls.py"
     assert request_kind(_summary(QUESTION)) == CHECK
     assert request_kind(_main(QUESTION)) == MAIN                 # the same words from a person are a turn
-    st = _state(_main("one"), _summary(QUESTION))
+    st = _state(_main("one"))
     server = ModelServer(st)
-    url = f"http://127.0.0.1:{server.start(['primary'])['primary']}{PATH}"
-
-    def post(body: dict) -> int:
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(),
-                                                               {"content-type": "application/json"}), timeout=10) as resp:
-                return resp.status
-        except urllib.error.HTTPError as exc:
-            return exc.code
-
+    url = f"http://127.0.0.1:{server.start(['primary'])['primary']}"
     try:
-        assert st.owed() == [0]                                  # the turn is owed, a recorded check is not
         for _ in range(3):
-            assert post(_summary(QUESTION)) == 200
-        assert st.served == [] and st.owed() == [0]
-        assert post(_main("one")) == 200 and st.owed() == []
-        assert post(_summary("What is 17 plus 5? Answer with the number only.")) == 400
-        assert [s.recorded_index for s in st.served] == [0, None]
+            assert _post(url + PATH, _summary(QUESTION)) == (200, CHECK_ANSWER[PATH][1])     # not turn one's reply
+        assert st.served == [] and st.owed() == [0]              # not counted, and the turn is still owed
+        assert _post(url + PATH, _main("one"))[0] == 200 and st.owed() == []
+        assert _post(url + PATH, _summary("What is 17 plus 5? Answer with the number only."))[0] == 400
+        assert _post(url + PATH, _summary(QUESTION))[0] == 400                    # a fourth
+        assert _post(url + PATH, _summary(QUESTION) | {"model": "other"})[0] == 200   # another model's first
+        assert _post(url + "/v1/messages", _summary(QUESTION) | {"model": "hosted"})[0] == 400
+        assert [s.recorded_index for s in st.served] == [0, None, None, None]
     finally:
+        server.stop()
+
+
+def test_a_recorded_thinking_check_is_used_and_not_owed():
+    st = _state(_main("one"), _summary(THINKING_QUESTION))
+    assert st.owed() == [0]
+    norm = st.recorded[1].request
+    assert st.check_answer(PATH, norm, "primary") == ("application/json", json.dumps({"n": 1}))
+    assert st.check_answer(PATH, norm, "alt") == CHECK_ANSWER[PATH]
+
+
+@pytest.mark.parametrize(("provider", "path"), [("ollama", "/api/chat"), ("vllm", PATH)])
+async def test_the_clients_read_the_fixed_answer_as_a_model_that_does_not_think(provider, path):
+    """So it changes no later request: a model that always thinks gets more room in its side calls."""
+    from prometheus.providers import thinking, thinking_check
+    from prometheus.providers.registry import ProviderRegistry
+
+    st = _state()
+    st.recorded.append(Exchange(method="POST", path="/api/show", status=200, content_type="application/json",
+                                body='{"capabilities": ["completion", "thinking"]}', upstream="primary"))
+    server = ModelServer(st)
+    url = f"http://127.0.0.1:{server.start(['primary'])['primary']}"
+    thinking.forget_everything()
+    try:
+        client = ProviderRegistry.create({"provider": provider, "model": "m",
+                                          "base_url": url + ("/v1" if path == PATH else "")})
+        assert (await thinking_check.check(client, "m")).result == thinking.ALWAYS_OFF
+        assert st.checks == {("primary", "m"): 3} and st.served == []
+    finally:
+        thinking.forget_everything()
         server.stop()
 
 

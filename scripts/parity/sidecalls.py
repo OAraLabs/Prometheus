@@ -23,8 +23,10 @@ rows stay strict.
 * ``check``: the daemon's own question whether thinking can be switched on a
   model (providers/thinking_check.py), up to three times after that model's
   first reply. When it runs is a timer's doing and its answer goes into no
-  turn, so it is answered like a probe and never counted, in either direction.
-  What it sends is tested in tests/test_thinking_switch.py.
+  turn, so a recording without it still replays: it gets its own recorded
+  answer, else the fixed one below, never some turn's reply. A fourth question
+  to one model of one backend fails the replay. That it is asked at all, and
+  what it sends, is tested in tests/test_thinking_switch.py.
 """
 
 from __future__ import annotations
@@ -45,6 +47,18 @@ TITLE_SYSTEM = "You name conversations. Respond with only the title."
 
 #: The thinking check's whole request text (providers/thinking_check.py QUESTION); the same test fails if it changes.
 THINKING_QUESTION = "What is 17 plus 4? Answer with the number only."
+#: It asks with nothing said about thinking, with thinking off, and with it on.
+CHECK_LIMIT = 3
+#: The answer of a model that doesn't think, which changes no later request. By the address of the local engines only:
+#: the check never goes to a hosted service, so there it is an extra request like any other.
+CHECK_ANSWER = {
+    "/api/chat": ("application/x-ndjson", json.dumps(
+        {"message": {"role": "assistant", "content": "21"}, "done": True, "done_reason": "stop",
+         "prompt_eval_count": 20, "eval_count": 2}) + "\n"),
+    "/v1/chat/completions": ("text/event-stream", "data: " + json.dumps(
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "21"}, "finish_reason": "stop"}]})
+        + "\n\ndata: [DONE]\n\n"),
+}
 
 #: subsystem_runs rows written by side calls: compared as a set.
 SIDE_SUBSYSTEMS = frozenset({"session_titles"})
