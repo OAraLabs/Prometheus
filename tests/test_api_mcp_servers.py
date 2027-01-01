@@ -24,7 +24,7 @@ pytest.importorskip("fastapi")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from prometheus.mcp.runtime import McpRuntime, _McpSession  # noqa: E402
+from prometheus.mcp.runtime import McpRuntime  # noqa: E402
 from prometheus.mcp.store import (  # noqa: E402
     McpServerStore,
     McpStoreError,
@@ -32,6 +32,7 @@ from prometheus.mcp.store import (  # noqa: E402
 )
 from prometheus.tools.base import ToolRegistry  # noqa: E402
 from prometheus.web.server import create_app  # noqa: E402
+from tests.support.mcp_fake_connection import FakeMcpConnection  # noqa: E402
 
 SECRET = "sk-mcp-super-secret-value-1234"
 # An http/sse server's credential. Deliberately NOT ``Bearer …``-shaped: the
@@ -55,16 +56,13 @@ def rig(monkeypatch):
     """App + live runtime + registry, transport stubbed to offer two tools."""
     offered = [_offered("lookup"), _offered("search")]
 
-    def _fake_session() -> _McpSession:
+    def _fake_session() -> FakeMcpConnection:
         inner = MagicMock()
         inner.send_ping = AsyncMock()
         inner.call_tool = AsyncMock(return_value=SimpleNamespace(
             content=[SimpleNamespace(type="text", text="mcp says ok")]
         ))
-        return _McpSession(
-            server_name="?", session=inner,
-            transport_type="stdio", _exit_stack=AsyncMock(),
-        )
+        return FakeMcpConnection("?", inner)
 
     async def _fake_connect_stdio(self, server_name, config):  # noqa: ANN001
         return _fake_session()
