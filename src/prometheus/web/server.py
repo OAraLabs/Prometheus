@@ -2234,12 +2234,77 @@ def create_app(
                 status_code=503,
                 content={"error": "chat interrupt unavailable — ws_bridge not wired"},
             )
+        holds = hasattr(bridge, "held_count")
         if not _access.owns(_scope(request), session_id):
             # Stopping a quiet session is already "stopped: false, not an error", so
             # a session that is not the caller's gets exactly that answer — and
             # nothing is stopped.
-            return {"session_id": session_id, "stopped": False}
-        return {"session_id": session_id, "stopped": bridge.interrupt_turn(session_id)}
+            return {"session_id": session_id, "stopped": False, **({"held": 0} if holds else {})}
+        stopped = bridge.interrupt_turn(session_id)
+        # Stop means stop: the messages that were waiting behind the turn are held, not answered, and
+        # ``held`` says how many the session now holds (POST /api/chat/send-on sends them on). Additive, and
+        # only from a bridge that holds them.
+        if holds:
+            return {"session_id": session_id, "stopped": stopped, "held": bridge.held_count(session_id)}
+        return {"session_id": session_id, "stopped": stopped}
+
+    @app.post("/api/chat/send-on")
+    async def send_on_chat(request: Request):
+        """Send on the messages a Stop held in a session: the one tap after Stop.
+
+        Body: ``{ "session_id": str }``
+        Returns: ``{ "session_id": str, "sent": int }`` — how many held messages
+        were sent on. Each runs as the turn it would have run, in order, and is
+        not added to the chat again (it is already there). A turn running now
+        is not disturbed: they wait behind it. ``sent: 0`` when nothing is held,
+        when the session is not the caller's, and while paused (they stay held).
+        Outcomes stream over the bridge like any turn (``turn_waiting``, then
+        the turns' frames).
+
+        Failure modes (parity with /api/chat/interrupt):
+          * 400 when ``session_id`` is missing/empty
+          * 503 when the daemon hasn't wired a ``ws_bridge``
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "body must be a JSON object"})
+        session_id = (body.get("session_id") or "").strip()
+        if not session_id:
+            return JSONResponse(status_code=400, content={"error": "session_id is required"})
+        bridge = getattr(app.state, "ws_bridge", None)
+        if bridge is None or not hasattr(bridge, "send_on"):
+            return JSONResponse(
+                status_code=503,
+                content={"error": "send-on unavailable — ws_bridge not wired"},
+            )
+        if not _access.owns(_scope(request), session_id):
+            return {"session_id": session_id, "sent": 0}
+        return {"session_id": session_id, "sent": await bridge.send_on(session_id)}
+
+    @app.get("/api/sessions/{session_id}/waiting")
+    async def session_waiting(session_id: str, request: Request):
+        """The session's messages that have no answer yet: what Beacon shows as "1 message waiting".
+
+        Returns the ``turn_waiting`` frame's payload: ``{ session_id, running: bool, waiting: int,
+        held: [row_id, ...] }``. ``waiting`` counts messages queued behind a running turn; ``held`` lists,
+        oldest first, the rows of those a Stop held back (not answered; POST /api/chat/send-on sends them
+        on). Held is kept in memory: after a daemon restart a held message is an ordinary unanswered row.
+        A session that is not the caller's answers like a quiet one.
+        """
+        session_id = session_id.strip()
+        bridge = getattr(app.state, "ws_bridge", None)
+        quiet = {"session_id": session_id, "running": False, "waiting": 0, "held": []}
+        if bridge is None or not hasattr(bridge, "waiting_state"):
+            return JSONResponse(
+                status_code=503,
+                content={"error": "waiting state unavailable — ws_bridge not wired"},
+            )
+        if not _access.owns(_scope(request), session_id):
+            return quiet
+        return bridge.waiting_state(session_id)
 
     @app.post("/api/paperclip/wake")
     async def paperclip_wake(request: Request):

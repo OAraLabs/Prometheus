@@ -43,11 +43,13 @@ EXPECTED_SCOPED_ALLOWED = {
     ("POST", "/api/chat"),
     ("POST", "/api/chat/send"),
     ("POST", "/api/chat/interrupt"),
+    ("POST", "/api/chat/send-on"),
     # its own sessions
     ("GET", "/api/sessions"),
     ("POST", "/api/sessions"),
     ("DELETE", "/api/sessions/{session_id}"),
     ("GET", "/api/sessions/{session_id}/messages"),
+    ("GET", "/api/sessions/{session_id}/waiting"),
     ("PUT", "/api/sessions/{session_id}/title"),
     ("PUT", "/api/sessions/{session_id}/pin"),
     ("GET", "/api/sessions/{session_id}/fork"),

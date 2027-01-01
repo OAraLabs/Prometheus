@@ -258,7 +258,7 @@ def test_every_caller_that_asks_if_a_provider_is_hosted_gives_an_address():
             if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "is_hosted_provider":
                 assert len(n.args) + len(n.keywords) == 2, f"{path.name}:{n.lineno}"
                 seen += 1
-    assert seen == 4, "the three in agent_loop.py and the one in wiki_synthesizer.py"
+    assert seen == 5, "the four in agent_loop.py and the one in wiki_synthesizer.py"
 
 
 # ── the fallback ────────────────────────────────────────────────────────────
