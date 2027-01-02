@@ -203,7 +203,7 @@ none either — the key is documented so its absence is visible.
 | `slash_commands.claude` | *(section)* |
 | `slash_commands.claude.provider` | `anthropic` |
 | `slash_commands.claude.api_key_env` | `ANTHROPIC_API_KEY` |
-| `slash_commands.claude.model` | `claude-haiku-4-5` |
+| `slash_commands.claude.model` | `claude-haiku-5-5` |
 | `slash_commands.gpt` | *(section)* |
 | `slash_commands.gpt.provider` | `openai` |
 | `slash_commands.gpt.api_key_env` | `OPENAI_API_KEY` |

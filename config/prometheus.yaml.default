@@ -978,7 +978,7 @@ slash_commands:
   claude:
     provider: anthropic
     api_key_env: ANTHROPIC_API_KEY
-    model: claude-haiku-4-5    # cheap + fast default; user pins heavier model
+    model: claude-haiku-5-5    # cheap + fast default; user pins heavier model
   gpt:
     provider: openai
     api_key_env: OPENAI_API_KEY

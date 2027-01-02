@@ -302,7 +302,7 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
         # next model that breaks the convention wrong, and the failure mode is a
         # dropped picture. Absent means False everywhere that reads this.
         "vision": True,
-        # Defaulting to Haiku 4.5 for the /claude pilot: cheap + fast for
+        # Haiku 5.5 (Haiku 4.5 until 2027-01-01): cheap + fast for
         # interactive chat. Users wanting a heavier model can set an explicit
         # slash_commands.claude block in prometheus.yaml — see
         # resolve_slash_command_target() below. The value lives in
@@ -402,10 +402,11 @@ SLASH_COMMAND_NAMES: tuple[str, ...] = (
 # chat/completions works (see providers/xai_oauth.py), so discovery cannot be
 # relied on uniformly. The list is configured, not enumerated.
 PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
-    # The current family first, then earlier models Anthropic still serves.
-    # Nothing retired or deprecated (providers/anthropic_models.py;
-    # tests/test_catalog_retired_models.py).
-    "claude": (
+    # The default first, then the rest of the current family, then earlier
+    # models Anthropic still serves. Nothing retired or deprecated
+    # (providers/anthropic_models.py; tests/test_catalog_retired_models.py).
+    # The default is one of the current family, so it is listed once.
+    "claude": tuple(dict.fromkeys((
         CLAUDE_RUNTIME_DEFAULT,
         CLAUDE_HAIKU,
         CLAUDE_SONNET,
@@ -413,10 +414,12 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         CLAUDE_SONNET_5_6,
         # Needs 30-day data retention on the account, or every request is a 400 (model page, read 2027-01-01).
         CLAUDE_OPUS_5_6,
+        # The /claude default until 2027-01-01; still served, not deprecated (deprecations page, read 2027-01-01).
+        "claude-haiku-4-5-20251001",
         "claude-sonnet-5",
         "claude-opus-5",
         "claude-sonnet-4-6",
-    ),
+    ))),
     "gpt": (
         "gpt-5.6-luna",
         "gpt-5.6-terra",

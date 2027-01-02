@@ -143,7 +143,7 @@ Every cloud provider except Anthropic rides the same OpenAI-compatible wire form
 | Provider | Config name | Env var | Default model |
 |----------|-------------|---------|---------------|
 | OpenAI | `openai` | `OPENAI_API_KEY` | `gpt-5.6-luna` |
-| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-4-5-20251001` |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` |
 | Google Gemini | `gemini` | `GEMINI_API_KEY` | `gemini-3.5-flash-lite` |
 | xAI (Grok) | `xai` | `XAI_API_KEY` *or* SuperGrok OAuth | `grok-4.7` |
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |

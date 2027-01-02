@@ -23,9 +23,13 @@ CLAUDE_CURRENT: tuple[str, ...] = (CLAUDE_HAIKU, CLAUDE_SONNET, CLAUDE_OPUS, CLA
 
 # ── Defaults ───────────────────────────────────────────────────────────────────────────────────────────────────
 # What a run gets when nothing names a model: the provider's own default, the registry's anthropic entry and the
-# /claude preset. Haiku 4.5 is still served (not deprecated). Moving this to Haiku 5.5 changes what every
-# unconfigured install runs (5.5 thinks by default) and the recorded parity exchanges, so it is its own change.
-CLAUDE_RUNTIME_DEFAULT = "claude-haiku-4-5-20251001"
+# /claude preset (and the shipped config's slash_commands.claude, held to it by tests/test_model_catalog_consistency).
+# Haiku 5.5 since 2027-01-01, the owner's choice. Against Haiku 4.5, which is still served and still offered: it thinks
+# by default, refuses temperature, top_p and top_k (none is ever sent: see the note on _NO_FORCED_TOOL_CHOICE), its
+# tokenizer counts about 30% more tokens for the same text, and its price rises past a 100K-token prompt
+# (telemetry/cost.LONG_PROMPT_PRICING). The recorded parity traces are unchanged: each carries its own config, which
+# names claude-haiku-4-5, so a replay never reads this value.
+CLAUDE_RUNTIME_DEFAULT = CLAUDE_HAIKU
 # What setup recommends when the owner picks Anthropic.
 CLAUDE_SETUP_DEFAULT = CLAUDE_SONNET
 
