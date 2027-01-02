@@ -18,6 +18,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from prometheus.gateway.config import PlatformConfig
+from prometheus.gateway.unseen_pictures import SLACK, unseen_note, unseen_notice
 from prometheus.gateway.platform_base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -81,6 +82,31 @@ def chunk_message(text: str, max_length: int = MAX_MESSAGE_LENGTH) -> list[str]:
 def strip_bot_mention(text: str) -> str:
     """Remove <@BOTID> from mention text."""
     return re.sub(r"<@[A-Z0-9]+>\s*", "", text).strip()
+
+
+def _with_pictures(event: dict[str, Any], text: str) -> tuple[str, str | None]:
+    """*text* with a note for the pictures in *event*, and the line for the person who sent them.
+
+    Slack messages bring in text only. Without the note a question about a picture reached the model with no sign
+    that there was one, and it answered anyway. The note goes last: a bot's trigger can match how the text starts.
+    """
+    count = _picture_count(event)
+    if not count:
+        return text, None
+    return f"{text}\n{unseen_note(SLACK, count=count)}".strip(), unseen_notice(SLACK, count=count)
+
+
+def _picture_count(event: dict[str, Any]) -> int:
+    return sum(
+        str(f.get("mimetype") or "").startswith("image/") for f in event.get("files") or () if isinstance(f, dict))
+
+
+def _ignored(event: dict[str, Any]) -> bool:
+    """The bot's own messages, and every subtype (an edit, a join) but the one a message with a picture has."""
+    if event.get("bot_id"):
+        return True
+    subtype = event.get("subtype")
+    return bool(subtype) and not (subtype == "file_share" and _picture_count(event))
 
 
 def format_markdown_to_mrkdwn(content: str) -> str:
@@ -645,8 +671,7 @@ class SlackAdapter(BasePlatformAdapter):
 
     async def _handle_message(self, event: dict[str, Any], say: Any) -> None:
         """Handle direct messages to the bot."""
-        # Ignore bot's own messages and message_changed subtypes
-        if event.get("bot_id") or event.get("subtype"):
+        if _ignored(event):
             return
 
         # Dedup: Socket Mode can redeliver events after reconnects
@@ -659,7 +684,7 @@ class SlackAdapter(BasePlatformAdapter):
         if self.config.allowed_channels and channel not in self.config.allowed_channels:
             return
 
-        text = event.get("text", "")
+        text, notice = _with_pictures(event, event.get("text") or "")
         if not text:
             return
 
@@ -670,11 +695,12 @@ class SlackAdapter(BasePlatformAdapter):
             ts=event.get("ts", ""),
             thread_ts=event.get("thread_ts"),
             say=say,
+            notice=notice,
         )
 
     async def _handle_mention(self, event: dict[str, Any], say: Any) -> None:
         """Handle @mentions in channels."""
-        if event.get("bot_id") or event.get("subtype"):
+        if _ignored(event):
             return
 
         if self._dedup_check(event.get("ts", "")):
@@ -684,7 +710,7 @@ class SlackAdapter(BasePlatformAdapter):
         if self.config.allowed_channels and channel not in self.config.allowed_channels:
             return
 
-        text = strip_bot_mention(event.get("text", ""))
+        text, notice = _with_pictures(event, strip_bot_mention(event.get("text") or ""))
         if not text:
             return
 
@@ -696,6 +722,7 @@ class SlackAdapter(BasePlatformAdapter):
             thread_ts=event.get("thread_ts"),
             say=say,
             mentioned=True,
+            notice=notice,
         )
 
     async def _dispatch_to_agent(
@@ -708,8 +735,9 @@ class SlackAdapter(BasePlatformAdapter):
         say: Any,
         *,
         mentioned: bool = False,
+        notice: str | None = None,
     ) -> None:
-        """Route a message through AgentLoop and send the response."""
+        """Route a message through AgentLoop and send the response. *notice* is said to the sender first."""
         bot_uid = getattr(self, "_bot_user_id", None)
         await self._maybe_dispatch_bot_channel_triggers(
             channel_id=channel,
@@ -719,6 +747,11 @@ class SlackAdapter(BasePlatformAdapter):
         )
         # Add eyes reaction to acknowledge receipt
         await self._add_reaction(channel, ts, "eyes")
+        if notice:
+            try:
+                await say(text=notice, thread_ts=thread_ts)
+            except Exception as exc:
+                logger.error("Failed to send a notice to %s: %s", channel, exc)
 
         # Sprint Polish: remember the last active channel so SignalBus
         # notifications land somewhere meaningful.

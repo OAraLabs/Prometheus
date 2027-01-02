@@ -78,11 +78,13 @@ SCOPED_ALLOWED: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/api/chat"),
     ("POST", "/api/chat/send"),
     ("POST", "/api/chat/interrupt"),
+    ("POST", "/api/chat/send-on"),                        # its own session's held messages (the handler checks)
     # its own sessions
     ("GET", "/api/sessions"),
     ("POST", "/api/sessions"),
     ("DELETE", "/api/sessions/{session_id}"),
     ("GET", "/api/sessions/{session_id}/messages"),
+    ("GET", "/api/sessions/{session_id}/waiting"),        # waiting / held counts of its own session
     ("PUT", "/api/sessions/{session_id}/title"),
     ("PUT", "/api/sessions/{session_id}/pin"),
     ("GET", "/api/sessions/{session_id}/fork"),

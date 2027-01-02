@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from prometheus.engine import pause
+from prometheus.security.log_redaction import AQ_KEY_SHAPE
 from prometheus.security.secret_files import (
     SECRET_FILENAMES,
     SECRET_SUFFIXES,
@@ -55,6 +56,7 @@ _SECRET_FILENAMES = SECRET_FILENAMES
 _SECRET_SUFFIXES = SECRET_SUFFIXES
 _SECRET_VALUE_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+    r"AIza[A-Za-z0-9_-]{20,}|" + AQ_KEY_SHAPE + r"|"
     r"PROMETHEUS_API_TOKEN\s*=\s*\S+)"
 )
 _MAX_BRIEF_FILE_BYTES = 128_000

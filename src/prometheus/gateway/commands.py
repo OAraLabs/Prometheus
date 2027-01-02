@@ -2362,14 +2362,25 @@ def cmd_provider_override(
     api_key_env = preset.get("api_key_env", "")
     cred = credential_status(preset.get("provider", ""), api_key_env)
     if api_key_env and cred["mode"] is None:
+        from prometheus.providers.registry import HIDDEN_KEY_VARIABLE, key_variable_name
+
         display = PROVIDER_PRESET_DISPLAY_NAMES.get(preset_name, preset_name)
-        text = (
-            f"{display} requires {api_key_env} to be set in the "
-            f"environment.\n"
-            f"Add it to ~/.config/prometheus/env and restart the daemon "
-            f"(systemctl --user restart prometheus), then try {prefix}{preset_name} "
-            f"again."
-        )
+        name = key_variable_name(api_key_env)
+        if name is None:
+            text = (
+                f"{display} needs an API key, and none is set ({HIDDEN_KEY_VARIABLE}).\n"
+                f"Put the key in ~/.config/prometheus/env under a variable name, set api_key_env to that "
+                f"name, and restart the daemon (systemctl --user restart prometheus), then try "
+                f"{prefix}{preset_name} again."
+            )
+        else:
+            text = (
+                f"{display} requires {name} to be set in the "
+                f"environment.\n"
+                f"Add it to ~/.config/prometheus/env and restart the daemon "
+                f"(systemctl --user restart prometheus), then try {prefix}{preset_name} "
+                f"again."
+            )
         if cred["subscription_label"]:
             text += (
                 f"\nOr use your {cred['subscription_label']} instead — "

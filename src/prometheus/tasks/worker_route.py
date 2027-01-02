@@ -158,8 +158,14 @@ def resolve_route(
         from prometheus.providers.credentials import credential_status
 
         if credential_status(str(target.get("provider", "")), api_key_env)["mode"] is None:
+            from prometheus.providers.registry import HIDDEN_KEY_VARIABLE, key_variable_name
+
+            variable = key_variable_name(api_key_env)
+            if variable is None:
+                raise WorkerRouteRefused(
+                    f"{key!r} ({target.get('provider')}) needs an API key, and none is set ({HIDDEN_KEY_VARIABLE})")
             raise WorkerRouteRefused(
-                f"{key!r} ({target.get('provider')}) needs {api_key_env}, which is not set")
+                f"{key!r} ({target.get('provider')}) needs {variable}, which is not set")
     return dict(target)
 
 

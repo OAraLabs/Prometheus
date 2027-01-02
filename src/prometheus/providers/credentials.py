@@ -77,7 +77,10 @@ def credential_status(provider: str, api_key_env: str = "") -> dict[str, Any]:
         detail: str | None = source["label"]  # type: ignore[index]
     elif has_api_key:
         mode = "api_key"
-        detail = f"API key ({api_key_env})"
+        from prometheus.providers.registry import key_variable_name
+
+        name = key_variable_name(api_key_env)
+        detail = f"API key ({name})" if name else "API key"
     else:
         mode = None
         detail = None

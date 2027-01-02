@@ -297,6 +297,7 @@ class ContextCompressor:
             max_tokens=300,
             suppress_tools=True,
             tool_choice="none",
+            side_call=True,
         )
 
         parts: list[str] = []
