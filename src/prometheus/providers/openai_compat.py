@@ -429,7 +429,11 @@ class OpenAICompatProvider(ModelProvider):
         self, request: ApiMessageRequest, extra: dict[str, Any] | None = None
     ) -> AsyncIterator[ApiStreamEvent]:
         """Single attempt to /v1/chat/completions (or /chat/completions). *extra* fields are added to the request."""
-        messages = _build_openai_messages(request, allow_images=self.supports_vision)
+        # Moonshot's and Kimi Code's K3 models want each assistant message back with its reasoning (Kimi Code refuses
+        # a tool-call message without it); every other server is sent what it was sent before.
+        reasoning_back = kimi_models.wants_reasoning_back(self.provider_name, self._base_url,
+                                                          request.model or self._model)
+        messages = _build_openai_messages(request, allow_images=self.supports_vision, reasoning_back=reasoning_back)
 
         payload: dict[str, Any] = {
             "model": request.model or self._model,

@@ -53,7 +53,7 @@ class UnsupportedContentBlock(TypeError):
 
 
 def _build_openai_messages(
-    request: ApiMessageRequest, *, allow_images: bool = False
+    request: ApiMessageRequest, *, allow_images: bool = False, reasoning_back: bool = False
 ) -> list[dict[str, Any]]:
     """Convert ConversationMessages to OpenAI wire format, handling tool results.
 
@@ -62,6 +62,10 @@ def _build_openai_messages(
     whether a given configured MODEL takes pictures is a fact about the catalog, not
     about the wire format. Default False, so a caller that forgets to pass it gets the
     refusal rather than a silent send — absence is not permission.
+
+    ``reasoning_back`` sends an assistant message's thinking as ``reasoning_content``, for the servers that ask for
+    it back (Moonshot's and Kimi Code's K3 models: providers/kimi_models.wants_reasoning_back). A tool-call message
+    with none kept is sent an empty one, so the field is never missing. Off, thinking never rides this wire (#333).
     """
     result: list[dict[str, Any]] = []
 
@@ -78,6 +82,7 @@ def _build_openai_messages(
         image_parts: list[dict[str, Any]] = []
         tool_calls: list[dict[str, Any]] = []
         tool_results: list[dict[str, Any]] = []
+        thoughts: list[str] = []
 
         for block in msg.content:
             if isinstance(block, TextBlock):
@@ -125,7 +130,10 @@ def _build_openai_messages(
                 # no request shape for it, and resending reasoning would just
                 # burn the window. A DELIBERATE skip, listed explicitly so
                 # the loud else below keeps meaning "unknown block", not
-                # "block someone forgot".
+                # "block someone forgot". The one exception is a server that
+                # asks for it back (``reasoning_back``), as reasoning_content.
+                if reasoning_back and isinstance(block, ThinkingBlock) and block.thinking:
+                    thoughts.append(block.thinking)
                 continue
             else:
                 raise UnsupportedContentBlock(
@@ -161,6 +169,8 @@ def _build_openai_messages(
                 entry["content"] = " ".join(text_parts)
             if tool_calls:
                 entry["tool_calls"] = tool_calls
+            if reasoning_back and (thoughts or tool_calls):
+                entry["reasoning_content"] = "\n\n".join(thoughts)
             result.append(entry)
         elif tool_results:
             # user turn that contains tool results → emit as tool messages

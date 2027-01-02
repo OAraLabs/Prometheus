@@ -14,6 +14,20 @@ Read 2027-01-01 from Moonshot's own pages (platform.moonshot.ai redirects to pla
   "Not supported"; ``reasoning_effort`` takes only the levels in :data:`REASONING_EFFORTS`.
 - platform.kimi.ai/docs/api/errors: a model that is "retired, non-existent, or not accessible to the current
   account" is answered 404 ``resource_not_found_error``, "Not found the model … or Permission denied".
+- platform.kimi.ai/docs/guide/use-thinking-models: "For multi-turn conversations and tool calls, pass the complete
+  assistant message returned by the API", ``reasoning_content`` included.
+
+Kimi Code, the membership plan with its own host and its own model ids, read 2027-01-01 from kimi.com/code/docs/en/,
+…/kimi-code/models.html and …/kimi-code/error-reference.html:
+
+- seven ids: k3.2-flash, k3.1-pro, k3.1-pro-highspeed, k3 and k3-256k ("retiring soon"), kimi-for-coding (K2.8
+  Preview) and kimi-for-coding-highspeed (K2.7 Code Highspeed), the last two "retired from the Kimi Code Plan on
+  2027-01-12 at 20:00 (UTC+8)". k3.2-flash is on every plan; k3.1-pro from Moderato / Plus; k3.1-pro-highspeed from
+  Allegretto / Pro.
+- "K3.1 Pro models and K3.2 Flash only support thinking mode, and requests with thinking disabled are rejected"
+  (HTTP 400). The K3 series asked for no thinking is "served by K2.8 Preview without thinking": another model.
+- 400 "thinking is enabled but reasoning_content is missing in assistant tool call message at index N".
+- 404 "Not found the model kimi-for-coding or Permission denied".
 
 Every other site that names a Kimi model as a default (the registry, the /kimi preset and its picker, setup, the CLI's
 fast path) imports it from here, and tests/test_kimi_models.py holds them to it. Like ``anthropic_models`` it imports
@@ -24,6 +38,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -61,6 +76,30 @@ KIMI_RETIRED: frozenset[str] = frozenset({
 #: Moonshot's own API hosts: international and China (separate keys).
 MOONSHOT_HOSTS: frozenset[str] = frozenset({"api.moonshot.ai", "api.moonshot.cn"})
 
+# ── Kimi Code (providers/plans.py: the "kimi-code" plan) ───────────────────────────────────────────────────────
+#: Its hosts: overseas and China (``…/coding/v1``). Its keys are issued apart from the pay-as-you-go ones.
+KIMI_CODE_HOSTS: frozenset[str] = frozenset({"api.kimi.ai", "api.kimi.com"})
+KIMI_CODE_FLASH = "k3.2-flash"
+KIMI_CODE_PRO = "k3.1-pro"
+KIMI_CODE_PRO_HIGHSPEED = "k3.1-pro-highspeed"
+#: What the plan offers, default first: k3.2-flash is the one every membership tier can use.
+KIMI_CODE_CURRENT: tuple[str, ...] = (KIMI_CODE_FLASH, KIMI_CODE_PRO, KIMI_CODE_PRO_HIGHSPEED)
+KIMI_CODE_DEFAULT = KIMI_CODE_FLASH
+#: Retiring from the plan: the date Kimi Code gives, or "" for "retiring soon" with none. Never offered; a saved one
+#: stays saved and is told what to use instead.
+KIMI_CODE_RETIRING: dict[str, str] = {
+    "kimi-for-coding": "2027-01-12",
+    "kimi-for-coding-highspeed": "2027-01-12",
+    "k3": "",
+    "k3-256k": "",
+}
+#: Kimi Code's K3 ids: they think always (k3.2-flash, k3.1-pro*) or are answered by another model when asked not to
+#: (k3, k3-256k), so no request to them carries a way of turning thinking off.
+_KIMI_CODE_K3: frozenset[str] = frozenset({*KIMI_CODE_CURRENT, "k3", "k3-256k"})
+#: The ``reasoning_effort`` values Kimi Code maps to a level; "off", "none" and "disabled" are refused (or, on k3, sent
+#: to another model) and anything else is a 400.
+_KIMI_CODE_EFFORTS: frozenset[str] = frozenset({"low", "minimum", "light", "medium", "high", "xhigh", "max", "ultra"})
+
 # ── Request fields the K3 family refuses ───────────────────────────────────────────────────────────────────────
 #: Fixed on every K3 model: any value but the fixed one is an error, so none is sent.
 FIXED_FIELDS: tuple[str, ...] = ("temperature", "top_p", "n", "presence_penalty", "frequency_penalty")
@@ -81,9 +120,11 @@ def _bare(model: str | None) -> str:
 
 
 def is_k3(model: str | None) -> bool:
-    """Is *model* one of Moonshot's K3 models, as their API names it (``kimi-k3``, ``kimi-k3.2-flash``, ...)?"""
+    """Is *model* one of Moonshot's K3 models, as their API names it (``kimi-k3``, ``kimi-k3.2-flash``, ...) or as
+    Kimi Code names it (``k3.2-flash``, ``k3.1-pro``, ``k3``, ...)?"""
     name = _bare(model)
-    return name == KIMI_K3 or name.startswith(KIMI_K3 + ".") or name.startswith(KIMI_K3 + "-")
+    return (name == KIMI_K3 or name.startswith(KIMI_K3 + ".") or name.startswith(KIMI_K3 + "-")
+            or name in _KIMI_CODE_K3)
 
 
 def drop_refused_fields(payload: dict[str, Any]) -> tuple[str, ...]:
@@ -97,7 +138,7 @@ def drop_refused_fields(payload: dict[str, Any]) -> tuple[str, ...]:
         return ()
     dropped = [name for name in (*FIXED_FIELDS, *THINKING_OFF_FIELDS) if name in payload]
     effort = payload.get("reasoning_effort")
-    levels = REASONING_EFFORTS.get(model, REASONING_EFFORTS[KIMI_K3])
+    levels = _KIMI_CODE_EFFORTS if model in _KIMI_CODE_K3 else REASONING_EFFORTS.get(model, REASONING_EFFORTS[KIMI_K3])
     if effort is not None and effort not in levels:
         dropped.append("reasoning_effort")
     for name in dropped:
@@ -113,42 +154,92 @@ def is_moonshot(provider_name: str | None, base_url: str | None) -> bool:
         host = (urlsplit(base_url or "").hostname or "").lower()
     except ValueError:
         return False
-    return host in MOONSHOT_HOSTS
+    return host in MOONSHOT_HOSTS or host in KIMI_CODE_HOSTS
+
+
+def wants_reasoning_back(provider_name: str | None, base_url: str | None, model: str | None) -> bool:
+    """Should an assistant message sent back to this model carry the ``reasoning_content`` it came with?
+
+    Yes for a K3 model, or any Kimi Code model, at Moonshot or Kimi Code: they always think, Moonshot says to pass the
+    whole assistant message back, and Kimi Code refuses a tool-call message without it. Nowhere else: every other
+    server is sent what it was sent before (#333).
+    """
+    if not is_moonshot(provider_name, base_url):
+        return False
+    return is_k3(model) or _bare(model) in KIMI_CODE_RETIRING
 
 
 def is_gone(model: str | None) -> bool:
-    """A model Moonshot has retired, or is retiring."""
+    """A model Moonshot or Kimi Code has retired, or is retiring."""
     name = _bare(model)
-    return name in KIMI_RETIRING or name in KIMI_RETIRED
+    return name in KIMI_RETIRING or name in KIMI_RETIRED or name in KIMI_CODE_RETIRING
 
 
-def _when(model: str) -> str:
-    if _bare(model) in KIMI_RETIRING:
+def _is_kimi_code_id(model: str) -> bool:
+    name = _bare(model)
+    return name in KIMI_CODE_RETIRING or name in KIMI_CODE_CURRENT
+
+
+def _why(model: str) -> str:
+    name = _bare(model)
+    if name in KIMI_RETIRING:
         return ("Moonshot closed the K2 models to accounts made since 1 November 2026, and was due to retire them "
                 "at the end of December 2026")
+    if KIMI_CODE_RETIRING.get(name):
+        return "Kimi Code retires it on 12 January 2027 at 20:00 (UTC+8)"
+    if name in KIMI_CODE_RETIRING:
+        return "Kimi Code lists it as retiring soon"
     return "Moonshot has retired it"
 
 
-def replacement_text(model: str) -> str:
-    """What someone with *model* saved should do, in one paragraph. *model* is one :func:`is_gone` says yes to."""
+def _past(model: str, today: date | None) -> bool:
+    """Is *model*'s retirement date behind us (or is it retired already)?"""
+    name = _bare(model)
+    if name in KIMI_RETIRED:
+        return True
+    when = KIMI_RETIRING.get(name) or KIMI_CODE_RETIRING.get(name) or ""
+    return bool(when) and (today or date.today()).isoformat() > when
+
+
+def replacement_text(model: str, *, refused: bool = True, today: date | None = None) -> str:
+    """What someone with *model* saved should do, in one paragraph. *model* is one :func:`is_gone` says yes to.
+
+    *refused* is for the moment the service has said no; otherwise the sentence says whether the date is past.
+    """
+    if _is_kimi_code_id(model):
+        use, harder = KIMI_CODE_DEFAULT, KIMI_CODE_PRO
+    else:
+        use, harder = KIMI_DEFAULT, KIMI_PRO
+    state = "is no longer available" if refused or _past(model, today) else "is being retired"
     return (
-        f"{model} is no longer available: {_when(model)}. Switch to {KIMI_DEFAULT}: pick it in the model list or "
-        f"send /kimi {KIMI_DEFAULT} in this chat, and set slash_commands.kimi.model (or model.model, if Kimi is the "
-        f"main model) to {KIMI_DEFAULT} in prometheus.yaml. {KIMI_PRO} is there for harder work."
+        f"{model} {state}: {_why(model)}. Switch to {use}: pick it in the model list or send /kimi {use} in this "
+        f"chat, and set slash_commands.kimi.model (or model.model, if Kimi is the main model) to {use} in "
+        f"prometheus.yaml. {harder} is there for harder work."
     )
 
 
-def saved_model_note(model: str | None) -> str:
-    """A line for whoever just chose *model*, or "" when it is not one Moonshot is retiring or has retired."""
+def saved_model_note(model: str | None, *, today: date | None = None) -> str:
+    """A line for whoever just chose *model*, or "" when it is not one that is retiring or retired."""
     if not model or not is_gone(model):
         return ""
-    return f"Note: {replacement_text(model)}"
+    return f"Note: {replacement_text(model, refused=False, today=today)}"
+
+
+def saved_only(plan_id: str | None) -> tuple[str, ...]:
+    """Models no longer offered that a saved choice may still name, on *plan_id* (providers/plans.py).
+
+    A session or a config that chose one keeps it: the service says when it stops serving it, and then the chat says
+    what to use instead. Each plan keeps only its own, so changing plan still moves a choice to the new plan's default.
+    """
+    if plan_id == "kimi-code":
+        return tuple(KIMI_CODE_RETIRING)
+    return tuple(KIMI_RETIRING)
 
 
 # Moonshot's wording for a model it will not serve. Its documented 404 says "Not found the model ... or Permission
 # denied"; a 400 or 403 must also name the model, and a key's own model access policy is a different refusal.
 _NOT_SERVED = re.compile(r"not found the model|no longer (?:available|offered|supported)|deprecated|retired"
-                         r"|not (?:available|supported|offered) (?:to|for)", re.IGNORECASE)
+                         r"|not (?:available|supported|offered) (?:to|for)|model id does not exist", re.IGNORECASE)
 _KEY_POLICY = re.compile(r"access policy", re.IGNORECASE)
 
 
@@ -185,4 +276,4 @@ def config_warnings(config: dict[str, Any] | None) -> list[str]:
         found.append(("slash_commands.kimi.model", str(kimi.get("model") or "")))
         for listed in kimi.get("models") or ():
             found.append(("slash_commands.kimi.models", str(listed)))
-    return [f"{where} is {model}: {replacement_text(model)}" for where, model in found if is_gone(model)]
+    return [f"{where} is {model}: {replacement_text(model, refused=False)}" for where, model in found if is_gone(model)]

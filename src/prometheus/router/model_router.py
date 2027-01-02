@@ -490,7 +490,7 @@ def resolve_slash_command_target(
     user_entry = slash_section.get(command_name) or {}
 
     # A subscription plan with its own models (providers/plans.py) supplies the default model when the user's config
-    # names none: Kimi Code serves `kimi-for-coding`, not the pay-as-you-go default. The plan is read from the
+    # names none: Kimi Code serves `k3.2-flash`, not the pay-as-you-go default. The plan is read from the
     # endpoint variable at call time, so a plan saved over REST applies to the next resolution with no restart.
     from prometheus.providers.plans import active_plan_models
 
@@ -869,11 +869,27 @@ def resolve_model_target(
         return None
     if model is None:
         return target
-    if model not in resolve_model_choices(preset_name, prometheus_config):
+    if model not in resolve_model_choices(preset_name, prometheus_config) and \
+            model not in _saved_only_models(preset_name, prometheus_config):
         return None
     resolved = dict(target)
     resolved["model"] = model
     return resolved
+
+
+def _saved_only_models(preset_name: str, prometheus_config: dict[str, Any] | None) -> tuple[str, ...]:
+    """Models a preset no longer offers that a saved choice may still name (providers/kimi_models.saved_only).
+
+    A stored session choice is resolved through :func:`resolve_model_target` at every boot, and one it refuses is
+    deleted (:func:`settle_restore`). A model its service is retiring is kept instead: the service says when it stops
+    serving it, and the chat then says what to use. The picker never lists them.
+    """
+    if preset_name != "kimi":
+        return ()
+    from prometheus.providers.kimi_models import saved_only
+    from prometheus.providers.plans import active_plan
+
+    return saved_only(active_plan("kimi", prometheus_config))
 
 
 def log_slash_command_wiring(

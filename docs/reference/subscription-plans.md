@@ -51,7 +51,9 @@ And per service:
   plan, so a `PUT` with a plan is refused (409). Say so instead of offering the choice.
 - `warnings`: lines naming each route that runs this provider unattended (the primary model, a router fallback, a
   rule, smart routing, escalation) while it is on a subscription plan. Show them. Nothing is blocked.
-- `default_model` now follows the plan: on Kimi Code it reads `kimi-for-coding`.
+- `default_model` now follows the plan: on Kimi Code it reads `k3.2-flash`. Kimi Code's `models` are `k3.2-flash`,
+  `k3.1-pro` and `k3.1-pro-highspeed`; `kimi-for-coding` and `kimi-for-coding-highspeed` retire on 2027-01-12,
+  and `k3` and `k3-256k` are retiring. A session or a config that saved one keeps it, and is told what to use.
 
 **No host or base URL appears anywhere in the answer.** A client picks plans by id.
 
@@ -97,5 +99,5 @@ one line any future scheduled job or routine that picks a model shows before it 
 ## Where each host comes from
 
 Read from each provider's own documentation on 2026-11-23: Alibaba Model Studio's base-URL and Coding Plan FAQ pages,
-Z.ai's coding-tool page, and the Kimi Code docs. Each plan uses the provider's OpenAI-compatible host, the wire format
+Z.ai's coding-tool page, and the Kimi Code docs (read again on 2027-01-01 for Kimi Code's models). Each plan uses the provider's OpenAI-compatible host, the wire format
 these providers already speak here. Their Anthropic-compatible hosts are not offered.

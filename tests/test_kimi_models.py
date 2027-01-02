@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import date
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,6 +44,12 @@ REFUSED = {**{f: 0.3 for f in FIXED_FIELDS}, "n": 2, "thinking": {"type": "disab
 #: Moonshot's documented answer for a model that is "retired, non-existent, or not accessible to the current account".
 GONE_BODY = {"error": {"type": "resource_not_found_error",
                        "message": "Not found the model kimi-k2.6 or Permission denied"}}
+#: Kimi Code's ids for the K3 models, and the reasoning_effort values its mapping table takes (kimi.com/code/docs/en/
+#: kimi-code/models.html, read 2027-01-01): "off", "none" and "disabled" are refused, anything unknown is a 400.
+KIMI_CODE_K3 = ("k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k")
+KIMI_CODE_EFFORTS = {"low", "minimum", "light", "medium", "high", "xhigh", "max", "ultra"}
+#: Kimi Code's 400 for a tool-call message sent back without its reasoning (…/kimi-code/error-reference.html).
+NO_REASONING = "thinking is enabled but reasoning_content is missing in assistant tool call message at index {i}"
 
 
 class Moonshot:
@@ -54,6 +61,8 @@ class Moonshot:
         self.serves_k2 = False
         #: A fixed answer for every request, when set: (status, body).
         self.always: tuple[int, dict[str, Any]] | None = None
+        #: True: answer as Kimi Code does. A tool-call message sent back without reasoning_content is a 400.
+        self.kimi_code = False
         box = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -79,16 +88,30 @@ class Moonshot:
                     return self.send(box.always[0], json.dumps(box.always[1]).encode())
                 model = str(body.get("model"))
                 if kimi_models.is_gone(model) and not box.serves_k2:
-                    return self.send(404, json.dumps(GONE_BODY).encode())
+                    return self.error(404, "resource_not_found_error", f"Not found the model {model} or Permission denied")
                 if kimi_models.is_k3(model):
                     for name in (*FIXED_FIELDS, "thinking", "chat_template_kwargs"):
                         if name in body:
                             return self.error(400, "invalid_request_error", f"invalid {name} for model {model}")
                     effort = body.get("reasoning_effort")
-                    if effort is not None and effort not in kimi_models.REASONING_EFFORTS[model]:
+                    levels = KIMI_CODE_EFFORTS if model in KIMI_CODE_K3 else kimi_models.REASONING_EFFORTS[model]
+                    if effort is not None and effort not in levels:
                         return self.error(400, "invalid_request_error", f"invalid reasoning_effort {effort!r}")
-                chunks = [{"model": model, "choices": [{"delta": {"reasoning_content": "Thinking it over."}}]},
-                          {"model": model, "choices": [{"delta": {"content": "Here it is."}, "finish_reason": "stop"}]}]
+                if box.kimi_code:
+                    for i, sent in enumerate(body.get("messages") or ()):
+                        if sent.get("role") == "assistant" and sent.get("tool_calls") and "reasoning_content" not in sent:
+                            return self.error(400, "invalid_request_error", NO_REASONING.format(i=i))
+                last = (body.get("messages") or [{}])[-1]
+                if body.get("tools") and last.get("role") == "user" and body.get("tool_choice") != "none":
+                    call = {"index": 0, "id": "call_1", "type": "function",
+                            "function": {"name": "read_notes", "arguments": "{}"}}
+                    chunks = [{"model": model, "choices": [{"delta": {"reasoning_content": "I should read them."}}]},
+                              {"model": model, "choices": [{"delta": {"tool_calls": [call]},
+                                                            "finish_reason": "tool_calls"}]}]
+                else:
+                    chunks = [{"model": model, "choices": [{"delta": {"reasoning_content": "Thinking it over."}}]},
+                              {"model": model, "choices": [{"delta": {"content": "Here it is."},
+                                                            "finish_reason": "stop"}]}]
                 self.send(200, "".join(f"data: {json.dumps(c)}\n\n" for c in chunks).encode() + b"data: [DONE]\n\n",
                           "text/event-stream")
 
@@ -207,7 +230,8 @@ async def test_a_chat_and_a_side_call_to_k3_carry_no_temperature_and_no_thinking
     provider = kimi(moonshot, model)
     chat = await reply(provider, request(model, tools=[READ_NOTES]))
     side = await reply(provider, request(model, side_call=True, suppress_tools=True, tool_choice="none"))
-    assert chat.message.text == side.message.text == "Here it is."
+    assert [t.name for t in chat.message.tool_uses] == ["read_notes"]
+    assert side.message.text == "Here it is."
     assert [body["model"] for body in moonshot.asked] == [model, model]
     for body in moonshot.asked:
         assert not {*FIXED_FIELDS, *THINKING_OFF_FIELDS, "reasoning_effort"} & body.keys(), body
@@ -392,3 +416,187 @@ def test_the_daemon_says_at_start_which_saved_kimi_model_is_going(config: dict[s
     assert all("kimi-k3.2-flash" in w for w in warnings)
     assert "from prometheus.providers.kimi_models import config_warnings" in (
         ROOT / "src" / "prometheus" / "daemon.py").read_text()
+
+
+# ── Kimi Code (the membership plan: its own host, its own ids) ─────────────────
+#
+# kimi.com/code/docs/en/kimi-code/models.html and …/error-reference.html, read 2027-01-01: kimi-for-coding and
+# kimi-for-coding-highspeed retire on 2027-01-12, k3 and k3-256k are "retiring soon"; k3.2-flash and k3.1-pro(-highspeed)
+# refuse thinking off; a tool-call message sent back without reasoning_content is a 400.
+
+KIMI_CODE_URL = "https://api.kimi.ai/coding/v1"
+
+
+@pytest.fixture
+def kimi_code(moonshot: Moonshot) -> Moonshot:
+    moonshot.kimi_code = True
+    return moonshot
+
+
+def test_the_kimi_code_plan_offers_only_the_models_that_are_not_retiring(monkeypatch: pytest.MonkeyPatch) -> None:
+    from prometheus.providers.plans import plan_by_id
+    from prometheus.router.model_router import resolve_model_choices, resolve_model_target
+
+    plan = plan_by_id("kimi", "kimi-code")
+    assert plan is not None and plan.models == ("k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed")
+    assert not set(plan.models) & set(kimi_models.KIMI_CODE_RETIRING)
+    monkeypatch.setenv("MOONSHOT_BASE_URL", KIMI_CODE_URL)
+    assert resolve_model_choices("kimi", {}) == plan.models
+    assert resolve_model_target("kimi", {})["model"] == "k3.2-flash"
+
+
+@pytest.mark.parametrize("model", ["k3.2-flash", "k3.1-pro", "k3.1-pro-highspeed"])
+async def test_a_side_call_to_kimi_code_is_answered_and_asks_for_no_thinking_off(kimi_code: Moonshot, model: str) -> None:
+    """k3.1-pro was left off the plan because it refuses thinking off; no request to it carries any."""
+    provider = kimi(kimi_code, model)
+    side = await reply(provider, request(model, side_call=True, suppress_tools=True, tool_choice="none"))
+    forced = [e async for e in provider._call_once(request(model, side_call=True), off_fields(STEPS[0]))][-1]
+    assert side.message.text == forced.message.text == "Here it is."
+    for body in kimi_code.asked:
+        assert not {*FIXED_FIELDS, *THINKING_OFF_FIELDS} & body.keys(), body
+
+
+@pytest.mark.parametrize(("model", "kimi_code_rules"), [
+    ("k3.1-pro", True), ("k3.2-flash", True), ("kimi-k3.2-flash", False), ("kimi-k3.1-pro", False),
+])
+async def test_a_tool_loop_sends_each_tool_call_back_with_its_reasoning(
+    moonshot: Moonshot, model: str, kimi_code_rules: bool,
+) -> None:
+    moonshot.kimi_code = kimi_code_rules
+    provider = kimi(moonshot, model)
+    first = await reply(provider, request(model, tools=[READ_NOTES]))
+    (call,) = first.message.tool_uses
+    from prometheus.engine.messages import ToolResultBlock
+
+    follow = ApiMessageRequest(model=model, max_tokens=64, tools=[READ_NOTES], messages=[
+        ConversationMessage.from_user_text("What is in the notes?"),
+        first.message,
+        ConversationMessage(role="user", content=[ToolResultBlock(tool_use_id=call.id, content="Buy milk.")]),
+    ])
+    second = await reply(provider, follow)
+    assert second.message.text == "Here it is."
+    sent_back = moonshot.asked[1]["messages"][1]
+    assert sent_back["role"] == "assistant" and sent_back["tool_calls"]
+    assert sent_back["reasoning_content"] == "I should read them."
+
+
+async def test_a_tool_call_whose_reasoning_was_not_kept_is_sent_back_with_an_empty_one(kimi_code: Moonshot) -> None:
+    from prometheus.engine.messages import ToolResultBlock, ToolUseBlock
+
+    follow = ApiMessageRequest(model="k3.1-pro", max_tokens=64, tools=[READ_NOTES], messages=[
+        ConversationMessage.from_user_text("What is in the notes?"),
+        ConversationMessage(role="assistant", content=[ToolUseBlock(id="call_1", name="read_notes")]),
+        ConversationMessage(role="user", content=[ToolResultBlock(tool_use_id="call_1", content="Buy milk.")]),
+    ])
+    assert (await reply(kimi(kimi_code, "k3.1-pro"), follow)).message.text == "Here it is."
+    assert kimi_code.asked[0]["messages"][1]["reasoning_content"] == ""
+
+
+def test_reasoning_goes_back_only_to_moonshot_and_kimi_code() -> None:
+    from prometheus.engine.messages import ThinkingBlock, ToolUseBlock
+    from prometheus.providers.stub import _build_openai_messages
+
+    wants = kimi_models.wants_reasoning_back
+    assert wants("kimi", "https://api.moonshot.ai/v1", "kimi-k3.2-flash")
+    assert wants("kimi", KIMI_CODE_URL, "k3.1-pro") and wants("kimi", KIMI_CODE_URL, "kimi-for-coding")
+    assert wants("openai_compatible", KIMI_CODE_URL, "k3.2-flash")
+    assert not wants("kimi", "https://api.moonshot.ai/v1", "kimi-k2.6")
+    assert not wants("vllm", "http://127.0.0.1:8000/v1", "kimi-k3.2-flash")     # K3 served at home: as before
+    assert not wants("openrouter", "https://openrouter.ai/api/v1", "moonshotai/kimi-k3.2-flash")
+    # Off, the wire is what it always was (#333): no reasoning_content on any message.
+    req = ApiMessageRequest(model="qwen3.8-max", max_tokens=64, messages=[
+        ConversationMessage.from_user_text("hi"),
+        ConversationMessage(role="assistant", content=[ThinkingBlock(thinking="hmm"), ToolUseBlock(name="x")]),
+    ])
+    assert not any("reasoning_content" in m for m in _build_openai_messages(req))
+    assert _build_openai_messages(req, reasoning_back=True)[1]["reasoning_content"] == "hmm"
+
+
+async def test_a_retired_kimi_code_model_says_what_to_use_on_kimi_code(kimi_code: Moonshot) -> None:
+    with pytest.raises(GoneModelError) as caught:
+        await reply(kimi(kimi_code, "kimi-for-coding"), request("kimi-for-coding"))
+    text = str(caught.value)
+    assert text.startswith("kimi-for-coding is no longer available: Kimi Code retires it on 12 January 2027")
+    assert "/kimi k3.2-flash" in text and "kimi-k3.2-flash" not in text and "k3.1-pro is there" in text
+    assert caught.value.response.status_code == 404
+
+
+async def test_kimi_codes_model_id_does_not_exist_answer_counts_for_a_retired_model(moonshot: Moonshot) -> None:
+    moonshot.always = (400, {"error": {"type": "invalid_request_error", "message": (
+        "Your model id does not exist, recognized as kimi-for-coding-highspeed. Please set model id as `k3`.")}})
+    with pytest.raises(GoneModelError) as caught:
+        await reply(kimi(moonshot, "kimi-for-coding-highspeed"), request("kimi-for-coding-highspeed"))
+    assert "Switch to k3.2-flash" in str(caught.value)
+    # The same words for a current model are a typo or a bad request, not a retirement.
+    moonshot.always = (400, {"error": {"type": "invalid_request_error", "message": (
+        "Your model id does not exist, recognized as k3.2-flash. Please set model id as `k3`.")}})
+    with pytest.raises(httpx.HTTPStatusError) as other:
+        await reply(kimi(moonshot, "k3.2-flash"), request("k3.2-flash"))
+    assert not isinstance(other.value, GoneModelError)
+
+
+@pytest.mark.parametrize(("model", "today", "said"), [
+    ("kimi-for-coding", date(2027, 1, 5), "kimi-for-coding is being retired: Kimi Code retires it on 12 January 2027"),
+    ("kimi-for-coding", date(2027, 1, 13), "kimi-for-coding is no longer available: Kimi Code retires it on 12 Jan"),
+    ("k3", date(2027, 1, 5), "k3 is being retired: Kimi Code lists it as retiring soon. Switch to k3.2-flash"),
+    ("k3-256k", date(2027, 6, 1), "k3-256k is being retired: Kimi Code lists it as retiring soon. Switch to k3.2-fl"),
+    ("kimi-k2.6", date(2027, 1, 5), "kimi-k2.6 is no longer available: Moonshot closed the K2 models"),
+])
+def test_a_saved_retiring_model_is_told_the_date_and_the_replacement(model: str, today: date, said: str) -> None:
+    assert kimi_models.saved_model_note(model, today=today).startswith("Note: " + said)
+    assert kimi_models.saved_model_note("k3.2-flash") == kimi_models.saved_model_note("kimi-k3.2-flash") == ""
+
+
+def test_a_saved_kimi_code_model_is_warned_about_at_start() -> None:
+    warnings = kimi_models.config_warnings({"slash_commands": {"kimi": {"model": "kimi-for-coding"}}})
+    assert len(warnings) == 1 and warnings[0].startswith("slash_commands.kimi.model is kimi-for-coding: ")
+    assert "Switch to k3.2-flash" in warnings[0]
+
+
+def test_kimi_codes_k3_ids_are_sent_no_thinking_off_and_no_level_they_refuse() -> None:
+    body = {"model": "k3.1-pro", "temperature": 0, "thinking": {"type": "disabled"}, "reasoning_effort": "none"}
+    assert set(kimi_models.drop_refused_fields(body)) == {"temperature", "thinking", "reasoning_effort"}
+    assert body == {"model": "k3.1-pro"}
+    # Kimi Code maps medium to high, so it stays (the pay-as-you-go kimi-k3.1-pro does not take it: test above).
+    assert kimi_models.drop_refused_fields({"model": "k3.1-pro", "reasoning_effort": "medium"}) == ()
+    assert kimi_models.drop_refused_fields({"model": "kimi-for-coding", "temperature": 0}) == ()
+
+
+# ── a saved choice is never changed ─────────────────────────────────────────
+
+
+def _cloud_router() -> Any:
+    from prometheus.router.model_router import ModelRouter, RouterConfig
+
+    return ModelRouter(RouterConfig(), primary_provider=object(), primary_adapter=object(), primary_model="local")
+
+
+@pytest.mark.parametrize(("plan_url", "kept", "moved"), [
+    (None, ["kimi:kimi-k2.6", "kimi:kimi-k2.7-code", "kimi:kimi-k3.1-pro"], ["kimi:kimi-for-coding", "kimi:made-up"]),
+    (KIMI_CODE_URL, ["kimi:kimi-for-coding", "kimi:k3", "kimi:k3-256k", "kimi:k3.1-pro"],
+     ["kimi:kimi-k2.6", "kimi:made-up"]),
+])
+def test_a_session_that_chose_a_retiring_kimi_model_keeps_it_across_a_restart(
+    monkeypatch: pytest.MonkeyPatch, plan_url: str | None, kept: list[str], moved: list[str],
+) -> None:
+    """A stored choice the vetted list refuses is deleted at boot; one that is only retiring is kept, on its plan."""
+    from prometheus.router.model_router import RESTORE_NOT_CONFIGURED, restore_cloud_overrides
+
+    monkeypatch.setenv("MOONSHOT_API_KEY", STAND_IN_KEY)
+    if plan_url:
+        monkeypatch.setenv("MOONSHOT_BASE_URL", plan_url)
+    else:
+        monkeypatch.delenv("MOONSHOT_BASE_URL", raising=False)
+    router = _cloud_router()
+    bindings = {f"s{i}": key for i, key in enumerate(kept + moved)}
+    restored, skipped = restore_cloud_overrides(router, bindings, {})
+    assert restored == len(kept)
+    assert sorted(key for _sid, key, why in skipped if why == RESTORE_NOT_CONFIGURED) == sorted(moved)
+    for sid, key in bindings.items():
+        if key in kept:
+            assert router._overrides[sid].provider_config["model"] == key.split(":", 1)[1]
+    # Still never offered.
+    from prometheus.router.model_router import resolve_model_choices
+
+    assert not {k.split(":", 1)[1] for k in kept if kimi_models.is_gone(k.split(":", 1)[1])} & set(
+        resolve_model_choices("kimi", {}))
