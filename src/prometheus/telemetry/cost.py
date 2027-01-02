@@ -51,6 +51,12 @@ PRICING: dict[str, tuple[float, float]] = {
     #    still cost out (providers/anthropic_models.CLAUDE_RETIRED).
     "claude-opus-5-5": (4.00, 20.00),
     "claude-sonnet-5-5": (2.00, 10.00),
+    # The 5.6 models — platform.claude.com/docs/en/models/overview and the
+    # model pages, read 2027-01-01. Cache reads are $0.20 (Opus) and $0.10
+    # (Sonnet) per Mtok; this table has no column for them, so a cached prompt
+    # is billed here at the input rate.
+    "claude-opus-5-6": (4.00, 20.00),
+    "claude-sonnet-5-6": (2.00, 10.00),
     # Haiku 5.5 is $0.10/$0.50 up to a 100K-token prompt and $0.50/$2.50 past
     # it: the upper tier is LONG_PROMPT_PRICING, applied per call.
     "claude-haiku-5-5": (0.10, 0.50),

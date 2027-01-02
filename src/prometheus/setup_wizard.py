@@ -69,6 +69,10 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
         ("claude-sonnet-5-5", "Best value", "$2/$10 per 1M tokens"),
         ("claude-opus-5-5", "Flagship", "$4/$20 per 1M tokens"),
         ("claude-haiku-5-5", "Fast + cheap", "$0.10/$0.50 per 1M tokens"),  # $0.50/$2.50 past a 100K prompt
+        # The 5.6 models (Anthropic's model pages, read 2027-01-01). Opus 5.6 answers every request with a 400
+        # unless the account has 30-day data retention.
+        ("claude-sonnet-5-6", "Newest Sonnet", "$2/$10 per 1M tokens"),
+        ("claude-opus-5-6", "Newest flagship; needs 30-day data retention", "$4/$20 per 1M tokens"),
     ],
     "gemini": [
         ("gemini-3.5-flash-lite", "Fast + cheap", "$0.30/$2.50 per 1M tokens"),
@@ -340,7 +344,7 @@ class SetupWizard:
                 "Local — llama.cpp (recommended for sovereignty)",
                 "Local — Ollama",
                 "Cloud — OpenAI (GPT-5.6 Luna, GPT-6 Astra)",
-                "Cloud — Anthropic (Claude Sonnet 5, Opus 5, Haiku)",
+                "Cloud — Anthropic (Claude Sonnet, Opus and Haiku 5.5; Sonnet and Opus 5.6)",
                 "Cloud — Google Gemini (Flash, Pro)",
                 "Cloud — xAI (Grok)",
                 "Cloud — DeepSeek (Flash, V4 Pro)",

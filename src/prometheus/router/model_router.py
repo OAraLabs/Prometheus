@@ -18,6 +18,7 @@ from enum import Enum
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
+from prometheus.providers.anthropic_models import CLAUDE_OPUS_5_6, CLAUDE_SONNET_5_6
 from prometheus.providers.anthropic_models import CLAUDE_HAIKU, CLAUDE_OPUS, CLAUDE_RUNTIME_DEFAULT, CLAUDE_SONNET
 from prometheus.router.route_tool_calls import RouteToolCalls
 
@@ -409,6 +410,9 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         CLAUDE_HAIKU,
         CLAUDE_SONNET,
         CLAUDE_OPUS,
+        CLAUDE_SONNET_5_6,
+        # Needs 30-day data retention on the account, or every request is a 400 (model page, read 2027-01-01).
+        CLAUDE_OPUS_5_6,
         "claude-sonnet-5",
         "claude-opus-5",
         "claude-sonnet-4-6",

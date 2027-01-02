@@ -1,6 +1,7 @@
 """The Claude model catalog in one place: the current family, the defaults, and what Anthropic has retired.
 
-Verified 2026-11-30 against Anthropic's models overview, deprecations and pricing pages. Every other site that
+Verified 2026-11-30 against Anthropic's models overview, deprecations and pricing pages, and again on 2027-01-01
+for the 5.6 models and the retiring dates. Every other site that
 names a Claude model as a default (the provider, the registry, the /claude preset, setup) imports it from here, and
 tests/test_catalog_retired_models.py holds the pickers and defaults to :data:`CLAUDE_RETIRED`.
 
@@ -14,7 +15,11 @@ from __future__ import annotations
 CLAUDE_HAIKU = "claude-haiku-5-5"
 CLAUDE_SONNET = "claude-sonnet-5-5"
 CLAUDE_OPUS = "claude-opus-5-5"
-CLAUDE_CURRENT: tuple[str, ...] = (CLAUDE_HAIKU, CLAUDE_SONNET, CLAUDE_OPUS)
+# The 5.6 models (models overview and the per-model pages, read 2027-01-01): 1M window, 128K output, thinking
+# adaptive and always on. Opus 5.6 needs 30-day data retention on the account: without it, every request is a 400.
+CLAUDE_SONNET_5_6 = "claude-sonnet-5-6"
+CLAUDE_OPUS_5_6 = "claude-opus-5-6"
+CLAUDE_CURRENT: tuple[str, ...] = (CLAUDE_HAIKU, CLAUDE_SONNET, CLAUDE_OPUS, CLAUDE_SONNET_5_6, CLAUDE_OPUS_5_6)
 
 # ── Defaults ───────────────────────────────────────────────────────────────────────────────────────────────────
 # What a run gets when nothing names a model: the provider's own default, the registry's anthropic entry and the
@@ -43,8 +48,16 @@ CLAUDE_RETIRING: dict[str, str] = {
 # A forced tool_choice ({"type": "any"} or {"type": "tool", ...}) is a 400 on these. Matched within the id, so a
 # provider-prefixed or cloud-region name (``anthropic/claude-opus-5-5``, ``us.anthropic.claude-opus-5-5``) and any
 # later dated snapshot match too. Fable 5 itself accepts a forced choice; 5.1 onward does not, so the whole Fable and
-# Mythos line from 5.1 is matched by pattern rather than listed release by release.
-_NO_FORCED_TOOL_CHOICE: tuple[str, ...] = ("claude-opus-5-5", "claude-sonnet-5-5")
+# Mythos line from 5.1 is matched by pattern rather than listed release by release. Opus 5.6 and Sonnet 5.6 take only
+# tool_choice auto or none (their model pages, read 2027-01-01).
+#
+# Haiku 5.5 and the 5.6 models refuse temperature, top_p and top_k; the 5.6 models also refuse an assistant prefill
+# and cannot turn thinking off (model pages, read 2027-01-01). The provider sends none of these to any model
+# (providers/anthropic.py ``_call_once``: no sampling field, no ``thinking`` field, and the messages as the
+# conversation holds them), so no list is kept for them; tests/test_cloud_model_refresh.py holds the request to that.
+_NO_FORCED_TOOL_CHOICE: tuple[str, ...] = (
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6",
+)
 _NO_FORCED_TOOL_CHOICE_LINES: tuple[str, ...] = ("claude-fable-5-", "claude-mythos-5-")
 
 

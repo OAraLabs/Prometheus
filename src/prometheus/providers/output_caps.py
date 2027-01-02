@@ -121,6 +121,10 @@ MODEL_OUTPUT_LIMITS: dict[str, ModelOutputLimit] = {
     "claude-haiku-5-5": ModelOutputLimit(32768, 128000),
     "claude-sonnet-5-5": ModelOutputLimit(32768, 128000),
     "claude-opus-5-5": ModelOutputLimit(32768, 128000),
+    # The 5.6 models: 128K output; thinking is adaptive and always on (models
+    # overview, read 2027-01-01), so the same headroom as the 5.5 family.
+    "claude-sonnet-5-6": ModelOutputLimit(32768, 128000),
+    "claude-opus-5-6": ModelOutputLimit(32768, 128000),
     # DeepSeek: 384K output; thinking is the default mode and counts.
     "deepseek-flash": ModelOutputLimit(32768, 393216),
     "deepseek-v4-flash": ModelOutputLimit(32768, 393216),
