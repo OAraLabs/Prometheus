@@ -1,7 +1,8 @@
 """Titles, summaries, memory and other side calls ask the model not to think first, on every local server kind.
 
 A thinking model spends a side call's small answer limit before its first word, so chats had no titles and memories
-were lost. Nobody else's request may change: not a chat's, not llama.cpp's or Ollama's, not a cloud's.
+were lost. Nobody else's request may change: not a chat's, not llama.cpp's or Ollama's, not a cloud's. (A cloud model
+that thinks on every call gets a bigger reply limit in its side calls and nothing else: test_cloud_side_call_room.py.)
 """
 from __future__ import annotations
 
