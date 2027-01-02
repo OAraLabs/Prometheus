@@ -23,10 +23,9 @@ from typing import Any
 # server-side to the dated snapshot; both forms are listed for clarity so
 # whichever string the caller passes through resolves to the same price.
 #
-# Gemini 2.5 Pro: $1.25 / $10 below 200k context, $2.50 / $15 above. The
-# entry here is the ≤200k tier; long-context calls will under-bill by 2×
-# until tiered pricing is wired. Verified 2026-05-25 against
-# ai.google.dev/gemini-api/docs/pricing.
+# Gemini 2.5 Pro: Google now serves it as gemini-3.8-flash, at 3.8-flash
+# rates (aistudio.google.com/docs/deprecations, read 2027-01-01), so its row
+# below is 3.8-flash's. Its own $1.25 / $10 (≤200k) rate no longer applies.
 #
 # OpenAI and xAI entries pre-date this verification pass. The OpenAI
 # (openai.com/api/pricing) and xAI (docs.x.ai/docs/models, x.ai/api)
@@ -86,10 +85,21 @@ PRICING: dict[str, tuple[float, float]] = {
     # Flat approximation of a tiered schedule (service tier / input modality /
     # prompt length): these are the standard tier, text input.
     "gemini-2.5-flash": (0.30, 2.50),
-    "gemini-2.5-pro": (1.25, 10.00),                # ≤200k prompt
+    # Google now serves gemini-2.5-pro as gemini-3.8-flash, at 3.8-flash rates (aistudio.google.com/docs/deprecations,
+    # read 2027-01-01). It was $1.25 / $10, which under-bills what is served now.
+    "gemini-2.5-pro": (1.50, 7.50),
     # Their replacements — verified 2026-11-23 from aistudio.google.com/docs/pricing, standard tier.
     "gemini-3.5-flash-lite": (0.30, 2.50),
-    "gemini-3.8-flash": (0.75, 3.75),               # through 2026-12-31; $1.50 / $7.50 from 2027-01-01
+    # From 2027-01-01 (aistudio.google.com/docs/models, read 2027-01-01); it was $0.75 / $3.75 through 2026-12-31.
+    # Cached input is $0.15; this table has no column for it.
+    "gemini-3.8-flash": (1.50, 7.50),
+    # The stable Gemini 4 models (aistudio.google.com/docs/models and the model pages, read 2027-01-01): 1,048,576
+    # window, 65,536 output, function calling. Reasoning cannot be turned off, and reasoning_effort "minimal" is a 400
+    # on carbon, neon and hydrogen; a cloud Gemini is sent no reasoning field (providers/openai_compat.py).
+    "gemini-4-carbon": (4.00, 20.00),
+    "gemini-4-neon": (3.00, 15.00),
+    "gemini-4-hydrogen": (1.50, 7.50),
+    "gemini-helium": (1.50, 7.50),
     # xAI (not re-verified — docs.x.ai no longer lists grok-3)
     "grok-3": (3.00, 15.00),
     "grok-3-mini": (0.30, 0.50),

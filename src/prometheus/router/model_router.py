@@ -430,8 +430,16 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         "gpt-6-astra",
         "gpt-5-nano",
     ),
-    # The replacements Google names for gemini-2.5-flash and gemini-2.5-pro (deprecations page, read 2026-11-23).
-    "gemini": ("gemini-3.5-flash-lite", "gemini-3.8-flash"),
+    # The replacements Google names for gemini-2.5-flash and gemini-2.5-pro (deprecations page, read 2026-11-23),
+    # then the stable Gemini 4 models, each with function calling (models page, read 2027-01-01).
+    "gemini": (
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+    ),
     "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
     "glm": ("glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"),
     "kimi": (

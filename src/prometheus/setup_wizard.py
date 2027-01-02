@@ -76,7 +76,7 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
     ],
     "gemini": [
         ("gemini-3.5-flash-lite", "Fast + cheap", "$0.30/$2.50 per 1M tokens"),
-        ("gemini-3.8-flash", "Best quality", "$0.75/$3.75 per 1M tokens"),
+        ("gemini-3.8-flash", "Best quality", "$1.50/$7.50 per 1M tokens"),  # from 2027-01-01 (models page)
     ],
     "xai": [
         # Exact names only, matching PRESET_MODEL_CHOICES: the alias names ("grok-3", "grok-4", "grok-4-latest") are

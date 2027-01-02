@@ -143,6 +143,12 @@ MODEL_OUTPUT_LIMITS: dict[str, ModelOutputLimit] = {
     "gemini-2.5-flash": ModelOutputLimit(32768, 65536),
     "gemini-2.5-pro": ModelOutputLimit(32768, 65536),
     "gemini-3.5-flash-lite": ModelOutputLimit(32768, 65536),
+    "gemini-3.8-flash": ModelOutputLimit(32768, 65536),
+    # Gemini 4: 65,536 output (model pages, read 2027-01-01); reasoning cannot be turned off.
+    "gemini-4-carbon": ModelOutputLimit(32768, 65536),
+    "gemini-4-neon": ModelOutputLimit(32768, 65536),
+    "gemini-4-hydrogen": ModelOutputLimit(32768, 65536),
+    "gemini-helium": ModelOutputLimit(32768, 65536),
 }
 
 

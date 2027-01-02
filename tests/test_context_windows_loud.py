@@ -22,7 +22,7 @@ import pytest
 
 from prometheus.context import budget as budget_mod
 from prometheus.context.budget import KNOWN_CLOUD_WINDOWS, TokenBudget, resolve_effective_limit
-from prometheus.context.compactor import ContextCompactor, compaction_threshold_from_config
+from prometheus.context.compactor import DEFAULT_CLOUD_LIMIT, ContextCompactor, compaction_threshold_from_config
 from prometheus.context.model_keys import gguf_name, override_key
 from prometheus.context.window_report import known_models, report_at_startup, unmatched_overrides
 from prometheus.providers.output_caps import DEFAULT_REPLY_TOKENS, LOCAL_OUTPUT_CAP, OutputCaps, reply_room
@@ -85,7 +85,8 @@ def fresh_warnings(monkeypatch):
     monkeypatch.setattr(budget_mod, "_warned_cloud_default", set())
 
 
-@pytest.mark.parametrize("model,window", sorted(KNOWN_CLOUD_WINDOWS.items()))
+# Never above cloud_default_limit, though: a Gemini 4 or GPT-6 window a little past 1,000,000 is budgeted at it.
+@pytest.mark.parametrize("model,window", sorted((m, min(w, DEFAULT_CLOUD_LIMIT)) for m, w in KNOWN_CLOUD_WINDOWS.items()))
 def test_a_known_cloud_model_is_budgeted_at_its_documented_window(model, window, fresh_warnings, caplog):
     with caplog.at_level(logging.WARNING):
         assert resolve_effective_limit({}, model=model, local_model=SERVED) == (window, "known")

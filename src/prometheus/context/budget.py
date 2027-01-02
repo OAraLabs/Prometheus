@@ -53,6 +53,11 @@ KNOWN_CLOUD_WINDOWS: dict[str, int] = {
     "claude-opus-5-6": 1_000_000,
     "claude-sonnet-5-6": 1_000_000,
     "claude-haiku-4-5-20251001": 200_000,
+    # Gemini 4 model pages, read 2027-01-01. Above cloud_default_limit (1,000,000), which still caps them.
+    "gemini-4-carbon": 1_048_576,
+    "gemini-4-neon": 1_048_576,
+    "gemini-4-hydrogen": 1_048_576,
+    "gemini-helium": 1_048_576,
     "grok-4.7": 500_000,  # docs.x.ai model page, read 2026-12-02
     "grok-4.5": 500_000,
     "kimi-k2.6": 262_144,

@@ -116,12 +116,42 @@ def test_an_anthropic_400_shows_anthropic_s_own_words():
     assert (out["kind"], out["provider"], out["status"], out["message"]) == (KIND_BAD_REQUEST, "anthropic", 400, said)
 
 
+# ── the OpenAI-compatible clouds ────────────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", _REQUEST_KINDS)
+@pytest.mark.parametrize("provider,model", [
+    ("gemini", "gemini-4-carbon"), ("gemini", "gemini-4-neon"), ("gemini", "gemini-4-hydrogen"),
+    ("gemini", "gemini-helium"), ("gemini", "gemini-3.8-flash"),
+    ("qwen", "qwen4-max"),
+    ("glm", "glm-5.4"), ("glm", "glm-5.3"),
+])
+def test_a_cloud_model_that_always_reasons_is_sent_no_reasoning_or_thinking_field(monkeypatch, provider, model,
+                                                                                  kind):
+    """Side calls included, and whatever ``thinking:`` says: a cloud service is sent nothing about thinking, so no
+    Gemini 4 model gets ``reasoning_effort`` (``minimal`` is a 400 on three of them) and glm-5.4 never gets
+    ``thinking.type: disabled``."""
+    from prometheus.providers.registry import ProviderRegistry
+
+    sent = _capture(monkeypatch, _OPENAI_OK)
+    _ask(ProviderRegistry.create({"provider": provider, "api_key": STANDIN_KEY, "model": model, "thinking": "off"}),
+         model, **kind)
+    [payload] = sent
+    assert not (set(payload) & (_SAMPLING | _THINKING)), sorted(payload)
+
+
 # ── prices, caps and windows ───────────────────────────────────────────────────────────────────────────────────
 
 #: model -> ((input, output) per Mtok, the documented output maximum or None, the window or None)
 NEW_ROWS: dict[str, tuple[tuple[float, float], int | None, int | None]] = {
     "claude-opus-5-6": ((4.00, 20.00), 128000, 1_000_000),
     "claude-sonnet-5-6": ((2.00, 10.00), 128000, 1_000_000),
+    "gemini-3.8-flash": ((1.50, 7.50), 65536, None),
+    "gemini-2.5-pro": ((1.50, 7.50), 65536, None),     # served as gemini-3.8-flash, at its rates
+    "gemini-4-carbon": ((4.00, 20.00), 65536, 1_048_576),
+    "gemini-4-neon": ((3.00, 15.00), 65536, 1_048_576),
+    "gemini-4-hydrogen": ((1.50, 7.50), 65536, 1_048_576),
+    "gemini-helium": ((1.50, 7.50), 65536, 1_048_576),
 }
 
 
@@ -154,3 +184,25 @@ def test_every_claude_5_6_model_is_offered():
     from prometheus.router.model_router import PRESET_MODEL_CHOICES
 
     assert {"claude-opus-5-6", "claude-sonnet-5-6"} <= set(PRESET_MODEL_CHOICES["claude"])
+
+
+def test_gemini_offers_gemini_4_and_keeps_its_default():
+    from prometheus.router.model_router import OVERRIDE_PRESETS, PRESET_MODEL_CHOICES
+
+    choices = PRESET_MODEL_CHOICES["gemini"]
+    assert choices[0] == OVERRIDE_PRESETS["gemini"]["model"] == "gemini-3.5-flash-lite"
+    assert {"gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"} <= set(choices)
+
+
+def test_gemini_4_gets_its_whole_window_when_the_cloud_default_is_raised():
+    from prometheus.context.budget import resolve_effective_limit
+
+    ctx = {"cloud_default_limit": 2_000_000}
+    assert resolve_effective_limit(ctx, model="gemini-4-neon", local_model="/m/x.gguf") == (1_048_576, "known")
+
+
+def test_setup_shows_gemini_3_8_flash_at_its_2027_price():
+    from prometheus.setup_wizard import CLOUD_PROVIDER_MODELS
+
+    [price] = [p for m, _d, p in CLOUD_PROVIDER_MODELS["gemini"] if m == "gemini-3.8-flash"]
+    assert price == "$1.50/$7.50 per 1M tokens"
