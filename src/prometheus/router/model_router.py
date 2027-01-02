@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 from prometheus.providers.anthropic_models import CLAUDE_HAIKU, CLAUDE_OPUS, CLAUDE_RUNTIME_DEFAULT, CLAUDE_SONNET
+from prometheus.providers.kimi_models import KIMI_CURRENT, KIMI_DEFAULT
 from prometheus.router.route_tool_calls import RouteToolCalls
 
 log = logging.getLogger(__name__)
@@ -345,7 +346,8 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
     "kimi": {
         "provider": "kimi",
         "api_key_env": "MOONSHOT_API_KEY",
-        "model": "kimi-k2.6",
+        # providers/kimi_models.py: the K3 family, and why K3.2 Flash replaces the retiring kimi-k2.6.
+        "model": KIMI_DEFAULT,
     },
     "glm": {
         "provider": "glm",
@@ -427,12 +429,8 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
     "gemini": ("gemini-3.5-flash-lite", "gemini-3.8-flash"),
     "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
     "glm": ("glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"),
-    "kimi": (
-        "kimi-k2.6",
-        "kimi-k3",
-        "kimi-k2.7-code",
-        "kimi-k2.7-code-highspeed",
-    ),
+    # Moonshot's current models (model list, read 2027-01-01); the K2 models are closed to new accounts and retiring.
+    "kimi": KIMI_CURRENT,
     "mimo": ("mimo-v2.6-pro", "mimo-v2.6-flash"),
     "qwen": (
         # The current commercial text family per Alibaba's own model list

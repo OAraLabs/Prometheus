@@ -131,7 +131,7 @@ Every cloud provider except Anthropic rides the same OpenAI-compatible wire form
 | Google Gemini | `gemini` | `GEMINI_API_KEY` | `gemini-3.5-flash-lite` |
 | xAI (Grok) | `xai` | `XAI_API_KEY` *or* SuperGrok OAuth | `grok-4.7` |
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
-| Kimi (Moonshot) | `kimi` | `MOONSHOT_API_KEY` | `kimi-k2.6` |
+| Kimi (Moonshot) | `kimi` | `MOONSHOT_API_KEY` | `kimi-k3.2-flash` |
 | GLM (Z.ai / Zhipu) | `glm` | `ZAI_API_KEY` | `glm-5.3` |
 | MiMo (Xiaomi) | `mimo` | `MIMO_API_KEY` | `mimo-v2.6-pro` |
 | Qwen (Alibaba Model Studio) | `qwen` | `QWEN_API_KEY` | `qwen3.8-max` |
@@ -147,7 +147,7 @@ The defaults live in `src/prometheus/providers/registry.py` (`CLOUD_DEFAULTS`) a
 
 - **xAI** — `grok-4.7` is requested *explicitly* because the `grok-3` / `grok-4` / `grok-latest` aliases currently serve grok-4.3.
 - **DeepSeek** — the legacy `deepseek-chat` / `deepseek-reasoner` aliases are deprecated as of 2026-07-24; the defaults use V4 names. The reasoning flagship is `deepseek-v4-pro` if you want to pin it.
-- **Kimi** — the default base URL is the international endpoint (`api.moonshot.ai`). A separate CN endpoint (`api.moonshot.cn`) exists with *separate keys*; set `base_url` in config if your key is CN-issued.
+- **Kimi** — the default base URL is the international endpoint (`api.moonshot.ai`). A separate CN endpoint (`api.moonshot.cn`) exists with *separate keys*; set `base_url` in config if your key is CN-issued. The default model is `kimi-k3.2-flash` ($0.30 / $1.20 per million tokens in and out); `kimi-k3.1-pro` is the flagship ($2 / $10), and `kimi-k3.1-pro-highspeed` and `kimi-k3` are also offered. Every K3 model has a 1,048,576-token window, always thinks, and fixes its own temperature, so Prometheus never sends a temperature, a sampling field or a request to stop thinking to one. The old default, `kimi-k2.6`, is closed to accounts made since 1 November 2026 and was due to retire at the end of December 2026. A config that still names it keeps working for as long as Moonshot serves it to that account; after that, a chat on it says what to switch to, instead of a bare error, and the daemon's log says so at start.
 - **Qwen** — the default is Alibaba's international **pay-as-you-go** endpoint (`dashscope-intl.aliyuncs.com/compatible-mode/v1`), which takes an ordinary `sk-` Model Studio key. Alibaba also sells subscription plans (Token Plan, Coding Plan) on *different hosts with different keys* — per their docs the key/base-URL pairs "are completely isolated and must be used in matching pairs", and plan keys are limited to **interactive use in programming tools and agents**, explicitly not automated scripts, application backends, or other non-interactive callers. Point `slash_commands.qwen.base_url` at a plan endpoint only if your usage fits that scope; unattended paths (cron, briefings, evals, autonomous loops) do not. `QWEN_API_KEY` is deliberately separate from `DASHSCOPE_API_KEY`, which is the WAN image backend on another host.
 
 Any of these can also be your **primary** model — set `model.provider` to the config name and you get the whole daemon (memory, wiki, security, profiles) on a cloud backend, no GPU required.
@@ -206,7 +206,7 @@ slash_commands:
   kimi:
     provider: kimi
     api_key_env: MOONSHOT_API_KEY
-    model: kimi-k2.6
+    model: kimi-k3.2-flash      # flagship: kimi-k3.1-pro
   glm:
     provider: glm
     api_key_env: ZAI_API_KEY

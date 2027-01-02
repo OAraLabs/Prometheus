@@ -37,6 +37,7 @@ import yaml
 
 from prometheus.config.paths import get_config_dir
 from prometheus.providers.anthropic_models import CLAUDE_SETUP_DEFAULT
+from prometheus.providers.kimi_models import KIMI_DEFAULT
 from prometheus.config.shipped_defaults import SHIPPED_MAX_TOOL_ITERATIONS
 from prometheus.web.bind import FRESH_INSTALL_BIND
 
@@ -347,7 +348,7 @@ _CLOUD_FAST_PROVIDERS: dict[str, tuple[str, str, int]] = {
     "openai": ("OPENAI_API_KEY", "gpt-5.6-luna", 64000),
     # CLOUD EXPANSION (2026-07)
     "deepseek": ("DEEPSEEK_API_KEY", "deepseek-flash", 64000),
-    "kimi": ("MOONSHOT_API_KEY", "kimi-k2.6", 64000),
+    "kimi": ("MOONSHOT_API_KEY", KIMI_DEFAULT, 64000),
     "glm": ("ZAI_API_KEY", "glm-5.3", 64000),
     "mimo": ("MIMO_API_KEY", "mimo-v2.6-pro", 64000),
     "qwen": ("QWEN_API_KEY", "qwen3.8-max", 64000),

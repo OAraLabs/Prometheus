@@ -40,7 +40,7 @@
         }
       ],
       "docs_url": "https://platform.kimi.ai/",
-      "default_model": "kimi-k2.6",
+      "default_model": "kimi-k3.2-flash",
       "plans": [
         {
           "id": "payg",

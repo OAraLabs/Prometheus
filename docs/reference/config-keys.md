@@ -223,7 +223,7 @@ none either — the key is documented so its absence is visible.
 | `slash_commands.kimi` | *(section)* |
 | `slash_commands.kimi.provider` | `kimi` |
 | `slash_commands.kimi.api_key_env` | `MOONSHOT_API_KEY` |
-| `slash_commands.kimi.model` | `kimi-k2.6` |
+| `slash_commands.kimi.model` | `kimi-k3.2-flash` |
 | `slash_commands.glm` | *(section)* |
 | `slash_commands.glm.provider` | `glm` |
 | `slash_commands.glm.api_key_env` | `ZAI_API_KEY` |

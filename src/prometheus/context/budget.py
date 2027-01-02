@@ -48,7 +48,12 @@ FALLBACK_SOURCES = ("cloud_default", "config", "unknown")
 KNOWN_CLOUD_WINDOWS: dict[str, int] = {
     "grok-4.7": 500_000,  # docs.x.ai model page, read 2026-12-02
     "grok-4.5": 500_000,
-    "kimi-k2.6": 262_144,
+    # "All K3 series models support a 1,048,576-token context window" (platform.kimi.ai pricing, read 2027-01-01).
+    "kimi-k3.2-flash": 1_048_576,
+    "kimi-k3.1-pro": 1_048_576,
+    "kimi-k3.1-pro-highspeed": 1_048_576,
+    "kimi-k3": 1_048_576,
+    "kimi-k2.6": 262_144,  # retiring
 }
 
 _warned_cloud_default: set[str] = set()

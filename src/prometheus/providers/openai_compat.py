@@ -22,6 +22,7 @@ from uuid import uuid4
 import httpx
 
 from prometheus.engine.usage import UsageSnapshot
+from prometheus.providers import kimi_models
 from prometheus.providers.retry import stream_with_retry
 from prometheus.providers.thinking import STEPS, ThinkingOff, off_fields, refusal_kind
 from prometheus.providers.base import (
@@ -44,6 +45,21 @@ from prometheus.providers.stub import (
 from prometheus.providers.stream_errors import raise_stream_error
 
 log = logging.getLogger(__name__)
+
+
+class GoneModelError(httpx.HTTPStatusError):
+    """The service refused the model because it retired it, or closed it to this account.
+
+    Still an ``HTTPStatusError`` with the real request and response, so the status, the body and every classifier keep
+    working; only the sentence changes, from the bare "Client error '404 Not Found' for url ..." to what to do, and
+    that sentence is what a chat shows (the gateways print ``str(exc)``). ``replacement_hint`` is the same advice for
+    ``api.turn_errors``.
+    """
+
+    def __init__(self, message: str, *, request: httpx.Request, response: httpx.Response) -> None:
+        super().__init__(message, request=request, response=response)
+        self.replacement_hint = message
+
 
 # A base URL whose final path segment is a version tag (/v1, /v4, /v1beta …)
 # already names the API root — appending another /v1 would 404. Matches the
@@ -424,6 +440,10 @@ class OpenAICompatProvider(ModelProvider):
             )
 
         payload.update(extra or {})
+        # Moonshot's K3 models refuse a temperature, the other fixed sampling fields and any way of turning thinking
+        # off (providers/kimi_models.py). Nothing sends them one today; this keeps it so, whatever asks.
+        if refused := kimi_models.drop_refused_fields(payload):
+            log.debug("left out of a request to %s, which refuses them: %s", payload["model"], ", ".join(refused))
 
         # Build URL — version-suffixed bases (/v1, /v4, /v1beta) already name
         # the API root; everything else gets the /v1 prefix.
@@ -502,6 +522,10 @@ class OpenAICompatProvider(ModelProvider):
                         _body_preview,
                         _quota_headers(response) or "(none present)",
                     )
+                    if kimi_models.is_moonshot(self.provider_name, self._base_url) and \
+                            kimi_models.refuses_a_gone_model(payload["model"], response.status_code, response.text):
+                        raise GoneModelError(kimi_models.replacement_text(payload["model"]),
+                                             request=response.request, response=response)
                 response.raise_for_status()
 
                 async for line in response.aiter_lines():

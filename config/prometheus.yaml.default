@@ -200,7 +200,7 @@ context:
   # generous one: over-budgeting cloud fails LOUD (a 400 naming the real
   # limit) while under-budgeting fails SILENT (early compaction quietly
   # summarising context that did not need it).
-  # A model whose window its vendor documents (grok-4.7, kimi-k2.6:
+  # A model whose window its vendor documents (grok-4.7, kimi-k3.2-flash:
   # context/budget.py KNOWN_CLOUD_WINDOWS) is budgeted at that window instead,
   # never above this value. Any other model on this default is named in one
   # WARNING, and /api/status says `fallback: true`.
@@ -996,7 +996,8 @@ slash_commands:
   kimi:
     provider: kimi
     api_key_env: MOONSHOT_API_KEY
-    model: kimi-k2.6
+    model: kimi-k3.2-flash     # flagship: kimi-k3.1-pro. kimi-k2.6 is closed to
+                               # accounts made since 2026-11-01 and retiring
   glm:
     provider: glm
     api_key_env: ZAI_API_KEY

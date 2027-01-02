@@ -1555,6 +1555,15 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             logger.warning("%s", _retired)
     except Exception:
         logger.debug("retired-key check failed", exc_info=True)
+    # A Kimi model Moonshot retired or is retiring, still saved in the config: said at start, and again by the chat
+    # that uses it if Moonshot refuses it (providers/kimi_models.py).
+    try:
+        from prometheus.providers.kimi_models import config_warnings as _kimi_warnings
+
+        for _gone in _kimi_warnings(config):
+            logger.warning("%s", _gone)
+    except Exception:
+        logger.debug("retired Kimi model check failed", exc_info=True)
 
     # Agent profile state (selector survey 2026-08-11 → wired). ONE holder
     # every surface shares: profiles.default seeds it, /profile and Beacon's
