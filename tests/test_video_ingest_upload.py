@@ -185,7 +185,11 @@ def test_local_stt_loopback_guard_and_response_parse(tmp_path: Path) -> None:
     with patch("httpx.Client", return_value=fake_client) as client_cls:
         result = _transcribe_via_local_stt(wav, "http://127.0.0.1:8015/v1")
 
-    client_cls.assert_called_once_with(timeout=120.0, follow_redirects=False, trust_env=False)
+    from prometheus.user_agent import user_agent
+
+    client_cls.assert_called_once_with(
+        timeout=120.0, follow_redirects=False, trust_env=False, headers={"User-Agent": user_agent()}
+    )
     posted_url = fake_client.post.call_args.args[0]
     assert posted_url == "http://127.0.0.1:8015/v1/audio/transcriptions"
     assert result is not None

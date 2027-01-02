@@ -17,6 +17,7 @@ from pathlib import Path
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.config.paths import get_config_dir
 
 log = logging.getLogger(__name__)
@@ -606,7 +607,7 @@ class AnatomyScanner:
 
     async def _detect_model_llama_cpp(self, state: AnatomyState) -> None:
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=self._llama_headers) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(self._llama_headers)) as client:
                 resp = await client.get(f"{self._llama_url}/v1/models")
                 resp.raise_for_status()
                 body = resp.json()
@@ -670,7 +671,7 @@ class AnatomyScanner:
 
     async def _detect_model_ollama(self, state: AnatomyState) -> None:
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent()) as client:
                 resp = await client.get(f"{self._ollama_url}/api/tags")
                 resp.raise_for_status()
                 models = resp.json().get("models", [])

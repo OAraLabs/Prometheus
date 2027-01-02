@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.engine.messages import (
     ConversationMessage,
     ImageBlock,
@@ -410,8 +411,10 @@ class StubProvider(ModelProvider):
         input_tokens = 0
         output_tokens = 0
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            async with client.stream("POST", url, json=payload) as response:
+        async with httpx.AsyncClient(timeout=self._timeout, headers=with_user_agent()) as client:
+            from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
+            async with client.stream("POST", url, json=payload, **openrouter_attribution_kwargs(url)) as response:
                 if response.status_code >= 400:
                     await response.aread()
                     log.error("HTTP %d from %s: %s",

@@ -55,6 +55,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.infra.voice_remote import RemoteVoice, probe_urls
 from prometheus.speech import backends
 
@@ -129,7 +130,7 @@ class _Health:
 
 def _client(timeout: httpx.Timeout) -> httpx.AsyncClient:
     # trust_env=False: a proxy variable must never carry the key off the box's loopback or mesh address.
-    return httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False)
+    return httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False, headers=with_user_agent())
 
 
 def _printable(text: str) -> str:

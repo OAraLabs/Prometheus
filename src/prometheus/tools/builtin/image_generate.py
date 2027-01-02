@@ -50,6 +50,7 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, Field
 
+from prometheus.user_agent import user_agent, with_user_agent
 from prometheus.security import safe_fs
 from prometheus.security.path_guard import assert_path_under_roots
 from prometheus.permissions.path_schema import PATH_FIELD_WRITE
@@ -384,7 +385,7 @@ async def _comfyui_reachable(cfg: dict[str, Any]) -> bool:
         "base_url", "http://127.0.0.1:8188",
     )
     try:
-        async with httpx.AsyncClient(timeout=_COMFYUI_PROBE_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_COMFYUI_PROBE_TIMEOUT, headers=with_user_agent()) as client:
             r = await client.get(f"{base.rstrip('/')}/system_stats")
             return r.status_code == 200
     except Exception as exc:
@@ -410,9 +411,9 @@ async def _generate_via_pollinations(
     try:
         async with httpx.AsyncClient(
             follow_redirects=True, timeout=_POLLINATIONS_TIMEOUT,
-        ) as client:
+        headers=with_user_agent()) as client:
             response = await client.get(
-                url, headers={"User-Agent": "Prometheus/0.1"},
+                url, headers={"User-Agent": user_agent()},
             )
             response.raise_for_status()
     except httpx.TimeoutException:
@@ -583,7 +584,7 @@ async def _generate_via_comfyui(
     payload = {"prompt": workflow, "client_id": client_id}
 
     try:
-        async with httpx.AsyncClient(timeout=_COMFYUI_TOTAL_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_COMFYUI_TOTAL_TIMEOUT, headers=with_user_agent()) as client:
             r = await client.post(f"{base}/prompt", json=payload)
             r.raise_for_status()
             prompt_id = r.json().get("prompt_id")
@@ -834,7 +835,7 @@ async def _generate_via_dashscope(
         payload["parameters"]["seed"] = arguments.seed
 
     try:
-        async with httpx.AsyncClient(timeout=_DASHSCOPE_HTTP_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_DASHSCOPE_HTTP_TIMEOUT, headers=with_user_agent()) as client:
             r = await client.post(
                 f"{base}/services/aigc/image-generation/generation",
                 json=payload,

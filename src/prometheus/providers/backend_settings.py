@@ -48,6 +48,7 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
+from prometheus.user_agent import user_agent
 from prometheus.config.env_file import (
     env_value_problem,
     parse_env_file,
@@ -766,12 +767,15 @@ class _PinnedRequester:
             headers: dict[str, str] = {
                 "Host": host_hdr,
                 "Accept": "application/json",
-                "User-Agent": "Prometheus-backend-check",
+                "User-Agent": user_agent(),
             }
             if self._api_key:
                 headers["Authorization"] = f"Bearer {self._api_key}"
             if payload is not None:
                 headers["Content-Type"] = "application/json"
+            from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+            headers = with_openrouter_attribution(self.base_url, headers)
             conn.request("POST" if payload is not None else "GET", self._full_path(probe_path), body=payload, headers=headers)
             resp = conn.getresponse()
             raw = resp.read(local_probe.MAX_ANSWER_BYTES + 1)

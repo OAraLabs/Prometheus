@@ -25,8 +25,10 @@ from typing import Any
 import httpx
 import yaml
 
+from prometheus.user_agent import with_user_agent
 from prometheus.config.paths import get_config_dir, get_wiki_root
 from prometheus.providers.anthropic_models import CLAUDE_SETUP_DEFAULT
+from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 from prometheus.providers.registry import CLOUD_DEFAULTS, ProviderRegistry, provider_base_url
 from prometheus.web.bind import FRESH_INSTALL_BIND
 
@@ -526,7 +528,7 @@ class SetupWizard:
         """Test connection to provider. Returns model name or None on failure."""
         # Try /v1/models (works for llama.cpp and Ollama OpenAI-compat)
         try:
-            resp = httpx.get(f"{url}/v1/models", timeout=10.0)
+            resp = httpx.get(f"{url}/v1/models", timeout=10.0, headers=with_user_agent())
             resp.raise_for_status()
             models = resp.json().get("data", [])
             if models:
@@ -538,7 +540,7 @@ class SetupWizard:
         # Try Ollama /api/tags
         if self._provider == "ollama":
             try:
-                resp = httpx.get(f"{url}/api/tags", timeout=10.0)
+                resp = httpx.get(f"{url}/api/tags", timeout=10.0, headers=with_user_agent())
                 resp.raise_for_status()
                 models = resp.json().get("models", [])
                 if models:
@@ -1124,7 +1126,7 @@ Run this wizard again after you're ready:
                     "max_tokens": 32,
                     "messages": [{"role": "user", "content": "What is 2+2? Reply with just the number."}],
                 }
-                resp = httpx.post(url, json=payload, headers=headers, timeout=60.0)
+                resp = httpx.post(url, json=payload, headers=with_user_agent(headers), timeout=60.0)
                 resp.raise_for_status()
                 elapsed = time.monotonic() - t0
                 data = resp.json()
@@ -1144,7 +1146,8 @@ Run this wizard again after you're ready:
                 else:
                     url = f"{base}/v1/chat/completions"
                 headers["Authorization"] = f"Bearer {api_key}"
-                resp = httpx.post(url, json=payload, headers=headers, timeout=60.0)
+                headers = with_openrouter_attribution(url, headers)
+                resp = httpx.post(url, json=payload, headers=with_user_agent(headers), timeout=60.0)
                 resp.raise_for_status()
                 elapsed = time.monotonic() - t0
                 data = resp.json()
@@ -1153,7 +1156,7 @@ Run this wizard again after you're ready:
             else:
                 # Local provider
                 url = f"{self._base_url.rstrip('/')}/v1/chat/completions"
-                resp = httpx.post(url, json=payload, headers=headers, timeout=60.0)
+                resp = httpx.post(url, json=payload, headers=with_user_agent(with_openrouter_attribution(url, headers)), timeout=60.0)
                 resp.raise_for_status()
                 elapsed = time.monotonic() - t0
                 data = resp.json()

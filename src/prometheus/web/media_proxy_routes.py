@@ -38,6 +38,7 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from prometheus.user_agent import with_user_agent
 from prometheus.providers.credentials import credential_status
 
 logger = logging.getLogger(__name__)
@@ -771,7 +772,7 @@ def register_media_proxy_routes(
         charged_note: dict[str, Any] = {} if estimate is None else {"estimate_usd": estimate}
 
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0), transport=transport) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=15.0), transport=transport, headers=with_user_agent()) as client:
                 if chosen_provider == "xai":
                     raw, ctype, used_model, job_id = await _generate_xai(
                         client,

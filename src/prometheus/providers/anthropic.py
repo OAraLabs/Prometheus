@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.engine.cut_calls import call_target
 from prometheus.engine.messages import (
     ConversationMessage,
@@ -312,6 +313,9 @@ class AnthropicProvider(ModelProvider):
             headers["anthropic-beta"] = "prompt-caching-2024-07-31"
 
         url = f"{self._base_url}/messages" if not self._base_url.endswith("/messages") else self._base_url
+        from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+        headers = with_openrouter_attribution(url, headers)
 
         log.debug("POST %s model=%s messages=%d", url, payload["model"], len(messages))
 
@@ -325,7 +329,7 @@ class AnthropicProvider(ModelProvider):
         stop_reason: str | None = None
         served_model: str | None = None
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with httpx.AsyncClient(timeout=self._timeout, headers=with_user_agent()) as client:
             async with client.stream("POST", url, json=payload, headers=headers) as response:
                 if response.status_code >= 400:
                     await response.aread()

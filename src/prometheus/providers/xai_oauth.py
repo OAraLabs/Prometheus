@@ -36,6 +36,7 @@ from typing import Any
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.config.paths import get_config_dir
 
 log = logging.getLogger(__name__)
@@ -168,7 +169,7 @@ def get_access_token() -> str | None:
         # expires_at == 0 means "unknown" — treat as valid (xAI omitted it).
         if expires_at and time.time() >= expires_at - REFRESH_SKEW_SECONDS:
             try:
-                with httpx.Client(timeout=httpx.Timeout(30.0)) as client:
+                with httpx.Client(timeout=httpx.Timeout(30.0), headers=with_user_agent()) as client:
                     store = _refresh(store, client)
             except Exception:
                 log.warning("xai_oauth: token refresh failed; falling back", exc_info=True)
@@ -206,7 +207,7 @@ def begin_device_login() -> dict[str, Any]:
     completion via :func:`complete_device_login`. Does NOT wait for approval —
     so a REST endpoint can return the code immediately.
     """
-    with httpx.Client(timeout=httpx.Timeout(30.0), headers={"Accept": "application/json"}) as client:
+    with httpx.Client(timeout=httpx.Timeout(30.0), headers=with_user_agent({"Accept": "application/json"})) as client:
         token_endpoint = _discover_token_endpoint(client)
         dc = client.post(
             DEVICE_CODE_URL,
@@ -235,7 +236,7 @@ def complete_device_login(begin: dict[str, Any]) -> dict[str, Any]:
     denial/timeout.
     """
     token_endpoint = begin["token_endpoint"]
-    with httpx.Client(timeout=httpx.Timeout(30.0), headers={"Accept": "application/json"}) as client:
+    with httpx.Client(timeout=httpx.Timeout(30.0), headers=with_user_agent({"Accept": "application/json"})) as client:
         deadline = time.monotonic() + int(begin["expires_in"])
         cur = max(1, int(begin["interval"]))
         while time.monotonic() < deadline:

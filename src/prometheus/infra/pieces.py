@@ -39,6 +39,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.config.piece_store import Piece
 
 logger = logging.getLogger(__name__)
@@ -207,7 +208,7 @@ async def probe_voice(target: Target) -> ProbeResult:
     """Look for a voice box on *target*: its port, or each of :data:`VOICE_PORTS` on that one host."""
     ports = (target.port,) if target.port else VOICE_PORTS
     bases = [target.base(port) for port in ports]
-    async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_S, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_S, follow_redirects=False, headers=with_user_agent()) as client:
         try:
             results = await asyncio.wait_for(
                 asyncio.gather(*(_probe_port(client, base) for base in bases)), _PROBE_DEADLINE_S)

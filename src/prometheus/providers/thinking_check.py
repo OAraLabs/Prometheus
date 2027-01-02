@@ -73,11 +73,12 @@ async def in_memory(provider: Any, model: str) -> bool | None:
     kind, root = provider.thinking_server.split(" ", 1)
     path = {"ollama": "/api/ps", "lm_studio": "/api/v0/models"}.get(kind, "/v1/models")
     from prometheus.providers.backend_settings import maybe_pin_async_client
+    from prometheus.user_agent import with_user_agent
 
     bearer = getattr(provider, "_resolve_bearer", None)
     headers = {"Authorization": f"Bearer {bearer()}"} if callable(bearer) else dict(getattr(provider, "_auth", None) or {})
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=headers, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(headers), follow_redirects=False) as client:
             maybe_pin_async_client(client)
             resp = await client.get(root + path)
             resp.raise_for_status()

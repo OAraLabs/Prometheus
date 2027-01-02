@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from prometheus.user_agent import with_user_agent
 
 from prometheus.providers.thinking import STEPS, off_fields, refusal_kind
 
@@ -268,8 +269,10 @@ class PrometheusJudge:
         if self._resolved_model:
             return self._resolved_model
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.get(f"{self._base_url}/v1/models")
+            async with httpx.AsyncClient(timeout=10, headers=with_user_agent()) as client:
+                from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
+                resp = await client.get(f"{self._base_url}/v1/models", **openrouter_attribution_kwargs(self._base_url))
                 resp.raise_for_status()
                 models = resp.json().get("data", [])
                 if models:
@@ -350,12 +353,15 @@ class PrometheusJudge:
 
     async def _post(self, payload: dict[str, Any], no_thinking: bool) -> dict[str, Any]:
         """One reply. A field the server refuses is dropped and the other one tried, then neither."""
+        from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
+
         left = [self._off, *(s for s in STEPS[1:] if s != self._off)] if no_thinking else [()]
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with httpx.AsyncClient(timeout=self._timeout, headers=with_user_agent()) as client:
             for names in left:
                 resp = await client.post(
                     f"{self._base_url}/v1/chat/completions",
                     json={**payload, **off_fields(names)},
+                    **openrouter_attribution_kwargs(self._base_url),
                 )
                 try:
                     resp.raise_for_status()
@@ -377,7 +383,7 @@ class PrometheusJudge:
     async def _is_llama_cpp(self) -> bool:
         """True when the server says so, or can't be asked: then its requests stay as they are."""
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=10, headers=with_user_agent()) as client:
                 resp = await client.get(f"{self._base_url}/v1/models")
                 resp.raise_for_status()
                 return any(m.get("owned_by") == "llamacpp" for m in resp.json().get("data", []))

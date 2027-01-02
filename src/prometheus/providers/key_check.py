@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from prometheus.user_agent import with_user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -127,9 +128,11 @@ def _result(verdict: str, status: int) -> KeyCheck:
 def _check_openrouter(client: httpx.Client, key: str) -> KeyCheck:
     from prometheus.providers.registry import CLOUD_DEFAULTS
 
-    auth = {"Authorization": f"Bearer {key}"}
+    from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+    auth = with_openrouter_attribution(_OPENROUTER, {"Authorization": f"Bearer {key}"})
     # 1. Free. A refused key stops here and nothing is spent.
-    first = client.get(f"{_OPENROUTER}/key", headers=auth)
+    first = client.get(f"{_OPENROUTER}/key", headers=with_user_agent(auth))
     verdict = _verdict(first.status_code)
     if verdict != OK:
         return _result(verdict, first.status_code)
@@ -137,7 +140,7 @@ def _check_openrouter(client: httpx.Client, key: str) -> KeyCheck:
     #    account with no credit and hide exactly the failure this check is for).
     second = client.post(
         f"{_OPENROUTER}/chat/completions",
-        headers={**auth, "Content-Type": "application/json"},
+        headers=with_user_agent({**auth, "Content-Type": "application/json"}),
         json={
             "model": CLOUD_DEFAULTS["openrouter"]["model"],
             "max_tokens": 1,
@@ -148,12 +151,12 @@ def _check_openrouter(client: httpx.Client, key: str) -> KeyCheck:
 
 
 def _check_anthropic(client: httpx.Client, key: str) -> KeyCheck:
-    resp = client.get(f"{_ANTHROPIC}/models", headers={"x-api-key": key, "anthropic-version": _ANTHROPIC_VERSION})
+    resp = client.get(f"{_ANTHROPIC}/models", headers=with_user_agent({"x-api-key": key, "anthropic-version": _ANTHROPIC_VERSION}))
     return _result(_verdict(resp.status_code), resp.status_code)
 
 
 def _check_openai(client: httpx.Client, key: str) -> KeyCheck:
-    resp = client.get(f"{_OPENAI}/models", headers={"Authorization": f"Bearer {key}"})
+    resp = client.get(f"{_OPENAI}/models", headers=with_user_agent({"Authorization": f"Bearer {key}"}))
     return _result(_verdict(resp.status_code), resp.status_code)
 
 
@@ -180,7 +183,7 @@ def _check_gemini(client: httpx.Client, key: str) -> KeyCheck:
 
     # 1. Free. One model, not the catalogue. The key goes in Google's own header; it also accepts ``?key=``, which
     #    would put it in a URL. A refused key stops here and nothing is spent.
-    resp = client.get(f"{_GEMINI}/models", params={"pageSize": 1}, headers={"x-goog-api-key": key})
+    resp = client.get(f"{_GEMINI}/models", params={"pageSize": 1}, headers=with_user_agent({"x-goog-api-key": key}))
     if resp.status_code == 400 and "API_KEY_INVALID" in _gemini_error_reasons(resp):
         return _result(BAD_KEY, resp.status_code)
     verdict = _verdict(resp.status_code)
@@ -191,7 +194,7 @@ def _check_gemini(client: httpx.Client, key: str) -> KeyCheck:
     defaults = CLOUD_DEFAULTS["gemini"]
     chat = client.post(
         _chat_completions_url(defaults["base_url"]),
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        headers=with_user_agent({"Authorization": f"Bearer {key}", "Content-Type": "application/json"}),
         json={"model": defaults["model"], "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]},
     )
     if chat.status_code == 429:
@@ -203,7 +206,7 @@ def _check_gemini(client: httpx.Client, key: str) -> KeyCheck:
 
 
 def _check_xai(client: httpx.Client, key: str) -> KeyCheck:
-    resp = client.get(f"{_XAI}/models", headers={"Authorization": f"Bearer {key}"})
+    resp = client.get(f"{_XAI}/models", headers=with_user_agent({"Authorization": f"Bearer {key}"}))
     if resp.status_code == 400:
         body = _json_body(resp)
         # ``invalid-argument`` on a body-less GET that takes no parameters: the only argument is the credential. (A

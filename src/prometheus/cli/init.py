@@ -35,6 +35,7 @@ from typing import Any
 
 import yaml
 
+from prometheus.user_agent import with_user_agent
 from prometheus.config.paths import get_config_dir
 from prometheus.providers.anthropic_models import CLAUDE_SETUP_DEFAULT
 from prometheus.config.shipped_defaults import SHIPPED_MAX_TOOL_ITERATIONS
@@ -113,7 +114,7 @@ def detect_local_servers(
         url = spec["url"] + spec["models_path"]
         t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=with_user_agent()), timeout=timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
             continue

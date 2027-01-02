@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import yaml
 
+from prometheus.user_agent import with_user_agent
 from prometheus.api.turn_errors import redact_url
 from prometheus.config.paths import get_config_dir
 from prometheus.infra.anatomy import AnatomyState
@@ -596,7 +597,9 @@ class Doctor:
         from prometheus.providers.registry import local_server_headers
         try:
             # A server started with a key (llama.cpp's --api-key) answers only with it.
-            headers = local_server_headers(self.config.get("model") or {})
+            from prometheus.providers.openrouter_attribution import with_openrouter_attribution
+
+            headers = with_openrouter_attribution(url, local_server_headers(self.config.get("model") or {}))
         except ValueError as exc:
             return DiagnosticCheck(
                 name="Inference", category="connectivity", status="error",
@@ -604,7 +607,7 @@ class Doctor:
                 fix="Add the key to the env file, or clear model.api_key_env if the server takes none.",
             )
         try:
-            async with httpx.AsyncClient(timeout=5.0, headers=headers) as client:
+            async with httpx.AsyncClient(timeout=5.0, headers=with_user_agent(headers)) as client:
                 # By the exact engine: Ollama's own list, the OpenAI-shaped one for llama.cpp, LM Studio, vLLM and the
                 # rest (a base ending in /v1 is already the API root). "llama" in "ollama" used to send Ollama to
                 # llama.cpp's path, and everything else to Ollama's.

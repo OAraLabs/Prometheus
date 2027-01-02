@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from prometheus.providers.openrouter_attribution import openrouter_attribution
+from prometheus.user_agent import with_user_agent
 from prometheus.engine.agent_loop import LoopContext, run_loop
 from prometheus.engine.messages import (
     ConversationMessage,
@@ -106,7 +108,7 @@ def preflight_endpoint(config: dict) -> None:
         )
     url = models_url(base_url)
     try:
-        resp = httpx.get(url, timeout=5.0)
+        resp = httpx.get(url, timeout=5.0, headers=with_user_agent(openrouter_attribution(url)))
     except Exception as exc:  # noqa: BLE001 — any connect/timeout error refuses the run
         raise RuntimeError(
             f"gym preflight: model endpoint {url} is unreachable "

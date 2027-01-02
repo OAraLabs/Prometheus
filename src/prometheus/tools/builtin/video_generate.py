@@ -41,6 +41,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
+from prometheus.user_agent import with_user_agent
 from prometheus.security import safe_fs
 from prometheus.permissions.path_schema import PATH_FIELD_READ
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolResult
@@ -280,7 +281,7 @@ class KlingVideoTool(BaseTool):
         )
 
         try:
-            async with httpx.AsyncClient(timeout=_KLING_HTTP_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=_KLING_HTTP_TIMEOUT, headers=with_user_agent()) as client:
                 # Submit — JWT minted fresh for this request.
                 r = await client.post(
                     f"{base}/v1/videos/{kind}",
