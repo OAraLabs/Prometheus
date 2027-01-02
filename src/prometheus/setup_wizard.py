@@ -100,6 +100,7 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
     ],
     "glm": [
         ("glm-5.3", "Flagship", "$1.40/$4.40 per 1M tokens"),
+        ("glm-5.4", "Newest; always thinks", "$1.40/$4.40 per 1M tokens"),  # docs.z.ai pricing, read 2027-01-01
         ("glm-5.3-flash", "Fast + cheap", "$0.15/$0.50 per 1M tokens"),
     ],
     "mimo": [

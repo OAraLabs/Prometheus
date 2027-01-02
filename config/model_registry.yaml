@@ -210,7 +210,7 @@ models:
         requires: null
     context_sizes:
       - 1000000
-    notes: "glm-5.2 via api.z.ai/api/paas/v4 (CN mirror: open.bigmodel.cn, same shape)."
+    notes: "glm-5.3 (the /glm default) and glm-5.4 via api.z.ai/api/paas/v4 (CN mirror: open.bigmodel.cn, same shape). Neither turns thinking off (glm-5.4: thinking.type only supports enabled, docs.z.ai, read 2027-01-01), and neither is sent a thinking field."
 
   # CLOUD EXPANSION (2026-07): MiMo (Xiaomi) cloud API.
   mimo:

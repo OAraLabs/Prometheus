@@ -135,6 +135,10 @@ MODEL_OUTPUT_LIMITS: dict[str, ModelOutputLimit] = {
     # Z.ai: 128K output.
     "glm-5.3": ModelOutputLimit(16384, 128000),
     "glm-5.3-flash": ModelOutputLimit(16384, 128000),
+    # glm-5.4: 128K output (docs.z.ai/guides/llm/glm-5.4, read 2027-01-01). Its
+    # thinking can't be turned off ("thinking.type only supports enabled"), as on
+    # glm-5.3, and neither is ever sent a thinking field.
+    "glm-5.4": ModelOutputLimit(16384, 128000),
     # OpenAI: 128,000 output, reasoning tokens included.
     "gpt-5.6-luna": ModelOutputLimit(32768, 128000),
     "gpt-5.6-terra": ModelOutputLimit(32768, 128000),

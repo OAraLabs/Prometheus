@@ -125,6 +125,9 @@ PRICING: dict[str, tuple[float, float]] = {
     "kimi-k2.6": (0.95, 4.00),
     # ── Z.ai / GLM — verified 2026-09-21 from docs.z.ai/guides/overview/pricing
     "glm-5.3": (1.40, 4.40),                        # current flagship — same price as the 5.2 it replaces
+    # glm-5.4: $1.4 / $4.4, cached input $0.26 (docs.z.ai/guides/overview/pricing and /guides/llm/glm-5.4, read
+    # 2027-01-01); this table has no column for cached input.
+    "glm-5.4": (1.40, 4.40),
     "glm-5.3-flash": (0.15, 0.50),
     "glm-5.3-flashx": (0.37, 1.25),
     "glm-5.2": (1.40, 4.40),                        # superseded, still listed and still priced — kept for history

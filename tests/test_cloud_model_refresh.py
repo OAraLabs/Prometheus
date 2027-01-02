@@ -155,6 +155,7 @@ NEW_ROWS: dict[str, tuple[tuple[float, float], int | None, int | None]] = {
     "qwen4-max": ((1.50, 4.50), 131072, 1_000_000),
     "qwen3.8-flash": ((0.15, 0.47), 131072, None),
     "qwen3.7-plus": ((0.40, 1.60), None, None),        # up to a 256K prompt
+    "glm-5.4": ((1.40, 4.40), 128000, 1_000_000),
 }
 
 
@@ -209,3 +210,16 @@ def test_setup_shows_gemini_3_8_flash_at_its_2027_price():
 
     [price] = [p for m, _d, p in CLOUD_PROVIDER_MODELS["gemini"] if m == "gemini-3.8-flash"]
     assert price == "$1.50/$7.50 per 1M tokens"
+
+
+def test_glm_5_4_is_offered_second_and_on_the_coding_plan_and_the_default_stays():
+    from prometheus.providers.plans import plans_for
+    from prometheus.router.model_router import OVERRIDE_PRESETS, PRESET_MODEL_CHOICES
+    from prometheus.setup_wizard import CLOUD_PROVIDER_MODELS
+
+    assert PRESET_MODEL_CHOICES["glm"][:2] == ("glm-5.3", "glm-5.4")
+    assert OVERRIDE_PRESETS["glm"]["model"] == "glm-5.3"
+    [coding] = [p for p in plans_for("glm") if p.id == "coding-plan"]
+    # "All plans support GLM-5.4, GLM-5.3 and GLM-5.3-Flash"; the first is the plan's default.
+    assert coding.models == ("glm-5.3", "glm-5.4", "glm-5.3-flash")
+    assert [m for m, _d, _p in CLOUD_PROVIDER_MODELS["glm"]][:2] == ["glm-5.3", "glm-5.4"]

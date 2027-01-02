@@ -125,8 +125,9 @@ PROVIDER_PLANS: dict[str, tuple[Plan, ...]] = {
             endpoint="https://api.z.ai/api/coding/paas/v4",
             terms=TERMS_INTERACTIVE,
             terms_note="For the coding tools the plan supports; use elsewhere is outside its terms.",
-            # The models the Coding Plan FAQ lists as callable.
-            models=("glm-5.3", "glm-5.3-flash"),
+            # The models the Coding Plan FAQ lists as callable: "All plans support GLM-5.4, GLM-5.3 and GLM-5.3-Flash"
+            # (docs.z.ai/devpack/faq, read 2027-01-01). glm-5.3 stays first, so it stays the plan's default.
+            models=("glm-5.3", "glm-5.4", "glm-5.3-flash"),
         ),
     ),
     "kimi": (

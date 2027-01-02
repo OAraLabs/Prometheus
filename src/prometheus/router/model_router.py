@@ -445,7 +445,7 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         "gemini-helium",
     ),
     "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
-    "glm": ("glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"),
+    "glm": ("glm-5.3", "glm-5.4", "glm-5.3-flash", "glm-5.3-flashx"),
     "kimi": (
         "kimi-k2.6",
         "kimi-k3",
