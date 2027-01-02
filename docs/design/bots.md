@@ -71,6 +71,15 @@ extra_critical:
     - /srv/bots/support-concierge/secrets
 ```
 
+## News: a quiet push when a run ends
+
+`notify: news` in the manifest, or `PUT /api/bots/{id}` with `{"notify": "news"}`, and the owner's phones get one quiet push when a run of this bot ends with something in its chat and nobody was watching. The default is `none`. It needs APNs push (`push.enabled`); `bot_news_push` in the WebSocket's `server_capabilities` says the switch does something here.
+
+- **Which runs:** a routine, a trigger, a watched folder, and a run started with `POST /api/bots/{id}/run`. Not your own chat with the bot, and not work that another bot handed to it, which ends in that bot's own run.
+- **Which ends:** a reply, also one cut short by the turn limit. A run that broke off (an error, its time, its budget), or that gave up waiting for the local model, sends the push with `"failed": true`. A run that was stopped or paused, never began, or said nothing sends none. When the last thing it asked you is unanswered, you have that request's push already and get no second one.
+- **Who gets it:** owner devices that take alerts and have no open connection at that moment. Never a chat-only device. No sound, and at most one per bot and device in 30 minutes; a later run in that time sends none. The 30 minutes are kept in memory, so a restart can cost one more push.
+- **What passes through Apple:** the bot's id and the id of the chat it wrote in, so also the id of the routine, trigger or folder (`bot:news-curator:routine-morning-digest`); whether the run failed; and the node's public key, as in every push. You chose those ids. Not the bot's name, the chat's title, or any word of what was asked or said.
+
 ## Security & Isolation Invariants
 
 1. **Per-bot grants (`B-1`):** Every remembered `Grant` carries an optional `bot_id`. A bot run (`RUN_BOT_ID` or session `bot:<id>:*`) matches **only** grants scoped to that exact `bot_id`. Unscoped daemon grants (`bot_id: None`) never apply to a bot run, and one bot's grant never applies to another bot or to owner chats.

@@ -145,6 +145,7 @@ def _serialize_bot(
         "exposure": manifest.exposure,
         "memory": manifest.memory,
         "approval_mode": getattr(manifest, "approval_mode", "fail"),
+        "notify": getattr(manifest, "notify", "none"),
         "can_read_main_memory": ns.can_read_main_memory,
         "can_write_main_memory": ns.can_write_main_memory,
         "profile": manifest.profile,
@@ -268,6 +269,12 @@ def register_bots_routes(
             content["confirm_expires_in_seconds"] = getattr(exc, "expires_in_seconds", 300)
         return JSONResponse(status_code=409, content=content)
 
+    async def _push_bot_news(end: Any) -> None:
+        """A bot's run ended with something to tell (push/bot_news.py). Nothing to do while push is off."""
+        dispatcher = getattr(getattr(app.state, "ws_bridge", None), "push_dispatcher", None)
+        if dispatcher is not None:
+            await dispatcher.push_bot_news(end)
+
     def _get_runner(*, reload_manifests: bool = False) -> Any:
         from prometheus.bots import BotRunner
 
@@ -279,6 +286,7 @@ def register_bots_routes(
                 spend_ledger=ledger,
                 config_provider=config_provider,
                 app=app,
+                on_news=_push_bot_news,
             )
             app.state.bot_runner = runner
         else:

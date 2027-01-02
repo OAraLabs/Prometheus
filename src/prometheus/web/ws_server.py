@@ -1645,6 +1645,10 @@ class WebSocketBridge:
         # JobActivityAttributes Live Activities for long jobs (push/job_activity.py).
         if dispatcher is not None:
             caps.append("job_activities")
+            # A bot whose ``notify`` is ``news`` (PUT /api/bots/{id}) sends its owner's phones a quiet BOT_NEWS push
+            # when a run that nobody is watching ends (push/bot_news.py). Not listed while push is off: the switch
+            # would do nothing.
+            caps.append("bot_news_push")
         # GET /api/usage: every models[] row and billing_breakdown segment carries `provider` and `plan`, stamped
         # at call time (telemetry/cost.provider_plan_stamp). A client must not wait for them on a daemon without it.
         caps.append("usage_provider")

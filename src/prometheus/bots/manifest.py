@@ -46,6 +46,7 @@ MemoryMode = Literal["isolated", "read_main"]
 ExposureMode = Literal["internal", "internet-facing"]
 DeploymentMode = Literal["light", "heavy"]
 ApprovalMode = Literal["fail", "ask"]
+NotifyMode = Literal["none", "news"]
 
 _VALID_MEMORY_MODES = frozenset({"isolated", "read_main"})
 _VALID_EXPOSURE_MODES = frozenset({"internal", "internet-facing"})
@@ -85,6 +86,7 @@ KNOWN_MANIFEST_KEYS: frozenset[str] = frozenset({
     "exposure",
     "memory",
     "approval_mode",
+    "notify",
     "enabled",
     "group",
     "tags",
@@ -397,6 +399,9 @@ class BotManifest:
     exposure: ExposureMode = "internal"
     deployment: DeploymentMode = "light"
     approval_mode: ApprovalMode = "fail"
+    #: ``news``: a run that ends while nobody is watching sends the owner's phones one quiet push that says which bot
+    #: and which chat, and nothing of what was said (push/bot_news.py). ``none``, the default, sends nothing.
+    notify: NotifyMode = "none"
     allowed_tools: tuple[str, ...] = ()
     mcp_tools: tuple[str, ...] = ()
     skills: tuple[str, ...] = ()
@@ -494,6 +499,7 @@ class BotManifest:
             "exposure": self.exposure,
             "memory": self.memory,
             "approval_mode": self.approval_mode,
+            "notify": self.notify,
             "can_read_main_memory": ns.can_read_main_memory,
             "can_write_main_memory": ns.can_write_main_memory,
             "workspace": str(self.workspace),
@@ -1681,6 +1687,19 @@ def _parse_delegates_to(
     return tuple(out)
 
 
+def _parse_notify(raw: Any) -> NotifyMode:
+    """``news`` or ``none`` (the default). YAML reads a bare ``off`` or ``no`` as false, so false is ``none`` too; true
+    is refused, because it does not say what to send."""
+    if raw is None or raw is False:
+        return "none"
+    clean = raw.strip() if isinstance(raw, str) else raw
+    if clean == "news":
+        return "news"
+    if clean in ("none", "off"):
+        return "none"
+    raise BotManifestError(f"notify must be one of ['news', 'none'], got {raw!r}")
+
+
 def _parse_group(raw: Any) -> str | None:
     if raw is None:
         return None
@@ -1918,6 +1937,8 @@ def serialize_manifest_yaml(manifest: BotManifest) -> str:
         "exposure": manifest.exposure,
         "memory": manifest.memory,
         **({"approval_mode": manifest.approval_mode} if manifest.approval_mode != "fail" else {}),
+        # Written only when on: an older Prometheus refuses a manifest with a key it does not know.
+        **({"notify": manifest.notify} if manifest.notify != "none" else {}),
         "enabled": manifest.enabled,
         "model": model_dict,
         "limits": {
@@ -2131,6 +2152,8 @@ def parse_bot_manifest(
             "(unattended approval prompts are restricted to internal bots)"
         )
 
+    notify = _parse_notify(data.get("notify"))
+
     model = _parse_model(data.get("model"))
     if enforce_unattended_plan:
         check_unattended_plan_eligibility(model, config=config, env=env)
@@ -2212,6 +2235,7 @@ def parse_bot_manifest(
         exposure=exposure,
         deployment=deployment,
         approval_mode=approval_mode,
+        notify=notify,
         allowed_tools=allowed_tools,
         mcp_tools=mcp_tools,
         skills=skills,

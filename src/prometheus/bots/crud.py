@@ -293,7 +293,7 @@ def detect_power_widening(
 ) -> list[str]:
     """Return human-readable reasons if *new* widens *old*'s security posture, capabilities, or caps.
 
-    Organization-only and tightening edits (``name``, ``group``, ``tags``, disabling the bot
+    Organization-only and tightening edits (``name``, ``group``, ``tags``, ``notify``, disabling the bot
     or a routine, removing a routine, lowering spend/turn caps, narrowing ``allowed_tools``,
     or adding ``extra_critical`` entries) return ``[]``.
     """
@@ -612,6 +612,7 @@ def _merge_update_payload(existing: BotManifest, payload: Mapping[str, Any]) -> 
         "exposure": existing.exposure,
         "memory": existing.memory,
         "approval_mode": existing.approval_mode,
+        "notify": existing.notify,
         "enabled": existing.enabled,
         "group": existing.group,
         "tags": list(existing.tags),
