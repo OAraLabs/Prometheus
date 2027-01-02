@@ -204,7 +204,9 @@ def test_token_is_a_secret(hf):
     assert ENV_OVERRIDES["HF_TOKEN"] == ("providers", "huggingface", "api_key")
     assert is_secret_name("HF_TOKEN")
     assert "HF_TOKEN" not in scrubbed_env({"HF_TOKEN": KEY})
-    assert "HF_TOKEN" in provider_key_names()
+    # A worker gets it only where Hugging Face is used (tests/test_task_child_env.py has both cases).
+    assert "HF_TOKEN" not in provider_key_names(env={})
+    assert "HF_TOKEN" in provider_key_names(env={"PROMETHEUS_PROVIDER": "huggingface"})
     message = Doctor({})._check_cloud_keys().message
     assert "Hugging Face set" in message and KEY not in message
 
