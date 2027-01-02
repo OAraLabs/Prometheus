@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from prometheus.providers.base import ModelProvider
 from prometheus.providers.anthropic_models import CLAUDE_RUNTIME_DEFAULT
+from prometheus.providers.kimi_models import KIMI_DEFAULT
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +69,9 @@ CLOUD_DEFAULTS: dict[str, dict[str, Any]] = {
         # (https://api.moonshot.cn/v1) exists with SEPARATE keys — point
         # base_url there in config if your key is CN-issued.
         "base_url": "https://api.moonshot.ai/v1",
-        "model": "kimi-k2.6",
+        # kimi-k2.6 was closed to accounts made since 2026-11-01 and due to retire at the end of December 2026; the
+        # default and why it was chosen are in providers/kimi_models.py.
+        "model": KIMI_DEFAULT,
         "default_env": "MOONSHOT_API_KEY",
         "default_base_url_env": "MOONSHOT_BASE_URL",
     },

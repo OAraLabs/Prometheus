@@ -125,8 +125,15 @@ MODEL_OUTPUT_LIMITS: dict[str, ModelOutputLimit] = {
     "deepseek-flash": ModelOutputLimit(32768, 393216),
     "deepseek-v4-flash": ModelOutputLimit(32768, 393216),
     "deepseek-v4-pro": ModelOutputLimit(32768, 393216),
-    # Moonshot publishes no output maximum (32,768 when omitted); reasoning
-    # and answer must both fit.
+    # Moonshot K3: max_completion_tokens "defaults to 131072 and can be set up
+    # to 1048576"; K3 always thinks, and reasoning and answer share the cap
+    # (platform.kimi.ai, read 2027-01-01).
+    "kimi-k3.2-flash": ModelOutputLimit(32768, 1048576),
+    "kimi-k3.1-pro": ModelOutputLimit(32768, 1048576),
+    "kimi-k3.1-pro-highspeed": ModelOutputLimit(32768, 1048576),
+    "kimi-k3": ModelOutputLimit(32768, 1048576),
+    # kimi-k2.6 (retiring): no output maximum published (32,768 when omitted);
+    # reasoning and answer must both fit.
     "kimi-k2.6": ModelOutputLimit(32768, None),
     # Z.ai: 128K output.
     "glm-5.3": ModelOutputLimit(16384, 128000),

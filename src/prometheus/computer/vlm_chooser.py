@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 from prometheus.computer.chooser import Chooser, RuleChooser
+from prometheus.providers.kimi_models import drop_refused_fields
 from prometheus.computer.types import (
     CANDIDATE_ABSTAIN,
     RESERVED_CANDIDATE_IDS,
@@ -565,6 +566,8 @@ class VLMGrounderChooser:
                 {"role": "user", "content": user_prompt},
             ],
         }
+        # A Moonshot K3 model refuses any temperature (providers/kimi_models.py); every other model keeps it.
+        drop_refused_fields(payload)
 
         try:
             if self._transport is not None:
@@ -776,6 +779,7 @@ class VLMCoordinateGrounder:
                 },
             ],
         }
+        drop_refused_fields(payload)
         try:
             if self._transport is not None:
                 resp = self._transport(

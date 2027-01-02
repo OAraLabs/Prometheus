@@ -39,6 +39,16 @@ def _claude_not_offered() -> dict[str, str]:
 RETIRED.update(_claude_not_offered())
 
 
+def _kimi_not_offered() -> dict[str, str]:
+    """Moonshot's K2 models (closed to new accounts, retiring end of December 2026) and the ones already gone."""
+    from prometheus.providers.kimi_models import KIMI_RETIRED, KIMI_RETIRING
+
+    return {**{m: "retired" for m in KIMI_RETIRED}, **KIMI_RETIRING}
+
+
+RETIRED.update(_kimi_not_offered())
+
+
 def _offered_and_defaults() -> dict[str, set[str]]:
     """Every model name a user can pick or gets by default, by where it is."""
     from prometheus.cli.init import _CLOUD_FAST_PROVIDERS

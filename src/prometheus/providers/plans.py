@@ -19,7 +19,7 @@ workspace host and ``"custom"`` for an endpoint set by hand that matches no plan
 Every endpoint below was read from the provider's own documentation on 2026-11-23:
 - Alibaba Model Studio: alibabacloud.com/help/en/model-studio/base-url and …/coding-plan-faq
 - Z.ai: docs.z.ai/devpack/tool/others
-- Kimi Code: kimi.com/code/docs/en/
+- Kimi Code: kimi.com/code/docs/en/ (read again 2027-01-01 with …/kimi-code/models.html for its model list)
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from prometheus.providers.kimi_models import KIMI_CODE_CURRENT
 
 #: A plan's terms: ``"metered"`` is ordinary pay-as-you-go use with no limit on what calls it; ``"interactive"`` is a
 #: subscription its provider limits to a person working in a coding tool or agent, not unattended or backend use.
@@ -146,9 +148,11 @@ PROVIDER_PLANS: dict[str, tuple[Plan, ...]] = {
             terms_note=(
                 "A membership for programming tools; for your own product or unattended work, use pay as you go."
             ),
-            # The ids the Kimi Code docs list for both protocols, minus k3.1-pro (it rejects requests with thinking
-            # off, which this daemon sends for side calls).
-            models=("kimi-for-coding", "kimi-for-coding-highspeed", "k3", "k3-256k"),
+            # The ids the Kimi Code docs list that are not retiring (kimi.com/code/docs/en/kimi-code/models.html, read
+            # 2027-01-01). k3.1-pro refuses a request with thinking off, and none reaches it: side calls to a cloud
+            # are sent no thinking fields, and providers/kimi_models.py takes any out. kimi-for-coding and its
+            # highspeed retire on 2027-01-12; k3 and k3-256k are "retiring soon". A saved one is kept.
+            models=KIMI_CODE_CURRENT,
         ),
     ),
 }

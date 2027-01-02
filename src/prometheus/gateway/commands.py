@@ -2410,9 +2410,15 @@ def cmd_provider_override(
         f"Others: {', '.join(others)}  (e.g. {prefix}{preset_name} {others[0]})\n"
         if others else ""
     )
+    # A saved model its provider retired or is retiring: said now, not only when the next message fails.
+    from prometheus.providers.kimi_models import saved_model_note
+
+    gone_note = saved_model_note(preset.get("model")) if preset.get("provider") == "kimi" else ""
+    gone_line = f"{gone_note}\n" if gone_note else ""
     return (
         f"Switched to {display}.\n"
         f"Model: {preset.get('model', '?')}\n"
+        f"{gone_line}"
         f"{auth_line}"
         f"{others_line}"
         f"Use {prefix}local to return to primary, {prefix}route to check.",

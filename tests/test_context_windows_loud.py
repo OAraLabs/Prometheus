@@ -87,9 +87,18 @@ def fresh_warnings(monkeypatch):
 
 @pytest.mark.parametrize("model,window", sorted(KNOWN_CLOUD_WINDOWS.items()))
 def test_a_known_cloud_model_is_budgeted_at_its_documented_window(model, window, fresh_warnings, caplog):
+    """Never above cloud_default_limit, though: Kimi K3's 1,048,576 is budgeted at the default 1,000,000."""
+    from prometheus.context.compactor import DEFAULT_CLOUD_LIMIT
+
     with caplog.at_level(logging.WARNING):
-        assert resolve_effective_limit({}, model=model, local_model=SERVED) == (window, "known")
+        assert resolve_effective_limit({}, model=model, local_model=SERVED) == (
+            min(window, DEFAULT_CLOUD_LIMIT), "known")
     assert not caplog.records
+
+
+def test_kimi_k3_gets_its_whole_window_when_the_cloud_default_is_raised():
+    ctx = {"cloud_default_limit": 2_000_000}
+    assert resolve_effective_limit(ctx, model="kimi-k3.2-flash", local_model=SERVED) == (1_048_576, "known")
 
 
 def test_a_known_window_never_exceeds_a_lowered_cloud_default():

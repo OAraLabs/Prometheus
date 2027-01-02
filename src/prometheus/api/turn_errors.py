@@ -62,6 +62,7 @@ _HOST_PROVIDERS = {
     "api.x.ai": "xai",
     "generativelanguage.googleapis.com": "gemini",
     "api.deepseek.com": "deepseek",
+    "api.moonshot.ai": "kimi",
     "api.moonshot.cn": "kimi",
     "open.bigmodel.cn": "glm",
     "api.z.ai": "glm",
@@ -457,6 +458,11 @@ def classify_turn_error(exc: BaseException) -> dict[str, Any]:
             }
             if kind == KIND_CONTEXT_OVERFLOW and overflow is not None:
                 out.update(overflow)
+            # A model the service retired (providers.openai_compat.GoneModelError): the provider's words stay the
+            # message, and the hint says which model to use instead and where to set it.
+            replacement = getattr(exc, "replacement_hint", None)
+            if isinstance(replacement, str) and replacement:
+                out["hint"] = _redact(replacement)
             return out
 
         if names & {"TimeoutException", "ReadTimeout", "ConnectTimeout",

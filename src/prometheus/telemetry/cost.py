@@ -105,8 +105,17 @@ PRICING: dict[str, tuple[float, float]] = {
     "deepseek-flash": (0.30, 1.20),                 # current name
     "deepseek-v4-flash": (0.30, 1.20),              # legacy alias, still accepted upstream — must price identically
     "deepseek-v4-pro": (1.32, 3.96),                # reasoning flagship
-    # ── Moonshot / Kimi — 2026-07 research, not re-verified in #533
+    # ── Moonshot / Kimi — verified 2027-01-01 from platform.kimi.ai/docs/pricing/chat (uncached input). K3 cache
+    #    writes are billed on top by TTL and cached input is far cheaper (K3.2 Flash: $0.006); this table has no
+    #    column for either.
+    "kimi-k3.2-flash": (0.30, 1.20),                # the /kimi default
+    "kimi-k3.1-pro": (2.00, 10.00),
+    "kimi-k3.1-pro-highspeed": (4.00, 20.00),
+    "kimi-k3": (3.00, 15.00),                       # previous generation
+    # K2: closed to accounts made since 2026-11-01, due to retire at the end of December 2026; kept for history.
     "kimi-k2.6": (0.95, 4.00),
+    "kimi-k2.7-code": (0.95, 4.00),
+    "kimi-k2.7-code-highspeed": (1.90, 8.00),
     # ── Z.ai / GLM — verified 2026-09-21 from docs.z.ai/guides/overview/pricing
     "glm-5.3": (1.40, 4.40),                        # current flagship — same price as the 5.2 it replaces
     "glm-5.3-flash": (0.15, 0.50),

@@ -314,16 +314,17 @@ def test_a_saved_plan_takes_effect_without_a_restart():
 
     # The built provider is dropped; the next turn builds against the plan, its key and its model.
     assert entry.provider is None
-    assert entry.provider_config["model"] == "kimi-for-coding"
+    assert entry.provider_config["model"] == "k3.2-flash"
     rebuilt = ProviderRegistry.create(entry.provider_config)
     assert rebuilt._base_url == "https://api.kimi.ai/coding/v1"
     assert rebuilt._api_key == KIMI_KEY
 
     # A new choice resolves the same way, and the picker offers the plan's models.
     assert ProviderRegistry.create(resolve_model_target("kimi", {}))._base_url == "https://api.kimi.ai/coding/v1"
-    assert resolve_model_choices("kimi", {})[0] == "kimi-for-coding"
+    assert resolve_model_choices("kimi", {})[0] == "k3.2-flash"
     models = {m["key"] for m in c.get("/api/models").json()["models"]}
-    assert "kimi:kimi-for-coding-highspeed" in models
+    assert {"kimi:k3.1-pro", "kimi:k3.1-pro-highspeed"} <= models
+    assert not any(k in models for k in ("kimi:kimi-for-coding", "kimi:kimi-for-coding-highspeed", "kimi:k3"))
     assert not any(k.startswith("kimi:kimi-k2.6") for k in models)
 
 

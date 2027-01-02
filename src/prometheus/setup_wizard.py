@@ -27,6 +27,7 @@ import yaml
 
 from prometheus.config.paths import get_config_dir, get_wiki_root
 from prometheus.providers.anthropic_models import CLAUDE_SETUP_DEFAULT
+from prometheus.providers.kimi_models import KIMI_FLASH, KIMI_PRO
 from prometheus.providers.registry import CLOUD_DEFAULTS, ProviderRegistry, provider_base_url
 from prometheus.web.bind import FRESH_INSTALL_BIND
 
@@ -91,8 +92,11 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
         ("deepseek-flash", "Fast + cheap", "$0.30/$1.20 per 1M tokens"),
         ("deepseek-v4-pro", "Reasoning flagship", "$1.32/$3.96 per 1M tokens"),
     ],
+    # Moonshot's pricing page, read 2027-01-01 (uncached input / output). kimi-k2.6 is closed to accounts made since
+    # 2026-11-01 and was due to retire at the end of December 2026.
     "kimi": [
-        ("kimi-k2.6", "Flagship", "$0.95/$4 per 1M tokens"),
+        (KIMI_FLASH, "Fast + cheap", "$0.30/$1.20 per 1M tokens"),
+        (KIMI_PRO, "Flagship", "$2/$10 per 1M tokens"),
     ],
     "glm": [
         ("glm-5.3", "Flagship", "$1.40/$4.40 per 1M tokens"),
@@ -137,7 +141,7 @@ PROVIDER_EFFECTIVE_LIMITS: dict[str, int] = {
     "xai": 64000,
     "anthropic": 100000,
     # CLOUD EXPANSION (2026-07): all four advertise huge windows (deepseek/
-    # glm/mimo ~1M, kimi 256K) — the conservative 64000 default keeps
+    # glm/mimo ~1M, kimi K3 1M) — the conservative 64000 default keeps
     # request cost sane; raise context.effective_limit deliberately.
     "deepseek": 64000,
     "kimi": 64000,
@@ -344,7 +348,7 @@ class SetupWizard:
                 "Cloud — Google Gemini (Flash, Pro)",
                 "Cloud — xAI (Grok)",
                 "Cloud — DeepSeek (Flash, V4 Pro)",
-                "Cloud — Kimi / Moonshot (K2.6)",
+                "Cloud — Kimi / Moonshot (K3.2 Flash, K3.1 Pro)",
                 "Cloud — GLM / Z.ai (GLM-5.3)",
                 "Cloud — MiMo / Xiaomi (V2.5 Pro)",
                 "Cloud — Qwen / Alibaba (3.8 Max, 3.8 Flash)",
