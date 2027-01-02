@@ -23,7 +23,12 @@ sent before.
 * A turn that answers a message which arrived mid-turn is shown that message after the rows that landed below it
   (a *placement*), so the conversation the model reads ends on the question it is answering. The web bridge
   computes the placement when the turn starts and keeps it for the session, so later turns read the same order.
-* Nothing is added to any message. A note on the newest message ("reply to what it asks; earlier turns are
+* After a turn the person STOPPED, the request says so in one short line (:data:`STOP_MARK`), right after the last
+  row that turn left: the first line of the person's next message, in the request's copy only (never stored).
+  Without it the model reads a task cut off mid-work, and on a real local 9B it went back to the stopped task
+  after a send-on in 3 runs of 7. It goes inside the person's message rather than in a message of its own so the
+  roles still alternate: some local chat templates (Gemma's) refuse two user turns in a row.
+* Nothing else is added. A note on the newest message ("reply to what it asks; earlier turns are
   background") was tried and measured on a real local 9B (2027-01-01): it did not help a question answered after
   Stop or after a running turn, and with it a short question after unfinished work went back to the old task in
   3 runs of 11, against none of 6 without it. The order alone is the change.
@@ -52,6 +57,12 @@ class TurnView:
     own: tuple[Any, ...] = ()
     hidden: Callable[[], Iterable[Any]] = field(default=lambda: ())
     placements: Sequence[tuple[Any, Any]] = ()
+    #: The last row each turn the person stopped left in the chat, oldest first (kept by the web bridge).
+    stops: Sequence[Any] = ()
+
+
+#: What a local model reads right after the rows of a turn the person stopped.
+STOP_MARK = "[The person stopped this task here.]"
 
 
 #: Set by the web bridge around ``run_loop`` for the turn it runs. None elsewhere (Telegram, the CLI, cron): those
@@ -110,6 +121,45 @@ def request_view(messages: list[Any], view: TurnView) -> list[Any]:
     if len(out) == len(messages) and all(a is b for a, b in zip(out, messages)):
         return messages
     return out
+
+
+def with_stop_marks(messages: list[Any], stops: Sequence[Any]) -> list[Any]:
+    """*messages* with :data:`STOP_MARK` as the first line of the owner's message after each row in *stops*.
+
+    Rows are found by identity. The message that carries the line is a copy; the stored one is never changed.
+    When what follows a stop row is not the owner's own message (a member's, a scheduled prompt, a tool result, or
+    nothing yet), nothing is added there: a message of its own would put two user turns in a row, and a member's
+    message would seem to say it. Returns *messages* itself when nothing is added.
+    """
+    if not stops:
+        return messages
+    stop_ids = {id(m) for m in stops}
+    marks = [i + 1 for i, m in enumerate(messages[:-1])
+             if id(m) in stop_ids and _is_owner_message(messages[i + 1])]
+    if not marks:
+        return messages
+    from prometheus.engine.messages import TextBlock
+
+    out = list(messages)
+    for i in marks:
+        m = out[i]
+        content = list(m.content)
+        # Its first text block gets the line and a blank line on top (the wire joins a message's text blocks with
+        # a space, so a block of its own would run the line into the person's words).
+        at = next(j for j, b in enumerate(content) if isinstance(b, TextBlock))
+        content[at] = content[at].model_copy(update={"text": f"{STOP_MARK}\n\n{content[at].text}"})
+        out[i] = m.model_copy(update={"content": content})
+    return out
+
+
+def _is_owner_message(message: Any) -> bool:
+    return is_person_message(message) and getattr(message, "provenance", "user") == "user"
+
+
+def stop_row(messages: Sequence[Any], hidden: Iterable[Any]) -> Any:
+    """The last row a stopped turn left: the last message that is not one waiting for a later turn, or None."""
+    hidden_ids = {id(m) for m in hidden}
+    return next((m for m in reversed(messages) if id(m) not in hidden_ids), None)
 
 
 def placement_for(messages: Sequence[Any], own: Sequence[Any], hidden: Iterable[Any]) -> list[tuple[Any, Any]]:

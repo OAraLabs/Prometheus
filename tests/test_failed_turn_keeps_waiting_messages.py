@@ -32,6 +32,7 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
+from prometheus.engine import newest_first
 from prometheus.engine.agent_loop import LoopContext
 from prometheus.engine.messages import ConversationMessage, TextBlock, ToolUseBlock
 from prometheus.engine.session import SessionManager
@@ -345,8 +346,10 @@ async def test_a_stopped_answer_kept_before_a_waiting_message_leaves_it_read_las
     await _until(lambda: len(model.requests) == 2 and _idles(frames, sid) >= 3)
     request = model.requests[-1]
     # The held message is the last message the model reads, on either route, and the words already shown are
-    # right before it, as the person saw them; the request never ends on the stopped answer.
-    assert _texts(request.messages)[-2:] == [PARTIAL, sent[0]]
+    # right before it, as the person saw them; the request never ends on the stopped answer. A local model also
+    # reads the stop line on top of that message; the chat itself never holds it.
+    stop_line = f"{newest_first.STOP_MARK}\n\n" if local else ""
+    assert _texts(request.messages)[-2:] == [PARTIAL, stop_line + sent[0]]
     assert _texts(mgr.get(sid).messages) == [FIRST, PARTIAL, sent[0], "answer 2"]
 
 
