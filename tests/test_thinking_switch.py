@@ -225,7 +225,10 @@ async def test_a_cloud_request_does_not_change(start: Any, name: str, monkeypatc
     config = {"provider": name, "base_url": f"{engine.url}/v1", "model": "m", "api_key_env": "SOME_KEY"}
     await ask(ProviderRegistry.create(config))
     await ask(ProviderRegistry.create({**config, "thinking": "off"}), **SIDE)
-    assert engine.asked[0] == engine.asked[1]
+    chat, side = engine.asked
+    assert {k: v for k, v in side.items() if k != "max_tokens"} == {k: v for k, v in chat.items() if k != "max_tokens"}
+    # The one difference: the chat's reply thought, so the side call gets room to (test_cloud_side_call_room.py).
+    assert (chat["max_tokens"], side["max_tokens"]) == (24, 24 + th.ROOM_TO_THINK)
 
 
 @pytest.mark.parametrize("word", [True, False, "ON", " off ", "sometimes", 3])

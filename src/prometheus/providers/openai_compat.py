@@ -15,6 +15,7 @@ import logging
 import re
 from contextlib import aclosing
 from dataclasses import replace
+from functools import partial
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -28,9 +29,11 @@ from prometheus.providers.thinking import (
     ASK_ON,
     NEVER,
     ON,
+    cloud_room_for,
     note_use,
     refusal_kind,
     room_for,
+    saw_cloud_thinking,
     saw_thinking,
     server_key,
     wanted,
@@ -353,9 +356,13 @@ class OpenAICompatProvider(ModelProvider):
         think = wanted(self.configured_thinking, request) if server and self._may_be_asked() else None
         if server:
             note_use(server, request.model or self._model)
+        attempt: Callable[[], AsyncIterator[ApiStreamEvent]] = (
+            partial(self._call_cloud, request) if not server
+            else partial(self._call_once, request) if think is None
+            else partial(self._call_asking, request, think))
 
         async for event in stream_with_retry(
-            (lambda: self._call_once(request)) if think is None else (lambda: self._call_asking(request, think)),
+            attempt,
             retryable_status=RETRYABLE_STATUS_CODES,
             label="OpenAI-compat",
             max_retries=MAX_RETRIES,
@@ -369,6 +376,20 @@ class OpenAICompatProvider(ModelProvider):
 
         local = self.provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS
         return server_key(self.provider_name, self._base_url) if local else ""
+
+    async def _call_cloud(self, request: ApiMessageRequest) -> AsyncIterator[ApiStreamEvent]:
+        """One attempt to a cloud service, sent what it always was, except that a side call to a model that thinks on
+        every call gets room to think in (``thinking.cloud_room_for``). A reply that carries thinking is noted, so the
+        model's next side call gets that room too."""
+        model = request.model or self._model
+        server = server_key(self.provider_name, self._base_url)
+        if more := cloud_room_for(self.provider_name, server, model, request):
+            request = replace(request, max_tokens=(request.max_tokens or self.route_max_tokens or 4096) + more)
+        async with aclosing(self._call_once(request)) as events:
+            async for event in events:
+                if isinstance(event, ApiMessageCompleteEvent):
+                    saw_cloud_thinking(server, model, event.message)
+                yield event
 
     def _may_be_asked(self) -> bool:
         """An ``openai_compatible`` server at a public address is a cloud service: it is sent nothing it was not sent

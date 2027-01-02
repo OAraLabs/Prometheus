@@ -213,6 +213,48 @@ def room_for(server: str, model: str, request: Any) -> int:
     return ROOM_TO_THINK if request.side_call and switch_of(server, model).result in (ALWAYS_ON, REFUSED) else 0
 
 
+# ── cloud models ─────────────────────────────────────────────────────────────
+# A cloud service is sent no field to turn thinking off, so a model there that thinks spends a side call's small limit
+# (a title asks for 24 tokens) before the answer's first word. Its side calls get ROOM_TO_THINK more, and nothing else
+# in the request changes.
+
+#: Cloud models that think on every call Prometheus makes, as their makers' own pages say (read 2027-01-01).
+#: Moonshot: K3 always thinks. Kimi Code: its K3 models refuse thinking off. Google: reasoning can't be turned off on
+#: Gemini 3 or 4, and gemini-2.5-pro is now answered by gemini-3.8-flash. Z.ai: glm-5.4 always thinks. Alibaba:
+#: qwen4-max thinks unless asked not to. OpenAI: gpt-6.2-sol refuses ``reasoning_effort: none``.
+CLOUD_THINKERS: dict[str, re.Pattern[str]] = {
+    "kimi": re.compile(r"(?:kimi-)?k3(?:[.-].*)?"),
+    "gemini": re.compile(r"gemini-(?:[34](?:\.\d+)?-.+|helium.*|2\.5-pro.*)"),
+    "glm": re.compile(r"glm-5\.4"),
+    "qwen": re.compile(r"qwen4-max"),
+    "openai": re.compile(r"gpt-6\.2-sol"),
+}
+
+#: (server, model) pairs on a cloud service whose replies have carried thinking, for the process.
+_cloud_thinks: set[tuple[str, str]] = set()
+
+
+def cloud_thinks(provider: str, server: str, model: str) -> bool:
+    """Does this cloud model think on every call: its maker says so, or one of its replies has?"""
+    pattern = CLOUD_THINKERS.get(provider)
+    return bool(pattern and pattern.fullmatch(model.strip().lower())) or (server, model) in _cloud_thinks
+
+
+def saw_cloud_thinking(server: str, model: str, message: Any) -> None:
+    """A cloud reply that carried thinking: the model's side calls get room from now on."""
+    if (server, model) in _cloud_thinks or not thought(message):
+        return
+    with _lock:
+        _cloud_thinks.add((server, model))
+    log.info("%s thinks before it answers (%s); its side calls get %d more reply tokens",
+             model or "The model", server.split(" ")[0], ROOM_TO_THINK)
+
+
+def cloud_room_for(provider: str, server: str, model: str, request: Any) -> int:
+    """More reply tokens for a side call to a cloud model that thinks on every call."""
+    return ROOM_TO_THINK if request.side_call and cloud_thinks(provider, server, model) else 0
+
+
 class Taken:
     """Which of the fields each model's server takes, learned from its refusals. One per wish, for the process."""
 
