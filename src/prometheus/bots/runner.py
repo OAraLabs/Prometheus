@@ -1305,7 +1305,7 @@ class BotRunner:
         self._last_run_by_bot[bot_id] = entry
         return dict(entry)
 
-    def _tell_news(self, bot_id: str, session_id: str, *, began_at: float | None, failed: bool) -> None:
+    def _tell_news(self, bot_id: str, session_id: str, *, failed: bool) -> None:
         """Say that a run ended with something for its owner, if the bot's switch is on. Never raises.
 
         The switch is read from the manifest as it is NOW, not as it was when the run began: switched off (or the bot
@@ -1315,10 +1315,7 @@ class BotRunner:
         try:
             if self._resolve_manifest(bot_id).notify != "news":
                 return
-            began = began_at if began_at is not None else time.time()
-            task = asyncio.ensure_future(
-                self._on_news(BotRunEnd(bot_id, session_id, began_at=began, failed=failed))
-            )
+            task = asyncio.ensure_future(self._on_news(BotRunEnd(bot_id, session_id, failed=failed)))
         except Exception:  # noqa: BLE001 - the run has ended, and how it ended stands
             log.warning("bot %s: its news could not be told", bot_id, exc_info=True)
             return
@@ -1747,7 +1744,7 @@ class BotRunner:
         }
         now_fn = (lambda: now) if now is not None else None
         soul_text = ""
-        began_at: float | None = None
+        began = False
         # Nobody is watching: not a run a person attends, and not work another bot handed over, which ends in that
         # bot's own run.
         unwatched = effective_unattended and not delegation_chain
@@ -1781,8 +1778,8 @@ class BotRunner:
             raise RuntimeError("no bot turn executor wired")
 
         async def _execute(session_id: str, effective_max_turns: int) -> BotTurnExecution:
-            nonlocal began_at
-            began_at = time.time()
+            nonlocal began
+            began = True
             if on_run_start is not None:
                 try:
                     on_run_start()
@@ -1927,15 +1924,11 @@ class BotRunner:
                     stop_reason=err_stop_reason,
                     catch_up=catch_up,
                 )
-                # A run that did not get done is news too: one that began and broke off, or gave up waiting for the
-                # local model. Not one that was stopped or paused, nor one that was refused before it began.
-                broke_off = began_at is not None and err_status in ("failed", "timed_out", "budget_exceeded", "max_turns")
-                if unwatched and (broke_off or isinstance(exc, LocalModelQueueTimeout)):
+                # A run that began and broke off is news too. Not one that was stopped or paused, nor one that never
+                # began (refused, or it gave up waiting for the local model): nothing of it is in the chat.
+                if unwatched and began and err_status in ("failed", "timed_out", "budget_exceeded", "max_turns"):
                     self._tell_news(
-                        manifest.id,
-                        manifest.session_id(session_suffix),
-                        began_at=began_at,
-                        failed=err_status != "max_turns",
+                        manifest.id, manifest.session_id(session_suffix), failed=err_status != "max_turns"
                     )
                 raise
             finally:
@@ -1972,9 +1965,7 @@ class BotRunner:
             )
             # Something in its chat. Stopping at the turn limit is not a failure, and the chat says so.
             if unwatched and execution.reply.strip():
-                self._tell_news(
-                    manifest.id, manifest.session_id(session_suffix), began_at=began_at, failed=False
-                )
+                self._tell_news(manifest.id, manifest.session_id(session_suffix), failed=False)
             return BotTurnResult(
                 run_id=run_id,
                 bot_id=manifest.id,

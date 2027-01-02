@@ -146,7 +146,7 @@ class PushDispatcher:
         self._ended: OrderedDict[str, str] = OrderedDict()
         # (device_id, session_id or "", kind) -> wall time of the last task-end alert to that device for that session.
         self._task_alerted_at: OrderedDict[tuple[str, str, str], float] = OrderedDict()
-        # When a bot's news is not pushed (push/bot_news.py).
+        # Which device was told of which bot's news, and when (push/bot_news.py).
         self._bot_news = BotNewsLog()
         # Whether a name is a registered tool (set by the launcher from the tool registry). A turn's ``detail`` is
         # a tool name only when it is one; None means nothing is: the generic word (push/job_activity.py).
@@ -164,10 +164,8 @@ class PushDispatcher:
             kind = getattr(signal, "kind", "")
             payload = getattr(signal, "payload", None) or {}
             if kind == "approval_pending":
-                self._bot_news.asked(payload)
                 await self._push_approval(payload)
             elif kind == "approval_resolved":
-                self._bot_news.answered(payload)
                 await self._push_resolved(payload)
             elif kind in _QUIET_KINDS:
                 await self._push_quiet(kind, payload)
@@ -385,14 +383,12 @@ class PushDispatcher:
         OWNER devices only, whoever the chat belongs to: a chat-only phone may not know which bots there are. Not to
         a device whose socket is open at this moment, which has heard already. A store that cannot name its owners
         sends nothing (fail closed). Sent to every target at once, so one device that never answers does not keep it
-        from the others. Never raises: a run's end does not depend on it."""
+        from the others. Not counted toward muting: bots run all night, and a network that is down until morning must
+        not leave a device muted for approval alerts. Never raises: a run's end does not depend on it."""
         try:
             body = bot_news_body(end)
             if body is None:
                 logger.warning("bot news not sent: not a bot id")
-                return
-            if self._bot_news.ended_in_a_question(end):
-                logger.info("push BOT_NEWS: none for bot %s, its owner was asked and has not answered", end.bot_id)
                 return
             owners = self._store.owner_device_ids()
             live = self._live_device_ids()
@@ -406,7 +402,8 @@ class PushDispatcher:
                 else:
                     logger.info("push BOT_NEWS → device %s: skipped (told of bot %s less than 30 minutes ago)",
                                 target.id, end.bot_id)
-            results = await asyncio.gather(*(self._deliver(t, body) for t in targets), return_exceptions=True)
+            results = await asyncio.gather(
+                *(self._deliver(t, body, may_mute=False) for t in targets), return_exceptions=True)
             for target, result in zip(targets, results):
                 if isinstance(result, Exception):
                     logger.warning("bot news to device %s failed: %s", target.id, type(result).__name__)
@@ -604,8 +601,9 @@ class PushDispatcher:
         except Exception:
             logger.warning("push accounting failed for device %s", device_id, exc_info=True)
 
-    async def _deliver(self, target: Any, body: dict) -> bool:
-        """Send one alert push; True when APNs accepted it."""
+    async def _deliver(self, target: Any, body: dict, *, may_mute: bool = True) -> bool:
+        """Send one alert push; True when APNs accepted it. With ``may_mute=False`` a failure is logged and recorded
+        but not counted toward muting the device."""
         if target.push_failures >= FAILURE_MUTE_THRESHOLD:
             return False  # muted until a success resets the count — no storm
         result = await self._sender.send(
@@ -614,10 +612,10 @@ class PushDispatcher:
             topic=target.bundle_id or None,
         )
         # The category, so the log reads "push APPROVAL → device …" rather than "push push → …".
-        self._account(target, result, str(((body.get("aps") or {}).get("category")) or "alert"))
+        self._account(target, result, str(((body.get("aps") or {}).get("category")) or "alert"), may_mute=may_mute)
         return getattr(result, "outcome", None) == "ok"
 
-    def _account(self, target: Any, result: Any, kind: str = "push") -> None:
+    def _account(self, target: Any, result: Any, kind: str = "push", *, may_mute: bool = True) -> None:
         # ONE line per send, whatever happens (#348). Before this, apns.py logged nothing at all
         # and only failures were recorded, so a successful push left no trace anywhere and
         # `push_failures == 0` meant "delivered" and "never attempted" equally. The device id is
@@ -642,6 +640,8 @@ class PushDispatcher:
                             target.id)
         else:
             self._record("record_push_attempt", target.id, getattr(result, "status", None), "failed")
+            if not may_mute:
+                return
             count = self._store.record_push_failure(target.id)
             if count == FAILURE_MUTE_THRESHOLD:
                 logger.warning("device %s muted after %d consecutive push failures",

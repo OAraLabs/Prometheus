@@ -87,7 +87,7 @@ def _all_pushes(d, sender) -> list[dict]:
     run(d.on_agent_progress("s1", {"phase": "tools", "round": 1}))
     run(d.on_chat_done("s1", {}))
     run(d.push_paused(SimpleNamespace(by="owner", since=1.0)))                 # the pause alert (#920)
-    run(d.push_bot_news(BotRunEnd("scout", "bot:scout:main", began_at=1.0)))   # a bot has news
+    run(d.push_bot_news(BotRunEnd("scout", "bot:scout:main")))                 # a bot has news
     return sender.sent
 
 

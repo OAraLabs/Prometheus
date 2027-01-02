@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 import types
 from pathlib import Path
 from typing import Any
@@ -30,7 +29,7 @@ from prometheus.config.device_store import DeviceStore
 from prometheus.engine import pause as _pause
 from prometheus.push.apns import SendResult
 from prometheus.push.bot_news import BOT_NEWS_WINDOW_SECONDS, REMEMBERED, BotRunEnd
-from prometheus.push.dispatcher import PushDispatcher
+from prometheus.push.dispatcher import FAILURE_MUTE_THRESHOLD, PushDispatcher
 
 NAME, TITLE, REPLY, PROMPT = "Community Scout", "Threads worth a look", "CANARY three new threads", "CANARY look for threads"
 CHAT = "bot:scout:routine-threads"
@@ -93,8 +92,8 @@ def world(tmp_path: Path) -> _World:
     return _World(tmp_path)
 
 
-def _end(bot: str = "scout", chat: str = CHAT, *, began_at: float = 1.0, failed: bool = False) -> BotRunEnd:
-    return BotRunEnd(bot, chat, began_at=began_at, failed=failed)
+def _end(bot: str = "scout", chat: str = CHAT, *, failed: bool = False) -> BotRunEnd:
+    return BotRunEnd(bot, chat, failed=failed)
 
 
 # ── what the push holds ──────────────────────────────────────────────────────
@@ -244,58 +243,49 @@ async def test_a_send_that_failed_counts_and_a_clock_set_back_does_not_silence_a
 async def test_what_is_remembered_is_bounded(world):
     world.opens("tablet")
     for i in range(REMEMBERED + 20):
-        await world.signal("approval_pending", bot_id=f"b{i}", request_id=f"r{i}", created_at=1.0)
         await world.push.push_bot_news(_end(bot=f"c{i}", chat=f"bot:c{i}:main"))
-    assert len(world.push._bot_news._told_at) == REMEMBERED == len(world.push._bot_news._asked)
+    assert len(world.push._bot_news._told_at) == REMEMBERED
 
 
-# ── a run that ended in a question ───────────────────────────────────────────
-
-def _news(world) -> list[dict[str, Any]]:
-    return [b for b in world.sender.bodies if b["aps"].get("category") == "BOT_NEWS"]
-
-
-async def _asks(world, *, bot="scout", at=10.0, rid="r1") -> None:
-    await world.signal("approval_pending", request_id=rid, tool_name="bash", description="ls", bot_id=bot, created_at=at,
-                       expires_at=99.0)
-
-
-@pytest.mark.parametrize("expired", [True, False])
-async def test_a_run_that_ended_in_a_question_sends_only_the_approval_push(world, expired):
-    """Asked, and nobody answered: the owner's phone has the request already."""
-    await _asks(world)
-    if expired:
-        await world.signal("approval_resolved", request_id="r1", resolution="expired")
-    world.sender.sent = [s for s in world.sender.sent if "approval_resolved" not in s["payload"]]
-    await world.push.push_bot_news(_end(began_at=5.0))
-    assert sorted(world.sender.to) == ["tok-phone", "tok-tablet"]
-    assert {b["aps"]["category"] for b in world.sender.bodies} == {"APPROVAL"}
-
-
-@pytest.mark.parametrize("resolution", ["approved", "denied", "withdrawn"])
-async def test_a_question_that_was_answered_is_over_and_the_end_is_news(world, resolution):
-    await _asks(world)
-    await world.signal("approval_resolved", request_id="r1", resolution=resolution)
-    await world.push.push_bot_news(_end(began_at=5.0))
-    assert len(_news(world)) == 2
-
-
-async def test_only_the_last_question_of_this_run_of_this_bot_counts(world):
+async def test_news_that_cannot_be_sent_never_silences_a_devices_approval_alerts(world):
+    """Bots run all night. With the network down until morning every one of these fails, and eight failures in a row mute
+    a device for everything."""
     world.opens("tablet")
-    await _asks(world, at=10.0)
-    await world.push.push_bot_news(_end(began_at=11.0))
-    assert len(_news(world)) == 1, "asked before this run began"
-    await _asks(world, bot="mail", at=20.0, rid="r2")
+    world.sender.outcomes["tok-phone"] = "failed"
+    for _ in range(FAILURE_MUTE_THRESHOLD + 2):
+        await world.push.push_bot_news(_end())
+        world.now += BOT_NEWS_WINDOW_SECONDS
+    assert len(world.sender.sent) == FAILURE_MUTE_THRESHOLD + 2
+    world.sender.outcomes.clear()
+    world.sender.sent.clear()
+    await world.signal("approval_pending", request_id="r1", tool_name="bash", description="ls", expires_at=99.0)
+    assert "tok-phone" in world.sender.to
+
+
+async def test_other_pushes_still_mute_a_device_and_a_muted_one_gets_no_news(world):
+    world.opens("tablet")
+    world.sender.outcomes["tok-phone"] = "failed"
+    for i in range(FAILURE_MUTE_THRESHOLD):
+        await world.signal("approval_pending", request_id=f"r{i}", tool_name="bash", description="ls", expires_at=99.0)
+    world.sender.outcomes.clear()
+    world.sender.sent.clear()
+    await world.push.push_bot_news(_end())
+    assert world.sender.to == []
+
+
+async def test_a_push_that_arrives_ends_a_run_of_failures_and_a_phone_that_is_gone_is_forgotten(world):
+    world.opens("tablet")
+    world.sender.outcomes["tok-phone"] = "failed"
+    for i in range(FAILURE_MUTE_THRESHOLD - 1):
+        await world.signal("approval_pending", request_id=f"r{i}", tool_name="bash", description="ls", expires_at=99.0)
+    world.sender.outcomes.clear()
+    await world.push.push_bot_news(_end())
+    failures = {t.apns_token: t.push_failures for t in world.store.push_targets()}
+    assert failures["tok-phone"] == 0
+    world.sender.outcomes["tok-phone"] = "unregistered"
     world.now += BOT_NEWS_WINDOW_SECONDS
-    await world.push.push_bot_news(_end(began_at=11.0))
-    assert len(_news(world)) == 2, "another bot's question"
-    await _asks(world, at=30.0, rid="r3")
-    await world.signal("approval_resolved", request_id="r3", resolution="expired")
-    await _asks(world, at=31.0, rid="r4")
-    await world.signal("approval_resolved", request_id="r4", resolution="approved")
-    world.now += BOT_NEWS_WINDOW_SECONDS
-    await world.push.push_bot_news(_end(began_at=11.0))
-    assert len(_news(world)) == 3, "the last one was answered"
+    await world.push.push_bot_news(_end())
+    assert "tok-phone" not in {t.apns_token for t in world.store.push_targets()}
 
 
 # ── which runs ───────────────────────────────────────────────────────────────
@@ -361,11 +351,9 @@ def _raises(exc: BaseException):
 
 async def test_a_routines_end_is_news_of_that_bot_and_that_chat(bots):
     b = bots()
-    before = time.time()
     await b.runner.run_routine("scout", "threads")
     (end,) = await b.settle()
     assert (end.bot_id, end.session_id, end.failed) == ("scout", CHAT, False)
-    assert before <= end.began_at <= time.time(), "or a question of an earlier run would count as this one's"
 
 
 @pytest.mark.parametrize("suffix", ["trigger-mail", "folder-inbox", "main"])
@@ -435,15 +423,48 @@ async def test_a_run_over_its_time_is_news_that_it_failed(bots):
     assert [e.failed for e in await b.settle()] == [True]
 
 
-async def test_a_run_that_gave_up_waiting_for_the_local_model_is_news_that_it_failed(bots):
+async def test_a_run_that_gave_up_waiting_for_the_local_model_before_it_began_is_no_news(bots, monkeypatch):
+    """The real line for the local model, with another bot's run in front. Nothing of this run is in its chat."""
+    from prometheus.bots.local_queue import LocalModelQueueTimeout
+
+    monkeypatch.setattr("prometheus.bots.runner._MIN_LOCAL_QUEUE_TIMEOUT_SECONDS", 0.0)
+    b = bots()
+    b.add("mail")
+    b.runner._config_provider = lambda: {"bots": {"local_queue_timeout_seconds": 0.2}}
+    began, done = asyncio.Event(), asyncio.Event()
+
+    async def in_front() -> BotTurnExecution:
+        began.set()
+        await done.wait()
+        return BotTurnExecution(reply=REPLY)
+
+    b.turn = in_front
+    first = asyncio.create_task(b.runner.run_turn("mail", PROMPT))
+    await asyncio.wait_for(began.wait(), 5)
+    with pytest.raises(LocalModelQueueTimeout):
+        await b.runner.run_routine("scout", "threads")
+    assert b.runner.last_run("scout")["status"] == "timed_out"
+    done.set()
+    await first
+    assert [e.bot_id for e in await b.settle()] == ["mail"]
+
+
+async def test_a_run_that_began_and_then_gave_up_giving_way_to_a_chat_is_news_that_it_failed(bots):
     from prometheus.bots.local_queue import LocalModelQueueTimeout
 
     b = bots()
+    began = asyncio.Event()
 
-    async def gives_up(task, *_a, **_kw):
-        await asyncio.sleep(0)                             # let it begin to queue, as the real one has by then
+    async def turn() -> BotTurnExecution:
+        began.set()
+        await asyncio.sleep(30)
+        return BotTurnExecution(reply=REPLY)
+
+    async def gives_up(_task, *_a, **_kw):
+        await began.wait()
         raise LocalModelQueueTimeout("waited two hours")
 
+    b.turn = turn
     b.runner._await_run = gives_up
     with pytest.raises(LocalModelQueueTimeout):
         await b.runner.run_routine("scout", "threads")
@@ -482,6 +503,9 @@ async def test_a_run_that_never_began_is_no_news(bots):
 async def test_a_run_a_person_attends_is_no_news(bots):
     b = bots()
     await b.runner.run_turn("scout", PROMPT, unattended=False)
+    b.turn = _raises(RuntimeError("no"))
+    with pytest.raises(RuntimeError):
+        await b.runner.run_turn("scout", PROMPT, unattended=False)
     assert await b.settle() == []
 
 
@@ -499,7 +523,11 @@ async def test_work_another_bot_handed_over_is_no_news_of_its_own(bots):
     """It ends in the run that handed it over, and that one tells."""
     b = bots()
     b.add("mail")
-    await b.runner.run_turn("scout", PROMPT, session_suffix="handoff-mail", delegation_chain=("mail",))
+    handed = {"session_suffix": "handoff-mail", "delegation_chain": ("mail",)}
+    await b.runner.run_turn("scout", PROMPT, **handed)
+    b.turn = _raises(RuntimeError("no"))
+    with pytest.raises(RuntimeError):
+        await b.runner.run_turn("scout", PROMPT, **handed)
     assert await b.settle() == []
 
 
@@ -525,6 +553,78 @@ async def test_a_listener_that_cannot_be_called_changes_nothing_about_the_run(bo
     b = bots()
     b.runner._on_news = lambda _end: 1 / 0
     assert (await b.runner.run_routine("scout", "threads")).reply == REPLY
+
+
+# ── a run that asks its owner something ──────────────────────────────────────
+
+def _left_on(world: _World, token: str) -> list[str]:
+    """What stands on that phone, in order: an alert adds a notification, and ``approval_resolved`` takes its own away."""
+    shown: dict[str, str] = {}
+    for sent in world.sender.sent:
+        body = sent["payload"]
+        if sent["apns_token"] != token:
+            continue
+        if "approval_resolved" in body:
+            shown.pop(body["approval_resolved"])
+        else:
+            shown[body.get("request_id") or body["aps"]["thread-id"]] = body["aps"]["category"]
+    return list(shown.values())
+
+
+@pytest.mark.parametrize(("how", "failed"), [("nobody answers", None), ("approved", None), ("denied", None), ("its time is up", True)])
+async def test_while_a_question_stands_there_is_only_its_push_and_the_end_is_news(bots, world, how, failed):
+    """The real queue, bus, runner and dispatcher. A run waits for its answer, so it cannot end with the question open:
+    until then the phone has the approval push and no other. By the end Prometheus has taken that one back, whether the
+    owner answered or the request expired, so without the news nothing at all would be left on the phone."""
+    from prometheus.permissions.checker import SecurityGate
+    from prometheus.permissions.approval_queue import ApprovalQueue
+    from prometheus.permissions.approver import OPEN, Approver
+    from prometheus.sentinel.signals import SignalBus
+
+    b = bots(approval_mode="ask")
+    bus, me = SignalBus(), Approver(kind=OPEN, id="test")
+    bus.subscribe("*", world.push.on_signal)
+    queue = ApprovalQueue(security_gate=SecurityGate(), telegram_adapter=None, default_chat_id=None,
+                          timeout_seconds=0.3 if how == "nobody answers" else 30)
+    queue.signal_bus = bus
+    while_it_stood: list[list[str]] = []
+
+    async def owner(signal: Any) -> None:
+        rid = signal.payload["request_id"]
+        while "tok-phone" not in world.sender.to:
+            await asyncio.sleep(0)
+        while_it_stood.append(_left_on(world, "tok-phone"))
+        if how == "approved":
+            assert await queue.approve(rid, by=me)
+        elif how == "denied":
+            assert await queue.deny(rid, by=me)
+
+    asked: list[Any] = []
+    bus.subscribe("approval_pending", lambda signal: _later(asked, owner(signal)))
+
+    async def turn() -> BotTurnExecution:
+        await queue.request_approval("bash", "ls")
+        return BotTurnExecution(reply=REPLY)
+
+    b.turn = turn
+    b.runner._on_news = world.push.push_bot_news
+    run = b.runner.run_turn("scout", PROMPT, session_suffix="routine-threads",
+                            timeout_seconds=0.3 if how == "its time is up" else 20)
+    if failed:
+        with pytest.raises(asyncio.TimeoutError):
+            await run
+    else:
+        await run
+    await b.settle()
+    await asyncio.gather(*asked)
+    assert while_it_stood == [["APPROVAL"]]
+    assert _left_on(world, "tok-phone") == _left_on(world, "tok-tablet") == ["BOT_NEWS"]
+    assert world.sender.bodies[-1].get("failed") is failed
+
+
+async def _later(tasks: list[Any], coro: Any) -> None:
+    """A bus waits for its listeners, and the request is only open once they are through."""
+    tasks.append(asyncio.ensure_future(coro))
 
 
 # ── the switch ───────────────────────────────────────────────────────────────
