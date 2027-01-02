@@ -104,6 +104,8 @@ def register_model_routes(app: Any, *, auth_on: Callable[[], bool]) -> None:
             entry["models"] = list(auto_spec.saved_models)
         if auto_spec.context_limit:
             entry["context_limit"] = auto_spec.context_limit
+        if auto_spec.thinking:
+            entry["thinking"] = auto_spec.thinking
         if auto_spec.api_key_env:
             entry["api_key_env"] = auto_spec.api_key_env
 
@@ -312,6 +314,10 @@ def register_model_routes(app: Any, *, auth_on: Callable[[], bool]) -> None:
             if checked.result == key_check.NO_CREDIT:
                 warnings.append(Notice(ms.KEY_NO_CREDIT, "The key works, but the account has no credit, so "
                                                          "requests will fail until credit is added."))
+            elif checked.result == key_check.UNREACHABLE and checked.detail == key_check.RATE_LIMITED_DETAIL:
+                warnings.append(Notice(ms.KEY_UNCHECKED, f"{asked.provider} accepted the key but would not run a "
+                                                         "chat for it right now (a rate limit or a quota), so it "
+                                                         "was not confirmed."))
             elif checked.result == key_check.UNREACHABLE:
                 warnings.append(Notice(ms.KEY_UNCHECKED, f"{asked.provider} could not be reached to check the "
                                                          "key, so it was not confirmed."))

@@ -2,16 +2,21 @@
 
 Handles the actual LLM calls for summarizing messages and summary nodes,
 with a circuit breaker that trips after consecutive failures to prevent
-cascading timeouts during compaction.
+cascading timeouts during compaction. An open breaker lets one call through
+again after ``_RETRY_AFTER_S``: it used to stay open until a restart, because
+nothing ever called :meth:`LCMSummarizer.reset`.
 """
 
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from prometheus.memory.lcm_types import MessagePart, SummaryNode
 from prometheus.providers.base import ApiMessageRequest, ModelProvider
+from prometheus.providers.main_model import ModelSource, model_now
 from prometheus.security.log_redaction import redact_secrets
 
 if TYPE_CHECKING:
@@ -28,7 +33,8 @@ class LCMCircuitBreakerOpen(Exception):
     """Raised when the summarization circuit breaker has tripped.
 
     This happens after ``_MAX_CONSECUTIVE_FAILURES`` (default 3) consecutive
-    LLM call failures.  Callers should skip compaction and retry later.
+    LLM call failures.  Callers should skip compaction and retry later: after
+    ``_RETRY_AFTER_S`` the breaker lets one call through to try again.
     """
 
 
@@ -65,26 +71,42 @@ _NODE_SUMMARY_PROMPT = (
 
 _MAX_CONSECUTIVE_FAILURES = 3
 
+#: How long an open breaker refuses calls before it lets one through to try again.
+_RETRY_AFTER_S = 300.0
+
 
 class LCMSummarizer:
     """Summarizes messages and summary nodes via a :class:`ModelProvider`.
 
     Implements a simple circuit breaker: after ``_MAX_CONSECUTIVE_FAILURES``
-    consecutive failed LLM calls the breaker opens and all subsequent calls
-    raise :class:`LCMCircuitBreakerOpen` until :meth:`reset` is called.
+    consecutive failed LLM calls the breaker opens and calls raise
+    :class:`LCMCircuitBreakerOpen`. After *retry_after_s* it lets one call
+    through: a success closes it, a failure opens it for another
+    *retry_after_s*. :meth:`reset` closes it at once.
+
+    *model* is the model's name, or a callable asked at each call (the main
+    model, which can change while the daemon runs). ``""`` sends no name, so
+    the provider uses its own (``request.model or self._model``).
     """
 
     def __init__(
         self,
         provider: ModelProvider,
         *,
-        model: str = "default",
+        model: ModelSource = "",
         max_retries: int = 2,
+        retry_after_s: float = _RETRY_AFTER_S,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._provider = provider
         self._model = model
         self._max_retries = max_retries
+        self._retry_after_s = float(retry_after_s)
+        self._clock = clock
         self._consecutive_failures: int = 0
+        # When the breaker last opened, and whether its one trial call is under way.
+        self._opened_at: float | None = None
+        self._trial_running = False
 
     # ------------------------------------------------------------------
     # Public API
@@ -129,13 +151,27 @@ class LCMSummarizer:
         return await self._call_model(prompt, session_id=session_id)
 
     def reset(self) -> None:
-        """Reset the circuit breaker after a recovery period."""
+        """Close the circuit breaker now."""
         self._consecutive_failures = 0
+        self._opened_at = None
+
+    @property
+    def model(self) -> str:
+        """The model name the next call is sent with."""
+        return model_now(self._model)
 
     @property
     def circuit_open(self) -> bool:
-        """Return ``True`` if the breaker is currently open."""
-        return self._consecutive_failures >= _MAX_CONSECUTIVE_FAILURES
+        """Return ``True`` if the breaker refuses calls right now.
+
+        ``False`` again once *retry_after_s* has passed, while the next call is
+        let through to try again.
+        """
+        if self._consecutive_failures < _MAX_CONSECUTIVE_FAILURES:
+            return False
+        if self._trial_running or self._opened_at is None:
+            return True
+        return self._clock() - self._opened_at < self._retry_after_s
 
     # ------------------------------------------------------------------
     # Internal
@@ -152,15 +188,27 @@ class LCMSummarizer:
             LCMCircuitBreakerOpen: If the breaker is already open.
             RuntimeError: If all retries are exhausted (also trips the breaker).
         """
-        from prometheus.engine.pause import Paused  # a pause is not a failure: never retried, never counted
-        from prometheus.engine.tool_context import BotGuardRefusalError
-
         prompt = redact_secrets(prompt)
         if self.circuit_open:
             raise LCMCircuitBreakerOpen(
                 f"Circuit breaker open after {self._consecutive_failures} "
                 "consecutive failures.  Skipping summarization."
             )
+        trial = self._consecutive_failures >= _MAX_CONSECUTIVE_FAILURES
+        if trial:
+            # One call at a time while the breaker tries again: the others are refused as if it were still open.
+            self._trial_running = True
+            logger.info("LCM summarization: trying again after %.0f s with the breaker open",
+                        self._retry_after_s)
+        try:
+            return await self._call_with_retries(prompt, session_id=session_id)
+        finally:
+            if trial:
+                self._trial_running = False
+
+    async def _call_with_retries(self, prompt: str, *, session_id: str | None) -> str:
+        from prometheus.engine.pause import Paused  # a pause is not a failure: never retried, never counted
+        from prometheus.engine.tool_context import BotGuardRefusalError
 
         last_error: Exception | None = None
         for attempt in range(1 + self._max_retries):
@@ -169,7 +217,8 @@ class LCMSummarizer:
                 from prometheus.engine.messages import ConversationMessage, TextBlock
 
                 request = ApiMessageRequest(
-                    model=self._model,
+                    # Asked per call: the main model may have changed since the last one.
+                    model=self.model,
                     messages=[
                         ConversationMessage(
                             role="user", content=[TextBlock(text=prompt)]
@@ -182,6 +231,7 @@ class LCMSummarizer:
                     max_tokens=1024,
                     suppress_tools=True,
                     tool_choice="none",
+                    side_call=True,
                 )
 
                 # Consume the stream and extract the complete text. Through the
@@ -232,7 +282,7 @@ class LCMSummarizer:
                     raise RuntimeError("Model returned empty summary")
 
                 # Success -- reset breaker.
-                self._consecutive_failures = 0
+                self.reset()
                 return full_text.strip()
 
             except (LCMCircuitBreakerOpen, Paused, BotGuardRefusalError):
@@ -254,6 +304,11 @@ class LCMSummarizer:
             self._consecutive_failures,
             _MAX_CONSECUTIVE_FAILURES,
         )
+        if self._consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+            # (Re)opened: the next try is let through after the wait, counted from this failure.
+            self._opened_at = self._clock()
+            logger.error("LCM summarization breaker open: no summaries for %.0f s, then one try",
+                         self._retry_after_s)
         raise RuntimeError(
             f"Summarization failed after {1 + self._max_retries} attempts: {last_error}"
         ) from last_error

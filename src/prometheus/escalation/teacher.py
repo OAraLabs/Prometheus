@@ -380,9 +380,11 @@ class TeacherEscalation:
 
                 # The persist path makes no model calls; the provider handle
                 # is only required by SkillCreator's constructor contract.
+                # Never the literal "default" (a name vLLM refuses): built only
+                # once the teacher has answered, so the teacher model is set.
                 self._skill_creator = SkillCreator(
                     self._ensure_provider(),
-                    model=self._teacher_model or "default",
+                    model=self._teacher_model or "",
                     telemetry=self._telemetry,
                     dedupe_threshold=self._skill_dedupe_threshold,
                 )
@@ -599,6 +601,7 @@ class TeacherEscalation:
             max_tokens=self._max_tokens,
             operation="teacher_call",
             context={"session_id": session_id},
+            side_call=False,
         )
 
         if raw is None or not str(raw).strip():

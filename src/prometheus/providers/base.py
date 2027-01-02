@@ -44,6 +44,17 @@ class ApiMessageRequest:
     # (Ollama's ``options.num_ctx``) is asked for exactly this, so the window
     # served is the window budgeted. Every other provider ignores it.
     context_window: int | None = None
+    # A short call Prometheus makes for itself (a title, a summary, memory, a
+    # picture's description) rather than a turn somebody waits on. Its answer
+    # limit is small, so a model that thinks first can spend all of it and
+    # answer nothing: vLLM, LM Studio, TensorFold and a plain OpenAI-style
+    # server are asked not to think (``providers.thinking``). llama.cpp and
+    # Ollama already are, by ``suppress_thinking``.
+    side_call: bool = False
+    # Only for the questions that find out what a model does with the switch
+    # (``providers.thinking_check``): "on", "off", or "default" to send nothing
+    # about it. Wins over the setting and every flag above.
+    thinking: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +95,11 @@ class ApiMessageCompleteEvent:
     # Of those, the file each was for, by id, where the arguments got that far:
     # a later call for the same file makes a cut one good, another file's does not.
     unreadable_targets: dict[str, str] = field(default_factory=dict)
+    # What this call asked about thinking and the server took: False for none,
+    # True for some; None when nothing was asked, or the client does not say.
+    thinking_asked: bool | None = None
+    # The server sent thinking that this client keeps off the message (llama.cpp).
+    thought_apart: bool = False
 
 
 ApiStreamEvent = ApiTextDeltaEvent | ApiMessageCompleteEvent
@@ -124,6 +140,13 @@ class ModelProvider(ABC):
     """
 
     supports_vision: bool = False
+    # Whether the served model takes pictures: True, False, or None when nobody has said. ``supports_vision`` is
+    # False for both of the last two (it is permission to SEND an image block); this one tells a model that
+    # cannot see from one that was never asked, so only the first is not tried.
+    can_see: bool | None = None
+    # Whether a message already in OpenAI's form (a dict) can be handed over as it is. False: this provider writes
+    # its own form, and takes ``ConversationMessage`` only.
+    takes_openai_messages: bool = True
     api_enforced_structure: bool = False
     # The registry key that builds this provider ("anthropic", "ollama", ...).
     # The loop reads it to tell the router which provider just failed, so every
@@ -141,10 +164,29 @@ class ModelProvider(ABC):
     # loop's output-cap resolver ranks it below a per-model override and clamps
     # it to the model's maximum (providers/output_caps.py).
     route_max_tokens: int | None = None
+    # ``thinking:`` from the client's own config entry, None when it sets none
+    # (``providers.thinking``). Read for every request, so a change the owner
+    # makes in the app counts from the next message on.
+    configured_thinking: str | None = None
+
+    @property
+    def thinking_server(self) -> str:
+        """The name the thinking switch knows this client's server by; "" where there is no such switch (a cloud)."""
+        return ""
 
     async def detect_vision(self) -> bool:
         """Probe whether the provider supports vision. Override in subclasses."""
         return False
+
+    async def can_see_now(self) -> bool | None:
+        """:attr:`can_see`, where a provider that DETECTED a no asks its server again first: it may have been
+        restarted with a model that sees since then. No answer leaves the no. Changes nothing but ``can_see``."""
+        return self.can_see
+
+    def picture_refused(self) -> None:
+        """The server refused a picture, though :attr:`supports_vision` says to send them. A provider that can ask
+        its server again (:meth:`can_see_now`) keeps that as a no until the server says otherwise. Any other is sent
+        the next message's pictures again: nothing would tell it that they are welcome."""
 
     @abstractmethod
     async def stream_message(

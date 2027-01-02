@@ -13,8 +13,8 @@ import asyncio
 import dataclasses
 import logging
 import time
-from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -22,8 +22,9 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared._httpx_utils import create_mcp_http_client
+from mcp.shared._httpx_utils import McpHttpClientFactory, create_mcp_http_client
 
+from prometheus.mcp.connection import McpConnection, McpConnectionError, McpStreams, describe_failure
 from prometheus.mcp.names import sanitize_server_name
 from prometheus.mcp.transport import (
     ResolvedHttpTransport,
@@ -41,41 +42,51 @@ from prometheus.mcp.types import (
 logger = logging.getLogger(__name__)
 
 
-class McpConnectionError(Exception):
-    """MCP connection failed."""
-
-
-@dataclass
-class _McpSession:
-    """Active connection to one MCP server."""
-
-    server_name: str
-    session: ClientSession
-    transport_type: str
-    _exit_stack: AsyncExitStack
-
-
 # ---------------------------------------------------------------------------
 # Helpers ported from OpenClaw pi-bundle-mcp-runtime.ts
 # ---------------------------------------------------------------------------
 
 
-async def _connect_with_timeout(session: ClientSession, timeout_ms: int) -> None:
-    """Connect with timeout (from OpenClaw connectWithTimeout)."""
-    try:
-        await asyncio.wait_for(session.initialize(), timeout=timeout_ms / 1000)
-    except asyncio.TimeoutError:
-        raise McpConnectionError(
-            f"Connection timed out after {timeout_ms}ms"
-        ) from None
+@asynccontextmanager
+async def _http_streams(config: ResolvedHttpTransport, auth: httpx.Auth | None) -> AsyncIterator[McpStreams]:
+    """*config*'s transport, open: streamable HTTP or SSE."""
+    timeout_s = config.timeout_ms / 1000
+    client_factory: McpHttpClientFactory = create_mcp_http_client
+    if config.ssrf_guard:
+        from prometheus.mcp.oauth import _SsrfSafeAsyncTransport
 
+        def _guarded_client_factory(
+            headers: dict[str, str] | None = None,
+            timeout: httpx.Timeout | None = None,
+            auth: httpx.Auth | None = None,
+        ) -> httpx.AsyncClient:
+            return httpx.AsyncClient(
+                headers=headers,
+                timeout=timeout or httpx.Timeout(timeout_s, read=300.0),
+                auth=auth,
+                follow_redirects=False,
+                trust_env=False,
+                transport=_SsrfSafeAsyncTransport(),
+            )
 
-def _root_cause(exc: BaseException) -> BaseException:
-    """The first leaf of an exception group: the HTTP clients run in anyio task
-    groups, so a refused connection arrives as "unhandled errors in a TaskGroup"."""
-    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-        exc = exc.exceptions[0]
-    return exc
+        client_factory = _guarded_client_factory
+
+    if config.transport_type == "streamable-http":
+        # The SDK's own client factory (redirect and origin handling) unless guarded,
+        # with the stored headers (and OAuth auth adapter when signed in); the
+        # SDK's 300 s read timeout for the stream.
+        async with (
+            client_factory(
+                headers=config.headers, timeout=httpx.Timeout(timeout_s, read=300.0), auth=auth
+            ) as http_client,
+            streamable_http_client(config.url, http_client=http_client) as (read_stream, write_stream, _session_id),
+        ):
+            yield read_stream, write_stream
+    else:
+        async with sse_client(
+            config.url, headers=config.headers, timeout=timeout_s, httpx_client_factory=client_factory, auth=auth
+        ) as (read_stream, write_stream):
+            yield read_stream, write_stream
 
 
 async def _list_all_tools(session: ClientSession) -> list:
@@ -107,7 +118,11 @@ class McpRuntime:
         self._server_configs = server_configs
         self._oauth_manager = oauth_manager
         self._config_fingerprint = create_config_fingerprint(server_configs)
-        self._sessions: dict[str, _McpSession] = {}
+        self._sessions: dict[str, McpConnection] = {}
+        #: The latest connect of each connector. One that finds another here when it is done, or none, is out of date.
+        self._attempts: dict[str, object] = {}
+        # Every connection that is open, a call's own (turn_headers) included: what close() has to end.
+        self._connections: set[McpConnection] = set()
         self._catalog: McpToolCatalog | None = None
         self._statuses: dict[str, McpConnectionStatus] = {
             name: McpConnectionStatus(name=name, state="pending")
@@ -168,6 +183,7 @@ class McpRuntime:
         """
         if server_name in self._sessions:
             await self.disconnect_server(server_name)
+        attempt = self._attempts[server_name] = object()
         self._server_configs[server_name] = raw_config
         self._allowed_tools[server_name] = self._parse_allowed(raw_config)
         if self._catalog is None:
@@ -188,16 +204,25 @@ class McpRuntime:
             safe_name = sanitize_server_name(server_name, self._used_safe_names)
             self._safe_names[server_name] = safe_name
 
+        connection: McpConnection | None = None
         try:
             if isinstance(resolved, ResolvedStdioTransport):
-                mcp_session = await self._connect_stdio(server_name, resolved)
+                connection = await self._connect_stdio(server_name, resolved)
             elif isinstance(resolved, ResolvedHttpTransport):
-                mcp_session = await self._connect_http(server_name, resolved)
+                connection = await self._connect_http(server_name, resolved)
             else:
                 return None
 
             # Discover tools
-            listed_tools = await _list_all_tools(mcp_session.session)
+            listed_tools = await connection.request(_list_all_tools)
+            if connection.lost is not None:
+                raise McpConnectionError(connection.lost)  # it answered and went away
+            if self._attempts.get(server_name) is not attempt:
+                # Switched off, deleted or connected again meanwhile. Its allowlist went with it, so going on would
+                # offer every tool the server has.
+                logger.info("MCP connection dropped: %s changed while it was connecting", server_name)
+                await connection.close()
+                return None
 
             allowed = self._allowed_tools.get(server_name)
             excluded = 0
@@ -237,7 +262,8 @@ class McpRuntime:
             )
             self._catalog.servers[server_name] = entry
 
-            self._sessions[server_name] = mcp_session
+            connection.on_lost = self._connection_lost
+            self._sessions[server_name] = connection
             self._statuses[server_name] = McpConnectionStatus(
                 name=server_name,
                 state="connected",
@@ -249,16 +275,22 @@ class McpRuntime:
             )
             return entry
 
+        except asyncio.CancelledError:
+            if connection is not None:
+                connection.stop()
+            raise
         except Exception as e:
-            cause = _root_cause(e)
-            reason = str(cause) or type(cause).__name__
+            if connection is not None:
+                await connection.close()
+            reason = describe_failure(e)
             logger.warning("MCP connection failed: %s - %s", server_name, reason)
-            self._statuses[server_name] = McpConnectionStatus(
-                name=server_name,
-                state="failed",
-                transport=resolved.kind,
-                detail=reason[:200],
-            )
+            if self._attempts.get(server_name) is attempt:  # else the card is about something newer
+                self._statuses[server_name] = McpConnectionStatus(
+                    name=server_name,
+                    state="failed",
+                    transport=resolved.kind,
+                    detail=reason,
+                )
             return None
 
     async def disconnect_server(
@@ -270,14 +302,8 @@ class McpRuntime:
         entries; the default (disable/reconnect) keeps them, with the
         status marked ``disabled`` so a card can say so honestly.
         """
-        session = self._sessions.pop(server_name, None)
-        if session is not None:
-            try:
-                await session._exit_stack.aclose()
-            except Exception as e:  # noqa: BLE001 — teardown is best-effort
-                logger.warning(
-                    "Error closing MCP session %s: %s", server_name, e
-                )
+        self._attempts.pop(server_name, None)  # one that is still connecting is dropped when it gets there
+        connection = self._sessions.pop(server_name, None)
         if self._catalog is not None:
             self._catalog.tools = [
                 t for t in self._catalog.tools
@@ -292,60 +318,67 @@ class McpRuntime:
             self._statuses[server_name] = McpConnectionStatus(
                 name=server_name, state="disabled",
             )
+        if connection is not None:
+            await connection.close()  # last: a connect that starts during this wait keeps what it writes
+
+    def _connection_lost(self, connection: McpConnection) -> None:
+        """A connector's connection ended and nobody asked it to: its card says failed, and why."""
+        name = connection.server_name
+        if self._sessions.get(name) is not connection:
+            return  # replaced or switched off meanwhile
+        logger.warning("MCP connection lost: %s - %s", name, connection.lost)
+        self._statuses[name] = McpConnectionStatus(
+            name=name,
+            state="failed",
+            transport=connection.transport_type,
+            detail=f"connection lost: {connection.lost}",
+        )
 
     async def probe(self, server_name: str, timeout_s: float = 3.0) -> bool:
         """A PROBED health answer, not a config echo (#332's amber-lock
         discipline): ping the live session; a dead subprocess reads as
         unhealthy on the card, never as an empty success. Downgrades the
         status on failure so the next GET agrees with reality."""
-        session = self._sessions.get(server_name)
-        if session is None:
+        connection = self._sessions.get(server_name)
+        if connection is None:
             return False
         try:
             await asyncio.wait_for(
-                session.session.send_ping(), timeout=timeout_s
+                connection.request(lambda session: session.send_ping()), timeout=timeout_s
             )
             return True
         except Exception as e:  # noqa: BLE001 — any failure = unhealthy
-            self._statuses[server_name] = McpConnectionStatus(
-                name=server_name,
-                state="failed",
-                transport=session.transport_type,
-                detail=f"probe failed: {str(e)[:150]}",
-            )
+            # A lost connection has said why itself, and one that was switched off meanwhile is not unhealthy.
+            if connection.lost is None and self._sessions.get(server_name) is connection:
+                reason = f"no answer in {timeout_s:g} s" if isinstance(e, asyncio.TimeoutError) else str(e)[:150]
+                self._statuses[server_name] = McpConnectionStatus(
+                    name=server_name,
+                    state="failed",
+                    transport=connection.transport_type,
+                    detail=f"probe failed: {reason}",
+                )
             return False
+
+    def _track(self, connection: McpConnection) -> McpConnection:
+        self._connections.add(connection)
+        connection.when_closed(self._connections.discard)
+        return connection
 
     async def _connect_stdio(
         self,
         server_name: str,
         config: ResolvedStdioTransport,
-    ) -> _McpSession:
+    ) -> McpConnection:
         """Connect to a stdio MCP server."""
         logger.info("MCP connecting (stdio): %s -> %s", server_name, config.description)
-
-        stack = AsyncExitStack()
-
-        read_stream, write_stream = await stack.enter_async_context(
-            stdio_client(StdioServerParameters(
-                command=config.command,
-                args=config.args,
-                env=config.env,
-                cwd=config.cwd,
-            ))
-        )
-
-        session = await stack.enter_async_context(
-            ClientSession(read_stream, write_stream)
-        )
-
-        await _connect_with_timeout(session, config.timeout_ms)
-
-        return _McpSession(
-            server_name=server_name,
-            session=session,
-            transport_type="stdio",
-            _exit_stack=stack,
-        )
+        streams = stdio_client(StdioServerParameters(
+            command=config.command,
+            args=config.args,
+            env=config.env,
+            cwd=config.cwd,
+        ))
+        return self._track(await McpConnection.open(
+            server_name, "stdio", streams, timeout_ms=config.timeout_ms))
 
     def _oauth_auth_for(self, server_name: str) -> httpx.Auth | None:
         mgr = self._oauth_manager
@@ -363,7 +396,7 @@ class McpRuntime:
         self,
         server_name: str,
         config: ResolvedHttpTransport,
-    ) -> _McpSession:
+    ) -> McpConnection:
         """Connect to an MCP server over streamable HTTP or SSE.
 
         The stored ``headers`` (a bearer, usually) or OAuth 2.1 access token go
@@ -374,87 +407,18 @@ class McpRuntime:
             "MCP connecting (%s): %s -> %s",
             config.transport_type, server_name, config.description,
         )
-        auth = self._oauth_auth_for(server_name)
-        stack, session = await self._open_http(config, auth=auth)
-        return _McpSession(
-            server_name=server_name,
-            session=session,
-            transport_type=config.transport_type,
-            _exit_stack=stack,
-        )
+        return self._track(await self._open_http(server_name, config, auth=self._oauth_auth_for(server_name)))
 
     @staticmethod
     async def _open_http(
+        server_name: str,
         config: ResolvedHttpTransport,
         *,
         auth: httpx.Auth | None = None,
-    ) -> tuple[AsyncExitStack, ClientSession]:
-        """An initialized session over *config*'s transport, and the stack that closes it."""
-        stack = AsyncExitStack()
-        timeout_s = config.timeout_ms / 1000
-        try:
-            if config.ssrf_guard:
-                from prometheus.mcp.oauth import _SsrfSafeAsyncTransport
-
-                def _guarded_client_factory(
-                    headers: dict[str, str] | None = None,
-                    timeout: httpx.Timeout | None = None,
-                    auth: httpx.Auth | None = None,
-                ) -> httpx.AsyncClient:
-                    return httpx.AsyncClient(
-                        headers=headers,
-                        timeout=timeout or httpx.Timeout(timeout_s, read=300.0),
-                        auth=auth,
-                        follow_redirects=False,
-                        trust_env=False,
-                        transport=_SsrfSafeAsyncTransport(),
-                    )
-
-                if config.transport_type == "streamable-http":
-                    http_client = await stack.enter_async_context(
-                        _guarded_client_factory(
-                            headers=config.headers,
-                            timeout=httpx.Timeout(timeout_s, read=300.0),
-                            auth=auth,
-                        )
-                    )
-                    read_stream, write_stream, _session_id = await stack.enter_async_context(
-                        streamable_http_client(config.url, http_client=http_client)
-                    )
-                else:
-                    read_stream, write_stream = await stack.enter_async_context(
-                        sse_client(
-                            config.url,
-                            headers=config.headers,
-                            timeout=timeout_s,
-                            httpx_client_factory=_guarded_client_factory,
-                            auth=auth,
-                        )
-                    )
-            elif config.transport_type == "streamable-http":
-                # The SDK's own client factory (redirect and origin handling), with
-                # the stored headers (and OAuth auth adapter when signed in); the
-                # SDK's 300 s read timeout for the stream.
-                http_client = await stack.enter_async_context(create_mcp_http_client(
-                    headers=config.headers,
-                    timeout=httpx.Timeout(timeout_s, read=300.0),
-                    auth=auth,
-                ))
-                read_stream, write_stream, _session_id = await stack.enter_async_context(
-                    streamable_http_client(config.url, http_client=http_client)
-                )
-            else:
-                read_stream, write_stream = await stack.enter_async_context(
-                    sse_client(config.url, headers=config.headers, timeout=timeout_s, auth=auth)
-                )
-            session = await stack.enter_async_context(
-                ClientSession(read_stream, write_stream)
-            )
-            await _connect_with_timeout(session, config.timeout_ms)
-        except BaseException:
-            await stack.aclose()
-            raise
-        return stack, session
+    ) -> McpConnection:
+        """An open connection over *config*'s transport."""
+        return await McpConnection.open(
+            server_name, config.transport_type, _http_streams(config, auth), timeout_ms=config.timeout_ms)
 
     def check_turn_headers(self, raw: Any) -> dict[str, dict[str, str]]:
         """Validate a chat request's ``mcp_headers``: ``{server: {Header: value}}``.
@@ -522,7 +486,8 @@ class McpRuntime:
         it, on top of the stored headers. The shared connection never carries
         them, so no other turn can.
         """
-        if server_name not in self._sessions:
+        connection = self._sessions.get(server_name)
+        if connection is None:
             raise ValueError(f"MCP server not connected: {server_name}")
 
         # FOUNDATION 2.3a: the allowlist is enforced at the CALL, not only
@@ -543,11 +508,20 @@ class McpRuntime:
             if not isinstance(resolved, ResolvedHttpTransport):
                 raise ValueError(f"MCP server {server_name!r} is not reached over HTTP")
             config = dataclasses.replace(resolved, headers={**(resolved.headers or {}), **turn_headers})
-            stack, own = await self._open_http(config, auth=self._oauth_auth_for(server_name))
-            async with stack:
-                result = await own.call_tool(tool_name, arguments)
+            try:
+                own = self._track(await self._open_http(server_name, config, auth=self._oauth_auth_for(server_name)))
+                async with own:
+                    result = await own.request(lambda session: session.call_tool(tool_name, arguments))
+            except (McpConnectionError, httpx.HTTPError, ExceptionGroup) as exc:
+                raise McpConnectionError(
+                    f"MCP server {server_name!r} did not take the call: {describe_failure(exc)}") from exc
         else:
-            result = await self._sessions[server_name].session.call_tool(tool_name, arguments)
+            try:
+                result = await connection.request(lambda session: session.call_tool(tool_name, arguments))
+            except McpConnectionError as exc:
+                raise McpConnectionError(
+                    f"MCP server {server_name!r} is disconnected ({exc}). It stays disconnected until it is "
+                    "switched off and on again under Connectors, or Prometheus restarts.") from exc
 
         # Stringify result (from OpenClaw pi-bundle-mcp-materialize.ts)
         parts: list[str] = []
@@ -564,11 +538,9 @@ class McpRuntime:
 
     async def close(self) -> None:
         """Close all MCP connections."""
-        for session in self._sessions.values():
-            try:
-                await session._exit_stack.aclose()
-            except Exception as e:
-                logger.warning("Error closing MCP session %s: %s", session.server_name, e)
+        self._attempts.clear()
+        # All at once: each may take its time to say goodbye, and a slow one does not hold up the others.
+        await asyncio.gather(*(c.close() for c in {*self._sessions.values(), *self._connections}))
 
         self._sessions.clear()
         self._catalog = None

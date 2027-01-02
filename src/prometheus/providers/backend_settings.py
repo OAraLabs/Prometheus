@@ -1071,7 +1071,7 @@ def _yaml_scalar_or_list(value: Any) -> str:
     return json.dumps(str(value))
 
 
-_ENTRY_KEY_ORDER = ("provider", "base_url", "model", "models", "context_limit", "api_key_env")
+_ENTRY_KEY_ORDER = ("provider", "base_url", "model", "models", "context_limit", "thinking", "api_key_env")
 
 
 def _ordered_entry_items(entry: Mapping[str, Any]) -> list[tuple[str, Any]]:
@@ -1734,6 +1734,7 @@ def plan_put(
         is_primary=False,
         api_key_env=final_key_env,
         saved_models=final_saved_models,
+        thinking=prior_spec.thinking if prior_spec is not None else None,   # changed by its own route
     )
 
     stored_entry: dict[str, Any] = {
@@ -1746,6 +1747,8 @@ def plan_put(
         stored_entry["models"] = list(final_saved_models)
     if final_ctx is not None:
         stored_entry["context_limit"] = final_ctx
+    if new_spec.thinking is not None:
+        stored_entry["thinking"] = new_spec.thinking
     if final_key_env is not None:
         stored_entry["api_key_env"] = final_key_env
 

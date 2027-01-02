@@ -19,7 +19,7 @@ from prometheus.engine.agent_loop import LoopContext, _execute_tool_call  # noqa
 from prometheus.engine.tool_context import APPROVAL_REQUEST_ID  # noqa: E402
 from prometheus.extensions.registry import ExtensionEntry, ExtensionRegistry, load_extension_registry  # noqa: E402
 from prometheus.mcp.adapter import McpToolAdapter  # noqa: E402
-from prometheus.mcp.runtime import McpRuntime, _McpSession  # noqa: E402
+from prometheus.mcp.runtime import McpRuntime  # noqa: E402
 from prometheus.mcp.types import McpCatalogTool  # noqa: E402
 from prometheus.permissions.approval_queue import ApprovalQueue  # noqa: E402
 from prometheus.permissions.approver import DEVICE, Approver  # noqa: E402
@@ -32,6 +32,7 @@ from prometheus.permissions.checker import (  # noqa: E402
 from prometheus.gateway.commands import approve_detail  # noqa: E402
 from prometheus.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult  # noqa: E402
 from prometheus.web.server import create_app  # noqa: E402
+from tests.support.mcp_fake_connection import FakeMcpConnection  # noqa: E402
 
 
 class _PreviewServer:
@@ -312,12 +313,8 @@ async def test_mcp_adapter_forwards_approval_request_id_for_http_only():
             "ext_stdio": {"transport": "stdio", "command": "true"},
         }
     )
-    http_runtime._sessions["ext_http"] = _McpSession(
-        server_name="ext_http", session=AsyncMock(), transport_type="streamable-http", _exit_stack=AsyncMock()
-    )
-    http_runtime._sessions["ext_stdio"] = _McpSession(
-        server_name="ext_stdio", session=AsyncMock(), transport_type="stdio", _exit_stack=AsyncMock()
-    )
+    http_runtime._sessions["ext_http"] = FakeMcpConnection("ext_http", AsyncMock(), "streamable-http")
+    http_runtime._sessions["ext_stdio"] = FakeMcpConnection("ext_stdio", AsyncMock(), "stdio")
     assert http_runtime.is_http_server("ext_http") is True
     assert http_runtime.is_http_server("ext_stdio") is False
     assert http_runtime.is_http_server("missing") is False
@@ -389,9 +386,7 @@ async def test_a_chat_client_cannot_supply_the_approval_header():
             runtime.check_turn_headers({"ext_http": {name: "someone-elses-id"}})
     assert runtime.check_turn_headers({"ext_http": {"X-Trace": "t"}}) == {"ext_http": {"X-Trace": "t"}}
 
-    runtime._sessions["ext_http"] = _McpSession(
-        server_name="ext_http", session=AsyncMock(), transport_type="streamable-http", _exit_stack=AsyncMock()
-    )
+    runtime._sessions["ext_http"] = FakeMcpConnection("ext_http", AsyncMock(), "streamable-http")
     seen: list[dict[str, Any]] = []
 
     async def _fake_call_tool(server_name: str, tool_name: str, kwargs: dict[str, Any], **extra):

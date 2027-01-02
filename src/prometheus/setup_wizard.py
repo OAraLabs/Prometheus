@@ -1315,6 +1315,10 @@ Run this wizard again after you're ready:
         print("                first start mints a web API token — printed once;")
         print("                `oara token show` re-prints it")
         print("  Health check: oara doctor")
+        from prometheus.providers.loaded_window import setup_note
+        if note := setup_note({"model": {"provider": self._provider, "base_url": self._base_url,
+                                         "model": self._model_name}}):
+            print(f"\n  ! {note}")
         if "telegram" in self._gateways and self._telegram_bot_name:
             print()
             print(f"Send /start to @{self._telegram_bot_name} to begin.")

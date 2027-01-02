@@ -6,6 +6,73 @@ Notable changes in each release, newest first. Releases before 0.9.7 are describ
 
 Entries for the next release are in [changelog.d/](changelog.d/), one file per pull request (see CONTRIBUTING.md).
 
+## 0.10.12 (2027-01-01)
+
+### Before you upgrade
+
+- Summaries of long chats and GEPA skill variants now go to the model your chats use. They were sent a model named
+  `default`, which vLLM and the cloud APIs refuse, so there they failed. On a cloud model, summaries now use some
+  tokens. GEPA still uses a hosted provider only with `learning.gepa_allow_hosted: true`. A model named in
+  `context.summary_model` or `learning.gepa_model` is still used instead, so if you set one only to get summaries
+  working, you can remove it.
+- A connector whose server stops, restarts or refuses a call now shows `failed` and stays off until you switch it off
+  and on under Connectors or restart Prometheus. Nothing reconnects by itself.
+- Checking a Gemini key, in setup or when you save one, now also sends one one-token chat, so it counts against the
+  key's quota. A key that is over its limit right now is reported as that, not as a bad key.
+- Messages that name the variable in `api_key_env` (`oara doctor`, start-up errors, the model commands, worker starts, a
+  saved machine's status, the image and video tools) now show it only when it looks like a variable name: letters,
+  digits and underscores, up to 31 characters, or a name Prometheus made for a saved machine. Otherwise they say the
+  value is not shown, since it may be the key itself. The key is read as before. If you see that, put the key in
+  `~/.config/prometheus/env` under a variable name and set `api_key_env` to that name.
+- No AppArmor profile change since 0.10.5. If you upgrade from an earlier release, reinstall
+  `deploy/apparmor/prometheus-bash` from the git tag and reload it as 0.10.5's notes describe (sha256
+  `6c19fa39878053ec2b7695a93acc19533f99ccc48982a89fb1f0ad5dcf369a6b`).
+
+### Changes
+
+- Memory: summaries of long chats now work on vLLM and on cloud models. They were sent the model name `default`.
+  vLLM refuses a name it does not serve (404), and so do the cloud APIs, so on those the summaries of long chats
+  failed; llama.cpp ignores the name. Summaries now use the model your chats use. On a cloud model they now use some
+  tokens, which they did not while they failed. A model named in `context.summary_model` is still used instead.
+- Memory: after three failed summaries, summarising now tries again after 5 minutes. It used to stop until Prometheus
+  restarted.
+- Learning: GEPA skill variants were also sent the model name `default` (the template's `learning.gepa_model`), so on
+  vLLM every one failed. They now use the main model; a model named in `learning.gepa_model` is still used as it is. A
+  proposal records the model that wrote it.
+- Pictures: when the model can't read a picture, Prometheus says so in the chat and tells the model that it has not seen
+  it and must not guess. Before, the model got only a file name (`[The user sent an image: photo.png]`) and could make
+  up what the photo showed, and the person was told nothing. This covers Beacon, the phone, Telegram and Discord.
+- Pictures: a model known not to take pictures is no longer sent one: a llama.cpp or TensorFold server that says so, or
+  `vision: false` on the model in `prometheus.yaml` (vLLM and other OpenAI-compatible servers). A model that nobody
+  has said anything about is still tried.
+- Slack: a message with a picture is answered, with a line that Prometheus doesn't read pictures sent in Slack. Before,
+  the whole message was dropped, its text too, and an @mention was answered with no word of the picture.
+- API: `POST /api/chat` accepts a list of text and picture parts. It reads no picture; the reply says so in `notices`.
+  Before, a list was a server error.
+- Setup: checking a Gemini key now also sends one one-token chat, after the free model list, through the address
+  Prometheus sends Gemini chats to and with the default model. The key is only `ok` if that chat answers. A 429 there
+  means the key is good but Google will not run a chat for it right now (a rate limit or a quota), so the check says
+  so instead of calling the key bad, and saving it says the same. A key the model list refuses still spends nothing.
+- Connectors: a connector whose server stops, restarts or refuses a call no longer stops the daemon. Its card reads
+  `failed` with the reason, its tools answer with an error that says so, and everything else keeps running. The same
+  goes for a local connector that prints something that is not text. A connector that lost its connection stays off
+  until you switch it off and on under Connectors or restart Prometheus: nothing reconnects by itself.
+- Connectors: a call made after a connector's server went away answers at once. It used to wait for the tool timeout
+  (5 minutes) or fail with an empty message. One exception: a call already running on a streamable HTTP server when
+  that server dies still waits, until the timeout or until somebody opens the connector list.
+- Connectors: adding a connector or switching one on no longer drops the next request from the same app, and a local
+  connector that misses its connection timeout is stopped instead of left running.
+- Connectors: one that is switched off, deleted or connected again while it is still connecting stays that way, and
+  keeps its `allowed_tools`.
+- Connectors: the reason a connection failed no longer repeats the connector's address or a header.
+- Connectors: a server that goes silent during the handshake holds up the start for its connection timeout plus 10
+  seconds at most, and several that do not answer the goodbye no longer add up at shutdown.
+- Security: Google's newer API keys (they start with `AQ.`) are hidden in logs, kept chats, the permission audit log,
+  approval prompts, handoff briefs and error messages, as the older `AIza` keys are. The audit log also keeps no part
+  of a credential that has a dot in it (a JWT, a `ya29.` token) after a label such as `token=`. A key put in
+  `api_key_env` by mistake is no longer printed by `oara doctor`, start-up errors, the model commands, worker starts,
+  a saved machine's status or the image and video tools.
+
 ## 0.10.11 (2026-12-31)
 
 ### Before you upgrade

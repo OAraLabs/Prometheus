@@ -106,6 +106,7 @@ async def generate_suggestions(
         suppress_thinking=True,
         suppress_tools=True,
         tool_choice="none",
+        side_call=True,
     )
     text = ""
     async for event in provider.stream_message(req):

@@ -87,6 +87,13 @@ model:
                                     # observed disagreement logs a WARNING — not just the first,
                                     # deliberately: a warning that fires once is one you scroll past.
   grammar_enforcement: true             # GBNF constrained decoding for llama.cpp tool calls
+  # thinking: auto                     # auto | on | off: does the model think before it answers? The app sets
+                                        # this too, and it counts from the next message, without a restart.
+                                        # auto: what each engine got before this setting (llama.cpp and Ollama:
+                                        # chats don't think, coding runs do; the others: as their server likes).
+                                        # off: neither does, which is much faster on LM Studio and TensorFold.
+                                        # Titles, summaries and memory never think. Works on every local engine,
+                                        # and wins over the older line below.
   # suppress_thinking: true             # UNSET defaults to true: send chat_template_kwargs.thinking=false
                                         # every turn so the model's reasoning channel stays OFF (keeps
                                         # gemma4-26b from burning its budget thinking + emitting empty
@@ -1117,6 +1124,8 @@ learning:
   # real requests and tool calls, redacted. An openai_compatible server counts
   # as local only at a home address.
   gepa_allow_hosted: false
+  # default: the main model, the one your chats use. A model named here is
+  # sent as it is, so it must be one the main provider serves.
   gepa_model: default
   # Live recorder — "record a skill" from browser demonstration traces.
   # The extension uploads DOM events + screenshots to
@@ -1623,6 +1632,7 @@ profiles:
 #       model: qwen2.5:14b-instruct          # the model this backend serves for us
 #       models: [qwen2.5:14b-instruct, qwen2.5:7b-instruct]   # vetted choices (ollama swaps per request)
 #       context_limit: 32768                 # a HINT, used only when the probe cannot size it
+#       thinking: off                        # auto | on | off, as in `model:`
 backends: {}
 
 # How the registry probes. A probe is HTTP only — no SSH. A backend with

@@ -142,7 +142,8 @@ def check_config(explicit: str | None = None) -> tuple[DiagnosticCheck, dict[str
 #: (``PROMETHEUS_TELEGRAM_TOKEN_FILE``), so 31 accepts every one of them — while
 #: rejecting the credential shapes it exists to catch. Most are separated by a
 #: length gap or by a character the class does not allow at all (``AIza…`` 39,
-#: ``ghp_…`` 40, ``sk-…`` 51, a JWT's dots), but a 32-character alphanumeric key
+#: ``ghp_…`` 40, ``sk-…`` 51, the dot in Google's newer ``AQ.…`` keys, a JWT's
+#: dots), but a 32-character alphanumeric key
 #: — Mistral's shape, no prefix, no separator — is made ENTIRELY of characters
 #: that are legal in a variable name, so length is the only thing standing
 #: between it and the output. That is why the cap is 31 and not 32.
@@ -1918,6 +1919,44 @@ def check_tool_calls(config: dict[str, Any], timeout: float = 20.0) -> Diagnosti
     return tool_calls_row(answer) if answer is not None else None
 
 
+def check_context_windows(config: dict[str, Any], timeout: float = 5.0) -> list[DiagnosticCheck]:
+    """Is the window each of the owner's model servers gave its model big enough? One row per server that answers and
+    says. Only reads."""
+    from prometheus.providers.backends import PRIMARY_NAME
+    from prometheus.providers.loaded_window import rows
+
+    try:
+        found = rows(config, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 - a doctor row must not take the report down
+        return [DiagnosticCheck(name="Context window", category="model", status="info",
+                                message=f"not known: {type(exc).__name__}")]
+    return [DiagnosticCheck(name="Context window" + ("" if name == PRIMARY_NAME else f" ({name})"), category="model",
+                            status="ok" if good else "warning", message=text) for name, good, text in found]
+
+
+def check_thinking(config: dict[str, Any]) -> DiagnosticCheck | None:
+    """A word nobody reads, or two lines that say the same thing in two ways. None when there is nothing to say."""
+    from prometheus.providers.locality import is_home_address
+    from prometheus.providers.thinking import parse_setting
+
+    model = config.get("model") if isinstance(config.get("model"), dict) else {}
+    try:
+        new = parse_setting(model.get("thinking"))
+    except ValueError as exc:
+        return DiagnosticCheck(name="Thinking", category="model", status="warning", message=f"model.{exc}; auto is used")
+    if model.get("suppress_thinking") is None:
+        return None
+    if new is None:
+        if model.get("provider") != "openai_compatible" or is_home_address(model.get("base_url")):
+            return None
+        return DiagnosticCheck(
+            name="Thinking", category="model", status="warning",
+            message="model.suppress_thinking does nothing for a server at a public address: use model.thinking: on or off")
+    return DiagnosticCheck(
+        name="Thinking", category="model", status="warning",
+        message=f"model.thinking is {new}, so model.suppress_thinking does nothing any more: delete that line")
+
+
 def run_extended_checks(
     config: dict[str, Any],
     *,
@@ -1932,6 +1971,7 @@ def run_extended_checks(
     video_row = check_video_ingest(config)
     bind_row = check_web_bind(config)
     pairing_row = check_pairing_telegram(config)
+    thinking_row = check_thinking(config)
     network_row = check_network_discovery(config)
     return [
         config_check,
@@ -1941,6 +1981,8 @@ def run_extended_checks(
         reach,
         model,
         *([tool_row] if tool_row is not None else []),
+        *check_context_windows(config, timeout=timeout),
+        *([thinking_row] if thinking_row is not None else []),
         check_web_port(config),
         *([bind_row] if bind_row is not None else []),
         *([pairing_row] if pairing_row is not None else []),

@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+from contextlib import aclosing
+from dataclasses import replace
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -23,6 +25,18 @@ from prometheus.user_agent import with_user_agent
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 from prometheus.providers.retry import stream_with_retry
+from prometheus.providers.thinking import (
+    ASK_OFF,
+    ASK_ON,
+    NEVER,
+    ON,
+    note_use,
+    refusal_kind,
+    room_for,
+    saw_thinking,
+    server_key,
+    wanted,
+)
 from prometheus.providers.base import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
@@ -40,6 +54,7 @@ from prometheus.providers.stub import (
     _unreadable_call_ids,
     _unreadable_targets,
 )
+from prometheus.providers.stream_errors import raise_stream_error
 
 log = logging.getLogger(__name__)
 
@@ -206,13 +221,15 @@ class OpenAICompatProvider(ModelProvider):
         route_max_tokens: int | None = None,
         timeout: float = 120.0,
         provider_name: str = "",
-        vision: bool = False,
+        vision: bool | None = None,
     ) -> None:
         # DECLARED by the catalog for the configured MODEL, never inferred here. One
         # class serves openai, gemini, xai, deepseek, kimi, glm, mimo and qwen, and
         # whether a given model takes pictures is a fact about that model, not about
-        # the wire format they share. Default False: absence is not permission.
+        # the wire format they share. Absence is not permission, and it is not a no either:
+        # an undeclared model gets no image block, and is still asked to describe a picture.
         self.supports_vision = bool(vision)
+        self.can_see = None if vision is None else bool(vision)
         # WHICH OpenAI-compatible service this instance talks to — openai,
         # gemini, xai, deepseek, kimi, glm, mimo, qwen. One class serves all
         # of them, so without this the only signal left is the class name,
@@ -334,19 +351,70 @@ class OpenAICompatProvider(ModelProvider):
         self, request: ApiMessageRequest
     ) -> AsyncIterator[ApiStreamEvent]:
         """Stream a response with exponential-backoff retry."""
+        server = self.thinking_server
+        think = wanted(self.configured_thinking, request) if server and self._may_be_asked() else None
+        if server:
+            note_use(server, request.model or self._model)
 
         async for event in stream_with_retry(
-            lambda: self._call_once(request),
+            (lambda: self._call_once(request)) if think is None else (lambda: self._call_asking(request, think)),
             retryable_status=RETRYABLE_STATUS_CODES,
             label="OpenAI-compat",
             max_retries=MAX_RETRIES,
         ):
             yield event
 
+    @property
+    def thinking_server(self) -> str:
+        """Only for the local server kinds: a cloud service is sent nothing it was not sent before."""
+        from prometheus.providers.registry import _LOCAL_OPENAI_COMPAT_PROVIDERS
+
+        local = self.provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS
+        return server_key(self.provider_name, self._base_url) if local else ""
+
+    def _may_be_asked(self) -> bool:
+        """An ``openai_compatible`` server at a public address is a cloud service: it is sent nothing it was not sent
+        before, side calls included, until the owner chooses on or off for it."""
+        return self.configured_thinking in (ON, NEVER) or self.is_own_server()
+
+    async def _call_asking(self, request: ApiMessageRequest, think: bool) -> AsyncIterator[ApiStreamEvent]:
+        """One attempt that asks the model to think, or not to, sent again without a field the server refuses.
+
+        A refusal is a status, read before anything is yielded, so sending again replays nothing. What worked is kept
+        only when the server named a field: a refusal that does not say why may have been about something else, and
+        keeping it would leave thinking on for good.
+        """
+        model, server = request.model or self._model, self.thinking_server
+        taken = ASK_ON if think else ASK_OFF
+        step = taken.step(server, model)
+        named = True
+        if more := room_for(server, model, request):
+            request = replace(request, max_tokens=(request.max_tokens or self.route_max_tokens or 4096) + more)
+        while True:
+            fields = taken.fields(step)
+            try:
+                async with aclosing(self._call_once(request, fields)) as events:
+                    async for event in events:
+                        if isinstance(event, ApiMessageCompleteEvent) and fields:
+                            event = replace(event, thinking_asked=think)
+                            if not think and request.thinking is None:
+                                saw_thinking(server, model, event.message)
+                        yield event
+            except httpx.HTTPStatusError as exc:
+                kind = refusal_kind(exc)
+                if not kind or step + 1 == len(taken.steps):
+                    raise
+                named = named and kind == "field"
+                step += 1
+                continue
+            if named:
+                taken.learn(server, model, step)
+            return
+
     async def _call_once(  # noqa: C901 - stream parsing is inherently branchy
-        self, request: ApiMessageRequest
+        self, request: ApiMessageRequest, extra: dict[str, Any] | None = None
     ) -> AsyncIterator[ApiStreamEvent]:
-        """Single attempt to /v1/chat/completions (or /chat/completions)."""
+        """Single attempt to /v1/chat/completions (or /chat/completions). *extra* fields are added to the request."""
         messages = _build_openai_messages(request, allow_images=self.supports_vision)
 
         payload: dict[str, Any] = {
@@ -381,6 +449,8 @@ class OpenAICompatProvider(ModelProvider):
             payload["tool_choice"] = _native_tool_choice(
                 getattr(request, "tool_choice", "auto"), provider_name=self.provider_name
             )
+
+        payload.update(extra or {})
 
         # Build URL — version-suffixed bases (/v1, /v4, /v1beta) already name
         # the API root; everything else gets the /v1 prefix.
@@ -472,6 +542,7 @@ class OpenAICompatProvider(ModelProvider):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    raise_stream_error(chunk, response)
 
                     # What served this call, as the service names it on every
                     # chunk (WP-X.21 T12a). A cloud alias can resolve to a

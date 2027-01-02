@@ -58,6 +58,17 @@ class ProviderDegraded:
 
 
 @dataclass(frozen=True)
+class PicturesUnseen:
+    """The person's new pictures went to the model in words, because it can't see them (``engine/pictures.py``).
+
+    Yielded ahead of the reply, once per picture, for a surface that shows the chat: *notice* is the sentence for the
+    person. The model was told in its own message.
+    """
+
+    notice: str
+
+
+@dataclass(frozen=True)
 class RoundDiscarded:
     """The round whose text was just streamed is DISCARDED (#772).
 
@@ -70,6 +81,20 @@ class RoundDiscarded:
     """
 
     reason: str  # the guard test that fired: "control_bytes" | "letter_ratio"
+
+
+@dataclass(frozen=True)
+class DriftNotice:
+    """The divergence check said "diverged" on several evaluations in a row: tell the person, once per turn.
+
+    Only on a local route. It stops nothing: the turn carries on, and the person decides (the chat's Stop, or
+    nothing). ``text`` is the one plain line to show; ``consecutive`` is how many evaluations in a row diverged
+    when it was sent. Never added to the conversation: the model does not read it. Consumers that do not know it
+    ignore it.
+    """
+
+    text: str
+    consecutive: int
 
 
 @dataclass(frozen=True)

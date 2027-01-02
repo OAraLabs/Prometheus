@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -214,11 +215,16 @@ _KEYED_ENDPOINT_KEYS = frozenset({
 PROVIDER_CONFIG_KEYS: dict[str, frozenset[str]] = {
     **{
         name: _KEYED_ENDPOINT_KEYS | {"vision", "max_tokens"}
-        for name in _OPENAI_COMPAT_PROVIDERS | _LOCAL_OPENAI_COMPAT_PROVIDERS
+        for name in _OPENAI_COMPAT_PROVIDERS
+    },
+    **{
+        name: _KEYED_ENDPOINT_KEYS | {"vision", "max_tokens", "thinking", "suppress_thinking"}
+        for name in _LOCAL_OPENAI_COMPAT_PROVIDERS
     },
     "anthropic": _KEYED_ENDPOINT_KEYS | {"prompt_caching"},
-    "llama_cpp": frozenset({"provider", "base_url", "timeout", "suppress_thinking", "api_key", "api_key_env"}),
-    "ollama": frozenset({"provider", "base_url", "timeout"}),
+    "llama_cpp": frozenset({
+        "provider", "base_url", "timeout", "thinking", "suppress_thinking", "api_key", "api_key_env"}),
+    "ollama": frozenset({"provider", "base_url", "timeout", "thinking", "suppress_thinking"}),
     "stub": frozenset({"provider", "base_url", "timeout"}),
 }
 
@@ -318,6 +324,31 @@ def _resolve_base_url(
     return str(defaults.get("base_url", ""))
 
 
+#: What ``api_key_env`` must look like to be printed as a variable's NAME: the bound ``cli/doctor._ENV_NAME_RE`` uses
+#: (a test pins the copies agree), or the name the daemon makes itself for a saved machine's key
+#: (``backend_settings.daemon_key_env``: its prefix and an upper-cased machine name of up to 32 characters). Anything
+#: else may be the key itself, pasted into the wrong field, so it is never printed.
+_KEY_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,30}")
+_DAEMON_KEY_VARIABLE = re.compile(r"PROMETHEUS_BACKEND_KEY_[A-Z0-9_]{1,32}")
+
+#: Said in place of a value in ``api_key_env`` that is not shaped like a variable name.
+HIDDEN_KEY_VARIABLE = ("the value in api_key_env is not shown: it is not shaped like a variable name, so it may be "
+                       "the key itself")
+
+
+def key_variable_name(value: object) -> str | None:
+    """A configured ``api_key_env`` when it may be printed as a variable's name; None when it must not be shown."""
+    text = str(value or "")
+    if _KEY_VARIABLE_NAME.fullmatch(text) or _DAEMON_KEY_VARIABLE.fullmatch(text):
+        return text
+    return None
+
+
+def shown_key_variable(value: object) -> str:
+    """For use inside a sentence: the variable's name, or "the variable named in api_key_env"."""
+    return key_variable_name(value) or "the variable named in api_key_env"
+
+
 def _resolve_api_key(config: dict[str, Any], provider_name: str) -> str:
     """Resolve the API key from config or environment.
 
@@ -337,10 +368,7 @@ def _resolve_api_key(config: dict[str, Any], provider_name: str) -> str:
         key = os.environ.get(env_name, "")
         if key:
             return key
-        raise ValueError(
-            f"Environment variable {env_name} is not set. "
-            f"Set it with: export {env_name}=your-key"
-        )
+        raise ValueError(_unset_key_variable(env_name))
 
     # Default env var for this provider
     defaults = CLOUD_DEFAULTS.get(provider_name, {})
@@ -372,11 +400,16 @@ def _resolve_optional_key(config: Mapping[str, Any]) -> str | None:
         key = read_key_variable(str(env_name))
         if key:
             return key
-        raise ValueError(
-            f"Environment variable {env_name} is not set. "
-            f"Set it with: export {env_name}=your-key"
-        )
+        raise ValueError(_unset_key_variable(env_name))
     return None
+
+
+def _unset_key_variable(env_name: object) -> str:
+    name = key_variable_name(env_name)
+    if name is None:
+        return (f"No API key is set for this model ({HIDDEN_KEY_VARIABLE}). Set api_key_env to the NAME of the "
+                f"variable that holds the key, then export that variable or add it to the env file.")
+    return f"Environment variable {name} is not set. Set it with: export {name}=your-key"
 
 
 def read_key_variable(name: str) -> str:
@@ -413,7 +446,11 @@ def local_server_headers(model_cfg: Mapping[str, Any] | None) -> dict[str, str]:
     env_name = cfg.get("api_key_env", "")
     key = str(direct) if direct else (read_key_variable(str(env_name)) if env_name else "")
     if env_name and not key:
-        raise ValueError(f"the key variable {env_name} is set neither in the environment nor in the env file")
+        name = key_variable_name(env_name)
+        if name is None:
+            raise ValueError(f"the key for this server is set neither in the environment nor in the env file "
+                             f"({HIDDEN_KEY_VARIABLE})")
+        raise ValueError(f"the key variable {name} is set neither in the environment nor in the env file")
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
@@ -524,6 +561,13 @@ def provider_supports_vision(provider: object | None) -> bool:
     return bool(getattr(provider, "supports_vision", False))
 
 
+async def provider_cannot_see(provider: object | None) -> bool:
+    """Is it KNOWN that this provider's model takes no pictures? False when nobody has said."""
+    if getattr(provider, "can_see", None) is not False or provider_supports_vision(provider):
+        return False
+    return (await provider.can_see_now()) is False  # type: ignore[union-attr]
+
+
 class ProviderRegistry:
     """Create providers from prometheus.yaml config."""
 
@@ -538,6 +582,8 @@ class ProviderRegistry:
               api_key_env: "OPENAI_API_KEY"
               model: "gpt-4o"
         """
+        from prometheus.providers.thinking import setting_from_config, written_setting
+
         provider_name = config.get("provider", "llama_cpp")
         defaults = _provider_defaults(provider_name)
 
@@ -553,11 +599,12 @@ class ProviderRegistry:
                 api_key = _resolve_xai_credential(config)
             else:
                 api_key = _resolve_api_key(config, provider_name)
-            return compat_cls(
+            client = compat_cls(
                 # The preset's DECLARED vision flag, carried from the catalog. Absent
                 # means False — a preset that says nothing is text-only until proven
-                # otherwise, the same posture /api/models serves to clients.
-                vision=bool(config.get("vision", False)),
+                # otherwise, the same posture /api/models serves to clients. Passed as absent,
+                # not as False: `vision: false` is the owner saying the model cannot see.
+                vision=config.get("vision"),
                 base_url=_resolve_base_url(config, provider_name),
                 api_key=api_key,
                 model=config.get("model", defaults.get("model", "")),
@@ -567,6 +614,11 @@ class ProviderRegistry:
                 # service this is; the provider instance cannot infer it.
                 provider_name=provider_name,
             )
+            if provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS:
+                setting = setting_from_config(config)
+                # The old line never did anything here. At a public address it still doesn't (_may_be_asked; doctor says so).
+                client.configured_thinking = setting if client.is_own_server() else written_setting(config)
+            return client
 
         if provider_name == "anthropic":
             from prometheus.providers.anthropic import AnthropicProvider
@@ -601,7 +653,7 @@ class ProviderRegistry:
         if provider_name == "llama_cpp":
             from prometheus.providers.llama_cpp import LlamaCppProvider
 
-            return LlamaCppProvider(
+            llama = LlamaCppProvider(
                 base_url=config.get("base_url", "http://localhost:8080"),
                 timeout=config.get("timeout", 120.0),
                 # Defaults to True. The model.suppress_thinking key gates the
@@ -611,14 +663,19 @@ class ProviderRegistry:
                 suppress_thinking=config.get("suppress_thinking", True),
                 api_key=_resolve_optional_key(config),
             )
+            # The old setting keeps its exact old meaning here, so only the new one is read.
+            llama.configured_thinking = written_setting(config)
+            return llama
 
         if provider_name == "ollama":
             from prometheus.providers.ollama import OllamaProvider
 
-            return OllamaProvider(
+            ollama = OllamaProvider(
                 base_url=config.get("base_url", "http://localhost:11434"),
                 timeout=config.get("timeout", 120.0),
             )
+            ollama.configured_thinking = setting_from_config(config)
+            return ollama
 
         if provider_name == "stub":
             from prometheus.providers.stub import StubProvider

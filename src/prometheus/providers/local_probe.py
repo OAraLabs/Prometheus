@@ -452,6 +452,11 @@ def _vllm_models(data: list[dict[str, Any]], *, max_models: int | None = MAX_MOD
     ]
 
 
+def _stated_window(entry: dict[str, Any]) -> int | None:
+    """The window a plain OpenAI-style server writes beside a model, under any of the names in use; None when it doesn't."""
+    return next((w for key in ("max_model_len", "context_length", "context_window") if (w := _int(entry.get(key)))), None)
+
+
 def _tensorfold_found(
     base_url: str,
     data: list[dict[str, Any]],
@@ -555,7 +560,7 @@ def _identify_flow(
         return _tensorfold_found(base_url, data, tf_version, max_models=max_models)
     sliced_oa = data[:max_models] if max_models is not None else data
     models = [
-        _model(str(d["id"]), loaded=None, chat=None, window=None, source=None, needs_loading=False)
+        _model(str(d["id"]), loaded=None, chat=None, window=_stated_window(d), source="served", needs_loading=False)
         for d in sliced_oa
         if d.get("id")
     ]

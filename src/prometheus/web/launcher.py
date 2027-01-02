@@ -260,6 +260,14 @@ async def launch_web(
         local_model=local_model,
     )
 
+    # The main server's window can be read only after a model is loaded (LM Studio), so it can change after start.
+    def _window_is(window: int | None) -> None:
+        app.state.detected_context_size = window
+        bridge.detected_context_size = window
+
+    if app.state.compactor is not None:
+        app.state.compactor.window_listeners.append(_window_is)
+
     # Expose the bridge on the FastAPI app so REST routes (e.g.
     # POST /api/chat/send) can dispatch user messages through the same flow
     # the WebSocket uses, without duplicating the session+agent plumbing.

@@ -23,8 +23,9 @@ import pytest
 pytest.importorskip("mcp")
 
 from prometheus.mcp.adapter import McpToolAdapter  # noqa: E402
-from prometheus.mcp.runtime import McpRuntime, _McpSession  # noqa: E402
+from prometheus.mcp.runtime import McpRuntime  # noqa: E402
 from prometheus.mcp.types import McpCatalogTool  # noqa: E402
+from tests.support.mcp_fake_connection import FakeMcpConnection  # noqa: E402
 
 
 def _offered(name: str, read_only: bool | None = None) -> SimpleNamespace:
@@ -41,15 +42,8 @@ def _offered(name: str, read_only: bool | None = None) -> SimpleNamespace:
 
 def _connect(runtime: McpRuntime, offered: list, monkeypatch) -> None:
     """Drive the REAL connect_all discovery loop with a stubbed transport."""
-    fake_session = _McpSession(
-        server_name="srv",
-        session=MagicMock(),
-        transport_type="stdio",
-        _exit_stack=MagicMock(),
-    )
-
     async def _fake_connect_stdio(self, server_name, config):  # noqa: ANN001
-        return fake_session
+        return FakeMcpConnection("srv", MagicMock())
 
     async def _fake_list(session):  # noqa: ANN001
         return offered
@@ -100,12 +94,12 @@ class TestCallSeam:
     def _runtime_with_session(self, config: dict) -> McpRuntime:
         runtime = McpRuntime(config)
         session = MagicMock()
-        session.session.call_tool = AsyncMock(
+        session.call_tool = AsyncMock(
             return_value=SimpleNamespace(
                 content=[SimpleNamespace(type="text", text="ok")]
             )
         )
-        runtime._sessions["srv"] = session
+        runtime._sessions["srv"] = FakeMcpConnection("srv", session)
         return runtime
 
     def test_disallowed_tool_is_refused_at_call(self) -> None:

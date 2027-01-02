@@ -14,6 +14,7 @@ import contextlib
 import logging
 import re
 import time
+from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +34,7 @@ from prometheus.config.paths import get_wiki_root
 from prometheus.gateway.config import Platform, PlatformConfig
 from prometheus.gateway.commands import cmd_anatomy, cmd_doctor, cmd_gate, cmd_profile
 from prometheus.sentinel.signals import ActivitySignal
+from prometheus.gateway.unseen_pictures import NOT_READ, NOT_STORED, Unseen, unseen_note, unseen_notice
 from prometheus.utils.file_extract import attachment_note, image_block, upload_block
 from prometheus.gateway.platform_base import (
     BasePlatformAdapter,
@@ -3078,7 +3080,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 "the message without vision analysis",
                 update.effective_chat.id,
             )
-            note = "[The user sent a photo; it could not be stored for analysis]"
+            note = unseen_note(NOT_STORED)
+            await self._say_unseen(update, NOT_STORED)
             await self.on_message(MessageEvent(
                 chat_id=update.effective_chat.id,
                 user_id=update.effective_user.id if update.effective_user else 0,
@@ -3093,14 +3096,16 @@ class TelegramAdapter(BasePlatformAdapter):
             ))
             return
 
-        # Try vision analysis to describe the image
-        description = await self._describe_image(cached_path)
+        # Try vision analysis to describe the image. Not seen: said to the person
+        # now, and to the model in the message, so it does not guess.
+        unseen: list[Unseen] = []
+        description = await self._describe_image(cached_path, unseen)
         if description:
             user_text = f"{image_block(description)}\n{caption}".strip()
-        elif caption:
-            user_text = f"{attachment_note('The user sent a photo with caption:')} {caption}"
         else:
-            user_text = "[The user sent a photo]"
+            why = unseen[0] if unseen else NOT_READ
+            await self._say_unseen(update, why)
+            user_text = f"{unseen_note(why)}\n{caption}".strip()
 
         event = MessageEvent(
             chat_id=update.effective_chat.id,
@@ -3115,6 +3120,19 @@ class TelegramAdapter(BasePlatformAdapter):
             caption=caption or None,
         )
         await self.on_message(event)
+
+    async def _say_unseen(self, update: Update, why: Unseen) -> None:
+        """Tell the sender their photo was not seen, once per album: Telegram sends an album as one update per photo."""
+        album = getattr(update.message, "media_group_id", None)
+        if not isinstance(album, str) or not album:
+            text = unseen_notice(why)
+        else:
+            told = self.__dict__.setdefault("_albums_told", deque(maxlen=64))
+            if album in told:
+                return
+            told.append(album)
+            text = unseen_notice(why, count=None)
+        await self.send(update.effective_chat.id, text, parse_mode=None)
 
     async def _handle_voice(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -3305,6 +3323,7 @@ class TelegramAdapter(BasePlatformAdapter):
         from prometheus.gateway.sticker_cache import (
             build_animated_sticker_injection,
             build_sticker_injection,
+            build_unseen_sticker_injection,
             cache_sticker_description,
             get_cached_description,
         )
@@ -3355,7 +3374,7 @@ class TelegramAdapter(BasePlatformAdapter):
                     cache_sticker_description(file_unique_id, description, emoji, set_name)
                     user_text = build_sticker_injection(description, emoji, set_name)
                 else:
-                    user_text = build_animated_sticker_injection(emoji)
+                    user_text = build_unseen_sticker_injection(emoji)
 
         event = MessageEvent(
             chat_id=update.effective_chat.id,
@@ -3372,15 +3391,17 @@ class TelegramAdapter(BasePlatformAdapter):
     # Media helper methods
     # ------------------------------------------------------------------
 
-    async def _describe_image(self, image_path: str) -> str | None:
-        """Run image through VisionTool for a text description. Returns None on failure.
+    async def _describe_image(self, image_path: str, unseen: list[Unseen] | None = None) -> str | None:
+        """Run image through VisionTool for a text description. Returns None on failure,
+        with why in *unseen*.
 
         SPRINT G2: delegates to the shared media_services module (same
         service Discord uses); behaviour pinned in test_gateway_media_pins.py.
         """
         from prometheus.gateway.media_services import describe_image
 
-        return await describe_image(image_path, provider=self._get_provider())
+        return await describe_image(
+            image_path, provider=self._get_provider(), model=self._get_model(), unseen=unseen)
 
     async def _transcribe_audio(self, audio_path: str, notices: list[str] | None = None) -> str | None:
         """Run audio through WhisperSTT for transcription. Returns None on failure.
@@ -3402,6 +3423,11 @@ class TelegramAdapter(BasePlatformAdapter):
             return self.agent_loop._provider
         except AttributeError:
             return None
+
+    def _get_model(self) -> str:
+        """The model that provider serves this chat with; "" when there is none to name."""
+        model = getattr(getattr(self, "agent_loop", None), "_model", None)
+        return model if isinstance(model, str) else ""
 
     # ------------------------------------------------------------------
     # Voice mode (TTS-out for Telegram) — added 2026-05

@@ -47,6 +47,16 @@ from prometheus.providers.base import (
     ModelProvider,
 )
 from prometheus.providers.registry import provider_base_url
+from prometheus.providers.thinking import (
+    REFUSED,
+    Switch,
+    note_use,
+    record,
+    room_for,
+    saw_thinking,
+    server_key,
+    wanted,
+)
 from prometheus.providers.stub import (
     MAX_RETRIES,
     RETRYABLE_STATUS_CODES,
@@ -281,6 +291,17 @@ class OllamaProvider(ModelProvider):
         log.info("Chat template: %s (%s at %s)", self.tool_template.evidence, model_name, self._base_url)
         return self.tool_template
 
+    @property
+    def thinking_server(self) -> str:
+        return server_key("ollama", self._base_url)
+
+    def _thinks(self, request: ApiMessageRequest) -> bool:
+        """Whether this request leaves thinking on: the setting says so, or nothing does and it opted in."""
+        if request.thinking == "default":
+            return True
+        want = wanted(self.configured_thinking, request)
+        return request.suppress_thinking is False if want is None else want
+
     async def stream_message(
         self, request: ApiMessageRequest
     ) -> AsyncIterator[ApiStreamEvent]:
@@ -292,6 +313,7 @@ class OllamaProvider(ModelProvider):
         retry is its own request with its own transport retries, so a failure
         there never re-runs the attempt that already spent its budget; if it
         fails before producing anything, the first attempt's result stands."""
+        note_use(self.thinking_server, request.model)
         first: ApiMessageCompleteEvent | None = None
         async for event in self._with_retry(request):
             if isinstance(event, ApiMessageCompleteEvent):
@@ -300,12 +322,12 @@ class OllamaProvider(ModelProvider):
                 yield event
         if first is None:
             return
-        if not _reasoning_only(first):
-            yield first
+        if request.thinking is not None or not _reasoning_only(first):
+            yield first   # the thinking check's short questions may end that way: no failure
             return
 
         thinking = self._thinking.get(request.model)
-        retry = (request.suppress_thinking is False and thinking is not None
+        retry = (self._thinks(request) and thinking is not None
                  and thinking.capable and thinking.effort_ok and not thinking.harmony)
         self._record_reasoning_only(request.model, first, retried=retry)
         if not retry:
@@ -373,7 +395,8 @@ class OllamaProvider(ModelProvider):
 
         # num_predict is the reply's cap (the /v1 route's max_tokens). The
         # final line reports prompt_eval_count / eval_count unasked.
-        options: dict[str, Any] = {"num_predict": request.max_tokens}
+        options: dict[str, Any] = {
+            "num_predict": request.max_tokens + room_for(self.thinking_server, request.model, request)}
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": messages,
@@ -417,11 +440,14 @@ class OllamaProvider(ModelProvider):
         # message still refuses before any request). Nothing is added unless
         # /api/show says the model thinks.
         thinking = await self._thinking_support(request.model)
-        if (thinking is not None and thinking.capable and thinking.effort_ok
-                and (thinking_off or request.suppress_thinking is not False)):
-            # A call that opted in (suppress_thinking=False, as coding sessions
-            # do) gets nothing: Ollama's own default for a thinking model — on.
-            payload["think"] = _THINKING_OFF
+        if thinking is not None and thinking.capable and thinking.effort_ok:
+            if thinking_off or not self._thinks(request):
+                payload["think"] = _THINKING_OFF
+            elif wanted(self.configured_thinking, request):
+                payload["think"] = True
+            # Else nothing: a call that opted in (suppress_thinking=False, as
+            # coding sessions do) gets Ollama's own default for a thinking
+            # model, which is on.
 
         num_ctx = await self._num_ctx(request)
         if num_ctx:
@@ -443,6 +469,8 @@ class OllamaProvider(ModelProvider):
             if thinking is None or "think" not in payload or not _refuses_effort(exc):
                 raise
             thinking.effort_ok = False
+            if payload["think"] is False:
+                record(self.thinking_server, request.model, Switch(REFUSED, True, reason=""))
             log.warning("ollama %s refused think for %s; sending %s without it "
                         "from now on (thinking stays on, as before)",
                         self._base_url, request.model, request.model)
@@ -477,6 +505,8 @@ class OllamaProvider(ModelProvider):
             final_choice, model=request.model
         )
 
+        if payload.get("think") is False and request.thinking is None:
+            saw_thinking(self.thinking_server, request.model, final_message)
         unreadable = _unreadable_call_ids(final_choice, attempt.finish_reason)
         yield ApiMessageCompleteEvent(
             message=final_message,
@@ -489,6 +519,7 @@ class OllamaProvider(ModelProvider):
             unreadable_tool_calls=unreadable,
             unreadable_targets=_unreadable_targets(final_choice, unreadable),
             served_model=attempt.served_model,
+            thinking_asked=payload.get("think"),
         )
 
     async def _num_ctx(self, request: ApiMessageRequest) -> int | None:

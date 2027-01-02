@@ -789,14 +789,18 @@ async def _generate_via_dashscope(
 
     api_key = _dashscope_api_key(ds)
     if not api_key:
-        env_name = ds.get("api_key_env") or _DASHSCOPE_DEFAULT_KEY_ENV
+        from prometheus.providers.registry import key_variable_name
+
+        env_name = key_variable_name(ds.get("api_key_env") or _DASHSCOPE_DEFAULT_KEY_ENV)
+        where = (f"add {env_name}=<key> to ~/.config/prometheus/env" if env_name else
+                 "put the key in ~/.config/prometheus/env under the variable dashscope.api_key_env names (its value "
+                 "is not shown: it is not shaped like a variable name, so it may be the key itself)")
         return ToolResult(
             output=(
                 f"image_generate (dashscope): no API key configured. The WAN "
                 f"2.5 backend is a PAID Alibaba Cloud service — get a key "
                 f"from the DashScope / Model Studio console "
-                f"(https://dashscope.console.aliyun.com), add "
-                f"{env_name}=<key> to ~/.config/prometheus/env, and restart "
+                f"(https://dashscope.console.aliyun.com), {where}, and restart "
                 f"the daemon. Free alternatives: backend=pollinations or "
                 f"backend=comfyui."
             ),

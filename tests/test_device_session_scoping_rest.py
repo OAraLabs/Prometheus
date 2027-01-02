@@ -257,13 +257,35 @@ def test_a_device_cannot_interrupt_another_devices_turn(world):
     world.bridge.interrupt_turn = lambda sid: stopped.append(sid) or True  # a turn is running
 
     mine = world.call("a", "POST", "/api/chat/interrupt", json={"session_id": sid_a})
-    assert mine.json() == {"session_id": sid_a, "stopped": True}
+    assert mine.json() == {"session_id": sid_a, "stopped": True, "held": 0}
     stopped.clear()
 
     theirs = world.call("b", "POST", "/api/chat/interrupt", json={"session_id": sid_a})
     # Same answer a quiet session gives (interrupt is idempotent) — and nothing was stopped.
-    assert theirs.status_code == 200 and theirs.json() == {"session_id": sid_a, "stopped": False}
+    assert theirs.status_code == 200 and theirs.json() == {"session_id": sid_a, "stopped": False, "held": 0}
     assert stopped == []
+
+
+def test_a_device_cannot_send_on_or_read_the_waiting_of_another_devices_session(world):
+    """Stop means stop's two routes answer like a quiet session for a session that is not the caller's."""
+    sid_a = world.device_session("a")
+    sent: list[str] = []
+
+    async def _send_on(sid):
+        sent.append(sid)
+        return 1
+
+    world.bridge.send_on = _send_on
+    theirs = world.call("b", "POST", "/api/chat/send-on", json={"session_id": sid_a})
+    assert theirs.status_code == 200 and theirs.json() == {"session_id": sid_a, "sent": 0}
+    assert sent == []
+    mine = world.call("a", "POST", "/api/chat/send-on", json={"session_id": sid_a})
+    assert mine.json() == {"session_id": sid_a, "sent": 1} and sent == [sid_a]
+
+    world.bridge.waiting_state = lambda sid: {"session_id": sid, "running": True, "waiting": 3, "held": [1]}
+    # A session path of someone else's session is the 404 of none, like /messages (session-path guard).
+    assert world.call("b", "GET", f"/api/sessions/{sid_a}/waiting").status_code == 404
+    assert world.call("a", "GET", f"/api/sessions/{sid_a}/waiting").json()["waiting"] == 3
 
 
 def test_the_operator_can_interrupt_any_session(world):

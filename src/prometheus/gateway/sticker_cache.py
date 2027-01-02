@@ -92,3 +92,12 @@ def build_animated_sticker_injection(emoji: str = "") -> str:
     if emoji:
         return attachment_note(f"The user sent an animated sticker: {emoji}")
     return "[The user sent an animated sticker]"
+
+
+def build_unseen_sticker_injection(emoji: str) -> str:
+    """Build injection text for a still sticker whose picture was not described."""
+    from prometheus.utils.file_extract import attachment_note
+
+    which = f" ({emoji})" if emoji else ""
+    return attachment_note(
+        f"The user sent a sticker{which}. You have not seen its picture; do not guess what it shows.")

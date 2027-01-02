@@ -1055,6 +1055,11 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             logger.warning(line, status.upper(), detail, model_name)
         else:
             logger.info(line, status, detail, model_name)
+        if status in ("supported", "unsupported") and (_server := getattr(provider, "thinking_server", "")):
+            # It answers what the app asks about the switch as well (providers/thinking_check.py).
+            from prometheus.providers import thinking
+            thinking.record(_server, model_name, thinking.Switch(
+                thinking.WORKS if status == "supported" else thinking.ALWAYS_ON, True, reason=""))
 
     # Context size detection. The value is CONSUMED (passed to the compactor
     # below), not just logged — it used to be logged only, so a config
@@ -1730,8 +1735,11 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     lcm_engine = None
     try:
         from prometheus.memory.lcm_engine import LCMEngine
+        from prometheus.providers.main_model import live_main_model
         from prometheus.tools.builtin.lcm_grep import set_lcm_engine
-        lcm_engine = LCMEngine(provider)
+        # Summaries go to the main provider, so they are sent the main model, read at each call
+        # (context.summary_model wins when it names one). They were sent "default", which vLLM refuses.
+        lcm_engine = LCMEngine(provider, main_model=live_main_model(model_router, model_name))
         set_lcm_engine(lcm_engine)
         logger.info("LCM engine initialised")
     except Exception as exc:
@@ -1820,6 +1828,15 @@ async def run_daemon(args: argparse.Namespace) -> bool:
         set_main_watch(_tool_watch)
         tasks.append(asyncio.create_task(_tool_watch.run_forever()))
 
+    # Whether the thinking switch works on each model. Loads nothing and wakes
+    # nothing: the main model is asked at start only on a server that has just
+    # the one and is not a saved machine.
+    from prometheus.providers import thinking_check
+    from prometheus.providers.thinking import server_key
+    _saved = {server_key(s.provider, s.base_url) for s in backend_registry.specs() if not s.is_primary}
+    if (_thinking_look := thinking_check.start(provider, model_name, _saved)) is not None:
+        tasks.append(_thinking_look)
+
     def _signal_handler() -> None:
         logger.info("Shutdown signal received")
         release_daemon_lock()
@@ -1845,6 +1862,10 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # registered later replay all earlier attachments, so construction order
     # doesn't matter. Adding a gateway (Discord — G2) = construct + register.
     gateway_registry = GatewaySubsystemRegistry()
+    if compactor is not None:
+        # The chat apps' /context shows the window the server has now, not the one it had at start.
+        compactor.window_listeners.append(
+            lambda window: gateway_registry.attach("_detected_context_size", window))
     if cost_tracker is not None:
         gateway_registry.attach("cost_tracker", cost_tracker)
 
@@ -3020,11 +3041,16 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             and telemetry is not None
         ):
             from prometheus.learning.gepa import GEPAOptimizer
+            from prometheus.providers.main_model import live_main_model
             from prometheus.sentinel.gepa_engine import GEPAEngine
 
             evals_cfg = config.get("evals", {}) or {}
             gepa_optimizer = GEPAOptimizer(
                 provider=provider,
+                # Variants are written by the main provider, so with no
+                # learning.gepa_model they are sent the main model, read at each
+                # call. They were sent "default", which vLLM refuses.
+                main_model=live_main_model(model_router, model_name),
                 # Decides whether variants may be generated at all: a hosted
                 # provider only with learning.gepa_allow_hosted: true.
                 provider_name=model_config.get("provider", "llama_cpp"),

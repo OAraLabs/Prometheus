@@ -217,8 +217,13 @@ class KlingVideoTool(BaseTool):
 
         access_key, secret_key = _kling_keys(kling)
         if not (access_key and secret_key):
-            ak_env = kling.get("access_key_env") or _KLING_ACCESS_KEY_ENV
-            sk_env = kling.get("secret_key_env") or _KLING_SECRET_KEY_ENV
+            from prometheus.providers.registry import key_variable_name
+
+            # A value that is not shaped like a variable name may be the key itself: it is never printed.
+            ak_env = (key_variable_name(kling.get("access_key_env") or _KLING_ACCESS_KEY_ENV)
+                      or "<the variable kling.access_key_env names>")
+            sk_env = (key_variable_name(kling.get("secret_key_env") or _KLING_SECRET_KEY_ENV)
+                      or "<the variable kling.secret_key_env names>")
             return ToolResult(
                 output=(
                     f"video_generate: Kling API keys not configured. This is "

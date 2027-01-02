@@ -22,6 +22,7 @@ from prometheus.engine.messages import ConversationMessage, TextBlock
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 from prometheus.providers.retry import stream_with_retry
+from prometheus.providers.stream_errors import raise_stream_error
 from prometheus.providers.base import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
@@ -30,6 +31,7 @@ from prometheus.providers.base import (
     ModelProvider,
 )
 from prometheus.providers.registry import provider_base_url
+from prometheus.providers.thinking import SWITCHED_ON, room_for, saw_thinking, server_key, wanted
 from prometheus.providers.stub import (
     MAX_RETRIES,
     RETRYABLE_STATUS_CODES,
@@ -266,7 +268,7 @@ class LlamaCppProvider(ModelProvider):
                     content=[TextBlock(text="Reply with the single word: ready")],
                 )],
                 max_tokens=64,
-                suppress_thinking=suppress,
+                thinking="off" if suppress else "default",
             )
             payload = self._build_request_payload(req)
             payload["stream"] = False
@@ -441,34 +443,50 @@ class LlamaCppProvider(ModelProvider):
         report disabled, and the restart would look like it simply failed.
         Verified against the live /props payload on 2026-08-15.
         """
-        url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                props = resp.json()
-
-            modalities = props.get("modalities") or {}
-            multimodal = bool(modalities.get("vision", False))
-            if not multimodal:
-                multimodal = props.get("multimodal", False)
-            if not multimodal:
-                dgs = props.get("default_generation_settings", {})
-                multimodal = dgs.get("multimodal", False)
-
-            self.supports_vision = bool(multimodal)
+            self.can_see = await self._ask_vision()
+            self.supports_vision = bool(self.can_see)
             log.info("Vision detection: multimodal=%s (endpoint=%s)",
                      self.supports_vision, self._base_url)
             return self.supports_vision
 
         except (httpx.HTTPError, httpx.ConnectError) as exc:
             log.warning("Vision detection failed (server unreachable): %s", exc)
-            self.supports_vision = False
+            self.supports_vision, self.can_see = False, None
             return False
         except (KeyError, ValueError) as exc:
             log.warning("Vision detection failed (bad response): %s", exc)
-            self.supports_vision = False
+            self.supports_vision, self.can_see = False, None
             return False
+
+    async def _ask_vision(self) -> bool | None:
+        """What ``/props`` says about vision, in any of the three shapes; None when it says nothing."""
+        async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
+            resp = await client.get(f"{self._base_url}/props")
+            resp.raise_for_status()
+            props = resp.json()
+        said = [
+            shape[key]
+            for shape, key in (
+                (props.get("modalities") or {}, "vision"),
+                (props, "multimodal"),
+                (props.get("default_generation_settings") or {}, "multimodal"),
+            )
+            if key in shape
+        ]
+        return any(said) if said else None
+
+    async def can_see_now(self) -> bool | None:
+        if self.can_see is False:
+            try:
+                said = await self._ask_vision()
+                self.can_see = False if said is None else said
+            except Exception as exc:  # noqa: BLE001 - whatever /props answered, the last answer stands
+                log.info("Vision could not be checked again (%s)", exc)
+        return self.can_see
+
+    def picture_refused(self) -> None:
+        self.can_see = False
 
     async def detect_tool_template(self, model_name: str | None = None) -> Any:
         """What the served chat template does with tools, from ``/props``.
@@ -629,11 +647,24 @@ class LlamaCppProvider(ModelProvider):
             "Refusing to degrade silently."
         )
 
-    def _effective_suppress(self, request: ApiMessageRequest) -> bool:
-        """Per-call override wins; otherwise fall back to provider default."""
-        if request.suppress_thinking is None:
-            return self._suppress_thinking
-        return request.suppress_thinking
+    @property
+    def thinking_server(self) -> str:
+        return server_key("llama_cpp", self._base_url)
+
+    def _asks(self, request: ApiMessageRequest) -> bool | None:
+        """What is sent about thinking: False for none, True for some, None for nothing.
+
+        Until the owner sets ``thinking:`` this is exactly what it was before there was such a setting: the call's own
+        ``suppress_thinking``, else this client's. Then ``auto`` is that default (off, except in a coding run).
+        """
+        setting = self.configured_thinking
+        if setting is None and request.thinking is None:
+            suppress = self._suppress_thinking if request.suppress_thinking is None else request.suppress_thinking
+            return False if suppress else None
+        want = wanted(setting, request)
+        if want is None and request.thinking is None and request.suppress_thinking is not False:
+            return False
+        return want
 
     def _build_request_payload(self, request: ApiMessageRequest) -> dict[str, Any]:
         """Build the /v1/chat/completions JSON body.
@@ -697,12 +728,18 @@ class LlamaCppProvider(ModelProvider):
         # Thinking suppression — send BOTH keys so the fix is model-agnostic
         # across gemma (responds to ``thinking``) and Qwen (responds to
         # ``enable_thinking``).  See __init__ docstring for the backstory.
-        if self._effective_suppress(request):
+        think = self._asks(request)
+        if think is False:
             existing = payload.get("chat_template_kwargs") or {}
             merged = dict(existing)
             merged.setdefault("thinking", False)
             merged.setdefault("enable_thinking", False)
             payload["chat_template_kwargs"] = merged
+        elif think:
+            payload["chat_template_kwargs"] = {
+                **(payload.get("chat_template_kwargs") or {}), **SWITCHED_ON["chat_template_kwargs"]}
+        if self.configured_thinking is not None:
+            payload["max_tokens"] += room_for(self.thinking_server, request.model, request)
 
         return payload
 
@@ -856,7 +893,7 @@ class LlamaCppProvider(ModelProvider):
         url = f"{self._base_url}/v1/chat/completions"
         log.debug("POST %s model=%s messages=%d grammar=%s suppress_thinking=%s",
                   url, request.model, len(payload["messages"]),
-                  bool(payload.get("grammar")), self._effective_suppress(request))
+                  bool(payload.get("grammar")), self._asks(request) is False)
 
         accumulated_text = ""
         accumulated_reasoning = ""
@@ -899,6 +936,7 @@ class LlamaCppProvider(ModelProvider):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    raise_stream_error(chunk, response)
 
                     # Ground truth for "what served this call" — llama.cpp
                     # echoes it on every chunk. Cheap, and unlike a boot-time
@@ -952,7 +990,7 @@ class LlamaCppProvider(ModelProvider):
         # marker into the reasoning stream when --reasoning-budget runs out.
         # Record it (outcome="partial") so budget pressure is queryable —
         # coding-mode turns run thinking-on and need this observable.
-        if accumulated_reasoning and REASONING_BUDGET_MARKER in accumulated_reasoning:
+        if accumulated_reasoning and REASONING_BUDGET_MARKER in accumulated_reasoning and request.thinking is None:
             log.warning(
                 "llama.cpp reasoning budget exhausted (reasoning_chars=%d, "
                 "content_chars=%d, finish=%s)",
@@ -968,14 +1006,17 @@ class LlamaCppProvider(ModelProvider):
         # Empty-content handling: log + record + best-effort fallback to
         # reasoning_content so the call returns SOMETHING actionable instead
         # of silently swallowing the answer.
-        final_text, _recorded = self._finalize_content(
-            accumulated_text,
-            accumulated_reasoning,
-            finish_reason,
-            model=request.model,
-            output_tokens=output_tokens,
-            has_tool_calls=bool(accumulated_tool_calls),
-        )
+        # The thinking check's short questions may end that way: no failure.
+        final_text = accumulated_text
+        if request.thinking is None:
+            final_text, _recorded = self._finalize_content(
+                accumulated_text,
+                accumulated_reasoning,
+                finish_reason,
+                model=request.model,
+                output_tokens=output_tokens,
+                has_tool_calls=bool(accumulated_tool_calls),
+            )
 
         # When a fallback was applied, emit one terminal text delta so
         # streaming consumers (the briefing job accumulates from deltas, not
@@ -993,6 +1034,10 @@ class LlamaCppProvider(ModelProvider):
             final_choice, model=request.model
         )
 
+        asked = self._asks(request)
+        thought_apart = bool(accumulated_reasoning.strip())
+        if asked is False and request.thinking is None:
+            saw_thinking(self.thinking_server, request.model, final_message, apart=thought_apart)
         unreadable = _unreadable_call_ids(final_choice, finish_reason)
         yield ApiMessageCompleteEvent(
             message=final_message,
@@ -1007,4 +1052,6 @@ class LlamaCppProvider(ModelProvider):
             unreadable_tool_calls=unreadable,
             unreadable_targets=_unreadable_targets(final_choice, unreadable),
             served_model=served_model,
+            thinking_asked=asked,
+            thought_apart=thought_apart,
         )

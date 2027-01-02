@@ -48,6 +48,7 @@ from typing import Any
 
 import yaml
 
+from prometheus.providers.thinking import written_setting
 from prometheus.web.network import (
     PersistError,
     _edit_text,
@@ -628,6 +629,8 @@ def _build_auto_save_entry(section: Mapping[str, Any]) -> dict[str, Any] | None:
     raw_env = str(section.get("api_key_env") or "").strip()
     if provider in KEYED_PROVIDERS and raw_env and ENV_NAME_RE.match(raw_env):
         entry["api_key_env"] = raw_env
+    if (thinking := written_setting(section)) is not None:
+        entry["thinking"] = thinking
     return entry
 
 
@@ -759,6 +762,7 @@ def plan_change(
                     is_primary=False,
                     api_key_env=auto_entry.get("api_key_env"),
                     saved_models=None,
+                    thinking=auto_entry.get("thinking"),
                 )
 
     edits: list[tuple[tuple[str, ...], Any]] = []
@@ -804,6 +808,9 @@ def plan_change(
         for stale_key in ("api_key", "base_url_env"):
             if section.get(stale_key) not in (None, ""):
                 edits.append((("model", stale_key), ""))
+        # The machine's own setting, not the one of whatever ran before.
+        if spec.thinking != written_setting(section):
+            edits.append((("model", "thinking"), spec.thinking or "auto"))
 
         # Context budget: use the machine's explicit `context_limit` when configured; otherwise reset a cloud
         # provider's untouched default budget (or a previous machine's explicit `context_limit`) back to setup's
@@ -870,7 +877,8 @@ def plan_change(
         edits.append((("model", "model"), model))
 
     # What the previous provider left that would be read as the new one's.
-    stale = ("api_key", "base_url", "base_url_env") if switched else (("api_key",) if asked.api_key else ())
+    stale = (("api_key", "base_url", "base_url_env", "thinking") if switched
+             else (("api_key",) if asked.api_key else ()))
     for name in stale:
         if section.get(name) not in (None, ""):
             edits.append((("model", name), ""))

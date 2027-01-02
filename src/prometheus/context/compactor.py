@@ -136,6 +136,9 @@ MIN_SPAN_MESSAGES = 4
 # pass re-summarised a slightly longer prefix — every round, for hours.
 TARGET_FRACTION = 0.70
 
+#: How often, at most, a server is asked for a window it has not told.
+ASK_FOR_WINDOW_S = 60.0
+
 # The projected-overflow rule looks at the largest tool result in this many
 # most recent tool rounds: the next round can bring back one like it.
 RECENT_TOOL_ROUNDS = 5
@@ -299,6 +302,7 @@ class ContextCompactor:
         windows: Callable[[], Mapping[str, Any]] | None = None,
         backend_hints: Mapping[str, int] | None = None,
         threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        servers: Any | None = None,
     ) -> None:
         from prometheus.learning.llm_envelope import LLMCallEnvelope
 
@@ -321,6 +325,9 @@ class ContextCompactor:
         # callable, not a snapshot): a box that restarted onto another model is
         # re-sized on the next turn, not the next daemon restart.
         self._windows = windows
+        # The owner's own servers (``BackendRegistry``), to ask one for its
+        # window again. That only reads, and never loads a model.
+        self._servers = servers
         self._backend_hints: dict[str, int] | Callable[[], Mapping[str, int]] = (
             backend_hints if callable(backend_hints) else dict(backend_hints or {})
         )
@@ -358,6 +365,16 @@ class ContextCompactor:
         self._model_calibration: dict[str, float] = {}
         # model -> the window its provider stated in an over-window refusal.
         self._learned_windows: dict[str, int] = {}
+        # model -> does the server publish the window it refuses at? Asked right
+        # after the refusal. Only then is a bigger number from it believed later.
+        self._publishes_what_it_serves: dict[str, bool] = {}
+        # server -> when it was last asked for a window it had not told.
+        self._window_asked: dict[str, float] = {}
+        self._window_said: set[tuple[str, str, int]] = set()
+        self._read_shares: dict[str, float] = {}
+        # Told when the main server's window turns out to be another than at
+        # start: every surface of the daemon shows the same number.
+        self.window_listeners: list[Callable[[int | None], None]] = []
         # return_none: failures are already loud (silent_failures + failed
         # subsystem_runs); apply() then falls back explicitly. Not redacted:
         # the summary replaces turns of the live conversation, and a token
@@ -382,6 +399,7 @@ class ContextCompactor:
         signal_bus: Any | None = None,
         detected_limit: int | None = None,
         registry: Any | None = None,
+        servers: Any | None = None,
     ) -> "ContextCompactor | None":
         """Build from the loaded prometheus.yaml dict.
 
@@ -393,6 +411,9 @@ class ContextCompactor:
         needs no config entry at all — which is the point, because an
         exact-filename override silently stops matching the moment the GGUF
         is swapped, and the failure is a total inability to answer.
+
+        *servers* is a registry used only to ask a server for its window again,
+        for a process without the daemon's own *registry* (the terminal chat).
         """
         cfg = config or {}
         comp = cfg.get("compaction") or {}
@@ -474,6 +495,7 @@ class ContextCompactor:
             # The registry's per-backend windows (live) and operator hints — None
             # when the daemon booted without a registry (tests, web-only).
             windows=registry.detected_windows if registry is not None else None,
+            servers=servers if servers is not None else registry,
             backend_hints=registry.context_hints if registry is not None else {},
             cloud_default_limit=int(
                 ctx.get("cloud_default_limit", DEFAULT_CLOUD_LIMIT)
@@ -625,7 +647,8 @@ class ContextCompactor:
         budgeted at ``cloud_default_limit`` and never compacts before the
         provider refuses. The refusal names the real limit; from then on it
         caps the budget for that model (for this process: it is not written
-        anywhere). Only ever lowers a window. True when it did.
+        anywhere). Only ever lowers a window; :meth:`_has_more_room_now` raises
+        it again. True when it did.
         """
         try:
             stated = int(window)
@@ -637,11 +660,127 @@ class ContextCompactor:
         if stated >= self._resolve_limit(name, None)[0]:
             return False
         self._learned_windows[name] = stated
+        self._publishes_what_it_serves.pop(name, None)
         log.warning(
             "ContextCompactor: %s refused a prompt as over a %d-token window; "
             "budgeting it at that from now on (was %d)",
             name, stated, self._resolve_configured_limit(name, None)[0],
         )
+        return True
+
+    def _server_of(self, model: str | None, backend: str | None = None) -> str | None:
+        """Which of the owner's servers serves *model* (its name in the registry); None for a cloud model."""
+        if self._servers is None:
+            return None
+        from prometheus.providers.backends import PRIMARY_NAME
+
+        name = model or self._model or ""
+        box = backend or (PRIMARY_NAME if name == self._model else next(
+            (box for box, seen in (self._windows() if self._windows else {}).items() if seen.model == name), None))
+        return box if box is not None and self._servers.status(box) is not None else None
+
+    async def _ask(self, box: str) -> Any | None:
+        """*box*'s status, read now; None when it did not answer. Keeps the main server's window when it says one."""
+        from prometheus.providers.backends import PRIMARY_NAME
+
+        try:
+            status = await self._servers.probe(box, force=True)  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001 - removed meanwhile: nothing is known
+            log.debug("the window of %s could not be read", box, exc_info=True)
+            return None
+        if not status.ok:
+            return None
+        # LM Studio between two loads has no window: the owner may be giving the
+        # model a bigger one, and only the next message loads it.
+        window = int(status.n_ctx or 0) or None
+        if box == PRIMARY_NAME and window != self._detected_limit and (window or status.provider == "lm_studio"):
+            log.warning("the main server's window is %s tokens now (it was %s)", window or "an unknown number of",
+                        self._detected_limit or "unknown")
+            self._detected_limit = window
+            if window is None:
+                self._window_asked.pop(box, None)  # ask after the next reply, however soon that is
+            for tell in self.window_listeners:
+                tell(window)
+        return status
+
+    async def server_after_reply(self, model: str | None, backend: str | None = None, *, again: bool = False) -> Any | None:
+        """The status of the owner's server that just answered for *model*; None for a cloud model.
+
+        LM Studio says its window only once a model is loaded, and the first message is what loads it. A server that was
+        still starting with the daemon is the same. So the window is read after a reply while it is not known, and when
+        *again* says what is known can't be right. Once a minute at most: some servers never say.
+        """
+        box = self._server_of(model, backend)
+        if box is None:
+            return None
+        status = self._servers.status(box)  # type: ignore[union-attr]
+        if status.provider == "ollama":
+            # It loads the window each request asks for: reading that back says nothing new.
+            return status
+        now = time.monotonic()
+        if again or (not self.is_measured(model, backend)
+                     and now - self._window_asked.get(box, float("-inf")) >= ASK_FOR_WINDOW_S):
+            self._window_asked[box] = now
+            await self._ask(box)
+        return self._servers.status(box)  # type: ignore[union-attr]
+
+    def usual_share(self, session_id: str) -> float:
+        """The most a server has read of what this chat was estimated at; 0.0 before the first reply."""
+        return self._read_shares.get(session_id, 0.0)
+
+    def note_share(self, session_id: str, share: float) -> None:
+        if len(self._read_shares) >= _CALIBRATION_MAX_SESSIONS:
+            self._read_shares.clear()
+        self._read_shares[session_id] = max(share, self._read_shares.get(session_id, 0.0))
+
+    def first_time_said(self, session_id: str, server: str, window: int) -> bool:
+        """True once per chat, server and window: a warning about it belongs in the chat, but not under every answer."""
+        key = (session_id, server, window)
+        if key in self._window_said:
+            return False
+        if len(self._window_said) >= _CALIBRATION_MAX_SESSIONS:
+            self._window_said.clear()
+        self._window_said.add(key)
+        return True
+
+    async def _has_more_room_now(self, model: str | None) -> bool:
+        """Ask the server again before a small window shortens or refuses a chat. True when it has a bigger one now.
+
+        Two small windows used to last until Prometheus was restarted: one learned from a refusal while the server was
+        briefly running small, and one the owner has since made bigger because the chat said so.
+
+        A learned window needs care. Right after the refusal this only notes whether the server publishes the window it
+        refused at. One that publishes more than it serves is not believed later either, or each long turn would be
+        refused, learned and forgotten again. A cloud model is never asked.
+        """
+        from prometheus.providers.local_probe import MIN_WINDOW
+
+        name = model or self._model or ""
+        learned = self._learned_windows.get(name)
+        trusted = self._publishes_what_it_serves.get(name)
+        before = self.limit_for(name)
+        box = self._server_of(name)
+        if box is None or trusted is False:
+            return False
+        if learned is None and (before >= MIN_WINDOW or self._servers.status(box).provider == "ollama"):  # type: ignore[union-attr]
+            return False
+        status = await self._ask(box)
+        if status is None:
+            return False
+        if learned is None:
+            return self.limit_for(name) > before
+        published = int(status.n_ctx or 0)
+        if trusted is None:
+            self._publishes_what_it_serves[name] = 0 < published <= learned
+            return False
+        if published <= learned:
+            return False
+        if published < self._resolve_configured_limit(name, None)[0]:
+            self._learned_windows[name] = published
+        else:
+            del self._learned_windows[name]
+        log.warning("ContextCompactor: %s has a %d-token window again (it refused a prompt at %d); budgeting it at that",
+                    name, published, learned)
         return True
 
     def _resolve_limit(self, model: str | None, backend: str | None) -> tuple[int, str]:
@@ -1182,6 +1321,10 @@ class ContextCompactor:
         projected_fits = tokens_before + out_room + largest <= limit
         if tokens_before <= threshold and projected_fits:
             return messages
+        if await self._has_more_room_now(model):
+            return await self.apply(
+                messages, session_id=session_id, system_prompt=system_prompt, tools_chars=tools_chars, model=model,
+                max_tokens=max_tokens)
         trigger = "threshold" if tokens_before > threshold else "projected"
         # The line this pass must get under, and the lower point it aims at.
         ceiling = max(1, min(threshold, limit - out_room - largest))

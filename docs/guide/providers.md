@@ -106,6 +106,22 @@ The context window follows the box. `/api/status`, `/api/lcm`, and `/context` re
 
 Backend overrides **persist**: the binding is stored beside the session's workspace and re-applied at boot — onto a box the boot probe found up, and only those. A session whose box is down comes back on the primary, noted once in the boot log. Cloud overrides stay RAM-only, as they always were.
 
+## Thinking on or off
+
+Many models think before they answer. That can help with hard work, and it makes a chat slow. One setting decides it, for the main model (`model.thinking`) and for each saved machine (`backends.<name>.thinking`):
+
+| | Chats, bots, routines | Coding runs | Titles, summaries, memory |
+|---|---|---|---|
+| `auto` | llama.cpp and Ollama: off. vLLM, LM Studio, TensorFold, plain servers: as the server does by itself | On where the model thinks by itself | Off |
+| `on` | On | On | Off |
+| `off` | Off | Off | Off |
+
+Change it in the app, with `PUT /api/model/thinking` or `PUT /api/backends/{name}/thinking`, or in the file. Through the app or the API it counts from the next message, without a restart. Cloud models are not affected. An `openai_compatible` server at a public address counts as one: it is sent nothing about thinking, titles and memory included, until you choose `on` or `off` for it. The older `suppress_thinking` line does nothing there.
+
+Not every model can be switched, and a server can ignore the request without saying so. So Prometheus asks each model three short questions (at most 64 tokens each) and looks at the answers: `works`, `always_on`, `always_off`, or `refused` when the server refuses the request. This never loads a model or wakes a machine: a main model on llama.cpp, vLLM or TensorFold is asked after the start, and any other model, or one on a saved machine, after its first real answer. Where thinking can't be turned off, titles and memory get more room, so they still get an answer.
+
+The older `model.suppress_thinking` keeps working. `true` turns thinking off in chats and leaves coding runs alone, on every engine. `false` turns it on; on llama.cpp that includes titles and memory, as before. When both lines are there, `thinking` wins.
+
 ## Adapter strictness
 
 The Model Adapter Layer validates every tool call before execution and repairs what it can (fuzzy tool-name matching, JSON extraction from markdown fences, type coercion). How aggressively it intervenes is the **strictness tier**:
