@@ -4094,6 +4094,13 @@ async def _run_loop(
             _deg = degrade_notice_this_turn[0] if degrade_notice_this_turn else None
             answered_by = served_model_this_turn or (
                 _deg.model if _deg is not None else context.model) or None
+            if _deg is None and not final_message.tool_uses:
+                # The turn's answer is complete: a server of the owner's that
+                # was never asked about thinking is asked now, in the
+                # background (daemon only), while its model is still loaded.
+                from prometheus.providers import thinking_check
+
+                thinking_check.after_reply(context.provider, context.model, served_model_this_turn)
             yield AssistantTurnComplete(
                 message=final_message, usage=usage, stop_reason=_cut_stop, served_model=answered_by), usage
             # SUNRISE PeriodicNudge: one completed assistant round. Ask the

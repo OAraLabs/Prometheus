@@ -191,6 +191,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("DELETE", "/api/backends/{name}"),
     ("POST", "/api/backends/{name}/probe"),
     ("POST", "/api/backends/{name}/test"),
+    ("GET", "/api/backends/{name}/thinking"),
+    ("PUT", "/api/backends/{name}/thinking"),
+    ("POST", "/api/backends/{name}/thinking/check"),
     # /api/benchmarks
     ("POST", "/api/benchmarks/run"),
     # /api/chat
@@ -259,6 +262,9 @@ OPERATOR_ONLY: frozenset[tuple[str, str]] = frozenset({
     ("GET", "/api/model"),
     ("PUT", "/api/model"),
     ("POST", "/api/model/check-key"),
+    ("GET", "/api/model/thinking"),
+    ("PUT", "/api/model/thinking"),
+    ("POST", "/api/model/thinking/check"),
     # /api/models
     ("GET", "/api/models"),
     # a model name the owner adds to (or takes off) a cloud preset's picker list; saved to prometheus.yaml

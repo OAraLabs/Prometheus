@@ -1680,6 +1680,9 @@ class WebSocketBridge:
         # Stop means stop: turn_waiting frames, `waiting` on a user echo, held messages after a Stop and the
         # one-tap send-on (WS send_on, POST /api/chat/send-on, GET /api/sessions/{id}/waiting).
         caps.append("turn_waiting")
+        # GET/PUT /api/model/thinking and /api/backends/{name}/thinking, and the same block in each GET /api/backends
+        # row (web/thinking_routes.py): a client shows the switch only where this is.
+        caps.append("thinking_switch")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
     async def _system_note(self, session_id: str, content: str, **extra: Any) -> None:
@@ -3032,12 +3035,23 @@ class WebSocketBridge:
             # already streamed to every client) is kept as a partial
             # assistant turn so the visible bubble survives a reload. A stop
             # mid-round-N>1 drops only round N's in-flight tail — the
-            # completed rounds carry the substance.
+            # completed rounds carry the substance. "Nothing appended yet"
+            # counts the turn's OWN rows: a message that came in while it ran
+            # (waiting) is not one, and the partial goes in front of it, so the
+            # waiting message is still read last when it is sent on.
             interrupted_row_id: int | None = None
             if original_len is not None:
-                if len(session.messages) == original_len and accumulated:
+                if accumulated:
                     from prometheus.engine.agent_loop import _make_assistant_msg
-                    session.messages.append(_make_assistant_msg(accumulated))
+                    keep_stopped_reply = getattr(session, "keep_stopped_reply", None)
+                    if keep_stopped_reply is not None:
+                        # Only into the chat this turn ran on: a /reset while it
+                        # wrote gave the session a new list, and the old turn's
+                        # words are not that chat's.
+                        if session.get_messages() is messages:
+                            keep_stopped_reply(original_len, _make_assistant_msg(accumulated))
+                    elif len(session.messages) == original_len:
+                        session.messages.append(_make_assistant_msg(accumulated))
                 interrupted_row_id = session.persist_loop_result(original_len)
             # The rows it left are kept: a local model reads, right after the last one, that the person stopped
             # here (engine/newest_first.py STOP_MARK).
@@ -3124,7 +3138,9 @@ class WebSocketBridge:
             # message took the same 400 — unrecoverable, because the web surface
             # has no /reset. Note the deliberate asymmetry with the interrupt path
             # above, which KEEPS its tail: a user stop means "keep what you got",
-            # a failure means the opposite.
+            # a failure means the opposite. Only the turn's OWN rows go: a message
+            # that came in while it ran (one waiting for its turn) stays, in order,
+            # and its turn then reads it last (ChatSession.rollback_to/turn_rows).
             discarded = 0
             if original_len is not None:
                 rollback_to = getattr(session, "rollback_to", None)

@@ -56,6 +56,11 @@ log = logging.getLogger(__name__)
 
 MAX_SESSION_MESSAGES = 50
 
+#: How many of the latest rows that came in through ``add_user_message`` a session remembers, by identity, so a turn
+#: that fails or is stopped can tell them from its own rows. A turn's tail only ever holds the few that arrived while
+#: it ran; past this the oldest is forgotten and falls back to the saved-row rule.
+SENT_IN_REMEMBERED = 256
+
 # feat/session-rehydrate: the cold-start restore window. Rows first (one
 # newest-anchored page), then an estimated-token cap applied newest-first —
 # the compactor's relief valve is single-pass and off by default, so the
@@ -248,7 +253,7 @@ class ChatSession:
         "session_id", "messages", "created_at",
         "queued_steers", "queued_prompts",
         "_lcm_engine", "_compaction_tasks",
-        "_lcm_persisted_len", "_lcm_persisted_ahead",
+        "_lcm_persisted_len", "_lcm_persisted_ahead", "_sent_in",
         "_turn_index_offset", "_turn_index_anchored",
         "_cleared", "_bot_budget_meter_factory",
     )
@@ -282,6 +287,11 @@ class ChatSession:
         # appending its unpersisted tail below it.
         self._lcm_persisted_len: int = 0
         self._lcm_persisted_ahead: set[int] = set()
+        # Rows that came in through add_user_message (a person's message, or a result injected from outside the
+        # turn), by identity. The loop appends its own rows straight onto the list, so these are the rows past a
+        # running turn's start that are NOT that turn's: rollback_to() keeps them and keep_stopped_reply() goes in
+        # front of them. It holds the objects, so an id is never reused while it is here.
+        self._sent_in: dict[int, ConversationMessage] = {}
         # Added to each row's list position to stamp its durable turn_index
         # at persist time. turn_index is the prompt position, unique per
         # session (a migrated store's guard refuses a repeat), so every place
@@ -418,6 +428,7 @@ class ChatSession:
             )
         if author is not None:
             message.author = author
+        self._note_sent_in(message)
         self.messages.append(message)
         # seal=False: this writes ONE row that may sit ABOVE a running
         # turn's still-unpersisted tail (Beacon sends mid-turn; the echo
@@ -834,7 +845,9 @@ class ChatSession:
         new turn_index instead of the popped row's.
         """
         if self.messages:
-            self.messages.pop()
+            popped = self.messages.pop()
+            if self._sent_in.get(id(popped)) is popped:
+                del self._sent_in[id(popped)]
             idx = len(self.messages)
             if idx < self._lcm_persisted_len or idx in self._lcm_persisted_ahead:
                 # The popped row stays durable at its index; the next message
@@ -861,41 +874,99 @@ class ChatSession:
         truncated the offending result away, but it cannot fire before round
         ``microcompact_after_turns`` — and the turn dies on round 0.
 
-        One kind of row past ``length`` is NOT the failed turn's: a message the
-        user sent while the turn was running. It was saved the moment it
-        arrived (above the turn's still-unsaved tail), so it is kept, in its
-        order, right behind ``length``. Dropping it used to leave it in the
-        store while the model never saw it again.
+        The rows past ``length`` that are NOT the failed turn's are the ones
+        that came in while it ran (:meth:`turn_rows`): a message someone sent,
+        or a result injected from outside the turn. They are kept, in their
+        order, right behind ``length``, whether or not the store has them.
+        This used to keep only rows already saved, so without a store (or
+        after a write that did not land) the waiting message went with the
+        failed turn's rows and its own turn answered the first message again.
 
         Discarded durable rows stay in LCM (append-only, unchanged) but the
         watermark retreats for each freed position, so the NEXT message
         written there persists instead of being skipped as already-written,
         and the numbering re-anchors so new rows land above every saved one.
+        A kept row keeps its saved mark. A kept row the store does not have
+        yet (its write did not land) is written here: every later save starts
+        past it, and a turn's end seals over it, so this is its last chance.
         """
         length = max(0, length)
         if len(self.messages) <= length:
             return 0
         tail = list(enumerate(self.messages[length:], start=length))
-        kept = [
-            message for position, message in tail
-            if self._is_saved(position) and _is_user_message(message)
-        ]
+        own = set(self.turn_rows(length))
+        kept = [(message, self._is_saved(position)) for position, message in tail if position not in own]
         if any(self._is_saved(position) for position, _ in tail):
             # A row past ``length`` is durable (kept or not): the next rows
             # must be numbered above it.
             self._turn_index_anchored = False
         del self.messages[length:]
-        self.messages.extend(kept)
-        # The kept rows now sit at length, length + 1, ...; all of them saved.
+        self.messages.extend(message for message, _ in kept)
+        # The kept rows now sit at length, length + 1, ...; the saved ones stay marked saved.
         ahead = {i for i in self._lcm_persisted_ahead if i < length}
-        ahead.update(range(length, length + len(kept)))
+        ahead.update(length + j for j, (_, saved) in enumerate(kept) if saved)
         watermark = min(self._lcm_persisted_len, length)
         while watermark in ahead:
             ahead.discard(watermark)
             watermark += 1
         self._lcm_persisted_len = watermark
         self._lcm_persisted_ahead = ahead
+        if not all(saved for _, saved in kept):
+            # seal=False: write only the kept rows still missing; settle nothing else.
+            self._persist_to_lcm(length, seal=False)
         return len(tail) - len(kept)
+
+    def turn_rows(self, length: int) -> list[int]:
+        """Positions past ``length`` that a turn which started at ``length`` appended itself.
+
+        ``run_loop`` appends its rows (answers, tool calls, tool results, its
+        own notes) straight onto ``self.messages``. Every other row there came
+        in while the turn ran: through :meth:`add_user_message`, or (the rule
+        before) a person's message already saved, which a turn's own rows
+        never are until the turn ends.
+        """
+        return [i for i in range(max(0, length), len(self.messages)) if not self._came_in(i)]
+
+    def keep_stopped_reply(self, length: int, message: ConversationMessage) -> bool:
+        """Keep what a stopped turn had streamed, as *message*, when the turn appended no row of its own.
+
+        It goes at ``length``, where the turn's rows go: after the message it
+        answers and before any message that came in while it ran, so a waiting
+        message is still read last when it is sent on, and a cloud request
+        never ends on the stopped reply. Returns whether it was kept; a turn
+        with a completed round keeps that round instead, as before.
+
+        The store numbers rows in the order they are written, and a waiting
+        message was written when it arrived, so the store (and a reload)
+        holds the stopped reply after it. The new row is numbered above every
+        saved one, so no saved index is reused.
+        """
+        if not 0 <= length <= len(self.messages) or self.turn_rows(length):
+            return False
+        later_saved = any(self._is_saved(i) for i in range(length, len(self.messages)))
+        self.messages.insert(length, message)
+        # Every row from ``length`` on moved up one place; the new row is not saved yet.
+        watermark = self._lcm_persisted_len
+        ahead = {i + 1 if i >= length else i for i in self._lcm_persisted_ahead}
+        if length < watermark:
+            ahead.update(range(length + 1, watermark + 1))
+            self._lcm_persisted_len = length
+        self._lcm_persisted_ahead = ahead
+        if later_saved:
+            self._turn_index_anchored = False
+        return True
+
+    def _note_sent_in(self, message: ConversationMessage) -> None:
+        self._sent_in[id(message)] = message
+        while len(self._sent_in) > SENT_IN_REMEMBERED:
+            del self._sent_in[next(iter(self._sent_in))]
+
+    def _came_in(self, position: int) -> bool:
+        """``self.messages[position]`` came in from outside a running turn (see :meth:`turn_rows`)."""
+        message = self.messages[position]
+        if self._sent_in.get(id(message)) is message:
+            return True
+        return self._is_saved(position) and _is_user_message(message)
 
     def _is_saved(self, position: int) -> bool:
         """``self.messages[position]`` is already written to LCM (or settled)."""
@@ -933,6 +1004,7 @@ class ChatSession:
         ``prometheus.config.ephemeral``.
         """
         self.messages = []
+        self._sent_in.clear()
         # Positions restart at 0, so the watermark must too — otherwise every
         # post-reset message would look already-persisted and be dropped.
         self._lcm_persisted_len = 0

@@ -255,6 +255,12 @@ class PrometheusJudge:
             "pinned": self._model is not None,
         }
 
+    def _at_home(self) -> bool:
+        """A server at a public address is a cloud service, and is sent nothing it was not sent before."""
+        from prometheus.providers.locality import is_home_address
+
+        return is_home_address(self._base_url)
+
     async def _detect_model(self) -> str:
         """Query /v1/models to find the loaded model."""
         if self._model:
@@ -317,7 +323,7 @@ class PrometheusJudge:
 
             data = await self._post(payload, no_thinking)
             if (no_thinking and self._off == STEPS[1] and self._only_thought(data)
-                    and not await self._is_llama_cpp()):
+                    and self._at_home() and not await self._is_llama_cpp()):
                 log.info("The judge's server ignored the request not to think; asking in the other way too")
                 self._off = STEPS[0]
                 data = await self._post(payload, no_thinking)
