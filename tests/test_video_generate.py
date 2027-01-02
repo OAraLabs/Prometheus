@@ -378,7 +378,7 @@ class TestImage2Video:
 
 class TestKlingErrors:
     async def test_missing_keys_actionable_and_no_request(
-        self, monkeypatch, tmp_path,
+        self, cleared_env, monkeypatch, tmp_path,
     ) -> None:
         script = _Script(
             lambda u, k: pytest.fail("no HTTP call may happen without keys"),
@@ -386,7 +386,7 @@ class TestKlingErrors:
         )
         _patch_client(monkeypatch, script)
         tool = KlingVideoTool()
-        with patch.dict(os.environ, {}, clear=True):
+        with cleared_env():
             result = await tool.execute(
                 VideoGenerateInput(prompt="p"), _ctx(tmp_path),
             )
@@ -397,14 +397,14 @@ class TestKlingErrors:
         assert script.calls == []
 
     async def test_one_key_of_the_pair_is_not_enough(
-        self, monkeypatch, tmp_path,
+        self, cleared_env, monkeypatch, tmp_path,
     ) -> None:
         _patch_client(monkeypatch, _Script(
             lambda u, k: pytest.fail("no HTTP call with half a key pair"),
             lambda u, k: pytest.fail("no HTTP call with half a key pair"),
         ))
         tool = KlingVideoTool()
-        with patch.dict(os.environ, {"KLING_ACCESS_KEY": "only-ak"}, clear=True):
+        with cleared_env({"KLING_ACCESS_KEY": "only-ak"}):
             result = await tool.execute(
                 VideoGenerateInput(prompt="p"), _ctx(tmp_path),
             )

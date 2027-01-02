@@ -109,13 +109,13 @@ class TestRegistered:
 
         assert ENV_OVERRIDES["OPENROUTER_API_KEY"] == ("providers", "openrouter", "api_key")
 
-    def test_doctor_reports_whether_the_key_is_set_and_never_its_value(self):
+    def test_doctor_reports_whether_the_key_is_set_and_never_its_value(self, cleared_env):
         from prometheus.infra.doctor import Doctor
 
-        with patch.dict(os.environ, {"OPENROUTER_API_KEY": KEY}, clear=True):
+        with cleared_env({"OPENROUTER_API_KEY": KEY}):
             message = Doctor({})._check_cloud_keys().message
         assert "OpenRouter set" in message and KEY not in message and KEY[:8] not in message
-        with patch.dict(os.environ, {}, clear=True):
+        with cleared_env():
             assert "OpenRouter not set" in Doctor({})._check_cloud_keys().message
 
     def test_the_cli_fast_path_writes_a_config_the_registry_accepts(self):

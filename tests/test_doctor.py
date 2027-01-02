@@ -427,10 +427,10 @@ class TestDoctorChecks:
                     f"{rendered!r}"
                 )
 
-    def test_check_telegram_token_from_config_leaks_no_part(self) -> None:
+    def test_check_telegram_token_from_config_leaks_no_part(self, cleared_env) -> None:
         """Same guarantee on the config-file branch (env var unset)."""
         fake = "987654321" + ":" + "ZzConfigFakeConfigFakeConfigFake99"
-        with patch.dict("os.environ", {}, clear=True):
+        with cleared_env():
             self.doctor.config = {"gateway": {"telegram_token": fake}}
             check = self.doctor._check_telegram_token()
         rendered = f"{check.message} {check.fix or ''}"
@@ -439,15 +439,15 @@ class TestDoctorChecks:
             for end in range(start + 4, len(fake) + 1):
                 assert fake[start:end] not in rendered
 
-    def test_check_telegram_token_missing(self) -> None:
-        with patch.dict("os.environ", {}, clear=True):
+    def test_check_telegram_token_missing(self, cleared_env) -> None:
+        with cleared_env():
             self.doctor.config = {"gateway": {"telegram_token": ""}}
             check = self.doctor._check_telegram_token()
         assert check.status == "warning"
         assert "not configured" in check.message
 
-    def test_check_telegram_token_placeholder(self) -> None:
-        with patch.dict("os.environ", {}, clear=True):
+    def test_check_telegram_token_placeholder(self, cleared_env) -> None:
+        with cleared_env():
             self.doctor.config = {"gateway": {"telegram_token": "YOUR_BOT_TOKEN_HERE"}}
             check = self.doctor._check_telegram_token()
         assert check.status == "warning"

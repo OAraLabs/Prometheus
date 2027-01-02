@@ -14,12 +14,13 @@ and visible at the test site — never global, never implicit.
 
 from __future__ import annotations
 
+import functools
 import warnings
 
 import pytest
 import pytest_asyncio
 
-from tests.support import gate_manifest
+from tests.support import gate_manifest, real_env_file
 from tests.support.doubles import registry
 from tests.support.plumbing_allowlist import PLUMBING_TARGETS
 
@@ -37,6 +38,8 @@ def pytest_configure(config: pytest.Config) -> None:
         "entry point; FAILS if any registered double is touched on its path. "
         "allow_doubles lists individually-named permitted doubles (no wildcards).",
     )
+    # Before collection imports any test module, and while os.environ is still the one the run started in.
+    real_env_file.install()
 
 
 @pytest.fixture(autouse=True)
@@ -102,6 +105,45 @@ def _isolated_state_dirs(tmp_path, monkeypatch):
         "prometheus.config.defaults.REPO_CONFIG_PATH",
         tmp_path / "no-repo-config" / "prometheus.yaml",
     )
+
+
+@pytest.fixture(autouse=True)
+def _real_env_file_guard():
+    """Fail a test that reaches the real ``~/.config/prometheus/env``.
+
+    ``_isolated_state_dirs`` points ``PROMETHEUS_ENV_FILE`` at a stand-in, but a test that clears the whole
+    environment clears that too, and ``HOME`` with it: ``Path.home()`` is then the account's real home folder and
+    ``get_env_file_path()`` names the real env file, every provider key of whoever runs the suite. The guard
+    (tests/support/real_env_file.py) refuses to open that file and refuses to name it while a test runs; this turns
+    either into a failure of the test that did it, even where the code under test caught the refusal.
+    """
+    before = real_env_file.take_reached()
+    if before:
+        pytest.fail(
+            "the real Prometheus env file was reached before this test's own fixtures ran (by an import, or a "
+            "module or session fixture): " + "; ".join(before),
+            pytrace=False,
+        )
+    real_env_file.start_test()
+    yield
+    reached = real_env_file.end_test()
+    if reached:
+        pytest.fail(
+            "this test reached the real Prometheus env file: " + "; ".join(reached) + ". Clear the environment "
+            "with the cleared_env fixture, which keeps HOME and the env file in the test's temporary folder.",
+            pytrace=False,
+        )
+
+
+@pytest.fixture
+def cleared_env(tmp_path):
+    """``with cleared_env(env):`` is ``patch.dict(os.environ, env, clear=True)`` without the real home folder.
+
+    Only *env* (default: nothing) is set, plus ``HOME`` in ``tmp_path / "home"`` and the isolation variables of
+    ``_isolated_state_dirs``. A bare ``clear=True`` drops ``HOME``, and the code under test then finds the real
+    ``~/.config/prometheus/env`` through the password database.
+    """
+    return functools.partial(real_env_file.cleared_environ, tmp_path / "home")
 
 
 @pytest.fixture(autouse=True)
