@@ -167,7 +167,7 @@ def _full_payload(**action) -> dict:
     return payload
 
 
-#: Every approval body there is: what makes the request, and EXACTLY what its push holds, at every level.
+#: Every kind of request a push is sent for: what makes it, and EXACTLY what its push holds, at every level.
 _SHAPES = {
     "a bot's request": (
         {}, {"aps", "request_id", "tool_name", "bot_id", "expires_at"},
@@ -179,12 +179,26 @@ _SHAPES = {
     "a bot's critical request": (
         {"critical_matches": ("CANARY rule",)}, {"aps", "request_id", "tool_name", "bot_id", "expires_at", "critical"},
         {"alert", "sound", "interruption-level", "mutable-content"}),
+    "a critical request that no bot made": (
+        {"critical_matches": ("CANARY rule",), "bot_id": None, "session_id": "web:CANARY"},
+        {"aps", "request_id", "tool_name", "expires_at", "critical"},
+        {"alert", "sound", "interruption-level", "mutable-content"}),
+    "a worker's request in a bot's chat": (
+        {"worker_task_id": "CANARY-worker"}, {"aps", "request_id", "tool_name", "bot_id", "expires_at"},
+        {"alert", "category", "sound", "interruption-level", "mutable-content"}),
+    "a request that is always asked": (
+        {"always_ask": True}, {"aps", "request_id", "tool_name", "bot_id", "expires_at", "critical"},
+        {"alert", "sound", "interruption-level", "mutable-content"}),
+    "a request to lift a device's hold": (
+        {"hold_device_id": "CANARY-device", "bot_id": None, "unattended": False},
+        {"aps", "request_id", "tool_name", "expires_at", "critical"},
+        {"alert", "sound", "interruption-level", "mutable-content"}),
     "a desktop task's request": (
         {"task_id": "CANARY-task", "description": "CANARY description", "tool_name": "CANARY_tool"},
         {"aps", "request_id", "expires_at"}, {"alert", "sound", "interruption-level", "mutable-content"}),
     "a memory change": (
         {"tool_name": "memory", "description": "CANARY the entry itself"},
-        {"aps", "request_id", "expires_at"}, {"alert", "sound", "interruption-level", "mutable-content"}),
+        {"aps", "request_id", "expires_at"}, {"alert", "sound", "interruption-level"}),
 }
 
 
@@ -203,13 +217,15 @@ def test_approval_push_body_stays_narrow(shape):
     assert "CANARY" not in str(body)
 
 
-@pytest.mark.parametrize("shape", ["a desktop task's request", "a memory change"])
-def test_a_push_without_a_tool_wakes_the_phones_own_code_and_names_no_bot(shape):
-    """The phone can note that something waits. Which bot asked is not said, nor anything else."""
+@pytest.mark.parametrize(("shape", "wakes"), [("a desktop task's request", True), ("a memory change", False)])
+def test_a_push_without_a_tool_names_no_bot_and_only_a_critical_one_wakes_the_phones_code(shape, wakes):
+    """A woken phone fetches the request and shows its words on the notification, with an Approve unless the request is
+    ``critical``. A desktop task's always is. A memory change's words are the entry itself, and it is not."""
     payload = _full_payload(**_SHAPES[shape][0])
     assert payload["bot_id"] == "scout", "the fixture's request is no bot's; the test proves nothing"
+    assert payload["critical"] is wakes
     body = _pushed(payload)
-    assert body["aps"]["mutable-content"] == 1
+    assert body["aps"].get("mutable-content") == (1 if wakes else None)
     assert body["aps"]["alert"] == {"title": "Approval required", "body": "Prometheus needs a decision"}
     assert "scout" not in str(body)
 
@@ -244,7 +260,10 @@ def _asked(tool: str = "bash", *, bot: str | None, session: str | None) -> dict:
 @pytest.mark.parametrize(("bot", "session", "said"), [
     ("scout", "bot:scout:routine-threads", "scout"),
     ("mail-two", "bot:mail-two:main", "mail-two"),
-    (None, "bot:scout:sub-1", "scout"),                    # a bot's helper: the queue reads it from the session
+    ("scout", "bot:scout:sub-1", "scout"),                 # a bot's helper
+    (None, "bot:scout:main", "scout"),                     # a bot's worker: only the chat it is filed under says so
+    ("scout", "bot:mail:main", "scout"),                   # they differ: the bot that is running
+    ("scout", "web:1", "scout"),
     (None, "web:1", None),
     (None, None, None),
 ])

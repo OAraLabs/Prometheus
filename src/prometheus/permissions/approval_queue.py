@@ -635,11 +635,12 @@ class ApprovalQueue:
         every phone that ever registered, through Apple. Two consequences a
         reader needs before touching either end:
 
-          * ``_push_approval`` builds its OWN body and today sends only
-            ``tool_name``, ``description`` (its first line), ``request_id``,
-            ``expires_at``, ``critical`` and a bot's ``bot_id`` — so
-            ``arguments`` do NOT reach APNs. Adding a
-            field to THAT body ships it to every device.
+          * ``_push_approval`` builds its OWN body and today takes only
+            ``tool_name``, the first line of ``description``, ``request_id``,
+            ``expires_at``, ``critical`` and a bot's ``bot_id`` from here (a
+            desktop task's and a memory change's: only ``request_id`` and
+            ``expires_at``) — so ``arguments`` do NOT reach APNs. Adding a
+            field to THAT body ships it through Apple to every owner device.
             ``test_approval_push_body_stays_narrow`` fails the build if the
             set changes, so the decision is deliberate rather than noticed
             later.

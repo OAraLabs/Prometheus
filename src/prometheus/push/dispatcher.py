@@ -45,7 +45,6 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
-from prometheus.memory.session_kind import BOT_ID_PATTERN
 from prometheus.push.job_activity import (
     STALE_AFTER_SECONDS,
     content_state,
@@ -111,6 +110,8 @@ def _capped(value: Any, cap: int) -> Any:
 def _plain_bot_id(value: Any) -> str | None:
     """*value* when it is a bot id as Prometheus writes one (``BOT_ID_PATTERN``: 1 to 64 of ``a-z 0-9 _ -``), else
     ``None``. Anything else is left out of a push, never cut or tidied into an id that could be another bot's."""
+    from prometheus.memory.session_kind import BOT_ID_PATTERN
+
     return value if isinstance(value, str) and BOT_ID_PATTERN.fullmatch(value) else None
 
 
@@ -231,15 +232,21 @@ class PushDispatcher:
             # text. And no APPROVAL category: a lock screen that cannot show
             # what is being approved must not offer to approve it. The phone
             # fetches the details over the tailnet. Nor does it say which bot
-            # asked, when one did: ``mutable-content`` only lets the phone's own
-            # code see that something waits.
+            # asked, when one did.
+            #
+            # ``mutable-content`` for the desktop task's: the phone's own code is
+            # woken, notes that something waits, and asks THIS daemon for the
+            # request, as for any other; a desktop request is always ``critical``,
+            # so it offers no Approve. NOT for a memory change: that one is not,
+            # so a woken phone would put the entry itself on the notification,
+            # with an Approve under it.
             desk = {
                 "aps": {
                     "alert": {"title": "Approval required",
                               "body": "Prometheus needs a decision"},
                     "sound": "default",
                     "interruption-level": "time-sensitive",
-                    "mutable-content": 1,
+                    **({"mutable-content": 1} if payload.get("task_id") is not None else {}),
                 },
                 "request_id": _capped(payload.get("request_id"), ID_CAP),
                 "expires_at": payload.get("expires_at"),
