@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Awaitable
+from prometheus.user_agent import with_user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ def check_llama_cpp(base_url: str = "http://127.0.0.1:8080") -> ComponentHealth:
 
     t0 = time.monotonic()
     try:
-        resp = httpx.get(f"{base_url}/health", timeout=5.0)
+        resp = httpx.get(f"{base_url}/health", timeout=5.0, headers=with_user_agent())
         latency = (time.monotonic() - t0) * 1000
         ok = resp.status_code == 200
         return ComponentHealth(

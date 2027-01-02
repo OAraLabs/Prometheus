@@ -43,6 +43,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
+from prometheus.user_agent import with_user_agent
 from prometheus.computer.chooser import Chooser, RuleChooser
 from prometheus.computer.types import (
     CANDIDATE_ABSTAIN,
@@ -394,7 +395,7 @@ def _post_json_no_redirect(
             path = f"{path}?{parsed.query}"
 
     host_hdr = f"[{sni_host}]:{port}" if ":" in sni_host else f"{sni_host}:{port}"
-    req_headers = {"Host": host_hdr, "Connection": "close", **headers}
+    req_headers = with_user_agent({"Host": host_hdr, "Connection": "close", **headers})
     body = json.dumps(payload).encode("utf-8")
 
     conn: http.client.HTTPConnection

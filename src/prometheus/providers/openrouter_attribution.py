@@ -19,7 +19,7 @@ def openrouter_attribution(url: str) -> dict[str, str]:
     if host != "openrouter.ai" and not host.endswith(".openrouter.ai"):
         return {}
     return {
-        "HTTP-Referer": "https://oara.ai",
+        "HTTP-Referer": "https://github.com/OAraLabs/Prometheus",
         "X-OpenRouter-Title": "OAra Prometheus",
         "X-OpenRouter-Categories": "cli-agent,personal-agent",
     }

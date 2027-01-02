@@ -30,6 +30,7 @@ from typing import Any
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.adapter.tier import ToolTemplate
 from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 
@@ -152,7 +153,7 @@ def _client(headers: dict[str, str], timeout_s: float) -> httpx.AsyncClient:
     """Never follows a redirect: it could lead off the owner's own server."""
     from prometheus.providers.backend_settings import maybe_pin_async_client
 
-    client = httpx.AsyncClient(timeout=timeout_s, headers=headers, follow_redirects=False)
+    client = httpx.AsyncClient(timeout=timeout_s, headers=with_user_agent(headers), follow_redirects=False)
     maybe_pin_async_client(client)
     return client
 

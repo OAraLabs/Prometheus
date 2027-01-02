@@ -11,7 +11,7 @@ from prometheus.providers.key_check import check_provider_key
 from prometheus.providers.openrouter_attribution import openrouter_attribution
 
 EXPECTED = {
-    "http-referer": "https://oara.ai",
+    "http-referer": "https://github.com/OAraLabs/Prometheus",
     "x-openrouter-title": "OAra Prometheus",
     "x-openrouter-categories": "cli-agent,personal-agent",
 }

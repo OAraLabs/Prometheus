@@ -36,6 +36,7 @@ from typing import Any
 import httpx
 import yaml
 
+from prometheus.user_agent import with_user_agent
 from prometheus.api.turn_errors import redact_url
 from prometheus.config.api_token import TOKEN_FILE_ENV_VAR, ApiTokenFileError, resolve_api_token
 from prometheus.config.defaults import config_search_paths
@@ -321,14 +322,14 @@ def check_inference(config: dict[str, Any], timeout: float = 5.0) -> tuple[Diagn
     try:
         from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 
-        resp = httpx.get(models_url(base_url), timeout=timeout, headers=with_openrouter_attribution(base_url, headers))
+        resp = httpx.get(models_url(base_url), timeout=timeout, headers=with_user_agent(with_openrouter_attribution(base_url, headers)))
         resp.raise_for_status()
         detected = [str(m.get("id", "")) for m in resp.json().get("data", [])]
     except Exception as exc:
         error = str(exc)
         if provider == "ollama":
             try:
-                resp = httpx.get(f"{base_url}/api/tags", timeout=timeout)
+                resp = httpx.get(f"{base_url}/api/tags", timeout=timeout, headers=with_user_agent())
                 resp.raise_for_status()
                 detected = [str(m.get("name", "")) for m in resp.json().get("models", [])]
                 error = None

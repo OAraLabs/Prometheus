@@ -32,6 +32,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
 
+from prometheus.user_agent import user_agent
 from prometheus.providers.registry import LOCAL_PROVIDERS
 
 #: The places looked at on a computer: the port each app listens on by default. A test or a recorder points these at
@@ -324,7 +325,7 @@ class _Place:
             try:
                 data = json.dumps(body).encode() if body is not None else None
                 headers = {"Host": self.base_url.split("://", 1)[1], "Accept": "application/json",
-                           "User-Agent": "Prometheus-setup-probe"}
+                           "User-Agent": user_agent()}
                 if data is not None:
                     headers["Content-Type"] = "application/json"
                 from prometheus.providers.openrouter_attribution import with_openrouter_attribution

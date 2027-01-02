@@ -34,6 +34,7 @@ from uuid import uuid4
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.engine.messages import ThinkingBlock
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.retry import stream_with_retry
@@ -259,7 +260,7 @@ class OllamaProvider(ModelProvider):
             return self.tool_template
         url = f"{self._base_url}/api/show"
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent()) as client:
                 from prometheus.providers.backend_settings import maybe_pin_async_client
 
                 maybe_pin_async_client(client)
@@ -518,7 +519,7 @@ class OllamaProvider(ModelProvider):
             return cached[1]
         loaded: int | None = None
         try:
-            async with httpx.AsyncClient(timeout=_SHOW_TIMEOUT_S) as client:
+            async with httpx.AsyncClient(timeout=_SHOW_TIMEOUT_S, headers=with_user_agent()) as client:
                 from prometheus.providers.backend_settings import maybe_pin_async_client
 
                 maybe_pin_async_client(client)
@@ -539,7 +540,7 @@ class OllamaProvider(ModelProvider):
     ) -> AsyncIterator[ApiStreamEvent]:
         """POST one streamed completion; text deltas are yielded as they come,
         everything else accumulates on ``attempt``. One JSON object per line."""
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with httpx.AsyncClient(timeout=self._timeout, headers=with_user_agent()) as client:
             from prometheus.providers.backend_settings import maybe_pin_async_client
 
             maybe_pin_async_client(client)
@@ -612,7 +613,7 @@ class OllamaProvider(ModelProvider):
             return known
         url = f"{self._base_url}/api/show"
         try:
-            async with httpx.AsyncClient(timeout=_SHOW_TIMEOUT_S) as client:
+            async with httpx.AsyncClient(timeout=_SHOW_TIMEOUT_S, headers=with_user_agent()) as client:
                 from prometheus.providers.backend_settings import maybe_pin_async_client
 
                 maybe_pin_async_client(client)

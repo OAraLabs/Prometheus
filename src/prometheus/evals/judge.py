@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+from prometheus.user_agent import with_user_agent
 
 log = logging.getLogger(__name__)
 
@@ -256,7 +257,7 @@ class PrometheusJudge:
         if self._resolved_model:
             return self._resolved_model
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=10, headers=with_user_agent()) as client:
                 from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
 
                 resp = await client.get(f"{self._base_url}/v1/models", **openrouter_attribution_kwargs(self._base_url))
@@ -312,7 +313,7 @@ class PrometheusJudge:
 
             from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
 
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with httpx.AsyncClient(timeout=self._timeout, headers=with_user_agent()) as client:
                 resp = await client.post(
                     f"{self._base_url}/v1/chat/completions",
                     json=payload,

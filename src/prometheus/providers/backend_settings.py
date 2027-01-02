@@ -48,6 +48,7 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
+from prometheus.user_agent import user_agent
 from prometheus.config.env_file import (
     env_value_problem,
     parse_env_file,
@@ -766,7 +767,7 @@ class _PinnedRequester:
             headers: dict[str, str] = {
                 "Host": host_hdr,
                 "Accept": "application/json",
-                "User-Agent": "Prometheus-backend-check",
+                "User-Agent": user_agent(),
             }
             if self._api_key:
                 headers["Authorization"] = f"Bearer {self._api_key}"

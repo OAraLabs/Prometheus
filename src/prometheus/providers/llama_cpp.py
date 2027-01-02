@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.engine.messages import ConversationMessage, TextBlock
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.openrouter_attribution import with_openrouter_attribution
@@ -271,7 +272,7 @@ class LlamaCppProvider(ModelProvider):
             payload["stream"] = False
             payload.pop("stream_options", None)
             payload.pop("grammar", None)
-            async with httpx.AsyncClient(timeout=30.0, headers=with_openrouter_attribution(self._base_url, self._auth)) as client:
+            async with httpx.AsyncClient(timeout=30.0, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
                 resp = await client.post(
                     f"{self._base_url}/v1/chat/completions", json=payload
                 )
@@ -311,7 +312,7 @@ class LlamaCppProvider(ModelProvider):
         """
         url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=with_openrouter_attribution(self._base_url, self._auth)) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 props = resp.json()
@@ -370,7 +371,7 @@ class LlamaCppProvider(ModelProvider):
         """
         url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=with_openrouter_attribution(self._base_url, self._auth)) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 props = resp.json()
@@ -442,7 +443,7 @@ class LlamaCppProvider(ModelProvider):
         """
         url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=with_openrouter_attribution(self._base_url, self._auth)) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 props = resp.json()
@@ -490,7 +491,7 @@ class LlamaCppProvider(ModelProvider):
 
         url = f"{self._base_url}/props"
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=with_openrouter_attribution(self._base_url, self._auth)) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 props = resp.json()
@@ -524,7 +525,7 @@ class LlamaCppProvider(ModelProvider):
         """
         url = f"{self._base_url}/v1/models"
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=with_openrouter_attribution(self._base_url, self._auth)) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 body = resp.json()
@@ -867,7 +868,7 @@ class LlamaCppProvider(ModelProvider):
         cache_write: int | None = None
         served_model: str | None = None
 
-        async with httpx.AsyncClient(timeout=self._timeout, headers=with_openrouter_attribution(self._base_url, self._auth)) as client:
+        async with httpx.AsyncClient(timeout=self._timeout, headers=with_user_agent(with_openrouter_attribution(self._base_url, self._auth))) as client:
             from prometheus.providers.backend_settings import maybe_pin_async_client, redact_bearer_preview
 
             maybe_pin_async_client(client)

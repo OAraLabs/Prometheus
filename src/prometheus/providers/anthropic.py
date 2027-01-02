@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.engine.cut_calls import call_target
 from prometheus.engine.messages import (
     ConversationMessage,
@@ -326,7 +327,7 @@ class AnthropicProvider(ModelProvider):
         stop_reason: str | None = None
         served_model: str | None = None
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with httpx.AsyncClient(timeout=self._timeout, headers=with_user_agent()) as client:
             async with client.stream("POST", url, json=payload, headers=headers) as response:
                 if response.status_code >= 400:
                     await response.aread()

@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from prometheus.user_agent import with_user_agent
 
 logger = logging.getLogger(__name__)
 
@@ -291,11 +292,11 @@ def _remote(kind: str, block: Mapping[str, Any], *, url: str, api_key_env: str) 
 
 
 def _async_client(timeout: httpx.Timeout, *, trust_env: bool = True) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env)
+    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env, headers=with_user_agent())
 
 
 def _sync_client(timeout: httpx.Timeout, *, trust_env: bool = True) -> httpx.Client:
-    return httpx.Client(timeout=timeout, trust_env=trust_env)
+    return httpx.Client(timeout=timeout, trust_env=trust_env, headers=with_user_agent())
 
 
 def _saved(settings: RemoteVoice) -> bool:

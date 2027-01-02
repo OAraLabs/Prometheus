@@ -21,6 +21,7 @@ from typing import Any
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.providers.openai_compat import OpenAICompatProvider, models_url
 from prometheus.providers.openrouter_attribution import with_openrouter_attribution
 
@@ -53,7 +54,7 @@ class TensorFoldProvider(OpenAICompatProvider):
 
     async def _fetch_models(self) -> list[dict[str, Any]]:
         url = models_url(self._base_url)
-        async with httpx.AsyncClient(timeout=10.0, headers=with_openrouter_attribution(url, self._probe_headers())) as client:
+        async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(with_openrouter_attribution(url, self._probe_headers()))) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             data = (resp.json() or {}).get("data") or []

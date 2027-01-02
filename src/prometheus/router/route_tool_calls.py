@@ -26,6 +26,7 @@ from typing import Any
 
 import httpx
 
+from prometheus.user_agent import with_user_agent
 from prometheus.adapter.tier import ToolTemplate
 
 log = logging.getLogger(__name__)
@@ -149,7 +150,7 @@ async def _name_to_ask(provider: Any, model: str, known: str) -> str:
         listed = [m for m, _ in await provider.served_models() or []]
     elif isinstance(provider, LlamaCppProvider):
         try:
-            async with httpx.AsyncClient(timeout=10.0, headers=provider._auth) as client:
+            async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent(provider._auth)) as client:
                 resp = await client.get(f"{provider._base_url}/v1/models")
                 resp.raise_for_status()
                 listed = [str(m.get("id") or "") for m in resp.json().get("data") or []]

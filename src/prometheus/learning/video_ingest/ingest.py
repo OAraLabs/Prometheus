@@ -24,6 +24,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from prometheus.user_agent import with_user_agent
 
 log = logging.getLogger(__name__)
 
@@ -251,7 +252,7 @@ def _transcribe_via_local_stt(audio_path: Path, stt_url: str) -> dict[str, Any] 
     wav_bytes = audio_path.read_bytes()
     for endpoint, data in candidates:
         try:
-            with httpx.Client(timeout=120.0, follow_redirects=False, trust_env=False) as client:
+            with httpx.Client(timeout=120.0, follow_redirects=False, trust_env=False, headers=with_user_agent()) as client:
                 resp = client.post(
                     endpoint,
                     files={"file": ("audio.wav", wav_bytes, "audio/wav")},

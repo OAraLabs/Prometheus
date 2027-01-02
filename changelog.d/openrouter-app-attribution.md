@@ -1,1 +1,2 @@
-- Providers: OpenRouter requests identify the app as OAra Prometheus (https://oara.ai) with OpenRouter's app attribution headers.
+- Providers: OpenRouter requests identify the app as OAra Prometheus (https://github.com/OAraLabs/Prometheus) with OpenRouter's app attribution headers.
+- Providers: outbound model-provider and xAI OAuth requests send an identifying User-Agent with the OAra Prometheus version.

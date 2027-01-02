@@ -88,6 +88,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from prometheus.user_agent import with_user_agent
 from prometheus.providers.registry import (
     LOCAL_PROVIDERS,
     provider_base_url,
@@ -682,7 +683,7 @@ async def probe_backend(spec: BackendSpec, timeout_s: float) -> BackendStatus:
 
     headers = with_openrouter_attribution(spec.base_url, headers)
     started = time.monotonic()
-    async with httpx.AsyncClient(timeout=timeout_s, headers=headers, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=timeout_s, headers=with_user_agent(headers), follow_redirects=False) as client:
         # A machine already in the settings file is asked where the file says, as its chats are: the address rules are
         # for saving one. Right after a save or during a test the addresses just checked are used.
         from prometheus.providers.backend_settings import maybe_pin_async_client

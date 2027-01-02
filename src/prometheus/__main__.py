@@ -22,6 +22,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from prometheus.user_agent import with_user_agent
 from prometheus import __version__
 from prometheus.banner import show_banner, write_version
 from prometheus.config.paths import get_config_dir, get_data_dir, get_wiki_root
@@ -126,7 +127,7 @@ def _detect_served_model(model_cfg: dict[str, Any]) -> str | None:
         base_url = resolve_model_base_url(model_cfg)
     url = models_url(base_url)
     try:
-        resp = _httpx.get(url, timeout=10.0, headers=_llama_headers(model_cfg))
+        resp = _httpx.get(url, timeout=10.0, headers=with_user_agent(_llama_headers(model_cfg)))
         resp.raise_for_status()
         models = resp.json().get("data", [])
         if models:
@@ -877,7 +878,7 @@ def _detect_tool_template_or_none(model_cfg: dict[str, Any]) -> Any:
     try:
         if provider == "llama_cpp":
             resp = _httpx.get(f"{base_url}/props", timeout=10.0,
-                              headers=_llama_headers(model_cfg))
+                              headers=with_user_agent(_llama_headers(model_cfg)))
             resp.raise_for_status()
             props = resp.json()
             props = props if isinstance(props, dict) else {}
@@ -893,7 +894,7 @@ def _detect_tool_template_or_none(model_cfg: dict[str, Any]) -> Any:
                 )
             resp = _httpx.post(
                 f"{base_url}/api/show", json={"model": model}, timeout=10.0,
-            )
+            headers=with_user_agent())
             resp.raise_for_status()
             show = resp.json()
             show = show if isinstance(show, dict) else {}

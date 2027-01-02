@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
+from prometheus.user_agent import with_user_agent
 from prometheus.context.environment import own_checkout_root
 from prometheus.engine.agent_loop import LoopContext, run_loop
 from prometheus.engine.messages import ConversationMessage, TextBlock, ToolUseBlock
@@ -143,7 +144,7 @@ async def endpoint_alive(pipeline: dict[str, Any], timeout_s: float = 45.0) -> t
     payload = {"model": pipeline["model_name"], "max_tokens": 1, "stream": False,
                "messages": [{"role": "user", "content": "ok"}]}
     try:
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
+        async with httpx.AsyncClient(timeout=timeout_s, headers=with_user_agent()) as client:
             from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
 
             r = await client.post(url, json=payload, **openrouter_attribution_kwargs(url))
@@ -200,7 +201,7 @@ async def probe_identity(provider: str, base_url: str, model: str) -> dict[str, 
     base = base_url.rstrip("/")
     out: dict[str, Any] = {"served_model": None, "quantization": None,
                            "quantization_source": "unreported", "parameter_size": None}
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent()) as client:
         if provider == "ollama":
             r = await client.post(f"{base}/api/show", json={"model": model})
             if r.status_code == 404:
@@ -243,7 +244,7 @@ def _norm_model(name: str | None) -> str:
 async def served_ids(base_url: str) -> list[str]:
     import httpx
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, headers=with_user_agent()) as client:
         from prometheus.providers.openrouter_attribution import openrouter_attribution_kwargs
 
         r = await client.get(f"{base_url.rstrip('/')}/v1/models", **openrouter_attribution_kwargs(base_url))
