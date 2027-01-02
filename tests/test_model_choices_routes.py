@@ -188,14 +188,14 @@ class TestAdd:
             "    # the owner's own picks\n"
             "    models:\n"
             "    - qwen3.8-flash   # cheap\n"
-            "    - qwen4-max\n"
+            "    - qwen3.8-max\n"
             "  claude:\n"
             "    model: claude-sonnet-5-5\n"
         )
         d = Daemon(tmp_path, text)
         assert d.add("qwen", NEW).status_code == 200
         doc = yaml.safe_load(d.text)
-        assert doc["slash_commands"]["qwen"]["models"] == ["qwen3.8-flash", "qwen4-max", NEW]
+        assert doc["slash_commands"]["qwen"]["models"] == ["qwen3.8-flash", "qwen3.8-max", NEW]
         assert doc["slash_commands"]["claude"] == {"model": "claude-sonnet-5-5"}
         assert _comments(d.text) == _comments(text)
 

@@ -46,6 +46,25 @@ FALLBACK_SOURCES = ("cloud_default", "config", "unknown")
 #: 2026-10-16): ``cloud_default_limit``'s 1,000,000 is twice grok-4.5's window
 #: (docs.x.ai: 500k) and four times kimi-k2.6's (Moonshot's model list: 256k).
 KNOWN_CLOUD_WINDOWS: dict[str, int] = {
+    # Anthropic models overview and model pages, read 2027-01-01. Haiku 4.5 is listed by its dated id only: the alias
+    # claude-haiku-4-5 is what the recorded hosted_route parity trace routes to, and listing it changes that trace's
+    # recorded ctx_window (1,000,000 to 200,000), which needs a rebaseline on the traces' own host. Until then the
+    # alias is budgeted at cloud_default_limit, with the usual warning.
+    "claude-opus-5-6": 1_000_000,
+    "claude-sonnet-5-6": 1_000_000,
+    "claude-haiku-4-5-20251001": 200_000,
+    # Gemini 4 model pages, read 2027-01-01. Above cloud_default_limit (1,000,000), which still caps them.
+    "gemini-4-carbon": 1_048_576,
+    "gemini-4-neon": 1_048_576,
+    "gemini-4-hydrogen": 1_048_576,
+    "gemini-helium": 1_048_576,
+    "qwen4-max": 1_000_000,  # help/en/model-studio/qwen4-max, read 2027-01-01
+    "glm-5.4": 1_000_000,  # docs.z.ai/guides/llm/glm-5.4, read 2027-01-01
+    # OpenAI model pages, read 2027-01-01. Not offered yet (telemetry/cost.py says why); capped at cloud_default_limit.
+    "gpt-6-luna": 1_050_000,
+    "gpt-6.1-terra": 1_050_000,
+    "gpt-6.2-sol": 1_050_000,
+    "gpt-6.3-astra": 1_050_000,
     "grok-4.7": 500_000,  # docs.x.ai model page, read 2026-12-02
     "grok-4.5": 500_000,
     "kimi-k2.6": 262_144,

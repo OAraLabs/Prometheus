@@ -18,6 +18,7 @@ from enum import Enum
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
+from prometheus.providers.anthropic_models import CLAUDE_OPUS_5_6, CLAUDE_SONNET_5_6
 from prometheus.providers.anthropic_models import CLAUDE_HAIKU, CLAUDE_OPUS, CLAUDE_RUNTIME_DEFAULT, CLAUDE_SONNET
 from prometheus.router.route_tool_calls import RouteToolCalls
 
@@ -301,7 +302,7 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
         # next model that breaks the convention wrong, and the failure mode is a
         # dropped picture. Absent means False everywhere that reads this.
         "vision": True,
-        # Defaulting to Haiku 4.5 for the /claude pilot: cheap + fast for
+        # Haiku 5.5 (Haiku 4.5 until 2027-01-01): cheap + fast for
         # interactive chat. Users wanting a heavier model can set an explicit
         # slash_commands.claude block in prometheus.yaml — see
         # resolve_slash_command_target() below. The value lives in
@@ -358,8 +359,10 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
     "mimo": {
         "provider": "mimo",
         "api_key_env": "MIMO_API_KEY",
-        # mimo-v2.5-pro is retired 2026-10-21 with no automatic replacement;
-        # v2.6-pro is Xiaomi's recommended model at the same price.
+        # Xiaomi names mimo-v2.6-pro as the system replacement for mimo-v2.5-pro,
+        # at the same price: requests for v2.5-pro were routed to it from
+        # 2026-10-14, and the old ids stopped working on 2026-10-21
+        # (mimo.mi.com/docs/en-US/updates/deprecate, read 2027-01-01).
         "model": "mimo-v2.6-pro",
     },
     "qwen": {
@@ -368,8 +371,12 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
         # Base URL comes from CLOUD_DEFAULTS["qwen"] (international
         # pay-as-you-go). Alibaba's subscription plans are different hosts with
         # different keys — see the CLOUD_DEFAULTS comment, and set
-        # slash_commands.qwen.base_url to switch.
-        "model": "qwen3.8-max",
+        # slash_commands.qwen.base_url to switch. qwen4-max since 2027-01-01:
+        # Alibaba's newest flagship, and cheaper than 3.8-max ($1.5 / $4.5 on
+        # its model page, read 2027-01-01, against the $2 / $6 in cost.py). It
+        # thinks by default, and a cloud Qwen is sent nothing about thinking,
+        # side calls included.
+        "model": "qwen4-max",
     },
 }
 
@@ -401,18 +408,24 @@ SLASH_COMMAND_NAMES: tuple[str, ...] = (
 # chat/completions works (see providers/xai_oauth.py), so discovery cannot be
 # relied on uniformly. The list is configured, not enumerated.
 PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
-    # The current family first, then earlier models Anthropic still serves.
-    # Nothing retired or deprecated (providers/anthropic_models.py;
-    # tests/test_catalog_retired_models.py).
-    "claude": (
+    # The default first, then the rest of the current family, then earlier
+    # models Anthropic still serves. Nothing retired or deprecated
+    # (providers/anthropic_models.py; tests/test_catalog_retired_models.py).
+    # The default is one of the current family, so it is listed once.
+    "claude": tuple(dict.fromkeys((
         CLAUDE_RUNTIME_DEFAULT,
         CLAUDE_HAIKU,
         CLAUDE_SONNET,
         CLAUDE_OPUS,
+        CLAUDE_SONNET_5_6,
+        # Needs 30-day data retention on the account, or every request is a 400 (model page, read 2027-01-01).
+        CLAUDE_OPUS_5_6,
+        # The /claude default until 2027-01-01; still served, not deprecated (deprecations page, read 2027-01-01).
+        "claude-haiku-4-5-20251001",
         "claude-sonnet-5",
         "claude-opus-5",
         "claude-sonnet-4-6",
-    ),
+    ))),
     "gpt": (
         "gpt-5.6-luna",
         "gpt-5.6-terra",
@@ -421,12 +434,26 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         # Completions ("tool calling requires Responses"), which is the API
         # every OpenAI route here speaks. A turn that calls a tool fails.
         "gpt-6-astra",
+        # Shut down 2026-12-11; OpenAI names gpt-6-luna as the replacement
+        # (deprecations page, read 2027-01-01). Still listed because taking a
+        # model off this list deletes every session's saved choice of it at the
+        # next restart; a later change handles saved models first. The GPT-6
+        # models are priced but not offered until each passes a real tool-call
+        # test over Chat Completions.
         "gpt-5-nano",
     ),
-    # The replacements Google names for gemini-2.5-flash and gemini-2.5-pro (deprecations page, read 2026-11-23).
-    "gemini": ("gemini-3.5-flash-lite", "gemini-3.8-flash"),
+    # The replacements Google names for gemini-2.5-flash and gemini-2.5-pro (deprecations page, read 2026-11-23),
+    # then the stable Gemini 4 models, each with function calling (models page, read 2027-01-01).
+    "gemini": (
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+    ),
     "deepseek": ("deepseek-flash", "deepseek-v4-pro"),
-    "glm": ("glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"),
+    "glm": ("glm-5.3", "glm-5.4", "glm-5.3-flash", "glm-5.3-flashx"),
     "kimi": (
         "kimi-k2.6",
         "kimi-k3",
@@ -439,10 +466,13 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         # (2026-09-21). qwen3.7-max is NOT on it any more — its PRICING row
         # stays for anyone still pinning it, since the model string is
         # free-form, but it is no longer offered as a choice.
-        "qwen3.8-max",
-        # Alibaba's newest flagship (model page, 2026-11-23): offered, not the default, so a box on qwen3.8-max
-        # stays there until its owner picks it. Also on the Token Plan's model list.
+        #
+        # Alibaba's newest flagship (model page, 2026-11-23), the default since 2027-01-01. Also on the Token
+        # Plan's model list; not on the Coding Plan, which keeps its own list (providers/plans.py).
         "qwen4-max",
+        # Still priced, with no retirement notice, though Alibaba no longer lists it under "Select Model" (read
+        # 2027-01-01). Kept, so a session that saved it keeps it.
+        "qwen3.8-max",
         "qwen3.8-flash",
         "qwen3.7-plus",
     ),

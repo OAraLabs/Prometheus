@@ -143,14 +143,14 @@ Every cloud provider except Anthropic rides the same OpenAI-compatible wire form
 | Provider | Config name | Env var | Default model |
 |----------|-------------|---------|---------------|
 | OpenAI | `openai` | `OPENAI_API_KEY` | `gpt-5.6-luna` |
-| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-4-5-20251001` |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `claude-haiku-5-5` |
 | Google Gemini | `gemini` | `GEMINI_API_KEY` | `gemini-3.5-flash-lite` |
 | xAI (Grok) | `xai` | `XAI_API_KEY` *or* SuperGrok OAuth | `grok-4.7` |
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | Kimi (Moonshot) | `kimi` | `MOONSHOT_API_KEY` | `kimi-k2.6` |
 | GLM (Z.ai / Zhipu) | `glm` | `ZAI_API_KEY` | `glm-5.3` |
 | MiMo (Xiaomi) | `mimo` | `MIMO_API_KEY` | `mimo-v2.6-pro` |
-| Qwen (Alibaba Model Studio) | `qwen` | `QWEN_API_KEY` | `qwen3.8-max` |
+| Qwen (Alibaba Model Studio) | `qwen` | `QWEN_API_KEY` | `qwen4-max` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `anthropic/claude-sonnet-5` |
 | Hugging Face Inference Providers | `huggingface` | `HF_TOKEN` | `zai-org/GLM-5.3-Flash` |
 
@@ -237,7 +237,7 @@ slash_commands:
   qwen:
     provider: qwen
     api_key_env: QWEN_API_KEY
-    model: qwen3.8-max
+    model: qwen4-max
     # base_url is optional — omit it for Alibaba's international
     # pay-as-you-go endpoint. Set it to reach a different host, e.g. a
     # subscription plan (read the scope note above first) or a region:

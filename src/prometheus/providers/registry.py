@@ -130,7 +130,9 @@ CLOUD_DEFAULTS: dict[str, dict[str, Any]] = {
         # Kept in step with OVERRIDE_PRESETS["qwen"]["model"] — this one is the
         # fallback for `model.provider: qwen` as the PRIMARY, where no preset
         # supplies a model. Cheaper tiers pin via slash_commands.qwen.model.
-        "model": "qwen3.8-max",
+        # qwen4-max since 2027-01-01 (help/en/model-studio/qwen4-max, read that
+        # day): $1.5 / $4.5, 1M window, tool calls; it thinks by default.
+        "model": "qwen4-max",
         # Deliberately NOT DASHSCOPE_API_KEY: that var is the WAN 2.5 image
         # backend's, and it addresses a different host (…/api/v1). Sharing one
         # var would mean a text key that breaks image generation, or vice versa.

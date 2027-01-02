@@ -86,7 +86,7 @@
         }
       ],
       "docs_url": "https://modelstudio.console.alibabacloud.com/",
-      "default_model": "qwen3.8-max",
+      "default_model": "qwen4-max",
       "plans": [
         {
           "id": "payg-intl",

@@ -1,12 +1,13 @@
 """No retired model is offered or set as a default, and the catalog says what a model cannot do.
 
-Xiaomi retires ``mimo-v2.5-pro`` and ``mimo-v2.5`` at 2026-10-21 10:00 Beijing
-time with "no system replacement model": after it, a request naming either one
-gets an error. ``mimo-v2.5-pro`` was the /mimo preset's model in five places
-(router preset, registry default, the CLI's fast path, the setup wizard, the
-shipped config) and both were offered in the picker. /mimo now points at
-``mimo-v2.6-pro``, which Xiaomi's model list recommends, at the same price and
-with function calling.
+Xiaomi retired ``mimo-v2.5-pro`` and ``mimo-v2.5`` at 2026-10-21 10:00 Beijing
+time: after it, a request naming either one gets an error. Xiaomi's deprecation
+page (read 2027-01-01) names ``mimo-v2.6-pro`` as the system replacement for
+``mimo-v2.5-pro``: requests for it were routed there from 2026-10-14, and the
+old ids stopped working on 2026-10-21. ``mimo-v2.5-pro`` was the /mimo preset's
+model in five places (router preset, registry default, the CLI's fast path, the
+setup wizard, the shipped config) and both were offered in the picker. /mimo
+now points at ``mimo-v2.6-pro``, at the same price and with function calling.
 
 OpenAI documents that GPT-6 Astra takes no tool calls over Chat Completions
 ("tool calling requires Responses"), the API every OpenAI route here speaks.

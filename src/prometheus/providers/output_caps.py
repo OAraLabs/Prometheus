@@ -121,6 +121,10 @@ MODEL_OUTPUT_LIMITS: dict[str, ModelOutputLimit] = {
     "claude-haiku-5-5": ModelOutputLimit(32768, 128000),
     "claude-sonnet-5-5": ModelOutputLimit(32768, 128000),
     "claude-opus-5-5": ModelOutputLimit(32768, 128000),
+    # The 5.6 models: 128K output; thinking is adaptive and always on (models
+    # overview, read 2027-01-01), so the same headroom as the 5.5 family.
+    "claude-sonnet-5-6": ModelOutputLimit(32768, 128000),
+    "claude-opus-5-6": ModelOutputLimit(32768, 128000),
     # DeepSeek: 384K output; thinking is the default mode and counts.
     "deepseek-flash": ModelOutputLimit(32768, 393216),
     "deepseek-v4-flash": ModelOutputLimit(32768, 393216),
@@ -131,14 +135,30 @@ MODEL_OUTPUT_LIMITS: dict[str, ModelOutputLimit] = {
     # Z.ai: 128K output.
     "glm-5.3": ModelOutputLimit(16384, 128000),
     "glm-5.3-flash": ModelOutputLimit(16384, 128000),
+    # glm-5.4: 128K output (docs.z.ai/guides/llm/glm-5.4, read 2027-01-01). Its
+    # thinking can't be turned off ("thinking.type only supports enabled"), as on
+    # glm-5.3, and neither is ever sent a thinking field.
+    "glm-5.4": ModelOutputLimit(16384, 128000),
     # OpenAI: 128,000 output, reasoning tokens included.
     "gpt-5.6-luna": ModelOutputLimit(32768, 128000),
     "gpt-5.6-terra": ModelOutputLimit(32768, 128000),
     "gpt-6-astra": ModelOutputLimit(32768, 128000),
+    # GPT-6: 128,000 output each (model pages, read 2027-01-01). Priced and capped
+    # so a configured one works; not offered (telemetry/cost.py says why).
+    "gpt-6-luna": ModelOutputLimit(32768, 128000),
+    "gpt-6.1-terra": ModelOutputLimit(32768, 128000),
+    "gpt-6.2-sol": ModelOutputLimit(32768, 128000),
+    "gpt-6.3-astra": ModelOutputLimit(32768, 128000),
     # Google: 65,536 output, thought tokens included.
     "gemini-2.5-flash": ModelOutputLimit(32768, 65536),
     "gemini-2.5-pro": ModelOutputLimit(32768, 65536),
     "gemini-3.5-flash-lite": ModelOutputLimit(32768, 65536),
+    "gemini-3.8-flash": ModelOutputLimit(32768, 65536),
+    # Gemini 4: 65,536 output (model pages, read 2027-01-01); reasoning cannot be turned off.
+    "gemini-4-carbon": ModelOutputLimit(32768, 65536),
+    "gemini-4-neon": ModelOutputLimit(32768, 65536),
+    "gemini-4-hydrogen": ModelOutputLimit(32768, 65536),
+    "gemini-helium": ModelOutputLimit(32768, 65536),
 }
 
 

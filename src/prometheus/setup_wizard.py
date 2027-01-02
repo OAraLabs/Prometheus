@@ -69,10 +69,14 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
         ("claude-sonnet-5-5", "Best value", "$2/$10 per 1M tokens"),
         ("claude-opus-5-5", "Flagship", "$4/$20 per 1M tokens"),
         ("claude-haiku-5-5", "Fast + cheap", "$0.10/$0.50 per 1M tokens"),  # $0.50/$2.50 past a 100K prompt
+        # The 5.6 models (Anthropic's model pages, read 2027-01-01). Opus 5.6 answers every request with a 400
+        # unless the account has 30-day data retention.
+        ("claude-sonnet-5-6", "Newest Sonnet", "$2/$10 per 1M tokens"),
+        ("claude-opus-5-6", "Newest flagship; needs 30-day data retention", "$4/$20 per 1M tokens"),
     ],
     "gemini": [
         ("gemini-3.5-flash-lite", "Fast + cheap", "$0.30/$2.50 per 1M tokens"),
-        ("gemini-3.8-flash", "Best quality", "$0.75/$3.75 per 1M tokens"),
+        ("gemini-3.8-flash", "Best quality", "$1.50/$7.50 per 1M tokens"),  # from 2027-01-01 (models page)
     ],
     "xai": [
         # Exact names only, matching PRESET_MODEL_CHOICES: the alias names ("grok-3", "grok-4", "grok-4-latest") are
@@ -96,20 +100,24 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
     ],
     "glm": [
         ("glm-5.3", "Flagship", "$1.40/$4.40 per 1M tokens"),
+        ("glm-5.4", "Newest; always thinks", "$1.40/$4.40 per 1M tokens"),  # docs.z.ai pricing, read 2027-01-01
         ("glm-5.3-flash", "Fast + cheap", "$0.15/$0.50 per 1M tokens"),
     ],
     "mimo": [
-        # mimo-v2.5-pro and mimo-v2.5 stop working 2026-10-21 10:00 Beijing time,
-        # with no automatic replacement; Xiaomi recommends the v2.6 models.
+        # mimo-v2.5-pro and mimo-v2.5 stopped working 2026-10-21 10:00 Beijing time.
+        # Xiaomi names mimo-v2.6-pro as v2.5-pro's replacement (routed there from
+        # 2026-10-14; deprecation page, read 2027-01-01).
         ("mimo-v2.6-pro", "Flagship", "$0.435/$0.87 per 1M tokens"),
         ("mimo-v2.6-flash", "Fast + cheap", "$0.14/$0.28 per 1M tokens"),
     ],
     "qwen": [
         # International pay-as-you-go endpoint. The Alibaba subscription plans
         # are different hosts with different keys and are NOT configured here.
-        ("qwen3.8-max", "Flagship", "$2/$6 per 1M tokens"),
-        ("qwen4-max", "Newest flagship", "$1.50/$4.50 per 1M tokens"),
-        ("qwen3.8-flash", "Fast + cheap", "$0.15/$0.48 per 1M tokens"),
+        # qwen4-max and qwen3.8-flash: Alibaba's model-pricing page, read 2027-01-01. The first row is setup's
+        # default.
+        ("qwen4-max", "Flagship", "$1.50/$4.50 per 1M tokens"),
+        ("qwen3.8-max", "Previous flagship", "$2/$6 per 1M tokens"),
+        ("qwen3.8-flash", "Fast + cheap", "$0.15/$0.47 per 1M tokens"),
     ],
 }
 
@@ -340,14 +348,14 @@ class SetupWizard:
                 "Local — llama.cpp (recommended for sovereignty)",
                 "Local — Ollama",
                 "Cloud — OpenAI (GPT-5.6 Luna, GPT-6 Astra)",
-                "Cloud — Anthropic (Claude Sonnet 5, Opus 5, Haiku)",
+                "Cloud — Anthropic (Claude Sonnet, Opus and Haiku 5.5; Sonnet and Opus 5.6)",
                 "Cloud — Google Gemini (Flash, Pro)",
                 "Cloud — xAI (Grok)",
                 "Cloud — DeepSeek (Flash, V4 Pro)",
                 "Cloud — Kimi / Moonshot (K2.6)",
                 "Cloud — GLM / Z.ai (GLM-5.3)",
-                "Cloud — MiMo / Xiaomi (V2.5 Pro)",
-                "Cloud — Qwen / Alibaba (3.8 Max, 3.8 Flash)",
+                "Cloud — MiMo / Xiaomi (V2.6 Pro, V2.6 Flash)",
+                "Cloud — Qwen / Alibaba (4 Max, 3.8 Max, 3.8 Flash)",
                 "I don't have one running yet",
             ],
             default=1,

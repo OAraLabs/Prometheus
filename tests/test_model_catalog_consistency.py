@@ -205,9 +205,9 @@ class TestRegistryDefaultsMatchPresets:
 # because an undeclared one is indistinguishable from the qwen3.7/3.8 drift.
 _DELIBERATE_SETUP_DIVERGENCE: dict[str, str] = {
     "anthropic": (
-        "/claude defaults to Haiku 4.5 — cheap and fast for an interactive "
+        "/claude defaults to Haiku 5.5 — cheap and fast for an interactive "
         "chat override. Setup is choosing a PRIMARY model that will run the "
-        "whole agent loop, where Sonnet 5 is the better default (and at "
+        "whole agent loop, where Sonnet 5.5 is the better default (and at "
         "$2/$10 is cheaper than the Sonnet 4.6 this used to write)."
     ),
 }

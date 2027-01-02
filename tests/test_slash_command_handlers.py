@@ -193,8 +193,8 @@ class TestTelegramSlashCommandHandlers:
 
         assert len(captured["set_override_calls"]) == 1
         _, preset_dict = captured["set_override_calls"][0]
-        # Built-in Haiku 4.5 preset (current OVERRIDE_PRESETS["claude"]).
-        assert preset_dict["model"] == "claude-haiku-4-5-20251001"
+        # Built-in Haiku 5.5 preset (current OVERRIDE_PRESETS["claude"]).
+        assert preset_dict["model"] == "claude-haiku-5-5"
 
         # WARN line surfaced once.
         warns = [r for r in caplog.records if r.levelno == logging.WARNING]

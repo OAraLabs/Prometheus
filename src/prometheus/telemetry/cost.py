@@ -23,10 +23,9 @@ from typing import Any
 # server-side to the dated snapshot; both forms are listed for clarity so
 # whichever string the caller passes through resolves to the same price.
 #
-# Gemini 2.5 Pro: $1.25 / $10 below 200k context, $2.50 / $15 above. The
-# entry here is the ≤200k tier; long-context calls will under-bill by 2×
-# until tiered pricing is wired. Verified 2026-05-25 against
-# ai.google.dev/gemini-api/docs/pricing.
+# Gemini 2.5 Pro: Google now serves it as gemini-3.8-flash, at 3.8-flash
+# rates (aistudio.google.com/docs/deprecations, read 2027-01-01), so its row
+# below is 3.8-flash's. Its own $1.25 / $10 (≤200k) rate no longer applies.
 #
 # OpenAI and xAI entries pre-date this verification pass. The OpenAI
 # (openai.com/api/pricing) and xAI (docs.x.ai/docs/models, x.ai/api)
@@ -41,16 +40,35 @@ PRICING: dict[str, tuple[float, float]] = {
     "gpt-5.6-luna": (0.20, 1.20),                   # /gpt default — cheap + fast, current generation
     "gpt-5.5": (5.00, 30.00),
     "gpt-5.4-mini": (0.75, 4.50),
-    "gpt-5-nano": (0.05, 0.40),                     # cheapest on the table
-    "gpt-4o": (2.50, 10.00),                        # still listed; was the /gpt default until 2026-09
+    # Shut down 2026-12-11; OpenAI names gpt-6-luna as the replacement (deprecations page, read 2027-01-01). Still
+    # offered until saved choices of a removed model are handled (router/model_router.py); kept for history.
+    "gpt-5-nano": (0.05, 0.40),
+    # gpt-4o and gpt-4o-mini shut down 2027-01-14; OpenAI names gpt-6-luna as the replacement (deprecations page,
+    # read 2027-01-01). gpt-4o was the /gpt default until 2026-09. Kept for history.
+    "gpt-4o": (2.50, 10.00),
     "gpt-4o-mini": (0.15, 0.60),
     "o3-mini": (1.10, 4.40),                        # not on the 2026-09 pricing page; kept for history
+    # GPT-6 — developers.openai.com/api/docs/models/{id} and /pricing, read 2027-01-01: 1,050,000 window, 128,000
+    # output each. Priced so a configured one bills, NOT offered: none has had a real tool-call test over Chat
+    # Completions, the only API Prometheus speaks to OpenAI, and the docs say gpt-6-luna calls tools there only with
+    # reasoning_effort none (never sent) and gpt-6.1-terra only over Responses. Cached input is $0.01 / $0.05 /
+    # $0.10 / $0.40 in this order; this table has no column for it. Past 272K input tokens: LONG_PROMPT_PRICING.
+    "gpt-6-luna": (0.10, 0.50),
+    "gpt-6.1-terra": (1.00, 5.00),
+    "gpt-6.2-sol": (2.00, 10.00),
+    "gpt-6.3-astra": (8.00, 40.00),
     # ── Anthropic — verified 2026-09-21 from
     #    platform.claude.com/docs/en/about-claude/pricing; the 5.5 family and
     #    the retired labels 2026-11-30. Retired models stay so old usage rows
     #    still cost out (providers/anthropic_models.CLAUDE_RETIRED).
     "claude-opus-5-5": (4.00, 20.00),
     "claude-sonnet-5-5": (2.00, 10.00),
+    # The 5.6 models — platform.claude.com/docs/en/models/overview and the
+    # model pages, read 2027-01-01. Cache reads are $0.20 (Opus) and $0.10
+    # (Sonnet) per Mtok; this table has no column for them, so a cached prompt
+    # is billed here at the input rate.
+    "claude-opus-5-6": (4.00, 20.00),
+    "claude-sonnet-5-6": (2.00, 10.00),
     # Haiku 5.5 is $0.10/$0.50 up to a 100K-token prompt and $0.50/$2.50 past
     # it: the upper tier is LONG_PROMPT_PRICING, applied per call.
     "claude-haiku-5-5": (0.10, 0.50),
@@ -80,10 +98,21 @@ PRICING: dict[str, tuple[float, float]] = {
     # Flat approximation of a tiered schedule (service tier / input modality /
     # prompt length): these are the standard tier, text input.
     "gemini-2.5-flash": (0.30, 2.50),
-    "gemini-2.5-pro": (1.25, 10.00),                # ≤200k prompt
+    # Google now serves gemini-2.5-pro as gemini-3.8-flash, at 3.8-flash rates (aistudio.google.com/docs/deprecations,
+    # read 2027-01-01). It was $1.25 / $10, which under-bills what is served now.
+    "gemini-2.5-pro": (1.50, 7.50),
     # Their replacements — verified 2026-11-23 from aistudio.google.com/docs/pricing, standard tier.
     "gemini-3.5-flash-lite": (0.30, 2.50),
-    "gemini-3.8-flash": (0.75, 3.75),               # through 2026-12-31; $1.50 / $7.50 from 2027-01-01
+    # From 2027-01-01 (aistudio.google.com/docs/models, read 2027-01-01); it was $0.75 / $3.75 through 2026-12-31.
+    # Cached input is $0.15; this table has no column for it.
+    "gemini-3.8-flash": (1.50, 7.50),
+    # The stable Gemini 4 models (aistudio.google.com/docs/models and the model pages, read 2027-01-01): 1,048,576
+    # window, 65,536 output, function calling. Reasoning cannot be turned off, and reasoning_effort "minimal" is a 400
+    # on carbon, neon and hydrogen; a cloud Gemini is sent no reasoning field (providers/openai_compat.py).
+    "gemini-4-carbon": (4.00, 20.00),
+    "gemini-4-neon": (3.00, 15.00),
+    "gemini-4-hydrogen": (1.50, 7.50),
+    "gemini-helium": (1.50, 7.50),
     # xAI (not re-verified — docs.x.ai no longer lists grok-3)
     "grok-3": (3.00, 15.00),
     "grok-3-mini": (0.30, 0.50),
@@ -109,13 +138,18 @@ PRICING: dict[str, tuple[float, float]] = {
     "kimi-k2.6": (0.95, 4.00),
     # ── Z.ai / GLM — verified 2026-09-21 from docs.z.ai/guides/overview/pricing
     "glm-5.3": (1.40, 4.40),                        # current flagship — same price as the 5.2 it replaces
+    # glm-5.4: $1.4 / $4.4, cached input $0.26 (docs.z.ai/guides/overview/pricing and /guides/llm/glm-5.4, read
+    # 2027-01-01); this table has no column for cached input.
+    "glm-5.4": (1.40, 4.40),
     "glm-5.3-flash": (0.15, 0.50),
     "glm-5.3-flashx": (0.37, 1.25),
     "glm-5.2": (1.40, 4.40),                        # superseded, still listed and still priced — kept for history
-    # ── Xiaomi MiMo — 2026-07 research, not re-verified in #533
+    # ── Xiaomi MiMo — verified 2027-01-01 from mimo.mi.com/docs/en-US/price/pay-as-you-go
     "mimo-v2.6-pro": (0.435, 0.87),                 # same row as the v2.5-pro it replaces
     "mimo-v2.6-flash": (0.14, 0.28),
-    "mimo-v2.5-pro": (0.435, 0.87),                 # retired 2026-10-21 (no replacement upstream); kept for history
+    # Retired 2026-10-21; Xiaomi names mimo-v2.6-pro as its replacement (routed there from 2026-10-14, per
+    # mimo.mi.com/docs/en-US/updates/deprecate, read 2027-01-01). Kept for history.
+    "mimo-v2.5-pro": (0.435, 0.87),
     # ── Alibaba Qwen — the international (Singapore) pay-as-you-go endpoint,
     #    which is what CLOUD_DEFAULTS["qwen"] points at.
     #
@@ -130,8 +164,13 @@ PRICING: dict[str, tuple[float, float]] = {
     # host. A row here prices pay-as-you-go usage; SUBSCRIPTION_HOST_MARKERS
     # still overrides it to `subscription` when the box is pointed at a plan.
     "qwen3.8-max": (2.00, 6.00),
-    "qwen3.8-flash": (0.15, 0.48),
-    "qwen4-max": (1.50, 4.50),                      # help/en/model-studio/qwen4-max, international, read 2026-11-23
+    "qwen3.8-flash": (0.15, 0.47),                  # was 0.48; model-pricing page, read 2027-01-01
+    # The /qwen default since 2027-01-01. $1.5 / $4.5 for a prompt of 0 to 1M tokens, its whole window
+    # (help/en/model-studio/qwen4-max and model-pricing, international, read 2026-11-23 and again 2027-01-01).
+    "qwen4-max": (1.50, 4.50),
+    # $0.4 / $1.6 for a prompt up to 256K tokens (model-pricing page, read 2027-01-01). The page's rate above 256K
+    # was not recorded, so a longer prompt is billed here at this rate; LONG_PROMPT_PRICING needs that rate first.
+    "qwen3.7-plus": (0.40, 1.60),
     "qwen3.7-max": (2.50, 7.50),                    # superseded by 3.8-max, which is cheaper
 }
 
@@ -181,6 +220,11 @@ METERED_GATEWAY_MARKERS: tuple[str, ...] = ("openrouter.ai", "router.huggingface
 # (CostTracker.record); a total over many calls (the /api/usage rollup) can only use the PRICING rate.
 LONG_PROMPT_PRICING: dict[str, tuple[int, tuple[float, float]]] = {
     "claude-haiku-5-5": (100_000, (0.50, 2.50)),
+    # OpenAI: above 272K input tokens, each GPT-6 model costs 2x input and 1.5x output (pricing page, read 2027-01-01).
+    "gpt-6-luna": (272_000, (0.20, 0.75)),
+    "gpt-6.1-terra": (272_000, (2.00, 7.50)),
+    "gpt-6.2-sol": (272_000, (4.00, 15.00)),
+    "gpt-6.3-astra": (272_000, (16.00, 60.00)),
     # xAI: a prompt of 200K tokens AND ABOVE is billed at the higher rate (docs.x.ai model pages, read 2026-12-02);
     # the threshold here is "more than", so 199,999.
     "grok-4.3": (199_999, (2.50, 5.00)),
