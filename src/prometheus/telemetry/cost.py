@@ -131,10 +131,12 @@ PRICING: dict[str, tuple[float, float]] = {
     "glm-5.3-flash": (0.15, 0.50),
     "glm-5.3-flashx": (0.37, 1.25),
     "glm-5.2": (1.40, 4.40),                        # superseded, still listed and still priced — kept for history
-    # ── Xiaomi MiMo — 2026-07 research, not re-verified in #533
+    # ── Xiaomi MiMo — verified 2027-01-01 from mimo.mi.com/docs/en-US/price/pay-as-you-go
     "mimo-v2.6-pro": (0.435, 0.87),                 # same row as the v2.5-pro it replaces
     "mimo-v2.6-flash": (0.14, 0.28),
-    "mimo-v2.5-pro": (0.435, 0.87),                 # retired 2026-10-21 (no replacement upstream); kept for history
+    # Retired 2026-10-21; Xiaomi names mimo-v2.6-pro as its replacement (routed there from 2026-10-14, per
+    # mimo.mi.com/docs/en-US/updates/deprecate, read 2027-01-01). Kept for history.
+    "mimo-v2.5-pro": (0.435, 0.87),
     # ── Alibaba Qwen — the international (Singapore) pay-as-you-go endpoint,
     #    which is what CLOUD_DEFAULTS["qwen"] points at.
     #

@@ -156,6 +156,9 @@ NEW_ROWS: dict[str, tuple[tuple[float, float], int | None, int | None]] = {
     "qwen3.8-flash": ((0.15, 0.47), 131072, None),
     "qwen3.7-plus": ((0.40, 1.60), None, None),        # up to a 256K prompt
     "glm-5.4": ((1.40, 4.40), 128000, 1_000_000),
+    # Checked, unchanged. MiMo has no cap row: its API wants max_completion_tokens (output_caps.py).
+    "mimo-v2.6-pro": ((0.435, 0.87), None, None),
+    "mimo-v2.6-flash": ((0.14, 0.28), None, None),
 }
 
 

@@ -359,8 +359,10 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
     "mimo": {
         "provider": "mimo",
         "api_key_env": "MIMO_API_KEY",
-        # mimo-v2.5-pro is retired 2026-10-21 with no automatic replacement;
-        # v2.6-pro is Xiaomi's recommended model at the same price.
+        # Xiaomi names mimo-v2.6-pro as the system replacement for mimo-v2.5-pro,
+        # at the same price: requests for v2.5-pro were routed to it from
+        # 2026-10-14, and the old ids stopped working on 2026-10-21
+        # (mimo.mi.com/docs/en-US/updates/deprecate, read 2027-01-01).
         "model": "mimo-v2.6-pro",
     },
     "qwen": {

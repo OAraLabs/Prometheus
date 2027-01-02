@@ -104,8 +104,9 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
         ("glm-5.3-flash", "Fast + cheap", "$0.15/$0.50 per 1M tokens"),
     ],
     "mimo": [
-        # mimo-v2.5-pro and mimo-v2.5 stop working 2026-10-21 10:00 Beijing time,
-        # with no automatic replacement; Xiaomi recommends the v2.6 models.
+        # mimo-v2.5-pro and mimo-v2.5 stopped working 2026-10-21 10:00 Beijing time.
+        # Xiaomi names mimo-v2.6-pro as v2.5-pro's replacement (routed there from
+        # 2026-10-14; deprecation page, read 2027-01-01).
         ("mimo-v2.6-pro", "Flagship", "$0.435/$0.87 per 1M tokens"),
         ("mimo-v2.6-flash", "Fast + cheap", "$0.14/$0.28 per 1M tokens"),
     ],
@@ -353,7 +354,7 @@ class SetupWizard:
                 "Cloud — DeepSeek (Flash, V4 Pro)",
                 "Cloud — Kimi / Moonshot (K2.6)",
                 "Cloud — GLM / Z.ai (GLM-5.3)",
-                "Cloud — MiMo / Xiaomi (V2.5 Pro)",
+                "Cloud — MiMo / Xiaomi (V2.6 Pro, V2.6 Flash)",
                 "Cloud — Qwen / Alibaba (4 Max, 3.8 Max, 3.8 Flash)",
                 "I don't have one running yet",
             ],
