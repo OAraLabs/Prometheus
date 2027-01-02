@@ -601,6 +601,7 @@ class TeacherEscalation:
             max_tokens=self._max_tokens,
             operation="teacher_call",
             context={"session_id": session_id},
+            side_call=False,
         )
 
         if raw is None or not str(raw).strip():

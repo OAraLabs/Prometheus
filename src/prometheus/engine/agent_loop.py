@@ -2175,6 +2175,56 @@ async def _overflow_guard(stream: AsyncIterator) -> AsyncIterator:
         yield _ContextOverflowEvent(info=info)
 
 
+async def _note_on_window(context: LoopContext, *, session_id: str, sent: Callable[[], int], read: int) -> str:
+    """What the person should know about the window of their own server that just answered; "" for nothing.
+
+    The window is said once per chat; an answer LM Studio gave without reading the whole chat always says so. Without
+    a compactor nothing here knows the window or the size of what was sent.
+    """
+    from prometheus.providers.loaded_window import left_out_text, read_too_little, small_window_text, would_fit
+
+    compactor: Any = context.compactor
+    after_reply = getattr(compactor, "server_after_reply", None)
+    if not callable(after_reply):
+        return ""
+    try:
+        size, usual = sent(), compactor.usual_share(session_id)
+        cut = read_too_little(_provider_name_for_telemetry(context.provider), read, size, usual)
+        server = await after_reply(context.model, context.backend, again=cut)
+        if server is None:
+            return ""
+        cut = cut and not would_fit(server.n_ctx, size, usual)
+        if not cut and size:
+            compactor.note_share(session_id, read / size)
+        left_out = left_out_text(read, int(size * max(1.0, usual))) if cut else ""
+        note = small_window_text(server.provider, server.n_ctx)
+        if note and compactor.first_time_said(session_id, server.name, server.n_ctx):
+            return f"{note} {left_out}".strip()
+        return left_out
+    except Exception:  # noqa: BLE001 - a note is never worth a turn
+        log.debug("the server's window could not be looked at", exc_info=True)
+        return ""
+
+
+def _too_long_for_a_small_window(context: LoopContext, window: object, needed: object) -> str:
+    """The end of a turn that cannot fit because the server was given too little room; "" when the chat is what's long.
+
+    /reset does not help there: Prometheus's own instructions fill most of such a window.
+    """
+    from prometheus.providers.backends import ENGINE_NAMES
+    from prometheus.providers.loaded_window import small_window_text
+
+    provider = _provider_name_for_telemetry(context.provider)
+    if provider not in ENGINE_NAMES or not isinstance(window, int):
+        return ""
+    text = small_window_text(provider, window)
+    if not text:
+        return ""
+    size = f" (about {needed:,} tokens)" if isinstance(needed, int) else ""
+    return (f"This chat is too long{size} for the room the model has, so nothing was answered. {text} "
+            "Until then, /reset may make room for a short chat.")
+
+
 def _context_overflow_text(model: str, info: dict) -> str:
     needed, window = info.get("tokens_needed"), info.get("window")
     size = ""
@@ -2596,9 +2646,14 @@ async def _run_loop(
 
     cut_calls = CutCalls()
 
+    # What the person should know about their server's window (_note_on_window).
+    window_note = ""
+
     def _ending(text: str) -> ConversationMessage:
         """The message that ends the turn for another reason: it says what was cut, too."""
-        return _make_assistant_msg(text + cut_calls.notice())
+        # Not twice: a turn can end because of that very window.
+        said = not window_note or window_note.split(". ")[0] in text
+        return _make_assistant_msg(text + ("" if said else f"\n\n⚠ {window_note}") + cut_calls.notice())
 
     # The server refused a request that asked for the higher cap: the rest of the
     # run asks for what it always asked for (_smaller_reply_if_refused).
@@ -3434,7 +3489,8 @@ async def _run_loop(
                         log.debug("context pre-flight telemetry write failed",
                                   exc_info=True)
                 error_msg = _ending(
-                    f"This conversation is too long for the local model — "
+                    _too_long_for_a_small_window(context, _window_now, _needed_now)
+                    or f"This conversation is too long for the local model — "
                     f"~{_needed_now:,} estimated tokens against its "
                     f"{_window_now:,}-token window (over by ~{_overshoot:,}), "
                     f"and automatic compaction could not get under the limit. "
@@ -3622,7 +3678,10 @@ async def _run_loop(
                 except Exception:
                     log.debug("context overflow telemetry write failed", exc_info=True)
             overflow_msg = _ending(
-                _context_overflow_text(context.model, overflow_info))
+                (_too_long_for_a_small_window(
+                    context, overflow_info.get("window"), overflow_info.get("tokens_needed"))
+                 if not degrade_notice_this_turn else "")
+                or _context_overflow_text(context.model, overflow_info))
             messages.append(overflow_msg)
             yield AssistantTurnComplete(
                 message=overflow_msg, usage=usage,
@@ -3651,6 +3710,13 @@ async def _run_loop(
                 log.debug("compactor calibration: observation not recorded", exc_info=True)
         # The provider accepted this round's prompt: a later refusal gets its own retry.
         overflow_retried = False
+        # LM Studio says its window only once the first message has loaded a
+        # model, and says nothing when it leaves out part of a chat. Kept until
+        # the turn's last message, where the person reads it.
+        if not degrade_notice_this_turn and usage is not None:
+            window_note = await _note_on_window(
+                context, session_id=effective_session_id or "", sent=_estimate_raw, read=usage.input_tokens,
+            ) or window_note
 
         # Who served THIS round, for every row it writes from here on (T14):
         # the fallback when the round degraded, else the context's own. Set
@@ -4011,6 +4077,8 @@ async def _run_loop(
                     reply_limit=round_max_tokens[0] if round_stop_reason in OUTPUT_LIMIT_STOPS else None,
                     tools_offered=bool(tools_enabled and tool_schema),
                 )
+                if window_note:
+                    _cut_notice += f"\n\n⚠ {window_note}"
             if _cut_notice:
                 from prometheus.engine.messages import TextBlock
 

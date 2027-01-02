@@ -20,6 +20,7 @@ import httpx
 from prometheus.engine.messages import ConversationMessage, TextBlock
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.retry import stream_with_retry
+from prometheus.providers.stream_errors import raise_stream_error
 from prometheus.providers.base import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
@@ -913,6 +914,7 @@ class LlamaCppProvider(ModelProvider):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    raise_stream_error(chunk, response)
 
                     # Ground truth for "what served this call" — llama.cpp
                     # echoes it on every chunk. Cheap, and unlike a boot-time

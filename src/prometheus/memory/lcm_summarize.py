@@ -231,6 +231,7 @@ class LCMSummarizer:
                     max_tokens=1024,
                     suppress_tools=True,
                     tool_choice="none",
+                    side_call=True,
                 )
 
                 # Consume the stream and extract the complete text. Through the

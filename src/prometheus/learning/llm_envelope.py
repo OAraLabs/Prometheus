@@ -212,10 +212,12 @@ class LLMCallEnvelope:
         provider: "ModelProvider",
         model: str,
         prompt: str,
+        cut_before_answer: str | None = None,
         max_tokens: int = 2048,
         operation: str = "_call_model",
         context: dict[str, Any] | None = None,
         session_id: str | None = None,
+        side_call: bool = True,
     ) -> Any:
         """Invoke the model and return concatenated text on success.
 
@@ -227,6 +229,11 @@ class LLMCallEnvelope:
         A Stop (``CancelledError``, ``KeyboardInterrupt``) is not a failure and
         always propagates, under every mode, after its ``partial`` run row.
 
+        ``cut_before_answer`` is returned in place of ``""`` when the output
+        limit stopped the reply before its first word (a model that thinks
+        first can spend all of it): no answer, which a caller that reads an
+        empty reply as an answer has to tell apart.
+
         ``operation`` is recorded on both success and failure telemetry
         so a subsystem can distinguish "generate_skill" from "refine_skill"
         when multiple call paths share an envelope.
@@ -234,6 +241,10 @@ class LLMCallEnvelope:
         ``session_id`` is the conversation the call serves, for the row's
         column (WP-X.21 T10); None for a call that serves none. Descriptive
         only, like every telemetry session id.
+
+        ``side_call=False`` is for a caller whose model is there to think (the
+        escalation teacher); every other call is a short one that asks the
+        model not to (``ApiMessageRequest.side_call``).
         """
         from prometheus.engine.messages import ConversationMessage, TextBlock
         from prometheus.providers.base import (
@@ -267,6 +278,7 @@ class LLMCallEnvelope:
             max_tokens=max_tokens,
             suppress_tools=True,
             tool_choice="none",
+            side_call=side_call,
         )
 
         # PAUSE EVERYTHING (engine/pause.py): no side model call while paused (titles, compaction, extraction, the
@@ -298,12 +310,14 @@ class LLMCallEnvelope:
         started = time.time()
         text_parts: list[str] = []
         usage = None
+        stop_reason: str | None = None
         try:
             async for event in provider.stream_message(request):
                 if isinstance(event, ApiTextDeltaEvent):
                     text_parts.append(event.text)
                 elif isinstance(event, ApiMessageCompleteEvent):
                     usage = event.usage
+                    stop_reason = event.stop_reason
         except BaseException as exc:  # noqa: BLE001 — we re-raise per policy
             duration_ms = (time.time() - started) * 1000.0
             if isinstance(exc, _CANCELLATION):
@@ -335,6 +349,12 @@ class LLMCallEnvelope:
         duration_ms = (time.time() - started) * 1000.0
         self._record_success(operation, text, duration_ms, context, model, provider,
                              usage=usage, session_id=session_id)
+        if cut_before_answer is not None and not text.strip():
+            from prometheus.providers.base import OUTPUT_LIMIT_STOPS
+
+            spent = getattr(usage, "output_tokens", 0) or 0
+            if stop_reason in OUTPUT_LIMIT_STOPS or spent >= max_tokens:
+                text = cut_before_answer
         if self._on_failure == "log_only":
             return LLMCallResult(text=text, error=None, duration_ms=duration_ms)
         return text
@@ -381,7 +401,8 @@ class LLMCallEnvelope:
         - On completion, one ``subsystem_runs`` row records the
           ``UsageSnapshot`` tokens, duration, round index, session id,
           model id, and the EFFECTIVE thinking flag for the call
-          (``request.suppress_thinking`` when set, else the provider's
+          (what the client says it asked for, when it says; else
+          ``request.suppress_thinking`` when set, else the provider's
           configured default; NULL when the provider has no such knob).
         - While paused (engine/pause.py) the provider is never asked: ``Paused`` is raised before anything is
           recorded. Session titles and conversation summaries stream through here from background tasks a pause
@@ -434,6 +455,8 @@ class LLMCallEnvelope:
                     stop_reason = event.stop_reason
                     dropped_malformed = getattr(event, "dropped_malformed", 0)
                     served_model = getattr(event, "served_model", None)
+                    if getattr(event, "thinking_asked", None) is not None:
+                        thinking = event.thinking_asked
                     msg = event.message
                     empty_content = not (
                         (msg.text or "").strip() or msg.tool_uses

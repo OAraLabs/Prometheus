@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+from contextlib import aclosing
+from dataclasses import replace
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
@@ -21,6 +23,7 @@ import httpx
 
 from prometheus.engine.usage import UsageSnapshot
 from prometheus.providers.retry import stream_with_retry
+from prometheus.providers.thinking import STEPS, ThinkingOff, off_fields, refusal_kind
 from prometheus.providers.base import (
     ApiMessageCompleteEvent,
     ApiMessageRequest,
@@ -38,6 +41,7 @@ from prometheus.providers.stub import (
     _unreadable_call_ids,
     _unreadable_targets,
 )
+from prometheus.providers.stream_errors import raise_stream_error
 
 log = logging.getLogger(__name__)
 
@@ -238,6 +242,7 @@ class OpenAICompatProvider(ModelProvider):
         # wire. The output-cap resolver reads it now.
         self.route_max_tokens = route_max_tokens
         self._timeout = timeout
+        self._thinking_off = ThinkingOff()
 
     def _resolve_bearer(self) -> str:
         """Return the current bearer, resolving a callable credential if given."""
@@ -334,19 +339,55 @@ class OpenAICompatProvider(ModelProvider):
         self, request: ApiMessageRequest
     ) -> AsyncIterator[ApiStreamEvent]:
         """Stream a response with exponential-backoff retry."""
+        attempt = self._call_without_thinking if self._asks_for_no_thinking(request) else self._call_once
 
         async for event in stream_with_retry(
-            lambda: self._call_once(request),
+            lambda: attempt(request),
             retryable_status=RETRYABLE_STATUS_CODES,
             label="OpenAI-compat",
             max_retries=MAX_RETRIES,
         ):
             yield event
 
+    def _asks_for_no_thinking(self, request: ApiMessageRequest) -> bool:
+        """A side call to one of the local server kinds. A cloud service is sent nothing it was not sent before."""
+        from prometheus.providers.registry import _LOCAL_OPENAI_COMPAT_PROVIDERS
+
+        return request.side_call and self.provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS
+
+    async def _call_without_thinking(self, request: ApiMessageRequest) -> AsyncIterator[ApiStreamEvent]:
+        """One attempt that asks the model not to think, sent again without a field the server refuses.
+
+        A refusal is a status, read before anything is yielded, so sending again replays nothing. What worked is kept
+        only when the server named a field: a refusal that does not say why may have been about something else, and
+        keeping it would leave thinking on for good.
+        """
+        model = request.model or self._model
+        step = self._thinking_off.step(model)
+        named = True
+        while True:
+            fields = off_fields(STEPS[step])
+            try:
+                async with aclosing(self._call_once(request, fields)) as events:
+                    async for event in events:
+                        if isinstance(event, ApiMessageCompleteEvent) and fields:
+                            event = replace(event, thinking_asked=False)
+                        yield event
+            except httpx.HTTPStatusError as exc:
+                kind = refusal_kind(exc)
+                if not kind or step + 1 == len(STEPS):
+                    raise
+                named = named and kind == "field"
+                step += 1
+                continue
+            if named:
+                self._thinking_off.learn(model, step, self.provider_name)
+            return
+
     async def _call_once(  # noqa: C901 - stream parsing is inherently branchy
-        self, request: ApiMessageRequest
+        self, request: ApiMessageRequest, extra: dict[str, Any] | None = None
     ) -> AsyncIterator[ApiStreamEvent]:
-        """Single attempt to /v1/chat/completions (or /chat/completions)."""
+        """Single attempt to /v1/chat/completions (or /chat/completions). *extra* fields are added to the request."""
         messages = _build_openai_messages(request, allow_images=self.supports_vision)
 
         payload: dict[str, Any] = {
@@ -381,6 +422,8 @@ class OpenAICompatProvider(ModelProvider):
             payload["tool_choice"] = _native_tool_choice(
                 getattr(request, "tool_choice", "auto"), provider_name=self.provider_name
             )
+
+        payload.update(extra or {})
 
         # Build URL — version-suffixed bases (/v1, /v4, /v1beta) already name
         # the API root; everything else gets the /v1 prefix.
@@ -471,6 +514,7 @@ class OpenAICompatProvider(ModelProvider):
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    raise_stream_error(chunk, response)
 
                     # What served this call, as the service names it on every
                     # chunk (WP-X.21 T12a). A cloud alias can resolve to a

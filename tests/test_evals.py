@@ -335,7 +335,7 @@ class TestConstrainedDecoding:
             await judge._call_llm(
                 "system", "user",
                 response_format=schema_fmt,
-                chat_template_kwargs={"enable_thinking": False},
+                no_thinking=True,
             )
 
         assert "response_format" in captured_payload

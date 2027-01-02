@@ -84,6 +84,11 @@ Messages:
 _BATCH_SIZE = 15  # messages per extraction call
 _DEFAULT_CADENCE_SECONDS = 1800  # 30 minutes
 _DEFAULT_MAX_PARSE_FAILURES = 3  # consecutive format failures on one batch before skipping it
+#: Stands for a reply the output limit stopped before its first word. Empty, it
+#: read as "nothing worth remembering" and its messages were never read again.
+#: This is JSON without a fact, so the batch is held and tried again like any
+#: reply that made no sense, with the same limit on how often.
+_CUT_BEFORE_ANSWER = '{"no_answer": "the output limit stopped the reply before its first word"}'
 _STUCK_ROWID_MARK_PREFIX = "extractor_stuck_rowid:"
 _STUCK_COUNT_MARK_PREFIX = "extractor_stuck_count:"
 _LAST_SKIP_ROWID_MARK_PREFIX = "extractor_last_skip_rowid:"
@@ -1029,6 +1034,7 @@ class MemoryExtractor:
             prompt=prompt,
             max_tokens=2048,
             operation="extract_memory_batch",
+            cut_before_answer=_CUT_BEFORE_ANSWER,
         )
 
     def _resolve_lcm_conv_store(self) -> object | None:

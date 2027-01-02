@@ -2457,10 +2457,12 @@ def main() -> None:
     compactor = None
     try:
         from prometheus.context.compactor import ContextCompactor
+        from prometheus.providers.backends import BackendRegistry
 
         compactor = ContextCompactor.from_config(
             config, provider=provider, model=model_name, telemetry=telemetry,
             detected_limit=detected_ctx_size,
+            servers=BackendRegistry.from_config(config),
         )
     except Exception as exc:
         log.warning("Context compactor not available: %s", exc)

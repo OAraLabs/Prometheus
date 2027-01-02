@@ -36,7 +36,7 @@ So the route cannot be used to read pages it was not built for.
 |---|---|---|---|---|---|
 | `loaded` | in `/api/ps` | `state == "loaded"` | true | true | null |
 | `chat` | `capabilities` has `completion` | `type` is `llm` or `vlm` | null | null | null |
-| `window` | trained length (`/api/show`), `trained` | `loaded_context_length` when loaded, `loaded` | `/props` `n_ctx`, `served` | `max_model_len`, `served` | null |
+| `window` | trained length (`/api/show`), `trained` | `loaded_context_length` when loaded, `loaded` | `/props` `n_ctx`, `served` | `max_model_len`, `served` | `max_model_len`, `context_length` or `context_window` where the server states one, `served`; else null |
 
 A model is **usable** when `chat` is not false, it is loaded where the app needs loading (LM Studio), and `window` is
 null or at least `min_window`. Otherwise `problem` says which: `no_chat`, `none_loaded` or `short_context`.

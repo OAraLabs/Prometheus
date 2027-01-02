@@ -1848,6 +1848,10 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # registered later replay all earlier attachments, so construction order
     # doesn't matter. Adding a gateway (Discord — G2) = construct + register.
     gateway_registry = GatewaySubsystemRegistry()
+    if compactor is not None:
+        # The chat apps' /context shows the window the server has now, not the one it had at start.
+        compactor.window_listeners.append(
+            lambda window: gateway_registry.attach("_detected_context_size", window))
     if cost_tracker is not None:
         gateway_registry.attach("cost_tracker", cost_tracker)
 
