@@ -894,8 +894,10 @@ def logout(
             return {"logged_out": False, "remote_revoked": False, "client_id": None}
 
         target_id = client_id or store.get("active_client_id")
-        acct = store.get("accounts", {}).get(target_id) if target_id else None
-        if not isinstance(acct, dict) or not (acct.get("access_token") or acct.get("refresh_token")):
+        # The store is JSON, so an account is only ever found under a string id.
+        acct = store.get("accounts", {}).get(target_id) if isinstance(target_id, str) and target_id else None
+        if (not isinstance(target_id, str) or not isinstance(acct, dict)
+                or not (acct.get("access_token") or acct.get("refresh_token"))):
             return {"logged_out": False, "remote_revoked": False, "client_id": target_id}
 
         refresh_token = str(acct.get("refresh_token", "")).strip()

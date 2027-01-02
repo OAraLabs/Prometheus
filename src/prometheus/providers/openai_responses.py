@@ -431,7 +431,9 @@ class OpenAIResponsesProvider(ModelProvider):
             )
         return str(token)
 
-    async def stream_message(
+    # The abstract base declares a coroutine that returns the iterator; this, like every provider's, is an async
+    # generator, which mypy calls a different signature.
+    async def stream_message(  # type: ignore[override]
         self, request: ApiMessageRequest
     ) -> AsyncIterator[ApiStreamEvent]:
         payload = build_responses_payload(
@@ -588,13 +590,14 @@ class OpenAIResponsesProvider(ModelProvider):
                         )
 
                     elif etype == "error":
-                        err = event.get("error") if isinstance(event.get("error"), dict) else event
-                        code = str(err.get("code") or "stream_error")
-                        emsg = str(err.get("message") or code)
+                        raw_err = event.get("error")
+                        stream_err: dict[str, Any] = raw_err if isinstance(raw_err, dict) else event
+                        code = str(stream_err.get("code") or "stream_error")
+                        emsg = str(stream_err.get("message") or code)
                         raise ChatGPTSiwcError(
                             f"Response stream error ({code}): {emsg}",
                             code=code,
-                            param=err.get("param"),
+                            param=stream_err.get("param"),
                             request_id=request_id,
                             body=event,
                         )
