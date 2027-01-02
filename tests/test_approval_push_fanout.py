@@ -43,7 +43,10 @@ from prometheus.permissions.checker import SecurityGate
 #: comes from the node identity, not from the approval payload, so ALLOWED_PAYLOAD_READS below is unchanged.
 #: `critical` (reviewed 2026-11-12, Beacon iOS "Piece 15"): a boolean the daemon computed (permissions/critical.py),
 #: sent only as `true`, saying "answer this in the app"; it carries nothing about the call.
-ALLOWED_TOP_LEVEL = {"aps", "request_id", "tool_name", "expires_at", "critical", "node_pub"}
+#: `bot_id` (reviewed 2027-01-01, Beacon iOS "Piece 25", approved by the owner): which bot asks, when a bot does, so a
+#: locked phone, which cannot fetch the request, can say so. The id alone: a name its owner chose, which passes
+#: through Apple as the tool's name does. Never the bot's name, its chat or its words.
+ALLOWED_TOP_LEVEL = {"aps", "request_id", "tool_name", "expires_at", "critical", "node_pub", "bot_id"}
 
 #: Which keys of the serialized approval the push path may READ. `arguments`
 #: and `extents` are deliberately absent: the first is the text a tool was
@@ -52,8 +55,9 @@ ALLOWED_TOP_LEVEL = {"aps", "request_id", "tool_name", "expires_at", "critical",
 #: `task_id` (computer-use v1.1 PR 6, reviewed 2026-10-04) is read ONLY to
 #: choose the NARROWER body: a desktop task's prompt pushes no tool name, no
 #: description and no category — just request_id and expires_at.
+#: `bot_id` (reviewed 2027-01-01): read for the field above, and only as a plain id (`_plain_bot_id`).
 ALLOWED_PAYLOAD_READS = {"tool_name", "description", "request_id", "expires_at",
-                         "task_id", "critical"}
+                         "task_id", "critical", "bot_id"}
 
 
 class _Store:
@@ -136,6 +140,139 @@ def test_the_push_body_carries_only_reviewed_keys():
             f"new key(s) {sorted(extra)} in the APNs approval body — this "
             f"ships to EVERY registered device. See this module's docstring."
         )
+
+
+def _pushed(payload: dict) -> dict:
+    """The one body *payload* becomes (the same for every device)."""
+    store = _Store()
+    asyncio.run(_dispatcher(store).on_signal(type("S", (), {"kind": "approval_pending", "payload": payload})()))
+    assert len(store.delivered) == 2, "nothing was delivered; the test proves nothing"
+    assert store.delivered[0]["body"] == store.delivered[1]["body"]
+    return store.delivered[0]["body"]
+
+
+def _full_payload(**action) -> dict:
+    """What the queue sends for a bot's request, with something to leak in every field that can hold words."""
+    queue = ApprovalQueue(security_gate=SecurityGate(), telegram_adapter=None, default_chat_id=None,
+                          timeout_seconds=60)
+    fields = {
+        "request_id": "r1", "tool_name": "bash", "description": "List the folder\nCANARY second line",
+        "arguments": {"command": "CANARY argument"}, "session_id": "bot:scout:CANARY-chat", "bot_id": "scout",
+        "card": {"title": "CANARY card"}, "grant_file_path": "/CANARY/path", "unattended": True, **action,
+    }
+    payload = queue.serialize_pending(PendingAction(**fields))
+    # Not on the wire today. A field added to the request later must not reach a push by itself either.
+    payload.update(bot_name="CANARY name", title="CANARY title", reply="CANARY reply", summary="CANARY summary")
+    assert str(payload).count("CANARY") >= 8, "the fixture is not exercising the risk"
+    return payload
+
+
+#: Every approval body there is: what makes the request, and EXACTLY what its push holds, at every level.
+_SHAPES = {
+    "a bot's request": (
+        {}, {"aps", "request_id", "tool_name", "bot_id", "expires_at"},
+        {"alert", "category", "sound", "interruption-level", "mutable-content"}),
+    "a request that no bot made": (
+        {"bot_id": None, "session_id": "web:CANARY", "unattended": False},
+        {"aps", "request_id", "tool_name", "expires_at"},
+        {"alert", "category", "sound", "interruption-level", "mutable-content"}),
+    "a bot's critical request": (
+        {"critical_matches": ("CANARY rule",)}, {"aps", "request_id", "tool_name", "bot_id", "expires_at", "critical"},
+        {"alert", "sound", "interruption-level", "mutable-content"}),
+    "a desktop task's request": (
+        {"task_id": "CANARY-task", "description": "CANARY description", "tool_name": "CANARY_tool"},
+        {"aps", "request_id", "expires_at"}, {"alert", "sound", "interruption-level", "mutable-content"}),
+    "a memory change": (
+        {"tool_name": "memory", "description": "CANARY the entry itself"},
+        {"aps", "request_id", "expires_at"}, {"alert", "sound", "interruption-level", "mutable-content"}),
+}
+
+
+@pytest.mark.parametrize("shape", _SHAPES)
+def test_approval_push_body_stays_narrow(shape):
+    """EXACTLY these keys, at every level, and none of the request's words but the first line of its description.
+
+    Widened on purpose for ``bot_id`` (2027-01-01). Any other new key, in the body, in ``aps`` or in the alert, fails
+    here, and so does ``bot_id`` in a body it was not reviewed for.
+    """
+    action, top, aps = _SHAPES[shape]
+    body = _pushed(_full_payload(**action))
+    assert set(body) - {"node_pub"} == top
+    assert set(body["aps"]) == aps
+    assert set(body["aps"]["alert"]) == {"title", "body"}
+    assert "CANARY" not in str(body)
+
+
+@pytest.mark.parametrize("shape", ["a desktop task's request", "a memory change"])
+def test_a_push_without_a_tool_wakes_the_phones_own_code_and_names_no_bot(shape):
+    """The phone can note that something waits. Which bot asked is not said, nor anything else."""
+    payload = _full_payload(**_SHAPES[shape][0])
+    assert payload["bot_id"] == "scout", "the fixture's request is no bot's; the test proves nothing"
+    body = _pushed(payload)
+    assert body["aps"]["mutable-content"] == 1
+    assert body["aps"]["alert"] == {"title": "Approval required", "body": "Prometheus needs a decision"}
+    assert "scout" not in str(body)
+
+
+def _asked(tool: str = "bash", *, bot: str | None, session: str | None) -> dict:
+    """The ``approval_pending`` payload of a request raised the real way, inside a run."""
+    from prometheus.engine.tool_context import RUN_BOT_ID, RUN_SESSION
+    from prometheus.permissions.approver import OPEN, Approver
+
+    seen: list = []
+
+    class _Bus:
+        async def emit(self, signal):
+            if signal.kind == "approval_pending":
+                seen.append(signal.payload)
+                assert await queue.deny(signal.payload["request_id"], by=Approver(kind=OPEN, id="test"))
+
+    queue = ApprovalQueue(security_gate=SecurityGate(), telegram_adapter=None, default_chat_id=None,
+                          timeout_seconds=5)
+    queue.signal_bus = _Bus()
+
+    async def run():
+        RUN_BOT_ID.set(bot)
+        RUN_SESSION.set(session)
+        await queue.request_approval(tool, "List the folder")
+
+    asyncio.run(run())
+    assert len(seen) == 1
+    return seen[0]
+
+
+@pytest.mark.parametrize(("bot", "session", "said"), [
+    ("scout", "bot:scout:routine-threads", "scout"),
+    ("mail-two", "bot:mail-two:main", "mail-two"),
+    (None, "bot:scout:sub-1", "scout"),                    # a bot's helper: the queue reads it from the session
+    (None, "web:1", None),
+    (None, None, None),
+])
+def test_a_bots_request_says_which_bot(bot, session, said):
+    """The request's own bot id, the one ``GET /api/approvals`` shows; absent, not empty or null, when there is none."""
+    payload = _asked(bot=bot, session=session)
+    body = _pushed(payload)
+    assert body.get("bot_id") == said == payload.get("bot_id")
+    assert ("bot_id" in body) == (said is not None)
+    assert body["tool_name"] == "bash"
+
+
+@pytest.mark.parametrize("bad", [
+    "", " ", "Scout", "scout ", " scout", "scout\n", "scout:main", "bot:scout:main", "../scout", "a/b", "a.b", "-scout",
+    "scout-", "sc out", "sc\u043eut", "s\u0000", "x" * 65, "x" * 5000, "Community Scout", 5, True, b"scout", ["scout"],
+    {"id": "scout"}, None,
+])
+def test_an_id_that_is_not_a_plain_id_is_not_pushed(bad):
+    """Left out whole, never cut or tidied into one that could be another bot's, and the push still goes."""
+    payload = _asked(bot="scout", session="bot:scout:main")
+    body = _pushed({**payload, "bot_id": bad})
+    assert "bot_id" not in body
+    assert body == {k: v for k, v in _pushed(payload).items() if k != "bot_id"}
+
+
+@pytest.mark.parametrize("good", ["a", "7", "scout", "mail-two", "a_b", "x" * 64])
+def test_every_id_a_bot_can_have_is_pushed_whole(good):
+    assert _pushed({**_asked(bot="scout", session="bot:scout:main"), "bot_id": good})["bot_id"] == good
 
 
 def test_extents_never_reach_a_device():

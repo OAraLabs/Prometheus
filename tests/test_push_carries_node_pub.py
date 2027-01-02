@@ -180,11 +180,12 @@ def test_every_body_stays_under_the_apns_limit_with_long_strings():
     d, sender = _dispatcher(node_pub=lambda: PUB)
     long = "x" * 5000
     run, sig = asyncio.run, (lambda kind, payload: SimpleNamespace(kind=kind, payload=payload))
-    approval = {"request_id": long, "tool_name": long, "description": long, "expires_at": 1.0}
+    approval = {"request_id": long, "tool_name": long, "description": long, "expires_at": 1.0, "bot_id": "b" * 64}
     run(d.on_signal(sig("approval_pending", approval)))
     run(d.on_signal(sig("approval_pending", {**approval, "task_id": long})))
     run(d.on_signal(sig("turn_completed", {"session_id": long, "task_id": long, "summary": long})))
     assert len(sender.sent) == 3
+    assert sender.sent[0]["bot_id"] == "b" * 64, "the longest id a bot can have"
     for body in sender.sent:
         assert len(json.dumps(body, ensure_ascii=False).encode()) < 4096, body
         assert body["node_pub"] == PUB

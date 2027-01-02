@@ -4,7 +4,8 @@ The decision table, verbatim from the spec:
 
   approval_pending             → push ALWAYS, even with a live socket — the
                                  phone is the point. Category APPROVAL,
-                                 time-sensitive, mutable-content.
+                                 time-sensitive, mutable-content. A bot's
+                                 request also says which bot (``bot_id``).
   turn_completed               → only to devices with NO live WS client. TURN.
   task_completed / task_failed → only when no live WS client. TASK. At most
                                  one per device per session per
@@ -44,6 +45,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
+from prometheus.memory.session_kind import BOT_ID_PATTERN
 from prometheus.push.job_activity import (
     STALE_AFTER_SECONDS,
     content_state,
@@ -104,6 +106,13 @@ ID_CAP = 200
 
 def _capped(value: Any, cap: int) -> Any:
     return value[:cap] if isinstance(value, str) else value
+
+
+def _plain_bot_id(value: Any) -> str | None:
+    """*value* when it is a bot id as Prometheus writes one (``BOT_ID_PATTERN``: 1 to 64 of ``a-z 0-9 _ -``), else
+    ``None``. Anything else is left out of a push, never cut or tidied into an id that could be another bot's."""
+    return value if isinstance(value, str) and BOT_ID_PATTERN.fullmatch(value) else None
+
 
 #: "owner in Telegram (telegram:<id>)": the chat account's id stays on the daemon (``/api/status``), out of a push.
 _CHAT_ACCOUNT = re.compile(r"\s*\((?:telegram|slack|discord):[^)]*\)\s*$")
@@ -206,6 +215,11 @@ class PushDispatcher:
         ``node_pub`` (added on purpose; ``tests/test_push_carries_node_pub.py``) is not read from ``payload``: it
         is the node's own public key, added by ``_named`` to every body, so a phone paired with several Prometheus
         instances knows which one is pushing.
+
+        ``bot_id`` (added on purpose, 2027-01-01, Beacon iOS "Piece 25"): which bot asks, when a bot does, so a
+        locked phone, which cannot fetch the request, can still say so. It is the request's own id and nothing else
+        about the bot: not its name, not its chat. An id is a name its owner chose, and it passes through Apple, as
+        the tool's name does. One that is not a plain id is left out (``_plain_bot_id``), and the push still goes.
         """
         from prometheus.permissions.approval_queue import PRIVATE_APPROVAL_TOOLS
 
@@ -216,13 +230,16 @@ class PushDispatcher:
             # at all — not the tool, not the app, not the element, not the
             # text. And no APPROVAL category: a lock screen that cannot show
             # what is being approved must not offer to approve it. The phone
-            # fetches the details over the tailnet when it is opened.
+            # fetches the details over the tailnet. Nor does it say which bot
+            # asked, when one did: ``mutable-content`` only lets the phone's own
+            # code see that something waits.
             desk = {
                 "aps": {
                     "alert": {"title": "Approval required",
                               "body": "Prometheus needs a decision"},
                     "sound": "default",
                     "interruption-level": "time-sensitive",
+                    "mutable-content": 1,
                 },
                 "request_id": _capped(payload.get("request_id"), ID_CAP),
                 "expires_at": payload.get("expires_at"),
@@ -235,6 +252,7 @@ class PushDispatcher:
         # offers no Approve, and ``critical: true`` so the phone can narrow before it fetches. Never sent as
         # ``false``: a push is unauthenticated and the phone reads it only to narrow.
         critical = payload.get("critical") is True
+        bot_id = _plain_bot_id(payload.get("bot_id"))
         body = {
             "aps": {
                 "alert": {
@@ -251,6 +269,7 @@ class PushDispatcher:
             },
             "request_id": _capped(payload.get("request_id"), ID_CAP),
             "tool_name": _capped(payload.get("tool_name"), TOOL_NAME_CAP),
+            **({"bot_id": bot_id} if bot_id else {}),
             "expires_at": payload.get("expires_at"),
             **({"critical": True} if critical else {}),
         }
