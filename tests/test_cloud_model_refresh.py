@@ -152,6 +152,9 @@ NEW_ROWS: dict[str, tuple[tuple[float, float], int | None, int | None]] = {
     "gemini-4-neon": ((3.00, 15.00), 65536, 1_048_576),
     "gemini-4-hydrogen": ((1.50, 7.50), 65536, 1_048_576),
     "gemini-helium": ((1.50, 7.50), 65536, 1_048_576),
+    "qwen4-max": ((1.50, 4.50), 131072, 1_000_000),
+    "qwen3.8-flash": ((0.15, 0.47), 131072, None),
+    "qwen3.7-plus": ((0.40, 1.60), None, None),        # up to a 256K prompt
 }
 
 

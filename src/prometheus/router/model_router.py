@@ -369,8 +369,12 @@ OVERRIDE_PRESETS: dict[str, dict[str, Any]] = {
         # Base URL comes from CLOUD_DEFAULTS["qwen"] (international
         # pay-as-you-go). Alibaba's subscription plans are different hosts with
         # different keys — see the CLOUD_DEFAULTS comment, and set
-        # slash_commands.qwen.base_url to switch.
-        "model": "qwen3.8-max",
+        # slash_commands.qwen.base_url to switch. qwen4-max since 2027-01-01:
+        # Alibaba's newest flagship, and cheaper than 3.8-max ($1.5 / $4.5 on
+        # its model page, read 2027-01-01, against the $2 / $6 in cost.py). It
+        # thinks by default, and a cloud Qwen is sent nothing about thinking,
+        # side calls included.
+        "model": "qwen4-max",
     },
 }
 
@@ -454,10 +458,13 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         # (2026-09-21). qwen3.7-max is NOT on it any more — its PRICING row
         # stays for anyone still pinning it, since the model string is
         # free-form, but it is no longer offered as a choice.
-        "qwen3.8-max",
-        # Alibaba's newest flagship (model page, 2026-11-23): offered, not the default, so a box on qwen3.8-max
-        # stays there until its owner picks it. Also on the Token Plan's model list.
+        #
+        # Alibaba's newest flagship (model page, 2026-11-23), the default since 2027-01-01. Also on the Token
+        # Plan's model list; not on the Coding Plan, which keeps its own list (providers/plans.py).
         "qwen4-max",
+        # Still priced, with no retirement notice, though Alibaba no longer lists it under "Select Model" (read
+        # 2027-01-01). Kept, so a session that saved it keeps it.
+        "qwen3.8-max",
         "qwen3.8-flash",
         "qwen3.7-plus",
     ),

@@ -235,7 +235,7 @@ none either — the key is documented so its absence is visible.
 | `slash_commands.qwen` | *(section)* |
 | `slash_commands.qwen.provider` | `qwen` |
 | `slash_commands.qwen.api_key_env` | `QWEN_API_KEY` |
-| `slash_commands.qwen.model` | `qwen3.8-max` |
+| `slash_commands.qwen.model` | `qwen4-max` |
 | `divergence` | *(section)* |
 | `divergence.enabled` | `False` |
 | `divergence.threshold` | `0.7` |

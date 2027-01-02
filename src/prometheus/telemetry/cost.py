@@ -146,8 +146,13 @@ PRICING: dict[str, tuple[float, float]] = {
     # host. A row here prices pay-as-you-go usage; SUBSCRIPTION_HOST_MARKERS
     # still overrides it to `subscription` when the box is pointed at a plan.
     "qwen3.8-max": (2.00, 6.00),
-    "qwen3.8-flash": (0.15, 0.48),
-    "qwen4-max": (1.50, 4.50),                      # help/en/model-studio/qwen4-max, international, read 2026-11-23
+    "qwen3.8-flash": (0.15, 0.47),                  # was 0.48; model-pricing page, read 2027-01-01
+    # The /qwen default since 2027-01-01. $1.5 / $4.5 for a prompt of 0 to 1M tokens, its whole window
+    # (help/en/model-studio/qwen4-max and model-pricing, international, read 2026-11-23 and again 2027-01-01).
+    "qwen4-max": (1.50, 4.50),
+    # $0.4 / $1.6 for a prompt up to 256K tokens (model-pricing page, read 2027-01-01). The page's rate above 256K
+    # was not recorded, so a longer prompt is billed here at this rate; LONG_PROMPT_PRICING needs that rate first.
+    "qwen3.7-plus": (0.40, 1.60),
     "qwen3.7-max": (2.50, 7.50),                    # superseded by 3.8-max, which is cheaper
 }
 

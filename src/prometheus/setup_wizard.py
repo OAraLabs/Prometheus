@@ -111,9 +111,11 @@ CLOUD_PROVIDER_MODELS: dict[str, list[tuple[str, str, str]]] = {
     "qwen": [
         # International pay-as-you-go endpoint. The Alibaba subscription plans
         # are different hosts with different keys and are NOT configured here.
-        ("qwen3.8-max", "Flagship", "$2/$6 per 1M tokens"),
-        ("qwen4-max", "Newest flagship", "$1.50/$4.50 per 1M tokens"),
-        ("qwen3.8-flash", "Fast + cheap", "$0.15/$0.48 per 1M tokens"),
+        # qwen4-max and qwen3.8-flash: Alibaba's model-pricing page, read 2027-01-01. The first row is setup's
+        # default.
+        ("qwen4-max", "Flagship", "$1.50/$4.50 per 1M tokens"),
+        ("qwen3.8-max", "Previous flagship", "$2/$6 per 1M tokens"),
+        ("qwen3.8-flash", "Fast + cheap", "$0.15/$0.47 per 1M tokens"),
     ],
 }
 
@@ -351,7 +353,7 @@ class SetupWizard:
                 "Cloud — Kimi / Moonshot (K2.6)",
                 "Cloud — GLM / Z.ai (GLM-5.3)",
                 "Cloud — MiMo / Xiaomi (V2.5 Pro)",
-                "Cloud — Qwen / Alibaba (3.8 Max, 3.8 Flash)",
+                "Cloud — Qwen / Alibaba (4 Max, 3.8 Max, 3.8 Flash)",
                 "I don't have one running yet",
             ],
             default=1,

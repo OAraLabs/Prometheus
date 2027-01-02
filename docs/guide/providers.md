@@ -150,7 +150,7 @@ Every cloud provider except Anthropic rides the same OpenAI-compatible wire form
 | Kimi (Moonshot) | `kimi` | `MOONSHOT_API_KEY` | `kimi-k2.6` |
 | GLM (Z.ai / Zhipu) | `glm` | `ZAI_API_KEY` | `glm-5.3` |
 | MiMo (Xiaomi) | `mimo` | `MIMO_API_KEY` | `mimo-v2.6-pro` |
-| Qwen (Alibaba Model Studio) | `qwen` | `QWEN_API_KEY` | `qwen3.8-max` |
+| Qwen (Alibaba Model Studio) | `qwen` | `QWEN_API_KEY` | `qwen4-max` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `anthropic/claude-sonnet-5` |
 
 **Every provider in this table can be chosen in setup:** `POST /api/setup/configure` with `{"provider": "gemini", "api_key": "..."}` (and optionally `model`), `oara setup --provider gemini` with the key already in the environment or the env file, or the interactive menu. `GET /api/setup/detect` lists them all with whether the daemon already holds each key (never the value). Setup writes the key under the variable in the table, and only that one: `GEMINI_API_KEY`, not `GOOGLE_API_KEY`, which the daemon does not read. xAI's SuperGrok sign-in is a route of the running daemon, so setup itself takes an `XAI_API_KEY`.
@@ -234,7 +234,7 @@ slash_commands:
   qwen:
     provider: qwen
     api_key_env: QWEN_API_KEY
-    model: qwen3.8-max
+    model: qwen4-max
     # base_url is optional — omit it for Alibaba's international
     # pay-as-you-go endpoint. Set it to reach a different host, e.g. a
     # subscription plan (read the scope note above first) or a region:

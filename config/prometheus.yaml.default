@@ -1020,7 +1020,7 @@ slash_commands:
   qwen:
     provider: qwen
     api_key_env: QWEN_API_KEY  # NOT DASHSCOPE_API_KEY — that is the WAN image backend
-    model: qwen3.8-max         # cheaper than 3.7-max; qwen3.8-flash for fast + cheap
+    model: qwen4-max           # cheaper than 3.8-max; qwen3.8-flash for fast + cheap
 
 # Phase 3 — opt-in cloud escalation for failed tool calls.
 #

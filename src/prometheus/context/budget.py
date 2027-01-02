@@ -58,6 +58,7 @@ KNOWN_CLOUD_WINDOWS: dict[str, int] = {
     "gemini-4-neon": 1_048_576,
     "gemini-4-hydrogen": 1_048_576,
     "gemini-helium": 1_048_576,
+    "qwen4-max": 1_000_000,  # help/en/model-studio/qwen4-max, read 2027-01-01
     "grok-4.7": 500_000,  # docs.x.ai model page, read 2026-12-02
     "grok-4.5": 500_000,
     "kimi-k2.6": 262_144,
