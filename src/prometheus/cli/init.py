@@ -307,6 +307,7 @@ _ENV_TEMPLATE = """# Prometheus environment file — secrets live here, not in p
 #   GEMINI_API_KEY=        # aistudio.google.com/apikey — /gemini override
 #   XAI_API_KEY=           # console.x.ai — /xai override
 #   OPENROUTER_API_KEY=    # openrouter.ai/keys — one account, many vendors' models
+#   HF_TOKEN=              # huggingface.co/settings/tokens — Hugging Face Inference Providers
 #   DEEPSEEK_API_KEY=      # platform.deepseek.com — /deepseek override
 #   MOONSHOT_API_KEY=      # platform.moonshot.ai — /kimi override
 #   ZAI_API_KEY=           # z.ai API console — /glm override
@@ -361,6 +362,7 @@ _CLOUD_FAST_PROVIDERS: dict[str, tuple[str, str, int]] = {
     # budget is the wizard's (setup_wizard.PROVIDER_EFFECTIVE_LIMITS).
     "gemini": ("GEMINI_API_KEY", "gemini-3.5-flash-lite", 64000),
     "xai": ("XAI_API_KEY", "grok-4.7", 64000),
+    "huggingface": ("HF_TOKEN", "zai-org/GLM-5.3-Flash", 64000),
 }
 
 
@@ -811,7 +813,10 @@ def run_init(
         # Dead-end rule: never write a config pointing at a server that
         # isn't there.
         if noninteractive:
-            keyed = _cloud_providers_with_keys(env_path)
+            # HF_TOKEN is also used just to download Hub models, so its presence
+            # alone is not consent to send conversations to a hosted model.
+            # Hugging Face is used only when the person chooses it.
+            keyed = [name for name in _cloud_providers_with_keys(env_path) if name != "huggingface"]
             if len(keyed) == 1:
                 print(f"\nNo local server, but ${_CLOUD_FAST_PROVIDERS[keyed[0]][0]} "
                       f"is set — using the {keyed[0]} cloud provider.")

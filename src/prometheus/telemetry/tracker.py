@@ -61,6 +61,7 @@ _CLOUD_PROVIDERS: frozenset[str] = frozenset(
         "qwen",
         # OpenRouter (2026-10): a cloud API reached with a paid key, however many vendors' models it routes to.
         "openrouter",
+        "huggingface",
     }
 )
 

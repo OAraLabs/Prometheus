@@ -178,7 +178,9 @@ class TestProviderRegistry:
         assert "openai_compatible" in providers
         # TensorFold (2026-12): +tensorfold → 17, native local inference engine (Metal / CUDA).
         assert "tensorfold" in providers
-        assert len(providers) == 17
+        # Hugging Face (2026-12): +huggingface → 18.
+        assert "huggingface" in providers
+        assert len(providers) == 18
 
     def test_qwen_is_openai_compat_not_local_adapter(self):
         """A provider NAMED qwen must not fall through to QwenFormatter.

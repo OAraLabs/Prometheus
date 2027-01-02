@@ -173,7 +173,7 @@ SUBSCRIPTION_HOST_MARKERS: tuple[str, ...] = (
 # Hosts that resell other vendors' models per token under `vendor/model` ids. For a call served from one, a slash in
 # the name is the vendor prefix, NOT a path: without this the usual `anthropic/claude-...` id read as "served from a
 # local model file" and real spend was reported as free local traffic.
-METERED_GATEWAY_MARKERS: tuple[str, ...] = ("openrouter.ai",)
+METERED_GATEWAY_MARKERS: tuple[str, ...] = ("openrouter.ai", "router.huggingface.co")
 
 
 # Models whose price rises past a prompt size: model -> (the largest prompt, in tokens, still at the PRICING rate,

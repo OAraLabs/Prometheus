@@ -152,3 +152,64 @@ def test_a_route_key_the_config_names_is_kept_but_never_a_daemon_token(tmp_path)
     # Every daemon-built child is also told the pause file (engine/pause.py, 2026-11-13); it is a path, no secret.
     assert env.pop("PROMETHEUS_PAUSE_FILE").endswith("pause.json")
     assert env == {"PATH": "/usr/bin", "GEMMA_TUNNEL_KEY": "k"}
+
+
+# ── HF_TOKEN: only where Hugging Face is used ───────────────────────────────
+# HF_TOKEN is also the Hub's own token (downloads, private models, uploads), so a box that never sends a chat to
+# Hugging Face keeps it out of every worker. Synthetic value.
+HF_TOKEN = "fake-hf-token-child-env"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("config_text", "daemon_provider", "passed"), [
+    ("model:\n  provider: llama_cpp\n  base_url: http://127.0.0.1:8080\n", None, False),
+    ("model:\n  provider: huggingface\n  model: zai-org/GLM-5.3-Flash\n", None, True),
+    ("model:\n  provider: llama_cpp\n", "huggingface", True),
+    ("model:\n  provider: llama_cpp\n", "qwen", False),
+], ids=["local-only", "hf-main-model", "hf-by-PROMETHEUS_PROVIDER", "other-cloud-by-PROMETHEUS_PROVIDER"])
+async def test_a_worker_gets_hf_token_only_when_hugging_face_is_used(
+        manager, daemon_env, dump, tmp_path, monkeypatch, config_text, daemon_provider, passed):
+    config = tmp_path / "prometheus.yaml"
+    config.write_text(config_text, encoding="utf-8")
+    monkeypatch.setenv("HF_TOKEN", HF_TOKEN)
+    if daemon_provider:
+        monkeypatch.setenv("PROMETHEUS_PROVIDER", daemon_provider)
+    else:
+        monkeypatch.delenv("PROMETHEUS_PROVIDER", raising=False)
+    script, out = dump
+    monkeypatch.setattr("prometheus.tasks.manager.prometheus_argv",
+                        lambda: [sys.executable, str(script), str(out)])
+    manager.child_config_path = str(config)
+    manager.worker_approval_url = "http://127.0.0.1:9/api/workers/approvals"
+    record = await manager.create_agent_task(
+        prompt="brief", description="worker", cwd=str(tmp_path), worker=True)
+    assert record.status not in ("blocked", "failed"), record.error
+    env = await _read_child_env(out)
+    _assert_no_daemon_secret(env)
+    assert ("HF_TOKEN" in env) is passed, "HF_TOKEN reached the worker" if not passed else "HF_TOKEN missing"
+    if passed:
+        assert env["HF_TOKEN"] == HF_TOKEN
+    # Every other provider key is passed as before, used or not.
+    assert env.get("ANTHROPIC_API_KEY") == PROVIDER_KEY
+    assert env.get("OPENROUTER_API_KEY") == OPENROUTER_KEY
+
+
+@pytest.mark.parametrize(("config_text", "passed"), [
+    ("", False),
+    ("model:\n  provider: ollama\nslash_commands:\n  qwen:\n    provider: qwen\n", False),
+    # A route, a saved machine or a fallback on Hugging Face.
+    ("router:\n  rules:\n    - match: {task_type: code}\n      provider: huggingface\n", True),
+    ("backends:\n  hub:\n    provider: huggingface\n    model: zai-org/GLM-5.3-Flash\n", True),
+    ("router:\n  fallbacks:\n    - provider: huggingface\n", True),
+    # The config names the variable itself.
+    ("router:\n  rules:\n    - match: {task_type: code}\n      provider: openai_compatible\n"
+     "      api_key_env: HF_TOKEN\n", True),
+], ids=["no-config", "local-and-other-clouds", "hf-route", "hf-saved-machine", "hf-fallback", "names-HF_TOKEN"])
+def test_hf_token_is_a_provider_key_only_where_the_config_uses_it(tmp_path, config_text, passed):
+    from prometheus.tasks.child_env import provider_key_names
+
+    config = tmp_path / "prometheus.yaml"
+    config.write_text(config_text, encoding="utf-8")
+    names = provider_key_names(str(config), env={})
+    assert ("HF_TOKEN" in names) is passed
+    assert {"ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "QWEN_API_KEY"} <= names

@@ -1673,6 +1673,7 @@ def _build_adapter_for(provider_name: str) -> Any:
         "qwen",
         # OpenRouter is a cloud API in front of other vendors' models, OpenAI-compatible tool calls included.
         "openrouter",
+        "huggingface",
     ):
         return ModelAdapter(
             formatter=PassthroughFormatter(),

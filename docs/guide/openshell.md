@@ -145,7 +145,7 @@ curl -s http://localhost:8000/v1/models    # vLLM
 | Rule | Hosts |
 |---|---|
 | `model_server_on_host` | `host.openshell.internal:11434` (Ollama) and `:8080` (llama.cpp, TensorFold) |
-| `model_providers` | Cloud providers Prometheus ships presets for: Anthropic, OpenAI, OpenRouter, Gemini, xAI, DeepSeek, Kimi, GLM, MiMo, Qwen |
+| `model_providers` | Cloud providers Prometheus ships presets for: Anthropic, OpenAI, OpenRouter, Gemini, xAI, DeepSeek, Kimi, GLM, MiMo, Qwen, Hugging Face |
 | `telegram` | `api.telegram.org` |
 | `slack` | `slack.com`, and the Socket Mode WebSocket hosts `wss-primary.slack.com` and `wss-backup.slack.com` |
 | `discord` | `discord.com`, the gateway WebSocket (`gateway.discord.gg`, `*.discord.gg`), and `cdn.discordapp.com` |

@@ -67,6 +67,7 @@ _HOST_PROVIDERS = {
     "api.z.ai": "glm",
     "dashscope.aliyuncs.com": "qwen",
     "dashscope-intl.aliyuncs.com": "qwen",
+    "router.huggingface.co": "huggingface",
 }
 
 # Substrings that mean "the account cannot pay", regardless of status code.
