@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import logging
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -66,6 +67,31 @@ def _image_to_base64_data_url(path: str) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+#: What a server says when the model it serves takes no pictures: vLLM (a text-only model; pictures switched off),
+#: llama.cpp without an mmproj, Ollama, and hosted OpenAI-compatible APIs.
+_TAKES_NO_PICTURES = (
+    "not a multimodal model",
+    "at most 0 image",
+    "image input is not supported",
+    "missing data required for image input",
+    "does not support images",
+    "does not support image input",
+    "image_url is only supported by",
+    "unknown variant `image_url`",
+)
+
+
+def _refused_the_picture(exc: BaseException) -> bool:
+    """Did the server refuse because its model takes no pictures (and not for some other reason)?"""
+    said = str(exc)
+    try:
+        said += exc.response.text  # type: ignore[attr-defined]  # httpx.HTTPStatusError: the body says why
+    except Exception:  # noqa: BLE001 - no response, or a body nobody read
+        pass
+    said = said.lower()
+    return any(phrase in said for phrase in _TAKES_NO_PICTURES)
+
+
 class VisionInput(BaseModel):
     image_path: str = Field(description="Local file path to the image")
     question: str = Field(
@@ -99,8 +125,6 @@ class VisionTool(BaseTool):
         except Exception as exc:
             return ToolResult(output=f"Failed to read image: {exc}", is_error=True)
 
-        # Build multimodal message for the provider
-        # The provider must support OpenAI-style multimodal content blocks
         from prometheus.engine.tool_context import (
             BotBudgetMeterUnavailableError,
             is_bot_run_context,
@@ -129,21 +153,35 @@ class VisionTool(BaseTool):
         try:
             from prometheus.providers.base import ApiMessageRequest, ApiMessageCompleteEvent
 
-            messages_payload = [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": arguments.question},
-                    {"type": "image_url", "image_url": {"url": data_url}},
-                ],
-            }]
+            messages_payload: list[Any]
+            if getattr(provider, "takes_openai_messages", True) is False:
+                # Claude: the block the apps' pictures arrive in, which its provider writes in Anthropic's form.
+                from prometheus.engine.messages import ConversationMessage, TextBlock
+                from prometheus.gateway.image_prep import prepare_image_block
+
+                block = prepare_image_block(path)
+                if block is None:
+                    return ToolResult(output=f"Image at {path.name} is not a PNG, JPEG, GIF or WebP.", is_error=True)
+                messages_payload = [ConversationMessage(
+                    role="user", content=[TextBlock(text=arguments.question), block])]
+            else:
+                messages_payload = [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": arguments.question},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }]
 
             request = ApiMessageRequest(
-                model="",  # use default
+                # The chat's own model. Empty is the provider's default, and Ollama has none: it refuses the request.
+                model=context.metadata.get("model") or "",
                 messages=messages_payload,
                 system_prompt="You are analyzing an image. Be detailed and accurate.",
                 max_tokens=2000,
                 suppress_tools=True,
                 tool_choice="none",
+                side_call=True,
             )
 
             # Through the envelope (WP-X.21 T11): the request passes unchanged,
@@ -172,7 +210,8 @@ class VisionTool(BaseTool):
                 return ToolResult(
                     output=f"Image received ({path.name}, {path.stat().st_size} bytes) "
                     f"but model returned no description. The model may not support vision.",
-                    is_error=False,
+                    # An error: as a result it was handed on as the picture's description.
+                    is_error=True,
                 )
             return ToolResult(output=description)
 
@@ -182,6 +221,7 @@ class VisionTool(BaseTool):
                 output=f"Image at {path.name} ({path.stat().st_size} bytes). "
                 f"Vision analysis unavailable: {exc}",
                 is_error=True,
+                metadata={"takes_no_pictures": _refused_the_picture(exc)},
             )
 
     def is_read_only(self, arguments: BaseModel) -> bool:

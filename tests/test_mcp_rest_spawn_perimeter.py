@@ -52,10 +52,11 @@ pytest.importorskip("fastapi")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from prometheus.mcp.runtime import McpRuntime, _McpSession  # noqa: E402
+from prometheus.mcp.runtime import McpRuntime  # noqa: E402
 from prometheus.mcp.store import McpServerStore, McpStoreError  # noqa: E402
 from prometheus.tools.base import ToolRegistry  # noqa: E402
 from prometheus.web.server import create_app  # noqa: E402
+from tests.support.mcp_fake_connection import FakeMcpConnection  # noqa: E402
 
 GLOBAL_TOKEN = "global-token-for-tests-only-not-a-real-credential"
 ENV_SECRET = "mcp-env-value-that-must-never-be-logged"
@@ -104,14 +105,12 @@ def rig(monkeypatch):
     async def _fake_connect_stdio(self, server_name, config):  # noqa: ANN001
         inner = MagicMock()
         inner.send_ping = AsyncMock()
-        return _McpSession(server_name=server_name, session=inner,
-                           transport_type="stdio", _exit_stack=AsyncMock())
+        return FakeMcpConnection(server_name, inner)
 
     async def _fake_connect_http(self, server_name, config):  # noqa: ANN001
         inner = MagicMock()
         inner.send_ping = AsyncMock()
-        return _McpSession(server_name=server_name, session=inner,
-                           transport_type="http", _exit_stack=AsyncMock())
+        return FakeMcpConnection(server_name, inner, "http")
 
     async def _fake_list(session):  # noqa: ANN001
         return [_offered("lookup")]
@@ -684,7 +683,7 @@ class TestOwnerDeviceRemoteHttps:
                 ssrf_guard=True,
             )
             try:
-                await McpRuntime._open_http(cfg)
+                await McpRuntime._open_http("rebind", cfg)
             except BaseException as exc:
                 leaves = _leaves(exc)
                 assert any(

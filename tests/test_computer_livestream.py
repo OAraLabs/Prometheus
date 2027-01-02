@@ -378,7 +378,8 @@ async def test_stop_from_beacon_ios_the_http_interrupt(tmp_path):
     app.state.ws_bridge = live.bridge
     res = await asyncio.to_thread(
         TestClient(app).post, "/api/chat/interrupt", json={"session_id": SESSION})
-    assert res.json() == {"session_id": SESSION, "stopped": True}
+    # held: how many messages waiting behind the turn the Stop held (none here).
+    assert res.json() == {"session_id": SESSION, "stopped": True, "held": 0}
     await _assert_stopped(rig, task)
 
 

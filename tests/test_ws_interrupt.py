@@ -201,7 +201,8 @@ async def test_ws_interrupt_frame_acks_stopped_false_for_quiet_session():
             ))
             ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=6.0))
             assert ack["type"] == "interrupt_ack"
-            assert ack["payload"] == {"session_id": "desktop:none", "stopped": False}
+            # ``held`` (Stop means stop): how many of the session's messages a Stop holds; none here.
+            assert ack["payload"] == {"session_id": "desktop:none", "stopped": False, "held": 0}
     finally:
         await bridge.stop()
 

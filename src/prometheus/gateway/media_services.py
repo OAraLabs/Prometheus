@@ -16,14 +16,25 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from prometheus.gateway.unseen_pictures import CANNOT_SEE, FAILED, NOT_READ, Unseen
+
 logger = logging.getLogger(__name__)
 
 
-async def describe_image(image_path: str, *, provider: Any = None) -> str | None:
+async def describe_image(
+    image_path: str, *, provider: Any = None, model: str = "", unseen: list[Unseen] | None = None,
+) -> str | None:
     """Run an image through VisionTool for a text description.
 
-    Returns None on any failure (missing multimodal model, tool error) —
-    callers fall back to a plain "[The user sent a photo]" injection.
+    *model* is the model *provider* serves the chat with. Ollama has no default
+    and refuses a request that names none.
+
+    Returns None on any failure (missing multimodal model, tool error), and
+    appends why to *unseen*. Callers then say so, to the model and to the person
+    (``gateway/unseen_pictures.py``), never only that a picture was sent.
+
+    A model KNOWN to take no pictures is not asked (``provider_cannot_see``). One
+    nobody has said anything about is, and a refusal is None like any failure.
 
     ⚠ THE TRY IS DELIBERATELY NARROW (#78's broad-except shape, and the
     reason #230 shipped). Setup — the imports, ``VisionTool()``, the
@@ -42,20 +53,28 @@ async def describe_image(image_path: str, *, provider: Any = None) -> str | None
     is countable instead of anecdotal.
     """
     from prometheus.gateway.media_cache import cached_image
+    from prometheus.providers.registry import provider_cannot_see
     from prometheus.tools.base import ToolExecutionContext
     from prometheus.tools.builtin.vision import VisionInput, VisionTool
 
+    why = unseen if unseen is not None else []
     # Only a picture a surface received and stored in the media cache (GHSA-v65x-3634-7pcm), never another path.
     resolved = cached_image(image_path)
     if resolved is None:
         logger.warning("Vision refused %s: it is not a stored upload in the media cache", image_path)
+        why.append(NOT_READ)
         return None
+    if await provider_cannot_see(provider):
+        logger.info("Vision not tried for %s: the model takes no pictures", resolved.name)
+        why.append(CANNOT_SEE)
+        return None
+    failed = FAILED if getattr(provider, "can_see", None) is True else NOT_READ
     tool = VisionTool()
     # The resolved path, the one just checked: not the name again, which a link swapped in could redirect.
     arguments = VisionInput(
         image_path=str(resolved), question="Describe this image in detail."
     )
-    context = ToolExecutionContext(cwd=Path.cwd(), metadata={"provider": provider})
+    context = ToolExecutionContext(cwd=Path.cwd(), metadata={"provider": provider, "model": model})
 
     try:
         result = await tool.execute(arguments, context)
@@ -64,10 +83,13 @@ async def describe_image(image_path: str, *, provider: Any = None) -> str | None
             "Vision analysis failed for %s: %s", image_path, exc, exc_info=True
         )
         _record_media_failure("describe_image", exc, {"image_path": image_path})
+        why.append(failed)
         return None
 
     if not result.is_error and result.output:
         return result.output
+    refused = (getattr(result, "metadata", None) or {}).get("takes_no_pictures") is True
+    why.append(CANNOT_SEE if refused else failed)
     return None
 
 

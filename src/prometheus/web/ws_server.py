@@ -39,6 +39,7 @@ from prometheus.web.session_scope import (
     scope_for,
     session_exists,
 )
+from prometheus.gateway.unseen_pictures import NOT_READ, NOT_STORED, Unseen, unseen_note, unseen_notice
 from prometheus.utils.file_extract import attachment_note, image_block, upload_block
 
 logger = logging.getLogger(__name__)
@@ -263,6 +264,41 @@ def _final_text(event: Any) -> str:
     return text if isinstance(text, str) else ""
 
 
+#: How many held turns a session keeps (Stop means stop). The oldest goes first past it: it stays in the chat as
+#: an unanswered message, it only loses its one-tap send-on.
+HELD_TURNS_MAX = 50
+
+
+@dataclasses.dataclass(eq=False)
+class PendingTurn:
+    """A person's message that has been added to the chat and not yet answered: waiting, or held after Stop.
+
+    ``message`` is the ConversationMessage on ``session.messages`` (found by identity, never by text); ``row_id``
+    its durable LCM row, the id clients know it by. ``queued`` is True when it arrived while a turn held the
+    session (it waits, and counts in ``turn_waiting``). ``held`` is set by Stop: its turn returns without running
+    and the message stays in the chat, not answered, until :meth:`WebSocketBridge.send_on`. The rest is what its
+    turn runs with, kept so a send-on runs it exactly as it would have run (a scoped device's message stays a
+    scoped device's).
+    """
+
+    message: Any
+    row_id: int | None
+    client_msg_id: str | None
+    mode: str = "agent"
+    tool_choice: object | None = None
+    operator: bool = True
+    origin: str | None = None
+    queued: bool = False
+    held: bool = False
+    heartbeat: Any = None
+
+
+def _model_of(context: Any) -> str:
+    """The model *context*'s provider serves the chat with; "" when there is none to name."""
+    model = getattr(context, "model", None)
+    return model if isinstance(model, str) else ""
+
+
 class WebSocketBridge:
     """Bridges SignalBus events to WebSocket clients."""
 
@@ -385,6 +421,15 @@ class WebSocketBridge:
         # started and its live progress dict. Registered and dropped beside _turn_tasks.
         self._turn_progress: dict[str, tuple[float, dict[str, Any]]] = {}
         self._interrupted: set[str] = set()
+        # STOP MEANS STOP. Per session, oldest first: the person's messages whose turn has not started yet
+        # (PendingTurn), and the ones a Stop held back. A held message stays in the chat, not answered, until the
+        # person sends it on (send_on). Reached through _pending_for/_held_for, so a bridge built with __new__
+        # (tests) works too.
+        self._pending: dict[str, list[PendingTurn]] = {}
+        self._held: dict[str, list[PendingTurn]] = {}
+        # engine/newest_first.py placements per session: where a message that arrived mid-turn is read by the
+        # model (local routes). Kept so every later turn reads the same order; pruned to rows still in the chat.
+        self._placements: dict[str, list[tuple[Any, Any]]] = {}
         # Per-session turn serialization (fix: duplicate LCM rows, 2026-08-11
         # survey). The REAL lock lives on the shared SessionManager
         # (turn_lock_for) so bridge turns and telegram turns (inject_turn
@@ -1383,7 +1428,22 @@ class WebSocketBridge:
             await self._send_one(websocket, {
                 "type": "interrupt_ack",
                 "timestamp": time.time(),
-                "payload": {"session_id": session_id, "stopped": stopped},
+                # held: how many of this session's messages are held, not answered (Stop means stop).
+                "payload": {"session_id": session_id, "stopped": stopped,
+                            "held": self.held_count(session_id) if mine else 0},
+            })
+
+        elif cmd_type == "send_on":
+            # The one tap after a Stop: { type: "send_on", payload: { session_id } } -> send_on_ack
+            # { session_id, sent }. Each held message runs as the turn it would have been. Not the caller's
+            # session → nothing runs, and the answer a session with nothing held gives.
+            session_id = payload.get("session_id", "")
+            mine = bool(session_id) and self._access.owns(self._scope(websocket), session_id)
+            sent = await self.send_on(session_id) if mine else 0
+            await self._send_one(websocket, {
+                "type": "send_on_ack",
+                "timestamp": time.time(),
+                "payload": {"session_id": session_id, "sent": sent},
             })
 
         elif cmd_type == "computer_task_stop":
@@ -1450,6 +1510,7 @@ class WebSocketBridge:
 
         from pathlib import Path as _Path
         ext = _Path(filename).suffix.lower()
+        notice: str | None = None  # what the person is told, when the model did not see their picture
 
         if mime_type.startswith("image/"):
             # Image upload → cache + vision
@@ -1465,16 +1526,17 @@ class WebSocketBridge:
                     "upload: %s was not cached — carrying it as a note only",
                     filename,
                 )
-                note = attachment_note(f"The user uploaded an image, {filename}; it could not be stored for analysis")
+                note = unseen_note(NOT_STORED, names=[filename])
                 if caption:
                     note = f"{note}\n{caption}"
-                await self._handle_send_message(session_id, note, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
+                await self._handle_send_message(session_id, note, notice=unseen_notice(NOT_STORED, names=[filename]),
+                                                **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
                 return
 
             # THE GATE. Ask the provider this turn will actually use — see
             # _turn_supports_vision for why that is the override and not the
             # primary. A model that can see gets the picture; one that cannot
-            # gets today's description, byte-identical.
+            # gets the main model's description of it, or is told it was not seen.
             if self._turn_supports_vision(session_id):
                 from prometheus.gateway.image_prep import prepare_image_block
 
@@ -1509,14 +1571,17 @@ class WebSocketBridge:
 
             from prometheus.memory.session_kind import is_bot_session as _is_bot_session
 
+            unseen: list[Unseen] = []
             if _is_bot_session(session_id):
-                desc = await self._describe_image_for_bot(session_id, cached_path)
+                desc = await self._describe_image_for_bot(session_id, cached_path, unseen)
             else:
-                desc = await self._describe_image(cached_path)
+                desc = await self._describe_image(cached_path, unseen)
             if desc:
                 user_text = image_block(desc)
             else:
-                user_text = attachment_note(f"The user sent an image: {filename}")
+                why = unseen[0] if unseen else NOT_READ
+                user_text = unseen_note(why, names=[filename])
+                notice = unseen_notice(why, names=[filename])
             if caption:
                 user_text = f"{user_text}\n{caption}"
         else:
@@ -1559,7 +1624,7 @@ class WebSocketBridge:
                 user_text = caption or attachment_note(f"The user sent a document: {filename}")
 
         # Dispatch as a user message (same as _handle_send_message)
-        await self._handle_send_message(session_id, user_text, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
+        await self._handle_send_message(session_id, user_text, **({"notice": notice} if notice else {}), **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
 
     def _server_capabilities(self) -> list[str]:
         """What the ``subscribed`` ack tells a client this daemon can do (see the ack)."""
@@ -1606,9 +1671,14 @@ class WebSocketBridge:
         caps.append("pillars")
         # Owner-only home machines management on /api/backends* (web/backends_routes.py, providers/backend_settings.py).
         caps.append("backend_settings")
+        # Stop means stop: turn_waiting frames, `waiting` on a user echo, held messages after a Stop and the
+        # one-tap send-on (WS send_on, POST /api/chat/send-on, GET /api/sessions/{id}/waiting).
+        caps.append("turn_waiting")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
-    async def _system_note(self, session_id: str, content: str) -> None:
+    async def _system_note(self, session_id: str, content: str, **extra: Any) -> None:
+        """One line for the person in *session_id*'s chat (``role: system``, never stored). *extra* rides the payload
+        as is: the drift line adds ``notice: "drift"``, the turn's ``turn_message_id`` and ``consecutive``."""
         await self.broadcast({
             "type": "chat_message",
             "timestamp": time.time(),
@@ -1617,6 +1687,7 @@ class WebSocketBridge:
                 "role": "system",
                 "content": content,
                 "message_id": f"sys-{int(time.time() * 1000)}",
+                **extra,
             },
         })
 
@@ -1673,7 +1744,7 @@ class WebSocketBridge:
             text = f"{text}\n{caption}"
         await self._handle_send_message(session_id, text, **({} if operator else {"operator": False}), **({"origin": origin} if origin else {}))
 
-    async def _describe_image(self, image_path: str) -> str | None:
+    async def _describe_image(self, image_path: str, unseen: list[Unseen] | None = None) -> str | None:
         """Run vision analysis on a cached image file.
 
         DELEGATES to ``gateway.media_services.describe_image`` — the same
@@ -1706,6 +1777,7 @@ class WebSocketBridge:
 
         No try/except here on purpose: ``describe_image`` owns the failure
         policy for all three surfaces, so a bug fixed there is fixed once.
+        *unseen* receives why there is no description.
         """
         from prometheus.gateway.media_cache import cached_image
         from prometheus.gateway.media_services import describe_image
@@ -1716,9 +1788,12 @@ class WebSocketBridge:
         if resolved is None:
             logger.warning("upload: refused to describe %r, which is outside the media cache", image_path)
             return None
-        return await describe_image(str(resolved), provider=self._get_provider())
+        return await describe_image(
+            str(resolved), provider=self._get_provider(), model=_model_of(self.loop_context), unseen=unseen)
 
-    async def _describe_image_for_bot(self, session_id: str, image_path: str) -> str | None:
+    async def _describe_image_for_bot(
+        self, session_id: str, image_path: str, unseen: list[Unseen] | None = None,
+    ) -> str | None:
         """Describe an uploaded image inside a bot session's budget proxy (never unmetered)."""
         runner = getattr(self, "bot_session_runner", None)
         if not callable(runner):
@@ -1732,7 +1807,7 @@ class WebSocketBridge:
 
         async def _inner(bot_ctx: Any, _partial_usage: dict[str, Any]) -> tuple[str, Any]:
             prov = getattr(bot_ctx, "provider", None) if bot_ctx is not None else None
-            text = await describe_image(str(resolved), provider=prov)
+            text = await describe_image(str(resolved), provider=prov, model=_model_of(bot_ctx), unseen=unseen)
             return text or "", None
 
         try:
@@ -1927,12 +2002,156 @@ class WebSocketBridge:
                 stopped_task = bool(runner.stop_session(session_id))
             except Exception:  # noqa: BLE001 - a broken runner must not block Stop
                 logger.warning("desktop task stop failed", exc_info=True)
+        # STOP MEANS STOP: a message waiting behind this turn does not start by itself once the turn is stopped.
+        # Each is held: it stays in the chat, not answered, and the person sends it on with one tap (send_on).
+        # Before the cancel below, so nothing that waited can take the session in between. Other sessions are not
+        # touched: only this session's waiting messages are held.
+        self._hold_pending(session_id)
         task = self._turn_tasks.get(session_id)
         if task is None or task.done():
             return stopped_task
         self._interrupted.add(session_id)
         task.cancel()
         return True
+
+    # ------------------------------------------------------------------
+    # STOP MEANS STOP: waiting and held messages
+    # ------------------------------------------------------------------
+
+    def _pending_for(self, session_id: str) -> list[PendingTurn]:
+        pending = getattr(self, "_pending", None)
+        if pending is None:
+            pending = self._pending = {}
+        return pending.setdefault(session_id, [])
+
+    def _held_for(self, session_id: str) -> list[PendingTurn]:
+        held = getattr(self, "_held", None)
+        if held is None:
+            held = self._held = {}
+        return held.setdefault(session_id, [])
+
+    def _placements_for(self, session_id: str) -> list[tuple[Any, Any]]:
+        placements = getattr(self, "_placements", None)
+        if placements is None:
+            placements = self._placements = {}
+        return placements.setdefault(session_id, [])
+
+    def _turn_busy(self, session_id: str) -> bool:
+        """Will a message sent to *session_id* now wait? A turn runs there, or another message is ahead of it."""
+        task = getattr(self, "_turn_tasks", {}).get(session_id)
+        if task is not None and not task.done():
+            return True
+        if self._pending_for(session_id):
+            return True
+        try:
+            return self._turn_lock_for(session_id).locked()
+        except Exception:  # noqa: BLE001 - a question; a wrong "no" costs only the count
+            return False
+
+    def waiting_state(self, session_id: str) -> dict[str, Any]:
+        """What clients are told about *session_id*'s messages that have no answer yet (the ``turn_waiting`` frame).
+
+        ``waiting``: how many are queued behind a running turn (Beacon's "1 message waiting"). ``held``: the row
+        ids of those a Stop held back, oldest first, each one tap from being sent on. ``running``: a turn runs.
+        """
+        task = getattr(self, "_turn_tasks", {}).get(session_id)
+        return {
+            "session_id": session_id,
+            "running": bool(task is not None and not task.done()),
+            "waiting": sum(1 for p in self._pending_for(session_id) if p.queued and not p.held),
+            "held": [p.row_id for p in self._held_for(session_id)],
+        }
+
+    def held_count(self, session_id: str) -> int:
+        return len(self._held_for(session_id))
+
+    async def _broadcast_waiting(self, session_id: str) -> None:
+        await self.broadcast({
+            "type": "turn_waiting",
+            "timestamp": time.time(),
+            "payload": self.waiting_state(session_id),
+        })
+
+    def _schedule_waiting_broadcast(self, session_id: str) -> None:
+        """``turn_waiting`` from a synchronous caller (Stop). Kept referenced until sent, like the title task."""
+        try:
+            task = asyncio.get_running_loop().create_task(self._broadcast_waiting(session_id))
+        except RuntimeError:
+            return
+        bg = getattr(self, "_bg_tasks", None)
+        if bg is None:
+            bg = self._bg_tasks = set()
+        bg.add(task)
+        task.add_done_callback(bg.discard)
+
+    def _hold_pending(self, session_id: str) -> int:
+        """Hold every message of *session_id* whose turn has not started. Returns how many were held."""
+        pending = self._pending_for(session_id)
+        if not pending:
+            return 0
+        held = self._held_for(session_id)
+        moved = 0
+        for p in list(pending):
+            p.held = True
+            if p.heartbeat is not None:
+                # It would go on pulsing "thinking" for a turn that is not going to run.
+                p.heartbeat.cancel()
+            held.append(p)
+            moved += 1
+        pending.clear()
+        del held[:-HELD_TURNS_MAX]
+        logger.info("Stop held %d waiting message(s) (session=%s)", moved, session_id)
+        self._schedule_waiting_broadcast(session_id)
+        return moved
+
+    def _hidden_messages(self, session_id: str) -> list[Any]:
+        """Messages the running turn must not read yet (engine/newest_first.py): waiting for a later turn, or held."""
+        return [p.message for p in (*self._pending_for(session_id), *self._held_for(session_id))]
+
+    async def send_on(self, session_id: str) -> int:
+        """Send on every message a Stop held in *session_id*: the one tap. Returns how many were sent on.
+
+        Each runs as the turn it would have been, in order, with what it was sent with; none is added to the chat
+        again (it is there already). A turn running now is not disturbed: they queue behind it, and count as
+        waiting. Nothing held: 0, and nothing runs.
+        """
+        from prometheus.engine import pause as _pause
+
+        held = self._held_for(session_id)
+        if not held or not self.session_mgr or not self.loop_context:
+            return 0
+        if _pause.current() is not None:
+            # Paused: nothing new runs. They stay held, and can be sent on after a person resumes.
+            return 0
+        session = self.session_mgr.get(session_id) if hasattr(self.session_mgr, "get") else None
+        if session is None:
+            held.clear()
+            return 0
+        # Only what is still this session's conversation: a session rebuilt since (a cold restore) holds other
+        # objects for the same rows, and a turn for a message the list no longer has would answer nothing.
+        present = {id(m) for m in session.get_messages()}
+        turns = [p for p in held if id(p.message) in present]
+        held.clear()
+        if not turns:
+            await self._broadcast_waiting(session_id)
+            return 0
+        busy = self._turn_busy(session_id)
+        pending = self._pending_for(session_id)
+        # A NEW PendingTurn for each, never the held one un-held: the turn that was waiting when Stop held it may
+        # still be waiting for the session (a send-on tapped before the stopped turn has let go). It holds the old
+        # object, which stays held for good, so it leaves without running, and only the new turn runs the message.
+        fresh = [dataclasses.replace(p, held=False, heartbeat=None, queued=busy or i > 0)
+                 for i, p in enumerate(turns)]
+        pending.extend(fresh)
+        await self._broadcast_waiting(session_id)
+        for p in fresh:
+            asyncio.create_task(self._run_agent(
+                session_id, session, mode=p.mode, tool_choice=p.tool_choice,
+                **({} if p.operator else {"operator": False}),
+                **({"origin": p.origin} if p.origin else {}),
+                pending=p,
+            ))
+        return len(turns)
 
     def _turn_supports_vision(self, session_id: str) -> bool:
         """Can the provider THIS TURN will use accept an image?
@@ -1981,9 +2200,12 @@ class WebSocketBridge:
     async def _handle_send_message(
         self, session_id: str, content: str, client_msg_id: str | None = None, mode: str = "agent",
         tool_choice: object | None = None, blocks: list[Any] | None = None, operator: bool = True,
-        origin: str | None = None,
+        origin: str | None = None, notice: str | None = None,
     ) -> None:
         """Process a user message — add to session and run agent loop if context available.
+
+        *notice* is a line for the person about this message (a picture nobody saw). It goes to the chat after the
+        message and before the reply, and only if the message was taken.
 
         *operator* is False when a SCOPED device typed it: a slash command then runs only if it is one a scoped
         device may use (``web/route_access.SCOPED_SLASH_COMMANDS``). It defaults to True so every internal
@@ -2100,11 +2322,23 @@ class WebSocketBridge:
         # A scoped device is not the owner: its message is marked as its own, so it teaches nothing.
         from prometheus.engine.messages import SCOPED_DEVICE_AUTHOR
         _author = {} if operator else {"author": SCOPED_DEVICE_AUTHOR}
+        # STOP MEANS STOP: will this message wait behind a turn? Asked before it is added, and the message is
+        # registered right after, with no await between, so a second message sent a moment later waits behind
+        # this one and counts.
+        will_wait = bool(self.loop_context) and self._turn_busy(session_id)
         if blocks:
             turn_index = session.add_user_message(content, blocks=blocks, **_author)
         else:
             turn_index = session.add_user_message(content, **_author)
         row_id = session.last_persisted_row_id()
+        pending: PendingTurn | None = None
+        if self.loop_context:
+            pending = PendingTurn(
+                message=session.messages[-1] if getattr(session, "messages", None) else None,
+                row_id=row_id, client_msg_id=client_msg_id, mode=mode, tool_choice=tool_choice,
+                operator=operator, origin=origin, queued=will_wait,
+            )
+            self._pending_for(session_id).append(pending)
 
         # Record the correlation id against the durable rowid (audit P9.6 / Beacon#144). Both halves
         # are in hand exactly here and nowhere else: the id came in on the request, the rowid came
@@ -2159,14 +2393,22 @@ class WebSocketBridge:
                 "ordinal": turn_index,
                 "client_msg_id": client_msg_id,
                 "created_at": ts,
+                # Additive, only when true: this message waits behind a running turn (turn_waiting has the count).
+                **({"waiting": True} if will_wait else {}),
             },
         })
+        if will_wait:
+            await self._broadcast_waiting(session_id)
+
+        if notice:
+            await self._system_note(session_id, notice)
 
         # If we have a loop context, run the agent
         if self.loop_context:
             asyncio.create_task(self._run_agent(session_id, session, mode=mode, tool_choice=tool_choice,
                                                 **({} if operator else {"operator": False}),
-                                                **({"origin": origin} if origin else {})))
+                                                **({"origin": origin} if origin else {}),
+                                                pending=pending))
 
     async def _broadcast_command_reply(
         self,
@@ -2284,6 +2526,7 @@ class WebSocketBridge:
     async def _run_agent(
         self, session_id: str, session: Any, mode: str = "agent", tool_choice: object | None = None,
         raise_on_error: bool = False, operator: bool = True, origin: str | None = None,
+        pending: PendingTurn | None = None,
     ) -> tuple[str, Any]:
         """Run the agent loop and stream results over WebSocket. `mode` ('agent'|'chat')
         is threaded as a per-call run_loop arg — NEVER stored on the shared loop_context —
@@ -2302,7 +2545,12 @@ class WebSocketBridge:
         Returns ``(accumulated_text, last_usage)`` for awaited callers
         (``run_turn_awaited``); the fire-and-forget chat path ignores it.
         ``raise_on_error=True`` re-raises after the fail-loud logging/broadcast
-        instead of swallowing (the awaited caller reports errors externally)."""
+        instead of swallowing (the awaited caller reports errors externally).
+
+        ``pending`` is the person's message this turn answers, when a chat send
+        (or a send-on) started it. A Stop while it waits HOLDS it: the turn then
+        returns as soon as it takes the session, without running, and the
+        message stays in the chat not answered (Stop means stop)."""
         # Update state. session_id rides every agent_state frame: with more than
         # one session alive, "thinking" is meaningless unless a client can tell
         # WHICH conversation it belongs to (Beacon could not, so it could not
@@ -2336,8 +2584,17 @@ class WebSocketBridge:
         heartbeat = asyncio.create_task(
             self._emit_progress(session_id, msg_id, progress, turn_started_at)
         )
+        if pending is not None:
+            # So a Stop while this turn waits can end its pulse at once (_hold_pending).
+            pending.heartbeat = heartbeat
+            if pending.held:
+                heartbeat.cancel()
 
         _task = asyncio.current_task()
+        # Whether THIS task registered as the session's running turn. Only that task may clear the session's
+        # interrupt flag on its way out: a held turn leaving (it never ran) must not clear a flag the stopped
+        # turn has yet to read, or the stop would be taken for a system cancel.
+        registered = False
 
         try:
             # Serialize turns per session. The heartbeat above keeps pulsing
@@ -2347,15 +2604,27 @@ class WebSocketBridge:
             # interrupt_turn cannot have targeted it); the outer finally
             # still reaps the heartbeat.
             async with self._turn_lock_for(session_id):
+                # STOP MEANS STOP: this turn's message stops waiting now. If a
+                # Stop held it while it waited, the turn ends here without
+                # running: the message stays in the chat, not answered, until
+                # the person sends it on.
+                if pending is not None:
+                    was_queued = self._take_pending(session_id, pending)
+                    if pending.held:
+                        return "", None
+                    if was_queued:
+                        await self._broadcast_waiting(session_id)
                 # Register THIS task as the session's running turn so
                 # interrupt_turn() can cancel it. asyncio.current_task()
                 # covers both entry paths (create_task from
                 # _handle_send_message AND the awaited Paperclip call).
                 # Registration happens INSIDE the lock: the Stop button
-                # targets the turn that is actually running — a queued turn
-                # is not stoppable until it starts (stop it again then).
+                # targets the turn that is actually running. A queued turn is
+                # not cancelled by Stop: it is HELD (interrupt_turn), and never
+                # starts by itself.
                 if _task is not None:
                     self._turn_tasks[session_id] = _task
+                    registered = True
                 self._turn_progress[session_id] = (turn_started_at, progress)
                 # Beacon #283: a compaction pass inside THIS turn reports here,
                 # and only here (a ContextVar: it follows this turn and no other).
@@ -2385,6 +2654,7 @@ class WebSocketBridge:
                                 progress=progress, operator=operator, origin=origin,
                                 override_context=bot_ctx,
                                 usage_accumulator=usage_acc,
+                                **({"pending": pending} if pending is not None else {}),
                             )
 
                         try:
@@ -2424,6 +2694,7 @@ class WebSocketBridge:
                             session_id, session, mode=mode, tool_choice=tool_choice,
                             raise_on_error=raise_on_error, msg_id=msg_id,
                             progress=progress, operator=operator, origin=origin,
+                            **({"pending": pending} if pending is not None else {}),
                         )
                 finally:
                     COMPACTION_REPORTER.reset(reporter)
@@ -2446,7 +2717,16 @@ class WebSocketBridge:
                 self._turn_tasks.pop(session_id, None)
             if (self._turn_progress.get(session_id) or (None, None))[1] is progress:
                 self._turn_progress.pop(session_id, None)
-            self._interrupted.discard(session_id)
+            if registered:
+                self._interrupted.discard(session_id)
+                if self._held_for(session_id):
+                    # The frame Stop sent said a turn was running (it was, until the cancel landed): the last word
+                    # clients get is that none is, and which messages wait for a tap.
+                    await self._broadcast_waiting(session_id)
+            if pending is not None and not pending.held:
+                # A turn that never took the session (a system cancel while it waited, a failure before the
+                # lock) must not leave its message counted as waiting for ever.
+                self._take_pending(session_id, pending)
             if self.agent_state_ref:
                 self.agent_state_ref["state"] = "idle"
             await self.broadcast({
@@ -2492,6 +2772,7 @@ class WebSocketBridge:
         msg_id: str, progress: dict, operator: bool = True, origin: str | None = None,
         override_context: Any | None = None,
         usage_accumulator: dict[str, Any] | None = None,
+        pending: PendingTurn | None = None,
     ) -> tuple[str, Any]:
         """Serialized core of :meth:`_run_agent` (holds the session's turn
         lock — same split as the telegram gateway's ``_run_agent_turn`` /
@@ -2513,6 +2794,9 @@ class WebSocketBridge:
         last_usage: Any = None
         original_len: int | None = None
         messages: list | None = None
+        from prometheus.engine import newest_first as _newest_first
+
+        _view_token = None
         try:
             messages = session.get_messages()
             original_len = len(messages)
@@ -2521,6 +2805,9 @@ class WebSocketBridge:
                 if override_context is not None
                 else self._turn_context(session_id, operator, origin)
             )
+            # NEWEST MESSAGE FIRST (engine/newest_first.py): what this turn answers and what waits for a later
+            # one, for the loop to apply on a local route. Request-only; nothing stored changes.
+            _view_token = _newest_first.TURN_VIEW.set(self._turn_view(session_id, messages, pending))
             async for event, _usage in run_loop(
                 _effective_ctx, messages, mode=mode, session_id=session_id,
                 tool_choice=tool_choice, surface="beacon",
@@ -2606,6 +2893,15 @@ class WebSocketBridge:
                         },
                     })
 
+                elif event_type == "DriftNotice":
+                    # SAY WHEN IT DRIFTS: one plain line in the chat, from the divergence check (local routes,
+                    # once per turn). Nothing stops; the chat's Stop is the person's. Not stored, like every note.
+                    await self._system_note(
+                        session_id, getattr(event, "text", "") or "",
+                        notice="drift", turn_message_id=msg_id,
+                        consecutive=int(getattr(event, "consecutive", 0) or 0),
+                    )
+
                 elif event_type == "ProviderDegraded":
                     # A non-chat client renders frames, not reply prose, so without this it would
                     # show a normal answer from a model nobody chose. requested vs served stay
@@ -2622,6 +2918,9 @@ class WebSocketBridge:
                             "reason": event.reason,
                         },
                     })
+
+                elif event_type == "PicturesUnseen":
+                    await self._system_note(session_id, event.notice)
 
                 elif event_type == "ToolExecutionStarted":
                     progress["phase"] = "tool"
@@ -2862,6 +3161,46 @@ class WebSocketBridge:
             if raise_on_error:
                 raise
             return accumulated, last_usage
+        finally:
+            if _view_token is not None:
+                _newest_first.TURN_VIEW.reset(_view_token)
+
+    def _take_pending(self, session_id: str, pending: PendingTurn) -> bool:
+        """Take *pending* off the session's waiting list. True when it had been counted as waiting."""
+        waiting = self._pending_for(session_id)
+        for i, p in enumerate(waiting):
+            if p is pending:
+                del waiting[i]
+                return p.queued
+        return False
+
+    def _turn_view(self, session_id: str, messages: list[Any], pending: PendingTurn | None) -> Any:
+        """The engine/newest_first.py view for the turn starting now on *session_id* (the turn lock is held).
+
+        Its own message is *pending*'s, or (a turn nobody typed into the chat, an awaited or injected one) the
+        person's message that ends the list, if one does. If rows landed below its own message while it waited,
+        a placement is kept for the session: the model reads it after them, and so does every later turn.
+        """
+        from prometheus.engine import newest_first as _nf
+
+        if pending is not None and pending.message is not None:
+            own: tuple[Any, ...] = (pending.message,)
+        elif messages and _nf.is_person_message(messages[-1]):
+            own = (messages[-1],)
+        else:
+            own = ()
+        present = {id(m) for m in messages}
+        placements = self._placements_for(session_id)
+        placements[:] = [(m, a) for m, a in placements if id(m) in present and id(a) in present]
+        try:
+            placements.extend(_nf.placement_for(messages, own, self._hidden_messages(session_id)))
+        except Exception:  # noqa: BLE001 - the order is a help, never the reason a turn fails
+            logger.warning("newest_first: no placement for session=%s", session_id, exc_info=True)
+        return _nf.TurnView(
+            own=own,
+            hidden=lambda: self._hidden_messages(session_id),
+            placements=tuple(placements),
+        )
 
     def _compaction_reporter(
         self, session_id: str, message_id: str, progress: dict[str, Any],

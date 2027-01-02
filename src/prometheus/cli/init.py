@@ -897,6 +897,10 @@ def run_init(
     from prometheus.config.api_token import format_connect_client_block
     print(format_connect_client_block(config), end="")
 
+    from prometheus.providers.loaded_window import setup_note
+    if note := setup_note(config):
+        print(f"\n  ! {note}")
+
     # Friendly next-steps
     print()
     print("Setup complete. Next steps:")

@@ -1730,8 +1730,11 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     lcm_engine = None
     try:
         from prometheus.memory.lcm_engine import LCMEngine
+        from prometheus.providers.main_model import live_main_model
         from prometheus.tools.builtin.lcm_grep import set_lcm_engine
-        lcm_engine = LCMEngine(provider)
+        # Summaries go to the main provider, so they are sent the main model, read at each call
+        # (context.summary_model wins when it names one). They were sent "default", which vLLM refuses.
+        lcm_engine = LCMEngine(provider, main_model=live_main_model(model_router, model_name))
         set_lcm_engine(lcm_engine)
         logger.info("LCM engine initialised")
     except Exception as exc:
@@ -1845,6 +1848,10 @@ async def run_daemon(args: argparse.Namespace) -> bool:
     # registered later replay all earlier attachments, so construction order
     # doesn't matter. Adding a gateway (Discord — G2) = construct + register.
     gateway_registry = GatewaySubsystemRegistry()
+    if compactor is not None:
+        # The chat apps' /context shows the window the server has now, not the one it had at start.
+        compactor.window_listeners.append(
+            lambda window: gateway_registry.attach("_detected_context_size", window))
     if cost_tracker is not None:
         gateway_registry.attach("cost_tracker", cost_tracker)
 
@@ -3020,11 +3027,16 @@ async def run_daemon(args: argparse.Namespace) -> bool:
             and telemetry is not None
         ):
             from prometheus.learning.gepa import GEPAOptimizer
+            from prometheus.providers.main_model import live_main_model
             from prometheus.sentinel.gepa_engine import GEPAEngine
 
             evals_cfg = config.get("evals", {}) or {}
             gepa_optimizer = GEPAOptimizer(
                 provider=provider,
+                # Variants are written by the main provider, so with no
+                # learning.gepa_model they are sent the main model, read at each
+                # call. They were sent "default", which vLLM refuses.
+                main_model=live_main_model(model_router, model_name),
                 # Decides whether variants may be generated at all: a hosted
                 # provider only with learning.gepa_allow_hosted: true.
                 provider_name=model_config.get("provider", "llama_cpp"),

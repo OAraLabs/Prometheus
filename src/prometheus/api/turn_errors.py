@@ -35,6 +35,8 @@ import json
 import re
 from typing import Any
 
+from prometheus.security.log_redaction import AQ_KEY_SHAPE
+
 # Stable tokens for the wire. Clients branch on these; add, never repurpose.
 KIND_BILLING = "billing"
 KIND_AUTH = "auth"
@@ -137,6 +139,8 @@ _SECRET_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{8,}"
     r"|ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
     r"|AIza[A-Za-z0-9_-]{8,}"
+    # Google's newer keys, the redactor's own shape: a long mixed-case tail, because "AQ." alone is ordinary text.
+    r"|" + AQ_KEY_SHAPE +
     r"|xai-[A-Za-z0-9_-]{8,})"
 )
 
@@ -184,6 +188,8 @@ def _provider_message(body: str, exc: BaseException) -> str:
                 err = parsed.get("error")
                 if isinstance(err, dict) and isinstance(err.get("message"), str):
                     return _redact(err["message"])[:_MAX_MESSAGE_CHARS]
+                if isinstance(err, str) and err.strip():  # LM Studio
+                    return _redact(err.strip())[:_MAX_MESSAGE_CHARS]
                 if isinstance(parsed.get("message"), str):
                     return _redact(parsed["message"])[:_MAX_MESSAGE_CHARS]
         except (ValueError, TypeError):
@@ -203,6 +209,12 @@ def _provider_message(body: str, exc: BaseException) -> str:
 #                           your messages resulted in 131072 tokens."}}
 #   Anthropic   {"error": {"type": "invalid_request_error",
 #               "message": "prompt is too long: 210012 tokens > 200000 maximum"}}
+#   vLLM        {"error": {"type": "BadRequestError", "code": 400,
+#               "message": "This model's maximum context length is 32768 tokens. However, your
+#                           prompt contains at least 32769 input tokens, which exceeds ..."}}
+#   TensorFold  {"error": {"code": "context_length_exceeded",
+#               "message": "This server's maximum context length is 32768 tokens, but the
+#                           rendered prompt has 31246 tokens and requests 4096 reply tokens ..."}}
 _OVERFLOW_TYPES = frozenset({"exceed_context_size_error"})
 _OVERFLOW_CODES = frozenset({"context_length_exceeded"})
 _LLAMA_OVERFLOW_RE = re.compile(
@@ -210,6 +222,11 @@ _LLAMA_OVERFLOW_RE = re.compile(
 _OPENAI_OVERFLOW_RE = re.compile(
     r"maximum context length is (\d+) tokens.*?(?:resulted in|requested) (\d+) tokens",
     re.I | re.S)
+# The prompt's own count, which is what the compactor compares with its estimate. vLLM stops
+# counting one past its window ("at least"), so there it is a floor, not the size.
+_PROMPT_OVERFLOW_RE = re.compile(
+    r"maximum context length is (\d+) tokens.*?"
+    r"(?:prompt (?:contains|has)|request has)(?: at least)? (\d+) (?:input )?tokens", re.I | re.S)
 _ANTHROPIC_OVERFLOW_RE = re.compile(
     r"prompt is too long:\s*(\d+)\s*tokens\s*>\s*(\d+)", re.I)
 
@@ -237,8 +254,9 @@ def _context_overflow(body: str) -> dict[str, int | None] | None:
                 or (int(m.group(1)) if m else None),
                 "window": _int_or_none(err.get("n_ctx")) or (int(m.group(2)) if m else None),
             }
-        if str(err.get("code") or "") in _OVERFLOW_CODES:
-            m = _OPENAI_OVERFLOW_RE.search(message)
+        # vLLM says it in words only, with a plain 400 as its code.
+        m = _PROMPT_OVERFLOW_RE.search(message) or _OPENAI_OVERFLOW_RE.search(message)
+        if m or str(err.get("code") or "") in _OVERFLOW_CODES:
             return {"tokens_needed": int(m.group(2)) if m else None,
                     "window": int(m.group(1)) if m else None}
         m = _ANTHROPIC_OVERFLOW_RE.search(message)
@@ -248,6 +266,11 @@ def _context_overflow(body: str) -> dict[str, int | None] | None:
     if m:
         return {"tokens_needed": int(m.group(1)), "window": int(m.group(2))}
     return None
+
+
+def is_context_overflow(error: Any) -> bool:
+    """Is *error*, the value of a reply's ``error`` key, a prompt over the window?"""
+    return _context_overflow(json.dumps({"error": error})) is not None
 
 
 def _hint(kind: str, provider: str, status: int | None) -> str:

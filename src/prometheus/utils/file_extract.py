@@ -50,6 +50,7 @@ UNSUPPORTED_MSG = (
 _INSIDE = r"(?:\\.|[^\]\\\n])*"
 _UPLOAD_HEADER_RE = re.compile(rf"^\[Content of {_INSIDE}\]:$", re.MULTILINE)
 _INLINE_RE = re.compile(rf"\[(?:Image: |The user sent|The user uploaded){_INSIDE}\]")
+_IMAGE_RE = re.compile(rf"\[Image: ({_INSIDE})\]\n?")
 
 
 def escape_inline(text: str) -> str:
@@ -65,6 +66,15 @@ def upload_block(filename: str, text: str) -> str:
 def image_block(description: str) -> str:
     """The inline marker for a picture: ``[Image: <description>]``."""
     return f"[Image: {escape_inline(description)}]"
+
+
+def take_image_names(text: str, most: int) -> tuple[list[str], str]:
+    """What the :func:`image_block` markers *text* starts with say, *most* of them at most, and the text after them."""
+    names: list[str] = []
+    while len(names) < most and (marker := _IMAGE_RE.match(text)):
+        names.append(re.sub(r"\\(.)", r"\1", marker[1]))
+        text = text[marker.end():]
+    return names, text
 
 
 def attachment_note(text: str) -> str:

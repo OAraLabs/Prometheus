@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from prometheus.security.log_redaction import AQ_KEY_SHAPE
+
 logger = logging.getLogger(__name__)
 
 
@@ -112,8 +114,14 @@ class AuditLogger:
     _ANSI_KEY = (r'(?:(?:\x1b|\\[xX]1[bB]|\\033|\\e|\\u001[bB])\[[\d;?]*[A-Za-z]'   # with its ESC, any final letter
                  r'|\[[\d;]*m)') + _KEY                                              # ESC already stripped: SGR only
 
+    # Google keys go first, by their own prefix: a bare ``AIza`` key carries no prefix the key pattern knows.
+    _GOOGLE_KEY = r'(?:' + AQ_KEY_SHAPE + r'|AIza[A-Za-z0-9_-]{20,})'
+
     _NAME_REDACT_PATTERNS: list[tuple[re.Pattern, str]] = [
-        (re.compile(r'(api[_-]?key|token|secret|password|auth)["\']?\s*[:=]\s*["\']?[\w\-]+', re.I), r'\1=***'),
+        (re.compile(_KEY_LEFT + _GOOGLE_KEY), '***'),
+        # The value runs through dots. It used to stop at the first one, and a credential with a dot in it kept
+        # everything after: ``token=<JWT>``, ``token=ya29.…``, ``"password": "SG.<id>.<secret>"``, an ``AQ.`` key.
+        (re.compile(r'(api[_-]?key|token|secret|password|auth)["\']?\s*[:=]\s*["\']?[\w\-.]+', re.I), r'\1=***'),
         (re.compile(r'Bearer\s+[\w\-\.]+', re.I), 'Bearer ***'),
         # A key starts a word. Without the left boundary `ask-test.txt` matched as `a` + `sk-test` and was stored
         # and shown as `a***.txt`, and so were task-list, disk-usage, risk-notes and desk-plan.
@@ -335,7 +343,7 @@ class AuditLogger:
     # A key with a known prefix: 20+ characters after it (a real key is 30+). `sk-evil`, `pk-jump` and `./sk-payload` are names.
     _CONSENT_KEY = re.compile(
         r'(?:(?:\x1b|\\[xX]1[bB]|\\033|\\e|\\u001[bB])\[[\d;?]*[A-Za-z]|\[[\d;]*m|' + _KEY_LEFT + r')'
-        r'(?:sk-|pk-|xox[bpas]-|ghp_|gho_)[\w\-]{20,}')
+        r'(?:(?:sk-|pk-|xox[bpas]-|ghp_|gho_)[\w\-]{20,}|AIza[A-Za-z0-9_-]{20,}|' + AQ_KEY_SHAPE + r')')
     _CONSENT_NAME_ONLY = re.compile(r'[\w.\-]*?(?:' + _CN_KEYWORD + r')', re.I)
     _CONSENT_VALUE_RUN = re.compile(_CN_VALUE)
 

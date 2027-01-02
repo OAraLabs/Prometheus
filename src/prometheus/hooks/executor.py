@@ -305,6 +305,7 @@ class HookExecutor:
             max_tokens=512,
             suppress_tools=True,
             tool_choice="none",
+            side_call=True,
         )
 
         # Through the envelope (WP-X.21 T11): the request passes unchanged,

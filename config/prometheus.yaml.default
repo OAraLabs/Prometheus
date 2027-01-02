@@ -1117,6 +1117,8 @@ learning:
   # real requests and tool calls, redacted. An openai_compatible server counts
   # as local only at a home address.
   gepa_allow_hosted: false
+  # default: the main model, the one your chats use. A model named here is
+  # sent as it is, so it must be one the main provider serves.
   gepa_model: default
   # Live recorder — "record a skill" from browser demonstration traces.
   # The extension uploads DOM events + screenshots to

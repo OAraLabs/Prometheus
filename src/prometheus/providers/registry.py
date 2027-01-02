@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Callable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
@@ -329,6 +330,31 @@ def _resolve_base_url(
     return str(defaults.get("base_url", ""))
 
 
+#: What ``api_key_env`` must look like to be printed as a variable's NAME: the bound ``cli/doctor._ENV_NAME_RE`` uses
+#: (a test pins the copies agree), or the name the daemon makes itself for a saved machine's key
+#: (``backend_settings.daemon_key_env``: its prefix and an upper-cased machine name of up to 32 characters). Anything
+#: else may be the key itself, pasted into the wrong field, so it is never printed.
+_KEY_VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,30}")
+_DAEMON_KEY_VARIABLE = re.compile(r"PROMETHEUS_BACKEND_KEY_[A-Z0-9_]{1,32}")
+
+#: Said in place of a value in ``api_key_env`` that is not shaped like a variable name.
+HIDDEN_KEY_VARIABLE = ("the value in api_key_env is not shown: it is not shaped like a variable name, so it may be "
+                       "the key itself")
+
+
+def key_variable_name(value: object) -> str | None:
+    """A configured ``api_key_env`` when it may be printed as a variable's name; None when it must not be shown."""
+    text = str(value or "")
+    if _KEY_VARIABLE_NAME.fullmatch(text) or _DAEMON_KEY_VARIABLE.fullmatch(text):
+        return text
+    return None
+
+
+def shown_key_variable(value: object) -> str:
+    """For use inside a sentence: the variable's name, or "the variable named in api_key_env"."""
+    return key_variable_name(value) or "the variable named in api_key_env"
+
+
 def _resolve_api_key(config: dict[str, Any], provider_name: str) -> str:
     """Resolve the API key from config or environment.
 
@@ -348,10 +374,7 @@ def _resolve_api_key(config: dict[str, Any], provider_name: str) -> str:
         key = os.environ.get(env_name, "")
         if key:
             return key
-        raise ValueError(
-            f"Environment variable {env_name} is not set. "
-            f"Set it with: export {env_name}=your-key"
-        )
+        raise ValueError(_unset_key_variable(env_name))
 
     # Default env var for this provider
     defaults = CLOUD_DEFAULTS.get(provider_name, {})
@@ -383,11 +406,16 @@ def _resolve_optional_key(config: Mapping[str, Any]) -> str | None:
         key = read_key_variable(str(env_name))
         if key:
             return key
-        raise ValueError(
-            f"Environment variable {env_name} is not set. "
-            f"Set it with: export {env_name}=your-key"
-        )
+        raise ValueError(_unset_key_variable(env_name))
     return None
+
+
+def _unset_key_variable(env_name: object) -> str:
+    name = key_variable_name(env_name)
+    if name is None:
+        return (f"No API key is set for this model ({HIDDEN_KEY_VARIABLE}). Set api_key_env to the NAME of the "
+                f"variable that holds the key, then export that variable or add it to the env file.")
+    return f"Environment variable {name} is not set. Set it with: export {name}=your-key"
 
 
 def read_key_variable(name: str) -> str:
@@ -424,7 +452,11 @@ def local_server_headers(model_cfg: Mapping[str, Any] | None) -> dict[str, str]:
     env_name = cfg.get("api_key_env", "")
     key = str(direct) if direct else (read_key_variable(str(env_name)) if env_name else "")
     if env_name and not key:
-        raise ValueError(f"the key variable {env_name} is set neither in the environment nor in the env file")
+        name = key_variable_name(env_name)
+        if name is None:
+            raise ValueError(f"the key for this server is set neither in the environment nor in the env file "
+                             f"({HIDDEN_KEY_VARIABLE})")
+        raise ValueError(f"the key variable {name} is set neither in the environment nor in the env file")
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
@@ -535,6 +567,13 @@ def provider_supports_vision(provider: object | None) -> bool:
     return bool(getattr(provider, "supports_vision", False))
 
 
+async def provider_cannot_see(provider: object | None) -> bool:
+    """Is it KNOWN that this provider's model takes no pictures? False when nobody has said."""
+    if getattr(provider, "can_see", None) is not False or provider_supports_vision(provider):
+        return False
+    return (await provider.can_see_now()) is False  # type: ignore[union-attr]
+
+
 class ProviderRegistry:
     """Create providers from prometheus.yaml config."""
 
@@ -567,8 +606,9 @@ class ProviderRegistry:
             return compat_cls(
                 # The preset's DECLARED vision flag, carried from the catalog. Absent
                 # means False — a preset that says nothing is text-only until proven
-                # otherwise, the same posture /api/models serves to clients.
-                vision=bool(config.get("vision", False)),
+                # otherwise, the same posture /api/models serves to clients. Passed as absent,
+                # not as False: `vision: false` is the owner saying the model cannot see.
+                vision=config.get("vision"),
                 base_url=_resolve_base_url(config, provider_name),
                 api_key=api_key,
                 model=config.get("model", defaults.get("model", "")),

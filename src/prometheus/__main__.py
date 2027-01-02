@@ -1015,12 +1015,13 @@ def create_security_gate(security_cfg: dict[str, Any], config_path: str | None =
 # LCM wiring
 # ---------------------------------------------------------------------------
 
-def create_lcm_engine(provider: ModelProvider):
-    """Create and wire the LCM engine + tools."""
+def create_lcm_engine(provider: ModelProvider, main_model: str = ""):
+    """Create and wire the LCM engine + tools. *main_model* is the model this process chats with: summaries go to the
+    same provider, so they are sent it (``LCMEngine``)."""
     try:
         from prometheus.memory.lcm_engine import LCMEngine
         from prometheus.tools.builtin.lcm_grep import set_lcm_engine
-        engine = LCMEngine(provider)
+        engine = LCMEngine(provider, main_model=main_model)
         set_lcm_engine(engine)
         return engine
     except Exception as exc:
@@ -2419,7 +2420,7 @@ def main() -> None:
             _try_tool_call_or_none(provider, model_cfg, config.get("adapter")) if args.worker else None
         ),
     )
-    lcm_engine = create_lcm_engine(provider)
+    lcm_engine = create_lcm_engine(provider, model_name)
     # File memory is re-read every turn (LoopContext.memory_prompt_builder);
     # one read here so the boot section run_loop looks for is the one built in.
     from prometheus.context.prompt_assembler import (
@@ -2456,10 +2457,12 @@ def main() -> None:
     compactor = None
     try:
         from prometheus.context.compactor import ContextCompactor
+        from prometheus.providers.backends import BackendRegistry
 
         compactor = ContextCompactor.from_config(
             config, provider=provider, model=model_name, telemetry=telemetry,
             detected_limit=detected_ctx_size,
+            servers=BackendRegistry.from_config(config),
         )
     except Exception as exc:
         log.warning("Context compactor not available: %s", exc)
