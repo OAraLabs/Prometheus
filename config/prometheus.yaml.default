@@ -224,8 +224,6 @@ context:
   #   model_overrides:
   #     claude-haiku-4-5:
   #       effective_limit: 200000
-  #     gpt-4o:
-  #       effective_limit: 128000
   #
   # An entry can also set WHEN that model compacts, without changing its window
   # (#773). Set these from evidence — /health lists the context size each model

@@ -143,6 +143,12 @@ MODEL_OUTPUT_LIMITS: dict[str, ModelOutputLimit] = {
     "gpt-5.6-luna": ModelOutputLimit(32768, 128000),
     "gpt-5.6-terra": ModelOutputLimit(32768, 128000),
     "gpt-6-astra": ModelOutputLimit(32768, 128000),
+    # GPT-6: 128,000 output each (model pages, read 2027-01-01). Priced and capped
+    # so a configured one works; not offered (telemetry/cost.py says why).
+    "gpt-6-luna": ModelOutputLimit(32768, 128000),
+    "gpt-6.1-terra": ModelOutputLimit(32768, 128000),
+    "gpt-6.2-sol": ModelOutputLimit(32768, 128000),
+    "gpt-6.3-astra": ModelOutputLimit(32768, 128000),
     # Google: 65,536 output, thought tokens included.
     "gemini-2.5-flash": ModelOutputLimit(32768, 65536),
     "gemini-2.5-pro": ModelOutputLimit(32768, 65536),

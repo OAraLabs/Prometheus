@@ -40,10 +40,23 @@ PRICING: dict[str, tuple[float, float]] = {
     "gpt-5.6-luna": (0.20, 1.20),                   # /gpt default — cheap + fast, current generation
     "gpt-5.5": (5.00, 30.00),
     "gpt-5.4-mini": (0.75, 4.50),
-    "gpt-5-nano": (0.05, 0.40),                     # cheapest on the table
-    "gpt-4o": (2.50, 10.00),                        # still listed; was the /gpt default until 2026-09
+    # Shut down 2026-12-11; OpenAI names gpt-6-luna as the replacement (deprecations page, read 2027-01-01). Still
+    # offered until saved choices of a removed model are handled (router/model_router.py); kept for history.
+    "gpt-5-nano": (0.05, 0.40),
+    # gpt-4o and gpt-4o-mini shut down 2027-01-14; OpenAI names gpt-6-luna as the replacement (deprecations page,
+    # read 2027-01-01). gpt-4o was the /gpt default until 2026-09. Kept for history.
+    "gpt-4o": (2.50, 10.00),
     "gpt-4o-mini": (0.15, 0.60),
     "o3-mini": (1.10, 4.40),                        # not on the 2026-09 pricing page; kept for history
+    # GPT-6 — developers.openai.com/api/docs/models/{id} and /pricing, read 2027-01-01: 1,050,000 window, 128,000
+    # output each. Priced so a configured one bills, NOT offered: none has had a real tool-call test over Chat
+    # Completions, the only API Prometheus speaks to OpenAI, and the docs say gpt-6-luna calls tools there only with
+    # reasoning_effort none (never sent) and gpt-6.1-terra only over Responses. Cached input is $0.01 / $0.05 /
+    # $0.10 / $0.40 in this order; this table has no column for it. Past 272K input tokens: LONG_PROMPT_PRICING.
+    "gpt-6-luna": (0.10, 0.50),
+    "gpt-6.1-terra": (1.00, 5.00),
+    "gpt-6.2-sol": (2.00, 10.00),
+    "gpt-6.3-astra": (8.00, 40.00),
     # ── Anthropic — verified 2026-09-21 from
     #    platform.claude.com/docs/en/about-claude/pricing; the 5.5 family and
     #    the retired labels 2026-11-30. Retired models stay so old usage rows
@@ -207,6 +220,11 @@ METERED_GATEWAY_MARKERS: tuple[str, ...] = ("openrouter.ai",)
 # (CostTracker.record); a total over many calls (the /api/usage rollup) can only use the PRICING rate.
 LONG_PROMPT_PRICING: dict[str, tuple[int, tuple[float, float]]] = {
     "claude-haiku-5-5": (100_000, (0.50, 2.50)),
+    # OpenAI: above 272K input tokens, each GPT-6 model costs 2x input and 1.5x output (pricing page, read 2027-01-01).
+    "gpt-6-luna": (272_000, (0.20, 0.75)),
+    "gpt-6.1-terra": (272_000, (2.00, 7.50)),
+    "gpt-6.2-sol": (272_000, (4.00, 15.00)),
+    "gpt-6.3-astra": (272_000, (16.00, 60.00)),
     # xAI: a prompt of 200K tokens AND ABOVE is billed at the higher rate (docs.x.ai model pages, read 2026-12-02);
     # the threshold here is "more than", so 199,999.
     "grok-4.3": (199_999, (2.50, 5.00)),

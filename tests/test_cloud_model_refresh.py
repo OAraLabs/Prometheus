@@ -159,6 +159,10 @@ NEW_ROWS: dict[str, tuple[tuple[float, float], int | None, int | None]] = {
     # Checked, unchanged. MiMo has no cap row: its API wants max_completion_tokens (output_caps.py).
     "mimo-v2.6-pro": ((0.435, 0.87), None, None),
     "mimo-v2.6-flash": ((0.14, 0.28), None, None),
+    "gpt-6-luna": ((0.10, 0.50), 128000, 1_050_000),
+    "gpt-6.1-terra": ((1.00, 5.00), 128000, 1_050_000),
+    "gpt-6.2-sol": ((2.00, 10.00), 128000, 1_050_000),
+    "gpt-6.3-astra": ((8.00, 40.00), 128000, 1_050_000),
 }
 
 
@@ -226,3 +230,37 @@ def test_glm_5_4_is_offered_second_and_on_the_coding_plan_and_the_default_stays(
     # "All plans support GLM-5.4, GLM-5.3 and GLM-5.3-Flash"; the first is the plan's default.
     assert coding.models == ("glm-5.3", "glm-5.4", "glm-5.3-flash")
     assert [m for m, _d, _p in CLOUD_PROVIDER_MODELS["glm"]][:2] == ["glm-5.3", "glm-5.4"]
+
+
+GPT_6 = ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra")
+
+
+@pytest.mark.parametrize("model", GPT_6)
+def test_gpt_6_is_priced_but_never_offered_or_a_default(model):
+    """None has had a real tool-call test over Chat Completions, which is the owner's condition for offering one."""
+    from prometheus.cli.init import _CLOUD_FAST_PROVIDERS
+    from prometheus.providers.registry import CLOUD_DEFAULTS
+    from prometheus.router.model_router import OVERRIDE_PRESETS, PRESET_MODEL_CHOICES
+    from prometheus.setup_wizard import CLOUD_PROVIDER_MODELS
+
+    assert all(model not in choices for choices in PRESET_MODEL_CHOICES.values())
+    assert model not in {p["model"] for p in OVERRIDE_PRESETS.values()}
+    assert model not in {d.get("model") for d in CLOUD_DEFAULTS.values()}
+    assert model not in {m for _e, m, _l in _CLOUD_FAST_PROVIDERS.values()}
+    assert model not in {m for rows in CLOUD_PROVIDER_MODELS.values() for m, _d, _p in rows}
+
+
+@pytest.mark.parametrize("model", GPT_6)
+def test_gpt_6_costs_2x_input_and_1_5x_output_past_272k(model):
+    from prometheus.telemetry.cost import price_for
+
+    inp, out = price_for(model)
+    assert price_for(model, prompt_tokens=272_000) == (inp, out)
+    assert price_for(model, prompt_tokens=272_001) == pytest.approx((inp * 2, out * 1.5))
+
+
+def test_gpt_5_nano_is_still_offered_after_its_shutdown():
+    """Taking it off the list would delete every session's saved choice of it at the next restart."""
+    from prometheus.router.model_router import PRESET_MODEL_CHOICES
+
+    assert "gpt-5-nano" in PRESET_MODEL_CHOICES["gpt"]

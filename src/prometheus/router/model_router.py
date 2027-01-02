@@ -434,6 +434,12 @@ PRESET_MODEL_CHOICES: dict[str, tuple[str, ...]] = {
         # Completions ("tool calling requires Responses"), which is the API
         # every OpenAI route here speaks. A turn that calls a tool fails.
         "gpt-6-astra",
+        # Shut down 2026-12-11; OpenAI names gpt-6-luna as the replacement
+        # (deprecations page, read 2027-01-01). Still listed because taking a
+        # model off this list deletes every session's saved choice of it at the
+        # next restart; a later change handles saved models first. The GPT-6
+        # models are priced but not offered until each passes a real tool-call
+        # test over Chat Completions.
         "gpt-5-nano",
     ),
     # The replacements Google names for gemini-2.5-flash and gemini-2.5-pro (deprecations page, read 2026-11-23),

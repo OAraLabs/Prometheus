@@ -60,6 +60,11 @@ KNOWN_CLOUD_WINDOWS: dict[str, int] = {
     "gemini-helium": 1_048_576,
     "qwen4-max": 1_000_000,  # help/en/model-studio/qwen4-max, read 2027-01-01
     "glm-5.4": 1_000_000,  # docs.z.ai/guides/llm/glm-5.4, read 2027-01-01
+    # OpenAI model pages, read 2027-01-01. Not offered yet (telemetry/cost.py says why); capped at cloud_default_limit.
+    "gpt-6-luna": 1_050_000,
+    "gpt-6.1-terra": 1_050_000,
+    "gpt-6.2-sol": 1_050_000,
+    "gpt-6.3-astra": 1_050_000,
     "grok-4.7": 500_000,  # docs.x.ai model page, read 2026-12-02
     "grok-4.5": 500_000,
     "kimi-k2.6": 262_144,
