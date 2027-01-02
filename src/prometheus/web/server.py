@@ -7309,6 +7309,11 @@ def create_app(
 
     register_backends_routes(app, config=config, get_registry=_registry)
 
+    # Does a model think before it answers? One setting per server, used from the next message on.
+    from prometheus.web.thinking_routes import register_thinking_routes
+
+    register_thinking_routes(app, config=config, get_registry=_registry, auth_on=lambda: bool(_api_token))
+
     # ── Integrations: the desktop driver ──────────────────────────────
     #
     # GET probes through the TTL, POST /probe forces — the /api/backends

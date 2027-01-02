@@ -19,6 +19,14 @@ for a repeated title request, and ``compaction`` replays put the title's
 So side calls are matched by KIND and content, in any order and any repeat
 count, and the rows they write are compared as a set; the turn's requests and
 rows stay strict.
+
+* ``check``: the daemon's own question whether thinking can be switched on a
+  model (providers/thinking_check.py), up to three times after that model's
+  first reply. When it runs is a timer's doing and its answer goes into no
+  turn, so a recording without it still replays: it gets its own recorded
+  answer, else the fixed one below, never some turn's reply. A fourth question
+  to one model of one backend fails the replay. That it is asked at all, and
+  what it sends, is tested in tests/test_thinking_switch.py.
 """
 
 from __future__ import annotations
@@ -30,11 +38,27 @@ from typing import Any
 MAIN = "main"
 TITLE = "title"
 SUMMARY = "summary"
+CHECK = "check"
 SIDE_KINDS = frozenset({TITLE, SUMMARY})
 
 #: The titler's system prompt (engine/session_titles.py generate_title);
 #: tests/test_parity_sidecalls.py fails if the source stops saying it.
 TITLE_SYSTEM = "You name conversations. Respond with only the title."
+
+#: The thinking check's whole request text (providers/thinking_check.py QUESTION); the same test fails if it changes.
+THINKING_QUESTION = "What is 17 plus 4? Answer with the number only."
+#: It asks with nothing said about thinking, with thinking off, and with it on.
+CHECK_LIMIT = 3
+#: The answer of a model that doesn't think, which changes no later request, in the two formats the local engines speak.
+#: The check never goes to a hosted service, so there it is an extra request like any other, whatever the format.
+CHECK_ANSWER = {
+    "/api/chat": ("application/x-ndjson", json.dumps(
+        {"message": {"role": "assistant", "content": "21"}, "done": True, "done_reason": "stop",
+         "prompt_eval_count": 20, "eval_count": 2}) + "\n"),
+    "/v1/chat/completions": ("text/event-stream", "data: " + json.dumps(
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "21"}, "finish_reason": "stop"}]})
+        + "\n\ndata: [DONE]\n\n"),
+}
 
 #: subsystem_runs rows written by side calls: compared as a set.
 SIDE_SUBSYSTEMS = frozenset({"session_titles"})
@@ -49,7 +73,7 @@ def _texts(content: Any) -> str:
 
 
 def request_kind(req: Any) -> str:
-    """``title``, ``summary`` or ``main`` for one normalized completion request."""
+    """``title``, ``check``, ``summary`` or ``main`` for one normalized completion request."""
     if not isinstance(req, dict):
         return MAIN
     msgs = req.get("messages") or []
@@ -59,7 +83,7 @@ def request_kind(req: Any) -> str:
     if any(s.strip() == TITLE_SYSTEM for s in systems):
         return TITLE
     if not req.get("tools") and not systems and len(msgs) == 1 and (msgs[0] or {}).get("role") == "user":
-        return SUMMARY
+        return CHECK if _texts(msgs[0].get("content")) == THINKING_QUESTION else SUMMARY
     return MAIN
 
 

@@ -277,6 +277,13 @@ async def test_the_judge_sends_llama_cpp_what_it_always_did(box: Box, obeys: set
     assert set(box.fields()) == {(TEMPLATE,)}
 
 
+async def test_the_judge_sends_a_public_address_what_it_always_did(box: Box, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("prometheus.providers.locality.is_home_address", lambda _url: False)
+    box.obeys = {EFFORT}
+    await grade(PrometheusJudge(base_url=box.url, model="m"))
+    assert box.asked and not any(EFFORT in body for body in box.asked)
+
+
 async def test_the_judge_works_on_a_server_that_refuses_its_field(box: Box) -> None:
     box.refuses = {TEMPLATE}
     judge = PrometheusJudge(base_url=box.url, model="m")

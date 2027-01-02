@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from parity.normalize import bind_response, fingerprint, normalize_request
-from parity.sidecalls import MAIN, request_kind
+from parity.sidecalls import CHECK, CHECK_ANSWER, CHECK_LIMIT, MAIN, request_kind
 
 # Model calls: matched, consumed, timed and DIFFED. Everything else is a probe.
 # "/v1/messages" is Anthropic's Messages API — a turn routed to the hosted
@@ -145,6 +145,7 @@ class ServerState:
     recorded: list[Exchange] = field(default_factory=list)   # record: grows; replay: fixed
     consumed: set[int] = field(default_factory=set)
     served: list[Served] = field(default_factory=list)
+    checks: dict[tuple[str, str], int] = field(default_factory=dict)   # thinking checks by (upstream, model)
     in_flight: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -199,6 +200,18 @@ class ServerState:
                 self.consumed.add(pick)
             return pick, False
 
+    def check_answer(self, path: str, norm: Any, upstream: str) -> tuple[str, str] | None:
+        """(content type, body) for the daemon's own thinking check (parity/sidecalls.py ``check``), or None when this
+        one is a request too many: more of them than it has questions, or sent to a hosted service."""
+        key = (upstream, str(norm.get("model")))
+        with self.lock:
+            self.checks[key] = self.checks.get(key, 0) + 1
+            if self.checks[key] > CHECK_LIMIT or upstream == "hosted" or path not in CHECK_ANSWER:
+                return None
+        fp = fingerprint(norm)
+        own = [ex for ex in self.recorded if ex.path == path and ex.upstream == upstream and ex.fp == fp]
+        return (own[-1].content_type, own[-1].body) if own else CHECK_ANSWER[path]
+
     def owed(self) -> list[int]:
         """Recorded completions no replayed request answered: every unconsumed
         turn request, and every side call whose content was never asked (a
@@ -208,7 +221,7 @@ class ServerState:
         for i, ex in enumerate(self.recorded):
             if ex.method != "POST" or ex.path not in COMPLETIONS_PATHS or i in self.consumed:
                 continue
-            if self.kind_of(i) != MAIN and (ex.upstream, ex.fp) in asked:
+            if self.kind_of(i) == CHECK or (self.kind_of(i) != MAIN and (ex.upstream, ex.fp) in asked):
                 continue
             out.append(i)
         return out
@@ -320,7 +333,13 @@ def _make_handler(state: ServerState):
             if path not in COMPLETIONS_PATHS:
                 self._replay_probe("POST", norm)
                 return
-            idx, exact = state.match(path, norm, self.upstream_label)
+            if request_kind(norm) == CHECK:
+                if answer := state.check_answer(path, norm, self.upstream_label):
+                    self._send(200, answer[0], answer[1].encode("utf-8"))
+                    return
+                idx, exact = None, False
+            else:
+                idx, exact = state.match(path, norm, self.upstream_label)
             with state.lock:
                 served = Served(index=len(state.served), recorded_index=idx,
                                 matched=exact, request=norm, upstream=self.upstream_label,

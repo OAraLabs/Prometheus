@@ -104,6 +104,8 @@ def register_model_routes(app: Any, *, auth_on: Callable[[], bool]) -> None:
             entry["models"] = list(auto_spec.saved_models)
         if auto_spec.context_limit:
             entry["context_limit"] = auto_spec.context_limit
+        if auto_spec.thinking:
+            entry["thinking"] = auto_spec.thinking
         if auto_spec.api_key_env:
             entry["api_key_env"] = auto_spec.api_key_env
 

@@ -242,6 +242,8 @@ def register_backends_routes(
     get_registry: Callable[[], BackendRegistry | None],
 ) -> None:
     """Register ``/api/backends`` and its ``check``, ``PUT``, ``DELETE``, ``probe``, and ``test`` routes."""
+    from prometheus.web.thinking_routes import block_for   # it uses this module's helpers
+
     mutation_lock = get_config_mutation_lock(app)
 
     def _unavailable() -> JSONResponse:
@@ -265,7 +267,8 @@ def register_backends_routes(
         router = _model_router(app)
         store = _conversation_store(app)
         rows = [
-            enrich_backend_row(reg, name, config=config, router=router, store=store)
+            {**enrich_backend_row(reg, name, config=config, router=router, store=store),
+             "thinking": block_for(app, config, reg, name)}
             for name in reg.names()
         ]
         return JSONResponse(
@@ -331,7 +334,8 @@ def register_backends_routes(
             _rebuild_live_fallback(app, config, reg)
             _sync_live_compactor_hints(app, reg)
 
-            row = enrich_backend_row(reg, plan.name, config=config, router=router, store=store)
+            row = {**enrich_backend_row(reg, plan.name, config=config, router=router, store=store),
+                   "thinking": block_for(app, config, reg, plan.name)}
             chat_commands = "live" if reg.is_boot_backend(plan.name) else "after_restart"
 
         if plan.note:
