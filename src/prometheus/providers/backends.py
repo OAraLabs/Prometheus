@@ -88,6 +88,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from prometheus.providers.thinking import parse_setting, written_setting
 from prometheus.providers.registry import (
     LOCAL_PROVIDERS,
     provider_base_url,
@@ -142,6 +143,7 @@ class BackendSpec:
     is_primary: bool = False
     api_key_env: str | None = None     # the variable holding the server's key, never the key
     saved_models: tuple[str, ...] | None = None  # what the file explicitly set under `models:`, or None
+    thinking: str | None = None        # auto, on or off (``providers.thinking``); None where the file has none
 
     def __post_init__(self) -> None:
         # A machine saved with an address ending in /v1 is asked where its provider asks, whoever wrote the entry.
@@ -171,6 +173,8 @@ class BackendSpec:
             cfg["model"] = chosen
         if self.api_key_env:
             cfg["api_key_env"] = self.api_key_env
+        if self.thinking:
+            cfg["thinking"] = self.thinking
         return cfg
 
 
@@ -298,10 +302,14 @@ def _validate_spec(name: object, raw: object, reserved: frozenset[str]) -> Backe
         if context_limit <= 0:
             raise BackendConfigError(f"backends.{sname}: context_limit must be positive")
     api_key_env = _key_env(raw.get("api_key_env"), provider, f"backends.{sname}")
+    try:
+        thinking = parse_setting(raw.get("thinking"))
+    except ValueError as exc:
+        raise BackendConfigError(f"backends.{sname}: {exc}") from None
     return BackendSpec(
         name=sname, provider=provider, base_url=base_url, model=model,
         models=models, context_limit=context_limit, api_key_env=api_key_env,
-        saved_models=saved_models,
+        saved_models=saved_models, thinking=thinking,
     )
 
 
@@ -378,6 +386,7 @@ class BackendRegistry:
                     # The primary's key variable rides along, so switching a session back to `local` keeps it. A bad
                     # name here is the provider's to refuse at boot; the registry just does not carry it.
                     api_key_env=_primary_key_env(model_cfg, primary_provider),
+                    thinking=written_setting(model_cfg),
                 ))
         # A cloud primary has no local backend to probe; the registry then holds
         # only the configured backends. `local` stays reserved either way.

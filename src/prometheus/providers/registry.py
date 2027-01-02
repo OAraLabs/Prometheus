@@ -215,11 +215,16 @@ _KEYED_ENDPOINT_KEYS = frozenset({
 PROVIDER_CONFIG_KEYS: dict[str, frozenset[str]] = {
     **{
         name: _KEYED_ENDPOINT_KEYS | {"vision", "max_tokens"}
-        for name in _OPENAI_COMPAT_PROVIDERS | _LOCAL_OPENAI_COMPAT_PROVIDERS
+        for name in _OPENAI_COMPAT_PROVIDERS
+    },
+    **{
+        name: _KEYED_ENDPOINT_KEYS | {"vision", "max_tokens", "thinking", "suppress_thinking"}
+        for name in _LOCAL_OPENAI_COMPAT_PROVIDERS
     },
     "anthropic": _KEYED_ENDPOINT_KEYS | {"prompt_caching"},
-    "llama_cpp": frozenset({"provider", "base_url", "timeout", "suppress_thinking", "api_key", "api_key_env"}),
-    "ollama": frozenset({"provider", "base_url", "timeout"}),
+    "llama_cpp": frozenset({
+        "provider", "base_url", "timeout", "thinking", "suppress_thinking", "api_key", "api_key_env"}),
+    "ollama": frozenset({"provider", "base_url", "timeout", "thinking", "suppress_thinking"}),
     "stub": frozenset({"provider", "base_url", "timeout"}),
 }
 
@@ -577,6 +582,8 @@ class ProviderRegistry:
               api_key_env: "OPENAI_API_KEY"
               model: "gpt-4o"
         """
+        from prometheus.providers.thinking import setting_from_config, written_setting
+
         provider_name = config.get("provider", "llama_cpp")
         defaults = _provider_defaults(provider_name)
 
@@ -592,7 +599,7 @@ class ProviderRegistry:
                 api_key = _resolve_xai_credential(config)
             else:
                 api_key = _resolve_api_key(config, provider_name)
-            return compat_cls(
+            client = compat_cls(
                 # The preset's DECLARED vision flag, carried from the catalog. Absent
                 # means False — a preset that says nothing is text-only until proven
                 # otherwise, the same posture /api/models serves to clients. Passed as absent,
@@ -607,6 +614,11 @@ class ProviderRegistry:
                 # service this is; the provider instance cannot infer it.
                 provider_name=provider_name,
             )
+            if provider_name in _LOCAL_OPENAI_COMPAT_PROVIDERS:
+                setting = setting_from_config(config)
+                # The old line never did anything here. At a public address it still doesn't (_may_be_asked; doctor says so).
+                client.configured_thinking = setting if client.is_own_server() else written_setting(config)
+            return client
 
         if provider_name == "anthropic":
             from prometheus.providers.anthropic import AnthropicProvider
@@ -641,7 +653,7 @@ class ProviderRegistry:
         if provider_name == "llama_cpp":
             from prometheus.providers.llama_cpp import LlamaCppProvider
 
-            return LlamaCppProvider(
+            llama = LlamaCppProvider(
                 base_url=config.get("base_url", "http://localhost:8080"),
                 timeout=config.get("timeout", 120.0),
                 # Defaults to True. The model.suppress_thinking key gates the
@@ -651,14 +663,19 @@ class ProviderRegistry:
                 suppress_thinking=config.get("suppress_thinking", True),
                 api_key=_resolve_optional_key(config),
             )
+            # The old setting keeps its exact old meaning here, so only the new one is read.
+            llama.configured_thinking = written_setting(config)
+            return llama
 
         if provider_name == "ollama":
             from prometheus.providers.ollama import OllamaProvider
 
-            return OllamaProvider(
+            ollama = OllamaProvider(
                 base_url=config.get("base_url", "http://localhost:11434"),
                 timeout=config.get("timeout", 120.0),
             )
+            ollama.configured_thinking = setting_from_config(config)
+            return ollama
 
         if provider_name == "stub":
             from prometheus.providers.stub import StubProvider

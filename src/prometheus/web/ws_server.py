@@ -1674,6 +1674,9 @@ class WebSocketBridge:
         # Stop means stop: turn_waiting frames, `waiting` on a user echo, held messages after a Stop and the
         # one-tap send-on (WS send_on, POST /api/chat/send-on, GET /api/sessions/{id}/waiting).
         caps.append("turn_waiting")
+        # GET/PUT /api/model/thinking and /api/backends/{name}/thinking, and the same block in each GET /api/backends
+        # row (web/thinking_routes.py): a client shows the switch only where this is.
+        caps.append("thinking_switch")
         return [*caps, "projects"]  # chat projects (web/chat_projects_routes.py): always served
 
     async def _system_note(self, session_id: str, content: str, **extra: Any) -> None:
