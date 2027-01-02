@@ -12,7 +12,7 @@ from prometheus.engine.messages import ConversationMessage, TextBlock
 from prometheus.providers.base import ApiMessageRequest
 from prometheus.user_agent import user_agent, with_user_agent
 
-UA = f"OAra-Prometheus/{prometheus.__version__} (+https://oara.ai)"
+UA = f"OAraPrometheus/{prometheus.__version__} (+https://oara.ai)"
 KEY = "test-key-12345678"
 
 
@@ -49,7 +49,7 @@ def sent(monkeypatch):
 def test_user_agent_reads_package_version(monkeypatch):
     assert user_agent() == UA
     monkeypatch.setattr(prometheus, "__version__", "9.8.7")
-    assert user_agent() == "OAra-Prometheus/9.8.7 (+https://oara.ai)"
+    assert user_agent() == "OAraPrometheus/9.8.7 (+https://oara.ai)"
 
 
 def test_preserves_existing_headers():

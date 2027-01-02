@@ -8,7 +8,7 @@ from collections.abc import Mapping
 def user_agent() -> str:
     from prometheus import __version__
 
-    return f"OAra-Prometheus/{__version__} (+https://oara.ai)"
+    return f"OAraPrometheus/{__version__} (+https://oara.ai)"
 
 
 def with_user_agent(headers: Mapping[str, str] | None = None) -> dict[str, str]:
